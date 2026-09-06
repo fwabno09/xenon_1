@@ -2570,6 +2570,7 @@ fn paint_scene(
                 scale_fx,
                 start_pen_x,
                 shared_baseline_y,
+                metafile_faces,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -3116,16 +3117,44 @@ fn paint_soft_edge_fill(
 /// inset is a plain fraction of whatever box it insets, no EMU quantity
 /// involved at all).
 ///
-/// Clamped defensively so the result is never a negative- or zero-width/
-/// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
-/// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
-/// collapses that axis to a single point (a zero-width paint, not an
-/// inverted or panicking one) rather than swapping the quad's own corners.
+/// **A negative inset is real, and it means the image overflows its own
+/// destination.** This function used to clamp each raw percentage to
+/// `[0, 100_000]`, on the stated grounds that `a:fillRect`'s own
+/// real-world authored values are never negative. `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 disproves
+/// that: its entire visible backdrop is a `p:bg/p:bgPr/a:blipFill`
+/// carrying `<a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>`,
+/// so real PowerPoint stretches that photo across 136% of the slide
+/// width, centred, and lets the canvas crop the overhang on both sides.
+/// Flooring the two values to `0` painted it edge-to-edge instead -- the
+/// same photo at 73.5% of its correct width, which is exact at the centre
+/// column and progressively wrong toward either edge, and therefore
+/// invisible to any spot check taken near the middle. Measured against
+/// the PowerPoint ground truth: correlating this engine's own column
+/// profile against PowerPoint's peaks at a horizontal factor of **1.360**
+/// (r = 0.992, against r = 0.573 at 1.0), and on the fixture's text-free
+/// photo rows that factor takes blurabs from 10.248 to 0.584.
+///
+/// [`ImageCrop`]'s own `a:srcRect` insets were always deliberately signed,
+/// and `xenon_core::image::fill_rect_as_crop` -- the *shape* blipFill path
+/// for this same `a:fillRect` element -- already handled negatives
+/// correctly. This brings the background path in line with both.
+///
+/// A negative inset puts the quad's own corners outside the canvas, which
+/// is the entire point: [`RasterBackend::fill_quad_image`] maps the image
+/// onto that larger quad and the pixmap clips whatever falls off, so
+/// "PowerPoint crops the overhang" needs no extra clipping step here.
+///
+/// Still clamped defensively so the result is never a negative- or
+/// zero-width/height rect regardless of what the caller passes
+/// (REL-REQ-5): each raw percentage is clamped to `[-100_000, 100_000]`
+/// -- the same ceiling this always had, with the floor moved to its own
+/// mirror image rather than removed, so a garbled attribute still cannot
+/// demand an unboundedly large paint -- and then `x1`/`y1` is floored at
+/// `x0`/`y0` so an individually-in-range-but-jointly-degenerate pair
+/// (`l + r >= 100_000`) collapses that axis to a single point (a
+/// zero-width paint, not an inverted or panicking one) rather than
+/// swapping the quad's own corners.
 /// `xenon_core::theme::bg_blip_fill_fill_rect` already normalizes this
 /// exact degenerate case back to `0`/`0` before it ever reaches here (see
 /// that function's own doc comment) — this is an independent, cheaper
@@ -3134,7 +3163,7 @@ fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
@@ -4257,31 +4286,28 @@ fn paint_glyph_shadow(
         backend.fill_glyph_path(&device_path, shadow.color, None);
         return;
     }
+    // A real separable gaussian, not the concentric-ring approximation
+    // this used to share with `paint_outer_shadow`. The ring stack cannot
+    // express the inner half of a blur -- it has no way to ERODE an
+    // outline, so its four inward rings all paint the full silhouette at
+    // the core alpha, flattening the band that should ramp from about
+    // half opacity at the edge up to the core. For a shape shadow that
+    // band is hidden underneath the shape; for a GLYPH shadow, offset by
+    // `dist`, that band is exactly the sliver the glyph does not cover,
+    // so it is the entire visible shadow.
+    //
+    // Measured on `Test_Examples/pptx/poi_45541_Footer.pptx` slide 1
+    // (`blurRad="38100" dist="38100" dir="2700000"`, opaque black) against
+    // PowerPoint's own export: PowerPoint's shadow averages alpha 0.389
+    // with 937 pixels above 0.95, the ring model averaged 0.484 with
+    // 7768 -- a soft halo rendered as a hard black offset copy of the
+    // text. See `crate::backend::fill_glyph_path_blurred`.
+    //
+    // `blur_px / 2.5` is kept verbatim as the radius-to-sigma conversion,
+    // unchanged from the ring model, so this commit changes the blur's
+    // SHAPE without also moving its width.
     let sigma = blur_px / 2.5;
-    let peak = f32::from(shadow.color.a) / 255.0;
-    let mut prev_cum = 0.0f32;
-    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
-        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
-        let cum = peak * cum_weight;
-        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
-        prev_cum = cum;
-        let a_byte = (alpha * 255.0).round() as u8;
-        if a_byte == 0 {
-            continue;
-        }
-        let ring_color = Rgba8 {
-            r: shadow.color.r,
-            g: shadow.color.g,
-            b: shadow.color.b,
-            a: a_byte,
-        };
-        // See this function's own doc comment: a non-positive inflate has
-        // no stroke-based erosion counterpart, so it clamps to an
-        // unstroked fill of the same true silhouette rather than
-        // attempting to shrink it.
-        let stroke_width = (inflate > 0.0).then_some(2.0 * inflate);
-        backend.fill_glyph_path(&device_path, ring_color, stroke_width);
-    }
+    backend.fill_glyph_path_blurred_shadow(&device_path, shadow.color, sigma);
 }
 
 /// Map one [`SymbolBulletOutline`]'s em-normalized contours onto device
@@ -4326,6 +4352,57 @@ fn symbol_bullet_path_at(
     GlyphPath { commands }
 }
 
+/// One glyph outline, already in the shape's own local pen-space frame,
+/// put through this run's `a:prstTxWarp` band if it has one — and handed
+/// straight back, unchanged and uncopied in spirit, if it does not.
+///
+/// Exists so [`paint_glyph_run`]'s two outline branches (a real font
+/// glyph, and a synthesized symbol-bullet mark) cannot drift apart on
+/// whether they warp: an unwarped run must keep painting byte-identically
+/// to how it did before warps existed, and that is only checkable if
+/// there is exactly one place the decision is made.
+/// `None` — not a copy of `path` — when there is no warp, so an ordinary
+/// run pays nothing: every glyph of every slide flows through here, and
+/// cloning each outline just to hand back an identical one would be a
+/// real per-glyph allocation on the hot path. The caller keeps using its
+/// own borrowed `path` in that case.
+fn warped(
+    path: &crate::backend::GlyphPath,
+    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    frame_w: f32,
+    frame_h: f32,
+) -> Option<crate::backend::GlyphPath> {
+    let (band, box_top, box_height) = warp?;
+    Some(crate::backend::warp_glyph_path(
+        path, band, box_top, box_height, frame_w, frame_h,
+    ))
+}
+
+/// Fill one already-device-space glyph outline: with this run's own
+/// `a:rPr/a:blipFill` picture when it has one, else with its flat
+/// resolved colour.
+///
+/// Same "one place the decision is made" reason as [`warped`] — both of
+/// [`paint_glyph_run`]'s outline branches route through here, so a
+/// picture-filled run cannot end up painting its bullet mark in a flat
+/// colour (or vice versa) through one branch having been missed.
+fn paint_one_glyph_outline(
+    backend: &mut TinySkiaBackend,
+    device_path: &crate::backend::GlyphPath,
+    quad: &QuadPath,
+    text_image: Option<&ImagePaint>,
+    color: Rgba8,
+    bold_stroke_width_px: Option<f32>,
+) {
+    match text_image {
+        Some(image) => {
+            backend.fill_glyph_path_image(device_path, quad, image, bold_stroke_width_px);
+        }
+        None => backend.fill_glyph_path(device_path, color, bold_stroke_width_px),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one more than the base 7: the decoder resolver a run's own `a:rPr/a:blipFill` needs, threaded from `paint_scene` exactly as every shape-level picture fill's already is
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -4334,6 +4411,7 @@ fn paint_glyph_run(
     scale_fx: i64,
     start_pen_x: Option<f32>,
     shared_baseline_y: Option<f32>,
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> (f32, f32) {
     // RN-REQ-16 extended to text (the exact gap `docs/PROGRESS.md`'s own
     // eighty-seventh/eighty-ninth run entries flagged: a shape's outline
@@ -4457,6 +4535,46 @@ fn paint_glyph_run(
             );
         }
     }
+    // This run's own `a:rPr/a:blipFill`, decoded ONCE per run rather than
+    // once per glyph -- every glyph of a run shares one picture, and the
+    // shader the fill rides is anchored to the shape's own quad anyway
+    // (`RasterBackend::fill_glyph_path_image`'s own doc comment), so there
+    // is nothing per-glyph about it. A run whose bytes no decoder can read
+    // falls through to `run.color` rather than painting nothing: the text
+    // is real content and a flat colour is a far better answer for it than
+    // a hole (the same posture `decode_paintable_image`'s own metafile
+    // hatch takes for a shape fill).
+    // `decode_real_image`, deliberately, rather than a private decoder
+    // chain of this call site's own: a run fill and a shape fill then
+    // resolve the same bytes through the same decoders in the same order,
+    // and resolve `a:tile` through the same `resolve_tile_px` (which is
+    // what puts the picture's own declared DPI, not an assumed 96, behind
+    // the repeat period -- the fixture's blip declares 150 DPI, so its
+    // 94px tile repeats every 60.2px, and reading it at 96 would paint the
+    // pattern half again too large).
+    let text_image = run
+        .text_image
+        .as_ref()
+        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces));
+    // The shape's own local frame, the space `a:prstTxWarp`'s envelope is
+    // defined over: `(0, 0)` at the un-rotated top-left corner, extending
+    // `frame_w` x `frame_h` device px (`glyph_frame_transform`'s frame,
+    // which is exactly the space every position computed in this function
+    // already lives in). Only read when this run actually carries a warp.
+    let (frame_w, frame_h) = {
+        let [(tlx, tly), (trx, try_), _, (blx, bly)] = corners;
+        ((trx - tlx).hypot(try_ - tly), (blx - tlx).hypot(bly - tly))
+    };
+    // The run's own line box, which is what the warp stretches into its
+    // band: baseline minus ascent down to baseline plus descent, the same
+    // band `run.highlight` already paints behind the glyphs. A face whose
+    // metrics cannot be read leaves `warp` inert rather than guessing a
+    // box -- an inert warp paints the ordinary straight baseline, which is
+    // exactly what this function did before warps existed.
+    let warp = run.warp.and_then(|band| {
+        crate::glyph::vertical_metrics(resolved_font_bytes, ppem)
+            .map(|(ascent, descent)| (band, glyph_baseline_y - ascent, ascent + descent))
+    });
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -4477,10 +4595,19 @@ fn paint_glyph_run(
                 pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
             );
+            let warped_path = warped(&local_path, warp, frame_w, frame_h);
+            let local_path = warped_path.as_ref().unwrap_or(&local_path);
             if let Some(device_path) =
-                crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                crate::backend::transform_glyph_path_into_quad(&quad, local_path)
             {
-                backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                paint_one_glyph_outline(
+                    backend,
+                    &device_path,
+                    &quad,
+                    text_image.as_ref(),
+                    run.color,
+                    bold_stroke_width_px,
+                );
             }
         } else if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
             // Painted immediately before this glyph's own real fill --
@@ -4509,10 +4636,19 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
             ) {
+                let warped_path = warped(&local_path, warp, frame_w, frame_h);
+                let local_path = warped_path.as_ref().unwrap_or(&local_path);
                 if let Some(device_path) =
-                    crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                    crate::backend::transform_glyph_path_into_quad(&quad, local_path)
                 {
-                    backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                    paint_one_glyph_outline(
+                        backend,
+                        &device_path,
+                        &quad,
+                        text_image.as_ref(),
+                        run.color,
+                        bold_stroke_width_px,
+                    );
                 }
             }
         }
@@ -5263,6 +5399,72 @@ mod tests {
         };
         assert!((cx - 13.0).abs() < 1e-4 && (cy - 16.0).abs() < 1e-4);
         assert!((x - 33.0).abs() < 1e-4 && (y - 36.0).abs() < 1e-4);
+    }
+
+    /// `a:fillRect l="-18000" r="-18000"` -- the real
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1
+    /// background -- must place the destination quad *outside* the canvas
+    /// on both sides: 136% of the canvas width, centred, so the image
+    /// stretches across all of it and the pixmap crops the overhang.
+    /// Flooring those two values to `0` gave the plain full canvas
+    /// instead, i.e. the same photo at 73.5% of its correct width.
+    #[test]
+    fn bg_fill_rect_quad_lets_a_negative_inset_overflow_the_canvas() {
+        let quad = bg_fill_rect_quad(
+            960,
+            720,
+            &BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, y0), _, (x1, y1), _] = quad.corners;
+        assert!((x0 - -172.8).abs() < 0.01, "left edge is off-canvas: {x0}");
+        assert!((x1 - 1132.8).abs() < 0.01, "right edge is off-canvas: {x1}");
+        assert!(
+            ((x1 - x0) - 1305.6).abs() < 0.01,
+            "and the span is 1.36x the canvas: {}",
+            x1 - x0
+        );
+        assert!(
+            (y0 - 0.0).abs() < 0.01 && (y1 - 720.0).abs() < 0.01,
+            "the unauthored vertical axis is untouched: {y0}..{y1}"
+        );
+    }
+
+    /// Both defensive properties survive the widened clamp: a jointly
+    /// degenerate *positive* pair still collapses its axis to a single
+    /// point rather than inverting the quad, and an absurd negative is
+    /// still bounded rather than demanding an unboundedly large paint.
+    #[test]
+    fn bg_fill_rect_quad_still_bounds_a_negative_and_never_inverts() {
+        let degenerate = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: 60_000,
+                t_pct1000: 0,
+                r_pct1000: 60_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, _), _, (x1, _), _] = degenerate.corners;
+        assert!(x1 >= x0, "never inverted: {x0}..{x1}");
+        let extreme = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: -9_999_999,
+                t_pct1000: 0,
+                r_pct1000: 0,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, _), _, (x1, _), _] = extreme.corners;
+        assert!((x0 - -100.0).abs() < 0.01, "bounded at -100%: {x0}");
+        assert!((x1 - 100.0).abs() < 0.01, "right edge unaffected: {x1}");
     }
 
 
@@ -6364,6 +6566,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6502,6 +6706,8 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             symbol_bullet,
+            warp: None,
+            text_image: None,
             highlight: None,
             baseline_from_line_index: None,
         };
@@ -6688,6 +6894,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6801,6 +7009,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6894,6 +7104,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6992,6 +7204,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7105,6 +7319,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -7184,6 +7400,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7284,6 +7502,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7403,6 +7623,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -7421,6 +7643,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7561,6 +7785,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let text = run(TEXT_LINE, 0, 0, None);
         // Precisely what the old bullet pass produced: the exact-EMU solve
@@ -7724,6 +7950,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7828,6 +8056,8 @@ mod tests {
             shadow,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7932,6 +8162,8 @@ mod tests {
             shadow: Some(shadow),
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8026,6 +8258,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8176,6 +8410,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -8307,6 +8543,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8401,6 +8639,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -8478,6 +8718,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -8578,6 +8820,8 @@ mod tests {
             shadow: None,
             highlight,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
             baseline_from_line_index: None,
         };
         let render_with = |highlight: Option<Rgba8>| {
@@ -8720,6 +8964,8 @@ mod tests {
                         a: 255,
                     }),
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                     baseline_from_line_index: None,
                 },
             )],
@@ -8798,6 +9044,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8927,6 +9175,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -9044,6 +9294,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -9145,6 +9397,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

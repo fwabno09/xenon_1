@@ -6,6 +6,8 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
+use std::sync::Arc;
+
 use xenon_layout::affine::{
     shape_local_transform, sincos_60kdeg, Affine2Fx, FX_ONE,
 };
@@ -23,7 +25,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle, TextImageFill,
+    TextWarpBand,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -714,9 +717,13 @@ pub struct SlideSceneWithFills {
     /// [`Self::background_image`] itself is `None`.
     /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
     /// pass it through to [`xenon_raster::render::bg_fill_rect_quad`],
-    /// which shrinks the full-canvas quad the image stretches into by
-    /// this rect's own four percentages, leaving the outer margin showing
-    /// [`Self::background`]'s own solid fill underneath.
+    /// which *resizes* the full-canvas quad the image stretches into by
+    /// this rect's own four percentages. A positive inset shrinks it,
+    /// leaving the outer margin showing [`Self::background`]'s own solid
+    /// fill underneath; a negative one grows it past the canvas edge, so
+    /// the image overflows and the canvas crops the overhang instead (that
+    /// function's own doc comment carries the real fixture, and the pixel
+    /// consequence of having floored negatives away).
     pub background_fill_rect: BgFillRect,
     /// [`Self::background_image`]'s own further-resolved *recolor*
     /// detail — ECMA-376 §20.1.8.23's `a:blip/a:duotone`, already fully
@@ -938,6 +945,15 @@ pub struct SlideSceneWithFills {
     /// This slide's own resolved theme color scheme — [`Self::clr_map`]'s
     /// own required pair for [`resolve_scheme_color_name`].
     pub scheme: ColorScheme,
+    /// Every `(shape, paragraph)` that paints into a WordArt envelope
+    /// band, and which band ([`crate::text::resolve_slide_text_warps`]).
+    /// Empty for every deck with no modeled `a:prstTxWarp` in it.
+    pub text_warps: Vec<(ObjectId, u32, TextWarpBand)>,
+    /// Every `(shape, paragraph)` whose runs are filled with a picture
+    /// rather than a flat colour
+    /// ([`crate::image::resolve_slide_text_run_fills`]). Empty for every
+    /// deck with no run-level `a:rPr/a:blipFill`.
+    pub text_run_fills: Vec<(ObjectId, u32, Arc<TextImageFill>)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -1339,6 +1355,14 @@ pub fn resolve_slide_scene_with_theme(
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+    // Both resolved off the same lifted tree, next to the shape-level
+    // picture fills they are the run-level counterpart of: a paragraph's
+    // own WordArt envelope band, and the picture (if any) its runs fill
+    // their glyphs with. Both are empty for every deck that authors
+    // neither, which is every deck in the corpus but a handful.
+    let text_warps = crate::text::resolve_slide_text_warps(&lifted.tree);
+    let text_run_fills =
+        crate::image::resolve_slide_text_run_fills(&lifted.tree, &package, part_name);
 
     // SPEC-17 MEDIA-REQ-3's legacy-VML OLE-preview escape hatch
     // (`xenon_core::vml`'s own module doc comment has the full mechanism,
@@ -1680,6 +1704,8 @@ pub fn resolve_slide_scene_with_theme(
         charts,
         clr_map,
         scheme,
+        text_warps,
+        text_run_fills,
     })
 }
 
@@ -2427,6 +2453,8 @@ fn resolve_slide_render_inputs(
         charts,
         clr_map,
         scheme,
+        text_warps,
+        text_run_fills,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -2513,6 +2541,34 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
+    // WordArt envelope band and run-level picture fill, folded on as a
+    // post-pass rather than threaded through `build_glyph_runs` and
+    // `text_run_to_glyph_run`: both are keyed by exactly
+    // `(shape, paragraph)`, which is `(ObjectId, GlyphRunPaint::
+    // line_index)` for every run this crate produces
+    // (`text_run_to_glyph_run` sets `line_index: run.paragraph_index`),
+    // so the join is exact -- and doing it here leaves those two
+    // functions' own signatures, and their ~40 existing test call sites,
+    // untouched. Both slices are empty for a deck that authors neither,
+    // so this is two `is_empty` checks in the overwhelmingly common case.
+    if !text_warps.is_empty() || !text_run_fills.is_empty() {
+        for (shape_id, run) in &mut glyph_runs {
+            // A synthesized bullet mark carries no `a:rPr` of its own and
+            // sits outside the paragraph's own warped line box, so it
+            // takes neither -- see `GlyphRunPaint::symbol_bullet`.
+            if run.symbol_bullet.is_some() {
+                continue;
+            }
+            run.warp = text_warps
+                .iter()
+                .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)
+                .map(|&(_, _, band)| band);
+            run.text_image = text_run_fills
+                .iter()
+                .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)
+                .map(|(_, _, fill)| Arc::clone(fill));
+        }
+    }
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
@@ -3826,6 +3882,8 @@ fn table_cell_paint_additions(
                                 // it arrives here already resolved.
                                 highlight: appearance.highlight,
                                 symbol_bullet: None,
+                                warp: None,
+                                text_image: None,
                             },
                         ));
                     }
@@ -5379,6 +5437,8 @@ impl ChartPaintCtx<'_> {
                 glyphs,
                 shadow: None,
                 symbol_bullet: None,
+                warp: None,
+                text_image: None,
                 highlight: None,
                 baseline_from_line_index: None,
             },
@@ -6842,6 +6902,8 @@ fn diagram_shape_glyph_runs(
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                         baseline_from_line_index: None,
                     },
                 ));
@@ -6898,6 +6960,8 @@ fn diagram_shape_glyph_runs(
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                         // The mark sits on the text line's OWN painted baseline.
                         // Its `line_index` is synthetic (one past every real line,
                         // so the shared-index pen-flow rule can never join it to
@@ -7065,10 +7129,19 @@ fn run_font_bytes(
     italic: bool,
     text: &str,
 ) -> &'static [u8] {
+    // A face named for a heavy weight ("Arial Black") resolves to the
+    // bundled family's BOLD, not its regular: the substitution
+    // `family_for_typeface` performs is lossy in weight, and the run
+    // carries no `a:rPr@b` to recover it from (see
+    // `crate::fonts::typeface_is_heavy` for the measurement). Applied only
+    // to the bundled-substitute branch -- `host_face` is matching the real
+    // named face, which already has its own correct weight, so telling it
+    // "bold" would ask for a bold cut of a face that is already black.
+    let substitute_bold = bold || typeface.is_some_and(crate::fonts::typeface_is_heavy);
     let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic));
-    crate::fonts::face_covering_text(preferred, text, bold, italic)
+        .unwrap_or_else(|| resolve_face(family, substitute_bold, italic));
+    crate::fonts::face_covering_text(preferred, text, substitute_bold, italic)
 }
 
 /// The `xenon_raster::wmf::WmfFaces` an ActiveX control preview's own
@@ -8201,6 +8274,8 @@ fn build_glyph_runs(
                 shadow: None,
                 highlight: None,
                 symbol_bullet: bullet_outline,
+                warp: None,
+                text_image: None,
             },
         ));
     }
@@ -8764,14 +8839,22 @@ fn wrap_single_run_paragraph(
     let (bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, upem) =
         resolve_run_font(run, run_styles)?;
 
-    let unwrapped_width_emu = measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem);
+    // A super/subscripted run is shaped, measured and painted at
+    // `crate::text::SUPER_SUB_SIZE_PCT1000` of its authored size (that
+    // constant's own doc comment has the PowerPoint measurement). All
+    // three must use the same size: measuring at the authored size
+    // would wrap on widths nothing ever draws at.
+    let (shaping_sz_centipt, baseline_shift_pct1000) =
+        crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+    let unwrapped_width_emu =
+        measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem);
     if unwrapped_width_emu <= wrap_width_emu {
         return None;
     }
 
     let segmentation = segment_text(&run.text, None);
     let tokens = measure_segmentation(&run.text, &segmentation, |s| {
-        measure_substring_emu(s, run.sz_centipt, font_bytes, upem)
+        measure_substring_emu(s, shaping_sz_centipt, font_bytes, upem)
     });
     if tokens.is_empty() {
         return None;
@@ -8787,12 +8870,13 @@ fn wrap_single_run_paragraph(
         for token_range in visual_line_token_runs(&tokens, line) {
             let start = tokens[token_range.start].range.start;
             let end = tokens[token_range.end - 1].range.end;
-            let glyphs_emu = reshape_glyphs(&run.text[start..end], run.sz_centipt, font_bytes)?;
+            let glyphs_emu =
+                reshape_glyphs(&run.text[start..end], shaping_sz_centipt, font_bytes)?;
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
                     line_index: 0, // overwritten by build_glyph_runs
-                    sz_centipt: run.sz_centipt,
+                    sz_centipt: shaping_sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
                     bold,
                     italic,
@@ -8807,6 +8891,8 @@ fn wrap_single_run_paragraph(
                     shadow: run.shadow.map(resolved_shadow_to_paint),
                     highlight: run.highlight.map(resolved_color_to_rgba8),
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                 },
             ));
         }
@@ -8956,8 +9042,10 @@ fn wrap_multi_run_paragraph(
     let unwrapped_width_emu: i64 = runs
         .iter()
         .zip(&resolved)
-        .map(|(run, &(_, _, _, _, _, font_bytes, upem))| {
-            measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem)
+        .map(|(run, &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem))| {
+            let (shaping_sz_centipt, _) =
+                crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+            measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem)
         })
         .sum();
     if unwrapped_width_emu <= wrap_width_emu {
@@ -8995,13 +9083,15 @@ fn wrap_multi_run_paragraph(
                 let run = &runs[k];
                 let &(bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, _) =
                     &resolved[k];
+                let (shaping_sz_centipt, baseline_shift_pct1000) =
+                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
                 let glyphs_emu =
-                    reshape_glyphs(&para_text[start..end], run.sz_centipt, font_bytes)?;
+                    reshape_glyphs(&para_text[start..end], shaping_sz_centipt, font_bytes)?;
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
                         line_index: 0, // overwritten by build_glyph_runs
-                        sz_centipt: run.sz_centipt,
+                        sz_centipt: shaping_sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
                         bold,
                         italic,
@@ -9016,6 +9106,8 @@ fn wrap_multi_run_paragraph(
                         shadow: run.shadow.map(resolved_shadow_to_paint),
                         highlight: run.highlight.map(resolved_color_to_rgba8),
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                     },
                 ));
             }
@@ -9051,9 +9143,16 @@ fn measure_paragraph_tokens(
             let end = range.end.min(bounds.end);
             if start < end {
                 let run = &runs[k];
-                let &(_, _, _, _, _, font_bytes, upem) = &resolved[k];
+                let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem) = &resolved[k];
+                let (shaping_sz_centipt, _) =
+                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
                 total +=
-                    measure_substring_emu(&para_text[start..end], run.sz_centipt, font_bytes, upem);
+                    measure_substring_emu(
+                        &para_text[start..end],
+                        shaping_sz_centipt,
+                        font_bytes,
+                        upem,
+                    );
             }
         }
         total
@@ -9201,16 +9300,24 @@ fn text_run_to_glyph_run(
     // missing the next one added.
     let selected_is_the_shaping_font =
         std::ptr::eq(selected_font_bytes.as_ptr(), CARLITO_REGULAR.as_ptr());
-    let glyphs_emu = if selected_is_the_shaping_font {
+    // See `crate::text::SUPER_SUB_SIZE_PCT1000`. `run.glyphs_emu` was
+    // shaped upstream at the run's AUTHORED size, so a super/subscripted
+    // run must be re-shaped even when the selected face is the shaping
+    // font -- reusing it would paint 65%-sized outlines on full-size
+    // advances, leaving a gap the width of the shrink.
+    let (shaping_sz_centipt, baseline_shift_pct1000) =
+        crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+    let glyphs_emu = if selected_is_the_shaping_font && shaping_sz_centipt == run.sz_centipt {
         run.glyphs_emu
     } else {
-        reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
+        reshape_glyphs(&run.text, shaping_sz_centipt, selected_font_bytes)
+            .unwrap_or(run.glyphs_emu)
     };
     (
         run.shape_id,
         GlyphRunPaint {
             line_index: run.paragraph_index,
-            sz_centipt: run.sz_centipt,
+            sz_centipt: shaping_sz_centipt,
             color: resolved_color_to_rgba8(run.color),
             bold,
             italic,
@@ -9233,6 +9340,8 @@ fn text_run_to_glyph_run(
             shadow: run.shadow.map(resolved_shadow_to_paint),
             highlight: run.highlight.map(resolved_color_to_rgba8),
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         },
     )
 }
@@ -12561,6 +12670,8 @@ mod justify_line_tests {
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
+                warp: None,
+                text_image: None,
             },
         )
     }

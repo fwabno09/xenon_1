@@ -45,6 +45,7 @@
 //! | `META_SELECTOBJECT` / `META_DELETEOBJECT` | the GDI object table (pens/brushes/fonts; index reuse follows GDI's documented "smallest free slot" rule) |
 //! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_DIBBITBLT` | `SRCCOPY`(`0x00CC0020`) only, carrying an uncompressed bottom-up 24-bit `BI_RGB` `BITMAPINFOHEADER` DIB, blitted whole and 1:1 ([`read_dib`]/[`blit_dib`]). Every other raster op, header form, bit depth, compression and a partial source rectangle bail |
+//! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`) and `SRCPAINT`(`0x00EE0086`) -- the last two being the AND-mask/OR-image pair every Windows icon blit is made of ([`ROP_SRCAND`]). The DIB is the 24-bit form above or a two-entry 1-bit mask; the source rectangle must still be the whole bitmap at the origin, but the destination may stretch it ([`blit_dib_rop`]). Every other raster op and DIB form bails |
 //! | `META_EXTTEXTOUT` | `ETO_CLIPPED` only, with the per-character `Dx` advance array present and an all-ASCII string ([`paint_ext_text`]). The record's own advances place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
 //! | `META_CREATEFONTINDIRECT` | the `LOGFONT`'s height/escapement/orientation/weight/italic/underline/face, resolved to real face bytes through [`WmfFaces`]. Nothing is refused here -- a font may be created and never drawn with -- so every refusal lives at [`paint_ext_text`] |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
@@ -59,13 +60,14 @@
 //! |---|---|
 //! | `META_SETBKCOLOR` | consumed only by opaque text backgrounds and hatch-brush gaps: [`paint_ext_text`] refuses the one background mode that would use it, and this module paints no hatch brushes |
 //! | `META_SETBKMODE` / `META_SETTEXTALIGN` | `TRANSPARENT`(1)/`OPAQUE`(2) and the alignment word are **tracked**, not discarded -- but they change no pixel by themselves; both are checked at [`paint_ext_text`], which paints only `TRANSPARENT` + `TA_LEFT | TA_TOP` and bails on anything else |
+//! | `META_SETSTRETCHBLTMODE` | the mode enum is range-checked and then ignored: it selects GDI's *downsampling* rule, and this module's own nearest-neighbor sampling already **is** `COLORONCOLOR`(3), the mode every corpus file sets before its blits |
 //!
 //! **Explicitly out of scope, bails on sight**: `META_TEXTOUT` (the
 //! non-`EXT` form -- it carries no `Rectangle`, so the text cell
 //! [`paint_ext_text`] derives its baseline from would have to be guessed
-//! from font metrics), every raster/DIB record other than the one
-//! `META_DIBBITBLT` form above
-//! (`META_STRETCHDIB`/`META_DIBSTRETCHBLT`/`META_BITBLT`/
+//! from font metrics), every raster/DIB record other than the
+//! `META_DIBBITBLT`/`META_DIBSTRETCHBLT` forms above
+//! (`META_STRETCHDIB`/`META_BITBLT`/
 //! `META_STRETCHBLT`/`META_SETDIBTODEV`/`META_DIBCREATEPATTERNBRUSH`),
 //! every clip-region record
 //! (`META_SELECTCLIPREGION`/`META_INTERSECTCLIPRECT`/
@@ -76,9 +78,9 @@
 //! `VIEWPORTEXT`), and any WMF opcode this module does not name above at
 //! all. `docs/decisions/media-intake-005-wmf-vector-decode.md`'s own
 //! corpus survey found real fixtures whose record streams are dominated by
-//! several of these (`META_DIBSTRETCHBLT` + `META_EXTTEXTOUT` "OLE package
-//! icon" previews; `META_EXTTEXTOUT`-only text renders) -- those still
-//! correctly bail.
+//! several of these; the `META_DIBSTRETCHBLT` + `META_EXTTEXTOUT` "OLE
+//! package icon" previews it names now decode (see that record's own row
+//! above), while `META_EXTTEXTOUT`-only text renders still correctly bail.
 //!
 //! # There is no "omitted ink" latitude, and there used to be
 //!
@@ -101,11 +103,13 @@
 //! strictest available reading, and it is what the evidence supports --
 //! censused across every `.wmf` in `Test_Examples`, the gate's latitude
 //! is not load-bearing for a single file. All 34 `META_DIBBITBLT` records
-//! are the one form [`read_dib`] blits, and every `META_EXTTEXTOUT` that
+//! are a form [`read_dib`] blits, and every `META_EXTTEXTOUT` that
 //! occurs in a file this module otherwise decodes is one
 //! [`paint_ext_text`] paints; the records that would still be skipped all
-//! sit in files that bail on an unrelated record (`META_DIBSTRETCHBLT`)
-//! anyway. Simulated record-by-record before the change -- the same 37 of
+//! sat, when that was written, in files that bailed on
+//! `META_DIBSTRETCHBLT` -- which this module now paints too, so those
+//! files decode outright rather than by latitude. Simulated
+//! record-by-record before the change -- the same 37 of
 //! 70 corpus metafiles decode either way, none gained, none lost -- and
 //! confirmed after it by re-rendering the whole 262-fixture
 //! ground-truth corpus: exactly two slides' pixels moved
@@ -258,6 +262,22 @@ const ROP_PATCOPY: u32 = 0x00F0_0021;
 /// guessed one.
 const ROP_SRCCOPY: u32 = 0x00CC_0020;
 
+/// The other two source-bearing raster operations
+/// [`META_DIBSTRETCHBLT`](decode_wmf) recognizes: `SRCAND` (`D & S`) and
+/// `SRCPAINT` (`D | S`).
+///
+/// These are not a generality: they are one specific, ubiquitous GDI
+/// idiom -- the *AND-mask / OR-image* pair every Windows icon blit is
+/// made of. A 1-bit mask is `AND`ed first (zero bits punch the glyph's
+/// own footprint to black), then the 24-bit color bitmap is `OR`ed over
+/// the hole. Every `META_DIBSTRETCHBLT` in `lo_sd_activex_picture`'s 17
+/// ActiveX previews is one half of exactly that pair or a plain
+/// `SRCCOPY`; no other op is accepted, and in particular no op *without*
+/// a source operand is (see [`ROP_SRCCOPY`] for why the presence of a
+/// source is what keeps the destination rectangle at a known offset).
+const ROP_SRCAND: u32 = 0x0088_00C6;
+const ROP_SRCPAINT: u32 = 0x00EE_0086;
+
 /// `META_SETBKMODE` values GDI defines: `TRANSPARENT` and `OPAQUE`.
 const BKMODE_TRANSPARENT: u16 = 1;
 const BKMODE_OPAQUE: u16 = 2;
@@ -283,13 +303,27 @@ const TA_DEFAULT: u16 = 0;
 /// blit whatever bytes happened to sit there.
 const BITMAPINFOHEADER_SIZE: u32 = 40;
 
-/// The only `BITMAPINFOHEADER.biBitCount` this module blits: 24-bit
-/// `BGR`, three bytes per pixel with no color table. Every paletted depth
-/// (1/4/8) and both 16- and 32-bit forms bail: none occurs anywhere in
-/// `Test_Examples` (all 34 `META_DIBBITBLT` records across the whole
-/// corpus are this one shape), and each needs its own color-table or
-/// channel-mask handling that would otherwise be guessed at.
+/// The two `BITMAPINFOHEADER.biBitCount` values this module blits.
+///
+/// `DIB_BITCOUNT_24` is 24-bit `BGR`, three bytes per pixel with no color
+/// table -- every `META_DIBBITBLT` in the corpus, and the color half of
+/// every icon blit.
+///
+/// `DIB_BITCOUNT_1` is a two-entry paletted bitmap, one bit per pixel,
+/// most-significant bit leftmost. It exists here for exactly one reason:
+/// it is the *AND-mask* half of the icon idiom described at
+/// [`ROP_SRCAND`], and refusing it declined all 16 of
+/// `lo_sd_activex_picture`'s icon-bearing previews outright. Its color
+/// table is two `RGBQUAD`s read from the file, never assumed to be
+/// black/white -- a mask whose palette is inverted relative to the usual
+/// convention must still `AND` with the colors it actually declares.
+///
+/// 4- and 8-bit paletted forms and both 16- and 32-bit forms still bail:
+/// none occurs anywhere in `Test_Examples`, and each needs its own
+/// color-table sizing or channel-mask handling that would otherwise be
+/// guessed at.
 const DIB_BITCOUNT_24: u16 = 24;
+const DIB_BITCOUNT_1: u16 = 1;
 
 /// `BITMAPINFOHEADER.biCompression`: `BI_RGB`, uncompressed. `BI_RLE8`/
 /// `BI_RLE4`/`BI_BITFIELDS`/`BI_JPEG`/`BI_PNG` all bail.
@@ -742,18 +776,21 @@ struct Dib {
 }
 
 /// Reads the `DeviceIndependentBitmap` that follows a `META_DIBBITBLT`'s
-/// fixed fields (MS-WMF 2.2.2.9), for **exactly one** variant: a
-/// `BITMAPINFOHEADER` describing an uncompressed, bottom-up, 24-bit
-/// `BI_RGB` image with no color table.
+/// or `META_DIBSTRETCHBLT`'s fixed fields (MS-WMF 2.2.2.9), for **exactly
+/// two** variants, both an uncompressed, bottom-up `BITMAPINFOHEADER`:
+/// 24-bit `BI_RGB` with no color table, and 1-bit `BI_RGB` with a
+/// two-entry one.
 ///
-/// That is not a convenient subset -- it is every `META_DIBBITBLT` in
-/// `Test_Examples`, all 34 of them, censused independently of this
-/// module's own opcode table. Every other header size, bit depth,
+/// That is not a convenient subset -- it is every DIB-bearing record in
+/// `Test_Examples`, censused independently of this module's own opcode
+/// table: all 34 `META_DIBBITBLT` records are the 24-bit form, and every
+/// `META_DIBSTRETCHBLT` is either that or the 1-bit AND-mask half of the
+/// icon idiom at [`ROP_SRCAND`]. Every other header size, bit depth,
 /// compression, plane count and a top-down (`Height < 0`) orientation
 /// returns `None`, which declines the whole file: each of those needs a
-/// color table, a channel-mask set, an RLE decoder or a row-order flip
-/// this module would otherwise have to guess at, and a misread DIB blits
-/// confidently wrong *pixels* rather than failing visibly.
+/// wider color table, a channel-mask set, an RLE decoder or a row-order
+/// flip this module would otherwise have to guess at, and a misread DIB
+/// blits confidently wrong *pixels* rather than failing visibly.
 /// `dib_declines_every_variant_the_corpus_does_not_contain` pins the
 /// refusals so a future reader cannot mistake "unimplemented" for
 /// "unreachable".
@@ -772,19 +809,48 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
     let _colors_important = cur.u32_le()?;
     if header_size != BITMAPINFOHEADER_SIZE
         || planes != 1
-        || bit_count != DIB_BITCOUNT_24
         || compression != DIB_BI_RGB
-        || colors_used != 0
         || width <= 0
         || height <= 0
     {
         return None;
     }
+    // The color table's own entry count, and with it the offset of the
+    // pixel data. `biClrUsed == 0` means "the full 2^biBitCount table"
+    // (the DIB format's own rule); any other value must be exactly that
+    // full count, because a short table would leave an index in the
+    // pixel data with no color to resolve to and this module has no
+    // corpus evidence for what GDI substitutes there.
+    let palette_entries = match bit_count {
+        DIB_BITCOUNT_24 => {
+            if colors_used != 0 {
+                return None;
+            }
+            0usize
+        }
+        DIB_BITCOUNT_1 => {
+            if colors_used != 0 && colors_used != 2 {
+                return None;
+            }
+            2usize
+        }
+        _ => return None,
+    };
+    // Each `RGBQUAD` is blue, green, red, reserved -- the same channel
+    // order as the 24bpp pixel data below, plus one padding byte.
+    let mut palette = [[0u8; 3]; 2];
+    for slot in palette.iter_mut().take(palette_entries) {
+        let entry = cur.take(4)?;
+        *slot = [entry[2], entry[1], entry[0]];
+    }
     let width = width as u32;
     let height = height as u32;
     // Each row is padded up to a 4-byte boundary -- the DIB format's own
     // rule, and the reason the row cost cannot be `width * 3`.
-    let row_bytes = usize::try_from(width).ok()?.checked_mul(3)?;
+    let row_bytes = match bit_count {
+        DIB_BITCOUNT_1 => usize::try_from(width).ok()?.checked_add(7)? / 8,
+        _ => usize::try_from(width).ok()?.checked_mul(3)?,
+    };
     let stride = row_bytes.checked_add(3)? & !3usize;
     // MEDIA-REQ-4(e): the declared image's own byte cost is checked
     // against the bytes that actually follow, before any allocation, so
@@ -806,10 +872,17 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
         let src_row = &pixels[(height as usize - 1 - y) * stride..][..row_bytes];
         let dst_row = &mut rgba[y * width as usize * 4..][..width as usize * 4];
         for x in 0..width as usize {
-            // BI_RGB 24bpp stores blue, green, red -- in that order.
-            dst_row[x * 4] = src_row[x * 3 + 2];
-            dst_row[x * 4 + 1] = src_row[x * 3 + 1];
-            dst_row[x * 4 + 2] = src_row[x * 3];
+            let c = if bit_count == DIB_BITCOUNT_1 {
+                // One bit per pixel, most-significant bit leftmost --
+                // the DIB format's own packing order.
+                palette[usize::from((src_row[x / 8] >> (7 - (x % 8))) & 1)]
+            } else {
+                // BI_RGB 24bpp stores blue, green, red -- in that order.
+                [src_row[x * 3 + 2], src_row[x * 3 + 1], src_row[x * 3]]
+            };
+            dst_row[x * 4] = c[0];
+            dst_row[x * 4 + 1] = c[1];
+            dst_row[x * 4 + 2] = c[2];
             dst_row[x * 4 + 3] = 255;
         }
     }
@@ -861,6 +934,108 @@ fn blit_dib(pm: &mut Pixmap, dib: &Dib, dest: Rect) -> Option<()> {
     pb.push_rect(dest);
     let path = pb.finish()?;
     pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(())
+}
+
+/// The half-open device-pixel span a non-antialiased rect fill covers
+/// along one axis: a pixel is in it exactly when its own centre
+/// (`index + 0.5`) lies in `[lo, hi)`.
+///
+/// Shared by [`blit_dib_rop`] so a ternary-op blit lands on precisely the
+/// pixels a `tiny-skia` `fill_path` of the same rectangle would have
+/// covered with `anti_alias` off -- the two paths must agree, because
+/// `META_DIBSTRETCHBLT`'s `SRCCOPY` form goes through this one and the
+/// `META_PATBLT` fills it composites against go through the other.
+fn device_span(lo: f32, hi: f32, limit: u32) -> (usize, usize) {
+    let start = f64::from(lo - 0.5).ceil().max(0.0).min(f64::from(limit)) as usize;
+    let end = f64::from(hi - 0.5).ceil().max(0.0).min(f64::from(limit)) as usize;
+    (start, end.max(start))
+}
+
+/// [`blit_dib`]'s ternary-raster-op sibling: samples `dib` over `dest`
+/// nearest-neighbor exactly as that function does, but combines each
+/// source pixel with the destination's own bytes under `rop` instead of
+/// replacing them.
+///
+/// **Nearest-neighbor is the measured choice, not the lazy one, and a
+/// smoothing filter here has already been tried and rejected.** These
+/// icons are small DIBs magnified several times (57x57 into 173x112 in
+/// `lo_sd_activex_picture`), which is exactly the case where a
+/// magnifying filter usually wins, and up close `Nearest` really does
+/// look blockier than PowerPoint's own edges. It still measured *worse*
+/// on that fixture: whole-slide differing pixels went 3.09% -> 3.74%
+/// under Bicubic and -> 3.43% under Bilinear, spread across nearly every
+/// control rather than concentrated in one outlier. The reason is that
+/// the source here is a baked *preview* bitmap, while PowerPoint is not
+/// resampling that bitmap at all -- it renders the live ActiveX control
+/// from its own independently-sourced image. Smoothing a source the
+/// target was never derived from just redistributes the error. Anyone
+/// re-attempting this needs a fresh measurement against PowerPoint, not
+/// an appeal to how it looks.
+///
+/// This exists because `tiny-skia` has no bitwise blend mode, and one is
+/// genuinely needed: the AND-mask/OR-image icon idiom at [`ROP_SRCAND`]
+/// is *only* correct as a pair, and painting either half alone paints a
+/// black square where the icon should be. Writing the loop by hand also
+/// keeps the result a pure function of the source bytes, the destination
+/// bytes and the rectangle -- no filter kernel, no blend approximation.
+///
+/// **`SRCAND`/`SRCPAINT` touch only fully opaque destination pixels.**
+/// GDI's own playback surface has no alpha at all; this module's canvas
+/// uses alpha 0 to mean "no record has painted here yet", which is a
+/// distinction GDI cannot express and therefore gives no answer for. On
+/// a transparent pixel the op is skipped rather than guessed, which
+/// leaves the canvas exactly as unpainted as it already was -- and
+/// crucially keeps `tiny-skia`'s premultiplication invariant
+/// (`channel <= alpha`) intact, which a bare `D | S` on a zero-alpha
+/// pixel would break. Where alpha is 255 premultiplied and straight
+/// bytes coincide, so the op runs on the file's own color values with no
+/// conversion. Every corpus blit lands inside a `META_PATBLT`-filled
+/// button face, so nothing is lost in practice; a preview that blitted
+/// onto bare canvas would simply show the icon's opaque `SRCCOPY` half
+/// and not its mask.
+fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> {
+    if dib.width == 0 || dib.height == 0 {
+        return None;
+    }
+    let dest_w = f64::from(dest.width());
+    let dest_h = f64::from(dest.height());
+    if !(dest_w > 0.0 && dest_h > 0.0) {
+        return None;
+    }
+    let canvas_w = pm.width() as usize;
+    let (x0, x1) = device_span(dest.left(), dest.right(), pm.width());
+    let (y0, y1) = device_span(dest.top(), dest.bottom(), pm.height());
+    let (src_w, src_h) = (dib.width as usize, dib.height as usize);
+    let data = pm.data_mut();
+    for py in y0..y1 {
+        // Nearest-neighbor: the source texel whose own cell contains
+        // this device pixel's centre, clamped so a rectangle rounded
+        // outward by half a pixel cannot index past the last row.
+        let v = (py as f64 + 0.5 - f64::from(dest.top())) * dib.height as f64 / dest_h;
+        let sy = (v.max(0.0) as usize).min(src_h - 1);
+        for px in x0..x1 {
+            let u = (px as f64 + 0.5 - f64::from(dest.left())) * dib.width as f64 / dest_w;
+            let sx = (u.max(0.0) as usize).min(src_w - 1);
+            let s = (sy * src_w + sx) * 4;
+            let d = (py * canvas_w + px) * 4;
+            let src = &dib.rgba[s..s + 4];
+            if rop == ROP_SRCCOPY {
+                data[d] = src[0];
+                data[d + 1] = src[1];
+                data[d + 2] = src[2];
+                data[d + 3] = 255;
+            } else if data[d + 3] == 255 {
+                for c in 0..3 {
+                    data[d + c] = if rop == ROP_SRCAND {
+                        data[d + c] & src[c]
+                    } else {
+                        data[d + c] | src[c]
+                    };
+                }
+            }
+        }
+    }
     Some(())
 }
 
@@ -1623,6 +1798,83 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     y_dest + height,
                 )?;
                 blit_dib(pm, &dib, rect)?;
+            }
+            0x0107 => {
+                // META_SETSTRETCHBLTMODE. Parsed and validated, paints
+                // nothing by itself: the mode picks GDI's *downsampling
+                // rule* when a blit shrinks its source
+                // (`BLACKONWHITE`(1)/`WHITEONBLACK`(2) `AND`/`OR` the
+                // dropped rows together, `COLORONCOLOR`(3) simply
+                // deletes them, `HALFTONE`(4) averages). This module
+                // samples nearest-neighbor throughout, which *is*
+                // `COLORONCOLOR` -- the mode set before every corpus
+                // blit -- so honoring the value would change no pixel in
+                // any file it can decode. An out-of-range value still
+                // bails, so "ignored" can never quietly become
+                // "misread".
+                let mode = WmfCursor::new(params).u16_le()?;
+                if !(1..=4).contains(&mode) {
+                    return None;
+                }
+            }
+            0x0B41 => {
+                // META_DIBSTRETCHBLT -- MS-WMF 2.3.1.3. Same shape as
+                // META_DIBBITBLT above with one extra pair of fields:
+                // RasterOperation (u32), SrcHeight, SrcWidth, YSrc,
+                // XSrc, DestHeight, DestWidth, YDest, XDest, then the
+                // DeviceIndependentBitmap. The source-operand
+                // requirement is exactly ROP_SRCCOPY's own (a
+                // source-less op carries a Reserved word instead, which
+                // would shift every field after it), so the three ops
+                // accepted here are all source-bearing.
+                //
+                // The source rectangle must still be the whole bitmap at
+                // the origin, for the same unanswered question
+                // META_DIBBITBLT declines on: a bottom-up DIB's YSrc
+                // counts from a corner this module has no corpus
+                // evidence to identify. The DESTINATION, unlike
+                // META_DIBBITBLT's, is free to differ from the source's
+                // own size -- that is the entire point of the record,
+                // and three of `lo_sd_activex_picture`'s previews really
+                // do stretch a 57x57 icon (to 41x57, 173x112, 112x112).
+                if !dc.has_window {
+                    return None;
+                }
+                let mut pc = WmfCursor::new(params);
+                let rop = pc.u32_le()?;
+                if rop != ROP_SRCCOPY && rop != ROP_SRCAND && rop != ROP_SRCPAINT {
+                    return None;
+                }
+                let src_height = i32::from(pc.i16_le()?);
+                let src_width = i32::from(pc.i16_le()?);
+                let y_src = pc.i16_le()?;
+                let x_src = pc.i16_le()?;
+                let dest_height = i32::from(pc.i16_le()?);
+                let dest_width = i32::from(pc.i16_le()?);
+                let y_dest = i32::from(pc.i16_le()?);
+                let x_dest = i32::from(pc.i16_le()?);
+                let dib = read_dib(params.get(pc.pos..)?)?;
+                if (x_src, y_src) != (0, 0)
+                    || src_width <= 0
+                    || src_height <= 0
+                    || src_width as u32 != dib.width
+                    || src_height as u32 != dib.height
+                    || dest_width <= 0
+                    || dest_height <= 0
+                {
+                    return None;
+                }
+                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let rect = box_rect(
+                    &dc,
+                    canvas_w,
+                    canvas_h,
+                    x_dest,
+                    y_dest,
+                    x_dest + dest_width,
+                    y_dest + dest_height,
+                )?;
+                blit_dib_rop(pm, &dib, rect, rop)?;
             }
             0x012D => {
                 // META_SELECTOBJECT
@@ -2559,6 +2811,297 @@ mod tests {
         );
     }
 
+    /// `META_DIBSTRETCHBLT` params (MS-WMF 2.3.1.3): RasterOperation
+    /// (u32), SrcHeight, SrcWidth, YSrc, XSrc, DestHeight, DestWidth,
+    /// YDest, XDest, then the `DeviceIndependentBitmap`.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_dibstretchblt(
+        rop: u32,
+        src_h: i16,
+        src_w: i16,
+        y_src: i16,
+        x_src: i16,
+        dest_h: i16,
+        dest_w: i16,
+        y_dest: i16,
+        x_dest: i16,
+        dib: &[u8],
+    ) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&rop.to_le_bytes());
+        for n in [src_h, src_w, y_src, x_src, dest_h, dest_w, y_dest, x_dest] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(dib);
+        v
+    }
+
+    /// A 1-bit `BI_RGB` DIB with an explicit two-entry color table.
+    /// `set` names the palette color a 1 bit resolves to and `clear` the
+    /// one a 0 bit does; `ones` is the set of `(x, y)` pixels, in
+    /// top-down image coordinates, whose bit is 1.
+    fn pack_dib_1bpp(w: i32, h: i32, clear: [u8; 3], set: [u8; 3], ones: &[(i32, i32)]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        v.extend_from_slice(&DIB_BITCOUNT_1.to_le_bytes());
+        v.extend_from_slice(&DIB_BI_RGB.to_le_bytes());
+        for _ in 0..5 {
+            v.extend_from_slice(&0u32.to_le_bytes()); // sizeImage, ppm x2, clrUsed, clrImportant
+        }
+        for c in [clear, set] {
+            v.extend_from_slice(&[c[2], c[1], c[0], 0]); // RGBQUAD: B, G, R, reserved
+        }
+        let width = w.unsigned_abs() as usize;
+        let height = h.unsigned_abs() as usize;
+        let stride = ((width + 7) / 8 + 3) & !3usize;
+        for row in 0..height {
+            // Bottom-up: file row 0 is the image's own LAST row.
+            let img_y = (height - 1 - row) as i32;
+            let mut bytes = vec![0u8; stride];
+            for x in 0..width {
+                if ones.contains(&(x as i32, img_y)) {
+                    bytes[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            v.extend_from_slice(&bytes);
+        }
+        v
+    }
+
+    #[test]
+    fn the_and_mask_or_image_icon_pair_paints_the_icon_and_leaves_the_face_alone() {
+        // The whole reason `META_DIBSTRETCHBLT` exists in this module.
+        // `lo_sd_activex_picture`'s 16 icon-bearing ActiveX previews each
+        // blit an icon twice: a 1-bit mask under SRCAND, then a 24-bit
+        // color bitmap under SRCPAINT. Neither half is meaningful alone,
+        // and this test is built so that a decoder that painted only one
+        // of them fails.
+        //
+        // 4x4 mask, all bits 0 (black) except the top-left pixel, whose
+        // bit is 1 (white). ANDing that over a (0xF0,0xF0,0xF0) button
+        // face clears every pixel to black EXCEPT the top-left, which
+        // keeps the face. Then a color bitmap that is pure red
+        // everywhere except a BLUE top-left is ORed over it.
+        //
+        // The two probes below are each independently discriminating,
+        // which is the point of these particular colors:
+        //   * top-left  -> 0xF0F0F0 | 0x0000FF = (240,240,255): the face
+        //     survived the mask and the color was ORed, not copied, over
+        //     it. A SRCCOPY would have left pure blue.
+        //   * any other -> 0x000000 | 0xFF0000 = (255,0,0): a pixel the
+        //     mask cleared shows the color bitmap with no trace of the
+        //     face. Skip the AND half and this reads (255,240,240).
+        let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0)]);
+        let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 255]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [0xF0, 0xF0, 0xF0], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0107, &(3u16).to_le_bytes()), // SETSTRETCHBLTMODE COLORONCOLOR
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCAND, 4, 4, 0, 0, 40, 40, 20, 20, &mask),
+            ),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCPAINT, 4, 4, 0, 0, 40, 40, 20, 20, &color),
+            ),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 1), &NoFaces).expect("the icon pair must decode");
+        let s = f64::from(img.width) / 100.0;
+        let at = |lx: f64, ly: f64| px(&img, (lx * s) as u32, (ly * s) as u32);
+        // The destination is 40x40 logical units for a 4x4 source, so
+        // each source texel covers a 10x10 block: (25,25) is the
+        // top-left texel and (35,35) the one diagonally next to it.
+        let top_left = at(25.0, 25.0);
+        assert_eq!(
+            [top_left[0], top_left[1], top_left[2]],
+            [0xF0, 0xF0, 0xFF],
+            "the masked-through pixel must be the surviving face ORed \
+             with blue, not replaced by it: {top_left:?}"
+        );
+        let icon = at(35.0, 35.0);
+        assert_eq!(
+            [icon[0], icon[1], icon[2]],
+            [255, 0, 0],
+            "a pixel the mask cleared must show the color bitmap alone, \
+             with no trace of the 0xF0 face: {icon:?}"
+        );
+        let face = at(10.0, 10.0);
+        assert_eq!(
+            [face[0], face[1], face[2]],
+            [0xF0, 0xF0, 0xF0],
+            "outside the blit rectangle the button face must be untouched: {face:?}"
+        );
+    }
+
+    #[test]
+    fn a_stretch_blit_really_stretches_rather_than_blitting_one_to_one() {
+        // `META_DIBSTRETCHBLT`'s reason for existing, and the one thing
+        // `META_DIBBITBLT` refuses: three of `lo_sd_activex_picture`'s
+        // previews scale a 57x57 icon to 41x57, 173x112 and 112x112.
+        // A 2x2 source blown up to 80x80 logical units puts each source
+        // texel in its own quadrant, so a decoder that ignored
+        // DestWidth/DestHeight and blitted 2x2 device pixels would leave
+        // three of the four probes unpainted.
+        let dib = pack_dib(2, 2, DIB_BITCOUNT_24, DIB_BI_RGB, [10, 200, 10], [0, 0, 255]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 0, 0, 80, 80, 10, 10, &dib),
+            ),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 0), &NoFaces).expect("a stretched SRCCOPY must decode");
+        let s = f64::from(img.width) / 100.0;
+        let at = |lx: f64, ly: f64| px(&img, (lx * s) as u32, (ly * s) as u32);
+        // `pack_dib` puts `corner` at the image's own TOP-left, so the
+        // top-left quadrant is blue and the other three are green.
+        for (lx, ly, want, why) in [
+            (30.0, 30.0, [0, 0, 255], "top-left quadrant"),
+            (70.0, 30.0, [10, 200, 10], "top-right quadrant"),
+            (30.0, 70.0, [10, 200, 10], "bottom-left quadrant"),
+            (70.0, 70.0, [10, 200, 10], "bottom-right quadrant"),
+        ] {
+            let got = at(lx, ly);
+            assert_eq!([got[0], got[1], got[2]], want, "{why}: {got:?}");
+        }
+        // Outside the 80x80 destination nothing was touched, which is
+        // also what proves the stretch stopped where it was told to.
+        assert_eq!(
+            px(&img, 0, 0)[3],
+            0,
+            "outside the destination rectangle must stay unpainted"
+        );
+    }
+
+    #[test]
+    fn stretch_blit_declines_the_forms_it_has_no_evidence_for() {
+        let dib = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [1, 2, 3], [4, 5, 6]);
+        let one_blit = |blit: Vec<u8>, extra: Option<Vec<u8>>| {
+            let mut recs = vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+            ];
+            if let Some(e) = extra {
+                recs.push(e);
+            }
+            recs.push(record(0x0B41, &blit));
+            recs.push(record(0x0000, &[]));
+            decode_wmf(&wrap(&recs, 0), &NoFaces)
+        };
+        assert!(
+            one_blit(
+                pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 40, 40, 10, 10, &dib),
+                None
+            )
+            .is_some(),
+            "the supported form must decode, or the refusals below prove nothing"
+        );
+        // A raster op with no source operand carries a Reserved word the
+        // fixed fields above would then be read through -- every field
+        // after it would come from the wrong offset.
+        assert!(
+            one_blit(
+                pack_dibstretchblt(0x0000_0042, 4, 4, 0, 0, 40, 40, 10, 10, &dib), // BLACKNESS
+                None
+            )
+            .is_none(),
+            "a source-less raster op must decline rather than misread the destination"
+        );
+        // PATINVERT: a source-bearing op this module has no way to
+        // reproduce (XOR against the current brush).
+        assert!(
+            one_blit(
+                pack_dibstretchblt(0x005A_0049, 4, 4, 0, 0, 40, 40, 10, 10, &dib),
+                None
+            )
+            .is_none(),
+            "an unrecognized ternary raster op must decline rather than blit as a copy"
+        );
+        // A partial source rectangle: the same unanswered question
+        // `META_DIBBITBLT` declines on -- which corner does `YSrc` count
+        // from in a bottom-up DIB?
+        assert!(
+            one_blit(
+                pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 1, 1, 40, 40, 10, 10, &dib),
+                None
+            )
+            .is_none(),
+            "a partial-source stretch blit must decline rather than guess the source origin"
+        );
+        // A degenerate destination.
+        assert!(
+            one_blit(
+                pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 0, 40, 10, 10, &dib),
+                None
+            )
+            .is_none(),
+            "a zero-height destination must decline"
+        );
+        // `META_SETSTRETCHBLTMODE` is ignored, but only after its value
+        // is checked: an out-of-range mode still declines, so "ignored"
+        // can never quietly become "misread".
+        assert!(
+            one_blit(
+                pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 40, 40, 10, 10, &dib),
+                Some(record(0x0107, &(4u16).to_le_bytes()))
+            )
+            .is_some(),
+            "HALFTONE(4) is a real GDI stretch mode and must not decline"
+        );
+        assert!(
+            one_blit(
+                pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 40, 40, 10, 10, &dib),
+                Some(record(0x0107, &(9u16).to_le_bytes()))
+            )
+            .is_none(),
+            "an out-of-range stretch mode must decline rather than be silently ignored"
+        );
+    }
+
+    #[test]
+    fn a_one_bit_dib_reads_its_own_color_table_rather_than_assuming_black_and_white() {
+        // The mask palette is read from the file, not assumed. Here it
+        // is deliberately *not* black/white and deliberately inverted
+        // relative to the usual convention (bit 0 -> a bright color,
+        // bit 1 -> a dark one), so a decoder that hard-coded either the
+        // colors or the polarity paints the wrong pixels.
+        let dib = pack_dib_1bpp(2, 2, [200, 100, 50], [7, 8, 9], &[(0, 0)]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 0, 0, 80, 80, 10, 10, &dib),
+            ),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 0), &NoFaces).expect("a 1bpp SRCCOPY must decode");
+        let s = f64::from(img.width) / 100.0;
+        let at = |lx: f64, ly: f64| px(&img, (lx * s) as u32, (ly * s) as u32);
+        let set = at(30.0, 30.0);
+        assert_eq!(
+            [set[0], set[1], set[2]],
+            [7, 8, 9],
+            "the 1 bit must resolve to the SECOND color-table entry: {set:?}"
+        );
+        let clear = at(70.0, 70.0);
+        assert_eq!(
+            [clear[0], clear[1], clear[2]],
+            [200, 100, 50],
+            "the 0 bit must resolve to the FIRST color-table entry: {clear:?}"
+        );
+    }
+
     #[test]
     fn a_control_preview_paints_its_label() {
         // The label, painted -- not skipped. `AhemFaces` hands back a
@@ -2860,6 +3403,96 @@ mod tests {
             }
             // Truncation is the other classic: a record whose declared
             // size runs past the buffer.
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            // Must return, either way -- the assertion is simply that
+            // this call does not unwind.
+            let _ = decode_wmf(&m, &AhemFaces);
+        }
+    }
+
+    /// The real `lo_sd_activex_picture` preview shape: a filled button
+    /// face, then the AND-mask/OR-image icon pair, then a stretched
+    /// `SRCCOPY` -- every field the `META_DIBSTRETCHBLT` and
+    /// `META_SETSTRETCHBLTMODE` arms read.
+    ///
+    /// The window is deliberately a thin `200x12` rather than the square
+    /// `100x100` the other tests use. [`canvas_dims`] scales the long
+    /// side to [`MAX_CANVAS_SIDE`], so a square window costs a 512x512
+    /// pixmap allocated, cleared and blitted on *every* mutation that
+    /// still decodes -- which in an unoptimized test build dominates the
+    /// run and buys nothing, since what this fuzz exercises is the
+    /// parsing and bounds-checking branches, not rasterizer throughput.
+    /// The thin window keeps every one of those branches reachable at
+    /// ~1/16th the pixel cost.
+    fn build_stretch_blit_wmf() -> Vec<u8> {
+        let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0), (3, 3)]);
+        let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 255]);
+        let recs = vec![
+            record(0x0103, &(8u16).to_le_bytes()),
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(12, 200)), // (Y, X)
+            record(0x001E, &[]),
+            record(0x02FC, &pack_brush(0, [0xF0, 0xF0, 0xF0], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 12, 200, 0, 0)),
+            record(0x0107, &(3u16).to_le_bytes()),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCAND, 4, 4, 0, 0, 8, 8, 2, 4, &mask),
+            ),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCPAINT, 4, 4, 0, 0, 8, 8, 2, 4, &color),
+            ),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 6, 20, 3, 40, &color),
+            ),
+            record(0x0107, &(1u16).to_le_bytes()),
+            record(0x0127, &(-1i16).to_le_bytes()),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    #[test]
+    fn no_mutation_of_a_stretch_blit_preview_can_panic_the_decoder() {
+        // `no_mutation_of_a_control_preview_can_panic_the_decoder` above
+        // seeds from `build_control_preview_wmf`, which contains no
+        // `META_DIBSTRETCHBLT` at all -- so it never reaches the arm
+        // added for `lo_sd_activex_picture`, nor `read_dib`'s color
+        // table, nor `blit_dib_rop`'s index arithmetic. This is the same
+        // fuzz over a seed that does.
+        //
+        // What it is actually protecting: the stretch arm reads nine
+        // fixed fields and then a DIB whose own declared width, height,
+        // bit depth and `biClrUsed` all steer later indexing, and
+        // `blit_dib_rop` then walks a destination rectangle derived from
+        // file-supplied coordinates while sampling a source position
+        // derived from file-supplied dimensions. Corrupting those bytes
+        // is exactly how a real hostile preview would try to walk this
+        // out of bounds. Malformed input must degrade to "paint
+        // nothing", never to a panic.
+        //
+        // Deterministic (fixed xorshift, no `rand` dependency) so a
+        // failure is reproducible rather than a flake.
+        let base = build_stretch_blit_wmf();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let mut m = base.clone();
+            for _ in 0..(1 + next() as usize % 8) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
             if next() % 3 == 0 {
                 let keep = next() as usize % m.len();
                 m.truncate(keep);
