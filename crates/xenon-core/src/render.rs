@@ -8761,14 +8761,22 @@ fn wrap_single_run_paragraph(
     let (bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, upem) =
         resolve_run_font(run, run_styles)?;
 
-    let unwrapped_width_emu = measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem);
+    // A super/subscripted run is shaped, measured and painted at
+    // `crate::text::SUPER_SUB_SIZE_PCT1000` of its authored size (that
+    // constant's own doc comment has the PowerPoint measurement). All
+    // three must use the same size: measuring at the authored size
+    // would wrap on widths nothing ever draws at.
+    let (shaping_sz_centipt, baseline_shift_pct1000) =
+        crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+    let unwrapped_width_emu =
+        measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem);
     if unwrapped_width_emu <= wrap_width_emu {
         return None;
     }
 
     let segmentation = segment_text(&run.text, None);
     let tokens = measure_segmentation(&run.text, &segmentation, |s| {
-        measure_substring_emu(s, run.sz_centipt, font_bytes, upem)
+        measure_substring_emu(s, shaping_sz_centipt, font_bytes, upem)
     });
     if tokens.is_empty() {
         return None;
@@ -8784,12 +8792,13 @@ fn wrap_single_run_paragraph(
         for token_range in visual_line_token_runs(&tokens, line) {
             let start = tokens[token_range.start].range.start;
             let end = tokens[token_range.end - 1].range.end;
-            let glyphs_emu = reshape_glyphs(&run.text[start..end], run.sz_centipt, font_bytes)?;
+            let glyphs_emu =
+                reshape_glyphs(&run.text[start..end], shaping_sz_centipt, font_bytes)?;
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
                     line_index: 0, // overwritten by build_glyph_runs
-                    sz_centipt: run.sz_centipt,
+                    sz_centipt: shaping_sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
                     bold,
                     italic,
@@ -8953,8 +8962,10 @@ fn wrap_multi_run_paragraph(
     let unwrapped_width_emu: i64 = runs
         .iter()
         .zip(&resolved)
-        .map(|(run, &(_, _, _, _, _, font_bytes, upem))| {
-            measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem)
+        .map(|(run, &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem))| {
+            let (shaping_sz_centipt, _) =
+                crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+            measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem)
         })
         .sum();
     if unwrapped_width_emu <= wrap_width_emu {
@@ -8992,13 +9003,15 @@ fn wrap_multi_run_paragraph(
                 let run = &runs[k];
                 let &(bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, _) =
                     &resolved[k];
+                let (shaping_sz_centipt, baseline_shift_pct1000) =
+                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
                 let glyphs_emu =
-                    reshape_glyphs(&para_text[start..end], run.sz_centipt, font_bytes)?;
+                    reshape_glyphs(&para_text[start..end], shaping_sz_centipt, font_bytes)?;
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
                         line_index: 0, // overwritten by build_glyph_runs
-                        sz_centipt: run.sz_centipt,
+                        sz_centipt: shaping_sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
                         bold,
                         italic,
@@ -9048,9 +9061,16 @@ fn measure_paragraph_tokens(
             let end = range.end.min(bounds.end);
             if start < end {
                 let run = &runs[k];
-                let &(_, _, _, _, _, font_bytes, upem) = &resolved[k];
+                let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem) = &resolved[k];
+                let (shaping_sz_centipt, _) =
+                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
                 total +=
-                    measure_substring_emu(&para_text[start..end], run.sz_centipt, font_bytes, upem);
+                    measure_substring_emu(
+                        &para_text[start..end],
+                        shaping_sz_centipt,
+                        font_bytes,
+                        upem,
+                    );
             }
         }
         total
@@ -9198,16 +9218,24 @@ fn text_run_to_glyph_run(
     // missing the next one added.
     let selected_is_the_shaping_font =
         std::ptr::eq(selected_font_bytes.as_ptr(), CARLITO_REGULAR.as_ptr());
-    let glyphs_emu = if selected_is_the_shaping_font {
+    // See `crate::text::SUPER_SUB_SIZE_PCT1000`. `run.glyphs_emu` was
+    // shaped upstream at the run's AUTHORED size, so a super/subscripted
+    // run must be re-shaped even when the selected face is the shaping
+    // font -- reusing it would paint 65%-sized outlines on full-size
+    // advances, leaving a gap the width of the shrink.
+    let (shaping_sz_centipt, baseline_shift_pct1000) =
+        crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+    let glyphs_emu = if selected_is_the_shaping_font && shaping_sz_centipt == run.sz_centipt {
         run.glyphs_emu
     } else {
-        reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
+        reshape_glyphs(&run.text, shaping_sz_centipt, selected_font_bytes)
+            .unwrap_or(run.glyphs_emu)
     };
     (
         run.shape_id,
         GlyphRunPaint {
             line_index: run.paragraph_index,
-            sz_centipt: run.sz_centipt,
+            sz_centipt: shaping_sz_centipt,
             color: resolved_color_to_rgba8(run.color),
             bold,
             italic,

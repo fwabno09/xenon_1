@@ -2752,6 +2752,88 @@ pub fn default_line_pitch_emu(sz_centipt: i32) -> i64 {
     round_emu(i128::from(sz_emu) * 6, 5)
 }
 
+/// PowerPoint's own **render-time** super/subscript glyph shrink, as a
+/// Pct1000 of the run's authored `sz`.
+///
+/// Measured, not inferred from the spec — and the measurement is what
+/// makes this legitimate, because ECMA's `a:rPr@baseline` genuinely
+/// carries no size-scale semantics. The decisive fixture is
+/// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+/// id=5864.pptx` slide1, whose "A 21<sup>st</sup> Century" paragraph
+/// authors its superscript run at **`sz="3400"`, byte-identical to the
+/// `sz="3400"` of the "A 21" run beside it**, differing only by
+/// `baseline="30000"`. The file therefore records no size reduction at
+/// all, yet PowerPoint's own COM PNG export renders that run visibly
+/// smaller than its neighbour: measured against the same export at
+/// 960x720, the `"st"` pair spans **22px** where this engine drew
+/// **32px** (0.688), and its `"t"` stands **17px** where this engine drew
+/// **26px** (0.654). A shrink that appears in PowerPoint's pixels but not
+/// in the file's bytes can only be applied at render time, which is
+/// exactly what this constant reproduces.
+///
+/// 65% is Office's own long-standing super/subscript ratio and sits
+/// inside the measurement's own error bar: at a 22px advance a single
+/// pixel is ~4.5%, so 0.688 and 0.654 bracket it rather than contradict
+/// it.
+///
+/// **The raise is deliberately NOT scaled with the glyphs.** The same
+/// export puts the superscript's own baseline 14px above the line's, and
+/// `baseline="30000"` of the *authored* 34pt em is 13.6px — so PowerPoint
+/// offsets by a fraction of the run's original size while drawing the
+/// glyphs at 65% of it. [`super_sub_adjust`] preserves that by
+/// compensating the percentage, so this stays a scale-only change.
+pub const SUPER_SUB_SIZE_PCT1000: i32 = 65_000;
+
+/// A super/subscripted run's own **shaping** size and its **compensated**
+/// baseline-shift percentage — the pair every glyph-emitting site needs
+/// to render `a:rPr@baseline` the way PowerPoint does.
+///
+/// Returns `(shaping_sz_centipt, shift_pct1000)`:
+///
+/// * `shaping_sz_centipt` is [`SUPER_SUB_SIZE_PCT1000`] of the authored
+///   size, and is what the run's glyphs must be **shaped, measured and
+///   painted** at — all three, together. Shaping alone would shrink the
+///   outlines while leaving full-size advances, opening a gap after the
+///   run; measuring alone would wrap on widths nothing draws at.
+///
+/// * `shift_pct1000` is the authored percentage re-expressed against that
+///   *smaller* em, so the absolute raise is unchanged. The consumer
+///   (`xenon_raster::render::paint_glyph_run`) computes the offset as
+///   `pct / 100_000 * ppem`, and `ppem` there now derives from the shrunk
+///   size — so handing it the authored 30000 would silently shrink the
+///   raise along with the glyphs. Computed from the two sizes' own ratio
+///   rather than from the constant, so integer rounding in the size
+///   cannot leak into the offset.
+///
+/// A run with no shift (`baseline_shift_pct1000 == 0`, overwhelmingly the
+/// common case) is returned **completely untouched** — same size, same
+/// zero — so this can be threaded through every glyph site without
+/// perturbing a single ordinary run's pixels.
+#[must_use]
+pub fn super_sub_adjust(sz_centipt: i32, baseline_shift_pct1000: i32) -> (i32, i32) {
+    if baseline_shift_pct1000 == 0 || sz_centipt <= 0 {
+        return (sz_centipt, baseline_shift_pct1000);
+    }
+    let scaled = (i64::from(sz_centipt) * i64::from(SUPER_SUB_SIZE_PCT1000) + 50_000) / 100_000;
+    // At least 1 centipoint: a size that rounded to zero would make the
+    // run vanish and make the compensation below a division by zero.
+    let shaping = scaled.clamp(1, i64::from(i32::MAX));
+    // pct' = pct * authored / shaping, so pct'/100000 * shaping_em
+    // reproduces pct/100000 * authored_em exactly. Symmetric rounding
+    // keeps a subscript's own negative shift the mirror of the
+    // equivalent superscript's.
+    let num = i64::from(baseline_shift_pct1000) * i64::from(sz_centipt);
+    let compensated = if num >= 0 {
+        (num + shaping / 2) / shaping
+    } else {
+        (num - shaping / 2) / shaping
+    };
+    (
+        shaping as i32,
+        compensated.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    )
+}
+
 /// [`ColorValue`]'s base-color match, shared by [`resolve_run_color`] and
 /// [`resolve_run_color_full`] so the two functions can't drift on which
 /// variants they each recognize. Covers [`ColorValue::Srgb`] (direct hex),
@@ -5514,6 +5596,63 @@ mod tests {
             274_320,
             "the terminal 18pt default: 1800 * 127 * 6/5"
         );
+    }
+
+    #[test]
+    fn super_sub_adjust_leaves_an_ordinary_run_completely_untouched() {
+        // The whole-corpus safety property, asserted rather than assumed:
+        // 246 of the 262 ground-truth fixtures author no `a:rPr@baseline`
+        // on any slide run at all, so a shift of 0 must be a literal
+        // identity -- same size, same zero -- or this change would move
+        // pixels on every one of them.
+        for sz in [100, 1200, 1800, 2400, 3400, 4000, i32::MAX] {
+            assert_eq!(
+                super_sub_adjust(sz, 0),
+                (sz, 0),
+                "an unshifted run must pass through unchanged (sz={sz})"
+            );
+        }
+    }
+
+    #[test]
+    fn super_sub_adjust_shrinks_the_glyphs_but_preserves_the_absolute_raise() {
+        // The real fixture's own numbers (`poi_aascu.org_workarea_
+        // downloadasset.aspx_id=5864.pptx` slide1): a 34pt run authoring
+        // `baseline="30000"`, which PowerPoint's own export draws at ~65%
+        // of 34pt while offsetting it by 30% of the FULL 34pt em.
+        let (sz, pct) = super_sub_adjust(3400, 30_000);
+        assert_eq!(sz, 2210, "34pt at 65% is 22.1pt");
+        // The property that matters is not `pct`'s own value but the
+        // absolute offset it reproduces downstream, where the consumer
+        // computes `pct / 100_000 * em(sz)`. Checked in EMU against the
+        // authored size's own 30%, which is what PowerPoint measured.
+        let raise_emu = i64::from(pct) * (i64::from(sz) * 127) / 100_000;
+        let authored_raise_emu = 30_000 * (3400i64 * 127) / 100_000;
+        assert!(
+            (raise_emu - authored_raise_emu).abs() <= 127,
+            "the raise must survive the shrink to within one centipoint: \
+             {raise_emu} vs {authored_raise_emu}"
+        );
+    }
+
+    #[test]
+    fn super_sub_adjust_mirrors_a_subscript_and_never_divides_by_zero() {
+        // A subscript is the same shrink with the opposite offset sign;
+        // rounding must be symmetric so it is not a pixel off from the
+        // equivalent superscript.
+        let (up_sz, up_pct) = super_sub_adjust(3400, 30_000);
+        let (down_sz, down_pct) = super_sub_adjust(3400, -30_000);
+        assert_eq!(up_sz, down_sz, "both directions shrink identically");
+        assert_eq!(up_pct, -down_pct, "the offsets must be exact mirrors");
+        // A size that would round to zero still yields a usable em: the
+        // compensation divides by it, so a 0 here would be a panic on
+        // adversarial input rather than a small glyph.
+        let (tiny_sz, _) = super_sub_adjust(1, 30_000);
+        assert!(tiny_sz >= 1, "shaping size must never round to zero");
+        // And nothing overflows at the extremes.
+        let _ = super_sub_adjust(i32::MAX, i32::MAX);
+        let _ = super_sub_adjust(i32::MAX, i32::MIN);
+        let _ = super_sub_adjust(1, i32::MIN);
     }
 
     #[test]
