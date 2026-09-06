@@ -374,6 +374,8 @@ fn wrap_single_run_paragraph_for_test(
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
+                warp: None,
+                text_image: None,
             },
         ));
     }
@@ -579,6 +581,8 @@ fn wrap_multi_run_paragraph_for_test(
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                 },
             ));
         }
@@ -691,6 +695,8 @@ fn table_cell_paint_additions_for_test(
                                 shadow: None,
                                 highlight: None,
                                 symbol_bullet: None,
+                                warp: None,
+                                text_image: None,
                             },
                         ));
                     }
@@ -6072,6 +6078,8 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         }
     };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -6731,6 +6739,8 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                 }
             };
 
@@ -7733,6 +7743,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         }
     };
     let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {

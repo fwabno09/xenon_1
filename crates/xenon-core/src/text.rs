@@ -140,14 +140,15 @@ use xenon_model::tree::{
     ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
     UnderlineKind, WrapKind,
 };
-use xenon_raster::backend::TextDecoration;
+use xenon_raster::backend::{TextDecoration, TextWarpBand, TextWarpPreset};
 use xenon_raster::glyph::font_summary;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, default_text_style_color, lst_style_level_outer_shadow,
+    color_transform_ops_from_children, default_text_style_color, element_local_name,
+    lst_style_level_outer_shadow,
     master_tx_style_outer_shadow, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
     run_direct_gradient_mean_color, run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme,
@@ -3185,6 +3186,265 @@ fn collect_text_runs(
 /// `lnSpcReduction` half, to shrink every line's own effective height) so
 /// the two call sites can't drift on which of `a:normAutofit`'s own four
 /// sibling non-scaling cases collapses to `None`.
+/// One shape's own modeled WordArt warp: `a:bodyPr/a:prstTxWarp`'s preset
+/// plus its `adj` guide, or `None` when the shape authors no warp, authors
+/// one this engine does not model, or authors one whose effect is
+/// explicitly nothing.
+///
+/// `a:prstTxWarp` is not a typed field on [`BodyPr`] — the model keeps it
+/// opaque so a round-trip re-emits it byte-for-byte (see
+/// `xenon_model::tree::BodyPr`'s own doc comment) — so this reads it out
+/// of the element's own [`UnknownBag`], the same way every other
+/// unmodeled-property reader in this crate reaches its element.
+///
+/// **`textNoShape` and `textPlain` deliberately resolve to `None`.**
+/// `textNoShape` is ECMA's own "no warp", and PowerPoint writes it on
+/// essentially every ordinary text box (24 corpus fixtures author it,
+/// none of them WordArt). `textPlain` is a single flat band, i.e. the
+/// identity envelope — modeling it would change nothing about where its
+/// glyphs land but *would* opt its shape into the fit-to-shape sizing
+/// below, which is a much larger behavioural claim than this function has
+/// evidence for. Both therefore keep rendering exactly as they always
+/// have.
+fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
+    let body_pr = shape.body.as_ref()?.body_pr.as_deref()?;
+    let bytes = body_pr
+        .unknown
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"prstTxWarp".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let preset = match attr_value(text, "prst")? {
+        "textDeflateInflate" => TextWarpPreset::DeflateInflate,
+        _ => return None,
+    };
+    // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`. A warp that authors no
+    // `a:avLst` entry at all takes the preset's own ECMA default rather
+    // than a zero — `val 0` is a real, very different envelope, so
+    // defaulting to it would silently warp such a shape wrongly instead
+    // of the way PowerPoint does.
+    let adj = adj_val(text).unwrap_or(match preset {
+        TextWarpPreset::DeflateInflate => DEFLATE_INFLATE_DEFAULT_ADJ,
+    });
+    Some((preset, adj))
+}
+
+/// `textDeflateInflate`'s own ECMA-376 `a:avLst` default for `adj`, used
+/// when a shape authors the preset with no adjust value of its own.
+const DEFLATE_INFLATE_DEFAULT_ADJ: i32 = 35_000;
+
+/// Every `(shape, paragraph)` in this slide's own shape tree that paints
+/// into a WordArt envelope band, with the band it paints into.
+///
+/// One entry per paragraph of a warped shape, keyed the same way
+/// `xenon_core::render`'s glyph-run pass keys everything else about a
+/// paragraph — `(ObjectId, paragraph_index)`, which is exactly
+/// [`xenon_raster::backend::GlyphRunPaint::line_index`] for every run this
+/// crate produces. Empty, and therefore free, for a deck with no WordArt
+/// in it at all — which is every deck in the corpus but one.
+///
+/// The gate is the same one [`word_art_fit_pct1000`] applies, and for the
+/// same reason: the two must agree exactly, or a shape could be fitted to
+/// its rect without being warped into it (a much worse render than
+/// leaving it alone — see that function's own doc comment for the
+/// measurement).
+#[must_use]
+pub fn resolve_slide_text_warps(tree: &ShapeTree) -> Vec<(ObjectId, u32, TextWarpBand)> {
+    let mut out = Vec::new();
+    collect_text_warps(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_text_warps(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, u32, TextWarpBand)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(shape) => {
+                if let Some((preset, adj)) = shape_word_art_warp(shape) {
+                    let paragraphs =
+                        shape.body.as_ref().map_or(0, |body| body.paragraphs.len());
+                    if paragraphs == word_art_band_count(preset) {
+                        for i in 0..paragraphs {
+                            // Same `u32::try_from`-not-`as` REL-REQ-5
+                            // discipline the paragraph loop in
+                            // `resolve_shape_text_runs` already applies.
+                            let (Ok(paragraph_index), Ok(band)) =
+                                (u32::try_from(i), u8::try_from(i))
+                            else {
+                                continue;
+                            };
+                            out.push((shape.id, paragraph_index, TextWarpBand { preset, adj, band }));
+                        }
+                    }
+                }
+            }
+            ShapeNode::Group(group) => collect_text_warps(&group.children, out),
+            ShapeNode::Picture(_) | ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// How many envelope bands a preset's path list carves the shape's rect
+/// into — `textDeflateInflate`'s four paths pair up into two.
+///
+/// This is what a shape's paragraph count has to match for the warp to
+/// apply at all; see [`word_art_fit_pct1000`] for why a mismatch declines
+/// rather than improvising.
+fn word_art_band_count(preset: TextWarpPreset) -> usize {
+    match preset {
+        TextWarpPreset::DeflateInflate => 2,
+    }
+}
+
+/// The shape-level font scale that fits `runs` to a WordArt shape, in the
+/// same Pct1000 units `a:normAutofit@fontScale` uses — or `None` when this
+/// shape is not WordArt this engine models.
+///
+/// **What PowerPoint actually does, measured.** A warped shape ignores the
+/// authored `a:rPr@sz` for sizing: the fixture authors `sz="1400"` (14pt)
+/// and PowerPoint paints glyphs over 300px tall. The vertical size is not
+/// a free parameter at all — each line's box is stretched into whatever
+/// height its envelope band leaves it — so the only thing left to solve
+/// for is the horizontal scale, and that is set by the widest line: in
+/// `ppt_png/lo_oox_tdf139618_WordArtBitmapFill.png` the widest line's ink
+/// spans x=75..820 against a shape rect of x=75.6..831.5, i.e. the line's
+/// own advance width fills the rect's width (ink stops a little short of
+/// advance, as it always does, by the trailing glyph's right side
+/// bearing).
+///
+/// **Insets are deliberately not subtracted.** The same measurement pins
+/// the block's vertical ink to rows 75..529 against a rect of
+/// y=75.6..529.1 — flush with the rect, not inset by the authored
+/// `tIns`/`bIns` of 45720 EMU (4.8px). PowerPoint fits WordArt to the
+/// shape's rect itself.
+///
+/// `None` — leaving the shape on its ordinary authored-size path — for
+/// every one of: no modeled warp; no direct `a:ext` to fit against (a
+/// placeholder inheriting its size is a real case this has no measurement
+/// for); a paragraph count that disagrees with the preset's band count;
+/// and a degenerate measured width. The last two matter: a two-band
+/// envelope has nowhere to put a third line, and *improvising* one would
+/// be far worse than leaving the shape alone, because the fit and the warp
+/// only make sense together — fitting text to the shape without also
+/// warping it paints a hugely oversized straight block (measured on this
+/// fixture at blur 20.5 against 18.7 for painting nothing at all).
+fn word_art_fit_pct1000(shape: &Shape, runs: &[ResolvedTextRun]) -> Option<i32> {
+    let (preset, _adj) = shape_word_art_warp(shape)?;
+    let ext = shape.sp_pr.as_ref()?.xfrm.as_ref()?.ext.as_ref()?;
+    let paragraphs = shape.body.as_ref()?.paragraphs.len();
+    if paragraphs != word_art_band_count(preset) {
+        return None;
+    }
+    let widest = widest_paragraph_advance_emu(runs);
+    if widest <= 0 || ext.cx <= 0 {
+        return None;
+    }
+    // Same `i128`-then-`round_emu` discipline every other Pct1000 scale in
+    // this crate uses (B.2/B.46), and the same REL-REQ-5 `i32::try_from`
+    // degradation: an absurd ratio declines the fit rather than wrapping
+    // into a small, silently-wrong one.
+    let scale = round_emu(i128::from(ext.cx) * 100_000, i128::from(widest));
+    i32::try_from(scale).ok().filter(|&s| s > 0)
+}
+
+/// The widest paragraph's own total advance width, EMU — each paragraph's
+/// runs summed across all of their glyphs, then the maximum taken.
+///
+/// This is the unwrapped, single-line width of each paragraph, which is
+/// exactly right for WordArt: a warped shape's paragraphs each occupy one
+/// envelope band, so they never wrap.
+fn widest_paragraph_advance_emu(runs: &[ResolvedTextRun]) -> i64 {
+    let mut widest = 0i64;
+    let mut current = (0u32, 0i64);
+    for run in runs {
+        if run.paragraph_index != current.0 {
+            widest = widest.max(current.1);
+            current = (run.paragraph_index, 0);
+        }
+        current.1 = current
+            .1
+            .saturating_add(run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>());
+    }
+    widest.max(current.1)
+}
+
+/// Two Pct1000 font scales composed into one — the shape's own cached
+/// `a:normAutofit@fontScale` (if any) and its WordArt fit.
+///
+/// They genuinely stack: `a:normAutofit` is PowerPoint's own record of how
+/// much it shrank the text to make it fit, and the WordArt fit is measured
+/// against text already carrying that shrink. Absent an autofit scale this
+/// is just the fit itself.
+fn compose_font_scale_pct1000(autofit: Option<i32>, fit: i32) -> i32 {
+    match autofit {
+        Some(autofit) => i32::try_from(round_emu(
+            i128::from(autofit) * i128::from(fit),
+            100_000,
+        ))
+        .unwrap_or(fit),
+        None => fit,
+    }
+}
+
+/// One attribute's own value out of a serialized element's opening tag —
+/// `attr_value("<a:prstTxWarp prst=\"textPlain\">", "prst")` is
+/// `Some("textPlain")`.
+///
+/// Deliberately a plain scan of the element's own first tag rather than a
+/// re-parse: these bytes came out of an [`UnknownBag`], so they are
+/// already well-formed XML this crate itself emitted the capture of, and
+/// the same "find the tag, read the attribute" shape every other
+/// bag-reading resolver in this crate uses. Returns `None` rather than a
+/// partial match when the attribute is absent or unterminated.
+fn attr_value<'a>(element: &'a str, name: &str) -> Option<&'a str> {
+    let tag_end = element.find('>')?;
+    let tag = &element[..tag_end];
+    let mut from = 0usize;
+    loop {
+        let at = tag[from..].find(name)? + from;
+        let rest = &tag[at + name.len()..];
+        let before_ok = at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace();
+        if let Some(stripped) = rest.strip_prefix("=\"") {
+            if before_ok {
+                return stripped.find('"').map(|end| &stripped[..end]);
+            }
+        }
+        from = at + name.len();
+    }
+}
+
+/// `a:avLst/a:gd[@name="adj"]/@fmla`'s own `val N`, as an integer — the
+/// one adjust value every preset text warp this engine models takes.
+///
+/// `None` for a warp with no `a:avLst` entry, an entry named something
+/// else, or an `fmla` that is not the `val` form (every other formula kind
+/// is a computed guide, which only appears in a preset's own `a:gdLst`,
+/// never in an authored `a:avLst`).
+fn adj_val(element: &str) -> Option<i32> {
+    let mut from = 0usize;
+    // Matched on the local name with whatever namespace prefix the
+    // document actually used (`<a:gd `, `<gd `, `<x:gd `, …) rather than
+    // on a hardcoded `a:` — the bag holds the bytes exactly as authored,
+    // and a deck is free to bind the DrawingML namespace to any prefix.
+    while let Some(at) = element[from..].find("gd ") {
+        let start = from + at;
+        let opens = start > 0 && matches!(element.as_bytes()[start - 1], b'<' | b':');
+        let Some(close) = element[start..].find("/>").map(|e| start + e + 2) else {
+            return None;
+        };
+        if opens {
+            let gd = &element[start..close];
+            if attr_value(gd, "name") == Some("adj") {
+                return attr_value(gd, "fmla")
+                    .and_then(|f| f.strip_prefix("val "))
+                    .and_then(|v| v.trim().parse::<i32>().ok());
+            }
+        }
+        from = close;
+    }
+    None
+}
+
 fn shape_normal_autofit_pct1000(body_pr: Option<&BodyPr>) -> Option<(i32, i32)> {
     body_pr.and_then(|b| match b.autofit {
         Some(Autofit {
@@ -3214,15 +3474,24 @@ fn resolve_shape_text_runs(
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
-    let font_scale_pct1000 =
+    let autofit_font_scale_pct1000 =
         shape_normal_autofit_pct1000(body.body_pr.as_deref()).map(|(font_scale, _)| font_scale);
     let default_sz_centipt = if is_title_placeholder(shape) {
         TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT
     } else {
         DEFAULT_SZ_CENTIPT
     };
-    body.paragraphs
-        .iter()
+    // The whole per-paragraph resolve, as a closure over the one input a
+    // WordArt shape needs to vary: the shape-level font scale. Everything
+    // else it captures is fixed for the shape, so calling it twice (once
+    // to measure the text at its authored size, once to lay it out at the
+    // size that measurement implies -- see [`word_art_fit_pct1000`]) can
+    // only differ in the scale, never in colour/typeface/placeholder
+    // resolution. A shape with no modeled `a:prstTxWarp` calls it exactly
+    // once, with exactly the value this function always passed.
+    let resolve_all = |font_scale_pct1000: Option<i32>| -> Vec<ResolvedTextRun> {
+        body.paragraphs
+            .iter()
         .enumerate()
         .flat_map(|(i, para)| {
             // `u32::try_from` rather than `as` -- a pathological
@@ -3456,7 +3725,22 @@ fn resolve_shape_text_runs(
                 placeholder_caps,
             )
         })
-        .collect()
+            .collect()
+    };
+    let base = resolve_all(autofit_font_scale_pct1000);
+    // WordArt: a shape whose `a:bodyPr` carries a modeled `a:prstTxWarp`
+    // does not paint its text at the authored `a:rPr@sz` at all -- the
+    // text is fitted to the shape. Measured once at the authored size,
+    // then resolved a second time at the fitted one; a shape with no
+    // modeled warp (every shape in the corpus but one) keeps `base`
+    // untouched and pays nothing.
+    match word_art_fit_pct1000(shape, &base) {
+        Some(fit) => resolve_all(Some(compose_font_scale_pct1000(
+            autofit_font_scale_pct1000,
+            fit,
+        ))),
+        None => base,
+    }
 }
 
 /// **The placeholder text-color chain's one new tier**: `ph`'s matching
@@ -8745,5 +9029,72 @@ mod tests {
             "run 2's own absent a:latin must fall back to Carlito, not inherit \
              either sibling's resolved family"
         );
+    }
+
+    /// `attr_value` reads the attribute it is asked for and not a
+    /// same-prefixed neighbour -- `prst` must not be answered by the
+    /// `prstTxWarp` in the element's own name, which is the exact
+    /// substring collision this element makes easy to get wrong.
+    #[test]
+    fn attr_value_reads_prst_past_the_elements_own_prst_prefixed_name() {
+        let el = "<a:prstTxWarp prst=\"textDeflateInflate\"><a:avLst/></a:prstTxWarp>";
+        assert_eq!(attr_value(el, "prst"), Some("textDeflateInflate"));
+    }
+
+    #[test]
+    fn attr_value_is_none_for_an_absent_attribute() {
+        let el = "<a:prstTxWarp prst=\"textPlain\"/>";
+        assert_eq!(attr_value(el, "adj"), None);
+    }
+
+    /// The real fixture's own adjust value
+    /// (`Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx`
+    /// slide1's `a:prstTxWarp`), read out of the `a:avLst` entry.
+    #[test]
+    fn adj_val_reads_the_real_fixtures_own_adjust_guide() {
+        let el = "<a:prstTxWarp prst=\"textDeflateInflate\"><a:avLst>                  <a:gd name=\"adj\" fmla=\"val 24108\"/></a:avLst></a:prstTxWarp>";
+        assert_eq!(adj_val(el), Some(24_108));
+    }
+
+    /// A guide named something other than `adj` is not the adjust value,
+    /// even though it is the element's only `a:gd`.
+    #[test]
+    fn adj_val_ignores_a_differently_named_guide() {
+        let el = "<a:prstTxWarp prst=\"textArchUp\"><a:avLst>                  <a:gd name=\"adj2\" fmla=\"val 1000\"/></a:avLst></a:prstTxWarp>";
+        assert_eq!(adj_val(el), None);
+    }
+
+    /// A warp that authors no `a:avLst` at all has no adjust value of its
+    /// own -- the caller substitutes the preset's ECMA default, which is
+    /// a very different envelope from `val 0`.
+    #[test]
+    fn adj_val_is_none_for_a_warp_with_no_avlst_entry() {
+        assert_eq!(adj_val("<a:prstTxWarp prst=\"textDeflateInflate\"/>"), None);
+    }
+
+    /// A namespace prefix other than `a:` still resolves -- the bag holds
+    /// the bytes exactly as the deck authored them, and the DrawingML
+    /// namespace may be bound to any prefix.
+    #[test]
+    fn adj_val_reads_a_guide_under_a_non_a_namespace_prefix() {
+        let el = "<x:prstTxWarp prst=\"textDeflateInflate\"><x:avLst>                  <x:gd name=\"adj\" fmla=\"val 42000\"/></x:avLst></x:prstTxWarp>";
+        assert_eq!(adj_val(el), Some(42_000));
+    }
+
+    /// The WordArt fit and a cached `a:normAutofit` fontScale multiply --
+    /// half the size, then double it, is the identity.
+    #[test]
+    fn compose_font_scale_pct1000_multiplies_the_two_scales() {
+        assert_eq!(compose_font_scale_pct1000(Some(50_000), 200_000), 100_000);
+        assert_eq!(compose_font_scale_pct1000(None, 200_000), 200_000);
+        assert_eq!(compose_font_scale_pct1000(Some(100_000), 731_000), 731_000);
+    }
+
+    /// `textDeflateInflate`'s four envelope paths pair into two bands,
+    /// which is the paragraph count a shape must have for the warp to
+    /// apply at all.
+    #[test]
+    fn word_art_band_count_pairs_the_presets_paths() {
+        assert_eq!(word_art_band_count(TextWarpPreset::DeflateInflate), 2);
     }
 }

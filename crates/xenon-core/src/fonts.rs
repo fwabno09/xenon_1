@@ -344,6 +344,50 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     }
 }
 
+/// Does this typeface NAME denote a heavy weight of its family — "Arial
+/// Black", "Franklin Gothic Heavy", "Helvetica Neue UltraLight"'s
+/// opposite number?
+///
+/// **Why this exists.** [`family_for_typeface`] substitutes a bundled
+/// family for a named face, and that substitution is lossy in weight in a
+/// way nothing downstream can recover: a run set in Arial Black carries no
+/// `a:rPr@b` at all — PowerPoint gets the weight from the *face*, not from
+/// a bold flag — so it resolves to the substitute family's REGULAR weight
+/// and paints at roughly half the stroke thickness the deck asked for.
+/// Carrying the named face's own weight class across the substitution is
+/// what keeps "this text is heavy" true after the family changes.
+///
+/// **Measured, on the fixture that exposed it.** `Test_Examples/pptx/
+/// lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1 sets both its WordArt
+/// lines in Arial Black. Against PowerPoint's own export the glyph
+/// GEOMETRY already matched — ink columns 91..830 against PowerPoint's
+/// 75..820, and line 1's 182..740 against 171..731, both inside 1% — while
+/// total ink covered 9.14% of the slide against PowerPoint's 21.89%. The
+/// error was weight, not size.
+///
+/// **Deliberately a trailing-token match, not a substring one.** "Blackadder
+/// ITC" and "Heavyweight" are not heavy faces; "Arial Black" is. Only a
+/// final whitespace-delimited token counts, and only these four — the
+/// weight names that actually appear as a face-name suffix. Widen it in
+/// its own decision doc if a deck needs more, the same posture
+/// [`family_for_typeface`]'s own doc comment already takes about its
+/// exact-name matching.
+#[must_use]
+pub fn typeface_is_heavy(typeface: &str) -> bool {
+    let trimmed = typeface.trim_ascii();
+    let Some(last) = trimmed.rsplit(|c: char| c.is_ascii_whitespace()).next() else {
+        return false;
+    };
+    // "ExtraBold"/"UltraBold" as one word, plus the two that stand alone.
+    // "Bold" itself is deliberately absent: a face literally named "…
+    // Bold" is the family's ordinary bold, which the `a:rPr@b` path
+    // already resolves, and treating it as heavy here would double up.
+    last.eq_ignore_ascii_case("Black")
+        || last.eq_ignore_ascii_case("Heavy")
+        || last.eq_ignore_ascii_case("ExtraBold")
+        || last.eq_ignore_ascii_case("UltraBold")
+}
+
 /// Confirmed, root-caused, **deliberately per-fixture** substitutions
 /// for the legacy Windows-GDI "symbol font raw byte" `a:buChar` authoring
 /// convention (SPEC-01 §16's bullet row) — **not** a general Wingdings/
@@ -2481,5 +2525,39 @@ mod tests {
             "no bundled family covers CJK, so the preferred face must \
              survive rather than being swapped for another that also fails"
         );
+    }
+
+    /// The name that motivated this: the fixture's own `a:latin
+    /// typeface="Arial Black"`, which carries no `a:rPr@b` of its own.
+    #[test]
+    fn typeface_is_heavy_recognises_the_black_and_heavy_suffixes() {
+        assert!(typeface_is_heavy("Arial Black"));
+        assert!(typeface_is_heavy("  Arial Black  "), "leading/trailing space is trimmed");
+        assert!(typeface_is_heavy("arial black"), "matched case-insensitively");
+        assert!(typeface_is_heavy("Franklin Gothic Heavy"));
+        assert!(typeface_is_heavy("Open Sans ExtraBold"));
+        assert!(typeface_is_heavy("Foo UltraBold"));
+    }
+
+    /// A trailing-token match, not a substring one -- these are ordinary
+    /// faces whose names merely CONTAIN a weight word, and treating them
+    /// as heavy would silently embolden real corpus text.
+    #[test]
+    fn typeface_is_heavy_does_not_fire_on_a_name_that_merely_contains_a_weight_word() {
+        assert!(!typeface_is_heavy("Blackadder ITC"));
+        assert!(!typeface_is_heavy("Black Chancery Regular"));
+        assert!(!typeface_is_heavy("Heavyweight"));
+        assert!(!typeface_is_heavy("Arial"));
+        assert!(!typeface_is_heavy("Calibri"));
+        assert!(!typeface_is_heavy(""));
+    }
+
+    /// "... Bold" is deliberately NOT heavy: that is the family's own
+    /// ordinary bold, which `a:rPr@b` already resolves, so treating it as
+    /// heavy here would be a second, double-counted emboldening.
+    #[test]
+    fn typeface_is_heavy_leaves_a_plain_bold_face_name_alone() {
+        assert!(!typeface_is_heavy("Arial Bold"));
+        assert!(!typeface_is_heavy("Helvetica Neue Bold"));
     }
 }
