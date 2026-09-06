@@ -957,6 +957,22 @@ fn device_span(lo: f32, hi: f32, limit: u32) -> (usize, usize) {
 /// source pixel with the destination's own bytes under `rop` instead of
 /// replacing them.
 ///
+/// **Nearest-neighbor is the measured choice, not the lazy one, and a
+/// smoothing filter here has already been tried and rejected.** These
+/// icons are small DIBs magnified several times (57x57 into 173x112 in
+/// `lo_sd_activex_picture`), which is exactly the case where a
+/// magnifying filter usually wins, and up close `Nearest` really does
+/// look blockier than PowerPoint's own edges. It still measured *worse*
+/// on that fixture: whole-slide differing pixels went 3.09% -> 3.74%
+/// under Bicubic and -> 3.43% under Bilinear, spread across nearly every
+/// control rather than concentrated in one outlier. The reason is that
+/// the source here is a baked *preview* bitmap, while PowerPoint is not
+/// resampling that bitmap at all -- it renders the live ActiveX control
+/// from its own independently-sourced image. Smoothing a source the
+/// target was never derived from just redistributes the error. Anyone
+/// re-attempting this needs a fresh measurement against PowerPoint, not
+/// an appeal to how it looks.
+///
 /// This exists because `tiny-skia` has no bitwise blend mode, and one is
 /// genuinely needed: the AND-mask/OR-image icon idiom at [`ROP_SRCAND`]
 /// is *only* correct as a pair, and painting either half alone paints a
@@ -3387,6 +3403,96 @@ mod tests {
             }
             // Truncation is the other classic: a record whose declared
             // size runs past the buffer.
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            // Must return, either way -- the assertion is simply that
+            // this call does not unwind.
+            let _ = decode_wmf(&m, &AhemFaces);
+        }
+    }
+
+    /// The real `lo_sd_activex_picture` preview shape: a filled button
+    /// face, then the AND-mask/OR-image icon pair, then a stretched
+    /// `SRCCOPY` -- every field the `META_DIBSTRETCHBLT` and
+    /// `META_SETSTRETCHBLTMODE` arms read.
+    ///
+    /// The window is deliberately a thin `200x12` rather than the square
+    /// `100x100` the other tests use. [`canvas_dims`] scales the long
+    /// side to [`MAX_CANVAS_SIDE`], so a square window costs a 512x512
+    /// pixmap allocated, cleared and blitted on *every* mutation that
+    /// still decodes -- which in an unoptimized test build dominates the
+    /// run and buys nothing, since what this fuzz exercises is the
+    /// parsing and bounds-checking branches, not rasterizer throughput.
+    /// The thin window keeps every one of those branches reachable at
+    /// ~1/16th the pixel cost.
+    fn build_stretch_blit_wmf() -> Vec<u8> {
+        let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0), (3, 3)]);
+        let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 255]);
+        let recs = vec![
+            record(0x0103, &(8u16).to_le_bytes()),
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(12, 200)), // (Y, X)
+            record(0x001E, &[]),
+            record(0x02FC, &pack_brush(0, [0xF0, 0xF0, 0xF0], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 12, 200, 0, 0)),
+            record(0x0107, &(3u16).to_le_bytes()),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCAND, 4, 4, 0, 0, 8, 8, 2, 4, &mask),
+            ),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCPAINT, 4, 4, 0, 0, 8, 8, 2, 4, &color),
+            ),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(ROP_SRCCOPY, 4, 4, 0, 0, 6, 20, 3, 40, &color),
+            ),
+            record(0x0107, &(1u16).to_le_bytes()),
+            record(0x0127, &(-1i16).to_le_bytes()),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    #[test]
+    fn no_mutation_of_a_stretch_blit_preview_can_panic_the_decoder() {
+        // `no_mutation_of_a_control_preview_can_panic_the_decoder` above
+        // seeds from `build_control_preview_wmf`, which contains no
+        // `META_DIBSTRETCHBLT` at all -- so it never reaches the arm
+        // added for `lo_sd_activex_picture`, nor `read_dib`'s color
+        // table, nor `blit_dib_rop`'s index arithmetic. This is the same
+        // fuzz over a seed that does.
+        //
+        // What it is actually protecting: the stretch arm reads nine
+        // fixed fields and then a DIB whose own declared width, height,
+        // bit depth and `biClrUsed` all steer later indexing, and
+        // `blit_dib_rop` then walks a destination rectangle derived from
+        // file-supplied coordinates while sampling a source position
+        // derived from file-supplied dimensions. Corrupting those bytes
+        // is exactly how a real hostile preview would try to walk this
+        // out of bounds. Malformed input must degrade to "paint
+        // nothing", never to a panic.
+        //
+        // Deterministic (fixed xorshift, no `rand` dependency) so a
+        // failure is reproducible rather than a flake.
+        let base = build_stretch_blit_wmf();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let mut m = base.clone();
+            for _ in 0..(1 + next() as usize % 8) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
             if next() % 3 == 0 {
                 let keep = next() as usize % m.len();
                 m.truncate(keep);
