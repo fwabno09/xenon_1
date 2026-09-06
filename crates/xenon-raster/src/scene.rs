@@ -3809,6 +3809,22 @@ impl PathKind {
                 self.star_points()
             }
             PathKind::Hexagon { .. } => self.hexagon_points(w, h),
+            // `chevron` carries an `ss = min(w, h)` cross term like
+            // `hexagon` above, so [`Self::polygon_points`] returns `None`
+            // for it and the `_` fallback below cannot reach it -- which
+            // left it taking the box-shaped fallback shadow. That is not
+            // a mere approximation here the way it is for a `roundRect`:
+            // a chevron's own notch is a **concavity**, so a bounding-box
+            // shadow paints solid grey inside the notch, where both the
+            // shape and PowerPoint's own shadow are empty. Measured on
+            // `Test_Examples/pptx/lo_sd_tdf125551.pptx`, whose three
+            // `chevron` `dsp:sp` each author `a:outerShdw`: the box
+            // shadow put a hard grey wedge across every notch (110 at
+            // (49, 480) where PowerPoint's export is white) and made that
+            // fixture 0.70 `blur_abs` WORSE than painting no shadow at
+            // all -- the one case in this corpus where the box fallback
+            // is not merely coarse but actively wrong.
+            PathKind::Chevron { .. } => self.chevron_points(w, h),
             PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
             PathKind::Pie { .. } => self.pie_points(w, h),
             PathKind::Teardrop { .. } => self.teardrop_points(w, h),
@@ -7232,6 +7248,48 @@ mod tests {
                 "{kind:?}'s shadow must follow the same vertices it fills"
             );
         }
+    }
+
+    /// **A concave silhouette is where the box fallback stops being an
+    /// approximation and starts being a wrong render.**
+    ///
+    /// `chevron` carries an `ss = min(w, h)` cross term, so it is not in
+    /// [`PathKind::polygon_points`]' `'static` table and the dispatcher's
+    /// `_` arm could not reach it — it took the bounding-box shadow. For
+    /// a convex kind that is merely coarse; for a chevron it paints solid
+    /// grey across the notch the shape itself leaves empty, which is
+    /// exactly what `Test_Examples/pptx/lo_sd_tdf125551.pptx` showed
+    /// (0.70 `blur_abs` worse than painting no shadow at all).
+    ///
+    /// Asserted the same way the sibling coverage test asserts it: the
+    /// shadow's vertices must be the fill's own, so the two can never
+    /// disagree.
+    #[test]
+    fn shadow_outline_follows_the_chevron_notch_not_its_bounding_box() {
+        let kind = PathKind::Chevron { adj: 50_000 };
+        let pts = kind
+            // `&[]`: no registered `CustomPolygon` vertices are in play
+            // for a preset kind -- the same empty slice every sibling
+            // test in this module passes since `shadow_outline` grew its
+            // custom-path argument.
+            .shadow_outline(400, 200, &[])
+            .expect("chevron has a real silhouette, not the box fallback");
+        assert_eq!(
+            pts,
+            kind.chevron_points(400, 200).expect("fill outline"),
+            "a chevron's shadow must follow the same six vertices it fills"
+        );
+        assert_eq!(pts.len(), 6, "chevron is a six-vertex band");
+        // The notch: the left edge's own inward vertex sits strictly
+        // inside the box, which is the whole difference from a
+        // rectangle. `ss = min(400, 200) = 200`, `adj = 50000` -> the
+        // point is 100 device units in from x = -1, i.e. at local
+        // x = 2*100/400 - 1 = -0.5, on the vertical centre line.
+        assert!(
+            pts.iter()
+                .any(|&(x, y)| (x + 0.5).abs() < 1e-5 && y.abs() < 1e-5),
+            "the notch vertex belongs at local (-0.5, 0.0); got {pts:?}"
+        );
     }
 
     /// Extending, not replacing: the kinds with a dedicated ring path

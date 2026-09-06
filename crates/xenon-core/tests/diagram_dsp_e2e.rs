@@ -207,3 +207,152 @@ fn real_smartart_fixture_centres_its_dsp_text_where_powerpoint_does() {
         );
     }
 }
+
+/// **The same `a:outerShdw` one namespace over: a `dsp:sp`'s own, on the
+/// drawing-part path.**
+///
+/// `Test_Examples/pptx/lo_sd_bnc862510_5.pptx` ships a real
+/// `ppt/diagrams/drawing1.xml`, and each of its three `dsp:sp` carries,
+/// directly under `dsp:spPr`:
+///
+/// ```text
+/// <a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="5400000"
+///   rotWithShape="0">
+///   <a:srgbClr val="000000"><a:alpha val="35000"/></a:srgbClr>
+/// </a:outerShdw></a:effectLst>
+/// ```
+///
+/// `dir="5400000"` is 90 degrees — **straight down, no horizontal
+/// component at all** — which is what makes this fixture the useful
+/// second case: `lo_sd_fill-color-list`'s six shadows are all at 45
+/// degrees, so a `dist`/`dir` decomposition that swapped or dropped one
+/// component would still look plausible there and cannot here.
+///
+/// **Measured off PowerPoint's own 960x720 COM export.** The middle
+/// `dsp:sp` is the `rect` at dsp-local off (1016000, 0), ext
+/// 5407508x2032000, inside a frame at slide off (740780, 1397000) — so
+/// its bottom edge lands at device y 360.0 and its right edge at x 752.1.
+/// Below that bottom edge, at x = 500, that export reads 181, 188, 208,
+/// 226, 242, 250, 254 for y 361..367 and white from 368: a neutral grey
+/// ramp seven rows deep. This engine rendered pure white on every one of
+/// them, because no diagram code path read `a:effectLst` at all.
+///
+/// The values themselves are not asserted (`blurRad / 2.5` in
+/// `xenon_raster::render::paint_outer_shadow` against the `blurRad /
+/// 2.83` a fit to this very ramp gives — the raster layer's own shared
+/// constant, not this slice's); what is asserted is that the ramp is
+/// there, is grey, decays outward, and stops inside PowerPoint's own
+/// depth.
+#[test]
+fn real_world_lo_sd_bnc862510_5_paints_its_dsp_sp_outer_shadow() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_bnc862510_5.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (960, 720),
+        "the declared 9144000x6858000 EMU slide at 9525 EMU/px"
+    );
+    let rgb = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    let x = 500;
+    let first_grey = (359..380)
+        .find(|&y| {
+            let [r, g, b] = rgb(x, y);
+            r == g && g == b && r < 255
+        })
+        .expect(
+            "a neutral grey shadow row below the middle dsp:sp -- every row below \
+             its bottom edge was pure white until dsp:spPr/a:effectLst was read",
+        );
+    assert!(
+        (360..=363).contains(&first_grey),
+        "the shadow starts at y {first_grey}; PowerPoint's own export starts it at \
+         361, one row below the band's own bottom edge at 360. dist=23000 EMU at \
+         dir=90 degrees is (0, +2.415px), so a shadow that starts anywhere else has \
+         the offset wrong."
+    );
+    let mut prev = rgb(x, first_grey)[0];
+    let mut last_grey = first_grey;
+    for y in (first_grey + 1)..380 {
+        let [r, g, b] = rgb(x, y);
+        assert!(
+            r == g && g == b,
+            "({x}, {y}): a 35%-black shadow over white is neutral grey; got {:?}",
+            [r, g, b]
+        );
+        if r == 255 {
+            break;
+        }
+        assert!(
+            r >= prev,
+            "({x}, {y}): the shadow must decay downward, away from the band; {r} is \
+             darker than {prev} one row up"
+        );
+        prev = r;
+        last_grey = y;
+    }
+    assert!(
+        last_grey - first_grey <= 8,
+        "the shadow spans y {first_grey}..{last_grey}; PowerPoint's own export spans \
+         361..367, seven rows"
+    );
+    assert!(
+        (0..height).all(|y| rgb(900, y) == [255, 255, 255]),
+        "x = 900 is past the frame's own right edge and past every shadow in \
+         PowerPoint's own export"
+    );
+}
+
+/// **An empty `<a:effectLst/>` is a declaration of no effects, and must
+/// stay one.**
+///
+/// `lo_oox_smartart-groupshape.pptx`'s two `dsp:sp` each author exactly
+/// `<a:effectLst/>` — no `a:outerShdw` child — and so do
+/// `poi_smartart-simple`'s four and `poi_smartart-rotated-text`'s nine.
+/// PowerPoint draws no shadow on any of them, and neither may this
+/// engine: reading "an effect list is present" as "a shadow is present"
+/// would smear a grey fringe around fourteen shapes across three
+/// fixtures that PowerPoint leaves clean. This test is the guard against
+/// the version of the effect reader that fabricates rather than resolves.
+///
+/// The two sample columns are 8px outside rect A's own left and right
+/// edges (the rect spans device x 421..857 at y 207), clear of the
+/// shape's own antialiased edge, where a 40000-EMU-blurred shadow would
+/// be plainly visible if one were painted.
+#[test]
+fn dsp_sp_empty_effect_lst_paints_no_shadow() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_smartart-groupshape.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, _height, pixels) = decode_png(&png_bytes);
+    let rgb = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    for &(x, y, label) in &[
+        (413u32, 207u32, "8px left of rect A"),
+        (865, 207, "8px right of rect A"),
+        (413, 513, "8px left of rect B"),
+        (865, 513, "8px right of rect B"),
+    ] {
+        assert_eq!(
+            rgb(x, y),
+            [255, 255, 255],
+            "({x}, {y}) {label}: this dsp:sp authors an EMPTY <a:effectLst/>, which \
+             is ECMA's own way of saying it has no effects. PowerPoint's export is \
+             white here and so must this be -- a grey pixel means the reader treated \
+             the element's presence as a shadow."
+        );
+    }
+}
