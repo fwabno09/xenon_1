@@ -6462,6 +6462,8 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             symbol_bullet,
+            warp: None,
+            text_image: None,
             highlight: None,
             baseline_from_line_index: None,
         };
