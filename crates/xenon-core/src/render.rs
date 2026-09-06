@@ -2284,6 +2284,59 @@ pub fn slide_png_without_text_decorations_for_test(
     render_resolved_inputs_png(&inputs, scale_fx)
 }
 
+/// [`render_slide_png_with_theme`]'s own bytes for this slide with every
+/// run's `a:rPr@b` cleared before shaping -- "the identical real shape,
+/// text, size, colour and position, in the regular weight". The
+/// counterfactual arm of a bold A/B.
+///
+/// Resolve-stage, not paint-stage, and that distinction is the whole
+/// point: see
+/// [`resolve_slide_render_inputs_with_run_style_override`]'s own doc
+/// comment. Everything else -- the wrap, the alignment, the spacing, the
+/// bullets, the other shapes on the slide -- is produced by the same
+/// code path as the as-authored arm, so the two renders cannot drift
+/// apart the way a hand-rebuilt reconstruction of that path does.
+///
+/// `_for_test`, matching this crate's own existing convention: no
+/// production caller uses it, and it only ever *removes* authored
+/// emphasis from what [`render_slide_png_with_theme`] would paint.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own.
+pub fn slide_png_without_bold_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs_with_run_style_override(
+        pptx_bytes,
+        part_name,
+        |style| style.bold = false,
+    )?;
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
+/// The `a:rPr@i` sibling of [`slide_png_without_bold_for_test`] -- same
+/// resolve-stage hook, same shared render tail, clearing italic instead
+/// of bold. See that function's own doc comment for the full account.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own.
+pub fn slide_png_without_italic_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs_with_run_style_override(
+        pptx_bytes,
+        part_name,
+        |style| style.italic = false,
+    )?;
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
 /// The direct JPEG sibling of [`render_slide_png_with_theme`] — same
 /// signature, same [`resolve_slide_render_inputs`] call (every resolve/
 /// filter/color-conversion/glyph-run-building step both functions need is
@@ -2445,6 +2498,34 @@ fn resolve_slide_render_inputs(
     pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<SlideRenderInputs, RenderSlideError> {
+    resolve_slide_render_inputs_with_run_style_override(pptx_bytes, part_name, |_| {})
+}
+
+/// [`resolve_slide_render_inputs`]'s whole body, with one hook: every
+/// resolved [`ResolvedRunStyle`] is handed to `override_run_style`
+/// before [`build_glyph_runs`] ever sees it.
+///
+/// **Why the hook has to be here and not at the paint call.** Unlike
+/// `a:rPr@u`/`@strike`, which reach the raster backend as plain
+/// [`GlyphRunPaint`] flags and can be suppressed after the fact
+/// ([`slide_png_without_text_decorations_for_test`]),
+/// `a:rPr@b`/`@i` decide *which weight file the run's glyphs are shaped
+/// against*: [`build_glyph_runs`] resolves `run_font_bytes(typeface,
+/// family, bold, italic, ...)` and re-shapes the text against it, so a
+/// run's advances, its wrap points and its outlines all differ. Clearing
+/// `GlyphRunPaint::bold` after that would leave Carlito-Bold-shaped
+/// glyphs painted without the faux-bold dilation -- a third rendering
+/// that is neither the bold one nor the upright one, and so no
+/// counterfactual at all.
+///
+/// `|_| {}` -- what [`resolve_slide_render_inputs`] itself passes -- is
+/// a no-op the optimiser removes, so the production path is unchanged
+/// both in behavior and in shape.
+fn resolve_slide_render_inputs_with_run_style_override(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    override_run_style: impl Fn(&mut ResolvedRunStyle),
+) -> Result<SlideRenderInputs, RenderSlideError> {
     let SlideSceneWithFills {
         mut scene,
         fills,
@@ -2474,7 +2555,10 @@ fn resolve_slide_render_inputs(
         // same way `mut styles` above already does for the table grid
         // lines' subpixel-positioning entries.
         mut images,
-        run_styles,
+        // `mut`: `override_run_style` is applied to each entry just
+        // before `build_glyph_runs` reads them (see this function's
+        // own doc comment).
+        mut run_styles,
         paragraph_aligns,
         text_insets,
         paragraph_spacing,
@@ -2574,6 +2658,13 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
         .collect();
+    // The one hook, applied at the last moment before any shaping
+    // decision is taken from these styles -- see this function's own
+    // doc comment for why a later hook could not express the same
+    // counterfactual.
+    for style in &mut run_styles {
+        override_run_style(style);
+    }
     let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
             text_runs,
