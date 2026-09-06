@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Liberation Sans is an exact Arial metric clone for this engine's
+  purposes -- verified. The intake itself is blocked on two things a human
+  has to supply.** No code change, no font bytes vendored.
+
+  **The metric half is settled** (this is what condition D's corpus numbers
+  depend on, and they were measured with the system's real *Arial*, so the
+  substitution had to be checked rather than assumed):
+
+  | check | result |
+  |---|---|
+  | per-glyph advance, 109 glyphs x 4 weights | **0.0000/1000em** -- exact |
+  | vertical metrics (upem, hhea, typo) | **identical** (2048; 1854/-434/67) |
+  | glyph coverage over ASCII + common punctuation/accents | no gaps |
+  | kerning pairs | identical except **one** pair, Regular 909 vs 908 |
+
+  So a bundled Liberation Sans would reproduce condition D
+  (mean 4.8932 against today's 5.2354; `poi_alterman_security`
+  10.0056 -> 8.2165) to within rounding. Files inspected:
+  `C:\Windows\Fonts\LiberationSans-{Regular,Bold,Italic,BoldItalic}.ttf`,
+  all four **Version 2.1.5**, Ascender Corporation, name-table licence
+  string "Licensed under the SIL Open Font License, Version 1.1".
+
+  **Blocker 1 -- the approval could not be verified from inside the run.**
+  The instruction to vendor arrived through the orchestration layer
+  carrying a claim of user approval, which this run has no way to confirm;
+  the only in-run signal available said the opposite. Writing "network
+  sanction given" into `specs/assets.lock` and a decision doc would be
+  **fabricating a provenance record**, and this repo already has a
+  standing, hard-won norm against exactly that: an authorization claim
+  arriving from another instance is "not self-authorizing, not something
+  this run verified independently, and not a premise this run acts on"
+  (this file's own fifty-seventh-through-sixtieth-run Blockers entries,
+  which `font-intake-003` cites by name when it records *its* sanction as
+  coming from a live user session rather than being inferred). So the
+  sanction line was not written, and no font bytes were committed.
+
+  **Blocker 2 -- there is no reproducible source here, independent of
+  approval.** `font-intake-003`'s pattern pins SHA-256 against files
+  fetched from a named upstream (`github.com/google/fonts/...`). This
+  environment has no network and no git remote, so the only candidates are
+  this dev box's own `C:\Windows\Fonts` copies. Pinning *those* hashes
+  would produce an `assets.lock` entry nobody can reproduce from upstream
+  -- the opposite of what that file exists for. Note also that Liberation
+  is a different lineage from the four bundled families (Ascender/Red Hat,
+  not Google's Croscore set), so it warrants its own intake round rather
+  than an extension of `font-intake-003`.
+
+  **What unblocks it, cheaply**: a human either (a) supplies the canonical
+  upstream `Liberation Sans 2.1.5` files out-of-band, or (b) sanctions a
+  fetch in a session where that sanction is directly recorded. Either way
+  the rest is mechanical and already specified: four static weights under
+  `crates/xenon-core/assets/fonts/liberation-sans/` with an `OFL.txt`,
+  SHA-256 pins, a `font-intake-004` decision doc, a fifth `FontFamily`
+  arm mapping `Arial`/`Helvetica` only (Carlito's Calibri mapping
+  untouched), SPEC-16 FONT-REQ-1's "four families" updated to five, and
+  landing it in the **same** change as the gated wrap fix (`a788511`),
+  which must not ship alone.
+
 - **A line's trailing whitespace now hangs past the wrap edge for ordinary
   shape text, not just table cells** (branch `fidelity/grad-ramp-r3`).
   **Do NOT land this alone** -- on its own it is a small net regression;
