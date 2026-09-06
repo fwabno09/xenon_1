@@ -3118,11 +3118,20 @@ fn paint_soft_edge_fill(
 ///
 /// Clamped defensively so the result is never a negative- or zero-width/
 /// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
+/// percentage is first clamped to `[-100_000, 100_000]`, matching
+/// [`ImageCrop`]'s own deliberately-signed decal insets rather than
+/// rejecting the sign — `a:fillRect` is a `CT_RelativeRect` over the
+/// *signed* `ST_Percentage`, and a negative side pushes this quad
+/// *outward* past that canvas edge, so the stretched image overscans and
+/// the overhang simply falls outside the pixmap ([`fill_quad_image`]
+/// paints through `tiny_skia`'s own pixmap-bounds clip, so an oversized
+/// quad costs nothing and cannot panic). The clamp bounds that overscan at
+/// one canvas dimension per side, so the quad spans at most 3x the canvas
+/// on either axis. See `xenon_core::theme::bg_blip_fill_fill_rect`'s own
+/// doc comment for the real fixture (`poi_aptia.pptx`, `t="-1000"
+/// b="-1000"` on both its master and its layout background) whose
+/// PowerPoint COM export falsified an earlier "never negative" assumption
+/// here. Then `x1`/`y1` is floored at `x0`/`y0` so an
 /// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
 /// collapses that axis to a single point (a zero-width paint, not an
 /// inverted or panicking one) rather than swapping the quad's own corners.
@@ -3134,7 +3143,7 @@ fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
