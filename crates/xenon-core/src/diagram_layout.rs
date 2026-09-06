@@ -2259,13 +2259,6 @@ fn layout_shape(layout_tree: &RawTree, name: &str) -> Option<usize> {
     walk(layout_tree, layout_node_by_name(layout_tree, name)?)
 }
 
-/// How many straight segments each of `leftBrace`'s four quarter-arcs is
-/// flattened into. At this fixture's 32x147 device-pixel brace the
-/// horizontal radius is 16px, so the worst-case sagitta is
-/// `r * (1 - cos(90/8/2 deg))` = 0.08px — under a tenth of a pixel, and
-/// well inside the rasteriser's own antialiasing.
-const BRACE_ARC_SEGMENTS: usize = 8;
-
 /// ECMA-376's `leftBrace` preset, evaluated for one box and flattened
 /// into the stroke-only open polyline [`PathKind::CustomPolygon`]
 /// already paints for a callout's leader line.
@@ -2301,10 +2294,7 @@ const BRACE_ARC_SEGMENTS: usize = 8;
 fn left_brace_polyline(layout_tree: &RawTree, shape: usize, r#box: Box4) -> Option<CustomPath> {
     #[allow(clippy::cast_precision_loss)]
     let (w, h) = (r#box.2 as f64, r#box.3 as f64);
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let adj = |idx: &str, default: f64| -> f64 {
+    let adj = |idx: &str| -> Option<f64> {
         direct_child_by_local(layout_tree, shape, b"adjLst")
             .and_then(|lst| {
                 let RawKind::Element { children, .. } = &layout_tree.node(lst).kind else {
@@ -2317,70 +2307,17 @@ fn left_brace_polyline(layout_tree: &RawTree, shape: usize, r#box: Box4) -> Opti
             })
             .and_then(|c| element_attr_utf8(layout_tree, c, b"val"))
             .and_then(|v| v.parse::<f64>().ok())
-            .map_or(default, |v| v * 100_000.0)
+            .map(|v| v * 100_000.0)
     };
-    let a2 = adj("2", 50_000.0).clamp(0.0, 100_000.0);
-    let ss = w.min(h);
-    let q2 = (100_000.0 - a2).min(a2);
-    let max_adj1 = q2 / 2.0 * h / ss;
-    let a1 = adj("1", 8_333.0).clamp(0.0, max_adj1);
-    let (y1, y3) = (ss * a1 / 100_000.0, h * a2 / 100_000.0);
-    let (y4, wd2) = (y3 + y1, w / 2.0);
-
-    // group8 moved `CustomPolygon`'s vertices out of the kind and into
-    // the `CustomPath` side table, where they are a `Vec` rather than a
-    // fixed `CUSTOM_POLYGON_MAX_POINTS` array -- so this accumulates
-    // directly and keeps its own count for the contour `len`.
-    let mut pts: Vec<(i32, i32)> = Vec::new();
-    let mut n = 0usize;
-    let mut push = |x: f64, y: f64, n: &mut usize| {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            pts.push((
-                (x / w * 100_000.0).round() as i32,
-                (y / h * 100_000.0).round() as i32,
-            ));
-        }
-        *n += 1;
-    };
-    // `(cx, cy, start_deg, sweep_deg)` — the four arcs, each already
-    // resolved to its own centre by the rule above, in path order.
-    let arcs = [
-        (w, h - y1, 90.0f64, 90.0f64),
-        (0.0, y4, 0.0, -90.0),
-        (0.0, y3 - y1, 90.0, -90.0),
-        (w, y1, 180.0, 90.0),
-    ];
-    push(w, h, &mut n); // moveTo (r, b)
-    for (i, &(cx, cy, start, sweep)) in arcs.iter().enumerate() {
-        // The two `a:lnTo`s sit between arcs 1-2 and 3-4.
-        if i == 1 {
-            push(wd2, y4, &mut n);
-        } else if i == 3 {
-            push(wd2, y1, &mut n);
-        }
-        for s in 1..=BRACE_ARC_SEGMENTS {
-            #[allow(clippy::cast_precision_loss)]
-            let t = s as f64 / BRACE_ARC_SEGMENTS as f64;
-            let a = (start + sweep * t).to_radians();
-            push(cx + wd2 * a.cos(), cy + y1 * a.sin(), &mut n);
-        }
-    }
-    let contours = vec![xenon_raster::scene::CustomContour {
-        // `len` is a `u32` in the side-table representation.
-        len: u32::try_from(n).ok()?,
-        sub: 0,
-        // The preset's own second `<a:path fill="none">` -- the brace is
-        // a stroke and nothing else, which is also why its style label
-        // carries `a:fillRef@idx="0"`.
-        fill: xenon_raster::scene::PathFillMode::None,
-        stroke: true,
-        // Open: the first and last points are the box's bottom-right and
-        // top-right corners, and a closing edge between them would draw
-        // a line down the brace's open side that PowerPoint does not.
-        closed: false,
-    }];
-    Some(CustomPath { pts, contours })
+    // The evaluation itself now lives in `crate::shape_kind`, shared with
+    // the `a:prstGeom` reader that needs the identical geometry for a
+    // drawing part's own `leftBrace`/`rightBrace` shapes -- one source of
+    // truth for a path this module measured against PowerPoint, rather
+    // than two that would drift. `mirror_x: false` is the `leftBrace`
+    // form, the only one a `dgm:shape @type` has ever asked this module
+    // for; an absent `dgm:adj` falls to the same ECMA default the shared
+    // evaluator applies for an empty `<a:avLst/>`.
+    crate::shape_kind::brace_polyline(w, h, adj("1"), adj("2"), false)
 }
 
 /// The font size for the shape named `pres_name`, in hundredths of a
