@@ -2763,7 +2763,18 @@ fn prim_font_sz_resolved(layout_tree: &RawTree, for_name: &str, depth: u8) -> Op
     if depth == 0 {
         return None;
     }
-    let found = find_prim_font_sz_constr(layout_tree, layout_tree.root_index(), for_name)?;
+    let Some(found) = find_prim_font_sz_constr(layout_tree, layout_tree.root_index(), for_name)
+    else {
+        // A node may also declare its own size in its OWN `constrLst`,
+        // with no `for`/`forName` to point anywhere else — ECMA's plain
+        // reading of an unqualified constraint, and what `orgChart1`
+        // does: each of `rootText`/`rootText1`/`rootText3` carries a bare
+        // `<dgm:constr type="primFontSz" val="65"/>`. The four layouts
+        // that came before all used the `forName` form, so this is only
+        // consulted when that form finds nothing and cannot change what
+        // any of them resolve.
+        return own_prim_font_sz(layout_tree, for_name);
+    };
     if let Some(v) = element_attr_utf8(layout_tree, found, b"val").and_then(|v| v.parse::<f64>().ok())
     {
         return Some(v);
@@ -2773,6 +2784,36 @@ fn prim_font_sz_resolved(layout_tree: &RawTree, for_name: &str, depth: u8) -> Op
     }
     let target = element_attr_utf8(layout_tree, found, b"refForName")?;
     prim_font_sz_resolved(layout_tree, &target, depth - 1)
+}
+
+/// The `primFontSz` a node declares in its own `constrLst`, unqualified
+/// by `for`/`forName` — a constraint that names no other node applies to
+/// the node that declares it.
+fn own_prim_font_sz(layout_tree: &RawTree, name: &str) -> Option<f64> {
+    let node = layout_node_by_name(layout_tree, name)?;
+    let RawKind::Element { children, .. } = &layout_tree.node(node).kind else {
+        return None;
+    };
+    children.iter().copied().find_map(|c| {
+        let RawKind::Element { name: n, children: cc, .. } = &layout_tree.node(c).kind else {
+            return None;
+        };
+        if local_tag(n) != b"constrLst" {
+            return None;
+        }
+        cc.iter().copied().find_map(|k| {
+            let RawKind::Element { name: kn, .. } = &layout_tree.node(k).kind else {
+                return None;
+            };
+            (local_tag(kn) == b"constr"
+                && element_attr_utf8(layout_tree, k, b"type").as_deref() == Some("primFontSz")
+                && element_attr_utf8(layout_tree, k, b"forName").is_none()
+                && element_attr_utf8(layout_tree, k, b"for").is_none())
+            .then(|| element_attr_utf8(layout_tree, k, b"val"))
+            .flatten()
+            .and_then(|v| v.parse::<f64>().ok())
+        })
+    })
 }
 
 /// The `<dgm:constr type="primFontSz" forName="{for_name}">` node itself,
