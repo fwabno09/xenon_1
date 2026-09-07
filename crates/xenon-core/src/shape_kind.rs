@@ -1957,6 +1957,175 @@ fn read_gd_list(text: &str, section: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// How many straight segments each of a brace's four quarter-arcs is
+/// flattened into. At `crate::diagram_layout`'s own fixture's 32x147
+/// device-pixel brace the horizontal radius is 16px, so the worst-case
+/// sagitta is `r * (1 - cos(90/8/2 deg))` = 0.08px — under a tenth of a
+/// pixel, and well inside the rasteriser's own antialiasing.
+pub(crate) const BRACE_ARC_SEGMENTS: usize = 8;
+
+/// `a:prstGeom` `leftBrace`/`rightBrace` `adj1` — ECMA-376's documented
+/// default, the one an empty `<a:avLst/>` resolves to.
+const BRACE_DEFAULT_ADJ1: f64 = 8_333.0;
+
+/// `a:prstGeom` `leftBrace`/`rightBrace` `adj2` — ECMA-376's documented
+/// default: the tip at mid-height.
+const BRACE_DEFAULT_ADJ2: f64 = 50_000.0;
+
+/// ECMA-376's `leftBrace` preset (and, mirrored in x, `rightBrace`),
+/// evaluated for one `w` x `h` box and flattened into the stroke-only open
+/// polyline [`PathKind::CustomPolygon`] already paints for a callout's
+/// leader line. `adj1`/`adj2` are in ECMA's own 1/100000 units; `None`
+/// takes [`BRACE_DEFAULT_ADJ1`]/[`BRACE_DEFAULT_ADJ2`].
+///
+/// The preset is two `a:lnTo`s and four quarter `a:arcTo`s, and its
+/// guide list is followed literally:
+///
+/// ```text
+/// a2 = pin 0 adj2 100000     y1 = ss * a1 / 100000
+/// q3 = min(100000-a2, a2)/2  y3 = h * a2 / 100000
+/// maxAdj1 = q3 * h / ss      y4 = y3 + y1
+/// a1 = pin 0 adj1 maxAdj1    ss = min(w, h),  wd2 = w/2
+/// ```
+///
+/// with the path `(r,b)` -> arc -> `(hc,y4)` -> arc -> arc ->
+/// `(hc,y1)` -> arc -> `(r,t)`. Each `a:arcTo` is resolved the way
+/// ECMA defines it: the ellipse centre is placed so the current point
+/// sits at `stAng` on radii `(wR, hR)`, then the sweep runs to
+/// `stAng + swAng`.
+///
+/// **The `leftBrace` form was checked landmark by landmark against
+/// PowerPoint's own export** rather than trusted from the algebra — see
+/// `crate::diagram_layout`'s own `left_brace_polyline`, this function's
+/// original home and still one of its two callers, for that measurement.
+///
+/// **`mirror_x` is what makes the same evaluation serve `rightBrace`**:
+/// the two presets are each other's reflection across the box's vertical
+/// centre line, so every point's own `x` becomes `w - x` and nothing else
+/// changes (a brace's tip stays at the same `a2` fraction of `h` from the
+/// top either way — the reflection is in x only). Verified against the
+/// real PowerPoint export of `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide22. Its taller `rightBrace` sits
+/// in a 48x288 device-pixel box spanning x 824..872, and the export's own
+/// blue ink there runs x 824..873 with 281-283 stacked pixels in each of
+/// the columns x 846..849 and only 4-8 in every other column: **both stems
+/// on the box's vertical centre line (848), both pairs of ends on its LEFT
+/// edge (824), and the tip on its RIGHT edge (872)** — the `leftBrace`
+/// evaluation's own landmarks with x complemented, and nothing else moved.
+///
+/// The contour is deliberately **open and unfilled**: the preset's own
+/// `<a:path fill="none">` says so, real authored braces carry
+/// `a:fillRef@idx="0"` alongside, and a closing edge between the first
+/// and last points would draw a line down the brace's open side that
+/// PowerPoint does not.
+pub(crate) fn brace_polyline(
+    w: f64,
+    h: f64,
+    adj1: Option<f64>,
+    adj2: Option<f64>,
+    mirror_x: bool,
+) -> Option<CustomPath> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let a2 = adj2.unwrap_or(BRACE_DEFAULT_ADJ2).clamp(0.0, 100_000.0);
+    let ss = w.min(h);
+    let q2 = (100_000.0 - a2).min(a2);
+    let max_adj1 = q2 / 2.0 * h / ss;
+    let a1 = adj1.unwrap_or(BRACE_DEFAULT_ADJ1).clamp(0.0, max_adj1);
+    let (y1, y3) = (ss * a1 / 100_000.0, h * a2 / 100_000.0);
+    let (y4, wd2) = (y3 + y1, w / 2.0);
+
+    let mut pts: Vec<(i32, i32)> = Vec::new();
+    let mut n = 0usize;
+    let mut push = |x: f64, y: f64, n: &mut usize| {
+        let x = if mirror_x { w - x } else { x };
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            pts.push((
+                (x / w * 100_000.0).round() as i32,
+                (y / h * 100_000.0).round() as i32,
+            ));
+        }
+        *n += 1;
+    };
+    // `(cx, cy, start_deg, sweep_deg)` — the four arcs, each already
+    // resolved to its own centre by the rule above, in path order.
+    let arcs = [
+        (w, h - y1, 90.0f64, 90.0f64),
+        (0.0, y4, 0.0, -90.0),
+        (0.0, y3 - y1, 90.0, -90.0),
+        (w, y1, 180.0, 90.0),
+    ];
+    push(w, h, &mut n); // moveTo (r, b)
+    for (i, &(cx, cy, start, sweep)) in arcs.iter().enumerate() {
+        // The two `a:lnTo`s sit between arcs 1-2 and 3-4.
+        if i == 1 {
+            push(wd2, y4, &mut n);
+        } else if i == 3 {
+            push(wd2, y1, &mut n);
+        }
+        for s in 1..=BRACE_ARC_SEGMENTS {
+            #[allow(clippy::cast_precision_loss)]
+            let t = s as f64 / BRACE_ARC_SEGMENTS as f64;
+            let a = (start + sweep * t).to_radians();
+            push(cx + wd2 * a.cos(), cy + y1 * a.sin(), &mut n);
+        }
+    }
+    let contours = vec![CustomContour {
+        len: u32::try_from(n).ok()?,
+        sub: 0,
+        fill: PathFillMode::None,
+        stroke: true,
+        closed: false,
+    }];
+    Some(CustomPath { pts, contours })
+}
+
+/// A `leftBrace`/`rightBrace` `a:prstGeom`'s own flattened outline
+/// ([`brace_polyline`]), or `None` for every other shape — including one
+/// with no `a:prstGeom`, and one whose authored extent is absent or
+/// non-positive (a brace has no coordinate space to resolve its guides
+/// against without one, the same reason [`cust_geom_path`] rejects it).
+///
+/// **Why these two presets do not go through [`preset_name_kind`]'s own
+/// table**: every entry there is a `PathKind`, a `Copy` enum evaluated
+/// against a box later, and a brace is not expressible as one — it is an
+/// *open, unfilled* path, which only [`PathKind::CustomPolygon`] plus a
+/// `CustomPath` side-table entry can carry. `preset_name_kind` therefore
+/// still answers `Rect` for both names, and this function runs ahead of it
+/// in [`slide_path_kinds`]' own chain, exactly as
+/// [`scene3d_wireframe_kind`] already does for its own case.
+///
+/// Real fixture: `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.
+/// aspx_id=5864.pptx` slide22's two `Right Brace` shapes, each authoring
+/// `<a:prstGeom prst="rightBrace"><a:avLst/></a:prstGeom>` with a 3pt blue
+/// `a:ln` and `a:fillRef@idx="0"`. Before this they fell through to the
+/// unknown-preset `Rect` default and painted as two stroked rectangles
+/// where PowerPoint draws two braces.
+fn brace_prst_path(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<CustomPath> {
+    let prst_geom_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"prstGeom".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(prst_geom_bytes).ok()?;
+    let mirror_x = match extract_own_attr(text, 0, "prst")?.as_str() {
+        "leftBrace" => false,
+        "rightBrace" => true,
+        _ => return None,
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let (w, h) = (ext_emu.0 as f64, ext_emu.1 as f64);
+    brace_polyline(
+        w,
+        h,
+        extract_named_adj_guide_value(text, "adj1").map(f64::from),
+        extract_named_adj_guide_value(text, "adj2").map(f64::from),
+        mirror_x,
+    )
+}
+
 /// Every shape in `tree` whose `prstGeom` resolves to something other
 /// than the default [`PathKind::Rect`] (i.e. currently: every `ellipse`)
 /// — deliberately not a full `(id, kind)` table for every shape, since
@@ -2037,6 +2206,15 @@ fn collect_kinds(
                     // for `prstMaterial="legacyWireframe"` instead. It
                     // returns `None` for every other shape, so the
                     // pre-existing pair below is unaffected.
+                    //
+                    // [`brace_prst_path`] is the same kind of precedence
+                    // rule, for the same reason: `leftBrace`/`rightBrace`
+                    // are real `a:prstGeom` presets whose outline is an
+                    // OPEN, UNFILLED path, which no `PathKind` variant can
+                    // express -- so they resolve here, ahead of the table,
+                    // rather than in `preset_name_kind` (which still
+                    // answers `Rect` for both). `None` for every other
+                    // shape, so the pair below is unaffected by it too.
                     if let Some(wire) = scene3d_wireframe_kind(
                         &sp_pr.unknown,
                         sp_pr_ext_emu(sp_pr),
@@ -2044,6 +2222,11 @@ fn collect_kinds(
                     ) {
                         out.push((s.id, PathKind::CustomPolygon { id: s.id }));
                         paths.push((s.id, wire));
+                    } else if let Some(brace) =
+                        brace_prst_path(&sp_pr.unknown, sp_pr_ext_emu(sp_pr))
+                    {
+                        out.push((s.id, PathKind::CustomPolygon { id: s.id }));
+                        paths.push((s.id, brace));
                     } else if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
@@ -5079,5 +5262,88 @@ mod tests {
             &[(0, 0), (100_000, 0), (50_000, 100_000)],
             "vertices land as x100_000 fractions of the declared path box"
         );
+    }
+    /// The real fixture's own authored brace: `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22's
+    /// `Right Brace 2`, verbatim, and its own `a:ext`.
+    const BRACE_GEOM: &[u8] = br#"<a:prstGeom prst="rightBrace"><a:avLst/></a:prstGeom>"#;
+    const BRACE_EXT: (i64, i64) = (457_200, 2_743_200);
+
+    #[test]
+    fn a_right_brace_prst_geom_resolves_an_open_unfilled_polyline() {
+        let path = brace_prst_path(&bag_with(BRACE_GEOM), BRACE_EXT)
+            .expect("rightBrace is in scope");
+        assert_eq!(path.contours.len(), 1);
+        let c = &path.contours[0];
+        assert_eq!(c.fill, PathFillMode::None, "a brace is a stroke and nothing else");
+        assert!(c.stroke);
+        assert!(
+            !c.closed,
+            "closing a brace would draw a line down its own open side"
+        );
+        // moveTo, four 8-segment arcs, two lnTos.
+        assert_eq!(path.pts.len(), 1 + 4 * BRACE_ARC_SEGMENTS + 2);
+        assert_eq!(c.len as usize, path.pts.len());
+    }
+
+    #[test]
+    fn right_brace_is_the_x_mirror_of_left_brace() {
+        // The two presets are each other's reflection across the box's
+        // vertical centre line: same y at every vertex, x complemented.
+        let (w, h) = (457_200.0, 2_743_200.0);
+        let left = brace_polyline(w, h, None, None, false).expect("a positive box");
+        let right = brace_polyline(w, h, None, None, true).expect("a positive box");
+        assert_eq!(left.pts.len(), right.pts.len());
+        for (i, (&(lx, ly), &(rx, ry))) in left.pts.iter().zip(right.pts.iter()).enumerate() {
+            assert_eq!(ly, ry, "vertex {i} must keep its own height");
+            assert_eq!(lx, 100_000 - rx, "vertex {i} must mirror in x");
+        }
+    }
+
+    #[test]
+    fn a_right_brace_points_right_and_ends_on_its_boxs_left_edge() {
+        // Every landmark below is read off the real PowerPoint export of
+        // that slide22's own taller brace -- see `brace_polyline`'s doc
+        // comment for the measured pixel columns.
+        let path = brace_prst_path(&bag_with(BRACE_GEOM), BRACE_EXT).expect("in scope");
+        let (first, last) = (path.pts[0], path.pts[path.pts.len() - 1]);
+        assert_eq!(first, (0, 100_000), "the path starts at the box's bottom-left");
+        assert_eq!(last, (0, 0), "and ends at its top-left");
+        let min_x = path.pts.iter().map(|p| p.0).min().expect("non-empty");
+        let max_x = path.pts.iter().map(|p| p.0).max().expect("non-empty");
+        assert_eq!(min_x, 0, "the two ends sit on the box's own left edge");
+        assert_eq!(max_x, 100_000, "and the tip reaches its right edge");
+        let tip = path
+            .pts
+            .iter()
+            .find(|p| p.0 == 100_000)
+            .expect("a vertex on the right edge");
+        assert_eq!(tip.1, 50_000, "the default adj2 puts the tip at mid-height");
+        // Both stems on the vertical centre line: four vertices land
+        // there, an `a:lnTo` endpoint and an arc endpoint per stem, so the
+        // ink runs y 1389..48611 and 51389..98611 of the box. In that
+        // export's own 288px-tall box that is 136 + 136 = 272 pixels of
+        // stem, which the 4px-wide 3pt stroke rounds out to the 281-283
+        // the export actually stacks in each of columns 846..849.
+        let mut stems: Vec<i32> = path
+            .pts
+            .iter()
+            .filter(|p| p.0 == 50_000)
+            .map(|p| p.1)
+            .collect();
+        stems.sort_unstable();
+        assert_eq!(
+            stems,
+            vec![1_389, 48_611, 51_389, 98_611],
+            "two stems, each an arc endpoint and an a:lnTo endpoint"
+        );
+    }
+
+    #[test]
+    fn a_non_brace_prst_geom_resolves_no_brace_path() {
+        assert!(brace_prst_path(&bag_with(FIXTURE_GEOM), FIXTURE_EXT).is_none());
+        assert!(bag_with(BRACE_GEOM).entries().len() == 1);
+        // No authored extent: no coordinate space for the guides.
+        assert!(brace_prst_path(&bag_with(BRACE_GEOM), (0, 0)).is_none());
     }
 }

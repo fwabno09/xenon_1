@@ -7254,6 +7254,14 @@ fn build_glyph_runs(
     scene: &ResolvedScene,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
     let mut out = Vec::new();
+    // Every `a:buAutoNum` paragraph's own resolved label, counted once
+    // over the whole slide before any layout happens -- see
+    // `resolve_auto_num_bullet_labels` for the counting rules and their
+    // fixtures. Computed here rather than inside the bullet pass at the
+    // end because the LAYOUT pass below needs it too: whether a paragraph
+    // paints a mark decides whether its own first line takes `@indent`
+    // (`paragraph_paints_a_bullet`).
+    let auto_num_labels = resolve_auto_num_bullet_labels(&text_runs, paragraph_bullets);
     let mut current_shape: Option<ObjectId> = None;
     let mut next_line_index: u32 = 0;
     // `a:pPr/a:spcBef`/`a:spcAft` (`ResolvedParagraphSpacing`'s own doc
@@ -7294,6 +7302,10 @@ fn build_glyph_runs(
     let mut prev_space_after_emu: i64 = 0;
     let mut is_first_para_in_shape = true;
     let mut prev_emitted_paragraph_index: Option<u32> = None;
+    // The size of the last line laid down so far in this shape, blank
+    // spacer paragraphs included -- what the NEXT paragraph's own first
+    // line sits under. See `ParaAdvance::preceding_line_sz_centipt`.
+    let mut last_line_sz_centipt: Option<i32> = None;
     // `(shape_id, paragraph_index, first_line_index)` for every paragraph
     // this loop actually produces at least one line for -- a run-less
     // paragraph contributes no `text_runs` entry at all (see
@@ -7324,6 +7336,7 @@ fn build_glyph_runs(
             prev_space_after_emu = 0;
             is_first_para_in_shape = true;
             prev_emitted_paragraph_index = None;
+            last_line_sz_centipt = None;
         }
 
         // The shape's own resolved insets, looked up once per paragraph
@@ -7398,6 +7411,8 @@ fn build_glyph_runs(
             prev_space_after_emu = blank
                 .and_then(|s| s.space_after)
                 .map_or(0, |v| spacing_to_emu(v, blank_sz));
+            // This blank paragraph IS the line the next one sits under.
+            last_line_sz_centipt = Some(blank_sz);
             is_first_para_in_shape = false;
         }
         prev_emitted_paragraph_index = Some(paragraph_index);
@@ -7445,8 +7460,16 @@ fn build_glyph_runs(
                 cumulative_gap_emu,
                 authored_line_height_emu,
                 ln_spc_reduction_pct1000,
+                preceding_line_sz_centipt: last_line_sz_centipt,
             },
         ));
+        // Every line this paragraph goes on to emit carries its own
+        // reference size, so that is what the paragraph BELOW sits under.
+        // A paragraph whose last wrapped line ends in a differently-sized
+        // run is the one case this simplification misses; no fixture here
+        // shows PowerPoint distinguishing it, and the alternative is
+        // re-deriving each paragraph's final line before it is laid out.
+        last_line_sz_centipt = Some(reference_sz);
         para_first_line.push((shape_id, paragraph_index, next_line_index));
         prev_space_after_emu = spacing
             .and_then(|s| s.space_after)
@@ -7461,7 +7484,12 @@ fn build_glyph_runs(
         // bullet mark itself takes `marL + indent` (applied in the bullet
         // pass below). See `paragraph_paints_a_bullet` for the fixture.
         let para_first_line_indent_emu =
-            if paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets) {
+            if paragraph_paints_a_bullet(
+                shape_id,
+                paragraph_index,
+                paragraph_bullets,
+                &auto_num_labels,
+            ) {
                 0
             } else {
                 resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
@@ -7759,11 +7787,21 @@ fn build_glyph_runs(
         let mut current_ln_spc_reduction: Option<i32> = None;
         let mut running_baseline_emu = 0i64;
         let mut prev_line_index: Option<u32> = None;
+        // The size of the line directly above the one being placed. Within
+        // a paragraph that is simply the previous emitted line; at a
+        // paragraph's own first line it is `ParaAdvance::
+        // preceding_line_sz_centipt`, which counts the blank spacer
+        // paragraphs this walk never sees.
+        let mut prev_line_sz_centipt: Option<i32> = None;
+        let mut current_para_first_line_index: Option<u32> = None;
+        let mut current_preceding_line_sz_centipt: Option<i32> = None;
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
                 current_authored_line_height_emu = gaps[gap_idx].authored_line_height_emu;
                 current_ln_spc_reduction = gaps[gap_idx].ln_spc_reduction_pct1000;
+                current_para_first_line_index = Some(gaps[gap_idx].first_line_index);
+                current_preceding_line_sz_centipt = gaps[gap_idx].preceding_line_sz_centipt;
                 gap_idx += 1;
             }
             let own_sz_emu = i64::from(g.sz_centipt) * 127;
@@ -7778,10 +7816,22 @@ fn build_glyph_runs(
                     // advance, see this pass's own doc comment above.
                     own_sz_emu
                 } else {
+                    // The line directly above this one: the previous
+                    // emitted line within a paragraph, or -- at a
+                    // paragraph's own first line -- whatever
+                    // `preceding_line_sz_centipt` recorded, blank spacer
+                    // paragraphs included.
+                    let above_sz_centipt = if current_para_first_line_index == Some(g.line_index) {
+                        current_preceding_line_sz_centipt
+                    } else {
+                        prev_line_sz_centipt
+                    };
                     current_authored_line_height_emu.unwrap_or_else(|| {
                         reduce_by_ln_spc_reduction(
-                            scaled_default_line_pitch_emu(
+                            mixed_size_default_line_pitch_emu(
+                                above_sz_centipt,
                                 g.sz_centipt,
+                                g.font_bytes,
                                 insets.line_spacing_pct1000,
                             ),
                             current_ln_spc_reduction,
@@ -7790,6 +7840,7 @@ fn build_glyph_runs(
                 };
                 running_baseline_emu = running_baseline_emu.saturating_add(pitch_emu);
                 prev_line_index = Some(g.line_index);
+                prev_line_sz_centipt = Some(g.sz_centipt);
             }
             // Solved backwards against this ENTRY's own size (not the
             // line-starting entry's), so every entry of a
@@ -7928,12 +7979,34 @@ fn build_glyph_runs(
     // same line as the text it marks even though it never shares that
     // text's own `line_index` value.
     for pb in paragraph_bullets {
-        let Some(BulletKind::Char(ref glyph)) = pb.kind else {
-            continue;
+        // The mark this paragraph paints: an `a:buChar`'s own authored
+        // glyph, or an `a:buAutoNum`'s own already-counted label
+        // (`resolve_auto_num_bullet_labels`, run at the top of this
+        // function). Anything else -- `a:buNone`, absent, an empty
+        // `a:buChar@char`, an `a:buAutoNum` whose paragraph took no number
+        // (empty) or whose scheme this engine does not format -- paints
+        // nothing, exactly as before.
+        //
+        // **Kept in lockstep with `paragraph_paints_a_bullet`**, which the
+        // layout pass above consulted to decide whether this paragraph's
+        // own first line takes `@indent`: the two must agree, or a
+        // paragraph gets a hanging indent with no mark in it (or a mark
+        // sitting on top of its own text). Both now read the same
+        // `auto_num_labels` slice for the auto-number half.
+        let glyph_owned;
+        let glyph: &str = match pb.kind {
+            Some(BulletKind::Char(ref g)) if !g.is_empty() => g.as_str(),
+            Some(BulletKind::AutoNum { .. }) => {
+                let Some(label) =
+                    auto_num_label_for(pb.shape_id, pb.paragraph_index, &auto_num_labels)
+                else {
+                    continue;
+                };
+                glyph_owned = label.to_owned();
+                glyph_owned.as_str()
+            }
+            _ => continue,
         };
-        if glyph.is_empty() {
-            continue;
-        }
         let Some(&(_, _, first_line_index)) = para_first_line
             .iter()
             .find(|&&(sid, pi, _)| sid == pb.shape_id && pi == pb.paragraph_index)
@@ -7957,6 +8030,31 @@ fn build_glyph_runs(
         let reference_line_start_offset_emu = reference.line_start_offset_emu;
         let reference_color = reference.color;
         let reference_font_bytes = reference.font_bytes.unwrap_or(CARLITO_REGULAR);
+        // **An auto-number is set in its own paragraph's first run's
+        // weight; an `a:buChar` mark is not.** PowerPoint's own export of
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22 is unambiguous about the first half: every
+        // one of that slide's seven `arabicPeriod` numbers is drawn in
+        // BOLD ITALIC, matching the `b="1" i="1"` on the run each one
+        // marks ("Caring", "Captivating", ...), while this pass painted
+        // them upright regular.
+        //
+        // The distinction is not arbitrary. An auto-number is *text this
+        // engine composes out of the paragraph's own character
+        // formatting*, so it inherits that formatting; an `a:buChar` is a
+        // glyph the document names outright, together with the
+        // `a:buFont`/`a:buSzPct`/`a:buClr` that dress it. So this reads
+        // the reference run's weight for `AutoNum` only, and every
+        // `a:buChar` bullet keeps the exact `(false, false)` it has always
+        // had -- no fixture here shows PowerPoint doing otherwise for one,
+        // and inventing a behaviour change for the far more common bullet
+        // kind on no evidence is how a fidelity fix becomes a regression.
+        let is_auto_num = matches!(pb.kind, Some(BulletKind::AutoNum { .. }));
+        let (bullet_bold, bullet_italic) = if is_auto_num {
+            (reference.bold, reference.italic)
+        } else {
+            (false, false)
+        };
         // `a:buSzPct`/`a:buSzPts` against the paragraph's own reference
         // run size -- `Pts` is already an absolute centipoint size (see
         // `ResolvedParagraphBullet::size`'s own doc comment), unlike
@@ -7997,14 +8095,23 @@ fn build_glyph_runs(
         // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
         // the overwhelmingly common default (host fonts disabled) case, so
         // `bullet_font_bytes` still resolves exactly as before then.
+        //
+        // The weight asked for is `bullet_bold`/`bullet_italic` above --
+        // `(false, false)` for every `a:buChar`, exactly as before, and
+        // the reference run's own pair for an auto-number. Without this
+        // the slide22 fixture's numbers resolved Carlito REGULAR even
+        // though the runs they mark are Bold Italic, because its
+        // `a:buFont typeface="+mj-lt"` sends them down this `resolve_face`
+        // branch rather than the `reference_font_bytes` fallback (which
+        // already carries the reference run's own selected weight).
         let host_bullet_font_bytes = pb
             .font_typeface
             .as_deref()
-            .and_then(|tf| host_face(tf, false, false));
+            .and_then(|tf| host_face(tf, bullet_bold, bullet_italic));
         let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
             pb.font_typeface
                 .as_deref()
-                .map(|tf| resolve_face(family_for_typeface(tf), false, false))
+                .map(|tf| resolve_face(family_for_typeface(tf), bullet_bold, bullet_italic))
                 .unwrap_or(reference_font_bytes)
         });
         // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
@@ -8059,7 +8166,7 @@ fn build_glyph_runs(
         } else {
             let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
                 pb.font_typeface.as_deref().map_or_else(
-                    || glyph.clone(),
+                    || glyph.to_owned(),
                     |tf| {
                         glyph
                             .chars()
@@ -8068,7 +8175,7 @@ fn build_glyph_runs(
                     },
                 )
             } else {
-                glyph.clone()
+                glyph.to_owned()
             };
             let Some(shaped) =
                 reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
@@ -8170,8 +8277,13 @@ fn build_glyph_runs(
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
-                bold: false,
-                italic: false,
+                // A real weight file is always selected above, so these
+                // never reach `xenon_raster::render::paint_glyph_run`'s
+                // own `font_bytes == None` faux-transform fallback -- they
+                // ride alongside the matching face exactly as
+                // `text_run_to_glyph_run` sets them for ordinary text.
+                bold: bullet_bold,
+                italic: bullet_italic,
                 font_bytes: Some(bullet_font_bytes),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
@@ -8212,6 +8324,23 @@ fn build_glyph_runs(
 struct ParaAdvance {
     /// This paragraph's own first `line_index` within its shape.
     first_line_index: u32,
+    /// The size of the line directly ABOVE this paragraph's own first
+    /// line, or `None` when this paragraph starts its shape.
+    ///
+    /// Needed because the second pass walks only the lines that produced
+    /// entries, while a run-less paragraph between two real ones is still
+    /// a real line in PowerPoint's own stack — it just folds its advance
+    /// into [`Self::cumulative_gap_emu`] instead of emitting anything. To
+    /// [`mixed_size_default_line_pitch_emu`] that blank line is the line
+    /// above, and using the previous *emitted* line's size instead would
+    /// charge a size change to the wrong step.
+    ///
+    /// Real fixture: `poi_aascu.org_workarea_downloadasset.aspx_id=5864.
+    /// pptx` slide22 separates its 20pt list items with 20pt blank
+    /// spacers, and every one of those steps already matches PowerPoint
+    /// exactly. Reading the previous emitted line's 24pt subtitle across
+    /// the first spacer would have moved a step that is already correct.
+    preceding_line_sz_centipt: Option<i32>,
     /// The cumulative inter-paragraph gap (summed `a:spcAft` + `a:spcBef`
     /// pairs, plus every skipped run-less paragraph's own full blank-line
     /// advance) applying from this paragraph's first line onward.
@@ -8328,6 +8457,101 @@ fn authored_line_advance_emu(
 /// since the two always compose in that order at both call sites
 /// ([`build_glyph_runs`]'s blank-paragraph fold and its per-line
 /// running-baseline walk).
+/// [`scaled_default_line_pitch_emu`] for a line whose own size differs
+/// from the size of the line directly above it: the default advance spans
+/// **the previous line's descent plus this line's ascent**, not 1.2em of
+/// this line's own size alone.
+///
+/// **Why the flat model is right until a size changes, and only then wrong.**
+/// [`xenon_core::text::default_line_pitch_emu`]'s 1.2em is a measured
+/// value and stays exactly that here: this function splits that same 1.2em
+/// between the two lines it actually spans, in the proportions the font's
+/// own `winAscent`/`winDescent` give, instead of charging all of it to the
+/// lower line. For two lines of equal size the split sums back to the
+/// identical 1.2em, which is why this is not merely *close* to the old
+/// behaviour there but returns [`scaled_default_line_pitch_emu`]'s own
+/// value verbatim — the same-size path is short-circuited below rather
+/// than recomputed, so it cannot drift by even one EMU of rounding.
+///
+/// **Measured** on `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide22 against its real PowerPoint
+/// export (960x720, 9525 EMU/px). That slide stacks a 32pt line, a 24pt
+/// line, then 20pt list items separated by 20pt blank spacers:
+///
+/// * every 20pt-to-20pt step matches PowerPoint exactly at 64px today, and
+///   is left byte-identical by this function;
+/// * the one 32pt-to-24pt step does not: PowerPoint advances ~41.4px where
+///   1.2 x 24pt gives 38.4px, and that ~3px then carries down the entire
+///   block below it.
+///
+/// Carlito's `winAscent`/`winDescent` are 1950/550 per 2048 em units,
+/// so this returns `1.2 x (550 x 32pt + 1950 x 24pt) / 2500` = 392582 EMU
+/// = 41.22px for that step, inside the +-0.5px an ink-row edge can
+/// resolve. Every one of that slide's ten ink bands then lands within
+/// 1px of PowerPoint's own rows, against a mean 2.6px error before.
+///
+/// **Scope, stated rather than implied.** Only the DEFAULT pitch is
+/// touched: a paragraph with an authored `a:lnSpc` keeps that value
+/// unchanged (an authored line height is an explicit instruction, not a
+/// metric to interpolate), and `line_spacing_pct1000` and
+/// `lnSpcReduction` still scale the result exactly as before. One font
+/// supplies both ratios — the lower line's, whose entry is the one being
+/// placed — because `prev_sz_centipt` may be a blank spacer paragraph
+/// that has no resolved face of its own; the two lines are the same
+/// family in every fixture here, and the ratio only ever decides how the
+/// fixed 1.2em is split.
+///
+/// **A run-less spacer paragraph's own blank line still advances flat,
+/// and that asymmetry is deliberate.** The advance *out of* a blank line
+/// spans correctly — the emitted line below it reads that blank's size as
+/// its `preceding_line_sz_centipt` — but the advance *into* one is summed
+/// in `build_glyph_runs`' first pass, which runs before any face is
+/// resolved: a paragraph with no runs has no `a:rPr` and so no font to
+/// take a descent/ascent ratio from, and substituting the engine's own
+/// default face there would be inventing a metric rather than reading
+/// one. So `scaled_default_line_pitch_emu` still sizes that step off the
+/// blank's own size alone. The gap is visible on
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1, whose
+/// 28pt spacer sits under a 34pt line; closing it needs the blank's face,
+/// which is a resolver change, not a change here.
+fn mixed_size_default_line_pitch_emu(
+    prev_sz_centipt: Option<i32>,
+    sz_centipt: i32,
+    font_bytes: Option<&'static [u8]>,
+    line_spacing_pct1000: i64,
+) -> i64 {
+    let flat = || scaled_default_line_pitch_emu(sz_centipt, line_spacing_pct1000);
+    // Same size (the overwhelmingly common case), no line above at all, or
+    // a face whose OS/2 metrics this engine cannot read: the measured flat
+    // model, bit-for-bit.
+    let Some(prev_sz_centipt) = prev_sz_centipt else {
+        return flat();
+    };
+    if prev_sz_centipt == sz_centipt {
+        return flat();
+    }
+    let Some((asc_pct1000, desc_pct1000)) = font_bytes.and_then(win_ascent_descent_ratios_pct1000)
+    else {
+        return flat();
+    };
+    let total_pct1000 = asc_pct1000.saturating_add(desc_pct1000);
+    if total_pct1000 <= 0 {
+        return flat();
+    }
+    // One unreduced fraction, one `round_emu` site (App K B.46), the same
+    // discipline `spacing_to_emu` documents: the 6/5 is
+    // `default_line_pitch_emu`'s own measured 1.2em, and dividing by
+    // `total_pct1000` is what keeps the two shares summing back to it.
+    round_emu(
+        (i128::from(desc_pct1000) * i128::from(prev_sz_centipt)
+            + i128::from(asc_pct1000) * i128::from(sz_centipt))
+            * 127
+            * 6
+            * i128::from(line_spacing_pct1000),
+        i128::from(total_pct1000) * 5 * 100_000,
+    )
+}
+
 fn scaled_default_line_pitch_emu(sz_centipt: i32, line_spacing_pct1000: i64) -> i64 {
     round_emu(
         i128::from(default_line_pitch_emu(sz_centipt)) * i128::from(line_spacing_pct1000),
@@ -8373,9 +8597,262 @@ fn resolved_paragraph_margins(
         .map_or((0, 0), |a| (a.margin_l_emu, a.margin_r_emu))
 }
 
+/// One auto-numbered bullet's own rendered label -- `n` formatted per
+/// `a:buAutoNum@type` (ECMA-376 `ST_TextAutonumberScheme`). `None` for a
+/// scheme this engine does not format, which the caller treats exactly
+/// like an unpainted bullet: a documented, narrower-than-ECMA slice, not a
+/// wrong mark.
+///
+/// **The slice is the Latin-numeral half of `ST_TextAutonumberScheme`'s
+/// own 41 values** -- the arabic/alpha/roman families crossed with the
+/// four `Period`/`ParenR`/`ParenBoth`/`Plain` suffix forms. The remaining
+/// values are the CJK, Hebrew, Thai, Hindi and circled-numeral families,
+/// every one of which needs a numeral system this function does not
+/// implement; formatting them as Western digits would be a confidently
+/// wrong mark rather than a missing one. Corpus support for where the line
+/// falls: across all 185 decks in `Test_Examples`, every `a:buAutoNum` on
+/// a slide is `arabicPeriod` (102 of them) or `romanUcPeriod` (1).
+///
+/// `n` is the already-resolved ordinal ([`resolve_auto_num_bullet_labels`]
+/// owns the counting, including `@startAt`). A non-positive `n` has no
+/// alphabetic or Roman form, so those schemes yield `None` there rather
+/// than an invented one; the arabic forms still render it verbatim, the
+/// same "transcribe what the document says" posture the rest of this
+/// module takes for out-of-range authored values.
+fn auto_num_bullet_label(scheme: &str, n: i64) -> Option<String> {
+    let (family, suffix) = scheme.strip_prefix("arabic").map_or_else(
+        || {
+            scheme.strip_prefix("alphaLc").map_or_else(
+                || {
+                    scheme.strip_prefix("alphaUc").map_or_else(
+                        || {
+                            scheme.strip_prefix("romanLc").map_or_else(
+                                || {
+                                    scheme
+                                        .strip_prefix("romanUc")
+                                        .map(|s| (AutoNumFamily::RomanUpper, s))
+                                },
+                                |s| Some((AutoNumFamily::RomanLower, s)),
+                            )
+                        },
+                        |s| Some((AutoNumFamily::AlphaUpper, s)),
+                    )
+                },
+                |s| Some((AutoNumFamily::AlphaLower, s)),
+            )
+        },
+        |s| Some((AutoNumFamily::Arabic, s)),
+    )?;
+    let numeral = match family {
+        AutoNumFamily::Arabic => n.to_string(),
+        AutoNumFamily::AlphaLower => alpha_numeral(n, b'a')?,
+        AutoNumFamily::AlphaUpper => alpha_numeral(n, b'A')?,
+        AutoNumFamily::RomanLower => roman_numeral(n)?.to_lowercase(),
+        AutoNumFamily::RomanUpper => roman_numeral(n)?,
+    };
+    match suffix {
+        "Period" => Some(format!("{numeral}.")),
+        "ParenR" => Some(format!("{numeral})")),
+        "ParenBoth" => Some(format!("({numeral})")),
+        "Plain" => Some(numeral),
+        // `arabicDbPeriod`/`arabicDbPlain` (full-width CJK digits) and any
+        // other unrecognized suffix -- not this slice's own forms.
+        _ => None,
+    }
+}
+
+/// [`auto_num_bullet_label`]'s own numeral-system axis, split out from its
+/// suffix axis so the two are matched once each rather than as one 20-arm
+/// cross product.
+#[derive(Clone, Copy)]
+enum AutoNumFamily {
+    /// `arabic*` -- `1`, `2`, `3`.
+    Arabic,
+    /// `alphaLc*` -- `a`, `b`, ... `z`, `aa`, `ab`.
+    AlphaLower,
+    /// `alphaUc*` -- `A`, `B`, ... `Z`, `AA`, `AB`.
+    AlphaUpper,
+    /// `romanLc*` -- `i`, `ii`, `iii`.
+    RomanLower,
+    /// `romanUc*` -- `I`, `II`, `III`.
+    RomanUpper,
+}
+
+/// `n` as a bijective base-26 alphabetic numeral starting at `first`
+/// (`b'a'` or `b'A'`): 1 -> `a`, 26 -> `z`, 27 -> `aa`, 28 -> `ab`. `None`
+/// for `n < 1`, which has no such form.
+///
+/// Bijective, not plain base-26: there is no zero digit, so each step
+/// subtracts one before taking the remainder. PowerPoint's own list
+/// numbering wraps the same way (`z` is followed by `aa`, never by `{`).
+fn alpha_numeral(n: i64, first: u8) -> Option<String> {
+    if n < 1 {
+        return None;
+    }
+    let mut rest = n;
+    let mut digits = Vec::new();
+    while rest > 0 {
+        let index = (rest - 1) % 26;
+        // `index` is 0..=25 by construction, so this cast is exact and the
+        // sum stays inside ASCII; `u8::try_from` keeps REL-REQ-5's
+        // no-panic posture regardless.
+        digits.push(char::from(first + u8::try_from(index).unwrap_or(0)));
+        rest = (rest - 1) / 26;
+    }
+    digits.reverse();
+    Some(digits.into_iter().collect())
+}
+
+/// `n` as an uppercase Roman numeral (the lowercase schemes lowercase the
+/// result). `None` outside `1..=3999`, the range standard additive-
+/// subtractive Roman notation covers without overbars.
+fn roman_numeral(n: i64) -> Option<String> {
+    if !(1..=3999).contains(&n) {
+        return None;
+    }
+    const TABLE: [(i64, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut rest = n;
+    let mut out = String::new();
+    for (value, numeral) in TABLE {
+        while rest >= value {
+            out.push_str(numeral);
+            rest -= value;
+        }
+    }
+    Some(out)
+}
+
+/// Every `a:buAutoNum` paragraph's own resolved label, as
+/// `(shape_id, paragraph_index, label)` -- the whole-slide counting pass
+/// [`ResolvedParagraphBullet`]'s own doc comment defers here, run once per
+/// `build_glyph_runs` call and then read by both
+/// [`paragraph_paints_a_bullet`] (which needs to know a mark WILL be
+/// painted before it lays the paragraph's own first line out) and the
+/// bullet pass itself (which paints it).
+///
+/// **Counters are keyed `(shape, level)`** ([`ResolvedParagraphBullet::
+/// level`] carries the real fixture for why level is part of the key), and
+/// the walk relies on `paragraph_bullets` being in document order within
+/// each shape, which [`crate::text::resolve_slide_paragraph_bullets`]'s own
+/// `enumerate()` guarantees. Three rules, each matched against a real
+/// corpus deck rather than read off the schema:
+///
+/// 1. **An EMPTY paragraph takes no number and disturbs no counter.**
+///    `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+///    id=5864.pptx` slide22 authors fourteen `arabicPeriod` paragraphs of
+///    which seven are empty spacers; its real PowerPoint export numbers the
+///    seven non-empty ones 1-7 (it is a slide about "The Seven C's"), not
+///    1-14 with gaps. Emptiness is read off `text_runs`, which skips a
+///    paragraph with no runs -- the same source the bullet pass itself uses
+///    to find a paragraph's own first line.
+/// 2. **A non-empty, non-auto-numbered paragraph ends the list at its own
+///    level and every deeper one**, so the next numbered paragraph there
+///    starts over. `Test_Examples/pptx/poi_bug62513.pptx` slide8 opens with
+///    an `a:buNone` "Defined Goals" heading and then numbers the four
+///    paragraphs after it 1-4.
+/// 3. **A numbered paragraph resets every counter DEEPER than its own
+///    level** (re-entering a sublist restarts that sublist) but continues
+///    its own. This is rule 1's own fixture's companion case: the
+///    `poi_au.asn.aes...Maloney.pptx` slide2 deck on
+///    [`ResolvedParagraphBullet::level`], whose three level-0 numbered
+///    paragraphs stay 1, 2, 3 across seven interleaved deeper ones.
+///
+/// `@startAt` applies where a counter STARTS, which is exactly ECMA's own
+/// "the number at which to start" and exactly how PowerPoint writes it:
+/// `Test_Examples/pptx/poi_customGeo.pptx` numbers slide21's five
+/// paragraphs 1-5 and then authors `startAt="6"` on slide22's single
+/// paragraph to continue the same visual list across the slide break.
+fn resolve_auto_num_bullet_labels(
+    text_runs: &[ResolvedTextRun],
+    paragraph_bullets: &[ResolvedParagraphBullet],
+) -> Vec<(ObjectId, u32, String)> {
+    let mut out = Vec::new();
+    // One live counter per `(shape, level)`: the scheme it is counting in
+    // (a change of scheme at one level starts a new list) and the number
+    // the NEXT paragraph at that level takes.
+    let mut counters: Vec<(ObjectId, u8, String, i64)> = Vec::new();
+    for pb in paragraph_bullets {
+        let has_text = text_runs
+            .iter()
+            .any(|r| r.shape_id == pb.shape_id && r.paragraph_index == pb.paragraph_index);
+        if !has_text {
+            // Rule 1: an empty paragraph is a spacer, not a list item.
+            continue;
+        }
+        let Some(BulletKind::AutoNum {
+            ref scheme,
+            start_at,
+        }) = pb.kind
+        else {
+            // Rule 2: this paragraph ends any list at its own level or
+            // deeper.
+            counters.retain(|(sid, lvl, _, _)| !(*sid == pb.shape_id && *lvl >= pb.level));
+            continue;
+        };
+        let n = match counters
+            .iter_mut()
+            .find(|(sid, lvl, _, _)| *sid == pb.shape_id && *lvl == pb.level)
+        {
+            Some((_, _, counting_scheme, next)) if counting_scheme == scheme => {
+                let n = *next;
+                *next = next.saturating_add(1);
+                n
+            }
+            Some((_, _, counting_scheme, next)) => {
+                // Same level, different scheme -- a new list.
+                let n = i64::from(start_at.unwrap_or(1));
+                counting_scheme.clone_from(scheme);
+                *next = n.saturating_add(1);
+                n
+            }
+            None => {
+                let n = i64::from(start_at.unwrap_or(1));
+                counters.push((pb.shape_id, pb.level, scheme.clone(), n.saturating_add(1)));
+                n
+            }
+        };
+        // Rule 3: a numbered paragraph restarts every sublist under it.
+        counters.retain(|(sid, lvl, _, _)| !(*sid == pb.shape_id && *lvl > pb.level));
+        if let Some(label) = auto_num_bullet_label(scheme, n) {
+            out.push((pb.shape_id, pb.paragraph_index, label));
+        }
+    }
+    out
+}
+
+/// This paragraph's own already-resolved auto-number label, if it has one
+/// ([`resolve_auto_num_bullet_labels`]).
+fn auto_num_label_for(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    auto_num_labels: &[(ObjectId, u32, String)],
+) -> Option<&str> {
+    auto_num_labels
+        .iter()
+        .find(|(sid, pi, _)| *sid == shape_id && *pi == paragraph_index)
+        .map(|(_, _, label)| label.as_str())
+}
+
 /// Whether this paragraph will actually paint a bullet mark -- the same
 /// condition the bullet pass itself applies (`a:buChar` with a non-empty
-/// glyph; `a:buNone`/`a:buAutoNum`/absent all paint nothing).
+/// glyph, or an `a:buAutoNum` whose label
+/// [`resolve_auto_num_bullet_labels`] actually resolved; `a:buNone`/absent
+/// paint nothing, and so does an `a:buAutoNum` in a numeral system
+/// [`auto_num_bullet_label`] does not format).
 ///
 /// Needed because ECMA-376 §21.1.2.2.7's `@indent` shifts a paragraph's
 /// **first line**, and which glyph that first line starts with depends on
@@ -8393,12 +8870,13 @@ fn paragraph_paints_a_bullet(
     shape_id: ObjectId,
     paragraph_index: u32,
     paragraph_bullets: &[ResolvedParagraphBullet],
+    auto_num_labels: &[(ObjectId, u32, String)],
 ) -> bool {
     paragraph_bullets.iter().any(|pb| {
         pb.shape_id == shape_id
             && pb.paragraph_index == paragraph_index
             && matches!(pb.kind, Some(BulletKind::Char(ref g)) if !g.is_empty())
-    })
+    }) || auto_num_label_for(shape_id, paragraph_index, auto_num_labels).is_some()
 }
 
 /// This paragraph's own resolved `a:pPr@indent` in EMU, `0` when it has
@@ -11739,11 +12217,25 @@ mod build_glyph_runs_wrapping_tests {
     /// (shape id=8), the fixture that motivated the running-baseline
     /// model: paragraphs sized 40/34/34/(run-less 28)/24/20pt with no
     /// `a:lnSpc`/`a:spcBef`/`a:spcAft` authored anywhere. Each emitted
-    /// line advances by the default 1.2em pitch of its own size, and the
     /// skipped run-less spacer paragraph contributes one full blank-line
-    /// advance of its own `a:endParaRPr@sz` -- the real PowerPoint export
-    /// steps its baselines 54-55px / 44.8px / 38.4px for the 34/28/24pt
-    /// cases, all 1.2 x the line's own em within +-2px.
+    /// advance of its own `a:endParaRPr@sz`, and every advance spans the line
+    /// above's descent plus its own ascent
+    /// ([`mixed_size_default_line_pitch_emu`]) -- which for the two
+    /// equal-sized 34pt lines is exactly the 1.2em of their own size, and for
+    /// the three steps that DO change size is not.
+    ///
+    /// **This test previously asserted the flat 1.2em for all four steps.**
+    /// It was written when that was the whole model, off an export reading of
+    /// "54-55px / 44.8px / 38.4px for the 34/28/24pt cases, all 1.2 x the
+    /// line's own em within +-2px" -- a tolerance wide enough to cover both
+    /// models, so it never distinguished them. Re-measured directly against
+    /// that same export: this shape's own ink spans 248px from its first band
+    /// to its last in PowerPoint, 244px under the flat model and **248px**
+    /// under this one, and the slide's own blurabs against the export goes
+    /// **11.707 -> 10.613**. The per-band deltas are not quoted here because
+    /// this engine still wraps `TextBox 7`'s own 34pt paragraphs onto
+    /// different lines than PowerPoint does, which moves ink rows for a
+    /// reason this pass does not address.
     #[test]
     fn build_glyph_runs_advances_by_each_lines_own_default_pitch_and_keeps_a_skipped_run_less_paragraphs_blank_line_advance(
     ) {
@@ -11777,25 +12269,37 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 5, "five emitted lines: {glyph_runs:?}");
         let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
         let steps: Vec<i64> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        let carlito = Some(CARLITO_REGULAR);
         assert_eq!(
             steps,
             vec![
-                // Title lines 1 and 2: each advances by the default
-                // pitch of its own 34pt size.
+                // 40pt -> 34pt: a size change, so this spans the 40pt
+                // line's descent and the 34pt line's ascent.
+                mixed_size_default_line_pitch_emu(Some(4000), 3400, carlito, 100_000),
+                // 34pt -> 34pt: equal sizes, so still exactly the flat
+                // 1.2em of that size -- unchanged by the spanning model,
+                // and asserted as the flat value to say so outright.
                 default_line_pitch_emu(3400),
-                default_line_pitch_emu(3400),
-                // The Ferguson line: its own 24pt default pitch PLUS the
-                // skipped 28pt spacer paragraph's full blank-line
-                // advance -- the blank line must not vanish.
-                default_line_pitch_emu(2800) + default_line_pitch_emu(2400),
-                // The Harvard line: its own 20pt default pitch.
-                default_line_pitch_emu(2000),
+                // The Ferguson line: the skipped 28pt spacer paragraph's
+                // own full blank-line advance (the blank line must not
+                // vanish), then the 24pt line spanning that 28pt blank's
+                // descent -- NOT the 34pt line above it, which the blank
+                // stands between.
+                default_line_pitch_emu(2800)
+                    + mixed_size_default_line_pitch_emu(Some(2800), 2400, carlito, 100_000),
+                // The Harvard line: 24pt -> 20pt, another size change.
+                mixed_size_default_line_pitch_emu(Some(2400), 2000, carlito, 100_000),
             ],
-            "the five emitted lines' baseline-to-baseline advances must \
-             be each line's own default 1.2em pitch, with the run-less \
-             spacer paragraph's own full blank-line advance folded in \
-             before the 24pt line: {baselines:?}"
+            "each emitted line's advance spans the line above's descent \
+             plus its own ascent, with the run-less spacer paragraph's own \
+             full blank-line advance folded in before the 24pt line and \
+             standing as the line the 24pt one sits under: {baselines:?}"
         );
+        // The equal-size step is the flat pitch and the size-changing ones
+        // are not -- stated as an assertion so the test cannot silently
+        // degenerate into "whatever the function returns".
+        assert_eq!(steps[1], default_line_pitch_emu(3400));
+        assert_ne!(steps[3], default_line_pitch_emu(2000));
     }
 
     // -- `a:buChar` bullets (Char kind only; AutoNum/None/absent stay
@@ -11995,6 +12499,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char(glyph.to_string())),
             size: None,
             font_typeface: None,
+            level: 0,
         }
     }
 
@@ -12075,6 +12580,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: Some(PctOrPts::Pct(50_000)), // 50%
             font_typeface: None,
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -12121,6 +12627,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())), // real fixture's own raw byte
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -12168,6 +12675,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00D8}".to_string())),
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -12222,6 +12730,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())),
             size: None,
             font_typeface: Some("Webdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -12243,6 +12752,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
         let glyph_runs2 =
@@ -12257,35 +12767,389 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// One `a:buAutoNum` paragraph entry, for the counting tests below.
+    fn auto_num_bullet_for(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        level: u8,
+        scheme: &str,
+        start_at: Option<i32>,
+    ) -> ResolvedParagraphBullet {
+        ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index,
+            kind: Some(BulletKind::AutoNum {
+                scheme: scheme.to_string(),
+                start_at,
+            }),
+            size: None,
+            font_typeface: None,
+            level,
+        }
+    }
+
     #[test]
-    fn build_glyph_runs_paints_no_bullet_for_an_autonum_paragraph() {
+    fn build_glyph_runs_paints_an_autonum_paragraphs_number() {
         // `BulletKind::AutoNum` is resolved (`crate::text::
-        // ResolvedParagraphBullet`) but deliberately not painted here --
-        // it needs list-level counter state across sibling paragraphs this
-        // per-paragraph pass has no way to track, a documented, narrower-
-        // than-ECMA first slice, not a silent gap.
+        // ResolvedParagraphBullet`) and painted: one extra entry carrying
+        // the formatted label, exactly as an `a:buChar` bullet gets one.
         let shape_id = ObjectId::from_key("bullet_autonum#1");
         let sz_centipt = 1800;
         let run = run_with_text(shape_id, 0, 0, "Numbered text", sz_centipt);
         let full_width_emu = total_advance(&run.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
-        let bullets = [ResolvedParagraphBullet {
+        let bullets = [auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", None)];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "an AutoNum bullet must synthesize exactly one paint entry: {glyph_runs:?}"
+        );
+        assert_eq!(
+            glyph_runs[1].1.glyphs,
+            shape_glyphs_emu("1.", sz_centipt, CARLITO_REGULAR),
+            "the first arabicPeriod item's own mark is \"1.\": {glyph_runs:?}"
+        );
+    }
+
+    #[test]
+    fn a_same_size_step_keeps_the_flat_measured_pitch_bit_for_bit() {
+        // The overwhelmingly common case, and the one this change must not
+        // move: two lines of one size still advance by exactly
+        // `default_line_pitch_emu`'s own measured 1.2em. Asserted against
+        // `scaled_default_line_pitch_emu` itself rather than a literal, so
+        // the two can never drift apart.
+        for sz in [1000, 1800, 2000, 2400, 3200, 5400] {
+            for pct in [100_000, 85_000] {
+                assert_eq!(
+                    mixed_size_default_line_pitch_emu(Some(sz), sz, Some(CARLITO_REGULAR), pct),
+                    scaled_default_line_pitch_emu(sz, pct),
+                    "equal sizes must take the flat pitch verbatim (sz={sz}, pct={pct})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_line_above_or_face_falls_back_to_the_flat_pitch() {
+        // A shape's own first line has nothing above it, and a face whose
+        // OS/2 metrics cannot be read gives no split to apply: both keep
+        // the historical value rather than a half-computed one (REL-REQ-5).
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(None, 2400, Some(CARLITO_REGULAR), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, None, 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(&[]), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000),
+            "adversarial non-font bytes degrade, never panic"
+        );
+    }
+
+    #[test]
+    fn a_size_change_spans_the_line_aboves_descent_plus_this_lines_ascent() {
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22's own 32pt-to-24pt step. Carlito's OS/2
+        // `usWinAscent`/`usWinDescent` are 1950/550 per a 2048 em, so the
+        // 1.2em is split 95215/26855 per 100000 and the advance is
+        // `1.2 x (550 x 3200 + 1950 x 2400) / 2500` centipoints of EMU.
+        let flat = scaled_default_line_pitch_emu(2400, 100_000);
+        assert_eq!(flat, 365_760, "1.2 x 24pt");
+        let mixed =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        assert_eq!(mixed, 392_582);
+        // 26822 EMU = 2.82px at this deck's 9525 EMU/px, against the ~3px
+        // the real PowerPoint export's own ink rows are short by.
+        assert_eq!(mixed - flat, 26_822);
+    }
+
+    #[test]
+    fn a_step_down_in_size_advances_less_than_a_step_up() {
+        // Direction sanity, and the property that makes this a *span*
+        // rather than a fudge: going 32pt -> 24pt must advance less than
+        // 24pt -> 32pt, and each must sit between the two flat pitches.
+        let down =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        let up =
+            mixed_size_default_line_pitch_emu(Some(2400), 3200, Some(CARLITO_REGULAR), 100_000);
+        let flat_small = scaled_default_line_pitch_emu(2400, 100_000);
+        let flat_large = scaled_default_line_pitch_emu(3200, 100_000);
+        assert!(down < up, "down={down} up={up}");
+        assert!(flat_small < down && down < flat_large, "down={down}");
+        assert!(flat_small < up && up < flat_large, "up={up}");
+    }
+
+    #[test]
+    fn an_autonum_mark_takes_its_paragraphs_first_runs_bold_and_italic() {
+        // PowerPoint's own export of `Test_Examples/pptx/poi_aascu.org_
+        // workarea_downloadasset.aspx_id=5864.pptx` slide22 draws all seven
+        // of its `arabicPeriod` numbers in BOLD ITALIC, matching the
+        // `b="1" i="1"` on the run each one marks. An auto-number is text
+        // this engine composes out of the paragraph's own character
+        // formatting, so it inherits that formatting.
+        let shape_id = ObjectId::from_key("autonum_weight#1");
+        let sz_centipt = 2000;
+        let run = run_with_text(shape_id, 0, 0, "Caring", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 4_000_000);
+        let run_styles = [ResolvedRunStyle {
             shape_id,
             paragraph_index: 0,
-            kind: Some(BulletKind::AutoNum {
-                scheme: "arabicPeriod".to_string(),
-                start_at: None,
-            }),
-            size: None,
-            font_typeface: None,
+            run_index: 0,
+            bold: true,
+            italic: true,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            typeface: None,
+            family: FontFamily::Carlito,
         }];
+        let bullets = [auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", None)];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let mark = &glyph_runs[1].1;
+        assert!(
+            mark.bold && mark.italic,
+            "the mark takes the run's own weight: {mark:?}"
+        );
+        assert_eq!(
+            mark.glyphs,
+            shape_glyphs_emu("1.", sz_centipt, crate::fonts::CARLITO_BOLD_ITALIC),
+            "and is shaped against the real Bold Italic face, not Regular"
+        );
+    }
+
+    #[test]
+    fn a_buchar_mark_keeps_its_own_regular_weight() {
+        // The other half of the same rule: an `a:buChar` is a glyph the
+        // document names outright, dressed by its own `a:buFont`/
+        // `a:buSzPct`/`a:buClr` rather than by the run's weight. Unchanged
+        // behaviour, pinned here so the auto-number rule above cannot
+        // silently widen onto the far more common bullet kind.
+        let shape_id = ObjectId::from_key("buchar_weight#1");
+        let sz_centipt = 2000;
+        let run = run_with_text(shape_id, 0, 0, "Caring", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 4_000_000);
+        let run_styles = [ResolvedRunStyle {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            bold: true,
+            italic: true,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            typeface: None,
+            family: FontFamily::Carlito,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "\u{2022}")];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let mark = &glyph_runs[1].1;
+        assert!(
+            !mark.bold && !mark.italic,
+            "an a:buChar mark stays upright regular: {mark:?}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_leaves_an_unformattable_autonum_scheme_unpainted() {
+        // The narrower-than-ECMA edge stays honest: a numeral system
+        // `auto_num_bullet_label` does not implement paints NOTHING rather
+        // than a confidently wrong Western digit.
+        let shape_id = ObjectId::from_key("bullet_autonum_cjk#1");
+        let run = run_with_text(shape_id, 0, 0, "Numbered text", 1800);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [auto_num_bullet_for(shape_id, 0, 0, "ea1ChsPeriod", None)];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
         assert_eq!(
             glyph_runs.len(),
             1,
-            "an AutoNum bullet must not synthesize a paint entry: {glyph_runs:?}"
+            "an unimplemented autonumber scheme must paint no mark: {glyph_runs:?}"
         );
+    }
+
+    #[test]
+    fn auto_num_labels_number_only_the_non_empty_paragraphs() {
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22 in miniature: numbered paragraphs with
+        // empty spacer paragraphs between them, which PowerPoint's own
+        // export numbers 1, 2, 3 -- not 1, 3, 5.
+        let shape_id = ObjectId::from_key("autonum_spacers#1");
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "one", 1800),
+            run_with_text(shape_id, 2, 0, "two", 1800),
+            run_with_text(shape_id, 4, 0, "three", 1800),
+        ];
+        let bullets: Vec<_> = (0..5)
+            .map(|pi| auto_num_bullet_for(shape_id, pi, 0, "arabicPeriod", None))
+            .collect();
+        let labels = resolve_auto_num_bullet_labels(&runs, &bullets);
+
+        assert_eq!(
+            labels,
+            vec![
+                (shape_id, 0, "1.".to_string()),
+                (shape_id, 2, "2.".to_string()),
+                (shape_id, 4, "3.".to_string()),
+            ],
+            "empty spacer paragraphs take no number and skip none"
+        );
+    }
+
+    #[test]
+    fn auto_num_labels_survive_interleaved_deeper_paragraphs() {
+        // `poi_au.asn.aes...Maloney.pptx` slide2 in miniature: level-0
+        // numbered paragraphs separated by unnumbered level-1 ones stay
+        // 1, 2 -- a deeper paragraph must not reset the shallower counter.
+        let shape_id = ObjectId::from_key("autonum_nested#1");
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "Rationale", 1800),
+            run_with_text(shape_id, 1, 0, "The problem", 1800),
+            run_with_text(shape_id, 2, 0, "What can we learn", 1800),
+        ];
+        let bullets = vec![
+            auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", None),
+            ResolvedParagraphBullet {
+                shape_id,
+                paragraph_index: 1,
+                kind: Some(BulletKind::Char("\u{2022}".to_string())),
+                size: None,
+                font_typeface: None,
+                level: 1,
+            },
+            auto_num_bullet_for(shape_id, 2, 0, "arabicPeriod", None),
+        ];
+        let labels = resolve_auto_num_bullet_labels(&runs, &bullets);
+
+        assert_eq!(
+            labels,
+            vec![
+                (shape_id, 0, "1.".to_string()),
+                (shape_id, 2, "2.".to_string()),
+            ],
+            "an interleaved DEEPER paragraph must not restart the level-0 count"
+        );
+    }
+
+    #[test]
+    fn auto_num_labels_restart_after_an_unnumbered_paragraph_at_the_same_level() {
+        // `poi_bug62513.pptx` slide8 in miniature: an `a:buNone` heading at
+        // the same level ends the list, so the next item is 1 again.
+        let shape_id = ObjectId::from_key("autonum_break#1");
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "one", 1800),
+            run_with_text(shape_id, 1, 0, "Defined Goals", 1800),
+            run_with_text(shape_id, 2, 0, "two", 1800),
+        ];
+        let bullets = vec![
+            auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", None),
+            ResolvedParagraphBullet {
+                shape_id,
+                paragraph_index: 1,
+                kind: Some(BulletKind::None),
+                size: None,
+                font_typeface: None,
+                level: 0,
+            },
+            auto_num_bullet_for(shape_id, 2, 0, "arabicPeriod", None),
+        ];
+        let labels = resolve_auto_num_bullet_labels(&runs, &bullets);
+
+        assert_eq!(
+            labels,
+            vec![
+                (shape_id, 0, "1.".to_string()),
+                (shape_id, 2, "1.".to_string()),
+            ],
+            "a same-level unnumbered paragraph ends the list"
+        );
+    }
+
+    #[test]
+    fn auto_num_labels_honour_start_at_where_the_counter_starts() {
+        // `poi_customGeo.pptx` slide22 carries `startAt="6"` to continue
+        // slide21's own 1-5 across the slide break; the paragraph after it
+        // continues from there rather than re-reading `startAt`.
+        let shape_id = ObjectId::from_key("autonum_startat#1");
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "six", 1800),
+            run_with_text(shape_id, 1, 0, "seven", 1800),
+        ];
+        let bullets = vec![
+            auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", Some(6)),
+            auto_num_bullet_for(shape_id, 1, 0, "arabicPeriod", Some(6)),
+        ];
+        let labels = resolve_auto_num_bullet_labels(&runs, &bullets);
+
+        assert_eq!(
+            labels,
+            vec![
+                (shape_id, 0, "6.".to_string()),
+                (shape_id, 1, "7.".to_string()),
+            ],
+            "@startAt seeds the counter once, at the point it starts"
+        );
+    }
+
+    #[test]
+    fn auto_num_bullet_label_formats_each_family_and_suffix() {
+        // The Latin-numeral slice, one case per family and one per suffix.
+        assert_eq!(auto_num_bullet_label("arabicPeriod", 1).as_deref(), Some("1."));
+        assert_eq!(auto_num_bullet_label("arabicParenR", 12).as_deref(), Some("12)"));
+        assert_eq!(
+            auto_num_bullet_label("arabicParenBoth", 3).as_deref(),
+            Some("(3)")
+        );
+        assert_eq!(auto_num_bullet_label("arabicPlain", 9).as_deref(), Some("9"));
+        assert_eq!(auto_num_bullet_label("alphaLcPeriod", 1).as_deref(), Some("a."));
+        assert_eq!(auto_num_bullet_label("alphaUcPeriod", 27).as_deref(), Some("AA."));
+        assert_eq!(auto_num_bullet_label("romanLcParenR", 4).as_deref(), Some("iv)"));
+        assert_eq!(
+            auto_num_bullet_label("romanUcPeriod", 1949).as_deref(),
+            Some("MCMXLIX.")
+        );
+        // Outside the slice: a real ECMA value this engine does not format.
+        assert_eq!(auto_num_bullet_label("ea1ChsPeriod", 1), None);
+        assert_eq!(auto_num_bullet_label("hebrew2Minus", 1), None);
+        // A real family with a suffix form outside the slice.
+        assert_eq!(auto_num_bullet_label("arabicDbPlain", 1), None);
+    }
+
+    #[test]
+    fn alpha_and_roman_numerals_have_no_form_below_one() {
+        // No alphabetic or Roman numeral exists for 0 or a negative count,
+        // so those schemes paint nothing rather than inventing one.
+        assert_eq!(alpha_numeral(0, b'a'), None);
+        assert_eq!(alpha_numeral(-1, b'A'), None);
+        assert_eq!(roman_numeral(0), None);
+        assert_eq!(roman_numeral(4000), None);
+        assert_eq!(auto_num_bullet_label("alphaLcPeriod", 0), None);
+        // The arabic families still transcribe an out-of-range count.
+        assert_eq!(auto_num_bullet_label("arabicPeriod", 0).as_deref(), Some("0."));
+    }
+
+    #[test]
+    fn alpha_numeral_wraps_bijectively_past_z() {
+        // Bijective base-26: `z` is followed by `aa`, never by a
+        // punctuation character one past `z` in ASCII.
+        assert_eq!(alpha_numeral(26, b'a').as_deref(), Some("z"));
+        assert_eq!(alpha_numeral(27, b'a').as_deref(), Some("aa"));
+        assert_eq!(alpha_numeral(28, b'a').as_deref(), Some("ab"));
+        assert_eq!(alpha_numeral(52, b'A').as_deref(), Some("AZ"));
+        assert_eq!(alpha_numeral(53, b'A').as_deref(), Some("BA"));
     }
 
     #[test]
@@ -12301,6 +13165,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: None,
             size: None,
             font_typeface: None,
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
         assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");
