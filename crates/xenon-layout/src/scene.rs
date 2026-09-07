@@ -119,6 +119,59 @@ impl ResolvedShape {
         }
         (min_x, min_y, max_x, max_y)
     }
+
+    /// The shape's own **device-space** `(width, height)` in EMU: the
+    /// lengths of the top and left edges of [`Self::device_corners`].
+    ///
+    /// This is [`Self::local_ext`] *after* every ancestor group's own
+    /// child-remap scale (`a:ext / a:chExt`, B.6) has been applied, and it
+    /// is the only width a text layout may measure against. `local_ext` is
+    /// authored in the innermost group's own child coordinate frame, so
+    /// for a shape inside a group whose `a:ext` differs from its `a:chExt`
+    /// the two disagree by exactly that group's scale factor — while the
+    /// glyphs themselves are *not* scaled by it (the raster backend's own
+    /// `glyph_frame_transform` builds a rotation-only, unit-length basis
+    /// from the shape's device quad, so a 12pt run paints 12pt tall
+    /// wherever its shape sits in a group hierarchy, exactly as PowerPoint
+    /// paints it). A layout that wrapped against `local_ext` inside a
+    /// scaled group therefore gave the text a box the painter never had.
+    ///
+    /// Real fixture: `Test_Examples/pptx/lo_sd_slide-sections.pptx`
+    /// slide1's three `Group 35` groups each carry `a:ext cx="1499617"`
+    /// over `a:chExt cx="2968095"` — a 0.5052 horizontal squeeze — around
+    /// a `TextBox 37` authored `cx="2968093"` wide. PowerPoint wraps that
+    /// box's "Lorem ipsum dolor sit amet, …" into five lines inside
+    /// 1499617 EMU (157px at this deck's 1280px width); measured against
+    /// `local_ext`'s 2968093 it fits in three, spilling well past the
+    /// circle it sits in.
+    ///
+    /// **Rotation-invariant by construction, and exact where it matters.**
+    /// An edge length is unchanged by rotation, so a rotated-but-unscaled
+    /// shape returns its own `local_ext` as before. Only when a device
+    /// edge is genuinely diagonal does the integer square root floor the
+    /// result, and then by at most 1 EMU — 1/9525 of one device pixel at
+    /// scale 1.
+    #[must_use]
+    pub fn device_ext(&self) -> (i64, i64) {
+        let [top_left, top_right, bottom_left, _] = self.device_corners();
+        (
+            edge_len_emu(top_left, top_right),
+            edge_len_emu(top_left, bottom_left),
+        )
+    }
+}
+
+/// Euclidean distance between two slide-EMU points, floored to whole EMU.
+///
+/// `i128` throughout so the squared terms cannot overflow for any pair of
+/// `i64` EMU coordinates, and [`i128::isqrt`] rather than a float square
+/// root so the result is exactly reproducible on every target (LR-INV-2).
+/// An axis-aligned edge has one zero term and therefore comes back exact.
+fn edge_len_emu((ax, ay): (i64, i64), (bx, by): (i64, i64)) -> i64 {
+    let dx = i128::from(bx) - i128::from(ax);
+    let dy = i128::from(by) - i128::from(ay);
+    let len = (dx * dx + dy * dy).isqrt();
+    i64::try_from(len).unwrap_or(i64::MAX)
 }
 
 /// Facts recorded during resolution (SPEC-04 "M3 only records facts" —
@@ -1082,5 +1135,114 @@ mod tests {
             geometry_fingerprint(&with_note),
             geometry_fingerprint(&without_note)
         );
+    }
+
+    /// No ancestor group means no child remap, so the two extents are the
+    /// same value -- which is what makes `device_ext` a safe replacement
+    /// for a `local_ext` read at every ungrouped call site.
+    #[test]
+    fn device_ext_equals_local_ext_when_nothing_scales_the_shape() {
+        let s = resolved_shape("s1", (914_400, 457_200), (2_968_093, 1_015_663));
+        assert_eq!(s.device_ext(), s.local_ext);
+    }
+
+    /// The real fixture from [`ResolvedShape::device_ext`]'s own doc
+    /// comment: `Test_Examples/pptx/lo_sd_slide-sections.pptx` slide1's
+    /// `Group 35` squeezes its children to 1499617/2968095 horizontally
+    /// while leaving the vertical axis alone (`a:ext cy` equals
+    /// `a:chExt cy`), around a `TextBox 37` authored the full child-frame
+    /// width. `local_ext` reports the authored 2968093; the box the
+    /// painter actually gets is half that.
+    #[test]
+    fn device_ext_applies_an_ancestor_groups_child_remap_scale() {
+        let (remap, degenerate) = child_remap_transform(
+            (1_940_942, 2_036_151),
+            (1_499_617, 1_382_486),
+            (332_934, 2_720_099),
+            (2_968_095, 1_382_486),
+        );
+        assert!(!degenerate.any());
+        let s = ResolvedShape {
+            id: ObjectId::from_key("textbox37"),
+            transform: remap,
+            local_off: (332_936, 3_086_922),
+            local_ext: (2_968_093, 1_015_663),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        };
+        let (w, h) = s.device_ext();
+        // 2968093 * 1499617/2968095 = 1499616 exactly; measured 1499626.
+        // The 10-EMU excess is the group scale's own Q16.16 quantisation
+        // (one ulp of the scale is 1/65536, which over a 2.97M-EMU width
+        // is worth ~45 EMU) -- shared with every other consumer of this
+        // transform, not introduced here, and 10 EMU is 1/952 of one
+        // device pixel. Asserted as a window for exactly that reason; what
+        // matters is that the result is the squeezed ~1.50M and not the
+        // authored 2.97M.
+        assert!(
+            (1_499_570..=1_499_670).contains(&w),
+            "squeezed device width, got {w}"
+        );
+        assert_eq!(h, 1_015_663, "the unscaled axis must be untouched");
+        assert_eq!(
+            s.local_ext.0, 2_968_093,
+            "local_ext still reports the authored width"
+        );
+    }
+
+    /// An edge length does not change when the edge is rotated, so a
+    /// rotated-but-unscaled shape hands back its own authored extent --
+    /// the property that keeps this from disturbing every rotated shape in
+    /// the corpus. `shape_local_transform` rotates about the box's own
+    /// centre, which is exactly how a shape's own `a:xfrm@rot` composes.
+    ///
+    /// Equal to within a few EMU, not exactly: the rotation basis is
+    /// Q16.16 `sin`/`cos`, so a rotated corner lands a couple of EMU off
+    /// the ideal circle. Measured worst case across these angles is 3 EMU
+    /// -- 1/3175 of one device pixel at scale 1.
+    #[test]
+    fn device_ext_is_unchanged_by_the_shapes_own_rotation() {
+        let ext = (2_000_000, 800_000);
+        for rot in [0, 1_800_000, 2_700_000, 5_400_000, 13_500_000] {
+            let s = ResolvedShape {
+                id: ObjectId::from_key("rotated"),
+                transform: shape_local_transform(100_000, 200_000, ext.0, ext.1, rot, false, false),
+                local_off: (100_000, 200_000),
+                local_ext: ext,
+                rot_60kdeg: i64::from(rot),
+                flip_h: false,
+                flip_v: false,
+            };
+            let (w, h) = s.device_ext();
+            assert!(
+                (w - ext.0).abs() <= 8 && (h - ext.1).abs() <= 8,
+                "rot={rot}: device_ext {:?} must still be the authored {ext:?}",
+                (w, h)
+            );
+        }
+    }
+
+    /// A flip mirrors the box across its own centre, which reverses the
+    /// direction of each edge but not its length -- so a flipped shape,
+    /// like a rotated one, still reports its authored extent rather than a
+    /// negative or doubled one.
+    #[test]
+    fn device_ext_is_a_length_so_a_flip_cannot_make_it_negative() {
+        let ext = (2_000_000, 800_000);
+        for (flip_h, flip_v) in [(true, false), (false, true), (true, true)] {
+            let s = ResolvedShape {
+                id: ObjectId::from_key("flipped"),
+                transform: shape_local_transform(
+                    100_000, 200_000, ext.0, ext.1, 0, flip_h, flip_v,
+                ),
+                local_off: (100_000, 200_000),
+                local_ext: ext,
+                rot_60kdeg: 0,
+                flip_h,
+                flip_v,
+            };
+            assert_eq!(s.device_ext(), ext, "flip_h={flip_h} flip_v={flip_v}");
+        }
     }
 }

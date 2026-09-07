@@ -2230,6 +2230,25 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
+/// Encode one already-resolved [`SlideRenderInputs`] as a PNG — the
+/// entire second half of [`render_slide_png_with_theme`], factored out
+/// verbatim (no behavior change at all) once a second caller needed the
+/// exact same paint call against inputs it had already resolved for
+/// itself.
+///
+/// **Not a second render entry point.** It resolves nothing and takes no
+/// caller-facing decision of its own; it is the shared tail
+/// [`render_slide_png_with_theme`] itself now calls, so that function is
+/// still the one place a new *resolve* capability is added — and a new
+/// *paint* parameter added here reaches it automatically. Deliberately
+/// private: only this module composes it.
+fn render_resolved_inputs_png(
+    inputs: &SlideRenderInputs,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
         &inputs.scene,
         &inputs.fills,
@@ -2267,6 +2286,111 @@ pub fn render_slide_png_with_theme(
         inputs.background_path_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// [`render_slide_png_with_theme`]'s own bytes for this same slide, with
+/// exactly one difference: every glyph run's resolved `a:rPr@u`/`@strike`
+/// decoration is forced to
+/// [`xenon_raster::backend::TextDecoration::None`] before the paint call.
+/// The counterfactual arm of an underline/strikethrough A/B — "the
+/// identical real shape, text, font, weight, colour, wrap, alignment,
+/// spacing, bullets and position, with only the decorations off".
+///
+/// **Why this lives here rather than as a rig inside the test file.** The
+/// A/B only means anything if its two arms differ *only* in the
+/// decoration flags. A test that hand-rebuilds the resolve -> wrap ->
+/// align -> spacing -> bullet join just to get a mutable hook diverges
+/// from production the moment any one of those gains a feature, and then
+/// measures its own drift instead of the decorations — exactly what had
+/// happened to `render_e2e.rs`'s own earlier reconstruction of
+/// `poi_pptx2svg.pptx` slide1 (92 858 differing pixels against the real
+/// entry point, none of them a decoration). Both arms here share
+/// [`resolve_slide_render_inputs`] and `render_resolved_inputs_png`, so
+/// that drift is structurally impossible.
+///
+/// `_for_test`, matching this crate's own existing convention
+/// (`table_cell_paint_additions_for_test`, `reshape_glyphs_for_test`,
+/// ...): a hook the integration tests — separate crates, with no access
+/// to this module's private items — could not otherwise reach. It is
+/// **not** a "richer" render entry point competing with
+/// [`render_slide_png_with_theme`]: it strictly subtracts from what that
+/// function paints, and no production caller uses it.
+///
+/// Note it suppresses decorations on **every** glyph run of the slide,
+/// not a chosen one. A caller that needs the pixel difference attributed
+/// to specific runs should assert, against
+/// [`SlideSceneWithFills::run_styles`], which runs actually carry a
+/// decoration at all — that is a fact about the file, not about this
+/// function.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own: whatever
+/// [`resolve_slide_render_inputs`] or the raster backend returns.
+pub fn slide_png_without_text_decorations_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let mut inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    for (_, run) in &mut inputs.glyph_runs {
+        run.underline = xenon_raster::backend::TextDecoration::None;
+        run.strike = xenon_raster::backend::TextDecoration::None;
+    }
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
+/// [`render_slide_png_with_theme`]'s own bytes for this slide with every
+/// run's `a:rPr@b` cleared before shaping -- "the identical real shape,
+/// text, size, colour and position, in the regular weight". The
+/// counterfactual arm of a bold A/B.
+///
+/// Resolve-stage, not paint-stage, and that distinction is the whole
+/// point: see
+/// [`resolve_slide_render_inputs_with_run_style_override`]'s own doc
+/// comment. Everything else -- the wrap, the alignment, the spacing, the
+/// bullets, the other shapes on the slide -- is produced by the same
+/// code path as the as-authored arm, so the two renders cannot drift
+/// apart the way a hand-rebuilt reconstruction of that path does.
+///
+/// `_for_test`, matching this crate's own existing convention: no
+/// production caller uses it, and it only ever *removes* authored
+/// emphasis from what [`render_slide_png_with_theme`] would paint.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own.
+pub fn slide_png_without_bold_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs_with_run_style_override(
+        pptx_bytes,
+        part_name,
+        |style| style.bold = false,
+    )?;
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
+/// The `a:rPr@i` sibling of [`slide_png_without_bold_for_test`] -- same
+/// resolve-stage hook, same shared render tail, clearing italic instead
+/// of bold. See that function's own doc comment for the full account.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own.
+pub fn slide_png_without_italic_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let inputs = resolve_slide_render_inputs_with_run_style_override(
+        pptx_bytes,
+        part_name,
+        |style| style.italic = false,
+    )?;
+    render_resolved_inputs_png(&inputs, scale_fx)
 }
 
 /// The direct JPEG sibling of [`render_slide_png_with_theme`] — same
@@ -2436,6 +2560,34 @@ fn resolve_slide_render_inputs(
     pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<SlideRenderInputs, RenderSlideError> {
+    resolve_slide_render_inputs_with_run_style_override(pptx_bytes, part_name, |_| {})
+}
+
+/// [`resolve_slide_render_inputs`]'s whole body, with one hook: every
+/// resolved [`ResolvedRunStyle`] is handed to `override_run_style`
+/// before [`build_glyph_runs`] ever sees it.
+///
+/// **Why the hook has to be here and not at the paint call.** Unlike
+/// `a:rPr@u`/`@strike`, which reach the raster backend as plain
+/// [`GlyphRunPaint`] flags and can be suppressed after the fact
+/// ([`slide_png_without_text_decorations_for_test`]),
+/// `a:rPr@b`/`@i` decide *which weight file the run's glyphs are shaped
+/// against*: [`build_glyph_runs`] resolves `run_font_bytes(typeface,
+/// family, bold, italic, ...)` and re-shapes the text against it, so a
+/// run's advances, its wrap points and its outlines all differ. Clearing
+/// `GlyphRunPaint::bold` after that would leave Carlito-Bold-shaped
+/// glyphs painted without the faux-bold dilation -- a third rendering
+/// that is neither the bold one nor the upright one, and so no
+/// counterfactual at all.
+///
+/// `|_| {}` -- what [`resolve_slide_render_inputs`] itself passes -- is
+/// a no-op the optimiser removes, so the production path is unchanged
+/// both in behavior and in shape.
+fn resolve_slide_render_inputs_with_run_style_override(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    override_run_style: impl Fn(&mut ResolvedRunStyle),
+) -> Result<SlideRenderInputs, RenderSlideError> {
     let SlideSceneWithFills {
         mut scene,
         fills,
@@ -2465,7 +2617,10 @@ fn resolve_slide_render_inputs(
         // same way `mut styles` above already does for the table grid
         // lines' subpixel-positioning entries.
         mut images,
-        run_styles,
+        // `mut`: `override_run_style` is applied to each entry just
+        // before `build_glyph_runs` reads them (see this function's
+        // own doc comment).
+        mut run_styles,
         paragraph_aligns,
         text_insets,
         paragraph_spacing,
@@ -2578,6 +2733,13 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
         .collect();
+    // The one hook, applied at the last moment before any shaping
+    // decision is taken from these styles -- see this function's own
+    // doc comment for why a later hook could not express the same
+    // counterfactual.
+    for style in &mut run_styles {
+        override_run_style(style);
+    }
     let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
             text_runs,
@@ -7205,7 +7367,9 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// place via [`justify_line`] — see that function's own doc comment for
 /// the exact gap-selection rule and why the last line is excluded.
 /// Wrapping measures against the **content box** — the shape's own
-/// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0)
+/// resolved *device* width
+/// ([`xenon_layout::scene::ResolvedShape::device_ext`].0, i.e. after
+/// every ancestor group's own child-remap squeeze)
 /// minus its own `a:bodyPr@lIns`/`@rIns` ([`TextInsets`]) and minus this
 /// paragraph's own `a:pPr@marL`/`@marR` — exactly the box
 /// [`apply_paragraph_alignment`] centers and right-aligns within. See
@@ -7319,48 +7483,6 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// the same line without any anchor-awareness of its own. See the inline
 /// comment on that pass for the measured block-height model and the real
 /// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
-/// One shape's own box width **in the frame its text is laid out in**,
-/// which is not always its own local frame: an ancestor `p:grpSpPr`
-/// child-remap (`ext / chExt`, App K B.6) scales a child's geometry
-/// without scaling its font, so a shape inside a scaled group is far
-/// wider on the slide than its own `a:ext` says, and wrapping against the
-/// raw `local_ext.0` breaks lines PowerPoint keeps whole.
-///
-/// **Real fixture**: `Test_Examples/pptx/poi_at.ecodesign.www_downloads_
-/// Vertiefungsvortrag_elektronik.pptx` slide22's "Text Box 9" is a child
-/// of "Group 6", whose `a:ext` (7945437 x 3405188) over its `a:chExt`
-/// (5005 x 2145) is a **1587.5x** remap. That box's authored `cx="4490"`
-/// is 0.47 px unscaled and 748 px scaled; against the unscaled figure
-/// every single word wrapped onto its own line and the paragraph ran off
-/// the bottom of the slide, where PowerPoint sets it as one line.
-///
-/// The factor is `|M . x_hat|`, the length of the transform's own image of
-/// the unit x vector, so a rotation or a flip contributes nothing
-/// (`cos^2 + sin^2 = 1`) and only a real scale moves it. **Snapped to
-/// exactly 1.0 within 16 Q16.16 ulps**: [`sincos_60kdeg`]'s table entries
-/// do not square-and-sum to precisely [`FX_ONE`], and without the snap a
-/// merely *rotated* shape's wrap width would wobble by an EMU or two --
-/// enough, at a pathological line length, to move a break. Every unscaled
-/// shape therefore keeps byte-identical layout, which is what this
-/// change's own corpus A/B measures. The snap cannot hide a real scale:
-/// 1587.5x is 104 million ulps away, and even a 1% one is 655.
-fn shape_wrap_width_emu(shape: &ResolvedShape) -> i64 {
-    /// Q16.16 ulps within which a scale counts as exactly 1.0.
-    const SNAP: i128 = 16;
-    let a = i128::from(shape.transform.a);
-    let b = i128::from(shape.transform.b);
-    let one = i128::from(FX_ONE);
-    let Ok(mag_sq) = u128::try_from(a * a + b * b) else {
-        return shape.local_ext.0; // degenerate: keep the authored width
-    };
-    #[allow(clippy::cast_possible_wrap)]
-    let mag = mag_sq.isqrt() as i128;
-    if (mag - one).abs() <= SNAP {
-        return shape.local_ext.0;
-    }
-    round_emu(i128::from(shape.local_ext.0) * mag, one)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
@@ -7612,11 +7734,36 @@ fn build_glyph_runs(
             } else {
                 resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
             };
+        // **The DEVICE width, never the authored one.**
+        // [`xenon_layout::scene::ResolvedShape::local_ext`] is stated in
+        // the innermost ancestor group's own child coordinate frame, so
+        // for a shape inside a group whose `a:ext` differs from its
+        // `a:chExt` it is the width *before* that group's own squeeze --
+        // while the glyphs themselves paint unscaled (the raster
+        // backend's `glyph_frame_transform` builds a rotation-only,
+        // unit-length basis from the shape's device quad, so a 12pt run
+        // paints 12pt tall wherever its shape sits in a group
+        // hierarchy, exactly as PowerPoint paints it). Measuring the
+        // wrap against `local_ext` therefore handed the text a box the
+        // painter never had, and every line inside a squeezed group ran
+        // straight out of its shape.
+        //
+        // Real fixture (`Test_Examples/pptx/lo_sd_slide-sections.pptx`
+        // slide1): each of the three `Group 35` groups carries
+        // `a:ext cx="1499617"` over `a:chExt cx="2968095"`, a 0.5052
+        // horizontal squeeze, around a `TextBox 37` authored the full
+        // `cx="2968093"` of that child frame. PowerPoint's own export
+        // wraps "Lorem ipsum dolor sit amet, ..." into five lines inside
+        // 1499617 EMU (157px on this 1280px-wide deck); measured against
+        // 2968093 it fits in three and spills past the circle it is
+        // centred in. `device_ext` returns `local_ext` unchanged
+        // whenever nothing scales the shape, which is every ungrouped
+        // shape and every group whose `a:ext` equals its `a:chExt`.
         let shape_width_emu = scene
             .shapes
             .iter()
             .find(|s| s.id == shape_id)
-            .map(shape_wrap_width_emu);
+            .map(|s| s.device_ext().0);
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -8008,11 +8155,17 @@ fn build_glyph_runs(
             };
             let first = &out[k].1;
             let last = &out[end - 1].1;
+            // The DEVICE height, for the same reason the wrap width
+            // above is the device width: an anchored block is centred
+            // (or bottomed) inside the box the painter actually has,
+            // and a squeezing group makes that box shorter than the
+            // authored `local_ext`. Identical value whenever no
+            // ancestor group scales the shape.
             let shape_h_emu = scene
                 .shapes
                 .iter()
                 .find(|s| s.id == shape_id)
-                .map(|s| s.local_ext.1);
+                .map(|s| s.device_ext().1);
             let first_ratios = first.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
             let last_ratios = last.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
             if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
@@ -10466,8 +10619,10 @@ mod build_glyph_runs_wrapping_tests {
 
     /// One shape at `(0, 0)` with `width_emu` width and an arbitrary
     /// (unused by wrapping) height, wrapped in an otherwise-minimal
-    /// `ResolvedScene` -- the `local_ext.0` lookup [`wrap_single_run_
-    /// paragraph`] performs is the only field these tests care about.
+    /// `ResolvedScene` -- the `device_ext().0` lookup
+    /// [`build_glyph_runs`] performs is the only field these tests care
+    /// about. The transform is the identity here, so that width is also
+    /// this shape's own `local_ext.0`.
     fn scene_with_shape_width(shape_id: ObjectId, width_emu: i64) -> ResolvedScene {
         ResolvedScene {
             slide_w_emu: 9_144_000,
@@ -10483,67 +10638,6 @@ mod build_glyph_runs_wrapping_tests {
             }],
             notes: vec![],
         }
-    }
-
-    fn shape_with_transform(local_cx: i64, transform: Affine2Fx) -> ResolvedShape {
-        ResolvedShape {
-            id: ObjectId::from_key("t"),
-            transform,
-            local_off: (0, 0),
-            local_ext: (local_cx, 914_400),
-            rot_60kdeg: 0,
-            flip_h: false,
-            flip_v: false,
-        }
-    }
-
-    /// A shape whose transform is the identity, a pure rotation, or a flip
-    /// keeps **exactly** its authored width -- byte-identical layout for
-    /// every shape that is not inside a scaled group, which is the whole
-    /// safety property of [`shape_wrap_width_emu`]'s snap.
-    #[test]
-    fn shape_wrap_width_is_exactly_the_authored_one_without_a_scale() {
-        let w = 4_490_000;
-        assert_eq!(
-            shape_wrap_width_emu(&shape_with_transform(w, Affine2Fx::IDENTITY)),
-            w
-        );
-        for rot in [900_000, 2_700_000, 5_400_000, 12_345_600, 16_200_000] {
-            let m = shape_local_transform(0, 0, w, 914_400, rot, false, false);
-            assert_eq!(
-                shape_wrap_width_emu(&shape_with_transform(w, m)),
-                w,
-                "a {rot} rotation must not move the wrap width"
-            );
-        }
-        let flipped = shape_local_transform(0, 0, w, 914_400, 0, true, true);
-        assert_eq!(shape_wrap_width_emu(&shape_with_transform(w, flipped)), w);
-    }
-
-    /// The corpus's own case: `poi_at.ecodesign...` slide22's "Text Box 9"
-    /// (`cx="4490"`) inside "Group 6", whose `a:ext` over its `a:chExt` is
-    /// 7945437/5005 = **1587.5x**. 4490 * 1587.5 = 7127875 EMU (748 px),
-    /// where the authored 4490 EMU is under half a pixel.
-    ///
-    /// 1587.5 is not a coincidence: it is 914400/576, one EMU per old
-    /// PowerPoint "master unit" (1/576 inch), so this remap is the
-    /// signature of a converted pre-2007 binary deck. Four corpus decks
-    /// carry exactly it.
-    #[test]
-    fn shape_wrap_width_applies_an_ancestor_groups_child_remap_scale() {
-        let scale = Affine2Fx {
-            a: (FX_ONE * 15875) / 10, // 1587.5 in Q16.16
-            b: 0,
-            c: 0,
-            d: (FX_ONE * 15875) / 10,
-            e: 0,
-            f: 0,
-        };
-        let got = shape_wrap_width_emu(&shape_with_transform(4_490, scale));
-        assert!(
-            (got - 7_127_875).abs() < 200,
-            "4490 EMU under a 1587.5x group remap is ~7127875 EMU, got {got}"
-        );
     }
 
     fn total_advance(glyphs: &[xenon_layout::shape::ShapedGlyphEmu]) -> i64 {

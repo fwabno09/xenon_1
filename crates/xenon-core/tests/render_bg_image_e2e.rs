@@ -72,6 +72,17 @@ fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
     Some(fs::read(&path).unwrap_or_else(|e| panic!("read Test_Examples fixture {name}: {e}")))
 }
 
+/// Decode one of **this engine's own rendered PNGs**. The RGBA8 assertion
+/// is a real invariant of the raster backend's own encoder output (every
+/// `render_*_png_*` in `xenon_raster::render` writes 8-bit RGBA), which is
+/// what lets every caller below index `pixels` as flat 4-byte groups.
+///
+/// Deliberately **not** usable for a source media part read back out of a
+/// `.pptx`: an authored image carries whatever colour type its author
+/// saved (`poi_pptx2svg.pptx`'s own `ppt/media/image1.png` is 8-bit
+/// truecolor RGB, no alpha channel at all), so pointing this helper at one
+/// asserts an invariant that only ever held for our own output. Use
+/// [`png_header`] for that.
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().expect("valid PNG");
@@ -83,6 +94,18 @@ fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let height = info.height;
     buf.truncate(info.buffer_size());
     (width, height, buf)
+}
+
+/// The `IHDR` facts of an **authored, third-party** PNG — width, height,
+/// colour type and bit depth exactly as its own author wrote them, with no
+/// assertion of its own about what those should be. The sibling of
+/// [`decode_png`] for the one case that reads a media part straight out of
+/// a `.pptx` rather than a PNG this engine itself just encoded.
+fn png_header(bytes: &[u8]) -> (u32, u32, png::ColorType, png::BitDepth) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let reader = decoder.read_info().expect("valid PNG");
+    let info = reader.info();
+    (info.width, info.height, info.color_type, info.bit_depth)
 }
 
 /// The resolver-level check: `resolve_slide_background_image`, called
@@ -149,8 +172,23 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
     // confirms the fixture's own real content still matches what this
     // test's own doc comment describes, so a future corpus change would
     // fail loudly here rather than silently validating nothing.
-    let (w, h, _) = decode_png(&resolved);
+    //
+    // Read through `png_header`, never `decode_png`: this is the *authored*
+    // media part, whose own `IHDR` is what PowerPoint itself stored, not a
+    // PNG this engine encoded. `ppt/media/image1.png` is 8-bit **truecolor
+    // RGB** (colour type 2, no alpha channel) -- hand-verified straight out
+    // of the fixture's own zip entry -- so `decode_png`'s RGBA8 assertion
+    // (a real invariant of *our* encoder's output, and only of that) fails
+    // on it for a reason having nothing to do with what this test targets.
+    let (w, h, color_type, bit_depth) = png_header(&resolved);
     assert_eq!((w, h), (128, 128));
+    assert_eq!(
+        (color_type, bit_depth),
+        (png::ColorType::Rgb, png::BitDepth::Eight),
+        "the resolved bytes must still be this fixture's own authored, \
+         un-re-encoded media part -- 8-bit truecolor RGB exactly as \
+         PowerPoint stored it, never this engine's own RGBA output format"
+    );
 }
 
 /// The same resolver, reached through the real, full
