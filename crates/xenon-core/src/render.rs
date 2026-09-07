@@ -7335,10 +7335,7 @@ fn build_glyph_runs(
                 .and_then(|s| s.line_spacing)
                 .map(|v| authored_line_advance_emu(v, blank_sz, blank_reduction))
                 .unwrap_or_else(|| {
-                    reduce_by_ln_spc_reduction(
-                        scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
-                        blank_reduction,
-                    )
+                    reduce_by_ln_spc_reduction(default_line_pitch_emu(blank_sz), blank_reduction)
                 });
             cumulative_gap_emu = cumulative_gap_emu
                 .saturating_add(prev_space_after_emu)
@@ -7727,12 +7724,36 @@ fn build_glyph_runs(
                     // advance, see this pass's own doc comment above.
                     own_sz_emu
                 } else {
+                    // **The title 85% is a FIRST-BASELINE factor, and does
+                    // not belong to this advance.** `TextInsets::
+                    // line_spacing_pct1000` carries PowerPoint's built-in
+                    // `titleStyle` 85%, and the measurement that
+                    // established it (`docs/PROGRESS.md`, the
+                    // `line_top_offset_emu` slice) only ever validated it
+                    // against where a title's FIRST baseline sits:
+                    // `tIns + (0.85 * usWinAscent - 1em) * size`, predicted
+                    // 100.3px vs measured 100px on
+                    // `Test_Examples/pptx/poi_pptx2svg.pptx` slide1. That
+                    // same slice recorded the advance BETWEEN baselines as
+                    // still a flat 1em and explicitly deferred it; when
+                    // this running-baseline pass later replaced that flat
+                    // 1em, it scaled the new default pitch by the same 85%
+                    // — reusing a first-baseline constant for a quantity
+                    // it was never measured against.
+                    //
+                    // A real export disagrees: on `Test_Examples/pptx/
+                    // poi_customGeo.pptx` slide1 (44pt `ctrTitle`, master
+                    // `p:titleStyle` authoring no `a:lnSpc`, so ECMA's
+                    // plain single spacing) PowerPoint advances the second
+                    // wrapped line by a full 1.2em — 70px measured between
+                    // the two lines' ink tops, against the 61px the 85%
+                    // squeeze produced. Both fixtures' masters author a
+                    // `p:titleStyle`, so the split is not "which deck" but
+                    // "which quantity": first baseline 85%, every advance
+                    // after it 100%.
                     current_authored_line_height_emu.unwrap_or_else(|| {
                         reduce_by_ln_spc_reduction(
-                            scaled_default_line_pitch_emu(
-                                g.sz_centipt,
-                                insets.line_spacing_pct1000,
-                            ),
+                            default_line_pitch_emu(g.sz_centipt),
                             current_ln_spc_reduction,
                         )
                     })
@@ -8268,20 +8289,6 @@ fn authored_line_advance_emu(
         PctOrPts::Pts(_) => advance_emu,
         PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
     }
-}
-
-/// [`default_line_pitch_emu`] scaled by the owning shape's own
-/// [`TextInsets::line_spacing_pct1000`] (PowerPoint's built-in 85% title
-/// line spacing; `100_000` — the non-title case — reproduces the plain
-/// 1.2em pitch exactly). Kept beside [`reduce_by_ln_spc_reduction`]
-/// since the two always compose in that order at both call sites
-/// ([`build_glyph_runs`]'s blank-paragraph fold and its per-line
-/// running-baseline walk).
-fn scaled_default_line_pitch_emu(sz_centipt: i32, line_spacing_pct1000: i64) -> i64 {
-    round_emu(
-        i128::from(default_line_pitch_emu(sz_centipt)) * i128::from(line_spacing_pct1000),
-        100_000,
-    )
 }
 
 /// One paragraph's own resolved [`AlignKind`] out of

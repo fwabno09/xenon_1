@@ -863,6 +863,18 @@ pub struct TextInsets {
     /// rather than a separate resolver because the one place that resolves
     /// insets ([`resolve_slide_text_insets`]) is also the one place with
     /// the `Shape` in hand to know its placeholder kind.
+    ///
+    /// **First baseline only — never a line advance.** The measurement
+    /// above is of where a title's FIRST baseline sits; the advance
+    /// between baselines was measured separately and is a plain 1.2em
+    /// ([`crate::render`]'s own `default_line_pitch_emu`), which
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide1 pins at 70px for its
+    /// 44pt `ctrTitle` against the 61px this 85% produced when a
+    /// running-baseline pass briefly scaled that pitch by this field too.
+    /// Both that fixture's master and `poi_pptx2svg.pptx`'s author a
+    /// `p:titleStyle`, so the two results are not a per-deck difference to
+    /// resolve — they are two different quantities, and only the first
+    /// belongs to this field.
     pub line_spacing_pct1000: i64,
     /// The shape's own resolved `a:bodyPr@anchor` (vertical text
     /// anchoring, SPEC-01 §16's `a:bodyPr` table) — the one field here
