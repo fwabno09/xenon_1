@@ -23,7 +23,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    GlowPaint, LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint,
+    StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -80,11 +81,13 @@ use crate::theme::{
     resolve_scheme_color_name, resolve_slide_background, resolve_slide_background_gradient,
     resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
-    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_glows, resolve_slide_shadows, resolve_slide_soft_edges,
+    resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
     show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef, FillRef,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
-    ResolvedBgGradient, ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient,
+    ResolvedBgGradient, ResolvedGlow, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedPathGradient,
     ResolvedSoftEdge,
 };
 
@@ -809,6 +812,14 @@ pub struct SlideSceneWithFills {
     /// disclosed v1 scope (outerShdw only, no placeholder-chain
     /// inheritance, Picture/GraphicFrame excluded).
     pub shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
+    /// Every shape carrying a resolvable direct `a:glow`
+    /// ([`crate::theme::resolve_slide_glows`]), paired with it. The same
+    /// disclosed scope as `shadows` above, minus the theme tier: direct
+    /// `p:spPr/a:effectLst` authoring only, `Picture`/`GraphicFrame`
+    /// excluded, and shape glows only -- a run's own
+    /// `a:rPr/a:effectLst/a:glow` is not painted (see
+    /// `xenon_raster::render::paint_outer_glow`'s own scope note).
+    pub glows: Vec<(ObjectId, ResolvedGlow)>,
     /// `(shape id, resolved soft edge)` for every shape that resolves one
     /// ([`crate::theme::resolve_slide_soft_edges`]: a direct
     /// `p:spPr/a:effectLst/a:softEdge`, or the theme's `a:effectStyleLst`
@@ -1007,6 +1018,43 @@ pub fn resolve_slide_scene_with_theme(
         scene.shapes.retain(|s| !hidden.contains(&s.id));
     }
 
+    // `p:spPr/a:scene3d/a:camera`'s own `a:rot` on a picture
+    // (`crate::shape_kind::slide_scene3d_camera_rotations`, which owns the
+    // disclosed scope and the measured reasons for it): fold the camera's
+    // projection into that shape's resolved transform, so every consumer
+    // of `ResolvedShape::device_corners` -- the image, its outline, its
+    // shadow, its bounding box -- follows the projected quad without any
+    // of them learning what a camera is.
+    //
+    // Deliberately applied here rather than inside `xenon-layout`'s
+    // resolver: the camera lives in the `p:spPr` unknown bag and this
+    // crate owns the raw-span scanners that read it, and a camera outside
+    // the modelled scope has to leave the resolved scene bit-for-bit as
+    // the resolver built it -- which is exactly what an empty list here
+    // does.
+    for (id, (lat, lon, rev)) in crate::shape_kind::slide_scene3d_camera_rotations(&lifted.tree) {
+        let Some(shape) = scene.shapes.iter_mut().find(|s| s.id == id) else {
+            continue;
+        };
+        if let Some(camera) = xenon_layout::affine::scene3d_camera_transform(
+            shape.local_off.0,
+            shape.local_off.1,
+            shape.local_ext.0,
+            shape.local_ext.1,
+            lat,
+            lon,
+            rev,
+        ) {
+            // The camera acts in the shape's own unrotated local frame and
+            // whatever is already in `transform` (the shape's `a:xfrm@rot`,
+            // every ancestor group) acts on its result -- measured, not
+            // assumed: the corpus camera under an added 30-degree
+            // `a:xfrm@rot` fits `R2d(30 deg) . N_camera` to five decimals
+            // and the opposite order not at all.
+            shape.transform = shape.transform.compose(&camera);
+        }
+    }
+
     let theme_name = master_name
         .as_deref()
         .and_then(|master| find_rel_target(&package, master, THEME_REL_SUFFIX));
@@ -1091,6 +1139,7 @@ pub fn resolve_slide_scene_with_theme(
     // missing theme still lets a direct p:spPr/a:effectLst shadow
     // resolve, only the style-matrix tier needs the theme tree.
     let mut shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
+    let mut glows = resolve_slide_glows(&lifted.tree, &clr_map, &scheme);
 
     // `shadows`' own effect-category sibling (a:effectRef / a:softEdge) --
     // identical graceful theme_raw degrade, no clr_map/scheme needed at
@@ -1526,6 +1575,7 @@ pub fn resolve_slide_scene_with_theme(
                 paragraph_spacing.extend(bg.paragraph_spacing);
                 paragraph_bullets.extend(bg.paragraph_bullets);
                 shadows.extend(bg.shadows);
+                glows.extend(bg.glows);
                 soft_edges.extend(bg.soft_edges);
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
@@ -1595,6 +1645,7 @@ pub fn resolve_slide_scene_with_theme(
                 paragraph_spacing.extend(bg.paragraph_spacing);
                 paragraph_bullets.extend(bg.paragraph_bullets);
                 shadows.extend(bg.shadows);
+                glows.extend(bg.glows);
                 soft_edges.extend(bg.soft_edges);
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
@@ -1669,6 +1720,7 @@ pub fn resolve_slide_scene_with_theme(
         background_gradient,
         background_path_gradient,
         shadows,
+        glows,
         soft_edges,
         tables,
         table_cell_fills,
@@ -1924,6 +1976,7 @@ struct InheritedBackgroundShapes {
     paragraph_spacing: Vec<ResolvedParagraphSpacing>,
     paragraph_bullets: Vec<ResolvedParagraphBullet>,
     shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
+    glows: Vec<(ObjectId, ResolvedGlow)>,
     soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
     tables: Vec<(ObjectId, RawTable)>,
     line_ends: Vec<(ObjectId, LineEndArrows)>,
@@ -2030,6 +2083,7 @@ fn resolve_inherited_background_shapes(
         .unwrap_or_default();
     let styles = resolve_slide_stroke_styles(&bg_tree);
     let shadows = resolve_slide_shadows(&bg_tree, theme_raw, clr_map, scheme);
+    let glows = resolve_slide_glows(&bg_tree, clr_map, scheme);
     let soft_edges = resolve_slide_soft_edges(&bg_tree, theme_raw);
     let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
     let tables = slide_tables(&bg_tree);
@@ -2122,6 +2176,7 @@ fn resolve_inherited_background_shapes(
         paragraph_spacing,
         paragraph_bullets,
         shadows,
+        glows,
         soft_edges,
         tables,
         line_ends,
@@ -2197,6 +2252,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.glows,
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
@@ -2264,6 +2320,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.glows,
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
@@ -2358,6 +2415,11 @@ struct SlideRenderInputs {
     /// EMU offset/blur fields copied verbatim — they stay EMU so the
     /// caller's own `scale_fx` applies at paint time).
     shadows: Vec<(ObjectId, ShadowPaint)>,
+    /// [`SlideSceneWithFills::glows`], converted to the raster backend's
+    /// own [`GlowPaint`] the same field-by-field way `shadows` above is
+    /// (`rad_emu` straight through, still EMU so the caller's own
+    /// `scale_fx` applies at paint time).
+    glows: Vec<(ObjectId, GlowPaint)>,
     /// [`SlideSceneWithFills::soft_edges`], converted to the raster
     /// backend's own [`SoftEdgePaint`] — a trivial field copy (`rad_emu`
     /// straight through, still EMU so the caller's own `scale_fx` applies
@@ -2416,6 +2478,7 @@ fn resolve_slide_render_inputs(
         background_gradient,
         background_path_gradient,
         shadows,
+        glows,
         soft_edges,
         tables,
         table_cell_fills,
@@ -2498,6 +2561,18 @@ fn resolve_slide_render_inputs(
     let mut shadows: Vec<(ObjectId, ShadowPaint)> = shadows
         .into_iter()
         .map(|(id, sh)| (id, resolved_shadow_to_paint(sh)))
+        .collect();
+    let glows: Vec<(ObjectId, GlowPaint)> = glows
+        .into_iter()
+        .map(|(id, g)| {
+            (
+                id,
+                GlowPaint {
+                    color: resolved_color_to_rgba8(g.color),
+                    rad_emu: g.rad_emu,
+                },
+            )
+        })
         .collect();
     let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
         .into_iter()
@@ -2627,6 +2702,7 @@ fn resolve_slide_render_inputs(
         background_gradient,
         background_path_gradient,
         shadows,
+        glows,
         soft_edges,
         line_ends,
     })
@@ -7243,6 +7319,48 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// the same line without any anchor-awareness of its own. See the inline
 /// comment on that pass for the measured block-height model and the real
 /// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
+/// One shape's own box width **in the frame its text is laid out in**,
+/// which is not always its own local frame: an ancestor `p:grpSpPr`
+/// child-remap (`ext / chExt`, App K B.6) scales a child's geometry
+/// without scaling its font, so a shape inside a scaled group is far
+/// wider on the slide than its own `a:ext` says, and wrapping against the
+/// raw `local_ext.0` breaks lines PowerPoint keeps whole.
+///
+/// **Real fixture**: `Test_Examples/pptx/poi_at.ecodesign.www_downloads_
+/// Vertiefungsvortrag_elektronik.pptx` slide22's "Text Box 9" is a child
+/// of "Group 6", whose `a:ext` (7945437 x 3405188) over its `a:chExt`
+/// (5005 x 2145) is a **1587.5x** remap. That box's authored `cx="4490"`
+/// is 0.47 px unscaled and 748 px scaled; against the unscaled figure
+/// every single word wrapped onto its own line and the paragraph ran off
+/// the bottom of the slide, where PowerPoint sets it as one line.
+///
+/// The factor is `|M . x_hat|`, the length of the transform's own image of
+/// the unit x vector, so a rotation or a flip contributes nothing
+/// (`cos^2 + sin^2 = 1`) and only a real scale moves it. **Snapped to
+/// exactly 1.0 within 16 Q16.16 ulps**: [`sincos_60kdeg`]'s table entries
+/// do not square-and-sum to precisely [`FX_ONE`], and without the snap a
+/// merely *rotated* shape's wrap width would wobble by an EMU or two --
+/// enough, at a pathological line length, to move a break. Every unscaled
+/// shape therefore keeps byte-identical layout, which is what this
+/// change's own corpus A/B measures. The snap cannot hide a real scale:
+/// 1587.5x is 104 million ulps away, and even a 1% one is 655.
+fn shape_wrap_width_emu(shape: &ResolvedShape) -> i64 {
+    /// Q16.16 ulps within which a scale counts as exactly 1.0.
+    const SNAP: i128 = 16;
+    let a = i128::from(shape.transform.a);
+    let b = i128::from(shape.transform.b);
+    let one = i128::from(FX_ONE);
+    let Ok(mag_sq) = u128::try_from(a * a + b * b) else {
+        return shape.local_ext.0; // degenerate: keep the authored width
+    };
+    #[allow(clippy::cast_possible_wrap)]
+    let mag = mag_sq.isqrt() as i128;
+    if (mag - one).abs() <= SNAP {
+        return shape.local_ext.0;
+    }
+    round_emu(i128::from(shape.local_ext.0) * mag, one)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
@@ -7498,7 +7616,7 @@ fn build_glyph_runs(
             .shapes
             .iter()
             .find(|s| s.id == shape_id)
-            .map(|s| s.local_ext.0);
+            .map(shape_wrap_width_emu);
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -10365,6 +10483,67 @@ mod build_glyph_runs_wrapping_tests {
             }],
             notes: vec![],
         }
+    }
+
+    fn shape_with_transform(local_cx: i64, transform: Affine2Fx) -> ResolvedShape {
+        ResolvedShape {
+            id: ObjectId::from_key("t"),
+            transform,
+            local_off: (0, 0),
+            local_ext: (local_cx, 914_400),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+
+    /// A shape whose transform is the identity, a pure rotation, or a flip
+    /// keeps **exactly** its authored width -- byte-identical layout for
+    /// every shape that is not inside a scaled group, which is the whole
+    /// safety property of [`shape_wrap_width_emu`]'s snap.
+    #[test]
+    fn shape_wrap_width_is_exactly_the_authored_one_without_a_scale() {
+        let w = 4_490_000;
+        assert_eq!(
+            shape_wrap_width_emu(&shape_with_transform(w, Affine2Fx::IDENTITY)),
+            w
+        );
+        for rot in [900_000, 2_700_000, 5_400_000, 12_345_600, 16_200_000] {
+            let m = shape_local_transform(0, 0, w, 914_400, rot, false, false);
+            assert_eq!(
+                shape_wrap_width_emu(&shape_with_transform(w, m)),
+                w,
+                "a {rot} rotation must not move the wrap width"
+            );
+        }
+        let flipped = shape_local_transform(0, 0, w, 914_400, 0, true, true);
+        assert_eq!(shape_wrap_width_emu(&shape_with_transform(w, flipped)), w);
+    }
+
+    /// The corpus's own case: `poi_at.ecodesign...` slide22's "Text Box 9"
+    /// (`cx="4490"`) inside "Group 6", whose `a:ext` over its `a:chExt` is
+    /// 7945437/5005 = **1587.5x**. 4490 * 1587.5 = 7127875 EMU (748 px),
+    /// where the authored 4490 EMU is under half a pixel.
+    ///
+    /// 1587.5 is not a coincidence: it is 914400/576, one EMU per old
+    /// PowerPoint "master unit" (1/576 inch), so this remap is the
+    /// signature of a converted pre-2007 binary deck. Four corpus decks
+    /// carry exactly it.
+    #[test]
+    fn shape_wrap_width_applies_an_ancestor_groups_child_remap_scale() {
+        let scale = Affine2Fx {
+            a: (FX_ONE * 15875) / 10, // 1587.5 in Q16.16
+            b: 0,
+            c: 0,
+            d: (FX_ONE * 15875) / 10,
+            e: 0,
+            f: 0,
+        };
+        let got = shape_wrap_width_emu(&shape_with_transform(4_490, scale));
+        assert!(
+            (got - 7_127_875).abs() < 200,
+            "4490 EMU under a 1587.5x group remap is ~7127875 EMU, got {got}"
+        );
     }
 
     fn total_advance(glyphs: &[xenon_layout::shape::ShapedGlyphEmu]) -> i64 {

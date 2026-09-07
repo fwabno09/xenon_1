@@ -16,6 +16,7 @@ use xenon_layout::math::{
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
+    GlowPaint,
     quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphPath, GlyphPathCommand,
     GlyphRunPaint, GradientStop, ImageCrop, ImagePaint, ImageTilePx, LineEndArrows, LinearGradient,
     PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
@@ -834,6 +835,7 @@ fn paint_scene(
     background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    glows: &[(ObjectId, GlowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
@@ -1192,6 +1194,26 @@ fn paint_scene(
         // own transparent interior, which real PowerPoint never does
         // (its outline-only shadow silhouette is a deliberately narrower
         // case this v1 slice does not paint at all).
+        // Outer glow (`a:glow`): painted before the drop shadow and so
+        // before the shape itself, for the same occlusion reason the
+        // shadow comment just below gives -- the opaque shape covers the
+        // stack's inner half, which is what PowerPoint shows. Gated on
+        // the shape painting some interior of its own, identically: an
+        // unfilled outline-only shape would otherwise show the rings
+        // through its own transparent middle.
+        if let Some((_, glow)) = glows.iter().find(|(id, _)| *id == src.id) {
+            if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
+                paint_outer_glow(
+                    &mut backend,
+                    &quad,
+                    *kind,
+                    glow,
+                    scale_fx,
+                    src.local_ext,
+                    custom_paths,
+                );
+            }
+        }
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
             if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
                 paint_outer_shadow(
@@ -1199,6 +1221,10 @@ fn paint_scene(
                     &quad,
                     *kind,
                     shadow,
+                    // `sigma = blurRad / 2.5`, this function's own
+                    // measured relation -- see its doc comment.
+                    emu_to_px_subpixel(shadow.blur_emu, scale_fx) / 2.5,
+                    0.0, // a drop shadow is not dilated
                     scale_fx,
                     src.local_ext,
                     custom_paths,
@@ -2668,11 +2694,14 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
+#[allow(clippy::too_many_arguments)]
 fn paint_outer_shadow(
     backend: &mut TinySkiaBackend,
     quad: &QuadPath,
     kind: PathKind,
     shadow: &ShadowPaint,
+    sigma: f32,
+    dilate_px: f32,
     scale_fx: i64,
     local_ext: (i64, i64),
     custom_paths: &[(ObjectId, CustomPath)],
@@ -2738,7 +2767,6 @@ fn paint_outer_shadow(
     }
     let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
     let dy = emu_to_px_subpixel(shadow.dy_emu, scale_fx);
-    let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
     let ring = |inflate: f32| QuadPath {
         corners: [
             (
@@ -2789,17 +2817,16 @@ fn paint_outer_shadow(
             backend.fill_quad(&ring(inflate), paint);
         }
     };
-    if blur_px <= 0.0 {
-        // No blur: the shadow is the exact offset silhouette at peak
-        // alpha — one hard-edged fill, no ring stack.
-        fill_ring(backend, 0.0, shadow.color);
+    if sigma <= 0.0 {
+        // No blur: the effect is the exact offset silhouette at peak
+        // alpha -- one hard-edged fill, no ring stack.
+        fill_ring(backend, dilate_px, shadow.color);
         return;
     }
-    let sigma = blur_px / 2.5;
     let peak = f32::from(shadow.color.a) / 255.0;
     let mut prev_cum = 0.0f32;
     for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
-        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
+        let inflate = dilate_px + 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
         let cum = peak * cum_weight;
         let alpha = (cum - prev_cum) / (1.0 - prev_cum);
         prev_cum = cum;
@@ -2825,6 +2852,96 @@ fn paint_outer_shadow(
             },
         );
     }
+    // A dilated stack (a glow) has a plateau the eight gaussian bands
+    // above stop short of: everything from the shape's own edge out to
+    // `dilate - 2*sigma` sits at the measured peak alpha, where the
+    // innermost band only reaches `SHADOW_RING_CUMULATIVE`'s terminal
+    // 0.9772 of it. One more ring, flush with the silhouette, carries the
+    // remaining increment. An undilated stack (a drop shadow) has no such
+    // plateau -- its 50% point IS the silhouette edge -- so this is
+    // skipped there and that path stays byte-identical.
+    if dilate_px > 0.0 {
+        let alpha = (peak - prev_cum) / (1.0 - prev_cum);
+        let a_byte = (alpha * 255.0).round() as u8;
+        if a_byte > 0 {
+            fill_ring(
+                backend,
+                0.0,
+                Rgba8 {
+                    r: shadow.color.r,
+                    g: shadow.color.g,
+                    b: shadow.color.b,
+                    a: a_byte,
+                },
+            );
+        }
+    }
+}
+
+/// Paint one shape's resolved `a:glow` ([`GlowPaint`]) underneath it,
+/// reusing [`paint_outer_shadow`]'s ring stack unchanged -- a glow is
+/// simply that stack with no offset, its own sigma, and an outward
+/// dilation.
+///
+/// **Both constants are measured against PowerPoint**, not read off
+/// ECMA-376 20.1.8.32, which gives `a:glow` a radius and a colour and no
+/// falloff between them. Probe decks -- one opaque blue rectangle per
+/// slide on white with a pure-red glow, so a straight edge's coverage is
+/// exactly `1 - green/255` -- exported through PowerPoint's own COM
+/// `Slide.Export` and sampled along the scanline through the rectangle's
+/// middle, fit `alpha(d) = A * Phi((D - d) / sigma)` to **rms 0.0009 to
+/// 0.0016** of full coverage on every probe. Across nine probes spanning
+/// radii from 6.67 px to 133.33 px, `sigma / rad` measures
+/// **0.1663 +- 0.0007** (one sixth, to 0.2%) and `D / rad` measures
+/// **0.4512 +- 0.006** with no trend against radius; `A` is the authored
+/// colour alpha exactly (1.001 / 0.949 / 0.502 / 0.251 measured against
+/// 1.00 / 0.95 / 0.50 / 0.25 authored). Hence `sigma = rad / 6` and a
+/// dilation of `0.45 * rad`.
+///
+/// **Disclosed scope.** Every scope note
+/// [`paint_outer_shadow`]'s own doc comment makes applies here unchanged,
+/// since this is that function: polygon kinds get their true silhouette's
+/// rings, `Ellipse` true elliptical ones, and corner falloff is L-infinity
+/// rather than a true 2-D gaussian's rounded isolines -- which matters
+/// more at a glow's radii than at a shadow's ~4px, and is the honest
+/// remaining gap. **Shape glows only**: a glow authored on a text run
+/// (`a:rPr/a:effectLst/a:glow`) is not painted -- that needs the glyph
+/// outline dilated rather than a silhouette, and
+/// `paint_glyph_shadow`'s stroke-expansion trick reaches only about a
+/// third of the radii this fixture authors before the stroke joins
+/// swallow the letterforms.
+fn paint_outer_glow(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    kind: PathKind,
+    glow: &GlowPaint,
+    scale_fx: i64,
+    local_ext: (i64, i64),
+    custom_paths: &[(ObjectId, CustomPath)],
+) {
+    if glow.color.a == 0 || glow.rad_emu <= 0 {
+        return;
+    }
+    let rad_px = emu_to_px_subpixel(glow.rad_emu, scale_fx);
+    // A glow has no offset of its own; everything else the ring stack
+    // needs is the colour and the two measured constants.
+    let as_shadow = ShadowPaint {
+        color: glow.color,
+        dx_emu: 0,
+        dy_emu: 0,
+        blur_emu: 0, // unused: `sigma` is passed explicitly below
+    };
+    paint_outer_shadow(
+        backend,
+        quad,
+        kind,
+        &as_shadow,
+        rad_px / 6.0,
+        rad_px * 0.45,
+        scale_fx,
+        local_ext,
+        custom_paths,
+    );
 }
 
 /// Per-vertex geometry [`paint_soft_edge_fill`]'s own ring stack shares
@@ -3396,6 +3513,7 @@ fn render_scene_png_core(
         &[],
         &[],
         &[],
+        &[],
         None,
         &crate::wmf::NoFaces,
         None,
@@ -3445,6 +3563,7 @@ fn render_scene_jpeg_core(
         // `background_alpha_pct1000`: this entry point resolves no
         // background image at all (the `None` three lines up), so there is
         // nothing for an opacity scale to apply to.
+        &[],
         &[],
         &[],
         &[],
@@ -3526,6 +3645,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        &[],
         None,
         &crate::wmf::NoFaces,
         None,
@@ -3578,6 +3698,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         // `background_alpha_pct1000`: this entry point resolves no
         // background image at all (the `None` three lines up), so there is
         // nothing for an opacity scale to apply to.
+        &[],
         &[],
         &[],
         &[],
@@ -3697,6 +3818,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        &[],
         None,
         &crate::wmf::NoFaces,
         None,
@@ -3756,6 +3878,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         // `None` is `a:alphaModFix`'s own absent-means-opaque identity,
         // so their paint is unchanged.
         line_ends,
+        &[],
         &[],
         &[],
         &[],
@@ -3836,6 +3959,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    glows: &[(ObjectId, GlowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
@@ -3870,6 +3994,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_alpha_pct1000,
         line_ends,
         shadows,
+        glows,
         soft_edges,
         path_gradients,
         background_gradient,
@@ -3907,6 +4032,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
+    glows: &[(ObjectId, GlowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
@@ -3941,6 +4067,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_alpha_pct1000,
         line_ends,
         shadows,
+        glows,
         soft_edges,
         path_gradients,
         background_gradient,
@@ -9240,6 +9367,7 @@ mod tests {
                 &[(id, shadow)],
                 &[],
                 &[],
+                &[],
                 None,
                 &crate::wmf::NoFaces,
                 None,
@@ -9395,6 +9523,7 @@ mod tests {
                     shadows,
                     &[],
                     &[],
+                    &[],
                     None,
                     &crate::wmf::NoFaces,
                     None,
@@ -9508,6 +9637,7 @@ mod tests {
                     None,
                     None,
                     None, None, None,
+                    &[],
                     &[],
                     &[],
                     soft_edges,
@@ -9627,6 +9757,7 @@ mod tests {
                 None, None, None,
                 &[],
                 &[],
+                &[],
                 &[(id, SoftEdgePaint { rad_emu })],
                 &[],
                 None,
@@ -9707,6 +9838,7 @@ mod tests {
                 None,
                 None,
                 None, None, None,
+                &[],
                 &[],
                 &[],
                 soft_edges,

@@ -6273,6 +6273,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -6952,6 +6953,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -7930,6 +7932,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -11988,5 +11991,210 @@ fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines()
         (2..=4).contains(&band.len()),
         "lnB (w=38100 EMU) must paint a ~3px band under the cell at x=700; \
          PowerPoint's own is rows 180..182. got {band:?}"
+    );
+}
+
+/// **A picture under a rotating `a:scene3d` camera is painted into the
+/// quad that camera projects it into**, not into its authored axis-aligned
+/// box.
+///
+/// `Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx` is one `p:pic` with
+/// `a:camera prst="isometricRightUp"` carrying an explicit
+/// `a:rot lat="2400003" lon="18899998" rev="16200000"` (40 deg, 315 deg,
+/// 270 deg). PowerPoint paints it as a strongly slanted parallelogram; this
+/// engine used to paint it as the flat rectangle it is authored as, which
+/// left the image roughly a third of the slide away from where it belongs.
+///
+/// **The expected corners are PowerPoint's own, not this engine's.** A
+/// probe deck was built with this fixture's exact box and exact camera but
+/// carrying a picture marked with a 4x4 grid of uniquely-coloured squares
+/// at known positions in its own image space, exported through PowerPoint's
+/// COM `Slide.Export`, and each mark's centroid recovered; least-squares
+/// fitting the 16 correspondences gives the map PowerPoint applied, and the
+/// four numbers below are the unit square's corners under it. Re-exporting
+/// the same slide at twice the pixel dimensions moves them by under half a
+/// pixel (`TL` 403.33 -> 403.28, `BL` 320.72 -> 321.03), so they are the
+/// geometry and not the rasterizer.
+///
+/// The tolerance is two device pixels, which is roughly six times the
+/// engine-vs-PowerPoint disagreement actually measured (worst corner
+/// 0.35 px) and still an order of magnitude tighter than the ~120 px error
+/// the flat rendering had.
+#[test]
+fn real_world_scene3d_isometric_camera_projects_a_pictures_quad() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_Scene3d_pureImage.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let pic_id = ObjectId::derive_shape(slide1, 3);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let pic = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pic_id)
+        .expect("Picture 2 must resolve");
+
+    // `device_corners()` order is the LOCAL box's [TL, TR, BL, BR]; under
+    // this camera those land bottom-left, bottom-right, top-left,
+    // top-right on screen, which is itself part of what is being pinned.
+    const TOL: i64 = 2 * 9525; // two device px, in EMU
+    // PowerPoint's own corners, px * 9525: (403.28, 185.07), (554.35,
+    // 419.88), (321.03, 184.98), (472.11, 419.79).
+    let want = [
+        (3_841_242_i64, 1_762_792_i64),
+        (5_280_184, 3_999_357),
+        (3_057_811, 1_761_935),
+        (4_496_848, 3_998_500),
+    ];
+    for (got, (wx, wy)) in pic.device_corners().iter().zip(want) {
+        assert!(
+            (got.0 - wx).abs() < TOL && (got.1 - wy).abs() < TOL,
+            "corner ({}, {}) EMU is more than 2px from PowerPoint's own              ({wx}, {wy})",
+            got.0,
+            got.1
+        );
+    }
+
+    // Not the authored box any more -- the defect this closes was that it
+    // was exactly that.
+    let corners = pic.device_corners();
+    let xs = corners.iter().map(|c| c.0).collect::<std::collections::BTreeSet<_>>();
+    let ys = corners.iter().map(|c| c.1).collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        xs.len() > 2 && ys.len() > 2,
+        "a projected quad, not an axis-aligned rectangle (which would show          2 distinct x and 2 distinct y across four corners)"
+    );
+
+    // Real, non-blank PNG bytes through the actual render entry point.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, _pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (907, 605), "96 DPI of this deck's own sldSz");
+}
+
+/// **A picture under a `perspective*` camera keeps its flat rendering**, on
+/// purpose, because that camera is genuinely not affine and this engine's
+/// shape transform (`xenon_layout::affine::Affine2Fx`) is.
+///
+/// `Test_Examples/pptx/lo_oox_Scene3d_cropped_image.pptx` authors
+/// `a:camera prst="perspectiveContrastingRightFacing" fov="7200000"`. The
+/// same 16-mark probe that measured the isometric camera above, run on this
+/// fixture's exact box and exact camera, fits:
+///
+/// | export scale | best affine | best homography |
+/// |--------------|-------------|-----------------|
+/// | 1x           | 10.423 px   | 0.134 px        |
+/// | 2x           | 10.410 px   | 0.083 px        |
+/// | 4x           | 10.383 px   | 0.103 px        |
+///
+/// The affine residual does not shrink with resolution -- it is the map,
+/// not the measurement -- while the projective one falls to the noise
+/// floor. So the best affine available would put the picture's corners up
+/// to 12.4 px from where PowerPoint puts them, and there is no honest
+/// parallelogram to paint. Leaving the shape flat is the disclosed choice;
+/// this test exists so that choice fails loudly if someone later widens
+/// `scene3d_camera_rotation`'s preset scope without doing the projective
+/// work first.
+#[test]
+fn real_world_scene3d_perspective_camera_is_declined_and_stays_flat() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_Scene3d_cropped_image.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let pic_id = ObjectId::derive_shape(slide1, 3);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let pic = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pic_id)
+        .expect("Picture 2 must resolve");
+
+    // The authored box, untouched: off (1318545, 1776940), ext
+    // (3158943, 1019478).
+    assert_eq!(
+        pic.device_corners(),
+        [
+            (1_318_545, 1_776_940),
+            (1_318_545 + 3_158_943, 1_776_940),
+            (1_318_545, 1_776_940 + 1_019_478),
+            (1_318_545 + 3_158_943, 1_776_940 + 1_019_478),
+        ],
+        "a perspective camera must leave the box exactly as authored"
+    );
+}
+
+/// **A shape's `a:glow` is painted, at the profile PowerPoint measures.**
+///
+/// `Test_Examples/pptx/lo_sd_shape-text-glow-effect.pptx` slide1 is one
+/// ellipse carrying `a:glow rad="381000"` over `accent2` at 95% alpha
+/// (that theme's accent2 is a strong orange). This engine painted nothing
+/// at all for it -- `a:glow` was a disclosed scope gap -- leaving the
+/// slide's whole coloured halo missing.
+///
+/// The expectations below are **PowerPoint's own exported pixels**, not
+/// this engine's: the glow's coverage at a given distance from the shape's
+/// edge follows `alpha(d) = A * Phi((D - d) / sigma)` with
+/// `sigma = rad / 6` and `D = 0.45 * rad`, fitted to PowerPoint's own COM
+/// export of nine probe rectangles to rms 0.0009-0.0016 of full coverage
+/// (see `xenon_raster::render::paint_outer_glow`). At `rad = 381000` EMU
+/// (40 px) that puts the 50% point 18 px outside the ellipse and the last
+/// visible ink around 34 px out, which is what this samples: well inside,
+/// mid-ramp, and past the end.
+///
+/// Sampled along the horizontal through the ellipse's own centre, to the
+/// right of it, so no other shape or text can contribute.
+#[test]
+fn real_world_shape_glow_is_painted_at_powerpoints_own_falloff() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_shape-text-glow-effect.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0);
+
+    // The ellipse: off (2556387, 1563329), ext 3008671 square -> in device
+    // px at 96 DPI, centre (476.9, 322.0), radius 157.9.
+    let cy = 322usize;
+    let at = |x: usize| -> (u8, u8, u8) {
+        let i = (cy * (w as usize) + x) * 4;
+        (pixels[i], pixels[i + 1], pixels[i + 2])
+    };
+    // How far from white a sample is -- the glow is the only thing that
+    // can tint this row outside the ellipse.
+    let tint = |x: usize| -> i32 {
+        let (r, g, b) = at(x);
+        (255 - i32::from(r)).max(255 - i32::from(g)).max(255 - i32::from(b))
+    };
+
+    let edge = 477 + 158; // the ellipse's own right edge, px
+    // Just outside the edge the glow is at its plateau: 95% of an opaque
+    // orange is unmistakably not white.
+    assert!(
+        tint(edge + 3) > 120,
+        "glow missing just outside the shape: tint {}",
+        tint(edge + 3)
+    );
+    // At the measured 50% point (18px out) it is still strong, and by
+    // 34px out it has run out -- the ramp, not a flat disc of colour.
+    assert!(
+        tint(edge + 18) > 40 && tint(edge + 18) < tint(edge + 3),
+        "mid-ramp sample {} must be weaker than the plateau {}",
+        tint(edge + 18),
+        tint(edge + 3)
+    );
+    assert!(
+        tint(edge + 45) < 12,
+        "the glow must be spent 45px out (rad is 40px): tint {}",
+        tint(edge + 45)
     );
 }

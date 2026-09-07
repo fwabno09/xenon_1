@@ -4,6 +4,260 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Word wrap now measures the box a group actually scales it to**
+  (worktree `wt-eco-s22`, branch `fidelity/eco-s22` off
+  `fidelity/text-glow` @ `a8cfdbc`): text wrapping took its width from
+  `ResolvedShape::local_ext.0`, the shape's own *authored* extent, ignoring
+  any ancestor `p:grpSpPr` child-remap. A `p:grpSpPr` scales a child's
+  geometry without scaling its font, so a shape inside a scaled group is
+  far wider on the slide than its own `a:ext` says.
+
+  **The fixture**: `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_
+  elektronik.pptx` slide22's "Text Box 9" is a child of "Group 6", whose
+  `a:ext` (7945437 x 3405188) over its `a:chExt` (5005 x 2145) is a
+  **1587.5x** remap. That box's authored `cx="4490"` is **0.47 px**
+  unscaled and **748 px** scaled, so every single word wrapped onto its own
+  line and the paragraph ran off the bottom of the slide, where PowerPoint
+  sets it as one line.
+
+  **1587.5 is not arbitrary**: it is 914400/576, one EMU per old PowerPoint
+  "master unit" (1/576 inch). This remap is the signature of a converted
+  pre-2007 binary deck, and four corpus decks carry exactly it
+  (`poi_alterman_security`, `poi_ca.ubc...HowWeRefactor`, this one, and
+  `poi_sample_pptx_grouping_issues` at a near neighbour, 1915.4).
+
+  **The fix**: a new `shape_wrap_width_emu` scales the authored width by
+  `|M . x_hat|`, the length of the transform's own image of the unit x
+  vector -- so a rotation or a flip contributes nothing
+  (`cos^2 + sin^2 = 1`) and only a real scale moves it. **Snapped to
+  exactly 1.0 within 16 Q16.16 ulps**, because `sincos_60kdeg`'s table
+  entries do not square-and-sum to precisely `FX_ONE` and a merely rotated
+  shape's width would otherwise wobble by an EMU or two -- enough, at a
+  pathological line length, to move a break. Every unscaled shape keeps
+  byte-identical layout as a result; the snap cannot hide a real scale,
+  since 1587.5x is 104 million ulps away and even a 1% one is 655.
+
+  **Result**: `poi_at.ecodesign..._s22` blur **1.953 -> 1.072**. Corpus A/B
+  over all 185 fixtures' slide 1 (172 render): **two PNGs changed, both
+  better, none worse** -- `lo_sd_slide-sections` **5.316 -> 4.468** (a
+  fixture another session is working; worth their knowing) and
+  `lo_sd_tdf149588_transparentSolidFill` 0.635 -> 0.632. Every other
+  GT-backed slide of the nine decks that carry a scaled group is either in
+  that sweep or was re-rendered separately and came back byte-identical.
+
+- **The rank list was exhausted; here is a fresh one.** `rank_r2.txt` was a
+  seeded 100-slide sample scored against a `wt-dgm-bracket` binary, and
+  after this session's four landings its top entries are all fixed or
+  claimed. Re-scoring the corpus render this session already produced
+  (`glow_ab_after/`, the tree at `a8cfdbc`) against ground truth costs
+  nothing but the scoring pass and covers **162 GT-backed slide-1
+  fixtures** rather than a subset. The real worst list is nothing like the
+  old one:
+
+  | blur | fixture |
+  |------|---------|
+  | 22.286 | `lo_sd_smartart-org-chart2` |
+  | 18.683 | `lo_oox_tdf139618_WordArtBitmapFill` |
+  | 16.887 | `lo_sd_tdf114848` |
+  | 13.851 | `lo_sd_activex_picture` |
+  | 13.664 | `poi_smartart-simple` |
+  | 13.658 | `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` |
+  | 13.063 | `poi_aascu.org_workarea_downloadasset.aspx_id=5864` |
+  | 11.524 | `poi_45541_Footer` |
+  | 11.512 | `poi_45545_Comment` / `poi_45541_Header` |
+  | 11.150 | `poi_alterman_security` |
+
+  Full list at `rank_now.txt` in this run's scratchpad. Anything picked off
+  the old rank from here is worth ten times less than these.
+- **`a:glow` is painted, at PowerPoint's own measured falloff** (worktree
+  `wt-glow`, branch `fidelity/text-glow` off `fidelity/artistic-effect-s2`
+  @ `7401ce4`): a shape's direct `p:spPr/a:effectLst/a:glow` was a
+  disclosed scope gap and painted nothing at all.
+
+  **The measurement.** ECMA-376 20.1.8.32 gives `a:glow` a radius and a
+  colour and no falloff between them. Probe decks -- one opaque blue
+  rectangle per slide on white with a pure-red glow, so a straight edge's
+  coverage is exactly `1 - green/255` with no unmixing to do -- exported
+  through PowerPoint's own COM `Slide.Export` at 1x and 4x and sampled
+  along the scanline through the rectangle's middle. Fitting
+  `alpha(d) = A * Phi((D - d) / sigma)`:
+
+  * **rms 0.0009 to 0.0016** of full coverage on every probe. The falloff
+    is a gaussian-blurred *dilated* step, not a linear ramp and not a plain
+    blur of the silhouette.
+  * `sigma / rad` = **0.1663 +- 0.0007** across radii from 6.67 px to
+    133.33 px, a twentyfold span -- one sixth, to 0.2%.
+  * `D / rad` = **0.4512 +- 0.006** over the same nine probes, with no
+    trend against radius (the four sharing a radius agree to 0.0008).
+  * `A` is the authored colour alpha exactly: 1.001 / 0.949 / 0.502 /
+    0.251 measured against 1.00 / 0.95 / 0.50 / 0.25 authored.
+
+  So a glow is the silhouette grown by `0.45 * rad`, blurred with
+  `sigma = rad / 6`, in the authored colour, underneath the shape.
+
+  **The code**: `xenon_core::theme::resolve_slide_glows` resolves it
+  (direct `p:spPr/a:effectLst` only -- all six corpus decks carrying
+  `a:glow` author it directly, so a theme `a:effectRef` tier would be code
+  no fixture could catch being wrong). `xenon_raster::render::
+  paint_outer_glow` paints it by **reusing `paint_outer_shadow`'s existing
+  ring stack unchanged** -- that function grew an explicit `sigma` (its own
+  `blurRad / 2.5` relation moved out to its call site, so the shadow path
+  stays byte-identical) and a `dilate_px`, which is the whole difference
+  between the two effects. A dilated stack also closes its chain with one
+  extra ring flush with the silhouette, for the plateau the eight gaussian
+  bands stop short of; an undilated one skips that.
+
+  **Result**: `lo_sd_shape-text-glow-effect` blur **2.668 -> 0.404**,
+  meanabs 2.820 -> 0.573. Corpus A/B over all 185 fixtures (172 render):
+  **three PNGs changed, all three better, none worse** --
+  `lo_sd_shape-glow-effect` 0.218 -> 0.080 and `lo_sd_effectOrder`
+  1.109 -> 0.729 came along for free.
+
+  **Still open, measured and disclosed.** Of the target's remaining error,
+  **64% is the text glow** -- that fixture's run also carries
+  `a:rPr/a:effectLst/a:glow rad="254000"`, which needs the glyph *outline*
+  dilated rather than a silhouette. `paint_glyph_shadow`'s stroke-expansion
+  trick reaches only about a third of that radius before the stroke joins
+  swallow the letterforms, so it is a real piece of work, not a wiring gap.
+  The other 36% is ring banding: eight rings are invisible at a drop
+  shadow's ~4 px radius and just visible at a glow's 40 px. The ring area's
+  own mean absolute error is **0.20**, so a finer table would buy little.
+- **`a:objectDefaults` is not a render-time fill source** (worktree
+  `wt-artistic-s2`, branch `fidelity/artistic-effect-s2` off
+  `fidelity/scene3d-camera` @ `26ca2d7`): SPEC-04 LR-A1 lists
+  `a:theme/a:objectDefaults/a:spDef` as step 4 of fill resolution and this
+  module implemented it as one. PowerPoint does not implement it that way,
+  and the tier is gone.
+
+  **The measurement.** Three decks identical but for their theme's
+  `a:objectDefaults` -- one `a:spDef` authoring a direct
+  `solidFill accent1`, one authoring `a:style/a:fillRef idx="1" accent1`,
+  one with no `a:objectDefaults` at all, with accent1 set to pure magenta
+  throughout -- exported through PowerPoint's own COM `Slide.Export`. A
+  bare fill-less, style-less, non-placeholder shape comes back **white in
+  all three**, on a slide and on a slideLayout alike. A fourth deck
+  authoring `a:txDef` the same way does the same for a
+  `<p:cNvSpPr txBox="1"/>` shape. The control shape on every one of those
+  slides -- the same rectangle carrying `p:style/a:fillRef idx="1"` itself
+  -- comes back magenta, so the colour is reachable and the measurement
+  can see a fill. (Probe decks refuse to open in PowerPoint at all unless
+  `a:spDef` carries the `a:bodyPr` and `a:lstStyle` ECMA's
+  `CT_DefaultShapeDefinition` requires; `Presentations.Open` returns
+  HRESULT `0x80070570` otherwise. Worth knowing before writing the next
+  theme probe.)
+
+  **Why this took five fixtures to find.** The tier had been narrowed four
+  times already, each time against a real deck whose PowerPoint export
+  disagreed with it: `lo_sd_tdf89927.pptx` and `lo_sd_tdf106638.pptx`
+  (placeholders carved out), `poi_bug65228.pptx` (the `a:spDef`/`a:txDef`
+  split, whose black footer this engine painted and PowerPoint does not),
+  `poi_bug64693.pptx` (a direct `a:noFill` made to beat an inert sibling
+  `a:fillRef`). `poi_ArtisticEffectSample.pptx` slide2 was the fifth: its
+  slideLayout's fill-less "Rectangle 8" copyright footer took `a:spDef`'s
+  `accent1` (`C82323`) and painted a solid red band across the bottom of a
+  slide PowerPoint leaves white. Every one of those four carve-outs is a
+  special case of "the tier does not exist", so they are gone with it.
+
+  **The code**: `crates/xenon-core/src/theme.rs` only -- the tier drops out
+  of `collect_fills_with_chain`, and the twelve `object_defaults_*` /
+  `resolve_object_defaults_fill*` functions it was the only caller of go
+  with it (net -817 lines). The two `resolve_slide_fills_with_chain_*`
+  tests that asserted the tier fires now assert it does not, against the
+  same theme fixture; the three that asserted it must *not* fire in
+  various circumstances still pass unchanged.
+
+  **Result**: `poi_ArtisticEffectSample_s2` blur **3.640 -> 2.824**,
+  meanabs 4.014 -> 3.284. Corpus A/B over all 185 fixtures' slide 1 (172
+  render): **one PNG changed**, `oxpt_PB001-Input2`, blur **8.507 ->
+  6.446** -- also an improvement, and a fixture nobody was looking at. A
+  second sweep over slides 2 and 3 of every deck whose theme authors a
+  non-empty `a:spDef`/`a:txDef` (the exact at-risk population) is the rest
+  of the regression net.
+
+  **Still open on `poi_ArtisticEffectSample_s2`**, both measured and both
+  someone else's ticket: the title and subtitle text sit about 8 px low
+  and 7 px right of PowerPoint's, and the `a:alphaModFix amt="52000"`
+  photo filling the slide is a few counts more saturated than PowerPoint's
+  (signed mean difference over a photo-only region `(+3.4, +5.9, -0.7)`).
+  Neither is a fill-resolution problem.
+- **`a:scene3d` rotating camera on a picture** (worktree `wt-s3d-cam-r2`,
+  detached off `land/unified` @ `d9f8405`): a `p:pic` whose `p:spPr`
+  carries an `a:camera` from the orthographic family with an explicit
+  `a:rot` is now painted into the quad that camera projects it into,
+  instead of into its authored axis-aligned box.
+
+  **The measurement.** ECMA-376 20.1.5.5 names `lat`/`lon`/`rev` and gives
+  a projection for none of them, so this could not be read off the spec.
+  Probe decks: one picture per slide carrying a 4x4 grid of
+  uniquely-coloured marks at known positions in its own image space, one
+  camera per slide, exported through PowerPoint's COM `Slide.Export` at 1x
+  / 2x / 4x, each mark's centroid recovered and the 16 correspondences
+  least-squares fitted. Results:
+
+  * **The orthographic family is affine.** Fitting a projective homography
+    (8 dof) instead of an affine (6) buys nothing anywhere in it — 0.278 px
+    rms vs 0.275 px on the corpus's own camera, against a 0.553 px floor
+    measured on a flat control slide with no `a:scene3d` at all.
+  * **The map is `Rz(rev) . Rx(lat) . Ry(-lon)` with the depth row
+    dropped**, about the box centre. Each angle was isolated on its own
+    probe (`lat` alone foreshortens the vertical by `cos lat`; `lon` alone
+    the horizontal by `cos lon`; `rev` alone is a plain in-plane rotation),
+    and the composite verified on two rotations sharing nothing with the
+    corpus's: `(20,50,10)` inverts back to `(19.97, 49.92, 9.98)`, and
+    `(70,200,300)` measures `[[-0.1924, 0.2965], [0.9739, 0.1699]]` against
+    a predicted `[[-0.1915, 0.2962], [0.9745, 0.1710]]`.
+  * **`a:rot` replaces a preset's own rotation rather than adding to it** —
+    `prst="isometricRightUp"` with `rot(0,0,0)` exports *byte-identically*
+    to a bare `orthographicFront`, and with the corpus's rotation
+    byte-identically to `orthographicFront` carrying that rotation.
+  * **Centre-relative, size-independent, and composed inside the shape's
+    own `a:xfrm@rot`**: the same camera on a translated box fits the same
+    matrix to five decimals, and under an added 30-degree shape rotation
+    fits `R2d(30) . N_camera` and not the reverse.
+
+  Corner check against PowerPoint's own export of this fixture's exact box
+  and camera: worst corner 0.35 px.
+
+  **The code**: `xenon_layout::affine::scene3d_camera_transform` (the
+  matrix, in the existing Q16.16 `sincos_60kdeg` table — no floats on the
+  geometry path); `xenon_core::shape_kind::scene3d_camera_rotation` /
+  `slide_scene3d_camera_rotations` (the disclosed scope);
+  `resolve_slide_scene_with_theme` composes it into the shape's own
+  `ResolvedShape::transform`, so the image, its outline, its shadow and its
+  bounding box all follow one quad.
+
+  **Result**: `lo_oox_Scene3d_pureImage` blur **3.046 -> 0.925**, meanabs
+  3.386 -> 1.105. Corpus A/B over all 185 fixtures (172 render): **exactly
+  one PNG changed**, that one. The 100 decks carrying `orthographicFront`
+  with a zero rotation are byte-identical by construction — a zero
+  rotation returns `None`, not a near-identity matrix — and so is
+  `lo_oox_Scene3d_material_wireframe` (blur 1.060), whose `obliqueTopLeft`
+  skew model is deliberately untouched.
+
+  **Declined, with the numbers.** `lo_oox_Scene3d_cropped_image`'s
+  `perspectiveContrastingRightFacing fov="7200000"` is **genuinely not
+  affine**: on its exact box the same probe fits an affine to 10.423 /
+  10.410 / 10.383 px rms at 1x / 2x / 4x and a homography to 0.134 / 0.083
+  / 0.103 px. The affine residual does not shrink with resolution, so it is
+  the map and not the measurement; the best affine available would misplace
+  the picture's corners by up to 12.4 px. A shape transform here is
+  `Affine2Fx`, a 2x3 affine, so there is no honest parallelogram to paint
+  and the fixture keeps its flat rendering (blur 1.773, unchanged).
+  Painting it properly needs projective quad support in
+  `xenon_layout::scene`/`xenon_raster`, which is its own ticket.
+
+  **Also not done, disclosed**: `lo_oox_Scene3d_pureImage`'s remaining
+  0.925 is almost entirely its `a:sp3d extrusionH="69850"` — PowerPoint
+  paints a ~7 px green band along the two far silhouette edges. That is not
+  a geometry gap (the extrusion probes measure the picture's own quad
+  unchanged by `extrusionH`); it is extra ink outside the shape's quad, in
+  a second colour, and this pipeline paints one drawable per shape. It
+  needs either a synthetic sibling shape or a new backend primitive.
+
+  Preset cameras' *own* default rotations are measured (probe deck 2, the
+  whole `isometric*` family) but deliberately **not** implemented: no
+  corpus deck authors an orthographic-family preset without an explicit
+  `a:rot`, so nothing would catch the table being wrong.
 - **PowerPoint eases a TWO-COLOUR gradient, and only a two-colour one**
   (branch `fidelity/grad-ramp-r3`, worktree off `land/unified` @ `cc5d23b`).
   Closes the residual `6cde26f` sized and deliberately left: the trio
