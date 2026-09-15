@@ -42,7 +42,7 @@ use xenon_xml::rawtree::RawTree;
 use xenon_layout::color::{apply_color_transforms, densify_gradient_stops, ResolvedColor};
 
 use crate::chart::{
-    format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, RawChart,
+    format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, MarkerSymbol, RawChart,
     VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
@@ -4806,6 +4806,33 @@ const CHART_BOTTOM_PAD_EMU: i64 = 76_200;
 /// [`PathKind::Ellipse`], not a diamond — disclosed simplification).
 const CHART_MARKER_RADIUS_EMU: i64 = 45_720;
 
+/// Where a rotated category label's own ink sits below its carrier box's
+/// top edge, as a percentage of one em — 68%.
+///
+/// The painter puts the baseline exactly one em below the box top, and
+/// [`CARLITO_REGULAR`]'s own `OS/2.sCapHeight` is 1314/2048 = 0.642em, so
+/// the cap band runs from 0.358em to 1.000em and its own middle is at
+/// 0.679em. That is the line a rotated label has to be centred on: use
+/// the box's own half-height instead (the 0.5em
+/// [`chart_text_half_h_emu`] centres horizontal labels with) and every
+/// label lands ~0.18em to one side — a measured 2px right of
+/// PowerPoint's on slide 11's 10pt category axis.
+const CHART_ROT_LABEL_CAP_MID_PCT: i64 = 68;
+
+/// The gap between the plot's own bottom edge and a **rotated** category
+/// label's advance box, as a percentage of one em — 59%, against
+/// [`chart_text_gap_emu`]'s own 85% for a flat one.
+///
+/// It is genuinely a different distance, not the same one re-derived: a
+/// flat label clears the axis with its box TOP and its ink only begins
+/// 0.358em further down, while a rotated label's box end IS very nearly
+/// where its ink begins (one glyph's right side bearing, ~0.05em).
+/// Measured on `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+/// slide 11 — the one export in this corpus with a truly rotated
+/// category axis — whose plot bottom is y 545.2 and whose 28 label tops
+/// all sit at y 554: 8.1px at 10pt, 0.61em, less the side bearing.
+const CHART_ROT_LABEL_GAP_PCT: i64 = 59;
+
 /// Real PowerPoint's own default Office theme accent cycle
 /// (`4472C4`/`ED7D31`/`A5A5A5`/`FFC000`/`5B9BD5`/`70AD47`), the absolute
 /// last-resort fallback [`resolve_chart_color`] reaches for only when
@@ -5438,6 +5465,159 @@ impl ChartPaintCtx<'_> {
         self.text_styled(x, y, s, sz_centipt, color, false)
     }
 
+    /// One line of plain text turned on its side — a category label on an
+    /// axis whose own `c:txPr/a:bodyPr@rot` asks for it
+    /// ([`crate::chart::RawChart::cat_label_rot_60kdeg`]).
+    ///
+    /// `ccw` is `true` for `rot="-5400000"` (-90°, the text reads
+    /// bottom-to-top with its glyph tops facing left) and `false` for
+    /// `rot="5400000"`. `x_center` is where the label's own line should
+    /// sit horizontally — a category slot's centre — and `y_top` is where
+    /// its *advance box* begins vertically, which for `ccw` is the END of
+    /// the string (the last glyph sits nearest the axis) and for `!ccw`
+    /// the start.
+    ///
+    /// **The rotation is carried by `transform`, not by `rot_60kdeg`.**
+    /// `xenon_raster::scene::build_scene` walks the shape's own
+    /// [`Affine2Fx`]; the `rot_60kdeg` field beside it is provenance.
+    /// [`shape_local_transform`] rotates about the box's own CENTRE
+    /// (App K B.6), so this function places an ordinary un-rotated box
+    /// such that the centre it will spin about lands the text where it is
+    /// wanted: for a `W` x `H` box rotated -90° about its centre, the
+    /// rotated extent is `[x0 + W/2 - H/2, x0 + W/2 + H/2]` horizontally
+    /// and `[y0 + (H - W)/2, y0 + (H + W)/2]` vertically, with the text's
+    /// own start edge at the bottom.
+    ///
+    /// `H` stays [`Self::text`]'s own two-em carrier height so the
+    /// baseline sits at the same one em below the box top the painter
+    /// puts it at (`(line_index + 1) * ppem + line_top_offset_emu`).
+    ///
+    /// **`W` is the text's true advance and must not be floored at
+    /// [`CHART_TEXT_MIN_BOX_EMU`].** For horizontal text that floor is
+    /// harmless slack to the right of a short string; rotated, `W` *is*
+    /// the box's own vertical extent and the glyph pen runs from its
+    /// bottom edge upward, so padding it slides the whole label down by
+    /// the padding. Measured before this was understood: the 24 short
+    /// category labels on slide 11 all clamped to the same 52.5px box and
+    /// came out bottom-aligned at y 608 with ragged tops, against
+    /// PowerPoint's own ruler-straight tops at y 554. A one-em floor is
+    /// still far above the device-pixel quantum the original guard
+    /// existed for.
+    fn text_rotated(
+        &mut self,
+        x_center: i64,
+        y_top: i64,
+        s: &str,
+        sz_centipt: i32,
+        color: Rgba8,
+        ccw: bool,
+    ) -> ObjectId {
+        let id = self.next_id();
+        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        let em = chart_text_line_emu(sz_centipt);
+        let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
+        let h = em * 2;
+        // Where along the box's own vertical axis the label's ink sits,
+        // so that rotating it 90 degrees lands that ink -- not the
+        // carrier box -- on the category's own centre line.
+        let cap_mid = em * CHART_ROT_LABEL_CAP_MID_PCT / 100;
+        // Solve `X(v) = x0 + W/2 - H/2 + v` (ccw) / `x0 + W/2 + H/2 - v`
+        // (cw) for the glyph band's own middle, and `Y_start/Y_end` for
+        // the requested top edge.
+        let x0 = if ccw {
+            x_center - w / 2 + h / 2 - cap_mid
+        } else {
+            x_center - w / 2 - h / 2 + cap_mid
+        };
+        let y0 = y_top + (w - h) / 2;
+        let rot = if ccw { -5_400_000 } else { 5_400_000 };
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: shape_local_transform(x0, y0, w, h, rot, false, false),
+            local_off: (x0, y0),
+            local_ext: (w, h),
+            rot_60kdeg: i64::from(rot),
+            flip_h: false,
+            flip_v: false,
+        });
+        self.glyph_runs.push((
+            id,
+            GlyphRunPaint {
+                line_index: 0,
+                sz_centipt,
+                color,
+                bold: false,
+                italic: false,
+                font_bytes: None,
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                line_top_offset_emu: 0,
+                glyphs,
+                shadow: None,
+                symbol_bullet: None,
+                warp: None,
+                text_image: None,
+                highlight: None,
+                baseline_from_line_index: None,
+            },
+        ));
+        id
+    }
+
+    /// One marker glyph at `(cx, cy)` — [`Self::marker`]'s own
+    /// symbol-aware sibling, used for a line series' own `c:marker` and
+    /// for the legend key that stands for it. `d` is the marker's full
+    /// diameter. An `outline` paints a ring in the marker's own
+    /// `c:marker/c:spPr/a:ln` colour.
+    fn marker_symbol(
+        &mut self,
+        cx: i64,
+        cy: i64,
+        d: i64,
+        symbol: MarkerSymbol,
+        fill: Rgba8,
+        outline: Option<Rgba8>,
+    ) {
+        if matches!(symbol, MarkerSymbol::None) || d <= 0 {
+            return;
+        }
+        let r = d / 2;
+        match symbol {
+            MarkerSymbol::Square => {
+                let id = self.fill_rect(cx - r, cy - r, cx + r, cy + r, fill);
+                if let Some(o) = outline {
+                    self.strokes.push((id, o));
+                }
+            }
+            MarkerSymbol::Diamond | MarkerSymbol::Triangle => {
+                // `custom_polygon` takes its vertices as `0..=100_000`
+                // fractions of its own box ([`chart_frac_to_emu`]'s own
+                // inverse), so both shapes are written once against a
+                // unit box here.
+                let pts: &[(i32, i32)] = if matches!(symbol, MarkerSymbol::Diamond) {
+                    &[(50_000, 0), (100_000, 50_000), (50_000, 100_000), (0, 50_000)]
+                } else {
+                    &[(50_000, 0), (100_000, 100_000), (0, 100_000)]
+                };
+                self.custom_polygon(
+                    (cx - r, cy - r),
+                    (2 * r, 2 * r),
+                    pts,
+                    Some(fill),
+                    outline,
+                );
+            }
+            _ => {
+                let id = self.marker(cx, cy, r, fill);
+                if let Some(o) = outline {
+                    self.strokes.push((id, o));
+                }
+            }
+        }
+    }
+
     /// [`Self::text`]'s own bold-capable sibling — the chart title
     /// (`chart_paint_additions`'s own auto-title fallback) is the one
     /// caller that needs it; every axis/category/legend label stays
@@ -5767,6 +5947,71 @@ fn bar_slot_span(slot: i64, gap_pct: i64, overlap_pct: i64, series: i64, j: i64)
     (x0, x1)
 }
 
+/// Every value any series on this plot area plots — the primary
+/// chart-type element's own series **plus every combo overlay's**
+/// ([`crate::chart::RawChart::overlays`]).
+///
+/// Overlays share the primary's `c:axId` pair, so they share its value
+/// axis too: auto-scaling that saw only the primary's numbers could clip
+/// an overlay's own points off the top of the plot. Byte-identical to
+/// the previous `chart.series`-only iterator for the 32 of this corpus'
+/// 33 chart parts that author no overlay at all.
+fn chart_axis_values(chart: &RawChart) -> impl Iterator<Item = i64> + '_ {
+    chart
+        .series
+        .iter()
+        .chain(chart.overlays.iter().flat_map(|o| o.series.iter()))
+        .flat_map(|s| s.values.iter().copied())
+}
+
+/// One category label under a column chart's own slot, laid out flat or
+/// on its side per the category axis' own
+/// `c:txPr/a:bodyPr@rot` ([`crate::chart::RawChart::
+/// cat_label_rot_60kdeg`]).
+///
+/// A rotated label hangs DOWN from `y_top` instead of sitting on it, and
+/// the string's own end is the edge nearest the axis — confirmed against
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11's
+/// own PowerPoint export, where all 28 labels start at the same y (554)
+/// just under the axis and the longer names simply reach further down
+/// (`New Zealand` to y 624, `Iceland` only to 589).
+fn paint_category_label(
+    ctx: &mut ChartPaintCtx,
+    cx: i64,
+    plot_bottom: i64,
+    label: &str,
+    rot_60kdeg: Option<i32>,
+) {
+    let rot_top =
+        || plot_bottom + chart_text_line_emu(ctx.label_sz) * CHART_ROT_LABEL_GAP_PCT / 100;
+    match rot_60kdeg {
+        Some(-5_400_000) => {
+            let y = rot_top();
+            ctx.text_rotated(cx, y, label, ctx.label_sz, ctx.label_color, true);
+        }
+        Some(5_400_000) => {
+            let y = rot_top();
+            ctx.text_rotated(cx, y, label, ctx.label_sz, ctx.label_color, false);
+        }
+        // Any other authored angle stays flat: this renderer lays out one
+        // unwrapped line per label and only the two right angles have a
+        // placement it can express exactly. A 45-degree `c:catAx` does
+        // exist in this corpus (`chart2.xml` of that same deck) and keeps
+        // the horizontal layout it already had rather than gaining a
+        // half-right approximation.
+        _ => {
+            let tw = chart_text_width_emu(label, ctx.label_sz);
+            ctx.text(
+                cx - tw / 2,
+                plot_bottom + chart_text_gap_emu(ctx.label_sz),
+                label,
+                ctx.label_sz,
+                ctx.label_color,
+            );
+        }
+    }
+}
+
 /// `c:barChart` — clustered bars only (`c:grouping` is not read;
 /// `crate::chart`'s own module doc comment). `horizontal` (`c:barDir
 /// val="bar"`) swaps the category/value axes **and reverses category
@@ -5797,9 +6042,8 @@ fn paint_bar_col(
     if n == 0 || s == 0 {
         return;
     }
-    let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
     let (axis_min, axis_max, value_step) = chart_value_axis_authored(
-        all_values,
+        chart_axis_values(chart),
         if horizontal { 5 } else { 9 },
         chart.value_axis_min,
         chart.value_axis_max,
@@ -5841,15 +6085,12 @@ fn paint_bar_col(
                     - round_emu(i128::from(t0) * i128::from(py1 - py0), i128::from(value_range));
                 ctx.fill_rect(bx0, y_top.min(y_base), bx1, y_top.max(y_base), series_colors[j]);
             }
-            let label = &chart.categories[i];
-            let tw = chart_text_width_emu(label, ctx.label_sz);
-            let cx = slot_x0 + slot_w / 2;
-            ctx.text(
-                cx - tw / 2,
-                py1 + chart_text_gap_emu(ctx.label_sz),
-                label,
-                ctx.label_sz,
-                ctx.label_color,
+            paint_category_label(
+                ctx,
+                slot_x0 + slot_w / 2,
+                py1,
+                &chart.categories[i],
+                chart.cat_label_rot_60kdeg,
             );
         }
     } else {
@@ -5908,9 +6149,12 @@ fn paint_line(
     if n == 0 || chart.series.is_empty() {
         return;
     }
-    let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (axis_min, axis_max, value_step) =
-        chart_value_axis_authored(all_values, 9, chart.value_axis_min, chart.value_axis_max);
+    let (axis_min, axis_max, value_step) = chart_value_axis_authored(
+        chart_axis_values(chart),
+        9,
+        chart.value_axis_min,
+        chart.value_axis_max,
+    );
     let range = axis_max - axis_min;
     if range <= 0 {
         return;
@@ -5947,17 +6191,152 @@ fn paint_line(
     }
 
     for (i, label) in chart.categories.iter().enumerate() {
-        let tw = chart_text_width_emu(label, ctx.label_sz);
-        let cx = x_at(i);
-        ctx.text(
-            cx - tw / 2,
-            py1 + chart_text_gap_emu(ctx.label_sz),
+        paint_category_label(
+            ctx,
+            x_at(i),
+            py1,
             label,
-            ctx.label_sz,
-            ctx.label_color,
+            chart.cat_label_rot_60kdeg,
         );
     }
     paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
+}
+
+/// ECMA's own documented default for `c:marker/c:size@val`
+/// (`ST_MarkerSize`) — 7 points, used when a `c:marker` authors a symbol
+/// but no size of its own.
+const CHART_MARKER_DEFAULT_SIZE_PT: i64 = 7;
+
+/// One point, in EMU.
+const EMU_PER_POINT: i64 = 12_700;
+
+/// Every combo overlay on this plot area ([`crate::chart::ChartOverlay`]),
+/// painted over the primary chart type against the **same** plot
+/// rectangle and the **same** value axis — which is what sharing a
+/// `c:axId` pair means.
+///
+/// Scope is deliberately the one real shape this corpus authors: a
+/// `c:lineChart` riding on a `c:barChart`. Its points sit at the primary's
+/// own category slot CENTRES (not the plot's own edges, which is where a
+/// standalone `c:lineChart` puts them — [`paint_line`]'s own doc comment)
+/// because they have to line up with the bars underneath them: confirmed
+/// on `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11,
+/// whose 18 red markers land on 18 of the 28 bar centres to the pixel.
+///
+/// **Blanks are gaps, not zeros.** A point the file cached no `c:pt` for
+/// paints nothing at all and breaks the connecting line, per
+/// `c:dispBlanksAs val="gap"` — [`crate::chart::RawChartSeries::present`]
+/// has the measured evidence. A point silenced by a
+/// `c:dPt/c:marker/c:symbol val="none"` loses its marker but still
+/// anchors the line.
+///
+/// An overlay of any other kind is skipped rather than approximated: a
+/// pie or radar has no meaningful reading against a shared category/value
+/// axis pair, and no file in this corpus authors one.
+fn paint_combo_overlays(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    if chart.overlays.is_empty() {
+        return;
+    }
+    let (px0, py0, px1, py1) = plot;
+    let n = chart.categories.len();
+    if n == 0 {
+        return;
+    }
+    let (axis_min, axis_max, _step) = chart_value_axis_authored(
+        chart_axis_values(chart),
+        9,
+        chart.value_axis_min,
+        chart.value_axis_max,
+    );
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    let bar_primary = matches!(chart.kind, ChartKind::BarCol { horizontal: false });
+    let n64 = n as i64;
+    let x_at = |i: usize| -> i64 {
+        if bar_primary {
+            let slot_w = (px1 - px0) / n64;
+            px0 + (i as i64) * slot_w + slot_w / 2
+        } else if n <= 1 {
+            (px0 + px1) / 2
+        } else {
+            px0 + round_emu(
+                i128::from(i as i64) * i128::from(px1 - px0),
+                i128::from((n - 1) as i64),
+            )
+        }
+    };
+    let y_at = |v: i64| -> i64 {
+        let vc = v.clamp(axis_min, axis_max);
+        py1 - round_emu(
+            i128::from(vc - axis_min) * i128::from(py1 - py0),
+            i128::from(range),
+        )
+    };
+
+    // The series-colour cycle continues past the primary's own series, so
+    // an overlay series with no authored fill does not repeat the
+    // primary's first colour.
+    let mut colour_index = chart.series.len();
+    for overlay in &chart.overlays {
+        if !matches!(overlay.kind, ChartKind::Line) {
+            colour_index += overlay.series.len();
+            continue;
+        }
+        for ser in &overlay.series {
+            let color = resolve_chart_color(ser.color.as_ref(), colour_index, clr_map, scheme);
+            colour_index += 1;
+            let plotted = |i: usize| -> bool {
+                // An empty presence mask means the file cached no
+                // per-point information at all, in which case every value
+                // this series carries is as real as it gets.
+                ser.present.get(i).copied().unwrap_or(ser.present.is_empty())
+            };
+            if !ser.line_none {
+                let mut prev: Option<(i64, i64)> = None;
+                for i in 0..n {
+                    if !plotted(i) {
+                        prev = None;
+                        continue;
+                    }
+                    let pt = (x_at(i), y_at(ser.values.get(i).copied().unwrap_or(0)));
+                    if let Some((qx, qy)) = prev {
+                        ctx.diagonal_segment(qx, qy, pt.0, pt.1, color);
+                    }
+                    prev = Some(pt);
+                }
+            }
+            let Some(marker) = &ser.marker else {
+                continue;
+            };
+            if matches!(marker.symbol, MarkerSymbol::None) {
+                continue;
+            }
+            let d = marker.size_pt.unwrap_or(CHART_MARKER_DEFAULT_SIZE_PT) * EMU_PER_POINT;
+            let fill = marker
+                .fill
+                .as_ref()
+                .map_or(color, |f| resolve_chart_color(Some(f), 0, clr_map, scheme));
+            let outline = marker
+                .outline
+                .as_ref()
+                .map(|f| resolve_chart_color(Some(f), 0, clr_map, scheme));
+            for i in 0..n {
+                if !plotted(i) || ser.marker_off_points.contains(&i) {
+                    continue;
+                }
+                let v = ser.values.get(i).copied().unwrap_or(0);
+                ctx.marker_symbol(x_at(i), y_at(v), d, marker.symbol, fill, outline);
+            }
+        }
+    }
 }
 
 /// `c:scatterChart` — `c:yVal` feeds the (vertical) value axis exactly
@@ -6226,54 +6605,100 @@ fn paint_radar(
     }
 }
 
-/// One swatch + label per `(label, color)` item, centered as a block
-/// within `region` — a vertical column (`horizontal: false`, `c:legendPos`
-/// `r`/`tr`/`l`) or a single horizontal row (`horizontal: true`, `t`/`b`),
-/// matching how [`chart_plot_rect`] reserved that same region's own
-/// margin. Confirmed against two of this task's own driving fixtures'
-/// real PowerPoint exports: `poi_bar-chart.pptx` (`legendPos="r"`, a
-/// column) and `poi_chart-texture-bg.pptx` (`legendPos="b"`, a row).
+/// One legend entry: the key PowerPoint paints beside a series' own name.
+#[derive(Debug, Clone)]
+struct LegendItem {
+    /// The series' own `c:tx` name, or a positional fallback.
+    label: String,
+    /// The key's own fill.
+    color: Rgba8,
+    /// A marker key (`symbol`, plus the ring colour when the series'
+    /// own `c:marker/c:spPr/a:ln` authors one) instead of the plain
+    /// square swatch every bar/pie/area series gets. `None` keeps the
+    /// square — including for a line series that authors no marker at
+    /// all, which is what every other line chart in this corpus does.
+    marker: Option<(MarkerSymbol, Option<Rgba8>)>,
+}
+
+/// One key + label per item, laid out within `region` — a vertical column
+/// (`horizontal: false`, `c:legendPos` `r`/`tr`/`l`) or a single
+/// horizontal row (`horizontal: true`, `t`/`b`), matching how
+/// [`chart_plot_rect`] reserved that same region's own margin. Confirmed
+/// against two of this task's own driving fixtures' real PowerPoint
+/// exports: `poi_bar-chart.pptx` (`legendPos="r"`, a column) and
+/// `poi_chart-texture-bg.pptx` (`legendPos="b"`, a row).
+///
+/// **`distribute` spreads a row's slack evenly instead of packing it.**
+/// PowerPoint lays a horizontal legend's entries out across the legend's
+/// own box with equal space before, between and after them, not as a
+/// tight block in the middle. On `poi_aascu.org_workarea_downloadasset.
+/// aspx_id=5864.pptx` slide 11 — whose `c:legend` authors its box
+/// outright — that box is 333.6px wide around two entries measuring 43px
+/// and 45px, and PowerPoint's own export starts them at x 371 and x 497.
+/// Even distribution predicts 367.5 and 492.4; packing them centred
+/// predicts 403 and 457, some 35px in on both. It is only applied to a
+/// box the *file* states: spreading entries across a box this renderer
+/// itself guessed at would scatter them over a band that is not the real
+/// one, so a computed region keeps the packed, centred fallback.
 fn paint_legend(
     ctx: &mut ChartPaintCtx,
-    items: &[(String, Rgba8)],
+    items: &[LegendItem],
     region: (i64, i64, i64, i64),
     horizontal: bool,
+    distribute: bool,
+    sz: i32,
+    bold: bool,
 ) {
     if items.is_empty() {
         return;
     }
     let (rx0, ry0, rx1, ry1) = region;
-    let item_h = chart_text_line_emu(ctx.label_sz);
-    let swatch = item_h * CHART_LEGEND_SWATCH_PCT / 100;
-    let swatch_gap = item_h * CHART_LEGEND_SWATCH_GAP_PCT / 100;
+    let item_h = chart_text_line_emu(sz);
+    let key = item_h * CHART_LEGEND_SWATCH_PCT / 100;
+    let key_gap = item_h * CHART_LEGEND_SWATCH_GAP_PCT / 100;
     let item_gap = item_h * CHART_LEGEND_ITEM_GAP_PCT / 100;
-    let sz = ctx.label_sz;
     let label_color = ctx.label_color;
+    let mut paint_key = |ctx: &mut ChartPaintCtx, x: i64, y0: i64, item: &LegendItem| {
+        match item.marker {
+            Some((symbol, outline)) => {
+                ctx.marker_symbol(x + key / 2, y0 + key / 2, key, symbol, item.color, outline);
+            }
+            None => {
+                ctx.fill_rect(x, y0, x + key, y0 + key, item.color);
+            }
+        }
+    };
     if horizontal {
         let item_widths: Vec<i64> = items
             .iter()
-            .map(|(label, _)| swatch + swatch_gap + chart_text_width_emu(label, sz))
+            .map(|it| key + key_gap + chart_text_width_emu(&it.label, sz))
             .collect();
-        let total_w: i64 =
-            item_widths.iter().sum::<i64>() + item_gap * (items.len() as i64 - 1).max(0);
         let avail_w = (rx1 - rx0).max(0);
-        let mut x = rx0 + (avail_w - total_w).max(0) / 2;
+        let n = items.len() as i64;
+        let (mut x, gap) = if distribute {
+            let slack = (avail_w - item_widths.iter().sum::<i64>()).max(0);
+            let gap = slack / (n + 1);
+            (rx0 + gap, gap)
+        } else {
+            let total_w = item_widths.iter().sum::<i64>() + item_gap * (n - 1).max(0);
+            (rx0 + (avail_w - total_w).max(0) / 2, item_gap)
+        };
         let y = ry0 + ((ry1 - ry0) - item_h).max(0) / 2;
-        for (i, (label, color)) in items.iter().enumerate() {
-            let swatch_y0 = y + (item_h - swatch) / 2;
-            ctx.fill_rect(x, swatch_y0, x + swatch, swatch_y0 + swatch, *color);
-            ctx.text(x + swatch + swatch_gap, y, label, sz, label_color);
-            x += item_widths[i] + item_gap;
+        for (i, item) in items.iter().enumerate() {
+            let key_y0 = y + (item_h - key) / 2;
+            paint_key(ctx, x, key_y0, item);
+            ctx.text_styled(x + key + key_gap, y, &item.label, sz, label_color, bold);
+            x += item_widths[i] + gap;
         }
     } else {
         let total_h = item_h * items.len() as i64;
         let avail_h = (ry1 - ry0).max(0);
         let start_y = ry0 + (avail_h - total_h).max(0) / 2;
-        for (i, (label, color)) in items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let y = start_y + item_h * i as i64;
-            let swatch_y0 = y + (item_h - swatch) / 2;
-            ctx.fill_rect(rx0, swatch_y0, rx0 + swatch, swatch_y0 + swatch, *color);
-            ctx.text(rx0 + swatch + swatch_gap, y, label, sz, label_color);
+            let key_y0 = y + (item_h - key) / 2;
+            paint_key(ctx, rx0, key_y0, item);
+            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold);
         }
     }
 }
@@ -6328,20 +6753,54 @@ fn chart_paint_additions(
             continue;
         }
 
-        let legend_items: Vec<(String, Rgba8)> = match chart.kind {
+        let legend_items: Vec<LegendItem> = match chart.kind {
             ChartKind::Pie => chart
                 .categories
                 .iter()
                 .enumerate()
-                .map(|(i, name)| (name.clone(), resolve_chart_color(None, i, clr_map, scheme)))
+                .map(|(i, name)| LegendItem {
+                    label: name.clone(),
+                    color: resolve_chart_color(None, i, clr_map, scheme),
+                    marker: None,
+                })
                 .collect(),
+            // Every plotted series, the combo overlays' included and in
+            // the same document order PowerPoint lists them in: slide 11
+            // of `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+            // shows "2005" (the `c:barChart`, `c:order` 1) before "1995"
+            // (the `c:lineChart`, `c:order` 0), so the legend follows the
+            // parts' own order in the file, not `c:order`. A right-hand
+            // legend listing only the first chart-type element's series
+            // dropped that file's entire second entry.
             _ => chart
                 .series
                 .iter()
+                .chain(chart.overlays.iter().flat_map(|o| o.series.iter()))
                 .enumerate()
                 .map(|(j, ser)| {
-                    let name = ser.name.clone().unwrap_or_else(|| format!("Series {}", j + 1));
-                    (name, resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+                    let color = resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme);
+                    LegendItem {
+                        label: ser.name.clone().unwrap_or_else(|| format!("Series {}", j + 1)),
+                        color: ser
+                            .marker
+                            .as_ref()
+                            .and_then(|m| m.fill.as_ref())
+                            .map_or(color, |f| {
+                                resolve_chart_color(Some(f), j, clr_map, scheme)
+                            }),
+                        marker: ser
+                            .marker
+                            .as_ref()
+                            .filter(|m| !matches!(m.symbol, MarkerSymbol::None))
+                            .map(|m| {
+                                (
+                                    m.symbol,
+                                    m.outline.as_ref().map(|f| {
+                                        resolve_chart_color(Some(f), j, clr_map, scheme)
+                                    }),
+                                )
+                            }),
+                    }
                 })
                 .collect(),
         };
@@ -6359,8 +6818,16 @@ fn chart_paint_additions(
         // whose `c:title` has no `c:tx` at all: it shows literally "Chart
         // Title", PowerPoint's own hardcoded English-locale default, not
         // no title). `c:autoTitleDeleted val="1"` suppresses both tiers.
+        // **No `c:title` element at all means no title**, auto-generated
+        // or otherwise: PowerPoint's own fallback below is what it shows
+        // for a `c:title` that carries no `c:tx`, not for a chart that
+        // never authored the element. Seven chart parts in this corpus
+        // omit it, and this renderer painted a fabricated bold heading on
+        // every one — a bold "2005" across the top of
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // slide 11, where PowerPoint's own export has nothing at all.
         let title_text = chart.explicit_title.clone().or_else(|| {
-            if chart.auto_title_deleted {
+            if chart.auto_title_deleted || !chart.has_title_element {
                 None
             } else if chart.series.len() == 1 {
                 chart.series[0].name.clone()
@@ -6489,12 +6956,18 @@ fn chart_paint_additions(
         // plus the frame margin beyond it and the gap before it
         // (`CHART_LEGEND_RIGHT_GAP_PCT`). The 18%-of-frame guess it
         // replaces was 12px too wide on `poi_bar-chart`.
+        // A legend that states its own box takes no band out of the plot:
+        // the box is wherever the file says, which may be nowhere near
+        // the plot's right edge (slide 11's is centred above the plot,
+        // not beside it), and the plot rectangle it would have shrunk is
+        // itself authored.
         let right_reserve = (has_axis
+            && chart.legend_manual.is_none()
             && matches!(legend_pos, Some(LegendPos::Right | LegendPos::TopRight)))
         .then(|| {
             let widest = legend_items
                 .iter()
-                .map(|(label, _)| chart_text_width_emu(label, label_sz))
+                .map(|it| chart_text_width_emu(&it.label, label_sz))
                 .max()
                 .unwrap_or(0);
             CHART_PLOT_MARGIN_EMU
@@ -6612,29 +7085,97 @@ fn chart_paint_additions(
             ChartKind::Pie => paint_pie(&mut ctx, chart, plot, clr_map, scheme),
             ChartKind::Radar => paint_radar(&mut ctx, chart, plot, clr_map, scheme),
         }
+        // Combo overlays go on top of the primary's own geometry, which
+        // is where PowerPoint puts them: slide 11's red 1995 markers sit
+        // *over* the navy 2005 bars they share a category with.
+        paint_combo_overlays(&mut ctx, chart, plot, clr_map, scheme);
 
-        if let Some(pos) = legend_pos {
-            let (region, horizontal) = match pos {
-                LegendPos::Right | LegendPos::TopRight => {
-                    ((plot.2 + label_gap_emu, plot.1, frame.2, plot.3), false)
+        if legend_pos.is_some() {
+            // The legend's own size, when it authors one -- a chart can
+            // and does style its legend differently from its axes
+            // (slide 11's axes are 10pt and its legend 12pt), and
+            // `label_style` merges the legend's `c:txPr` *under* the
+            // axes', so it never surfaces there.
+            let legend_sz = chart.legend_style.sz_centipt.unwrap_or(label_sz);
+            // `c:legend/c:txPr`'s own `a:defRPr@b` -- `chart7.xml` of that
+            // same deck authors `sz="1600" b="1"` on its legend and
+            // PowerPoint draws it bold, where `label_style` (which merges
+            // the legend's own style UNDER the axes') reports neither.
+            let legend_bold = chart.legend_style.bold.unwrap_or(false);
+            let legend_line = chart_text_line_emu(legend_sz);
+            match chart.legend_manual {
+                // An authored box wins outright over `c:legendPos`, which
+                // the same file routinely contradicts -- see
+                // `RawChart::legend_manual`.
+                Some([lx, ly, lw, lh]) => {
+                    let (fx0, fy0, fx1, fy1) = frame;
+                    let (fw, fh) = (fx1 - fx0, fy1 - fy0);
+                    let scale =
+                        |span: i64, frac: i64| round_emu(i128::from(span) * i128::from(frac), 1_000_000);
+                    let rx0 = fx0 + scale(fw, lx);
+                    let ry0 = fy0 + scale(fh, ly);
+                    let region = (rx0, ry0, rx0 + scale(fw, lw), ry0 + scale(fh, lh));
+                    // A row when the entries actually fit across the box
+                    // and it is wider than tall, or when it is too short
+                    // to stack them at all; a column otherwise.
+                    let packed_w: i64 = legend_items
+                        .iter()
+                        .map(|it| {
+                            legend_line * (CHART_LEGEND_SWATCH_PCT + CHART_LEGEND_SWATCH_GAP_PCT)
+                                / 100
+                                + chart_text_width_emu(&it.label, legend_sz)
+                        })
+                        .sum();
+                    let box_w = region.2 - region.0;
+                    let box_h = region.3 - region.1;
+                    let horizontal = box_h < legend_line * legend_items.len() as i64
+                        || (box_w >= packed_w && box_w > box_h);
+                    paint_legend(
+                        &mut ctx,
+                        &legend_items,
+                        region,
+                        horizontal,
+                        horizontal,
+                        legend_sz,
+                        legend_bold,
+                    );
                 }
-                LegendPos::Left => ((frame.0, plot.1, plot.0 - label_gap_emu, plot.3), false),
-                LegendPos::Top => ((plot.0, frame.1, plot.2, plot.1 - label_gap_emu), true),
-                // A bottom legend sits BELOW the category row, not
-                // beside it: starting the band at the plot edge and
-                // centring in it put the legend on top of the category
-                // labels' own line.
-                LegendPos::Bottom => (
-                    (
-                        plot.0,
-                        plot.3 + label_gap_emu + label_line_emu,
-                        plot.2,
-                        frame.3,
-                    ),
-                    true,
-                ),
-            };
-            paint_legend(&mut ctx, &legend_items, region, horizontal);
+                None => {
+                    let (region, horizontal) = match legend_pos {
+                        Some(LegendPos::Right | LegendPos::TopRight) | None => {
+                            ((plot.2 + label_gap_emu, plot.1, frame.2, plot.3), false)
+                        }
+                        Some(LegendPos::Left) => {
+                            ((frame.0, plot.1, plot.0 - label_gap_emu, plot.3), false)
+                        }
+                        Some(LegendPos::Top) => {
+                            ((plot.0, frame.1, plot.2, plot.1 - label_gap_emu), true)
+                        }
+                        // A bottom legend sits BELOW the category row, not
+                        // beside it: starting the band at the plot edge and
+                        // centring in it put the legend on top of the category
+                        // labels' own line.
+                        Some(LegendPos::Bottom) => (
+                            (
+                                plot.0,
+                                plot.3 + label_gap_emu + label_line_emu,
+                                plot.2,
+                                frame.3,
+                            ),
+                            true,
+                        ),
+                    };
+                    paint_legend(
+                        &mut ctx,
+                        &legend_items,
+                        region,
+                        horizontal,
+                        false,
+                        label_sz,
+                        legend_bold,
+                    );
+                }
+            }
         }
 
         if let Some(title) = &title_text {

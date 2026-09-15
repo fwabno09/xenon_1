@@ -236,6 +236,58 @@ pub struct ChartLine {
     pub width_emu: i64,
 }
 
+/// `c:marker/c:symbol@val` — which glyph a line/scatter series paints at
+/// each of its own data points.
+///
+/// Only the shapes this renderer can actually draw are named; every other
+/// `ST_MarkerStyle` (`star`, `x`, `plus`, `dash`, `dot`, `picture`, …)
+/// resolves to [`MarkerSymbol::Other`], which paints the same circle
+/// [`MarkerSymbol::Circle`] does rather than nothing — a marker of the
+/// wrong outline is much closer to PowerPoint than a missing one.
+/// `c:symbol val="none"` is [`MarkerSymbol::None`] and paints nothing at
+/// all, which is the *only* value that suppresses a marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerSymbol {
+    /// `"none"` — no marker painted.
+    None,
+    /// `"circle"`.
+    Circle,
+    /// `"square"`.
+    Square,
+    /// `"diamond"`.
+    Diamond,
+    /// `"triangle"`.
+    Triangle,
+    /// Any other `ST_MarkerStyle`, painted as a circle.
+    Other,
+}
+
+/// One `c:marker` — a series' own point glyph, or (inside a `c:dPt`) one
+/// single point's override of it.
+///
+/// Real and visible: `poi_aascu.org_workarea_downloadasset.aspx_id=
+/// 5864.pptx`'s `chart5.xml` authors a `c:lineChart` series whose line is
+/// `a:noFill` and whose entire visible content is
+/// `<c:symbol val="circle"/><c:size val="8"/>` filled `FF0000` — 18 red
+/// dots that are the only thing that series contributes to the slide.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartMarker {
+    /// `c:symbol@val`. Absent `c:symbol` inside a present `c:marker`
+    /// resolves to [`MarkerSymbol::Other`] (ECMA leaves the element
+    /// optional and PowerPoint then picks from its own symbol cycle;
+    /// painting *a* marker is the closer degrade).
+    pub symbol: MarkerSymbol,
+    /// `c:size@val`, the marker's own **diameter in points**
+    /// (`ST_MarkerSize`, documented range `2..=72`). `None` when absent —
+    /// the caller applies ECMA's own documented default of `7`.
+    pub size_pt: Option<i64>,
+    /// `c:marker/c:spPr/a:solidFill`'s own base colour reference. `None`
+    /// falls back to the series' own colour at the call site.
+    pub fill: Option<FillColorRef>,
+    /// `c:marker/c:spPr/a:ln/a:solidFill` — the ring around the marker.
+    pub outline: Option<FillColorRef>,
+}
+
 /// One `c:ser`, narrowly lifted (see the module's own doc comment for the
 /// exact scope).
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +323,57 @@ pub struct RawChartSeries {
     /// matching how real PowerPoint auto-assigns a series color when
     /// none is authored.
     pub color: Option<FillColorRef>,
+    /// Which of [`Self::values`]' own points the file actually cached a
+    /// `c:pt` for, dense over the same range. **`values` cannot answer
+    /// this**: it degrades a blank point to `0`, which is
+    /// indistinguishable from a real authored zero — and the difference
+    /// is visible, because `c:dispBlanksAs val="gap"` (ECMA's own default,
+    /// and what every chart in this corpus authors) means PowerPoint
+    /// draws *nothing* at a blank point rather than a marker sitting on
+    /// the axis. `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+    /// slide 11's line series caches 19 of its own 28 points; PowerPoint
+    /// plots 18 markers (19 less the one point a `c:dPt` silences), not
+    /// 28.
+    ///
+    /// A bar series deliberately ignores this and keeps painting its
+    /// degraded `0` — a zero-height bar is invisible either way.
+    pub present: Vec<bool>,
+    /// `c:ser/c:marker` — this series' own point glyph. `None` when the
+    /// element is absent entirely.
+    pub marker: Option<ChartMarker>,
+    /// Point indices whose own `c:dPt/c:marker/c:symbol val="none"`
+    /// silences [`Self::marker`] for that point alone. Ascending, and
+    /// small: the driving fixture authors four.
+    pub marker_off_points: Vec<usize>,
+    /// `c:ser/c:spPr/a:ln/a:noFill` — the series' own connecting line is
+    /// explicitly suppressed. A marker-only line series (exactly what
+    /// `chart5.xml`'s 1995 series is) authors this; painting the
+    /// connecting polyline anyway would draw a red zig-zag across a chart
+    /// PowerPoint renders as loose dots.
+    pub line_none: bool,
+}
+
+/// One additional `c:plotArea` chart-type element beyond the first — the
+/// other half of a **combo chart**.
+///
+/// `c:plotArea` may hold several chart-type children sharing one pair of
+/// axes, and [`find_chart_type_node`] deliberately narrows to the first
+/// (CHT-REQ-2's deferral row). That narrowing silently dropped an entire
+/// visible series on the one corpus file that uses it:
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`'s
+/// `chart5.xml` pairs a `c:barChart` (28 navy columns, "2005") with a
+/// `c:lineChart` (18 red dots, "1995") over the same `c:catAx`/`c:valAx`,
+/// and only the bars were drawn.
+///
+/// An overlay carries no geometry inputs of its own: it shares the
+/// primary's category list, value-axis bounds and plot rectangle, which
+/// is exactly what sharing an `c:axId` pair means.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartOverlay {
+    /// This element's own plot type.
+    pub kind: ChartKind,
+    /// Its `c:ser` children, document order.
+    pub series: Vec<RawChartSeries>,
 }
 
 /// `c:legend/c:legendPos@val` — where [`crate::render::
@@ -382,6 +485,11 @@ pub struct RawChart {
     pub categories: Vec<String>,
     /// Every `c:ser`, document order.
     pub series: Vec<RawChartSeries>,
+    /// Every *other* chart-type element on the same `c:plotArea`, in
+    /// document order after the one [`Self::kind`] names — see
+    /// [`ChartOverlay`]. Empty for the ordinary single-type chart, which
+    /// is 32 of this corpus' own 33 chart parts.
+    pub overlays: Vec<ChartOverlay>,
     /// The value axis's own authored `c:valAx/c:scaling/c:min` and
     /// `c:max`, in [`VALUE_MICROS_SCALE`] units — `None` on either side
     /// when that bound is left to auto-scaling (the overwhelmingly common
@@ -462,6 +570,49 @@ pub struct RawChart {
     /// The legend's own position, or `None` when `c:legend` is absent
     /// entirely (no legend painted).
     pub legend: Option<LegendPos>,
+    /// `c:legend/c:layout/c:manualLayout` as `[x, y, w, h]` fractions of
+    /// the chart frame, in millionths — the legend's own stated box,
+    /// which **overrides `c:legendPos` outright** when present.
+    ///
+    /// The two disagree routinely and the manual layout is the one
+    /// PowerPoint honours: `chart5.xml` of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` authors
+    /// `c:legendPos val="r"` *and* a manual layout at
+    /// `x=0.263, y=0.025, w=0.419, h=0.091` — a wide, short box centred
+    /// across the top of the frame, nothing like a right-hand column.
+    /// Reading only the position put that chart's legend against the
+    /// middle of its right edge, ~300px from where PowerPoint draws it.
+    ///
+    /// Unlike [`Self::plot_area_inner`] there is no `c:layoutTarget`
+    /// here: a legend's manual layout is always its own outer box.
+    pub legend_manual: Option<[i64; 4]>,
+    /// `c:legend`'s own `c:txPr` character style, kept separate from
+    /// [`Self::label_style`] (which merges it *under* the axes' own and
+    /// is therefore usually the axes' size, not the legend's). Real
+    /// files do differ: `chart5.xml` authors `sz="1000"` on both axes and
+    /// `sz="1200"` on its legend.
+    pub legend_style: ChartTextStyle,
+    /// `c:catAx/c:txPr/a:bodyPr@rot`, 60000ths of a degree, when the file
+    /// authors a real rotation for its category labels.
+    ///
+    /// **`None` also covers PowerPoint's own "auto" sentinel.** Five
+    /// charts in this corpus write `rot="-60000000"` (-1000°, far outside
+    /// `ST_Angle`'s own documented `-5400000..=5400000`), which is not a
+    /// rotation at all — PowerPoint lays those labels out horizontally.
+    /// Only a value inside the documented range is kept.
+    pub cat_label_rot_60kdeg: Option<i32>,
+    /// Whether `c:chart` authors a `c:title` element at all.
+    ///
+    /// **Absent is not the same as empty.** PowerPoint's own auto-title
+    /// (the lone series' name, or the literal `Chart Title`) is what it
+    /// shows for a `<c:title>` that carries no `c:tx`; a chart with *no*
+    /// `c:title` element shows no title whatever
+    /// `c:autoTitleDeleted` says. Seven chart parts in this corpus omit
+    /// it, and this renderer painted a fabricated bold heading on every
+    /// one of them — a bold "2005" across the top of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11,
+    /// where PowerPoint's own export has nothing.
+    pub has_title_element: bool,
     /// [`ChartKind::Radar`] only: `c:radarStyle@val == "filled"` — the
     /// series' own closed loop paints a translucent-in-real-PowerPoint,
     /// plain-solid-in-this-slice fill in addition to its outline (a
@@ -578,32 +729,24 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         return None;
     }
 
-    let mut series = Vec::with_capacity(ser_nodes.len());
     let mut categories = Vec::new();
-    for &ser in &ser_nodes {
-        let (name, color) = parse_ser_common(tree, ser);
-        if matches!(kind, ChartKind::Scatter) {
-            let values = value_child_dense(tree, ser, b"yVal");
-            let x_values = x_values_of(tree, ser);
-            series.push(RawChartSeries {
-                name,
-                values,
-                x_values,
-                color,
-            });
-        } else {
-            let values = value_child_dense(tree, ser, b"val");
-            if categories.is_empty() {
-                categories = categories_of(tree, ser);
-            }
-            series.push(RawChartSeries {
-                name,
-                values,
-                x_values: None,
-                color,
-            });
-        }
-    }
+    let series = parse_series_of(tree, type_node, kind, &mut categories);
+
+    // Every *other* chart-type element sharing this plot area — see
+    // [`ChartOverlay`]. Their categories never replace the primary's
+    // (they share one `c:catAx`), so the scratch vector below is
+    // discarded.
+    let overlays: Vec<ChartOverlay> = other_chart_type_nodes(tree, plot_area, type_node)
+        .into_iter()
+        .filter_map(|(okind, onode)| {
+            let mut scratch = Vec::new();
+            let oseries = parse_series_of(tree, onode, okind, &mut scratch);
+            (!oseries.is_empty()).then_some(ChartOverlay {
+                kind: okind,
+                series: oseries,
+            })
+        })
+        .collect();
 
     // `c:gapWidth`/`c:overlap` live on the chart-type element itself
     // (`c:barChart`), not on either axis — read here, off `type_node`,
@@ -654,6 +797,25 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
     let category_axis_gridlines = has_major_gridlines(tree, plot_area, b"catAx");
     let legend = legend_of(tree, chart);
+    let legend_manual = direct_child_by_local(tree, chart, b"legend")
+        .and_then(|l| direct_child_by_local(tree, l, b"layout"))
+        .and_then(|layout| direct_child_by_local(tree, layout, b"manualLayout"))
+        .and_then(|m| manual_layout_box(tree, m));
+    let cat_label_rot_60kdeg = direct_children_by_local(tree, plot_area, b"catAx")
+        .into_iter()
+        .find_map(|ax| {
+            let tx_pr = direct_child_by_local(tree, ax, b"txPr")?;
+            let body_pr = direct_child_by_local(tree, tx_pr, b"bodyPr")?;
+            let rot = element_attr_utf8(tree, body_pr, b"rot")?
+                .trim()
+                .parse::<i32>()
+                .ok()?;
+            // `ST_Angle`'s own documented range. PowerPoint's `-60000000`
+            // "auto" sentinel lands far outside it — see the field's own
+            // doc comment.
+            (rot != 0 && (-5_400_000..=5_400_000).contains(&rot)).then_some(rot)
+        });
+    let has_title_element = direct_child_by_local(tree, chart, b"title").is_some();
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
     let (explicit_title, auto_title_deleted) = title_of(tree, chart);
     // `c:chartSpace/c:spPr` is a direct sibling of `c:chart` at the
@@ -670,6 +832,11 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         kind,
         categories,
         series,
+        overlays,
+        legend_manual,
+        legend_style: legend_style.clone(),
+        cat_label_rot_60kdeg,
+        has_title_element,
         plot_area_inner,
         value_axis_min,
         value_axis_max,
@@ -842,6 +1009,152 @@ fn find_chart_type_node(tree: &RawTree, plot_area: usize) -> Option<(ChartKind, 
     None
 }
 
+/// Every chart-type child of `c:plotArea` **except** `first` — the
+/// combo-chart overlays ([`ChartOverlay`]), in document order. Empty for
+/// the ordinary single-type plot area.
+fn other_chart_type_nodes(
+    tree: &RawTree,
+    plot_area: usize,
+    first: usize,
+) -> Vec<(ChartKind, usize)> {
+    let RawKind::Element { children, .. } = &tree.node(plot_area).kind else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &child in children {
+        if child == first {
+            continue;
+        }
+        let RawKind::Element { name, .. } = &tree.node(child).kind else {
+            continue;
+        };
+        let kind = match local_tag(name) {
+            b"barChart" => {
+                let horizontal = direct_child_by_local(tree, child, b"barDir")
+                    .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                    .as_deref()
+                    == Some("bar");
+                ChartKind::BarCol { horizontal }
+            }
+            b"lineChart" => ChartKind::Line,
+            b"pieChart" => ChartKind::Pie,
+            b"scatterChart" => ChartKind::Scatter,
+            b"radarChart" => ChartKind::Radar,
+            _ => continue,
+        };
+        out.push((kind, child));
+    }
+    out
+}
+
+/// Every `c:ser` of one chart-type element, lifted per [`RawChartSeries`].
+/// `categories` is filled from the first series that has a `c:cat` and
+/// left alone otherwise, so a caller with a category list already
+/// resolved (a combo overlay, which shares the primary's `c:catAx`)
+/// simply passes a scratch vector.
+fn parse_series_of(
+    tree: &RawTree,
+    type_node: usize,
+    kind: ChartKind,
+    categories: &mut Vec<String>,
+) -> Vec<RawChartSeries> {
+    let ser_nodes = direct_children_by_local(tree, type_node, b"ser");
+    let mut series = Vec::with_capacity(ser_nodes.len());
+    for &ser in &ser_nodes {
+        let (name, color) = parse_ser_common(tree, ser);
+        let marker = direct_child_by_local(tree, ser, b"marker").map(|m| marker_of(tree, m));
+        let marker_off_points = marker_off_points_of(tree, ser);
+        let line_none = direct_child_by_local(tree, ser, b"spPr")
+            .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+            .is_some_and(|ln| direct_child_by_local(tree, ln, b"noFill").is_some());
+        let value_tag: &[u8] = if matches!(kind, ChartKind::Scatter) {
+            b"yVal"
+        } else {
+            b"val"
+        };
+        let (values, present) = value_child_dense_present(tree, ser, value_tag);
+        let x_values = if matches!(kind, ChartKind::Scatter) {
+            x_values_of(tree, ser)
+        } else {
+            if categories.is_empty() {
+                *categories = categories_of(tree, ser);
+            }
+            None
+        };
+        series.push(RawChartSeries {
+            name,
+            values,
+            x_values,
+            color,
+            present,
+            marker,
+            marker_off_points,
+            line_none,
+        });
+    }
+    series
+}
+
+/// One `c:marker` element -> [`ChartMarker`].
+fn marker_of(tree: &RawTree, marker: usize) -> ChartMarker {
+    let symbol = direct_child_by_local(tree, marker, b"symbol")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .map_or(MarkerSymbol::Other, |v| match v.trim() {
+            "none" => MarkerSymbol::None,
+            "circle" => MarkerSymbol::Circle,
+            "square" => MarkerSymbol::Square,
+            "diamond" => MarkerSymbol::Diamond,
+            "triangle" => MarkerSymbol::Triangle,
+            _ => MarkerSymbol::Other,
+        });
+    let size_pt = direct_child_by_local(tree, marker, b"size")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| (2..=72).contains(v));
+    let sp_pr = direct_child_by_local(tree, marker, b"spPr");
+    let fill = sp_pr
+        .and_then(|sp| direct_child_by_local(tree, sp, b"solidFill"))
+        .and_then(|sf| scheme_or_srgb_color_in(tree, sf));
+    let outline = sp_pr
+        .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+        .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
+        .and_then(|sf| scheme_or_srgb_color_in(tree, sf));
+    ChartMarker {
+        symbol,
+        size_pt,
+        fill,
+        outline,
+    }
+}
+
+/// `c:ser/c:dPt` entries whose own `c:marker/c:symbol val="none"`
+/// silences that single point's marker — [`RawChartSeries::
+/// marker_off_points`]. Only the suppression is read: a `c:dPt` that
+/// *changes* a point's marker colour or size is not modelled (no corpus
+/// file authors one), and one with no `c:idx` is skipped rather than
+/// defaulted to point 0.
+fn marker_off_points_of(tree: &RawTree, ser: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for d_pt in direct_children_by_local(tree, ser, b"dPt") {
+        let suppressed = direct_child_by_local(tree, d_pt, b"marker")
+            .and_then(|m| direct_child_by_local(tree, m, b"symbol"))
+            .and_then(|s| element_attr_utf8(tree, s, b"val"))
+            .is_some_and(|v| v.trim() == "none");
+        if !suppressed {
+            continue;
+        }
+        if let Some(idx) = direct_child_by_local(tree, d_pt, b"idx")
+            .and_then(|n| element_attr_utf8(tree, n, b"val"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// `c:ser`'s own name (`c:tx/c:strRef/c:strCache`'s first cached point,
 /// or a direct `c:tx/c:v`) and directly-authored color
 /// (`c:spPr/a:solidFill`).
@@ -861,31 +1174,38 @@ fn parse_ser_common(tree: &RawTree, ser: usize) -> (Option<String>, Option<FillC
 }
 
 /// `ser`'s `child_name` (`c:val` or `c:yVal`) -> dense values, each
-/// blank/missing point defaulted `0` (this function's own contract,
-/// unlike [`num_cache_dense`]'s sparse `Option` — see
-/// [`RawChartSeries::values`]'s own doc comment for why). ECMA's
-/// `CT_NumDataSource` is a choice: `c:numRef/c:numCache` (a formula
-/// reference plus its own cached snapshot — every one of this task's own
-/// five single-chart driving fixtures) *or* `c:numLit` directly (an
-/// inline literal with no formula at all — confirmed against
-/// `oxpt_CU018-Chart-Cached-Data-41.pptx`'s own real chart1.xml, whose
-/// every series authors `c:val/c:numLit`, not `c:numRef`). Both share the
-/// identical `c:ptCount`/`c:pt[@idx]/c:v` inner shape
+/// blank/missing point defaulted `0` ([`RawChartSeries::values`]'s own
+/// contract, unlike [`num_cache_dense`]'s sparse `Option`), **plus** the
+/// presence mask that says which of those zeros were real — see
+/// [`RawChartSeries::present`] for why a blank point and an authored zero
+/// have to stay distinguishable.
+///
+/// ECMA's `CT_NumDataSource` is a choice: `c:numRef/c:numCache` (a
+/// formula reference plus its own cached snapshot — every one of this
+/// task's own five single-chart driving fixtures) *or* `c:numLit`
+/// directly (an inline literal with no formula at all — confirmed
+/// against `oxpt_CU018-Chart-Cached-Data-41.pptx`'s own real chart1.xml,
+/// whose every series authors `c:val/c:numLit`, not `c:numRef`). Both
+/// share the identical `c:ptCount`/`c:pt[@idx]/c:v` inner shape
 /// [`num_cache_dense`] already reads, so this just widens which element
 /// it is handed.
-fn value_child_dense(tree: &RawTree, ser: usize, child_name: &[u8]) -> Vec<i64> {
+fn value_child_dense_present(
+    tree: &RawTree,
+    ser: usize,
+    child_name: &[u8],
+) -> (Vec<i64>, Vec<bool>) {
     let Some(v) = direct_child_by_local(tree, ser, child_name) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let cache = direct_child_by_local(tree, v, b"numRef")
         .and_then(|nr| direct_child_by_local(tree, nr, b"numCache"))
         .or_else(|| direct_child_by_local(tree, v, b"numLit"));
     cache
         .map(|cache| {
-            num_cache_dense(tree, cache)
-                .into_iter()
-                .map(Option::unwrap_or_default)
-                .collect()
+            let sparse = num_cache_dense(tree, cache);
+            let present = sparse.iter().map(Option::is_some).collect();
+            let values = sparse.into_iter().map(Option::unwrap_or_default).collect();
+            (values, present)
         })
         .unwrap_or_default()
 }
@@ -893,7 +1213,7 @@ fn value_child_dense(tree: &RawTree, ser: usize, child_name: &[u8]) -> Vec<i64> 
 /// `c:xVal` -> a real numeric series, only when every point is present
 /// and parseable (see [`RawChartSeries::x_values`]'s own doc comment for
 /// the all-or-nothing rule and its real-fixture rationale). Same
-/// `c:numRef/c:numCache` **or** `c:numLit` choice as [`value_child_dense`].
+/// `c:numRef/c:numCache` **or** `c:numLit` choice as [`value_child_dense_present`].
 fn x_values_of(tree: &RawTree, ser: usize) -> Option<Vec<i64>> {
     let xv = direct_child_by_local(tree, ser, b"xVal")?;
     let cache = direct_child_by_local(tree, xv, b"numRef")
@@ -909,7 +1229,7 @@ fn x_values_of(tree: &RawTree, ser: usize) -> Option<Vec<i64>> {
 /// formatting). `c:strLit`/`c:numLit` are ECMA's own inline-literal
 /// alternative to the formula-reference-plus-cache shape (same
 /// `oxpt_CU018-Chart-Cached-Data-41.pptx` real-fixture evidence
-/// [`value_child_dense`]'s own doc comment cites — that file's every
+/// [`value_child_dense_present`]'s own doc comment cites — that file's every
 /// `c:cat` is a `c:strLit`, not `c:strRef`). Empty for any other/absent
 /// `c:cat` shape (e.g. `c:multiLvlStrRef`, unsupported).
 fn categories_of(tree: &RawTree, ser: usize) -> Vec<String> {
@@ -1162,6 +1482,24 @@ fn plot_area_inner_layout(tree: &RawTree, plot_area: usize) -> Option<[i64; 4]> 
     if target.as_deref() != Some("inner") {
         return None;
     }
+    manual_layout_box(tree, manual)
+}
+
+/// A `c:manualLayout`'s own four `c:x`/`c:y`/`c:w`/`c:h` fractions, as
+/// `[x, y, w, h]` in millionths — shared by
+/// [`plot_area_inner_layout`] (after it has checked
+/// `c:layoutTarget`, which a legend's layout does not have) and by the
+/// legend's own box ([`RawChart::legend_manual`]).
+///
+/// Values are clamped to `0.0..=1.0` and a non-positive width or height
+/// is rejected: a corrupt fraction must not produce an inverted or
+/// zero-area rect downstream (REL-REQ-5). `c:xMode`/`c:yMode` are not
+/// read — both real manual layouts in this corpus author `edge`, which
+/// is the interpretation used here; ECMA's other mode (`factor`, offsets
+/// from the auto position) would need the auto layout this engine is
+/// replacing, so a `factor` layout is simply taken as `edge` rather than
+/// dropped.
+fn manual_layout_box(tree: &RawTree, manual: usize) -> Option<[i64; 4]> {
     let frac = |tag: &[u8]| -> Option<i64> {
         let node = direct_child_by_local(tree, manual, tag)?;
         let raw = element_attr_utf8(tree, node, b"val")?;
