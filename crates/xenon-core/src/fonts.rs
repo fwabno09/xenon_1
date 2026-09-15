@@ -367,25 +367,61 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
 ///
 /// **Deliberately a trailing-token match, not a substring one.** "Blackadder
 /// ITC" and "Heavyweight" are not heavy faces; "Arial Black" is. Only a
-/// final whitespace-delimited token counts, and only these four — the
-/// weight names that actually appear as a face-name suffix. Widen it in
-/// its own decision doc if a deck needs more, the same posture
-/// [`family_for_typeface`]'s own doc comment already takes about its
-/// exact-name matching.
+/// final whitespace-delimited token counts, and only the weight names
+/// below — the ones that actually appear as a face-name suffix.
+///
+/// **Widened once, deliberately, to the mid-heavy tokens** — `Medium`,
+/// `Demi`, `DemiBold`, `Semibold`. These are the *other* half of the same
+/// lossy-substitution problem the paragraphs above describe, not a
+/// different one: a run set in "Franklin Gothic Medium" likewise carries
+/// no `a:rPr@b` (nothing anywhere up its inheritance chain authors one —
+/// checked on the fixture below, run, layout, master and
+/// `p:defaultTextStyle` alike), so it too resolved to the substitute's
+/// regular weight.
+///
+/// Measured on `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.
+/// aspx_id=5864.pptx` slide 11, whose 24pt heading is set in Franklin
+/// Gothic Medium: against PowerPoint's own export that heading's own
+/// 50-pixel band was the single largest remaining error region on the
+/// slide, a quarter of the whole image's absolute difference, and the
+/// error is weight — the geometry already lines up.
+///
+/// **This does overshoot, and that is the better of two errors.** These
+/// names denote CSS weights 500-600, while the bundled substitute
+/// families carry only 400 and 700, so "Medium" resolves to a face
+/// heavier than the one the deck named. Against leaving it at 400 — a
+/// face *lighter* than named, and lighter by more than the bold is
+/// heavier — this is the closer of the two available answers, not an
+/// exact one. Only four names in this whole corpus reach the new arms
+/// (`Franklin Gothic Medium`, `Helvetica Neue Medium`, `Graphik
+/// Semibold`, and `Graphik Bold` via the unchanged `a:rPr@b` path), so
+/// it is also a narrow widening, not a sweeping one.
+///
+/// Widen it further in its own decision doc if a deck needs more, the
+/// same posture [`family_for_typeface`]'s own doc comment already takes
+/// about its exact-name matching.
 #[must_use]
 pub fn typeface_is_heavy(typeface: &str) -> bool {
     let trimmed = typeface.trim_ascii();
     let Some(last) = trimmed.rsplit(|c: char| c.is_ascii_whitespace()).next() else {
         return false;
     };
-    // "ExtraBold"/"UltraBold" as one word, plus the two that stand alone.
-    // "Bold" itself is deliberately absent: a face literally named "…
-    // Bold" is the family's ordinary bold, which the `a:rPr@b` path
-    // already resolves, and treating it as heavy here would double up.
+    // "ExtraBold"/"UltraBold"/"DemiBold" as one word, plus the ones that
+    // stand alone. "Bold" itself is deliberately absent: a face literally
+    // named "… Bold" is the family's ordinary bold, which the `a:rPr@b`
+    // path already resolves, and treating it as heavy here would double
+    // up. "Light"/"Thin"/"UltraLight" are deliberately absent too and
+    // must stay so -- they are lighter than regular, and the bundled
+    // families have nothing lighter to select ("Calibri Light" alone
+    // appears 118 times across 62 files in this corpus).
     last.eq_ignore_ascii_case("Black")
         || last.eq_ignore_ascii_case("Heavy")
         || last.eq_ignore_ascii_case("ExtraBold")
         || last.eq_ignore_ascii_case("UltraBold")
+        || last.eq_ignore_ascii_case("Medium")
+        || last.eq_ignore_ascii_case("Demi")
+        || last.eq_ignore_ascii_case("DemiBold")
+        || last.eq_ignore_ascii_case("Semibold")
 }
 
 /// Confirmed, root-caused, **deliberately per-fixture** substitutions
@@ -2559,5 +2595,40 @@ mod tests {
     fn typeface_is_heavy_leaves_a_plain_bold_face_name_alone() {
         assert!(!typeface_is_heavy("Arial Bold"));
         assert!(!typeface_is_heavy("Helvetica Neue Bold"));
+    }
+
+    /// The mid-heavy suffixes this function was widened to cover — the
+    /// same lossy-substitution problem "Arial Black" has, one weight
+    /// class down. `Franklin Gothic Medium` is the name that drove it:
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide
+    /// 11's 24pt heading is set in it, carries no `a:rPr@b` anywhere up
+    /// its inheritance chain, and rendered at the substitute's regular
+    /// weight against a visibly heavier one in PowerPoint's own export.
+    #[test]
+    fn typeface_is_heavy_covers_the_mid_heavy_suffixes() {
+        assert!(typeface_is_heavy("Franklin Gothic Medium"));
+        assert!(typeface_is_heavy("Helvetica Neue Medium"));
+        assert!(typeface_is_heavy("Graphik Semibold"));
+        assert!(typeface_is_heavy("Foo Demi"));
+        assert!(typeface_is_heavy("Foo DemiBold"));
+        assert!(typeface_is_heavy("franklin gothic medium"), "case-insensitive");
+    }
+
+    /// A LIGHT face must never come back heavy. There is nothing lighter
+    /// than regular in the bundled families to select, so the honest
+    /// answer for these is the regular weight — and getting it wrong
+    /// would be loud: `Calibri Light` alone is authored 118 times across
+    /// 62 files of this corpus.
+    #[test]
+    fn typeface_is_heavy_never_fires_on_a_light_face() {
+        assert!(!typeface_is_heavy("Calibri Light"));
+        assert!(!typeface_is_heavy("Segoe UI Light"));
+        assert!(!typeface_is_heavy("Expert Sans Extra Light"));
+        assert!(!typeface_is_heavy("Helvetica Neue UltraLight"));
+        assert!(!typeface_is_heavy("Roboto Thin"));
+        assert!(
+            !typeface_is_heavy("Medium Sans Regular"),
+            "still a trailing-token match, not a substring one"
+        );
     }
 }
