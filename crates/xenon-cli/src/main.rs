@@ -486,16 +486,20 @@
 //! narrow.** `xenon_core::transaction`'s own module doc comment (that
 //! module is `pub(crate)`, not reachable from here, hence plain text
 //! rather than an intra-doc link -- see
-//! `crates/xenon-core/src/transaction.rs`) is explicit that DM-REQ-17's
-//! frozen v0.1 op grammar covers exactly **three of `xenon_model::edit`'s
-//! 36 write primitives** -- `set_run_text`, `set_shape_transform`,
-//! `reset_all` -- and that `add_slide` (a fourth working `Engine` mutation
-//! method) is deliberately not wired into the op set because it is not in
-//! that whitelist. This command inherits that same three-op grammar
-//! exactly and cannot widen it: a `--txn` file naming any other op comes
-//! back as the engine's own `E_INVALID_ARG`, unedited, exactly as it would
-//! from any other caller of `apply_transaction`. This is DM-REQ-17's own
-//! frozen v0.1 whitelist, not an arbitrary limit this CLI layer invented.
+//! `crates/xenon-core/src/transaction.rs`) is explicit that the op grammar
+//! covers **five of `xenon_model::edit`'s 36 write primitives** --
+//! DM-REQ-17's frozen `set_run_text`, `set_shape_transform`, `reset_all`,
+//! plus `add_shape` and `delete_shape` added under that requirement's own
+//! additive-growth rule -- and that `add_slide` (a working `Engine`
+//! mutation method) is still deliberately not wired into the op set,
+//! because it changes the package's part set and no op in the grammar
+//! does. This command inherits that grammar exactly and cannot widen it: a
+//! `--txn` file naming any other op comes back as the engine's own
+//! `E_INVALID_ARG`, unedited, exactly as it would from any other caller of
+//! `apply_transaction`. That refusal now names the op-set version
+//! alongside the accepted list, so a script can tell which revision
+//! answered. This is the engine's whitelist, not an arbitrary limit this
+//! CLI layer invented.
 //!
 //! **`--dry-run`**: SPEC-11's own sentence is "validates and prints the
 //! would-be result JSON without serializing (agent preflight); rejection
@@ -775,11 +779,12 @@ runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
 SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
 full statement is printed to stderr on every successful `serialize` run.
 
-`edit` reaches Engine::apply_transaction, whose frozen v0.1 op grammar
-covers only 3 of xenon_model::edit's 36 write primitives (set_run_text,
-set_shape_transform, reset_all -- DM-REQ-17's own whitelist, not a limit
-this CLI invented); --changeset-out is not implemented and is rejected as
-an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
+`edit` reaches Engine::apply_transaction, whose op grammar covers 5 of
+xenon_model::edit's 36 write primitives (set_run_text,
+set_shape_transform, reset_all, add_shape, delete_shape -- DM-REQ-17's own
+whitelist plus the growth that requirement itself provides for, not a
+limit this CLI invented); --changeset-out is not implemented and is
+rejected as an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
 doc comment for why.
 
 `timeline`'s IR document is PARTIAL: xenon-anim's compiler does not model

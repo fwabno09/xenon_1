@@ -258,6 +258,10 @@
   .shapeRow.locked .k { color: var(--warn); }
   .fieldGrid { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 6px 8px; align-items: center; }
   .fieldGrid label { font-size: 11.5px; color: var(--ink-dim); }
+  #edit select {
+    width: 100%; min-width: 0; padding: 5px 7px; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 5px; font: 12px ui-monospace, Consolas, monospace;
+  }
   #edit input[type="number"], #edit input[type="text"], #edit textarea {
     width: 100%; min-width: 0; padding: 5px 7px; background: var(--bg); color: var(--ink);
     border: 1px solid var(--line); border-radius: 5px;
@@ -447,6 +451,27 @@
     <div id="shapeList"></div>
     <div id="shapeNote" class="hint"></div>
 
+    <h2>Insert a shape</h2>
+    <div class="fieldGrid">
+      <label for="nkind">Kind</label>
+      <select id="nkind">
+        <option value="textbox">Text box</option>
+        <option value="rectangle">Rectangle</option>
+        <option value="ellipse">Ellipse</option>
+      </select>
+      <label for="ntext">Text</label><input id="ntext" type="text" value="New shape">
+      <label for="nx">X</label><input id="nx" type="number" step="1">
+      <label for="ny">Y</label><input id="ny" type="number" step="1">
+      <label for="nw">W</label><input id="nw" type="number" step="1">
+      <label for="nh">H</label><input id="nh" type="number" step="1">
+    </div>
+    <div class="btnRow">
+      <button id="addShapeBtn" class="primary">Add to this slide</button>
+    </div>
+    <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
+      (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
+      renders as nothing at all. The selection outline will show you where it is.</div>
+
     <div id="sel" hidden>
       <h2>Selected</h2>
       <div id="selHead" class="hint"></div>
@@ -472,6 +497,7 @@
         <button id="rotCcw">↺ 15°</button>
         <button id="rotCw">↻ 15°</button>
         <button id="applyXfrm" class="primary">Apply transform</button>
+        <button id="deleteShapeBtn" class="danger">Delete shape</button>
       </div>
       <div class="hint">Units are EMU (914 400 per inch); the step box defaults to 0.1&nbsp;in.
         Values shown are the engine&rsquo;s own <code>xfrm</code> for this shape.</div>
@@ -572,7 +598,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text and transforms (the engine’s frozen three ops) · save a copy — still no report export, no before/after compare, and no insert/delete/style/reorder editing</span>
+  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text and transforms, insert and delete shapes (the engine’s five ops) · save a copy — still no report export, no before/after compare, and no style or reorder editing</span>
 </footer>
 
 <script>
@@ -697,6 +723,7 @@ function applyDeck(state) {
   slideShapes = [];
   shapesAsked = false;
   clearSelection();
+  seedInsertDefaults();
   dirty = false;
   $("dirtyDot").hidden = true;
   const log = $("editLog");
@@ -1471,6 +1498,7 @@ function toggleEdit() {
   if (!showing) {
     $("report").hidden = true;
     document.body.classList.add("picking");
+    seedInsertDefaults();
     loadShapes();
   } else {
     document.body.classList.remove("picking");
@@ -1673,6 +1701,7 @@ function paintOverlay() {
 }
 
 function clearSelection() {
+  disarmDelete();
   selectedId = null;
   selectedShape = null;
   selectedText = null;
@@ -1898,6 +1927,80 @@ async function flip(axis) {
   await applyTransform(axis === "h" ? { flip_h: !cur } : { flip_v: !cur }, "flip " + axis);
 }
 
+/// Insert a shape on the current slide.
+///
+/// The op addresses a **slide index**, not a shape — it is the one op in
+/// the set whose target does not exist until after it runs. The engine
+/// hands back the new shape's ObjectId in the result's `created` field,
+/// which is the only way the page can then select what it just made.
+async function addShape() {
+  if (slideCount === 0) return;
+  const kind = $("nkind").value;
+  const text = $("ntext").value;
+  const op = {
+    slide: current,
+    kind,
+    off_emu: { x: Math.round(numOrNull("nx") ?? 0), y: Math.round(numOrNull("ny") ?? 0) },
+    ext_emu: { cx: Math.round(numOrNull("nw") ?? 0), cy: Math.round(numOrNull("nh") ?? 0) },
+  };
+  // An empty box means "no text body at all", which is a different document
+  // from a shape holding one empty run -- the engine draws that distinction
+  // and the page must not collapse it.
+  if (text !== "") op.text = text;
+
+  const result = await postEdit({ ops: [{ add_shape: op }] }, "add_shape");
+  if (result && Array.isArray(result.applied)) {
+    const created = result.applied.map((a) => a.created).find(Boolean);
+    // Select what was just made: without this the user has a new shape and
+    // no way to tell which row in the list is theirs.
+    if (created) await selectShape(created);
+  }
+}
+
+/// Delete the selected shape, behind a two-click confirm.
+///
+/// **Why a confirm at all, when every edit here is undoable by reopening
+/// the deck:** because the only undo the engine offers is `reset_all`,
+/// which drops *every* edit in the session, not just this one. A mis-click
+/// that costs an afternoon of other edits deserves a second click.
+let deleteArmed = false;
+
+function disarmDelete() {
+  deleteArmed = false;
+  const b = $("deleteShapeBtn");
+  if (b) { b.textContent = "Delete shape"; b.classList.remove("primary"); }
+}
+
+async function deleteSelected() {
+  if (!selectedId) return;
+  if (!deleteArmed) {
+    deleteArmed = true;
+    const b = $("deleteShapeBtn");
+    b.textContent = "Click again to delete";
+    b.classList.add("primary");
+    setTimeout(disarmDelete, 4000);
+    return;
+  }
+  disarmDelete();
+  const target = selectedId;
+  // Cleared before the round trip: the shape is about to stop existing, and
+  // leaving it selected would have `loadShapes` try to re-read it.
+  clearSelection();
+  await postEdit({ ops: [{ delete_shape: { target } }] }, "delete_shape");
+}
+
+/// Seed the insert boxes with a shape that will actually be visible: a
+/// third of the slide, roughly centred, in the deck's own EMU space rather
+/// than a guessed constant.
+function seedInsertDefaults() {
+  const w = Math.round(slideCx / 3);
+  const h = Math.round(slideCy / 5);
+  $("nx").value = Math.round((slideCx - w) / 2);
+  $("ny").value = Math.round((slideCy - h) / 2);
+  $("nw").value = w;
+  $("nh").value = h;
+}
+
 async function resetAll() {
   await postEdit({ ops: [{ reset_all: {} }] }, "reset_all");
   dirty = false;
@@ -2082,6 +2185,8 @@ $("rotCcw").addEventListener("click", () => spin(-15));
 $("rotCw").addEventListener("click", () => spin(15));
 $("flipH").addEventListener("click", () => flip("h"));
 $("flipV").addEventListener("click", () => flip("v"));
+$("addShapeBtn").addEventListener("click", addShape);
+$("deleteShapeBtn").addEventListener("click", deleteSelected);
 $("resetBtn").addEventListener("click", resetAll);
 $("saveBtn").addEventListener("click", openSave);
 $("saveClose").addEventListener("click", closeSave);

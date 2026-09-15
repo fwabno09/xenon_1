@@ -75,11 +75,14 @@
 //!   verbatim-bytes posture `/api/verify` already had: this crate parses
 //!   neither the query nor the transaction, and forwards the engine's own
 //!   answer -- including its own `error-0.1` refusals -- unaltered. The
-//!   editing surface is therefore *exactly* DM-REQ-17's frozen three ops
-//!   (`set_run_text`, `set_shape_transform`, `reset_all`) and cannot drift
-//!   wider, because nothing here knows how to compose a fourth.
-//!   `the_edit_panel_composes_only_the_engines_three_frozen_ops` pins that
-//!   at the page level too.
+//!   editing surface is therefore *exactly* the engine's own op set
+//!   (`set_run_text`, `set_shape_transform`, `reset_all`, `add_shape`,
+//!   `delete_shape` — see `xenon_core::transaction::OP_SET_VERSION`) and
+//!   cannot drift wider, because nothing here knows how to compose a
+//!   sixth. `the_edit_panel_composes_exactly_the_engines_current_op_set`
+//!   pins that at the page level, and is what fails if the engine's set
+//!   and this page's ever diverge — DM-REQ-17 requires them to grow
+//!   together.
 //! - **`/api/save`, `/api/save/bytes`, `/api/save/to`** serialize once,
 //!   stage the result, and then either hand it to the browser as a download
 //!   or write it to a path. `save/to` **never overwrites** -- an existing
@@ -113,11 +116,12 @@
 //!   comparison** (flow V4).
 //! - **Report export to file.** The page holds the report verbatim and
 //!   never turns it into one.
-//! - **Every mutation outside DM-REQ-17's frozen three**: no insert, no
-//!   delete, no style change, no reorder, no slide add/remove. Those are
+//! - **Every mutation outside the engine's five ops**: no style change,
+//!   no reorder, no slide add/remove, no grouping, no hyperlink. Those are
 //!   absent because the *engine* has no op for them, not because the page
 //!   declines to offer them -- `xenon_model::edit` ships 36 write
-//!   primitives and `Engine` reaches four of them.
+//!   primitives and `Engine` reaches six of them. Shape insert and delete
+//!   left this list when the op set grew; the rest have not.
 //! - **The full normative keyboard map** (the implemented subset is listed
 //!   in the page's own footer).
 //!
@@ -341,9 +345,9 @@ the listener binds 127.0.0.1 only and the page loads nothing off-machine
 (VV-INV-2).
 
 The page can browse this machine for a deck, step through slides, present
-full screen, run the engine's verify, and apply the engine's three frozen
-mutation ops (set_run_text, set_shape_transform, reset_all) before saving a
-copy. It never overwrites the deck it opened.
+full screen, run the engine's verify, and apply the engine's five mutation
+ops (set_run_text, set_shape_transform, add_shape, delete_shape, reset_all)
+before saving a copy. It never overwrites the deck it opened.
 
   FILE.pptx      deck to open at startup (optional; the page can browse)
   --port, -p N   port to bind on 127.0.0.1 (default 7391)
@@ -2467,7 +2471,11 @@ mod tests {
             .and_then(|tail| tail.split("</span>").next())
             .expect("the footer's scope line");
 
-        for absent in ["no report export", "no before/after compare", "no insert"] {
+        for absent in [
+            "no report export",
+            "no before/after compare",
+            "no style or reorder editing",
+        ] {
             assert!(
                 scope.contains(absent),
                 "the scope line must keep naming {absent:?} as not implemented: {scope}"
@@ -2534,17 +2542,29 @@ mod tests {
         );
     }
 
-    /// **The editing surface claims exactly the engine's frozen op set --
-    /// no more, and no invented fourth op.**
+    /// **The editing surface claims exactly the engine's op set -- no more,
+    /// and no invented sixth op.**
     ///
-    /// DM-REQ-17 freezes three ops. A page that offered a fourth would be
-    /// building a transaction the engine will reject, and dressing a
-    /// capability the engine does not have as one it does. This asserts the
-    /// three are all present and that no other `set_*`/`add_*`/`delete_*`
-    /// op name is composed anywhere in the page.
+    /// A page that offered an op the engine does not have would be building
+    /// a transaction the engine will reject, and dressing a capability the
+    /// engine lacks as one it has. This asserts all five are present and
+    /// that no other `set_*`/`add_*`/`delete_*` op name is composed here.
+    ///
+    /// **This test fired when the op set grew from three to five, which is
+    /// what it is for.** DM-REQ-17 makes extending the SPEC-09 supervision
+    /// view a *condition* of growing the op set ("must extend the ChangeSet
+    /// mapping and the SPEC-09 supervision view together"), so this file is
+    /// where that condition is enforced for the view half: the page and the
+    /// engine's `SUPPORTED_OPS` cannot drift apart without a red test.
     #[test]
-    fn the_edit_panel_composes_only_the_engines_three_frozen_ops() {
-        for op in ["set_run_text", "set_shape_transform", "reset_all"] {
+    fn the_edit_panel_composes_exactly_the_engines_current_op_set() {
+        for op in [
+            "set_run_text",
+            "set_shape_transform",
+            "reset_all",
+            "add_shape",
+            "delete_shape",
+        ] {
             assert!(UI_HTML.contains(op), "the panel must offer {op}");
         }
         for absent in [
@@ -2552,19 +2572,20 @@ mod tests {
             "delete_slide",
             "duplicate_shape",
             "set_run_hyperlink",
-            "delete_shape",
             "set_paragraph",
+            "reorder_shape",
+            "set_shape_fill",
         ] {
             assert!(
                 !UI_HTML.contains(absent),
-                "{absent} is not in DM-REQ-17's frozen set; the page must not compose it"
+                "{absent} is not in the engine's op set; the page must not compose it"
             );
         }
-        // And the scope line has to say that plainly, because "editing" with
-        // no qualifier reads as "any editing".
+        // And the scope line has to say how many it means, because "editing"
+        // with no qualifier reads as "any editing".
         assert!(
-            UI_HTML.contains("frozen three ops"),
-            "the page must say which three ops it means"
+            UI_HTML.contains("five ops"),
+            "the page must say how many ops it actually has"
         );
     }
 }

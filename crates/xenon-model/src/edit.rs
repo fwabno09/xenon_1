@@ -2182,16 +2182,31 @@ pub fn set_run_color_and_reserialize(
 //     number, `p:sldId@id`, and `r:id` are none of them knowable from the
 //     call's arguments — it takes only `pptx_bytes`).
 //
-// Every OTHER entry point in this module (the run-style/color, add-shape,
-// paragraph insert/delete/alignment/bullet, z-order, background,
-// group/ungroup, run insert/delete, shape delete/duplicate/fill/line/
-// shadow, title-placeholder, and hyperlink paths) does NOT record: calling
-// them still returns correct bytes and no `ChangeSet` at all. That is a
-// stated scope limit of this slice, not an oversight — a caller must not
-// read "no records" as "nothing changed" for those paths. `Engine`'s own
-// mutation surface (`xenon_core::engine`) therefore exposes only the three
-// recording primitives, so nothing reachable through it can produce
-// undeclared bytes.
+// Two more joined them when DM-REQ-17's op set grew past its original
+// three (see `xenon_core::transaction::OP_SET_VERSION` for that growth and
+// the rule it follows):
+//
+//   * [`add_shape_and_reserialize_recording`] — one content touch naming
+//     the newly minted `ObjectId`, which is also the value the call
+//     returns, so an audit reader can join the record to the id a caller
+//     went on to target.
+//   * [`delete_shape_and_reserialize_recording`] — one content touch
+//     naming the shape that is no longer there.
+//
+// Neither of those two records a `StructureChange`: both rewrite one
+// existing part and add or remove no package member, so the package-level
+// vocabulary would be an overclaim (each function's own doc comment
+// carries the full reasoning).
+//
+// Every OTHER entry point in this module (the run-style/color, paragraph
+// insert/delete/alignment/bullet, z-order, background, group/ungroup, run
+// insert/delete, shape duplicate/fill/line/shadow, title-placeholder, and
+// hyperlink paths) does NOT record: calling them still returns correct
+// bytes and no `ChangeSet` at all. That is a stated scope limit, not an
+// oversight — a caller must not read "no records" as "nothing changed" for
+// those paths. `Engine`'s own mutation surface (`xenon_core::engine`)
+// therefore exposes only the recording primitives, so nothing reachable
+// through it can produce undeclared bytes.
 //
 // **Shape of the split.** Each recording primitive holds the real
 // implementation and returns `(bytes, ChangeSet)`; the long-standing
@@ -3033,6 +3048,73 @@ pub fn add_shape_and_reserialize(
     )?;
 
     Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+}
+
+/// [`add_shape_and_reserialize`] plus the IO-REQ-22 [`ChangeSet`]
+/// declaring what it wrote — see this module's "ChangeSet recording
+/// (IO-REQ-22)" section for the full scope statement.
+///
+/// **One content touch on the part, naming the shape that now exists.**
+/// Not a [`StructureChange`]: `StructureChange`'s vocabulary is *package
+/// parts* (added/removed/renamed members, rels, content types), and this
+/// op adds no member — it rewrites one existing part's bytes so that the
+/// part's own `p:spTree` has one more child. `ChangeSet::record_part_added`
+/// here would claim a package-level addition that did not happen, which is
+/// exactly the kind of overclaim the coverage checks in
+/// `xenon_opc::package_loss` would then be validating against a fiction.
+/// A content touch is the true record, and it is the one
+/// `covers_part_content_change` needs for
+/// `xenon_core::container_loss::verify_no_silent_loss` to accept the
+/// rewritten member.
+///
+/// The touch's `node_path` names the **newly minted** [`ObjectId`] — the
+/// same value this function returns, and therefore the same value a
+/// follow-up edit would target. An audit reader can join the two without
+/// a second lookup. `spTree/` prefixes it because
+/// [`add_shape_and_reserialize`]'s own scope is top-level insertion only:
+/// the path would be a lie the moment a later slice learns to insert into
+/// a `p:grpSp`, and it should fail to compile-review at that point rather
+/// than quietly mislead.
+///
+/// # Errors
+/// Identical to [`add_shape_and_reserialize`]'s own — this is that
+/// function's body — plus [`EditError::ChangeSet`] if recording the single
+/// touch breaches [`xenon_opc::changeset::MAX_CHANGESET_RECORDS`], which
+/// one record against a fresh log cannot.
+pub fn add_shape_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    spec: NewShapeSpec,
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
+    let (final_bytes, new_id) = add_shape_and_reserialize(pptx_bytes, part_name, spec)?;
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(added_shape_node_path(new_id)))?;
+    Ok((final_bytes, new_id, changeset))
+}
+
+/// The `node_path` for a shape-lifecycle touch. `verb` is `"+"` for a
+/// creation and `"-"` for a removal, so an audit line says which of the
+/// two happened to the named node rather than leaving a reader to infer it
+/// from surrounding context that an audit log does not carry.
+///
+/// Same shape-identity segment and same "not `crate::loss`'s `tag#k`
+/// scheme" caveat as [`run_text_node_path`]'s own doc comment: nothing
+/// compares the two vocabularies, and `xenon_opc::package_loss` reads only
+/// the touch's `part`.
+fn shape_lifecycle_node_path(prefix: &str, shape_id: ObjectId, verb: &str) -> String {
+    format!("{prefix}shape({}){verb}", shape_id.to_hex())
+}
+
+fn added_shape_node_path(shape_id: ObjectId) -> String {
+    shape_lifecycle_node_path("spTree/", shape_id, "+")
+}
+
+fn deleted_shape_node_path(shape_id: ObjectId) -> String {
+    // No `spTree/` prefix, unlike the added path: `delete_shape_and_
+    // reserialize` reaches any `p:grpSp` nesting depth, so asserting a
+    // top-level position here would be wrong for exactly the targets that
+    // op reaches and the append-only one does not.
+    shape_lifecycle_node_path("", shape_id, "-")
 }
 
 // ----------------------------------------------------- paragraph-lifecycle path
@@ -4540,6 +4622,38 @@ pub fn delete_shape_and_reserialize(
     part_name: &str,
     shape_id: ObjectId,
 ) -> Result<Vec<u8>, EditError> {
+    delete_shape_and_reserialize_recording(pptx_bytes, part_name, shape_id)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`delete_shape_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it removed — see
+/// this module's "ChangeSet recording (IO-REQ-22)" section for the full
+/// scope statement.
+///
+/// **One content touch, for the same reason
+/// [`add_shape_and_reserialize_recording`] records one**: no package
+/// member is added, removed, or renamed here; one existing part's bytes
+/// are rewritten with one fewer `p:spTree` descendant.
+/// `ChangeSet::record_part_removed` would claim the *part* was deleted,
+/// which would be a considerably worse overclaim than the add side's.
+///
+/// The touch's `node_path` names the shape that is **no longer there**,
+/// marked `-`. That is the only moment that identity can be recorded: once
+/// the bytes are written, nothing in the document can be asked about it
+/// again, so a log that omitted it would leave a deletion indistinguishable
+/// from an unexplained shrink in the part.
+///
+/// # Errors
+/// Identical to [`delete_shape_and_reserialize`]'s own — this is that
+/// function's body — plus [`EditError::ChangeSet`] if recording the single
+/// touch breaches [`xenon_opc::changeset::MAX_CHANGESET_RECORDS`], which
+/// one record against a fresh log cannot.
+pub fn delete_shape_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -4578,13 +4692,21 @@ pub fn delete_shape_and_reserialize(
             }
         })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    // Recorded only after the reassembly succeeded, so a failed write can
+    // never hand a caller a log declaring a deletion that did not land --
+    // the same "returned only on Ok" discipline every other recording
+    // primitive in this module follows.
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(deleted_shape_node_path(shape_id)))?;
+    Ok((final_bytes, changeset))
 }
 
 // ------------------------------------------------------ duplicate-shape path

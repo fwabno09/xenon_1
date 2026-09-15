@@ -81,6 +81,7 @@
 
 use xenon_model::edit::EditError;
 use xenon_model::package::PackageError;
+use xenon_opc::changeset::ChangeSetError;
 use xenon_opc::container::ContainerError;
 use xenon_opc::package_loss::DetectPackageLossesError;
 use xenon_opc::writer::WriteError;
@@ -523,15 +524,39 @@ pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
         // ShapeHasNoSpPr, InvalidExtent, NoTransformChangeRequested,
         // InvalidRunText, PresentationHasNoSldIdLst,
         // PresentationMissingNamespaceDeclaration,
-        // Slide1HasNoLayoutRelationship, NewPartNameCollision — plus every
-        // variant belonging to a primitive `Engine` does not expose. See
-        // this function's own doc comment for why they share one arm.
+        // Slide1HasNoLayoutRelationship, NewPartNameCollision, and — since
+        // the op set grew to include shape insertion —
+        // InvalidShapeExtent/InvalidShapeText/InvalidShapeName, plus every
+        // variant belonging to a primitive `Engine` does not expose. The
+        // three new ones are semantic refusals of a requested creation, so
+        // `E_MUTATION_REJECTED` is the right default for them too; they are
+        // listed rather than promoted to their own arm because they would
+        // each carry the identical classification. See this function's own
+        // doc comment for why they share one arm.
         _ => XnError::new(
             XnCode::MutationRejected,
             stage,
             format!("E_MUTATION_REJECTED: {e}"),
         ),
     }
+}
+
+/// A [`ChangeSetError`] raised by the *session* log rather than by a write
+/// primitive — `E_INVALID_ARG`, the identical classification
+/// [`map_edit_error`]'s own `EditError::ChangeSet` arm makes, for the
+/// identical Appendix H A17 reason recorded there.
+///
+/// **Why this exists separately from that arm.** The primitive's arm covers
+/// a ceiling breach inside one mutation's own sub-log; this covers the
+/// breach `xenon_core::engine::Engine`'s session log hits when it merges
+/// that sub-log in (`ChangeSet::append`, which enforces A17 on the
+/// *combined* total precisely because every individual sub-log is small
+/// enough to pass on its own). Same ceiling, same code, different caller —
+/// and until this function existed the session-side breach had no mapping
+/// at all, because the `Result` was being dropped.
+#[must_use]
+pub fn map_changeset_error(stage: &str, e: &ChangeSetError) -> XnError {
+    XnError::new(XnCode::InvalidArg, stage, format!("E_INVALID_ARG: {e}"))
 }
 
 /// The `DetectPackageLossesError` -> `XnError` mapping (`crate::

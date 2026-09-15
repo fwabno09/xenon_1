@@ -22,8 +22,8 @@
 //! touch/structure-record log a future part-adding write primitive would
 //! declare against — distinct from, and not wired into, the closed
 //! `EditOpKind`-specific mechanism `crates/xenon-model/src/loss.rs`
-//! already uses for today's three frozen ops (see that module's own doc
-//! comment for the relationship). `package_loss` consumes a `ChangeSet`
+//! already uses for the ops in `xenon_core::transaction`'s own set (see
+//! that module's own doc comment for the relationship). `package_loss` consumes a `ChangeSet`
 //! to run IO-A4 steps 1-5 at the container/byte layer over two whole OPC
 //! packages — again a distinct, complementary piece from
 //! `xenon_model::loss::detect_losses`'s XML-structural one, not a

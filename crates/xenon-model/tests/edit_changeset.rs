@@ -1,8 +1,10 @@
-//! Real-fixture suite for the IO-REQ-22 `ChangeSet` declarations the three
-//! recording write primitives in `xenon_model::edit` now produce
+//! Real-fixture suite for the IO-REQ-22 `ChangeSet` declarations the
+//! recording write primitives in `xenon_model::edit` produce
 //! (`set_run_text_and_reserialize_recording`,
 //! `set_shape_transform_and_reserialize_recording`,
-//! `add_slide_and_reserialize_recording`) — see that module's own
+//! `add_slide_and_reserialize_recording`, and — since DM-REQ-17's op set
+//! grew — `add_shape_and_reserialize_recording` and
+//! `delete_shape_and_reserialize_recording`) — see that module's own
 //! "ChangeSet recording (IO-REQ-22)" section for which primitives record
 //! and which deliberately do not.
 //!
@@ -26,9 +28,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_model::edit::{
-    add_slide_and_reserialize_recording, insert_paragraph_and_reserialize,
+    add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
+    delete_shape_and_reserialize_recording, insert_paragraph_and_reserialize,
     set_run_text_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
-    ShapeTransformEdit,
+    NewShapeKind, NewShapeSpec, ShapeTransformEdit,
 };
 use xenon_model::object_id::ObjectId;
 use xenon_opc::changeset::{ChangeSet, StructureChange, Touch};
@@ -484,4 +487,154 @@ fn a_rejected_mutation_reports_the_same_error_through_both_entry_points() {
         ),
         "expected ShapeNotFound, got {recording_err:?}"
     );
+}
+
+// ------------------------------------------- add_shape / delete_shape
+
+/// The spec a creation test can reuse: a plain rectangle with real
+/// geometry, so nothing here depends on a default that does not exist.
+fn a_rectangle() -> NewShapeSpec {
+    NewShapeSpec {
+        kind: NewShapeKind::Rectangle,
+        off: (914_400, 914_400),
+        ext: (1_828_800, 914_400),
+        text: Some("declared".to_string()),
+        name: Some("Declared Rect".to_string()),
+    }
+}
+
+/// A real shape creation declares EXACTLY one content touch, naming the
+/// part and the id the call itself returned — and **no structural record**,
+/// because no package member was added.
+///
+/// The structural half is the assertion that matters most here. Adding a
+/// shape *feels* structural, and `ChangeSet::record_part_added` is right
+/// there; using it would make `xenon_opc::package_loss` validate coverage
+/// against a package change that never happened.
+#[test]
+fn add_shape_declares_one_touch_naming_the_created_id_and_no_structure() {
+    let original = corpus_pptx("one-title.pptx");
+
+    let (edited, new_id, changeset) =
+        add_shape_and_reserialize_recording(&original, SLIDE1_PART, a_rectangle())
+            .expect("a real shape creation on a real fixture");
+
+    assert_ne!(edited, original, "the bytes must actually have changed");
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("spTree/shape({})+", new_id.to_hex()).as_str())
+        )],
+        "one touch, naming the part and the id this very call returned"
+    );
+    assert!(
+        changeset.structure().is_empty(),
+        "adding a shape adds no package member, so it declares no structural change"
+    );
+    assert!(
+        changeset.covers_part_content_change(SLIDE1_PART),
+        "the declaration must be the one container_loss actually consults"
+    );
+}
+
+/// A real shape deletion declares EXACTLY one content touch naming the
+/// shape that is gone, and no structural record.
+#[test]
+fn delete_shape_declares_one_touch_naming_the_removed_id_and_no_structure() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let (edited, changeset) =
+        delete_shape_and_reserialize_recording(&original, SLIDE1_PART, shape_id)
+            .expect("a real shape deletion on a real fixture");
+
+    assert_ne!(edited, original);
+    assert_eq!(
+        touch_rows(&changeset),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({})-", shape_id.to_hex()).as_str())
+        )],
+        "one touch, naming the removed shape and marking it removed"
+    );
+    assert!(changeset.structure().is_empty());
+}
+
+/// **The declarations must describe THIS mutation, not a canned one.**
+///
+/// The contrast is two *sequential* creations on the same document. The
+/// first mints one `cNvPr@id`, the second mints the next, so their logs
+/// must differ — and an implementation that returned a fixed record, or
+/// one assembled from the call's arguments (identical for both calls
+/// here), cannot satisfy that.
+///
+/// **What this test deliberately does NOT contrast, and why.** An earlier
+/// draft compared the same creation across two different fixtures and
+/// asserted the minted ids differ. They do not, and the reason is worth
+/// recording where the next person will look: SPEC-01 App. B.4 derives a
+/// shape's `ObjectId` from `part_name + "#cNvPr:" + dec(id)` and nothing
+/// else — no document identity enters the key. Two decks whose
+/// `/ppt/slides/slide1.xml` each hold one shape with `cNvPr@id="2"` will
+/// therefore mint the same id for a new shape, and that is correct:
+/// `ObjectId` is unique *within* a document, which is the scope every
+/// consumer of it uses it at. The draft's assertion was wrong about the
+/// design, not finding a bug in it.
+#[test]
+fn shape_lifecycle_declarations_distinguish_what_actually_happened() {
+    let original = corpus_pptx("one-title.pptx");
+
+    let (after_first, first_id, first_log) =
+        add_shape_and_reserialize_recording(&original, SLIDE1_PART, a_rectangle())
+            .expect("first creation");
+    let (_, second_id, second_log) =
+        add_shape_and_reserialize_recording(&after_first, SLIDE1_PART, a_rectangle())
+            .expect("second creation, on the document the first produced");
+
+    assert_ne!(
+        first_id, second_id,
+        "a second creation must mint a fresh id, not reuse the first"
+    );
+    assert_ne!(
+        touch_rows(&first_log),
+        touch_rows(&second_log),
+        "two identical calls on successive documents must declare different ids"
+    );
+
+    // Create then delete the very same id: same part, same shape, opposite
+    // markers, so a log cannot read identically for the two.
+    let (_, delete_log) =
+        delete_shape_and_reserialize_recording(&after_first, SLIDE1_PART, first_id)
+            .expect("deletion of the shape just created");
+
+    let add_path = format!("spTree/shape({})+", first_id.to_hex());
+    let delete_path = format!("shape({})-", first_id.to_hex());
+    assert_ne!(add_path, delete_path);
+    assert_eq!(
+        touch_rows(&first_log),
+        vec![(SLIDE1_PART, Some(add_path.as_str()))]
+    );
+    assert_eq!(
+        touch_rows(&delete_log),
+        vec![(SLIDE1_PART, Some(delete_path.as_str()))]
+    );
+}
+
+/// A refused mutation returns no log at all — the "returned only on `Ok`"
+/// discipline, checked on the new pair rather than assumed from the old.
+#[test]
+fn a_refused_shape_lifecycle_call_hands_back_no_declaration() {
+    let original = corpus_pptx("one-title.pptx");
+
+    let err = delete_shape_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        ObjectId::derive_shape(SLIDE1_PART, 9999),
+    );
+    assert!(err.is_err(), "deleting a shape that is not there must fail");
+
+    let mut bad = a_rectangle();
+    bad.ext = (-1, 10);
+    let err = add_shape_and_reserialize_recording(&original, SLIDE1_PART, bad);
+    assert!(err.is_err(), "a negative extent must be refused");
 }

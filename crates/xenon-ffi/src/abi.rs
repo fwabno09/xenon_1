@@ -1471,10 +1471,12 @@ pub unsafe extern "C" fn xn_compile_timeline(h: XnHandle, slide: u32, out_json: 
 /// ```
 ///
 /// App L C.6.6's mutation entry point: parses and applies `txn_json`
-/// through `xenon_core::engine::Engine::apply_transaction` — the frozen
-/// v0.1 op set (`set_run_text`, `set_shape_transform`, `reset_all`,
-/// DM-REQ-17) — and writes the result JSON (App L C.6.6's own shape:
-/// `{result_version, applied:[{op,target?}], dirty_parts}`) into an
+/// through `xenon_core::engine::Engine::apply_transaction` — DM-REQ-17's
+/// frozen three (`set_run_text`, `set_shape_transform`, `reset_all`) plus
+/// the two added under its own growth rule (`add_shape`, `delete_shape`;
+/// see `xenon_core::transaction::OP_SET_VERSION`) — and writes the result
+/// JSON (App L C.6.6's own shape: `{result_version,
+/// applied:[{op,target?,created?}], dirty_parts}`) into an
 /// engine-owned buffer at `*out_result_json`, which the caller must
 /// release with [`crate::buf::xn_free_buf`].
 ///

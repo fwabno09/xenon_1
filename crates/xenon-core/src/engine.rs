@@ -131,8 +131,9 @@ use xenon_layout::math::{emu_to_px, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_O
 use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
 use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
-    add_slide_and_reserialize_recording, set_run_text_and_reserialize_recording,
-    set_shape_transform_and_reserialize_recording, ShapeTransformEdit,
+    add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
+    delete_shape_and_reserialize_recording, set_run_text_and_reserialize_recording,
+    set_shape_transform_and_reserialize_recording, NewShapeSpec, ShapeTransformEdit,
 };
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
@@ -149,8 +150,8 @@ use xenon_xml::guard::XmlLimits;
 
 use crate::cancel::CancelHandle;
 use crate::error::{
-    json_string, map_container_error, map_edit_error, map_package_error, map_render_slide_error,
-    map_write_error, XnCode, XnError,
+    json_string, map_changeset_error, map_container_error, map_edit_error, map_package_error,
+    map_render_slide_error, map_write_error, XnCode, XnError,
 };
 use crate::model_view::{ShapeFillView, ShapeSearchResult, ShapeXfrmView};
 use crate::open_options::parse_open_options;
@@ -729,16 +730,34 @@ fn find_shape_by_hex(nodes: &[ShapeNode], hex: &str) -> Option<ObjectId> {
 /// than a `"target":null` placeholder: it addresses the session, not an
 /// object, and a null would invite a consumer to treat "no target" and
 /// "target unknown" as the same thing.
-fn transaction_result_json(ops: &[TxnOp], dirty_parts: Vec<String>) -> String {
+fn transaction_result_json(
+    ops: &[TxnOp],
+    created: &[Option<ObjectId>],
+    dirty_parts: Vec<String>,
+) -> String {
     let applied: Vec<String> = ops
         .iter()
-        .map(|op| match op.target() {
-            Some(target) => format!(
-                "{{\"op\":{},\"target\":{}}}",
-                json_string(op.name()),
-                json_string(target)
-            ),
-            None => format!("{{\"op\":{}}}", json_string(op.name())),
+        .enumerate()
+        .map(|(index, op)| {
+            // `created` is the ONLY field added to this envelope by the
+            // op-set growth, and it appears only on the one op that can
+            // produce it. A caller written against the original three never
+            // sends `add_shape`, so it never sees a field it does not know
+            // -- which is what makes the growth additive in practice and
+            // not merely in intent (`crate::transaction::OP_SET_VERSION`).
+            let created = created
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|id| format!(",\"created\":{}", json_string(&id.to_hex())))
+                .unwrap_or_default();
+            match op.target() {
+                Some(target) => format!(
+                    "{{\"op\":{},\"target\":{}{created}}}",
+                    json_string(op.name()),
+                    json_string(target)
+                ),
+                None => format!("{{\"op\":{}{created}}}", json_string(op.name())),
+            }
         })
         .collect();
     let parts: Vec<String> = dirty_parts.iter().map(|p| json_string(p)).collect();
@@ -2380,10 +2399,88 @@ impl Engine {
     ) -> Result<(), XnError> {
         let package = Package::open(&new_bytes, &OpcLimits::default(), &XmlLimits::default())
             .map_err(|e| map_package_error(&format!("{stage}.reopen"), &e))?;
+
+        // **The log is admitted BEFORE the bytes are, and that ordering is
+        // the whole point.** `ChangeSet::append` enforces the A17 ceiling
+        // (`MAX_CHANGESET_RECORDS`) on the combined total and refuses
+        // all-or-nothing. Dropping that `Result` -- as this line did until
+        // now, with the compiler's own `unused_must_use` pointing at it --
+        // meant a session that hit the ceiling adopted the mutated bytes
+        // and silently discarded their declaration: the document changed
+        // and `last_changeset` did not know, which is precisely the
+        // "undeclared bytes" state `xenon_model::edit`'s own module doc
+        // comment says nothing reachable through `Engine` can produce.
+        // Appending first means a refusal leaves `self.current` and
+        // `self.package` untouched, so the mutation is rejected whole
+        // rather than half-recorded.
+        self.changeset
+            .append(unit)
+            .map_err(|e| map_changeset_error(&format!("{stage}.changeset"), &e))?;
         self.package = package;
         self.current = new_bytes;
-        self.changeset.append(unit);
         Ok(())
+    }
+
+    /// DM-REQ-17's fourth transaction op, `add_shape`: synthesize one new
+    /// shape as the named part's last top-level `p:spTree` child, then
+    /// re-open the mutated package and record the edit.
+    ///
+    /// Returns the new shape's own [`ObjectId`] — the one mutation on this
+    /// surface whose caller cannot name the thing it just asked for, and
+    /// therefore the one that must hand the identity back. That value is
+    /// what a follow-up `set_run_text`/`set_shape_transform` targets, and
+    /// it is also what `apply_transaction`'s result JSON reports in the
+    /// op's `created` field.
+    ///
+    /// Scope is [`add_shape_and_reserialize`](xenon_model::edit::add_shape_and_reserialize)'s
+    /// own and is deliberately not widened here: three shape kinds, top-level
+    /// insertion only, position and size both required, at most one plain
+    /// paragraph of initial text, and no fill or line. Those limits belong
+    /// to the write primitive, and restating them as engine-level policy
+    /// would give a reader two places to check that could disagree.
+    ///
+    /// # Errors
+    /// Whatever [`crate::error::map_edit_error`] classifies the primitive's
+    /// own refusal as — `E_UNKNOWN_OBJECT` for a part name that names no
+    /// shape-bearing part, `E_MUTATION_REJECTED` for a negative extent or
+    /// for text/name carrying a character XML 1.0 forbids.
+    pub fn add_shape(&mut self, part_name: &str, spec: NewShapeSpec) -> Result<ObjectId, XnError> {
+        let (bytes, new_id, unit) =
+            add_shape_and_reserialize_recording(&self.current, part_name, spec)
+                .map_err(|e| map_edit_error("add_shape", &e))?;
+        self.adopt_mutation("add_shape", bytes, unit)?;
+        Ok(new_id)
+    }
+
+    /// DM-REQ-17's fifth transaction op, `delete_shape`: remove one node
+    /// from the named part's shape tree, then re-open the mutated package
+    /// and record the edit.
+    ///
+    /// **Reaches more kinds than any other op on this surface.** Deletion
+    /// needs no typed field inside the target, so every
+    /// [`ShapeNode`](xenon_model::tree::ShapeNode) variant is a valid
+    /// target — `p:sp`/`p:cxnSp`/`p:pic`/`p:grpSp`/`p:graphicFrame` alike,
+    /// at any `p:grpSp` nesting depth — where `set_shape_transform` reaches
+    /// only the three that own a transform container. A caller can
+    /// therefore delete a picture it cannot move, which is asymmetric but
+    /// honest: the asymmetry is the write primitives', and hiding it by
+    /// refusing deletable-but-not-movable targets would remove a real
+    /// capability to make a table look tidier.
+    ///
+    /// Deleting a group deletes its whole subtree. Deleting a group's only
+    /// child leaves the now-empty group in place — the primitive never
+    /// recursively removes an ancestor, and a caller wanting that applies a
+    /// second op against the group's own id.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when `part_name` names no shape-bearing part or
+    /// `shape_id` resolves nowhere in its tree; `E_INTERNAL` on a detected
+    /// disagreement between the primitive's locate step and its re-emit.
+    pub fn delete_shape(&mut self, part_name: &str, shape_id: ObjectId) -> Result<(), XnError> {
+        let (bytes, unit) =
+            delete_shape_and_reserialize_recording(&self.current, part_name, shape_id)
+                .map_err(|e| map_edit_error("delete_shape", &e))?;
+        self.adopt_mutation("delete_shape", bytes, unit)
     }
 
     /// DM-REQ-17's first frozen transaction op, `set_run_text`, as a real
@@ -2454,7 +2551,7 @@ impl Engine {
     /// Append a new, empty slide to the deck; returns its freshly minted
     /// OPC part name (`/ppt/slides/slideN.xml`).
     ///
-    /// Not one of DM-REQ-17's three frozen transaction ops — it is exposed
+    /// Not one of `crate::transaction`'s transaction ops — it is exposed
     /// here because it is the only primitive in `xenon-model` that changes
     /// the package's PART SET, and therefore the only one whose
     /// declaration exercises the structural half of [`ChangeSet`]
@@ -2486,10 +2583,12 @@ impl Engine {
     /// `{"ops":[...]}` over the frozen v0.1 op set; the return value is the
     /// result JSON described below.
     ///
-    /// **What this adds is reach, not capability.** The three ops dispatch
-    /// to [`Engine::set_run_text`], [`Engine::set_shape_transform`] and
-    /// [`Engine::reset_mutations`], which have existed and been tested for
-    /// several runs. Their value is that they were unreachable from
+    /// **What this adds is reach, not capability.** The ops dispatch to
+    /// [`Engine::set_run_text`], [`Engine::set_shape_transform`],
+    /// [`Engine::reset_mutations`], [`Engine::add_shape`] and
+    /// [`Engine::delete_shape`], each of which wraps a write primitive that
+    /// existed and was tested before it had an op name. Their value is that
+    /// they were unreachable from
     /// `xenon-ffi`/`xenon-wasm`: `crates/xenon-core/tests/layer_check.rs`'s
     /// ARCH-REQ-1 edge set forbids those crates from calling
     /// `xenon_model::edit` directly, and the typed Rust signatures
@@ -2572,8 +2671,32 @@ impl Engine {
 
         // DM-REQ-17's "targets resolve" pre-validation, before any op runs:
         // one lookup per op, answered from the document as it is *now*.
+        //
+        // **Two target spaces, both checked here.** Every op but one
+        // addresses a shape by ObjectId; `add_shape` addresses a slide by
+        // 0-based index, because the shape it names does not exist yet.
+        // Checking only the first would have let a transaction with a
+        // nonexistent `slide` pass validation, apply its earlier ops, and
+        // then fail mid-list -- exactly the partial application DM-REQ-17's
+        // "nothing applied" clause forbids. (The snapshot below would still
+        // have rolled it back, so this is about reporting the caller's
+        // mistake as the *pre-validation* failure it is, rather than as a
+        // mid-apply internal error.)
         let mut targets: Vec<Option<(String, ObjectId)>> = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
+            if let Some(slide) = op.slide_index() {
+                if self.slide_part_name(slide).is_none() {
+                    return Err(crate::transaction::rejected(
+                        index,
+                        op.name(),
+                        op.target(),
+                        &format!(
+                            "slide {slide} is outside this document's {} slide(s)",
+                            self.slide_count()
+                        ),
+                    ));
+                }
+            }
             match op.shape_hex() {
                 None => targets.push(None),
                 Some(hex) => {
@@ -2594,16 +2717,24 @@ impl Engine {
         let snapshot_log = self.changeset.clone();
         let touches_before = self.changeset.touches().len();
 
+        // Parallel to `ops`: `Some(id)` where that op created a shape.
+        // Built during apply, so a rolled-back transaction never produces
+        // one -- the early `return` below leaves this vector dropped.
+        let mut created: Vec<Option<ObjectId>> = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             let target = targets.get(index).and_then(Option::as_ref);
-            if let Err(e) = self.apply_one_op(op, target) {
-                self.restore(snapshot_bytes, snapshot_log);
-                return Err(e);
+            match self.apply_one_op(op, target) {
+                Ok(new_id) => created.push(new_id),
+                Err(e) => {
+                    self.restore(snapshot_bytes, snapshot_log);
+                    return Err(e);
+                }
             }
         }
 
         Ok(transaction_result_json(
             &ops,
+            &created,
             self.dirty_parts_since(touches_before),
         ))
     }
@@ -2614,11 +2745,18 @@ impl Engine {
     /// resolve never reaches here, so a missing target for a shape op is a
     /// detected-impossible and is reported as such rather than silently
     /// skipped.
+    /// Returns the [`ObjectId`] this op created, if it created one — only
+    /// `add_shape` does. Deliberately a return value rather than a field on
+    /// `Engine`: session state would have to be restored by
+    /// [`Engine::apply_transaction`]'s own snapshot/rollback, one more
+    /// thing to remember on precisely the path DM-REQ-18 requires to leave
+    /// no observable partial state behind. A rolled-back transaction never
+    /// reaches the line that collects this.
     fn apply_one_op(
         &mut self,
         op: &TxnOp,
         target: Option<&(String, ObjectId)>,
-    ) -> Result<(), XnError> {
+    ) -> Result<Option<ObjectId>, XnError> {
         match op {
             TxnOp::SetRunText {
                 paragraph,
@@ -2633,7 +2771,8 @@ impl Engine {
                         "E_INTERNAL: a set_run_text op reached apply with no resolved target",
                     )
                 })?;
-                self.set_run_text(part, *shape_id, *paragraph, *run, text)
+                self.set_run_text(part, *shape_id, *paragraph, *run, text)?;
+                Ok(None)
             }
             TxnOp::SetShapeTransform { edit, .. } => {
                 let (part, shape_id) = target.ok_or_else(|| {
@@ -2643,11 +2782,46 @@ impl Engine {
                         "E_INTERNAL: a set_shape_transform op reached apply with no resolved target",
                     )
                 })?;
-                self.set_shape_transform(part, *shape_id, *edit)
+                self.set_shape_transform(part, *shape_id, *edit)?;
+                Ok(None)
             }
             TxnOp::ResetAll => {
                 self.reset_mutations();
-                Ok(())
+                Ok(None)
+            }
+            TxnOp::AddShape { slide, spec } => {
+                // Resolved here rather than in the pre-pass's `targets`
+                // vector because that vector's element type is a *shape*
+                // identity and `add_shape` has none. The slide's existence
+                // WAS checked pre-apply (see `apply_transaction`), so this
+                // lookup cannot legitimately fail; it is written as a real
+                // error rather than an `expect` because "cannot fail" is a
+                // claim about two pieces of code agreeing, and this crate
+                // denies `expect` for exactly that class of claim.
+                let part = self.slide_part_name(*slide).ok_or_else(|| {
+                    XnError::new(
+                        XnCode::Internal,
+                        "apply_transaction",
+                        "E_INTERNAL: an add_shape op reached apply with an unresolvable slide",
+                    )
+                })?;
+                // Handed back so `transaction_result_json` can report it:
+                // the caller has no other way to learn the id of the thing
+                // it just created, and re-deriving it afterwards would mean
+                // duplicating `mint_next_cnvpr_id`'s logic against a
+                // document that has already changed under it.
+                self.add_shape(&part, spec.clone()).map(Some)
+            }
+            TxnOp::DeleteShape { .. } => {
+                let (part, shape_id) = target.ok_or_else(|| {
+                    XnError::new(
+                        XnCode::Internal,
+                        "apply_transaction",
+                        "E_INTERNAL: a delete_shape op reached apply with no resolved target",
+                    )
+                })?;
+                self.delete_shape(part, *shape_id)?;
+                Ok(None)
             }
         }
     }
@@ -2698,6 +2872,22 @@ impl Engine {
     /// failing the whole resolution: a broken part cannot own the target,
     /// and the caller's real error is "target did not resolve", not that
     /// part's own unrelated defect.
+    /// The OPC part name of the slide at 0-based presentation index
+    /// `slide`, or `None` when the deck has no such slide.
+    ///
+    /// Reads [`Engine::ordered_slide_part_names`] — presentation order,
+    /// the same order `slide_count` counts and `model_view`'s
+    /// `{"kind":"slide","index":N}` indexes — rather than assuming
+    /// `/ppt/slides/slideN.xml` maps to index `N-1`. It routinely does
+    /// not: `p:sldIdLst` is what fixes presentation order, and a deck
+    /// whose slides have been reordered or whose parts were minted out of
+    /// order would send an `add_shape` to the wrong slide under the naive
+    /// reading.
+    fn slide_part_name(&self, slide: u32) -> Option<String> {
+        let index = usize::try_from(slide).ok()?;
+        self.ordered_slide_part_names().into_iter().nth(index)
+    }
+
     fn resolve_shape_target(&self, hex: &str) -> Option<(String, ObjectId)> {
         for name in self.ordered_slide_part_names() {
             let Some(part) = self.package.part(&name) else {
@@ -4545,6 +4735,296 @@ mod tests {
     /// dispatch that hit the same primitive with different arguments would
     /// still succeed, and would still record a touch, but could not produce
     /// byte-identical output.
+    /// `add_shape` creates a shape the model can then be asked about by the
+    /// id the transaction reported — the whole point of the `created` field.
+    ///
+    /// Asserting the id is *echoed* would prove nothing; this asserts it
+    /// **resolves**, which is what makes the new shape a first-class member
+    /// of the model rather than bytes that happen to parse.
+    #[test]
+    fn add_shape_reports_an_id_that_the_model_can_actually_resolve() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let before = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        let shapes_before = before.matches(r#""node_kind""#).count();
+
+        let result = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":100,"y":200},"ext_emu":{"cx":3000,"cy":4000},"text":"made here","name":"Made Here"}}]}"#,
+            )
+            .expect("a real add_shape on a real fixture");
+
+        let created = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("the add_shape entry must carry a created id")
+            .to_string();
+        assert_eq!(created.len(), 32, "a canonical ObjectId hex: {created}");
+
+        let after = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        assert_eq!(
+            after.matches(r#""node_kind""#).count(),
+            shapes_before + 1,
+            "exactly one shape was added"
+        );
+        assert!(after.contains(&created), "the slide must list the new id");
+
+        let shape = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{created}"}}"#))
+            .expect("the created shape must answer a shape query");
+        assert!(shape.contains(r#""name":"Made Here""#), "{shape}");
+        assert!(
+            shape.contains(r#""off":{"x":100,"y":200}"#),
+            "the spec's own offset, not a default: {shape}"
+        );
+        assert!(
+            shape.contains(r#""ext":{"cx":3000,"cy":4000}"#),
+            "the spec's own extent: {shape}"
+        );
+
+        let text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{created}"}}"#))
+            .expect("the created shape must answer a text query");
+        assert!(text.contains("made here"), "{text}");
+        assert!(
+            text.contains(&format!("{created}:p0:r0")),
+            "the new run must be targetable by set_run_text: {text}"
+        );
+    }
+
+    /// `delete_shape` removes the node, and `add_shape` + `delete_shape`
+    /// round-trips the *model* back to where it started.
+    ///
+    /// The assertion is on the model view, not on document bytes: the two
+    /// primitives re-serialize the whole package, so byte equality would be
+    /// asserting something about the ZIP writer rather than about the ops.
+    /// What must hold is that the document describes the same shapes again.
+    #[test]
+    fn add_then_delete_returns_the_slide_to_its_original_shape_set() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let before = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+
+        let result = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"ellipse","off_emu":{"x":0,"y":0},"ext_emu":{"cx":9000,"cy":9000}}}]}"#,
+            )
+            .expect("add_shape must succeed");
+        let created = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created id")
+            .to_string();
+
+        let mid = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        assert_ne!(mid, before, "the add must have changed the slide");
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_shape":{{"target":"{created}"}}}}]}}"#
+            ))
+            .expect("delete_shape must succeed");
+
+        let after = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        assert_eq!(
+            after, before,
+            "add then delete must leave the model describing the same shapes"
+        );
+    }
+
+    /// Both new ops declare what they did. DM-REQ-17 makes extending the
+    /// ChangeSet mapping a *condition* of growing the op set, so this is the
+    /// test that condition is held to.
+    #[test]
+    fn the_two_new_ops_each_record_exactly_one_content_touch() {
+        let mut engine = open_real_fixture("one-title.pptx");
+
+        let result = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","off_emu":{"x":1,"y":2},"ext_emu":{"cx":3,"cy":4}}}]}"#,
+            )
+            .expect("add_shape must succeed");
+        let created = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created id")
+            .to_string();
+
+        let touches = engine.last_changeset().touches();
+        assert_eq!(touches.len(), 1, "one touch for one add: {touches:?}");
+        assert_eq!(touches[0].part, SLIDE1_PART);
+        let path = touches[0]
+            .node_path
+            .as_deref()
+            .expect("the touch must carry a node path");
+        assert!(
+            path.contains(&created) && path.ends_with('+'),
+            "the add's path must name the created id and mark it created: {path}"
+        );
+        assert!(
+            engine.last_changeset().structure().is_empty(),
+            "adding a shape adds no package member, so it declares no structural change"
+        );
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_shape":{{"target":"{created}"}}}}]}}"#
+            ))
+            .expect("delete_shape must succeed");
+
+        let touches = engine.last_changeset().touches();
+        assert_eq!(touches.len(), 2, "one more touch for the delete");
+        let path = touches[1]
+            .node_path
+            .as_deref()
+            .expect("the touch must carry a node path");
+        assert!(
+            path.contains(&created) && path.ends_with('-'),
+            "the delete's path must name the removed id and mark it removed: {path}"
+        );
+        assert!(
+            engine.last_changeset().structure().is_empty(),
+            "deleting a shape removes no package member either"
+        );
+    }
+
+    /// A slide index outside the deck is refused **before anything is
+    /// applied**, not discovered mid-list.
+    ///
+    /// The transaction below has a perfectly good first op. DM-REQ-17's
+    /// "nothing applied" clause means that op must not land either, and
+    /// DM-REQ-18's "no partial state is observable" means the document must
+    /// read exactly as it did before.
+    #[test]
+    fn an_out_of_range_slide_is_rejected_with_nothing_applied() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let before = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        let bytes_before = engine.document_bytes().to_vec();
+
+        let err = engine
+            .apply_transaction(
+                r#"{"ops":[
+                    {"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":5,"cy":5}}},
+                    {"add_shape":{"slide":99,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":5,"cy":5}}}
+                ]}"#,
+            )
+            .expect_err("a slide outside the deck must be refused");
+        let record = err.record();
+        assert!(record.contains("E_MUTATION_REJECTED"), "{record}");
+        assert!(record.contains("slide 99"), "{record}");
+        assert!(
+            record.contains(r#""op_index":1"#),
+            "the failing op is named by index: {record}"
+        );
+
+        assert_eq!(
+            engine
+                .model_view(r#"{"kind":"slide","index":0}"#)
+                .expect("a slide model view"),
+            before,
+            "the valid first op must not have landed"
+        );
+        assert_eq!(
+            engine.document_bytes(),
+            bytes_before.as_slice(),
+            "DM-REQ-18: no partial state observable"
+        );
+    }
+
+    /// Deleting a shape really removes it, and the id stops resolving —
+    /// so a second delete is a clean refusal rather than a panic or a no-op
+    /// reported as success.
+    ///
+    /// (This fixture has one plain `p:sp` and nothing else, so it cannot
+    /// exercise the deletable-but-not-transformable kinds — a `p:pic` or
+    /// `p:graphicFrame`. `Engine::delete_shape`'s own doc comment states
+    /// that wider reach; it is the write primitive's, tested in
+    /// `xenon-model`, and this test deliberately does not claim to cover
+    /// it.)
+    #[test]
+    fn a_deleted_shape_stops_resolving_and_a_second_delete_is_refused() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_shape":{{"target":"{hex}"}}}}]}}"#
+            ))
+            .expect("a plain shape must be deletable");
+        let after = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        assert!(
+            after.contains(r#""shapes":[]"#),
+            "the slide's only shape is gone: {after}"
+        );
+
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_shape":{{"target":"{hex}"}}}}]}}"#
+            ))
+            .expect_err("deleting it twice must be refused");
+        assert!(err.record().contains("E_MUTATION_REJECTED"), "{}", err.record());
+    }
+
+    /// `add_shape`'s `slide` and `model_view`'s `{"kind":"slide","index":N}`
+    /// are the **same identity space** — the claim
+    /// [`Engine::slide_part_name`]'s doc comment makes, checked rather than
+    /// asserted.
+    ///
+    /// Both read `ordered_slide_part_names`, i.e. `p:sldIdLst` presentation
+    /// order, not the `/ppt/slides/slideN.xml` part-name ordering they
+    /// happen to coincide with on a freshly-authored deck. This test walks
+    /// every slide of a multi-slide fixture and requires the shape added at
+    /// index N to appear in the model view of index N and nowhere else — a
+    /// naive part-name mapping would pass on slide 0 and this fixture, so
+    /// the sweep across all three is what gives the test its teeth.
+    #[test]
+    fn add_shapes_slide_index_is_model_views_slide_index() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let count = engine.slide_count();
+        assert!(count >= 3, "this test needs a multi-slide fixture");
+
+        let mut created: Vec<String> = Vec::new();
+        for slide in 0..count {
+            let result = engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"add_shape":{{"slide":{slide},"kind":"rectangle","off_emu":{{"x":0,"y":0}},"ext_emu":{{"cx":1000,"cy":1000}}}}}}]}}"#
+                ))
+                .expect("add_shape on every slide must succeed");
+            created.push(
+                result
+                    .split_once(r#""created":""#)
+                    .and_then(|(_, rest)| rest.split('"').next())
+                    .expect("a created id")
+                    .to_string(),
+            );
+        }
+
+        for (slide, id) in created.iter().enumerate() {
+            for other in 0..count {
+                let view = engine
+                    .model_view(&format!(r#"{{"kind":"slide","index":{other}}}"#))
+                    .expect("a slide model view");
+                let expected = usize::try_from(other).unwrap_or(usize::MAX) == slide;
+                assert_eq!(
+                    view.contains(id.as_str()),
+                    expected,
+                    "the shape added at slide {slide} must appear on slide {other}                      exactly when they are the same slide"
+                );
+            }
+        }
+    }
+
     #[test]
     fn apply_transaction_set_run_text_is_the_same_edit_as_the_typed_call() {
         let mut via_txn = open_real_fixture("one-title.pptx");
