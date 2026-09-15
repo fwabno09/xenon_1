@@ -2653,7 +2653,33 @@ fn resolve_slide_render_inputs(
         chart_glyph_runs,
         chart_widths,
     ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
-    scene.shapes.extend(chart_shapes);
+    // **Spliced in at the frame's own z position, not appended.** A chart
+    // frame is an ordinary slide shape with slide shapes both before and
+    // after it, and everything this renderer synthesizes for that chart
+    // belongs in the frame's own slot in paint order -- which is what
+    // `chart_paint_additions`' own doc comment has always claimed
+    // (RN-REQ-17) and what a plain `extend` did not do: appending put
+    // every gridline, bar and label on top of *every later shape on the
+    // slide*. Measured on `poi_aascu.org_workarea_downloadasset.aspx_
+    // id=5864.pptx` slide 11, whose `wedgeRoundRectCallout` and two
+    // `star8` autoshapes are authored AFTER the chart's own
+    // `p:graphicFrame`: PowerPoint draws them as solid opaque shapes over
+    // the chart's horizontal gridlines, and this renderer drew two grey
+    // gridlines straight across the orange callout and the blue star.
+    // Each group is inserted directly after its own frame (which is kept
+    // in `scene.shapes` as an anchor -- see the `unpaintable` retain
+    // above), so the frame's own slide order is preserved exactly; a
+    // group whose frame somehow is not in `scene` falls back to the old
+    // append rather than being dropped.
+    for (frame_id, group) in chart_shapes {
+        match scene.shapes.iter().position(|s| s.id == frame_id) {
+            Some(i) => {
+                let at = i + 1;
+                scene.shapes.splice(at..at, group);
+            }
+            None => scene.shapes.extend(group),
+        }
+    }
     fills.extend(chart_fills);
     strokes.extend(chart_strokes);
     kinds.extend(chart_kinds);
@@ -6270,7 +6296,7 @@ fn chart_paint_additions(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> (
-    Vec<ResolvedShape>,
+    Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
@@ -6280,6 +6306,11 @@ fn chart_paint_additions(
     Vec<(ObjectId, i64)>,
 ) {
     let mut shapes = Vec::new();
+    // Where each chart frame's own run of synthesized shapes starts in
+    // `shapes`, so the caller can splice each run back in at its own
+    // frame's z position instead of appending all of them past every
+    // later slide shape (see the call site's own comment).
+    let mut group_starts: Vec<(ObjectId, usize)> = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
@@ -6503,6 +6534,7 @@ fn chart_paint_additions(
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
         }
+        group_starts.push((*frame_id, shapes.len()));
 
         let mut ctx = ChartPaintCtx {
             frame_id: *frame_id,
@@ -6623,8 +6655,16 @@ fn chart_paint_additions(
         }
     }
 
+    // Peel the runs off the back: once every later group has been split
+    // away, `split_off(start)` is exactly this frame's own run.
+    let mut out: Vec<(ObjectId, Vec<ResolvedShape>)> = Vec::with_capacity(group_starts.len());
+    for (frame_id, start) in group_starts.into_iter().rev() {
+        let group = shapes.split_off(start);
+        out.push((frame_id, group));
+    }
+    out.reverse();
     (
-        shapes, fills, strokes, kinds, custom_paths, styles, glyph_runs, widths,
+        out, fills, strokes, kinds, custom_paths, styles, glyph_runs, widths,
     )
 }
 
