@@ -9147,6 +9147,16 @@ fn resolved_paragraph_indent(
 /// exactly matching what [`xenon_raster::render::paint_glyph_run`]'s own
 /// continuing-pen mechanism will lay out left to right.
 ///
+/// **The width `Center`/`Right` position by excludes the line's own
+/// trailing whitespace** ([`line_width_less_trailing_spaces`], which
+/// carries the measurement and the reasoning): invisible width at a
+/// line's end would otherwise drag its visible glyphs left (centered) or
+/// off the right edge (right-aligned), which is not what Word,
+/// LibreOffice, CSS or PowerPoint itself does. `Justify` deliberately
+/// still measures the full width — [`justify_line`] does its own
+/// trailing-space exclusion on the gap set, and trimming the deficit too
+/// would double-count it.
+///
 /// [`AlignKind::Center`]/[`AlignKind::Right`] shift the line by half/all of
 /// `shape_width - line_width` — [`round_emu`] is the one rounding site for
 /// `Center`'s own halving division (half-away-from-zero, same as every
@@ -9234,15 +9244,22 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
+    // The width a CENTERED or RIGHT-aligned line is positioned by excludes
+    // its own trailing whitespace -- see `line_width_less_trailing_spaces`.
+    // `Justify` deliberately keeps the full width: `justify_line` already
+    // does its own trailing-space exclusion, on the gap *set* rather than
+    // on the deficit, and double-counting it there would overshoot.
+    let visible_width_emu = line_width_less_trailing_spaces(entries, line_width_emu);
     match align {
         AlignKind::Center => {
-            let offset = left_emu + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset =
+                left_emu + round_emu(i128::from(content_width_emu - visible_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = left_emu + content_width_emu - line_width_emu;
+            let offset = left_emu + content_width_emu - visible_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -9262,6 +9279,67 @@ fn apply_paragraph_alignment(
             }
         }
     }
+}
+
+/// One already-assembled line's own width with its **trailing** space
+/// glyphs' advances subtracted — what [`apply_paragraph_alignment`]'s
+/// `Center`/`Right` arithmetic positions the line by, in place of the
+/// raw sum of every advance.
+///
+/// **Why trailing whitespace must not count.** A centered line is placed
+/// at `(content_width - line_width) / 2`, so every EMU of invisible
+/// width carried at the line's own end pushes its *visible* glyphs left
+/// by half that amount. Every layout engine this project compares
+/// against drops that width instead: CSS (`white-space: normal` hangs an
+/// end-of-line space outside the line box, so `text-align: center`
+/// centers the visible text), Word, LibreOffice, and PowerPoint itself.
+/// This function is the same rule, and the same "a gap is one glyph
+/// whose id is its own entry's font's shaped U+0020" test
+/// ([`space_glyph_id`]) [`justify_line`] already uses for its own
+/// trailing-space exclusion — one notion of "space" in this module, not
+/// two.
+///
+/// **Measured** on `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide 11, whose 20pt centered
+/// subtitle run ends `…completion rates. ` — one authored trailing
+/// space, unremarkable in a real deck. Against PowerPoint's own export
+/// that line's visible ink sat measurably left of where PowerPoint puts
+/// it; half a 20pt space is ~3px at 96 DPI, and the line moved right by
+/// exactly that.
+///
+/// Trailing-only, by a reverse scan: interior spaces are real visible
+/// width between words and must keep counting. A line that is entirely
+/// spaces has no visible glyph at all and collapses to zero width —
+/// there is nothing to center, and zero is the same answer a
+/// trailing-whitespace-stripping engine gives. An entry whose own
+/// [`GlyphRunPaint::font_bytes`] is `None`, or whose font shapes a lone
+/// space to anything but exactly one glyph, contributes no space
+/// candidates and so is simply never trimmed (REL-REQ-5: degrade to the
+/// old behavior, never guess).
+///
+/// **Shares [`justify_line`]'s own documented BiDi caveat**: the reverse
+/// scan assumes `entries` is in document order, which a BiDi-reordered
+/// line's visual-order entries need not be. Same narrow, structurally
+/// identified gap, same reason it is named rather than rushed.
+fn line_width_less_trailing_spaces(
+    entries: &[(ObjectId, GlyphRunPaint)],
+    line_width_emu: i64,
+) -> i64 {
+    let mut trailing_emu: i64 = 0;
+    for (_, g) in entries.iter().rev() {
+        let Some(space_id) = g.font_bytes.and_then(space_glyph_id) else {
+            // Unknown space glyph for this entry: stop here rather than
+            // guess. Anything already trimmed from later entries stands.
+            return line_width_emu - trailing_emu;
+        };
+        for glyph in g.glyphs.iter().rev() {
+            if glyph.glyph_id != space_id {
+                return line_width_emu - trailing_emu;
+            }
+            trailing_emu = trailing_emu.saturating_add(glyph.x_advance);
+        }
+    }
+    line_width_emu - trailing_emu
 }
 
 /// LR-REQ-8's own "distribute deficit at spaces only, largest-remainder
@@ -13424,6 +13502,140 @@ mod justify_line_tests {
             "the whole deficit must land on the single interior gap, \
              never on the trailing space"
         );
+    }
+
+    /// `line_width_less_trailing_spaces` trims only the tail — interior
+    /// spaces are real visible width between words and must keep
+    /// counting, or a centered line would creep right by half of every
+    /// space it contains.
+    #[test]
+    fn line_width_less_trailing_spaces_trims_only_the_tail() {
+        let shape_id = ObjectId::from_key("trailing_width#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        // "A B  " -- one interior gap, two trailing spaces.
+        let entries = vec![entry(
+            shape_id,
+            vec![
+                glyph(a, 100),
+                glyph(space_id, 20),
+                glyph(b, 100),
+                glyph(space_id, 20),
+                glyph(space_id, 20),
+            ],
+        )];
+        assert_eq!(
+            line_width_less_trailing_spaces(&entries, 260),
+            220,
+            "both trailing spaces come off; the interior one stays"
+        );
+    }
+
+    /// A line with no trailing space at all is untouched — the exact
+    /// pre-existing behavior, so every already-correct centered line
+    /// keeps rendering byte-identically.
+    #[test]
+    fn line_width_less_trailing_spaces_leaves_a_line_with_no_trailing_space_alone() {
+        let shape_id = ObjectId::from_key("trailing_width#2");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(a, 100), glyph(space_id, 20), glyph(b, 100)],
+        )];
+        assert_eq!(line_width_less_trailing_spaces(&entries, 220), 220);
+    }
+
+    /// The trim crosses an entry boundary: a line whose own trailing
+    /// space landed in a *later* `GlyphRunPaint` than its last visible
+    /// glyph (a multi-run line — the shape this module's own four
+    /// `apply_paragraph_alignment` call sites routinely produce) is
+    /// trimmed just the same.
+    #[test]
+    fn line_width_less_trailing_spaces_trims_across_entry_boundaries() {
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let a = 900_001;
+        let entries = vec![
+            entry(ObjectId::from_key("trailing_width#3a"), vec![glyph(a, 100)]),
+            entry(
+                ObjectId::from_key("trailing_width#3b"),
+                vec![glyph(space_id, 20), glyph(space_id, 20)],
+            ),
+        ];
+        assert_eq!(line_width_less_trailing_spaces(&entries, 140), 100);
+    }
+
+    /// An all-whitespace line has no visible glyph to center; it
+    /// collapses to zero width, the same answer a
+    /// trailing-whitespace-stripping engine gives.
+    #[test]
+    fn line_width_less_trailing_spaces_collapses_an_all_whitespace_line() {
+        let shape_id = ObjectId::from_key("trailing_width#4");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(space_id, 20), glyph(space_id, 20)],
+        )];
+        assert_eq!(line_width_less_trailing_spaces(&entries, 40), 0);
+    }
+
+    /// A centered line that ends in a space is positioned by its
+    /// VISIBLE width — the whole point of the fix. Half the trailing
+    /// space (10 EMU of the 20 here) is exactly how far its glyphs
+    /// would otherwise sit to the left.
+    #[test]
+    fn apply_paragraph_alignment_centers_by_visible_width_not_trailing_space() {
+        let shape_id = ObjectId::from_key("center_trailing#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let a = 900_001;
+        let mut entries = vec![entry(
+            shape_id,
+            vec![glyph(a, 100), glyph(space_id, 20)],
+        )];
+        // Zero insets/margins keep the arithmetic readable: content
+        // width 1000, visible width 100 -> offset 450, not 440.
+        apply_paragraph_alignment(
+            &mut entries,
+            AlignKind::Center,
+            Some(1000),
+            true,
+            TextInsets::ZERO,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(entries[0].1.line_start_offset_emu, 450);
+    }
+
+    /// The right-aligned sibling of the test above: a trailing space
+    /// hangs past the right edge rather than pushing the visible text
+    /// off it.
+    #[test]
+    fn apply_paragraph_alignment_right_aligns_by_visible_width_not_trailing_space() {
+        let shape_id = ObjectId::from_key("right_trailing#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let a = 900_001;
+        let mut entries = vec![entry(
+            shape_id,
+            vec![glyph(a, 100), glyph(space_id, 20)],
+        )];
+        apply_paragraph_alignment(
+            &mut entries,
+            AlignKind::Right,
+            Some(1000),
+            true,
+            TextInsets::ZERO,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(entries[0].1.line_start_offset_emu, 900);
     }
 
     #[test]
