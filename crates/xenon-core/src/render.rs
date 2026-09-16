@@ -11696,9 +11696,23 @@ mod build_glyph_runs_wrapping_tests {
              widths, or this test cannot distinguish per-line from \
              whole-paragraph offset computation"
         );
+        // Line 0 is `"Supercalifragilisticexpialidocious "` -- greedy
+        // filling closed it right after the break-bearing space, so it
+        // carries a TRAILING space that `apply_paragraph_alignment` does
+        // not position by (`line_width_less_trailing_spaces`). Its
+        // expected offset is therefore measured against the line's
+        // VISIBLE width; line 1 (`"short"`) ends in no space and is
+        // unaffected. Measured independently here (a lone shaped space)
+        // rather than by calling the function under test.
+        let space_emu = total_advance(&shape_glyphs_emu(" ", sz_centipt, CARLITO_REGULAR));
+        assert!(
+            space_emu > 0,
+            "sanity: a zero-width space would make this test blind to the \
+             trailing-space exclusion it is pinning"
+        );
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
-            round_emu(i128::from(shape_width_emu - line0_width_emu), 2)
+            round_emu(i128::from(shape_width_emu - (line0_width_emu - space_emu)), 2)
         );
         assert_eq!(
             glyph_runs[1].1.line_start_offset_emu,
