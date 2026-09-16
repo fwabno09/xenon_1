@@ -2981,6 +2981,26 @@ mod tests {
         pack_font_full(face, -19, 0, 400, 0, 0, 0)
     }
 
+    /// A rotated `LOGFONT`: `Escapement` **and** `Orientation` both set,
+    /// which is how GDI (and every real metafile, including
+    /// `poi_45541_Footer`'s own 44 rotated records) writes a rotated
+    /// face. `pack_font_full` leaves `Orientation` at 0, so it cannot
+    /// build one -- and `paint_ext_text` requires the two to agree.
+    fn pack_font_rotated(face: &str, height: i16, angle_tenths: i16, weight: i16) -> Vec<u8> {
+        let mut v = Vec::new();
+        for n in [height, 0i16, angle_tenths, angle_tenths, weight] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(v.len(), LOGFONT_FACENAME_OFFSET);
+        v.extend_from_slice(face.as_bytes());
+        v.push(0);
+        if v.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pack_font_full(
         face: &str,
@@ -4109,6 +4129,610 @@ mod tests {
     #[test]
     fn every_control_preview_in_the_real_fixture_shape_is_deterministic() {
         let wmf = build_control_preview_wmf([51, 153, 255]);
+        let a = decode_wmf(&wmf, &AhemFaces).unwrap();
+        let b = decode_wmf(&wmf, &AhemFaces).unwrap();
+        assert_eq!(a.premultiplied_rgba, b.premultiplied_rgba);
+        assert_eq!((a.width, a.height), (b.width, b.height));
+    }
+
+    // ---- poi_45541_Footer slide 8's own record shapes ----------------
+
+    /// An 8bpp paletted `BITMAPINFOHEADER` DIB. `colors_used` is written
+    /// as declared rather than derived, so a test can hand it a *short*
+    /// table and prove the per-pixel index bound is real.
+    fn pack_dib_8bpp(w: i32, h: i32, palette: &[[u8; 3]], colors_used: u32, indices: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&8u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&colors_used.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        for c in palette {
+            v.extend_from_slice(&[c[2], c[1], c[0], 0]); // RGBQUAD: B,G,R,pad
+        }
+        let width = w.unsigned_abs() as usize;
+        let height = h.unsigned_abs() as usize;
+        let stride = (width + 3) & !3usize;
+        for row in 0..height {
+            // Bottom-up, exactly like `pack_dib`.
+            let src = height - 1 - row;
+            for x in 0..width {
+                v.push(indices[src * width + x]);
+            }
+            v.resize(v.len() + (stride - width), 0);
+        }
+        v
+    }
+
+    /// `META_STRETCHDIB`: RasterOperation(u32), **ColorUsage(u16)**, then
+    /// META_DIBSTRETCHBLT's own nine fields, then the DIB.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_stretchdib(
+        rop: u32,
+        color_usage: u16,
+        src_h: i16,
+        src_w: i16,
+        y_src: i16,
+        x_src: i16,
+        dest_h: i16,
+        dest_w: i16,
+        y_dest: i16,
+        x_dest: i16,
+        dib: &[u8],
+    ) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&rop.to_le_bytes());
+        v.extend_from_slice(&color_usage.to_le_bytes());
+        for n in [src_h, src_w, y_src, x_src, dest_h, dest_w, y_dest, x_dest] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(dib);
+        v
+    }
+
+    /// `META_DIBCREATEPATTERNBRUSH`: Style(u16), ColorUsage(u16), DIB.
+    fn pack_dib_pattern_brush(style: u16, color_usage: u16, dib: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&style.to_le_bytes());
+        v.extend_from_slice(&color_usage.to_le_bytes());
+        v.extend_from_slice(dib);
+        v
+    }
+
+    /// The 8x8 1bpp black/white checkerboard `poi_45541_Footer`'s preview
+    /// really carries: palette entry 0 white, entry 1 black, rows
+    /// alternating `0x55`/`0xAA`.
+    fn checkerboard_tile() -> Vec<u8> {
+        let ones: Vec<(i32, i32)> = (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .filter(|(x, y)| (x + y) % 2 == 1)
+            .collect();
+        pack_dib_1bpp(8, 8, [255, 255, 255], [0, 0, 0], &ones)
+    }
+
+    #[test]
+    fn stretch_dib_paints_an_8bpp_paletted_bitmap() {
+        // A 2x2 image: index 1 everywhere except the top-left, which is
+        // index 0 -- so this proves the palette lookup AND the bottom-up
+        // row order together.
+        let dib = pack_dib_8bpp(
+            2,
+            2,
+            &[[255, 0, 0], [0, 0, 255]],
+            2,
+            &[0, 1, 1, 1],
+        );
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0F43,
+                &pack_stretchdib(ROP_SRCCOPY, 0, 2, 2, 0, 0, 100, 100, 0, 0, &dib),
+            ),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 1), &NoFaces).expect("an 8bpp STRETCHDIB must decode");
+        let q = img.width / 4;
+        let top_left = px(&img, q, q);
+        let bottom_right = px(&img, img.width - q, img.height - q);
+        assert_eq!(top_left[3], 255);
+        assert!(
+            top_left[0] > 200 && top_left[2] < 60,
+            "image top-left must be palette entry 0 (red): {top_left:?}"
+        );
+        assert!(
+            bottom_right[2] > 200 && bottom_right[0] < 60,
+            "elsewhere must be palette entry 1 (blue): {bottom_right:?}"
+        );
+    }
+
+    #[test]
+    fn stretch_dib_declines_dib_pal_colors() {
+        // ColorUsage 1 (DIB_PAL_COLORS) makes each table entry an index
+        // into the playback device's palette, which this module has not
+        // got. Reading those as literal colors would paint confidently
+        // wrong pixels, so the file must decline.
+        let dib = pack_dib_8bpp(2, 2, &[[255, 0, 0], [0, 0, 255]], 2, &[0, 1, 1, 1]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0F43,
+                &pack_stretchdib(ROP_SRCCOPY, 1, 2, 2, 0, 0, 100, 100, 0, 0, &dib),
+            ),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 1), &NoFaces), None);
+    }
+
+    #[test]
+    fn an_eight_bit_dib_declines_an_index_past_its_own_color_table() {
+        // Two declared entries, but a pixel naming index 7. Resolving
+        // that to whatever sat in the array would paint a fabricated
+        // color; it must decline instead. This is the bounds check that
+        // makes 8bpp safe on adversarial input.
+        let dib = pack_dib_8bpp(2, 2, &[[255, 0, 0], [0, 0, 255]], 2, &[0, 1, 7, 1]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0F43,
+                &pack_stretchdib(ROP_SRCCOPY, 0, 2, 2, 0, 0, 100, 100, 0, 0, &dib),
+            ),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 1), &NoFaces), None);
+    }
+
+    /// `TA_BASELINE` text with **no `Rectangle`** -- the shape all 136 of
+    /// `poi_45541_Footer` slide 8's text records take, and the one the
+    /// arm used to refuse outright for want of a cell to derive a
+    /// baseline from.
+    fn baseline_text_wmf(align: u16, opts: u16, rect: Option<[i16; 4]>) -> Vec<u8> {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012E, &align.to_le_bytes()),
+            record(0x02FB, &pack_font_full("Arial", -20, 0, 400, 0, 0, 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0209, &0x0000_0000u32.to_le_bytes()),
+            record(0x0A32, &pack_exttextout(50, 10, "AA", opts, rect, Some(20))),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    #[test]
+    fn baseline_aligned_text_without_a_rectangle_paints_on_the_records_own_y() {
+        let img = decode_wmf(&baseline_text_wmf(TA_BASELINE, 0, None), &AhemFaces)
+            .expect("TA_BASELINE text needs no Rectangle");
+        // Ahem's glyphs are solid full-em boxes sitting on the baseline,
+        // so ink must appear just ABOVE logical y=50 and not below it.
+        let above = px(&img, img.width * 15 / 100, img.height * 45 / 100);
+        let below = px(&img, img.width * 15 / 100, img.height * 60 / 100);
+        assert_eq!(above[3], 255, "glyph ink must sit above the baseline");
+        assert_eq!(below[3], 0, "nothing may paint well below the baseline");
+    }
+
+    #[test]
+    fn top_aligned_text_without_a_rectangle_declines() {
+        // TA_TOP needs the cell rectangle to place a baseline. Without
+        // one it must bail rather than guess from font metrics.
+        assert_eq!(
+            decode_wmf(&baseline_text_wmf(TA_DEFAULT, 0, None), &AhemFaces),
+            None
+        );
+    }
+
+    #[test]
+    fn horizontal_and_update_cp_text_alignments_still_decline() {
+        for align in [
+            2u16,               // TA_RIGHT
+            6,                  // TA_CENTER
+            1,                  // TA_UPDATECP
+            TA_BASELINE | 2,    // TA_BASELINE | TA_RIGHT
+        ] {
+            assert_eq!(
+                decode_wmf(&baseline_text_wmf(align, 0, None), &AhemFaces),
+                None,
+                "alignment {align} moves the point X names and must decline"
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_text_runs_up_the_page_rather_than_across_it() {
+        // Escapement 900 = 90 degrees counterclockwise, so the advance
+        // chain must climb (logical -y) instead of running right (+x).
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012E, &TA_BASELINE.to_le_bytes()),
+            record(0x02FB, &pack_font_rotated("Arial", -8, 900, 400)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0209, &0x0000_0000u32.to_le_bytes()),
+            // Five glyphs advancing 10 logical units each from (50, 80).
+            record(0x0A32, &pack_exttextout(80, 50, "AAAAA", 0, None, Some(10))),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 1), &AhemFaces).expect("rotated text must decode");
+        // Ink must reach well above the start point. `> 100` rather than
+        // `== 255`: the rotated glyph edge lands mid-pixel, so even
+        // Ahem's solid box is anti-aliased there.
+        let up = px(&img, img.width * 48 / 100, img.height * 40 / 100);
+        assert!(up[3] > 100, "rotated run must climb the page: got {up:?}");
+        // ...and must NOT run to the right of it, which is where an
+        // ignored escapement would have put it.
+        let right = px(&img, img.width * 85 / 100, img.height * 79 / 100);
+        assert_eq!(right[3], 0, "an ignored escapement would paint here");
+    }
+
+    /// A polygon covering the whole window, painted over an opaque
+    /// `META_PATBLT` ground, under raster op `rop2` with brush `rgb`.
+    fn rop2_polygon_wmf(rop2: u16, rgb: [u8; 3], ground: [u8; 3]) -> Vec<u8> {
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&4u16.to_le_bytes());
+        for (x, y) in [(10i16, 10i16), (90, 10), (90, 90), (10, 90)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, ground, 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // PS_NULL -> slot 1
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x02FC, &pack_brush(0, rgb, 0)), // -> slot 2
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x0104, &rop2.to_le_bytes()),
+            record(0x0324, &pts),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 3)
+    }
+
+    #[test]
+    fn nop_raster_op_paints_neither_fill_nor_outline() {
+        let img = decode_wmf(&rop2_polygon_wmf(R2_NOP, [0, 0, 0], [200, 100, 50]), &NoFaces)
+            .expect("R2_NOP is a decodable op");
+        let c = px(&img, img.width / 2, img.height / 2);
+        assert_eq!(
+            [c[0], c[1], c[2]],
+            [200, 100, 50],
+            "R2_NOP writes the destination back unchanged"
+        );
+    }
+
+    #[test]
+    fn xor_raster_op_combines_with_the_destination_and_is_involutive() {
+        let ground = [200u8, 100, 50];
+        let brush = [128u8, 128, 128];
+        let once = decode_wmf(&rop2_polygon_wmf(R2_XORPEN, brush, ground), &NoFaces).unwrap();
+        let c = px(&once, once.width / 2, once.height / 2);
+        assert_eq!(
+            [c[0], c[1], c[2]],
+            [ground[0] ^ brush[0], ground[1] ^ brush[1], ground[2] ^ brush[2]],
+            "R2_XORPEN must be a real per-channel XOR"
+        );
+        // Whole-pixel coverage is what makes XOR involutive: XOR-ing the
+        // same region twice must restore the original pixels exactly. A
+        // fractional/anti-aliased blend could not.
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&4u16.to_le_bytes());
+        for (x, y) in [(10i16, 10i16), (90, 10), (90, 90), (10, 90)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, ground, 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])),
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x02FC, &pack_brush(0, brush, 0)),
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x0104, &R2_XORPEN.to_le_bytes()),
+            record(0x0324, &pts),
+            record(0x0324, &pts),
+            record(0x0000, &[]),
+        ];
+        let twice = decode_wmf(&wrap(&recs, 3), &NoFaces).unwrap();
+        let d = px(&twice, twice.width / 2, twice.height / 2);
+        assert_eq!(
+            [d[0], d[1], d[2]],
+            ground,
+            "XOR-ing the same region twice must restore the destination"
+        );
+    }
+
+    #[test]
+    fn mask_raster_op_ands_a_pattern_brush_into_the_destination() {
+        // The real idiom: an 8x8 black/white checkerboard AND-ed over an
+        // opaque ground. White tile pixels leave the ground alone; black
+        // ones force it to black. So the result must contain BOTH.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [200, 200, 200], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // slot 1, PS_NULL
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x0142, &pack_dib_pattern_brush(5, 0, &checkerboard_tile())), // slot 2
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x0104, &R2_MASKPEN.to_le_bytes()),
+            record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 3), &NoFaces).expect("pattern MASKPEN must decode");
+        let mut kept = 0;
+        let mut masked = 0;
+        for y in (img.height * 3 / 10)..(img.height * 7 / 10) {
+            for x in (img.width * 3 / 10)..(img.width * 7 / 10) {
+                let c = px(&img, x, y);
+                if c[0] == 200 {
+                    kept += 1;
+                } else if c[0] == 0 {
+                    masked += 1;
+                }
+            }
+        }
+        assert!(
+            kept > 0 && masked > 0,
+            "a 50% checkerboard AND must both keep and mask pixels: kept {kept}, masked {masked}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_brush_takes_an_object_table_slot() {
+        // If META_DIBCREATEPATTERNBRUSH did not occupy a slot, the
+        // SELECTOBJECT below would land on the pattern rather than the
+        // solid brush created after it, and the interior would not be the
+        // solid color. This is the renumbering trap the arm exists to
+        // avoid.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0142, &pack_dib_pattern_brush(5, 0, &checkerboard_tile())), // slot 0
+            record(0x02FC, &pack_brush(0, [10, 220, 30], 0)),                    // slot 1
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // slot 2, PS_NULL
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 3), &NoFaces).expect("must decode");
+        let c = px(&img, img.width / 2, img.height / 2);
+        assert_eq!(
+            [c[0], c[1], c[2]],
+            [10, 220, 30],
+            "slot 1 must still be the solid brush created after the pattern"
+        );
+    }
+
+    #[test]
+    fn a_pattern_brush_that_is_not_eight_by_eight_declines() {
+        let tile = pack_dib_1bpp(4, 4, [255, 255, 255], [0, 0, 0], &[(0, 0)]);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0142, &pack_dib_pattern_brush(5, 0, &tile)),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(
+            decode_wmf(&wrap(&recs, 1), &NoFaces),
+            None,
+            "GDI fixes a pattern brush at 8x8; any other period would be guessed"
+        );
+    }
+
+    #[test]
+    fn stroking_under_a_binary_raster_op_declines_rather_than_painting_a_plain_copy() {
+        // Same polygon, but with a real (non-NULL) pen selected under
+        // R2_XORPEN. Compositing a stroke is not implemented, and
+        // painting it as an ordinary copy would draw a solid border where
+        // GDI XOR-ed one.
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&4u16.to_le_bytes());
+        for (x, y) in [(10i16, 10i16), (90, 10), (90, 90), (10, 90)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [200, 100, 50], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x02FA, &pack_pen(0, 0, [0, 0, 0])), // PS_SOLID -> slot 1
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x0104, &R2_XORPEN.to_le_bytes()),
+            record(0x0324, &pts),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 2), &NoFaces), None);
+    }
+
+    #[test]
+    fn every_raster_op_this_module_does_not_implement_still_declines() {
+        for rop2 in [1u16, 2, 3, 4, 5, 6, 8, 10, 12, 14, 99] {
+            let recs = vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+                record(0x0104, &rop2.to_le_bytes()),
+                record(0x0000, &[]),
+            ];
+            assert_eq!(
+                decode_wmf(&wrap(&recs, 1), &NoFaces),
+                None,
+                "R2 op {rop2} is unimplemented and must decline, not approximate"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_rgb_colorrefs_resolve_but_palette_index_still_declines() {
+        // PALETTERGB (0x02) carries its own literal RGB and only means
+        // "snap to the nearest palette entry" on a palettized display, so
+        // on this true-color canvas its bytes are exactly right.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [0, 0, 0], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0000, &[]),
+        ];
+        let mut with_palrgb = recs.clone();
+        // 0x02BBGGRR with (R,G,B) = (30, 60, 90).
+        with_palrgb[2] = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+            v.extend_from_slice(&0x0205_A3C1u32.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            record(0x02FC, &v)
+        };
+        with_palrgb.insert(4, record(0x02FA, &pack_pen(5, 0, [0, 0, 0])));
+        with_palrgb.insert(5, record(0x012D, &(1u16).to_le_bytes()));
+        with_palrgb.insert(6, record(0x041B, &pack_i16_quad(90, 90, 10, 10)));
+        let img = decode_wmf(&wrap(&with_palrgb, 2), &NoFaces)
+            .expect("a PALETTERGB COLORREF states its own color and must decode");
+        let c = px(&img, img.width / 2, img.height / 2);
+        assert_eq!([c[0], c[1], c[2]], [0xC1, 0xA3, 0x05]);
+
+        // PALETTEINDEX (0x01) carries an INDEX, not a color, and there is
+        // no palette here to resolve it against.
+        let mut with_palindex = recs.clone();
+        with_palindex[2] = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0x0100_0007u32.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            record(0x02FC, &v)
+        };
+        assert_eq!(decode_wmf(&wrap(&with_palindex, 1), &NoFaces), None);
+    }
+
+    /// The real `poi_45541_Footer` slide 8 preview shape, reduced: a
+    /// PATBLT ground, a pattern-brushed MASKPEN rectangle, an XOR polygon,
+    /// a rotated baseline-aligned label with no Rectangle, and an 8bpp
+    /// STRETCHDIB -- i.e. **every arm this branch added**, in one file.
+    fn build_feasibility_map_wmf() -> Vec<u8> {
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&4u16.to_le_bytes());
+        for (x, y) in [(20i16, 6i16), (60, 6), (60, 12), (20, 12)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        // `colors_used` must match the table actually written: 0 would
+        // declare the full 256 entries and `read_dib` would (correctly)
+        // decline for the 1016 bytes that are then missing.
+        let dib = pack_dib_8bpp(2, 2, &[[255, 0, 0], [0, 0, 255]], 2, &[0, 1, 1, 1]);
+        let recs = vec![
+            record(0x0103, &(8u16).to_le_bytes()),
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(12, 200)), // thin, see build_stretch_blit_wmf
+            record(0x001E, &[]),
+            record(0x02FC, &pack_brush(0, [240, 240, 240], 0)), // slot 0
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 12, 200, 0, 0)),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // slot 1, PS_NULL
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x0142, &pack_dib_pattern_brush(5, 0, &checkerboard_tile())), // slot 2
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x0104, &R2_MASKPEN.to_le_bytes()),
+            record(0x041B, &pack_i16_quad(10, 40, 2, 4)),
+            record(0x02FC, &pack_brush(0, [128, 128, 128], 0)), // slot 3
+            record(0x012D, &(3u16).to_le_bytes()),
+            record(0x0104, &R2_XORPEN.to_le_bytes()),
+            record(0x0324, &pts),
+            record(0x0104, &R2_NOP.to_le_bytes()),
+            record(0x0324, &pts),
+            record(0x0104, &R2_COPYPEN.to_le_bytes()),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012E, &TA_BASELINE.to_le_bytes()),
+            record(0x0209, &0x0212_3456u32.to_le_bytes()), // PALETTERGB
+            record(0x02FB, &pack_font_rotated("Arial", -6, 900, 700)), // slot 4
+            record(0x012D, &(4u16).to_le_bytes()),
+            record(0x0A32, &pack_exttextout(11, 90, "Ab", 0, None, Some(4))),
+            record(0x0107, &(3u16).to_le_bytes()),
+            record(
+                0x0F43,
+                &pack_stretchdib(ROP_SRCCOPY, 0, 2, 2, 0, 0, 6, 20, 3, 120, &dib),
+            ),
+            record(0x0127, &(-1i16).to_le_bytes()),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 5)
+    }
+
+    #[test]
+    fn the_feasibility_map_record_shape_decodes_at_all() {
+        // Guards the fuzz below against the trap that silently wasted an
+        // earlier one: if the seed does not actually decode, every
+        // mutation of it bails in the header and the new arms are never
+        // reached, so the fuzz proves nothing while looking green.
+        assert!(
+            decode_wmf(&build_feasibility_map_wmf(), &AhemFaces).is_some(),
+            "the fuzz seed must really exercise the new arms"
+        );
+    }
+
+    #[test]
+    fn no_mutation_of_a_feasibility_map_preview_can_panic_the_decoder() {
+        // The two fuzzes above seed from metafiles containing none of
+        // this branch's records, so neither reaches META_STRETCHDIB's
+        // field layout, read_dib's 8bpp palette indexing,
+        // META_DIBCREATEPATTERNBRUSH's tile copy, composite_rop2's mask
+        // walk, or paint_ext_text's rotation and Rectangle-less path.
+        // This is the same fuzz over a seed that reaches all of them.
+        //
+        // What it protects: every one of those reads a length, a count or
+        // a coordinate out of the file and then indexes with it.
+        // Corrupting those bytes is how a hostile preview would try to
+        // walk the decoder out of bounds; malformed input must degrade to
+        // "paint nothing", never to a panic.
+        //
+        // Deterministic (fixed xorshift, no `rand` dependency) so a
+        // failure is reproducible rather than a flake.
+        let base = build_feasibility_map_wmf();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut m = base.clone();
+            for _ in 0..(1 + next() as usize % 8) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            // Must return, either way -- the assertion is simply that
+            // this call does not unwind.
+            let _ = decode_wmf(&m, &AhemFaces);
+        }
+    }
+
+    #[test]
+    fn the_feasibility_map_record_shape_is_deterministic() {
+        let wmf = build_feasibility_map_wmf();
         let a = decode_wmf(&wmf, &AhemFaces).unwrap();
         let b = decode_wmf(&wmf, &AhemFaces).unwrap();
         assert_eq!(a.premultiplied_rgba, b.premultiplied_rgba);
