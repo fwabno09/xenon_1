@@ -9245,11 +9245,17 @@ fn apply_paragraph_alignment(
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
     // The width a CENTERED or RIGHT-aligned line is positioned by excludes
-    // its own trailing whitespace -- see `line_width_less_trailing_spaces`.
-    // `Justify` deliberately keeps the full width: `justify_line` already
-    // does its own trailing-space exclusion, on the gap *set* rather than
-    // on the deficit, and double-counting it there would overshoot.
-    let visible_width_emu = line_width_less_trailing_spaces(entries, line_width_emu);
+    // its own trailing whitespace -- see `line_width_less_trailing_spaces`
+    // for the rule, the measurement, and why `a:bodyPr@wrap="none"` is
+    // exempt from it. `Justify` deliberately keeps the full width:
+    // `justify_line` already does its own trailing-space exclusion, on the
+    // gap *set* rather than on the deficit, and double-counting it there
+    // would overshoot.
+    let visible_width_emu = if insets.wrap_none {
+        line_width_emu
+    } else {
+        line_width_less_trailing_spaces(entries, line_width_emu)
+    };
     match align {
         AlignKind::Center => {
             let offset =
@@ -9306,6 +9312,20 @@ fn apply_paragraph_alignment(
 /// that line's visible ink sat measurably left of where PowerPoint puts
 /// it; half a 20pt space is ~3px at 96 DPI, and the line moved right by
 /// exactly that.
+///
+/// **`a:bodyPr@wrap="none"` is exempt, and that exemption is measured,
+/// not assumed.** Hanging a trailing space is something a line *breaker*
+/// does; `wrap="none"` turns the breaker off, and PowerPoint then
+/// centers the run's whole advance width, trailing space included.
+/// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+/// slide 5 is the case that showed it: a `wrap="none"` title whose three
+/// `a:br`-separated lines each end in a space, centered in PowerPoint's
+/// own export at columns 575.0 / 574.0 / 574.5. Trimming there put every
+/// line at 581.5, a uniform 6px right of PowerPoint (half a 36pt bold
+/// space), and cost that slide 1.705 -> 4.874 blur_abs. Left untrimmed
+/// it renders at 576.5 / 575.5 / 575.5. The exemption is what makes the
+/// corpus sweep come out 63 slides better against 28 worse rather than
+/// trading one deck's wins for another's.
 ///
 /// Trailing-only, by a reverse scan: interior spaces are real visible
 /// width between words and must keep counting. A line that is entirely
@@ -13650,6 +13670,40 @@ mod justify_line_tests {
             0,
         );
         assert_eq!(entries[0].1.line_start_offset_emu, 900);
+    }
+
+    /// A `a:bodyPr@wrap="none"` shape keeps its trailing space in the
+    /// centering width — measured on
+    /// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide 5, see
+    /// `line_width_less_trailing_spaces`'s own doc comment. Same
+    /// `entries` as the centering test above, so the two differ by
+    /// exactly this flag: 450 when the shape wraps, 440 when it does
+    /// not.
+    #[test]
+    fn apply_paragraph_alignment_keeps_the_trailing_space_when_the_body_does_not_wrap() {
+        let shape_id = ObjectId::from_key("center_trailing_nowrap#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let a = 900_001;
+        let mut entries = vec![entry(
+            shape_id,
+            vec![glyph(a, 100), glyph(space_id, 20)],
+        )];
+        let insets = TextInsets {
+            wrap_none: true,
+            ..TextInsets::ZERO
+        };
+        apply_paragraph_alignment(
+            &mut entries,
+            AlignKind::Center,
+            Some(1000),
+            true,
+            insets,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(entries[0].1.line_start_offset_emu, 440);
     }
 
     #[test]
