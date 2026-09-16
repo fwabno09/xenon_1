@@ -318,12 +318,25 @@ const BITMAPINFOHEADER_SIZE: u32 = 40;
 /// black/white -- a mask whose palette is inverted relative to the usual
 /// convention must still `AND` with the colors it actually declares.
 ///
-/// 4- and 8-bit paletted forms and both 16- and 32-bit forms still bail:
-/// none occurs anywhere in `Test_Examples`, and each needs its own
-/// color-table sizing or channel-mask handling that would otherwise be
-/// guessed at.
+/// `DIB_BITCOUNT_8` is a paletted bitmap, one byte per pixel, each byte an
+/// index into a color table of up to 256 `RGBQUAD`s read from the file.
+/// It is the form `poi_tika-2605`'s own `META_STRETCHDIB` Photoshop
+/// preview carries (a 700x300 screenshot), and unlike the 4-bit form it
+/// needs no sub-byte unpacking -- one byte is one index, so the only new
+/// rule is the table's own size. Every index is bounds-checked against the
+/// number of entries the header actually declares ([`read_dib`]), so a
+/// short table bails rather than resolving to an arbitrary color.
+///
+/// 4-bit paletted and both 16- and 32-bit forms still bail: none occurs
+/// anywhere in `Test_Examples`, and each needs its own sub-byte unpacking
+/// or channel-mask handling that would otherwise be guessed at.
 const DIB_BITCOUNT_24: u16 = 24;
+const DIB_BITCOUNT_8: u16 = 8;
 const DIB_BITCOUNT_1: u16 = 1;
+
+/// The largest color table [`read_dib`] ever reads: `2^8`, the 8-bit
+/// form's own full palette.
+const DIB_PALETTE_MAX: usize = 256;
 
 /// `BITMAPINFOHEADER.biCompression`: `BI_RGB`, uncompressed. `BI_RLE8`/
 /// `BI_RLE4`/`BI_BITFIELDS`/`BI_JPEG`/`BI_PNG` all bail.
@@ -834,11 +847,24 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
             }
             2usize
         }
+        DIB_BITCOUNT_8 => {
+            // `biClrUsed == 0` is the DIB format's own "the full 2^bpp
+            // table"; a smaller declared count is legal and really does
+            // occur, so it is honored rather than refused -- but then
+            // every pixel index is checked against it below, so a byte
+            // pointing past the end of a short table bails instead of
+            // resolving to whatever happened to sit in the array.
+            match colors_used {
+                0 => DIB_PALETTE_MAX,
+                n if n as usize <= DIB_PALETTE_MAX => n as usize,
+                _ => return None,
+            }
+        }
         _ => return None,
     };
     // Each `RGBQUAD` is blue, green, red, reserved -- the same channel
     // order as the 24bpp pixel data below, plus one padding byte.
-    let mut palette = [[0u8; 3]; 2];
+    let mut palette = [[0u8; 3]; DIB_PALETTE_MAX];
     for slot in palette.iter_mut().take(palette_entries) {
         let entry = cur.take(4)?;
         *slot = [entry[2], entry[1], entry[0]];
@@ -849,6 +875,7 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
     // rule, and the reason the row cost cannot be `width * 3`.
     let row_bytes = match bit_count {
         DIB_BITCOUNT_1 => usize::try_from(width).ok()?.checked_add(7)? / 8,
+        DIB_BITCOUNT_8 => usize::try_from(width).ok()?,
         _ => usize::try_from(width).ok()?.checked_mul(3)?,
     };
     let stride = row_bytes.checked_add(3)? & !3usize;
@@ -876,6 +903,17 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
                 // One bit per pixel, most-significant bit leftmost --
                 // the DIB format's own packing order.
                 palette[usize::from((src_row[x / 8] >> (7 - (x % 8))) & 1)]
+            } else if bit_count == DIB_BITCOUNT_8 {
+                // One byte per pixel, each a color-table index. Checked
+                // against the table the header actually declares: an
+                // index past its end is a malformed DIB, and resolving
+                // it to a default color would paint a confidently wrong
+                // pixel rather than declining.
+                let idx = usize::from(src_row[x]);
+                if idx >= palette_entries {
+                    return None;
+                }
+                palette[idx]
             } else {
                 // BI_RGB 24bpp stores blue, green, red -- in that order.
                 [src_row[x * 3 + 2], src_row[x * 3 + 1], src_row[x * 3]]
@@ -1843,6 +1881,79 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 let mut pc = WmfCursor::new(params);
                 let rop = pc.u32_le()?;
                 if rop != ROP_SRCCOPY && rop != ROP_SRCAND && rop != ROP_SRCPAINT {
+                    return None;
+                }
+                let src_height = i32::from(pc.i16_le()?);
+                let src_width = i32::from(pc.i16_le()?);
+                let y_src = pc.i16_le()?;
+                let x_src = pc.i16_le()?;
+                let dest_height = i32::from(pc.i16_le()?);
+                let dest_width = i32::from(pc.i16_le()?);
+                let y_dest = i32::from(pc.i16_le()?);
+                let x_dest = i32::from(pc.i16_le()?);
+                let dib = read_dib(params.get(pc.pos..)?)?;
+                if (x_src, y_src) != (0, 0)
+                    || src_width <= 0
+                    || src_height <= 0
+                    || src_width as u32 != dib.width
+                    || src_height as u32 != dib.height
+                    || dest_width <= 0
+                    || dest_height <= 0
+                {
+                    return None;
+                }
+                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let rect = box_rect(
+                    &dc,
+                    canvas_w,
+                    canvas_h,
+                    x_dest,
+                    y_dest,
+                    x_dest + dest_width,
+                    y_dest + dest_height,
+                )?;
+                blit_dib_rop(pm, &dib, rect, rop)?;
+            }
+            0x0F43 => {
+                // META_STRETCHDIB -- MS-WMF 2.3.1.6. Field-for-field
+                // `META_DIBSTRETCHBLT` above with **one** extra WORD,
+                // `ColorUsage`, between the raster operation and the
+                // source height: RasterOperation (u32), ColorUsage (u16),
+                // SrcHeight, SrcWidth, YSrc, XSrc, DestHeight, DestWidth,
+                // YDest, XDest, then the DeviceIndependentBitmap. Verified
+                // field-by-field against the one real corpus record
+                // (`poi_tika-2605`'s Photoshop preview): read at this
+                // offset the DIB header lands exactly on a valid
+                // `BITMAPINFOHEADER` (40, 700x300, 1 plane, 8bpp, BI_RGB)
+                // whose declared 256-entry palette plus padded pixel data
+                // account for every remaining byte of the record; read one
+                // WORD either side it is garbage. That the source and
+                // destination rectangles independently equal the
+                // `META_SETWINDOWEXT` extent (700x300) is the second,
+                // independent confirmation.
+                //
+                // Everything after the field layout is deliberately
+                // delegated rather than duplicated: the same `read_dib`,
+                // the same whole-bitmap-at-the-origin source restriction,
+                // and the same `blit_dib_rop` (nearest-neighbor, no
+                // anti-aliasing) `META_DIBSTRETCHBLT` already uses. There
+                // is no second DIB blitter and no second sampling rule.
+                if !dc.has_window {
+                    return None;
+                }
+                let mut pc = WmfCursor::new(params);
+                let rop = pc.u32_le()?;
+                if rop != ROP_SRCCOPY && rop != ROP_SRCAND && rop != ROP_SRCPAINT {
+                    return None;
+                }
+                // `ColorUsage`: only `DIB_RGB_COLORS`(0), where the DIB's
+                // own color table holds literal RGB values.
+                // `DIB_PAL_COLORS`(1) makes each table entry an index into
+                // the playback device's *currently selected palette*, which
+                // this module does not implement (`META_CREATEPALETTE` and
+                // the whole palette family bail), so honoring it would mean
+                // reading palette indices as if they were colors.
+                if pc.u16_le()? != 0 {
                     return None;
                 }
                 let src_height = i32::from(pc.i16_le()?);
