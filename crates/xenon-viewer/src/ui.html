@@ -476,7 +476,6 @@
       <h2>Selected</h2>
       <div id="selHead" class="hint"></div>
 
-      <h2>Transform</h2>
       <div class="fieldGrid">
         <label for="fx">X</label><input id="fx" type="number" step="1">
         <label for="fy">Y</label><input id="fy" type="number" step="1">
@@ -491,6 +490,90 @@
         <button id="nDown" title="Move down one step">↓</button>
         <button id="nRight" title="Move right one step">→</button>
       </div>
+      <h2>Appearance</h2>
+      <div class="fieldGrid">
+        <label for="fillHex">Fill</label><input id="fillHex" type="text" placeholder="RRGGBB">
+        <label for="align">Align</label>
+        <select id="align">
+          <option value="">(inherit)</option>
+          <option value="left">Left</option>
+          <option value="center">Center</option>
+          <option value="right">Right</option>
+          <option value="justify">Justify</option>
+        </select>
+      </div>
+      <div class="btnRow">
+        <button id="applyFill">Apply fill</button>
+        <button id="clearFill">No fill</button>
+        <button id="applyAlign">Apply align</button>
+      </div>
+      <div class="hint">&ldquo;No fill&rdquo; writes an explicit <code>a:noFill</code>, which is not
+        the same as removing the fill &mdash; there is no op for returning a shape to inheriting
+        one. &ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute.</div>
+
+      <h2>Outline</h2>
+      <div class="fieldGrid">
+        <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
+        <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
+      </div>
+      <div class="btnRow">
+        <button id="applyLine">Apply outline</button>
+      </div>
+      <div class="hint">Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only &mdash; no dash,
+        cap or join, because the engine has no op for them.</div>
+
+      <h2>Text style</h2>
+      <div class="fieldGrid">
+        <label for="pIdx">Para</label><input id="pIdx" type="number" step="1" min="0" value="0">
+        <label for="rIdx">Run</label><input id="rIdx" type="number" step="1" min="0" value="0">
+        <label for="szPt">Size&nbsp;pt</label><input id="szPt" type="number" step="1" min="1">
+        <label for="txHex">Colour</label><input id="txHex" type="text" placeholder="RRGGBB">
+      </div>
+      <div class="btnRow">
+        <button id="styB"><b>B</b></button>
+        <button id="styI"><i>I</i></button>
+        <button id="styU"><u>U</u></button>
+        <button id="applyStyle" class="primary">Apply style</button>
+      </div>
+      <div class="hint">Style, alignment and links act on the paragraph and run named above.
+        B/I/U toggle against that run&rsquo;s current state, read from the engine.</div>
+
+      <h2>Text structure</h2>
+      <div class="fieldGrid">
+        <label for="newText">Text</label><input id="newText" type="text" value="new text">
+        <label for="linkUrl">Link</label><input id="linkUrl" type="text" placeholder="a URL to link to">
+      </div>
+      <div class="btnRow">
+        <button id="insPara">+ Paragraph</button>
+        <button id="delPara" class="danger">&minus; Paragraph</button>
+        <button id="insRun">+ Run</button>
+        <button id="delRun" class="danger">&minus; Run</button>
+      </div>
+      <div class="btnRow">
+        <button id="setLink">Set link</button>
+        <button id="clearLink">Remove link</button>
+      </div>
+      <div class="hint">Insert places the new paragraph or run <em>at</em> the index above;
+        an index equal to the current count appends. Removing a link from a run that has none
+        is refused rather than reported as a no-op.</div>
+      <div class="hint warn">A newly inserted run carries no <code>a:rPr</code>, and the engine&rsquo;s
+        <code>set_run_style</code> / <code>set_run_hyperlink</code> both require one &mdash; so a run
+        you just inserted can have its <em>text</em> edited but not its style or link, and the
+        refusal says exactly that. Style an existing run instead, or edit the inserted run&rsquo;s
+        text and style a sibling.</div>
+
+      <h2>Arrange</h2>
+      <div class="btnRow">
+        <button id="zBack">Send to back</button>
+        <button id="zBackward">Backward</button>
+        <button id="zForward">Forward</button>
+        <button id="zFront">Bring to front</button>
+        <button id="dupBtn">Duplicate</button>
+      </div>
+      <div class="hint">Order is within the shape&rsquo;s own parent: a shape inside a group moves
+        among that group&rsquo;s children, not to the front of the slide.</div>
+
+      <h2>Transform</h2>
       <div class="btnRow">
         <button id="flipH">Flip H</button>
         <button id="flipV">Flip V</button>
@@ -598,7 +681,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text and transforms, insert and delete shapes (the engine’s five ops) · save a copy — still no report export, no before/after compare, and no style or reorder editing</span>
+  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, alignment, links and z-order · insert and delete paragraphs and runs · insert, duplicate and delete shapes (the engine’s sixteen ops) · save a copy — still no report export, no before/after compare, no slide add/remove, and no grouping, bullets or slide background</span>
 </footer>
 
 <script>
@@ -1753,6 +1836,8 @@ async function selectShape(id, quiet) {
   if (!selectedShape.has_text) {
     $("textWrap").hidden = true;
     selectedText = null;
+    // Still seed: fill and z-order apply to a shape with no text at all.
+    seedStyleFields();
     return;
   }
   try {
@@ -1763,6 +1848,7 @@ async function selectShape(id, quiet) {
     selectedText = JSON.parse(body);
     $("textWrap").hidden = false;
     setRunEditors(selectedText, "");
+    seedStyleFields();
   } catch (e) {
     if (selectedId === id) { $("textWrap").hidden = false; setRunEditors(null, String(e)); }
   }
@@ -2001,6 +2087,198 @@ function seedInsertDefaults() {
   $("nh").value = h;
 }
 
+// ---------------------------------------------------------------------------
+// Style, appearance, arrange. Every one of these is a single frozen-grammar
+// transaction; none composes an op the engine does not have.
+// ---------------------------------------------------------------------------
+
+/// The engine's own reported props for the CHOSEN paragraph/run, or null
+/// when that coordinate does not exist. Read rather than remembered:
+/// B/I/U are toggles, and toggling against a stale local guess is how a UI
+/// ends up fighting the document.
+function firstRunProps() {
+  if (!selectedText) return null;
+  const p = (selectedText.paragraphs || [])[pIdx()];
+  const r = p && (p.runs || [])[rIdx()];
+  return r ? r.props || {} : null;
+}
+
+function normHex(id) {
+  const raw = $(id).value.trim().replace(/^#/, "");
+  return /^[0-9a-fA-F]{6}$/.test(raw) ? raw : null;
+}
+
+/// The paragraph and run the text ops act on. Read from the boxes every
+/// time rather than remembered, so what the user last typed is what the
+/// next op uses.
+function pIdx() { return Math.max(0, Math.round(numOrNull("pIdx") ?? 0)); }
+function rIdx() { return Math.max(0, Math.round(numOrNull("rIdx") ?? 0)); }
+function runTarget() { return `${selectedId}:p${pIdx()}:r${rIdx()}`; }
+function paraTarget() { return `${selectedId}:p${pIdx()}`; }
+
+async function applyLine() {
+  if (!selectedId) return;
+  const op = { target: selectedId };
+  const hex = normHex("lnHex");
+  if (hex) op.color_rgb = hex;
+  else if ($("lnHex").value.trim() !== "") {
+    logEdit("outline colour must be six hex digits (RRGGBB)", "bad");
+    return;
+  }
+  const w = numOrNull("lnW");
+  if (w !== null) op.width_emu = Math.round(w);
+  if (Object.keys(op).length === 1) {
+    logEdit("set_shape_line: nothing to change", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_line: op }] }, "set_shape_line");
+}
+
+async function insertParagraph() {
+  if (!selectedId) return;
+  await postEdit(
+    { ops: [{ insert_paragraph: { target: selectedId, at: pIdx(), text: $("newText").value } }] },
+    "insert_paragraph"
+  );
+}
+
+async function deleteParagraph() {
+  if (!selectedId) return;
+  await postEdit({ ops: [{ delete_paragraph: { target: paraTarget() } }] }, "delete_paragraph");
+}
+
+async function insertRun() {
+  if (!selectedId) return;
+  await postEdit(
+    { ops: [{ insert_run: { target: paraTarget(), at: rIdx(), text: $("newText").value } }] },
+    "insert_run"
+  );
+}
+
+async function deleteRun() {
+  if (!selectedId) return;
+  await postEdit({ ops: [{ delete_run: { target: runTarget() } }] }, "delete_run");
+}
+
+async function setLink(clear) {
+  if (!selectedId) return;
+  // null removes; an empty string is a rejected VALUE, not a removal, so
+  // the page must not send one by accident.
+  const raw = $("linkUrl").value.trim();
+  if (!clear && raw === "") {
+    logEdit("set_run_hyperlink: type a URL, or use Remove link", "bad");
+    return;
+  }
+  await postEdit(
+    { ops: [{ set_run_hyperlink: { target: runTarget(), url: clear ? null : raw } }] },
+    "set_run_hyperlink"
+  );
+}
+
+async function applyRunStyle(overrides) {
+  if (!selectedId) return;
+  const props = firstRunProps();
+  if (!props) {
+    logEdit("set_run_style: the engine reported no run 0 for this shape", "bad");
+    return;
+  }
+  const op = { target: runTarget() };
+  Object.assign(op, overrides || {});
+  if (!overrides) {
+    const sz = numOrNull("szPt");
+    if (sz !== null) op.size_centipt = Math.round(sz * 100);
+    const hex = normHex("txHex");
+    if (hex) op.color_rgb = hex;
+    else if ($("txHex").value.trim() !== "") {
+      logEdit("colour must be six hex digits (RRGGBB)", "bad");
+      return;
+    }
+  }
+  if (Object.keys(op).length === 1) {
+    logEdit("set_run_style: nothing to change", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_run_style: op }] }, "set_run_style");
+}
+
+async function toggleRunStyle(field) {
+  const props = firstRunProps();
+  if (!props) {
+    logEdit("set_run_style: the engine reported no run 0 for this shape", "bad");
+    return;
+  }
+  // `u` is reported as a keyword ("none", "sng", ...) but written as a
+  // boolean -- the engine's own asymmetry, surfaced rather than hidden.
+  const current = field === "underline" ? props.u !== "none" : !!props[field === "bold" ? "b" : "i"];
+  await applyRunStyle({ [field]: !current });
+}
+
+async function applyFill(kind) {
+  if (!selectedId) return;
+  let fill;
+  if (kind === "none") {
+    fill = "none";
+  } else {
+    const hex = normHex("fillHex");
+    if (!hex) { logEdit("fill colour must be six hex digits (RRGGBB)", "bad"); return; }
+    fill = { solid: hex };
+  }
+  await postEdit({ ops: [{ set_shape_fill: { target: selectedId, fill } }] }, "set_shape_fill");
+}
+
+async function applyAlign() {
+  if (!selectedId) return;
+  const value = $("align").value;
+  // The empty option is JSON null, which CLEARS the attribute -- a real
+  // request, distinct from not sending the field at all.
+  const align = value === "" ? null : value;
+  await postEdit(
+    { ops: [{ set_paragraph_align: { target: paraTarget(), align } }] },
+    "set_paragraph_align"
+  );
+}
+
+async function moveZ(direction) {
+  if (!selectedId) return;
+  await postEdit(
+    { ops: [{ reorder_shape_z: { target: selectedId, direction } }] },
+    "reorder_shape_z"
+  );
+}
+
+async function duplicateSelected() {
+  if (!selectedId) return;
+  const result = await postEdit(
+    { ops: [{ duplicate_shape: { target: selectedId } }] },
+    "duplicate_shape"
+  );
+  if (result && Array.isArray(result.applied)) {
+    const created = result.applied.map((a) => a.created).find(Boolean);
+    // Select the copy, not the original: it is what the user just made and
+    // almost certainly what they want to move next.
+    if (created) await selectShape(created);
+  }
+}
+
+/// Seed the appearance/style boxes from the engine's own reported values
+/// for the selection, so the panel shows what IS rather than a blank.
+function seedStyleFields() {
+  const props = firstRunProps();
+  $("szPt").value = props && props.sz_centipt ? (props.sz_centipt / 100) : "";
+  $("txHex").value =
+    props && props.color && props.color.srgb ? props.color.srgb : "";
+  const fill = selectedShape && selectedShape.fill && selectedShape.fill.resolved;
+  $("fillHex").value = fill && fill.srgb ? fill.srgb : "";
+  // The model view reports no resolved line colour, so the outline boxes
+  // are left as the user set them rather than cleared to a guess.
+  const para = selectedText && (selectedText.paragraphs || [])[pIdx()];
+  const align = para && para.props && para.props.align;
+  // The model view reports ECMA's own short names; the picker uses the
+  // grammar's long ones, so the two are mapped rather than assumed equal.
+  const fromEcma = { l: "left", ctr: "center", r: "right", just: "justify" };
+  $("align").value = fromEcma[align] || "";
+}
+
 async function resetAll() {
   await postEdit({ ops: [{ reset_all: {} }] }, "reset_all");
   dirty = false;
@@ -2186,6 +2464,29 @@ $("rotCw").addEventListener("click", () => spin(15));
 $("flipH").addEventListener("click", () => flip("h"));
 $("flipV").addEventListener("click", () => flip("v"));
 $("addShapeBtn").addEventListener("click", addShape);
+$("applyStyle").addEventListener("click", () => applyRunStyle(null));
+$("styB").addEventListener("click", () => toggleRunStyle("bold"));
+$("styI").addEventListener("click", () => toggleRunStyle("italic"));
+$("styU").addEventListener("click", () => toggleRunStyle("underline"));
+$("applyFill").addEventListener("click", () => applyFill("solid"));
+$("clearFill").addEventListener("click", () => applyFill("none"));
+$("applyAlign").addEventListener("click", applyAlign);
+$("zBack").addEventListener("click", () => moveZ("back"));
+$("zBackward").addEventListener("click", () => moveZ("backward"));
+$("zForward").addEventListener("click", () => moveZ("forward"));
+$("zFront").addEventListener("click", () => moveZ("front"));
+$("dupBtn").addEventListener("click", duplicateSelected);
+$("applyLine").addEventListener("click", applyLine);
+$("insPara").addEventListener("click", insertParagraph);
+$("delPara").addEventListener("click", deleteParagraph);
+$("insRun").addEventListener("click", insertRun);
+$("delRun").addEventListener("click", deleteRun);
+$("setLink").addEventListener("click", () => setLink(false));
+$("clearLink").addEventListener("click", () => setLink(true));
+// Changing the coordinate re-reads what the engine says about it, so the
+// style boxes and B/I/U always describe the run actually addressed.
+$("pIdx").addEventListener("change", seedStyleFields);
+$("rIdx").addEventListener("change", seedStyleFields);
 $("deleteShapeBtn").addEventListener("click", deleteSelected);
 $("resetBtn").addEventListener("click", resetAll);
 $("saveBtn").addEventListener("click", openSave);

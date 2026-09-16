@@ -1950,7 +1950,13 @@ pub struct RunStyleEdit {
 
 impl RunStyleEdit {
     /// True when every field is `None` — no actual change requested.
-    fn is_empty(&self) -> bool {
+    ///
+    /// Public for the same reason [`ShapeTransformEdit::is_empty`] is: the
+    /// transaction grammar one crate up refuses an all-absent edit before
+    /// dispatching it, so that a caller learns "you named nothing to
+    /// change" as a pre-validation error rather than as a mid-apply one.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.color_rgb.is_none()
             && self.bold.is_none()
             && self.italic.is_none()
@@ -2000,6 +2006,45 @@ pub fn set_run_style_and_reserialize(
     run_index: u32,
     edit: RunStyleEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_run_style_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        run_index,
+        edit,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_run_style_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it touched — see
+/// this module's "ChangeSet recording (IO-REQ-22)" section for the full
+/// scope statement.
+///
+/// **One touch per APPLIED field**, in [`RunStyleEdit`]'s own field order
+/// (`color`, `bold`, `italic`, `underline`, `size`). Fields left `None`
+/// produce no record at all, so the log never claims a field was written
+/// that was not — the same discipline
+/// [`set_shape_transform_and_reserialize_recording`] already established,
+/// for the same audit-trail reason.
+///
+/// No structural record: this op rewrites one existing member and copies
+/// every other through verbatim.
+///
+/// # Errors
+/// Identical to [`set_run_style_and_reserialize`]'s own — this is that
+/// function's body. In particular `edit.is_empty()` is still
+/// [`EditError::NoStyleChangeRequested`], so "no fields applied, therefore
+/// an empty `ChangeSet`" is unreachable rather than silently successful.
+pub fn set_run_style_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    edit: RunStyleEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if edit.is_empty() {
         return Err(EditError::NoStyleChangeRequested {
             shape_id,
@@ -2082,13 +2127,44 @@ pub fn set_run_style_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    // Built from the caller's `edit` -- which, unlike the transform op's
+    // per-field `XfrmChildEdit`, IS the record of what was applied here:
+    // every `Some` field above was written unconditionally, and every
+    // `None` was skipped, with no intermediate "requested but not
+    // applicable" state for the two to diverge through.
+    let mut changeset = ChangeSet::new();
+    let path = |leaf: &str| {
+        Some(run_style_node_path(
+            shape_id,
+            paragraph_index,
+            run_index,
+            leaf,
+        ))
+    };
+    if edit.color_rgb.is_some() {
+        changeset.record_touch(part_name, path("/solidFill"))?;
+    }
+    if edit.bold.is_some() {
+        changeset.record_touch(part_name, path("@b"))?;
+    }
+    if edit.italic.is_some() {
+        changeset.record_touch(part_name, path("@i"))?;
+    }
+    if edit.underline.is_some() {
+        changeset.record_touch(part_name, path("@u"))?;
+    }
+    if edit.size_centipt.is_some() {
+        changeset.record_touch(part_name, path("@sz"))?;
+    }
+    Ok((final_bytes, changeset))
 }
 
 /// Reassemble a whole `.pptx` ZIP with exactly one part's bytes replaced —
@@ -2182,9 +2258,9 @@ pub fn set_run_color_and_reserialize(
 //     number, `p:sldId@id`, and `r:id` are none of them knowable from the
 //     call's arguments — it takes only `pptx_bytes`).
 //
-// Two more joined them when DM-REQ-17's op set grew past its original
-// three (see `xenon_core::transaction::OP_SET_VERSION` for that growth and
-// the rule it follows):
+// Thirteen more joined them as DM-REQ-17's op set grew past its original three
+// (see `xenon_core::transaction::OP_SET_VERSION` for that growth and the
+// rule it follows):
 //
 //   * [`add_shape_and_reserialize_recording`] — one content touch naming
 //     the newly minted `ObjectId`, which is also the value the call
@@ -2192,21 +2268,52 @@ pub fn set_run_color_and_reserialize(
 //     went on to target.
 //   * [`delete_shape_and_reserialize_recording`] — one content touch
 //     naming the shape that is no longer there.
+//   * [`set_run_style_and_reserialize_recording`] — one touch PER APPLIED
+//     FIELD, run-level node paths, so a bolding is distinguishable from a
+//     recolouring in an audit trail (the same reasoning
+//     `set_shape_transform`'s five-field split already follows).
+//   * [`set_paragraph_alignment_and_reserialize_recording`] — one touch on
+//     `a:pPr@algn`, recorded in BOTH directions: removing the attribute to
+//     restore inheritance is a real change, not an absence of one.
+//   * [`set_shape_fill_and_reserialize_recording`] — one touch on the
+//     `p:spPr` fill slot, for a solid fill and for an explicit `a:noFill`
+//     alike.
+//   * [`reorder_shape_z_order_and_reserialize_recording`] — one touch
+//     naming the shape and the direction requested. Deliberately recorded
+//     even when the move is a documented no-op; that function's own doc
+//     comment explains why over-declaring is the safe side here.
+//   * [`duplicate_shape_and_reserialize_recording`] — one content touch
+//     naming the created id, PLUS (when the copy needed its own image
+//     relationship) a second content touch on the `.rels` part and a
+//     `RelAdded` structural record. The only reachable op whose log shape
+//     depends on what it was pointed at, which is what makes it evidence.
 //
-// Neither of those two records a `StructureChange`: both rewrite one
-// existing part and add or remove no package member, so the package-level
-// vocabulary would be an overclaim (each function's own doc comment
-// carries the full reasoning).
+//   * [`set_shape_line_and_reserialize_recording`] — one touch per applied
+//     field (colour, width), the same split the run-style op makes.
+//   * [`insert_paragraph_and_reserialize_recording`] /
+//     [`delete_paragraph_and_reserialize_recording`] /
+//     [`insert_run_and_reserialize_recording`] /
+//     [`delete_run_and_reserialize_recording`] — one touch each, naming the
+//     index acted at and marking it `+` or `-`.
+//   * [`set_run_hyperlink_and_reserialize_recording`] — the richest log in
+//     this module, and the ONLY producer of `RelRemoved` anywhere: setting,
+//     replacing and clearing a link each declare a different combination of
+//     touches and structural records (that function's own doc comment has
+//     the four-case table).
 //
-// Every OTHER entry point in this module (the run-style/color, paragraph
-// insert/delete/alignment/bullet, z-order, background, group/ungroup, run
-// insert/delete, shape duplicate/fill/line/shadow, title-placeholder, and
-// hyperlink paths) does NOT record: calling them still returns correct
-// bytes and no `ChangeSet` at all. That is a stated scope limit, not an
-// oversight — a caller must not read "no records" as "nothing changed" for
-// those paths. `Engine`'s own mutation surface (`xenon_core::engine`)
-// therefore exposes only the recording primitives, so nothing reachable
-// through it can produce undeclared bytes.
+// Of these, `duplicate_shape` and `set_run_hyperlink` are the two that can
+// record a `StructureChange`: every other rewrites one existing part and
+// adds or removes no package member, so the package-level vocabulary would
+// be an overclaim (each function's own doc comment carries the reasoning).
+//
+// Every OTHER entry point in this module (the run-color convenience
+// wrapper, paragraph bullet, background, group/ungroup, shape shadow, and
+// title-placeholder paths) does NOT record: calling them still returns correct bytes and no
+// `ChangeSet` at all. That is a stated scope limit, not an oversight — a
+// caller must not read "no records" as "nothing changed" for those paths.
+// `Engine`'s own mutation surface (`xenon_core::engine`) therefore exposes
+// only the recording primitives, so nothing reachable through it can
+// produce undeclared bytes.
 //
 // **Shape of the split.** Each recording primitive holds the real
 // implementation and returns `(bytes, ChangeSet)`; the long-standing
@@ -3105,6 +3212,75 @@ fn shape_lifecycle_node_path(prefix: &str, shape_id: ObjectId, verb: &str) -> St
     format!("{prefix}shape({}){verb}", shape_id.to_hex())
 }
 
+/// The `node_path` for one run-style field's touch. `leaf` is the
+/// `a:rPr`-relative tail (`@b`, `@i`, `@u`, `@sz`, `/solidFill`), so an
+/// attribute touch reads `.../rPr@b` and a child-element touch reads
+/// `.../rPr/solidFill`.
+///
+/// **One touch per APPLIED field**, matching
+/// [`set_shape_transform_and_reserialize_recording`]'s own precedent
+/// exactly and for the same reason: a caller that bolded a run and a
+/// caller that recoloured it both rewrote one part, and a single
+/// whole-part touch could not tell those two apart in an audit trail.
+/// `crate::loss::EditOpKind` already splits the same fields for the
+/// identical reason.
+fn run_style_node_path(shape_id: ObjectId, paragraph: u32, run: u32, leaf: &str) -> String {
+    format!(
+        "shape({})/txBody/p[{paragraph}]/r[{run}]/rPr{leaf}",
+        shape_id.to_hex()
+    )
+}
+
+/// The `node_path` for a paragraph-property touch — `a:pPr@algn`, or the
+/// same path when the attribute is being REMOVED (an `align` of `None`,
+/// which restores inheritance rather than writing a value).
+fn paragraph_props_node_path(shape_id: ObjectId, paragraph: u32, leaf: &str) -> String {
+    format!(
+        "shape({})/txBody/p[{paragraph}]/pPr{leaf}",
+        shape_id.to_hex()
+    )
+}
+
+/// The `node_path` for a `p:spPr`-level shape-appearance touch (`/fill`).
+fn shape_pr_node_path(shape_id: ObjectId, leaf: &str) -> String {
+    format!("shape({})/spPr{leaf}", shape_id.to_hex())
+}
+
+/// The `node_path` for a z-order move: the shape's position among its own
+/// parent's children changed, so the record names the shape and the
+/// direction it was asked to move.
+///
+/// **The direction, not the resulting index.** `ZOrderMove::Forward` on a
+/// shape already last is a documented no-op, and reporting a computed
+/// index would mean either recomputing the tree walk here or reporting a
+/// position that may not have changed. The request is what this op is;
+/// the resulting order is readable from the document itself.
+fn z_order_node_path(shape_id: ObjectId, direction: ZOrderMove) -> String {
+    let word = match direction {
+        ZOrderMove::Forward => "forward",
+        ZOrderMove::Backward => "backward",
+        ZOrderMove::ToFront => "front",
+        ZOrderMove::ToBack => "back",
+    };
+    format!("shape({})@z:{word}", shape_id.to_hex())
+}
+
+/// The `node_path` for a paragraph-lifecycle touch inside one shape's
+/// text body. `verb` is `"+"` for an insertion and `"-"` for a removal,
+/// matching [`shape_lifecycle_node_path`]'s own convention so one reader
+/// learns one vocabulary.
+fn paragraph_lifecycle_node_path(shape_id: ObjectId, index: u32, verb: &str) -> String {
+    format!("shape({})/txBody/p[{index}]{verb}", shape_id.to_hex())
+}
+
+/// The `node_path` for a run-lifecycle touch inside one paragraph.
+fn run_lifecycle_node_path(shape_id: ObjectId, paragraph: u32, run: u32, verb: &str) -> String {
+    format!(
+        "shape({})/txBody/p[{paragraph}]/r[{run}]{verb}",
+        shape_id.to_hex()
+    )
+}
+
 fn added_shape_node_path(shape_id: ObjectId) -> String {
     shape_lifecycle_node_path("spTree/", shape_id, "+")
 }
@@ -3173,6 +3349,32 @@ pub fn insert_paragraph_and_reserialize(
     at_index: u32,
     text: String,
 ) -> Result<Vec<u8>, EditError> {
+    insert_paragraph_and_reserialize_recording(pptx_bytes, part_name, shape_id, at_index, text)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`insert_paragraph_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// **The path names the index the paragraph was inserted AT**, which is
+/// its index in the resulting document — `0..=len` splice semantics mean
+/// an insert at `len` appends. Every later sibling's index shifted by one
+/// as a consequence; the log does not enumerate those, because they were
+/// not edited, only renumbered, and listing them would drown the one real
+/// change in noise.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`insert_paragraph_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn insert_paragraph_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    at_index: u32,
+    text: String,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if contains_illegal_xml_char(&text) {
         return Err(EditError::InvalidParagraphText { shape_id, at_index });
     }
@@ -3224,13 +3426,20 @@ pub fn insert_paragraph_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(paragraph_lifecycle_node_path(shape_id, at_index, "+")),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 /// **Paragraph-lifecycle DELETE primitive** — see this module's own doc
@@ -3273,6 +3482,27 @@ pub fn delete_paragraph_and_reserialize(
     shape_id: ObjectId,
     paragraph_index: u32,
 ) -> Result<Vec<u8>, EditError> {
+    delete_paragraph_and_reserialize_recording(pptx_bytes, part_name, shape_id, paragraph_index)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`delete_paragraph_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it removed.
+///
+/// The path names the index the paragraph occupied **before** the delete —
+/// the only index at which it ever existed, and the one the caller named.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`delete_paragraph_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn delete_paragraph_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -3321,13 +3551,20 @@ pub fn delete_paragraph_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(paragraph_lifecycle_node_path(shape_id, paragraph_index, "-")),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // ---------------------------------------------------------- z-order edit path
@@ -3509,6 +3746,38 @@ pub fn reorder_shape_z_order_and_reserialize(
     shape_id: ObjectId,
     direction: ZOrderMove,
 ) -> Result<Vec<u8>, EditError> {
+    reorder_shape_z_order_and_reserialize_recording(pptx_bytes, part_name, shape_id, direction)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`reorder_shape_z_order_and_reserialize`]'s own implementation,
+/// additionally returning the IO-REQ-22 [`ChangeSet`] declaring what it
+/// touched.
+///
+/// **A touch is recorded even when the move is a documented no-op**, and
+/// that is a deliberate over-declaration rather than an oversight.
+/// [`ZOrderMove::Forward`] against a shape already last in its parent's
+/// children succeeds and changes nothing; this still declares the part
+/// touched. The alternative — re-walking the tree here to decide whether
+/// the position actually moved — would duplicate the emit path's own
+/// decision and could disagree with it. Over-declaring is safe for the
+/// IO-A4 loss gate in a way under-declaring is not:
+/// `xenon_opc::package_loss` uses touches to *explain* a changed part, so
+/// a touch on an unchanged part explains nothing and costs nothing, while
+/// a missing touch on a changed one is an `E_SERIALIZE`.
+///
+/// No structural record: the shape moves within one part's own shape tree;
+/// no package member is added, removed or renamed.
+///
+/// # Errors
+/// Identical to [`reorder_shape_z_order_and_reserialize`]'s own — this is
+/// that function's body.
+pub fn reorder_shape_z_order_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    direction: ZOrderMove,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -3542,13 +3811,17 @@ pub fn reorder_shape_z_order_and_reserialize(
             }
         })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(z_order_node_path(shape_id, direction)))?;
+    Ok((final_bytes, changeset))
 }
 
 // -------------------------------------------------------- background edit path
@@ -4398,6 +4671,38 @@ pub fn insert_run_and_reserialize(
     at_run_index: u32,
     text: String,
 ) -> Result<Vec<u8>, EditError> {
+    insert_run_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        at_run_index,
+        text,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`insert_run_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// Same index convention as
+/// [`insert_paragraph_and_reserialize_recording`]: the path names the
+/// index the run was inserted at, and later siblings' renumbering is not
+/// enumerated.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`insert_run_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn insert_run_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    at_run_index: u32,
+    text: String,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if contains_illegal_xml_char(&text) {
         return Err(EditError::InvalidRunText {
             shape_id,
@@ -4452,13 +4757,25 @@ pub fn insert_run_and_reserialize(
         }
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(run_lifecycle_node_path(
+            shape_id,
+            paragraph_index,
+            at_run_index,
+            "+",
+        )),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 /// **Sibling-removal counterpart of [`set_run_text_and_reserialize`]** --
@@ -4505,6 +4822,31 @@ pub fn delete_run_and_reserialize(
     paragraph_index: u32,
     run_index: u32,
 ) -> Result<Vec<u8>, EditError> {
+    delete_run_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        run_index,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`delete_run_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it removed.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`delete_run_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn delete_run_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -4540,13 +4882,25 @@ pub fn delete_run_and_reserialize(
         }
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(run_lifecycle_node_path(
+            shape_id,
+            paragraph_index,
+            run_index,
+            "-",
+        )),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // -------------------------------------------------------- delete-shape path
@@ -4868,6 +5222,47 @@ pub fn duplicate_shape_and_reserialize(
     part_name: &str,
     shape_id: ObjectId,
 ) -> Result<(Vec<u8>, ObjectId), EditError> {
+    duplicate_shape_and_reserialize_recording(pptx_bytes, part_name, shape_id)
+        .map(|(bytes, new_id, _changeset)| (bytes, new_id))
+}
+
+/// [`duplicate_shape_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// **The only op in `Engine`'s reachable set whose declaration is not
+/// always one content touch**, and the reason is worth stating before the
+/// code: duplicating a `p:pic` that carries an `r:embed` must give the
+/// copy its own relationship, so this primitive rewrites the slide's
+/// `.rels` part too and mints a fresh `r:id` in it. That is a *structural*
+/// change in `ChangeSet`'s own vocabulary — a relationship was added — and
+/// it is recorded as one ([`ChangeSet::record_rel_added`]) alongside a
+/// content touch on the `.rels` member itself.
+///
+/// Both records matter for different reasons. The content touch is what
+/// `xenon_opc::package_loss` needs to explain the `.rels` member's changed
+/// bytes; without it, `xenon_core::container_loss::verify_no_silent_loss`
+/// would see a modified part no record covers and refuse the whole
+/// serialize with `E_SERIALIZE`. The `RelAdded` record is what an audit
+/// reader needs to see *what* changed in it. Recording only the first
+/// would pass the gate while telling a supervisor nothing; recording only
+/// the second would tell the supervisor everything and fail the gate.
+///
+/// A duplicate that adds no relationship (every `p:sp`/`p:cxnSp`/
+/// `p:graphicFrame`, and a `p:pic` with no `r:embed`) declares exactly the
+/// one content touch its siblings do. **The shape of the log therefore
+/// depends on what was duplicated**, which is precisely the property that
+/// makes it evidence rather than decoration.
+///
+/// # Errors
+/// Identical to [`duplicate_shape_and_reserialize`]'s own — this is that
+/// function's body — plus [`EditError::ChangeSet`] on an
+/// [`xenon_opc::changeset::MAX_CHANGESET_RECORDS`] breach, which at most
+/// three records against a fresh log cannot reach.
+pub fn duplicate_shape_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -4921,6 +5316,10 @@ pub fn duplicate_shape_and_reserialize(
     // part at all, so this stays `None` on that path unconditionally.
     let rels_name = rels_part_name(part_name);
     let mut new_rels_bytes: Option<Vec<u8>> = None;
+    // Hoisted to sit beside its twin: `new_rels_bytes` and `fresh_rid` are
+    // set together or not at all, and the ChangeSet built at the end of
+    // this function needs the id to declare the relationship it minted.
+    let mut fresh_rid: Option<String> = None;
 
     let new_shape_bytes = match target {
         DupTarget::SpOrCxn(shape) => {
@@ -4937,7 +5336,6 @@ pub fn duplicate_shape_and_reserialize(
             // the part's own (possibly nonexistent) .rels file, is left
             // exactly as authored (this function's own doc comment states
             // why: nothing real to clone from, so nothing is fabricated).
-            let mut fresh_rid: Option<String> = None;
             if let Some(old_rid) = &picture.image_rel {
                 let existing_rels_bytes: Option<Vec<u8>> = inventory
                     .members
@@ -5006,7 +5404,23 @@ pub fn duplicate_shape_and_reserialize(
         )?,
     };
 
-    Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(added_shape_node_path(
+        ObjectId::derive_shape(part_name, minted_id),
+    )))?;
+    // The rels half, recorded only when a relationship was really minted --
+    // `fresh_rid` is `Some` exactly when `new_rels_bytes` was written, so
+    // the two cannot disagree about whether the `.rels` part changed.
+    if let Some(rid) = fresh_rid.as_deref() {
+        changeset.record_touch(rels_name.as_str(), Some(format!("Relationship@Id={rid}")))?;
+        changeset.record_rel_added(rels_name.as_str(), rid)?;
+    }
+
+    Ok((
+        final_bytes,
+        ObjectId::derive_shape(part_name, minted_id),
+        changeset,
+    ))
 }
 
 // ------------------------------------------------------- shape-fill edit path
@@ -5137,6 +5551,31 @@ pub fn set_shape_fill_and_reserialize(
     shape_id: ObjectId,
     fill: ShapeFillEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_shape_fill_and_reserialize_recording(pptx_bytes, part_name, shape_id, fill)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_shape_fill_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it touched.
+///
+/// **One touch on the shape's `p:spPr` fill slot, for either variant.**
+/// [`ShapeFillEdit::None`] writes an explicit `<a:noFill/>` rather than
+/// removing the fill child, so both variants write to the same slot and
+/// both are equally a change — the distinction that type's own doc comment
+/// draws between "paint nothing" and "say nothing" is exactly why the
+/// `None` case must record too.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`set_shape_fill_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn set_shape_fill_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    fill: ShapeFillEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let write = match &fill {
         ShapeFillEdit::Solid { rgb_hex } => match parse_rgb_hex(rgb_hex) {
             Some(normalized) => FillWrite::Solid(rgb_hex_bytes(&normalized)),
@@ -5208,13 +5647,17 @@ pub fn set_shape_fill_and_reserialize(
             ),
         })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/fill")))?;
+    Ok((final_bytes, changeset))
 }
 
 // ------------------------------------------------------- shape-line edit path
@@ -5321,6 +5764,29 @@ pub fn set_shape_line_and_reserialize(
     shape_id: ObjectId,
     line: ShapeLineEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_shape_line_and_reserialize_recording(pptx_bytes, part_name, shape_id, line)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_shape_line_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it touched.
+///
+/// **One touch per applied field** — colour and width are independent, the
+/// same split [`set_run_style_and_reserialize_recording`] makes across its
+/// five. A caller that only changed the width and a caller that only
+/// changed the colour both rewrote one part.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`set_shape_line_and_reserialize`]'s own — this is that
+/// function's body, `NoLineChangeRequested` included.
+pub fn set_shape_line_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    line: ShapeLineEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if line.is_empty() {
         return Err(EditError::NoLineChangeRequested { shape_id });
     }
@@ -5415,13 +5881,22 @@ pub fn set_shape_line_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    if line.rgb_hex.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/solidFill")))?;
+    }
+    if line.width_emu.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln@w")))?;
+    }
+    Ok((final_bytes, changeset))
 }
 
 // -------------------------------------------------- paragraph-alignment path
@@ -5507,6 +5982,40 @@ pub fn set_paragraph_alignment_and_reserialize(
     paragraph_index: u32,
     align: Option<AlignKind>,
 ) -> Result<Vec<u8>, EditError> {
+    set_paragraph_alignment_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        align,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_paragraph_alignment_and_reserialize`]'s own implementation,
+/// additionally returning the IO-REQ-22 [`ChangeSet`] declaring what it
+/// touched.
+///
+/// **One touch, and `align: None` still produces it.** Passing `None`
+/// REMOVES `a:pPr@algn`, restoring inheritance from the layout/master
+/// chain — that is a real, deliberate change to the document, not an
+/// absence of one, and a log that stayed silent about it would make a
+/// deinherit indistinguishable from a no-op. The node path is the same in
+/// both directions because the same attribute slot is what changed.
+///
+/// No structural record: one existing member rewritten, every other copied
+/// through verbatim.
+///
+/// # Errors
+/// Identical to [`set_paragraph_alignment_and_reserialize`]'s own — this is
+/// that function's body.
+pub fn set_paragraph_alignment_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    align: Option<AlignKind>,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -5573,13 +6082,24 @@ pub fn set_paragraph_alignment_and_reserialize(
         ),
     })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(paragraph_props_node_path(
+            shape_id,
+            paragraph_index,
+            "@algn",
+        )),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // ---------------------------------------------------- shape-shadow edit path
@@ -7375,6 +7895,55 @@ pub fn set_run_hyperlink_and_reserialize(
     run_index: u32,
     url: Option<String>,
 ) -> Result<Vec<u8>, EditError> {
+    set_run_hyperlink_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        run_index,
+        url,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_run_hyperlink_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// **The richest log shape of any op `Engine` reaches**, and deliberately
+/// so: this is the only one that can both ADD and REMOVE a relationship,
+/// and which of the two (or both) happened depends on what the run already
+/// carried:
+///
+/// | request | prior link | records |
+/// |---|---|---|
+/// | set a URL | none | slide touch, rels touch, `RelAdded` |
+/// | set a URL | some | slide touch, rels touch, `RelRemoved` + `RelAdded` |
+/// | clear | some | slide touch, rels touch, `RelRemoved` |
+/// | clear | none | *refused* — `NoHyperlinkChangeRequested` |
+///
+/// The replace case records BOTH, because both really happened: the write
+/// path prunes the old relationship and appends a fresh one with a newly
+/// minted `r:id` rather than editing the target in place. A log that
+/// recorded only the addition would leave a supervisor unable to explain
+/// why an `r:id` they had seen before had vanished.
+///
+/// The `.rels` content touch is what `xenon_opc::package_loss` needs to
+/// explain that member's changed bytes; the structural records are what an
+/// audit reader needs to see what changed in it. Both, for the reason
+/// [`duplicate_shape_and_reserialize_recording`]'s own doc comment gives at
+/// length.
+///
+/// # Errors
+/// Identical to [`set_run_hyperlink_and_reserialize`]'s own — this is that
+/// function's body.
+pub fn set_run_hyperlink_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    url: Option<String>,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     if let Some(u) = &url {
         if u.is_empty() || contains_illegal_xml_char(u) {
             return Err(EditError::InvalidHyperlinkUrl {
@@ -7431,6 +8000,11 @@ pub fn set_run_hyperlink_and_reserialize(
 
     let hlink_edit: HlinkEdit;
     let new_rels_bytes: Option<Vec<u8>>;
+    // `minted_rid` is `Some` exactly when a relationship was appended, and
+    // `prior` already holds the one (if any) that was pruned -- so the two
+    // together describe the rels change completely, in all four cases the
+    // doc comment's table lists.
+    let mut minted_rid: Option<String> = None;
 
     match &url {
         None => {
@@ -7459,6 +8033,9 @@ pub fn set_run_hyperlink_and_reserialize(
             let mut mint_diags = Vec::new();
             let rows = rels::parse_rels_tree(&base_tree, part_name, &mut mint_diags);
             let fresh_rid = mint_fresh_relationship_id(&rows);
+            // Hoisted out of this arm so the ChangeSet built at the end of
+            // the function can declare the relationship that was minted.
+            minted_rid = Some(fresh_rid.clone());
 
             hlink_edit = match &prior {
                 Some((_, ordinal)) => HlinkEdit::Replaced { ordinal: *ordinal },
@@ -7502,5 +8079,28 @@ pub fn set_run_hyperlink_and_reserialize(
     if let Some(bytes) = &new_rels_bytes {
         edits.push((rels_name.as_str(), bytes.as_slice()));
     }
-    reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)
+    let final_bytes = reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(run_style_node_path(
+            shape_id,
+            paragraph_index,
+            run_index,
+            "/hlinkClick",
+        )),
+    )?;
+    if new_rels_bytes.is_some() {
+        changeset.record_touch(rels_name.as_str(), Some("Relationships".to_string()))?;
+    }
+    // Order matters for readability, not correctness: a removal then an
+    // addition reads as the replacement it is.
+    if let Some((old_rid, _)) = &prior {
+        changeset.record_rel_removed(rels_name.as_str(), old_rid.as_str())?;
+    }
+    if let Some(rid) = minted_rid.as_deref() {
+        changeset.record_rel_added(rels_name.as_str(), rid)?;
+    }
+    Ok((final_bytes, changeset))
 }

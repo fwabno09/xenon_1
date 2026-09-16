@@ -132,9 +132,17 @@ use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
 use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
     add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
-    delete_shape_and_reserialize_recording, set_run_text_and_reserialize_recording,
-    set_shape_transform_and_reserialize_recording, NewShapeSpec, ShapeTransformEdit,
+    delete_paragraph_and_reserialize_recording, delete_run_and_reserialize_recording,
+    delete_shape_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
+    insert_paragraph_and_reserialize_recording, insert_run_and_reserialize_recording,
+    reorder_shape_z_order_and_reserialize_recording,
+    set_paragraph_alignment_and_reserialize_recording,
+    set_run_hyperlink_and_reserialize_recording, set_run_style_and_reserialize_recording,
+    set_run_text_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
+    set_shape_line_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
+    NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit, ZOrderMove,
 };
+use xenon_model::tree::AlignKind;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
@@ -2452,6 +2460,351 @@ impl Engine {
         Ok(new_id)
     }
 
+    /// `set_run_style`: change one run's bold/italic/underline/size/colour
+    /// in place, then re-open the mutated package and record the edit.
+    ///
+    /// **Five fields, each independently optional**, and an
+    /// [`RunStyleEdit`] with none set is
+    /// `E_MUTATION_REJECTED` rather than a silent success — the write
+    /// primitive's own `NoStyleChangeRequested`, kept rather than softened
+    /// here for the reason that variant's doc comment gives.
+    ///
+    /// Underline is a plain on/off here, not
+    /// `xenon_model::tree::UnderlineKind`'s full 18-value vocabulary. That
+    /// narrowing is the write primitive's, restated rather than invented:
+    /// a caller wanting a double or dotted underline has no route to it
+    /// through this method or through the transaction grammar above it.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph or run ordinal past the end, `E_MUTATION_REJECTED`
+    /// for a font size outside `RunProps::SZ_CENTIPT_RANGE` and for an
+    /// empty edit.
+    pub fn set_run_style(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        run: u32,
+        edit: RunStyleEdit,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = set_run_style_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            run,
+            edit,
+        )
+        .map_err(|e| map_edit_error("set_run_style", &e))?;
+        self.adopt_mutation("set_run_style", bytes, unit)
+    }
+
+    /// `set_paragraph_align`: set or clear one paragraph's `a:pPr@algn`.
+    ///
+    /// **`None` is a real operation, not a no-op** — it REMOVES the
+    /// attribute, restoring whatever the layout/master chain specifies.
+    /// That is why the parameter is `Option<AlignKind>` rather than a
+    /// required value: "inherit" is a state a caller may legitimately want
+    /// to return to, and there is no `AlignKind` that spells it.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph ordinal past the end, `E_MUTATION_REJECTED` for a
+    /// shape with no text body.
+    pub fn set_paragraph_align(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        align: Option<AlignKind>,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = set_paragraph_alignment_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            align,
+        )
+        .map_err(|e| map_edit_error("set_paragraph_align", &e))?;
+        self.adopt_mutation("set_paragraph_align", bytes, unit)
+    }
+
+    /// `set_shape_fill`: write a solid RGB fill, or an explicit `a:noFill`,
+    /// into one shape's `p:spPr`.
+    ///
+    /// [`ShapeFillEdit::None`] writes `<a:noFill/>` rather than deleting
+    /// the fill child — "paint nothing here" is a different document from
+    /// "say nothing about fill here", and only the first is expressible.
+    /// A caller wanting to return a shape to pure inheritance has no op
+    /// for that, and this method does not pretend otherwise.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a malformed colour or for an existing fill
+    /// choice the write primitive declines to overwrite (a gradient or
+    /// picture fill — see its own doc comment for the list).
+    pub fn set_shape_fill(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        fill: ShapeFillEdit,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_fill_and_reserialize_recording(&self.current, part_name, shape_id, fill)
+                .map_err(|e| map_edit_error("set_shape_fill", &e))?;
+        self.adopt_mutation("set_shape_fill", bytes, unit)
+    }
+
+    /// `reorder_shape_z`: move one shape within its own parent's child
+    /// list — one step either way, or all the way to either end.
+    ///
+    /// **Within its own parent, not within the slide.** A shape nested in a
+    /// `p:grpSp` moves among that group's children; it cannot be promoted
+    /// out of the group by this op, and `ToFront` on such a shape puts it
+    /// on top of its siblings, not on top of the slide. Z-order in
+    /// PresentationML is document order within a parent, so this is the
+    /// only reading the format supports.
+    ///
+    /// A move that is already at the boundary succeeds and changes
+    /// nothing, which is the write primitive's documented behaviour rather
+    /// than an error this layer invents.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when the part or shape does not resolve.
+    pub fn reorder_shape_z(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        direction: ZOrderMove,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = reorder_shape_z_order_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            direction,
+        )
+        .map_err(|e| map_edit_error("reorder_shape_z", &e))?;
+        self.adopt_mutation("reorder_shape_z", bytes, unit)
+    }
+
+    /// `duplicate_shape`: copy one shape, append the copy as its parent's
+    /// new last child, and return the copy's own [`ObjectId`].
+    ///
+    /// Like [`Engine::add_shape`], this is a mutation whose caller cannot
+    /// name the thing it asked for until afterwards, so the identity comes
+    /// back out — and `apply_transaction` reports it in the op's `created`
+    /// field.
+    ///
+    /// **Duplicating a picture also mints a relationship.** The copy gets
+    /// its own `r:embed` pointing at the same image part, so the slide's
+    /// `.rels` member changes too and the ChangeSet declares a `RelAdded`.
+    /// No image bytes are copied: both pictures reference one part, which
+    /// is what PowerPoint itself does.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when the part or shape does not resolve;
+    /// `E_INTERNAL` on a detected disagreement between the primitive's
+    /// locate step and its clone step.
+    pub fn duplicate_shape(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+    ) -> Result<ObjectId, XnError> {
+        let (bytes, new_id, unit) =
+            duplicate_shape_and_reserialize_recording(&self.current, part_name, shape_id)
+                .map_err(|e| map_edit_error("duplicate_shape", &e))?;
+        self.adopt_mutation("duplicate_shape", bytes, unit)?;
+        Ok(new_id)
+    }
+
+    /// `set_shape_line`: write a solid outline colour and/or width into one
+    /// shape's `a:ln`.
+    ///
+    /// The natural pair to [`Engine::set_shape_fill`], and narrower in the
+    /// same way: solid colours only, no dash pattern, cap, join, or
+    /// compound type. A caller wanting a dashed border has no op for it.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a malformed colour, a negative width, or
+    /// an edit naming neither field.
+    pub fn set_shape_line(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        line: ShapeLineEdit,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_line_and_reserialize_recording(&self.current, part_name, shape_id, line)
+                .map_err(|e| map_edit_error("set_shape_line", &e))?;
+        self.adopt_mutation("set_shape_line", bytes, unit)
+    }
+
+    /// `insert_paragraph`: splice a new `a:p` into one shape's text body at
+    /// `at_index`, carrying `text` as its single run.
+    ///
+    /// **`0..=len` splice semantics**: an `at_index` equal to the current
+    /// paragraph count appends, and anything past that is `E_RANGE`. That
+    /// is the write primitive's own rule, and it is what makes "add a line
+    /// at the end" expressible without a separate append op.
+    ///
+    /// An empty `text` is accepted, not rejected — a paragraph holding one
+    /// empty run is a legal, authorable thing.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for an `at_index` outside `0..=len`, `E_MUTATION_REJECTED` for a
+    /// shape with no text body or text carrying a character XML 1.0 forbids.
+    pub fn insert_paragraph(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        at_index: u32,
+        text: String,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = insert_paragraph_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            at_index,
+            text,
+        )
+        .map_err(|e| map_edit_error("insert_paragraph", &e))?;
+        self.adopt_mutation("insert_paragraph", bytes, unit)
+    }
+
+    /// `delete_paragraph`: remove one `a:p` from a shape's text body.
+    ///
+    /// **Deleting the last paragraph is allowed**, leaving a `p:txBody`
+    /// with none. That is a valid document per ECMA and the write
+    /// primitive permits it; refusing it here would be this layer
+    /// inventing a rule the format does not have.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph ordinal past the end.
+    pub fn delete_paragraph(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = delete_paragraph_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+        )
+        .map_err(|e| map_edit_error("delete_paragraph", &e))?;
+        self.adopt_mutation("delete_paragraph", bytes, unit)
+    }
+
+    /// `insert_run`: splice a new `a:r` into one paragraph at
+    /// `at_run_index`, with the same `0..=len` semantics
+    /// [`Engine::insert_paragraph`] has.
+    ///
+    /// **The new run carries no `a:rPr`, and that is a real limitation, not
+    /// just an inheritance choice.** `xenon_model::edit`'s module doc puts
+    /// "the target run must already have an `a:rPr`" out of scope for the
+    /// run-level mutate primitives, so [`Engine::set_run_style`] and
+    /// [`Engine::set_run_hyperlink`] both refuse a run this op just
+    /// created (`E_MUTATION_REJECTED`, naming the missing `a:rPr`).
+    /// [`Engine::set_run_text`] does not — it reaches `a:t`, not `a:rPr` —
+    /// so an inserted run's *text* is editable while its style is not.
+    ///
+    /// Closing that would mean synthesizing an empty `<a:rPr/>` here,
+    /// which changes the emitted bytes for every existing caller of the
+    /// write primitive and is a deliberate decision with its own golden
+    /// expectations to re-baseline — not something to slip in as a side
+    /// effect of wiring this op up. Recorded here, and surfaced in the
+    /// viewer's own panel, rather than left for a caller to discover.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph ordinal past the end or a run index outside
+    /// `0..=len`, `E_MUTATION_REJECTED` for text carrying a character XML
+    /// 1.0 forbids.
+    pub fn insert_run(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        at_run_index: u32,
+        text: String,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = insert_run_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            at_run_index,
+            text,
+        )
+        .map_err(|e| map_edit_error("insert_run", &e))?;
+        self.adopt_mutation("insert_run", bytes, unit)
+    }
+
+    /// `delete_run`: remove one `a:r` from a paragraph.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph or run ordinal past the end.
+    pub fn delete_run(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        run: u32,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            delete_run_and_reserialize_recording(&self.current, part_name, shape_id, paragraph, run)
+                .map_err(|e| map_edit_error("delete_run", &e))?;
+        self.adopt_mutation("delete_run", bytes, unit)
+    }
+
+    /// `set_run_hyperlink`: attach an external URL to one run, replace the
+    /// one it has, or remove it.
+    ///
+    /// **The only op on this surface that both adds and removes a package
+    /// relationship**, and which it does depends on what the run already
+    /// carried — see
+    /// [`set_run_hyperlink_and_reserialize_recording`](xenon_model::edit::set_run_hyperlink_and_reserialize_recording)'s
+    /// own doc comment for the four-case table. Clearing a run that has no
+    /// link is `E_MUTATION_REJECTED`, not a silent success: there was
+    /// nothing to clear, and reporting success would tell a caller a change
+    /// happened that did not.
+    ///
+    /// External URLs only (`a:hlinkClick@r:id` to a `TargetMode="External"`
+    /// relationship). Internal jumps to another slide use the same
+    /// attribute with a different relationship type and are not reachable
+    /// here.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph or run ordinal past the end, `E_MUTATION_REJECTED`
+    /// for an empty or XML-illegal URL and for clearing a link that is not
+    /// there.
+    pub fn set_run_hyperlink(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        run: u32,
+        url: Option<String>,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = set_run_hyperlink_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            run,
+            url,
+        )
+        .map_err(|e| map_edit_error("set_run_hyperlink", &e))?;
+        self.adopt_mutation("set_run_hyperlink", bytes, unit)
+    }
+
     /// DM-REQ-17's fifth transaction op, `delete_shape`: remove one node
     /// from the named part's shape tree, then re-open the mutated package
     /// and record the edit.
@@ -2757,6 +3110,27 @@ impl Engine {
         op: &TxnOp,
         target: Option<&(String, ObjectId)>,
     ) -> Result<Option<ObjectId>, XnError> {
+        /// The pre-pass resolved every shape target before any op ran, so a
+        /// `None` here means this method and `apply_transaction` disagree
+        /// about which ops carry one — a bug in this file, not a caller
+        /// mistake, hence `E_INTERNAL`. Written once rather than five times
+        /// because five copies of the same eight lines is five places for
+        /// the message to drift.
+        fn resolved<'a>(
+            target: Option<&'a (String, ObjectId)>,
+            op: &str,
+        ) -> Result<(&'a str, ObjectId), XnError> {
+            target
+                .map(|(part, shape_id)| (part.as_str(), *shape_id))
+                .ok_or_else(|| {
+                    XnError::new(
+                        XnCode::Internal,
+                        "apply_transaction",
+                        format!("E_INTERNAL: a {op} op reached apply with no resolved target"),
+                    )
+                })
+        }
+
         match op {
             TxnOp::SetRunText {
                 paragraph,
@@ -2813,14 +3187,76 @@ impl Engine {
                 self.add_shape(&part, spec.clone()).map(Some)
             }
             TxnOp::DeleteShape { .. } => {
-                let (part, shape_id) = target.ok_or_else(|| {
-                    XnError::new(
-                        XnCode::Internal,
-                        "apply_transaction",
-                        "E_INTERNAL: a delete_shape op reached apply with no resolved target",
-                    )
-                })?;
-                self.delete_shape(part, *shape_id)?;
+                let (part, shape_id) = resolved(target, "delete_shape")?;
+                self.delete_shape(part, shape_id)?;
+                Ok(None)
+            }
+            TxnOp::SetRunStyle {
+                paragraph,
+                run,
+                edit,
+                ..
+            } => {
+                let (part, shape_id) = resolved(target, "set_run_style")?;
+                self.set_run_style(part, shape_id, *paragraph, *run, *edit)?;
+                Ok(None)
+            }
+            TxnOp::SetParagraphAlign {
+                paragraph, align, ..
+            } => {
+                let (part, shape_id) = resolved(target, "set_paragraph_align")?;
+                self.set_paragraph_align(part, shape_id, *paragraph, *align)?;
+                Ok(None)
+            }
+            TxnOp::SetShapeFill { fill, .. } => {
+                let (part, shape_id) = resolved(target, "set_shape_fill")?;
+                self.set_shape_fill(part, shape_id, fill.clone())?;
+                Ok(None)
+            }
+            TxnOp::ReorderShapeZ { direction, .. } => {
+                let (part, shape_id) = resolved(target, "reorder_shape_z")?;
+                self.reorder_shape_z(part, shape_id, *direction)?;
+                Ok(None)
+            }
+            TxnOp::DuplicateShape { .. } => {
+                let (part, shape_id) = resolved(target, "duplicate_shape")?;
+                // Reported in the result's `created` field, exactly as
+                // `add_shape`'s is: both mint an id the caller could not
+                // have known in advance.
+                self.duplicate_shape(part, shape_id).map(Some)
+            }
+            TxnOp::SetShapeLine { line, .. } => {
+                let (part, shape_id) = resolved(target, "set_shape_line")?;
+                self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
+            TxnOp::InsertParagraph { at, text, .. } => {
+                let (part, shape_id) = resolved(target, "insert_paragraph")?;
+                self.insert_paragraph(part, shape_id, *at, text.clone())?;
+                Ok(None)
+            }
+            TxnOp::DeleteParagraph { paragraph, .. } => {
+                let (part, shape_id) = resolved(target, "delete_paragraph")?;
+                self.delete_paragraph(part, shape_id, *paragraph)?;
+                Ok(None)
+            }
+            TxnOp::InsertRun {
+                paragraph, at, text, ..
+            } => {
+                let (part, shape_id) = resolved(target, "insert_run")?;
+                self.insert_run(part, shape_id, *paragraph, *at, text.clone())?;
+                Ok(None)
+            }
+            TxnOp::DeleteRun { paragraph, run, .. } => {
+                let (part, shape_id) = resolved(target, "delete_run")?;
+                self.delete_run(part, shape_id, *paragraph, *run)?;
+                Ok(None)
+            }
+            TxnOp::SetRunHyperlink {
+                paragraph, run, url, ..
+            } => {
+                let (part, shape_id) = resolved(target, "set_run_hyperlink")?;
+                self.set_run_hyperlink(part, shape_id, *paragraph, *run, url.clone())?;
                 Ok(None)
             }
         }
@@ -5023,6 +5459,410 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every style op is readable back through `model_view` — the property
+    /// that separates "the transaction was accepted" from "the document
+    /// changed".
+    ///
+    /// Each assertion reads the engine's own model rather than the bytes,
+    /// because that is the surface a caller uses to decide what to do next.
+    #[test]
+    fn the_style_ops_are_all_readable_back_through_model_view() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[
+                    {{"set_run_style":{{"target":"{hex}:p0:r0","bold":true,"italic":true,"size_centipt":4000,"color_rgb":"CC0000"}}}},
+                    {{"set_paragraph_align":{{"target":"{hex}:p0","align":"center"}}}},
+                    {{"set_shape_fill":{{"target":"{hex}","fill":{{"solid":"FFE08A"}}}}}}
+                ]}}"#
+            ))
+            .expect("three style ops in one transaction");
+
+        let text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{hex}"}}"#))
+            .expect("a text model view");
+        assert!(text.contains(r#""sz_centipt":4000"#), "{text}");
+        assert!(text.contains(r#""b":true"#), "{text}");
+        assert!(text.contains(r#""i":true"#), "{text}");
+        assert!(text.contains(r#""srgb":"CC0000""#), "{text}");
+        // The alignment moved from inherited to authored-here, which is a
+        // stronger statement than the value alone: it proves the attribute
+        // was written on this paragraph rather than read off the layout.
+        assert!(text.contains(r#""align":"ctr""#), "{text}");
+        assert!(text.contains(r#""provenance":{"align":"own"}"#), "{text}");
+
+        let shape = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{hex}"}}"#))
+            .expect("a shape model view");
+        assert!(shape.contains(r#""srgb":"FFE08A""#), "{shape}");
+        assert!(shape.contains(r#""provenance":"own""#), "{shape}");
+    }
+
+    /// `align: null` really clears the attribute, and the model view says
+    /// so by reporting the provenance as inherited again.
+    ///
+    /// Asserting only that `align` changed value would not distinguish
+    /// "cleared" from "set to whatever the layout happens to say"; the
+    /// provenance field is what makes the difference observable.
+    #[test]
+    fn a_null_alignment_returns_the_paragraph_to_inheriting_it() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_paragraph_align":{{"target":"{hex}:p0","align":"right"}}}}]}}"#
+            ))
+            .expect("setting an alignment");
+        let set = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{hex}"}}"#))
+            .expect("a text model view");
+        assert!(set.contains(r#""provenance":{"align":"own"}"#), "{set}");
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_paragraph_align":{{"target":"{hex}:p0","align":null}}}}]}}"#
+            ))
+            .expect("clearing it again");
+        let cleared = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{hex}"}}"#))
+            .expect("a text model view");
+        assert!(
+            !cleared.contains(r#""provenance":{"align":"own"}"#),
+            "the paragraph must no longer author its own alignment: {cleared}"
+        );
+    }
+
+    /// `duplicate_shape` reports an id that resolves, and the copy is a
+    /// separate, independently editable shape rather than a second name for
+    /// the same one.
+    ///
+    /// The second half is the part worth testing: editing the copy must
+    /// leave the original alone. A "duplicate" that aliased would satisfy
+    /// every assertion about counts and ids.
+    #[test]
+    fn a_duplicated_shape_is_independently_editable_from_its_original() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let original = one_title_shape().to_hex();
+
+        let result = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"duplicate_shape":{{"target":"{original}"}}}}]}}"#
+            ))
+            .expect("duplicate_shape must succeed");
+        let copy = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("duplicate_shape must report the copy's id")
+            .to_string();
+        assert_ne!(copy, original, "the copy must have its own identity");
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_text":{{"target":"{copy}:p0:r0","text":"only the copy"}}}}]}}"#
+            ))
+            .expect("the copy must be editable");
+
+        let copy_text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{copy}"}}"#))
+            .expect("the copy's text");
+        let original_text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{original}"}}"#))
+            .expect("the original's text");
+        assert!(copy_text.contains("only the copy"), "{copy_text}");
+        assert!(
+            !original_text.contains("only the copy"),
+            "editing the copy must not touch the original: {original_text}"
+        );
+    }
+
+    /// `reorder_shape_z` really moves the shape in document order, and a
+    /// move already at the boundary succeeds while changing nothing.
+    ///
+    /// Z-order in PresentationML *is* document order within a parent, so
+    /// the model view's shape list order is the observable under test.
+    #[test]
+    fn reorder_shape_z_moves_document_order_and_no_ops_at_the_boundary() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let first = one_title_shape().to_hex();
+
+        // Two shapes, so there is an order to change at all.
+        let result = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"duplicate_shape":{{"target":"{first}"}}}}]}}"#
+            ))
+            .expect("duplicate to create a second shape");
+        let second = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created id")
+            .to_string();
+
+        let order = |engine: &mut Engine| -> Vec<String> {
+            let view = engine
+                .model_view(r#"{"kind":"slide","index":0}"#)
+                .expect("a slide model view");
+            // Keyed on the `node_kind` that follows a SHAPE's id, not on a
+            // positional skip: the view names the slide's own id and the
+            // layout ref's before the shapes array, so counting from the
+            // front silently picked up the layout.
+            view.split(r#""object_id":""#)
+                .skip(1)
+                .filter(|chunk| chunk.contains(r#""node_kind""#))
+                .filter_map(|chunk| chunk.split('"').next().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(order(&mut engine), vec![first.clone(), second.clone()]);
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"reorder_shape_z":{{"target":"{first}","direction":"front"}}}}]}}"#
+            ))
+            .expect("moving the first shape to the front");
+        assert_eq!(
+            order(&mut engine),
+            vec![second.clone(), first.clone()],
+            "to-front must put it last in document order"
+        );
+
+        // Already at the front: a documented no-op, and a success.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"reorder_shape_z":{{"target":"{first}","direction":"forward"}}}}]}}"#
+            ))
+            .expect("a boundary move must succeed rather than error");
+        assert_eq!(
+            order(&mut engine),
+            vec![second, first],
+            "a no-op move must leave the order alone"
+        );
+    }
+
+    /// Every one of the five new ops declares what it did — DM-REQ-17's
+    /// ChangeSet condition, checked op by op rather than in aggregate.
+    ///
+    /// The counts are exact. `set_run_style` contributes one touch PER
+    /// APPLIED FIELD (three here), which is what lets an audit trail tell a
+    /// bolding from a recolouring; the rest contribute one each.
+    #[test]
+    fn each_new_style_op_declares_its_own_change() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_style":{{"target":"{hex}:p0:r0","bold":true,"size_centipt":2400,"color_rgb":"112233"}}}}]}}"#
+            ))
+            .expect("set_run_style");
+        assert_eq!(
+            engine.last_changeset().touches().len(),
+            3,
+            "one touch per applied field: colour, bold, size"
+        );
+
+        let mut engine = open_real_fixture("one-title.pptx");
+        for (txn, label) in [
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_align":{{"target":"{hex}:p0","align":"left"}}}}]}}"#),
+                "set_paragraph_align",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{hex}","fill":"none"}}}}]}}"#),
+                "set_shape_fill",
+            ),
+            (
+                format!(r#"{{"ops":[{{"reorder_shape_z":{{"target":"{hex}","direction":"back"}}}}]}}"#),
+                "reorder_shape_z",
+            ),
+        ] {
+            let before = engine.last_changeset().touches().len();
+            engine.apply_transaction(&txn).unwrap_or_else(|e| {
+                panic!("{label} must succeed: {}", e.record());
+            });
+            assert_eq!(
+                engine.last_changeset().touches().len(),
+                before + 1,
+                "{label} must declare exactly one touch"
+            );
+        }
+        assert!(
+            engine.last_changeset().structure().is_empty(),
+            "none of these three touches the package's part or rel set"
+        );
+    }
+
+    /// Text structure round-trips: insert a paragraph and a run, read them
+    /// back at the indices they were inserted at, then delete both and get
+    /// the original text model back.
+    ///
+    /// The round-trip is the assertion that matters. Checking only that an
+    /// insert "succeeded" would pass against an implementation that put the
+    /// paragraph somewhere else entirely.
+    #[test]
+    fn paragraph_and_run_lifecycle_round_trips_through_the_model() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        let text_of = |engine: &mut Engine| -> Vec<(String, String)> {
+            let view = engine
+                .model_view(&format!(r#"{{"kind":"text","object_id":"{hex}"}}"#))
+                .expect("a text model view");
+            view.split(r#""key":""#)
+                .skip(1)
+                .filter_map(|chunk| {
+                    let key = chunk.split('"').next()?.to_string();
+                    let text = chunk.split(r#""text":""#).nth(1)?.split('"').next()?.to_string();
+                    Some((key, text))
+                })
+                .collect()
+        };
+        let before = text_of(&mut engine);
+        assert_eq!(before.len(), 1, "the fixture starts with one run");
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"insert_paragraph":{{"target":"{hex}","at":1,"text":"second line"}}}}]}}"#
+            ))
+            .expect("insert_paragraph");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"insert_run":{{"target":"{hex}:p0","at":1,"text":" and more"}}}}]}}"#
+            ))
+            .expect("insert_run");
+
+        let grown = text_of(&mut engine);
+        assert_eq!(grown.len(), 3, "one more paragraph and one more run: {grown:?}");
+        assert!(
+            grown.iter().any(|(k, t)| k.ends_with(":p0:r1") && t == " and more"),
+            "the run landed at the index it was inserted at: {grown:?}"
+        );
+        assert!(
+            grown.iter().any(|(k, t)| k.ends_with(":p1:r0") && t == "second line"),
+            "the paragraph landed at the index it was inserted at: {grown:?}"
+        );
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_run":{{"target":"{hex}:p0:r1"}}}}]}}"#
+            ))
+            .expect("delete_run");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"delete_paragraph":{{"target":"{hex}:p1"}}}}]}}"#
+            ))
+            .expect("delete_paragraph");
+        assert_eq!(
+            text_of(&mut engine),
+            before,
+            "inserting then deleting must return the text model to where it started"
+        );
+    }
+
+    /// **The hyperlink op's four cases, each producing the declaration the
+    /// doc comment's table promises.**
+    ///
+    /// This is the only op that can add AND remove a relationship, so it is
+    /// the only place `RelRemoved` is reachable at all — the replace case
+    /// must record both, or a supervisor cannot explain why an `r:id` they
+    /// had seen vanished.
+    #[test]
+    fn the_hyperlink_op_declares_every_relationship_it_touches() {
+        use xenon_opc::changeset::StructureChange;
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        let rels = "/ppt/slides/_rels/slide1.xml.rels";
+
+        let structure_of = |engine: &Engine| -> Vec<(&'static str, String)> {
+            engine
+                .last_changeset()
+                .structure()
+                .iter()
+                .filter_map(|c| match c {
+                    StructureChange::RelAdded { rel_id, .. } => Some(("added", rel_id.clone())),
+                    StructureChange::RelRemoved { rel_id, .. } => Some(("removed", rel_id.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Set on a run with no link: one addition.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":"https://example.com/one"}}}}]}}"#
+            ))
+            .expect("setting a first link");
+        let after_first = structure_of(&engine);
+        assert_eq!(after_first.len(), 1, "one addition: {after_first:?}");
+        assert_eq!(after_first[0].0, "added");
+        let first_rid = after_first[0].1.clone();
+        // The rels part is dirty too, which is what keeps the serialize
+        // gate from seeing an unexplained member.
+        assert!(
+            engine
+                .last_changeset()
+                .touches()
+                .iter()
+                .any(|t| t.part == rels),
+            "the rels member must be declared touched"
+        );
+
+        // 2. Replace it: a removal AND an addition.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":"https://example.com/two"}}}}]}}"#
+            ))
+            .expect("replacing the link");
+        let after_replace = structure_of(&engine);
+        assert_eq!(
+            after_replace.len(),
+            3,
+            "the first addition plus a removal and an addition: {after_replace:?}"
+        );
+        assert_eq!(after_replace[1].0, "removed");
+        assert_eq!(after_replace[1].1, first_rid, "the OLD rid is the one removed");
+        assert_eq!(after_replace[2].0, "added");
+
+        // 3. Clear it: a removal, no addition.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":null}}}}]}}"#
+            ))
+            .expect("clearing the link");
+        let after_clear = structure_of(&engine);
+        assert_eq!(after_clear.len(), 4, "one more removal: {after_clear:?}");
+        assert_eq!(after_clear[3].0, "removed");
+
+        // 4. Clear again: refused, because there is nothing to clear.
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":null}}}}]}}"#
+            ))
+            .expect_err("clearing a link that is not there must be refused");
+        assert!(err.record().contains("E_MUTATION_REJECTED"), "{}", err.record());
+    }
+
+    /// A hyperlink edit dirties **two** parts, and `dirty_parts` says so.
+    ///
+    /// Every other op in the set dirties one. This is the case that proves
+    /// `dirty_parts` is derived from what was actually declared rather than
+    /// assumed to be the single target part.
+    #[test]
+    fn a_hyperlink_edit_reports_both_the_slide_and_its_rels_as_dirty() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        let result = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":"https://example.com"}}}}]}}"#
+            ))
+            .expect("setting a link");
+        assert!(result.contains("/ppt/slides/slide1.xml"), "{result}");
+        assert!(
+            result.contains("/ppt/slides/_rels/slide1.xml.rels"),
+            "the rels part must appear in dirty_parts: {result}"
+        );
     }
 
     #[test]

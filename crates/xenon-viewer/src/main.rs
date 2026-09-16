@@ -76,12 +76,12 @@
 //!   neither the query nor the transaction, and forwards the engine's own
 //!   answer -- including its own `error-0.1` refusals -- unaltered. The
 //!   editing surface is therefore *exactly* the engine's own op set
-//!   (`set_run_text`, `set_shape_transform`, `reset_all`, `add_shape`,
-//!   `delete_shape` — see `xenon_core::transaction::OP_SET_VERSION`) and
-//!   cannot drift wider, because nothing here knows how to compose a
-//!   sixth. `the_edit_panel_composes_exactly_the_engines_current_op_set`
-//!   pins that at the page level, and is what fails if the engine's set
-//!   and this page's ever diverge — DM-REQ-17 requires them to grow
+//!   (sixteen ops — see `xenon_core::transaction::OP_SET_VERSION` for the
+//!   list and for the growth rule they were added under) and cannot drift
+//!   wider, because nothing here knows how to compose a seventeenth.
+//!   `the_edit_panel_composes_exactly_the_engines_current_op_set` pins
+//!   that at the page level, and is what fails if the engine's set and
+//!   this page's ever diverge — DM-REQ-17 requires them to grow
 //!   together.
 //! - **`/api/save`, `/api/save/bytes`, `/api/save/to`** serialize once,
 //!   stage the result, and then either hand it to the browser as a download
@@ -116,12 +116,19 @@
 //!   comparison** (flow V4).
 //! - **Report export to file.** The page holds the report verbatim and
 //!   never turns it into one.
-//! - **Every mutation outside the engine's five ops**: no style change,
-//!   no reorder, no slide add/remove, no grouping, no hyperlink. Those are
-//!   absent because the *engine* has no op for them, not because the page
-//!   declines to offer them -- `xenon_model::edit` ships 36 write
-//!   primitives and `Engine` reaches six of them. Shape insert and delete
-//!   left this list when the op set grew; the rest have not.
+//! - **Every mutation outside the engine's sixteen ops**: no slide
+//!   add/remove, no grouping, no shadow, no slide background, no bullet,
+//!   no title placeholder. Those are absent because the *engine* has no
+//!   op for them, not because the page declines to offer them --
+//!   `xenon_model::edit` ships 36 write primitives and `Engine` reaches
+//!   seventeen of them.
+//! - **Styling a run this session just inserted.** `insert_run` creates a
+//!   run with no `a:rPr`, and `set_run_style`/`set_run_hyperlink` require
+//!   one, so both refuse it (naming the reason). Its *text* is editable.
+//!   See `Engine::insert_run`'s own doc comment for why closing that is a
+//!   deliberate write-primitive change rather than a side effect of
+//!   wiring these ops up; the page surfaces the limit in its own
+//!   panel.
 //! - **The full normative keyboard map** (the implemented subset is listed
 //!   in the page's own footer).
 //!
@@ -345,9 +352,10 @@ the listener binds 127.0.0.1 only and the page loads nothing off-machine
 (VV-INV-2).
 
 The page can browse this machine for a deck, step through slides, present
-full screen, run the engine's verify, and apply the engine's five mutation
-ops (set_run_text, set_shape_transform, add_shape, delete_shape, reset_all)
-before saving a copy. It never overwrites the deck it opened.
+full screen, run the engine's verify, and apply the engine's sixteen
+mutation ops (text, transform, style, fill, outline, alignment, links,
+z-order, paragraph and run insert/delete, shape insert/duplicate/delete,
+reset) before saving a copy. It never overwrites the deck it opened.
 
   FILE.pptx      deck to open at startup (optional; the page can browse)
   --port, -p N   port to bind on 127.0.0.1 (default 7391)
@@ -2443,6 +2451,20 @@ mod tests {
                 "ui.html must never route engine-derived text through {sink}"
             );
         }
+        // **Deliberately blunt: no off-machine origin may appear anywhere in
+        // this page, in any position.** This fired once on a `placeholder`
+        // attribute reading "https://…" in the hyperlink box -- inert text
+        // the browser never fetches, and arguably a false positive. The
+        // placeholder was reworded rather than the check narrowed, because
+        // a rule that admits "origins are fine in *these* positions" is a
+        // rule whose exceptions have to be re-audited every time the page
+        // grows, and this one does not.
+        //
+        // The page still *handles* off-machine URLs: `set_run_hyperlink`
+        // takes one the user types at runtime and puts it in a transaction.
+        // That URL is never fetched by the page, never becomes a `src` or
+        // an `href`, and never appears in this file -- which is exactly the
+        // distinction this check keeps sharp.
         for origin in ["http://", "https://", "//cdn", "//unpkg", "//fonts."] {
             assert!(
                 !UI_HTML.contains(origin),
@@ -2474,7 +2496,8 @@ mod tests {
         for absent in [
             "no report export",
             "no before/after compare",
-            "no style or reorder editing",
+            "no slide add/remove",
+            "no grouping, bullets or slide background",
         ] {
             assert!(
                 scope.contains(absent),
@@ -2564,17 +2587,29 @@ mod tests {
             "reset_all",
             "add_shape",
             "delete_shape",
+            "set_run_style",
+            "set_paragraph_align",
+            "set_shape_fill",
+            "reorder_shape_z",
+            "duplicate_shape",
+            "set_shape_line",
+            "insert_paragraph",
+            "delete_paragraph",
+            "insert_run",
+            "delete_run",
+            "set_run_hyperlink",
         ] {
             assert!(UI_HTML.contains(op), "the panel must offer {op}");
         }
         for absent in [
             "add_slide",
             "delete_slide",
-            "duplicate_shape",
-            "set_run_hyperlink",
-            "set_paragraph",
-            "reorder_shape",
-            "set_shape_fill",
+            "set_paragraph_bullet",
+            "set_shape_shadow",
+            "group_shapes",
+            "ungroup_shapes",
+            "set_slide_background",
+            "add_title",
         ] {
             assert!(
                 !UI_HTML.contains(absent),
@@ -2584,7 +2619,7 @@ mod tests {
         // And the scope line has to say how many it means, because "editing"
         // with no qualifier reads as "any editing".
         assert!(
-            UI_HTML.contains("five ops"),
+            UI_HTML.contains("sixteen ops"),
             "the page must say how many ops it actually has"
         );
     }

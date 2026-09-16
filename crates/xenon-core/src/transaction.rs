@@ -14,12 +14,16 @@
 //! point of DM-REQ-17's "mutation crosses every boundary as one
 //! `apply_transaction(txn_json)` call".
 //!
-//! **The op set is five: DM-REQ-17's frozen three plus two added under
-//! its own growth rule.** The frozen three are `set_run_text`,
+//! **The op set is sixteen: DM-REQ-17's frozen three plus thirteen added
+//! under its own growth rule.** The frozen three are `set_run_text`,
 //! `set_shape_transform`, `reset_all` (DM-REQ-17 verbatim; App. A's
 //! glossary row "Whitelist (mutation)" lists the same three; App. E's
 //! `transaction.schema.json` has exactly those three `oneOf` arms). This
-//! build adds `add_shape` and `delete_shape`.
+//! build adds `add_shape`, `delete_shape`, `set_run_style`,
+//! `set_paragraph_align`, `set_shape_fill`, `reorder_shape_z`,
+//! `duplicate_shape`, `set_shape_line`, `insert_paragraph`,
+//! `delete_paragraph`, `insert_run`, `delete_run` and
+//! `set_run_hyperlink`.
 //!
 //! That addition is the spec's own sanctioned path, not a break of the
 //! freeze: DM-REQ-17 continues "The op set grows additively with the API
@@ -28,10 +32,10 @@
 //! records how each of those three obligations was discharged — read it
 //! before adding a sixth.
 //!
-//! What is still narrow is everything underneath: five of the 36 write
-//! primitives `xenon_model::edit` ships are reachable from `Engine` at
-//! all, and `add_slide` (a recording `Engine` method) is deliberately
-//! **not** wired here — it changes the package's part set, which no op in
+//! What is still narrow is everything underneath: sixteen of the 36 write
+//! primitives `xenon_model::edit` ships are reachable from `Engine`
+//! through this grammar, and `add_slide` (a recording `Engine` method) is
+//! deliberately **not** wired here — it changes the package's part set, which no op in
 //! this grammar does, and giving it an op name would mean extending the
 //! result and ChangeSet shapes for the structural case too.
 //!
@@ -42,7 +46,9 @@
 //! today would be an unreachable branch, the same dead code
 //! [`crate::model_view::extract_top_level_integer`]'s own doc comment
 //! records having deleted once it was proven unreachable. The split *does*
-//! have a real member one level down, in the `target` grammar, and
+//! have a real member one level down, in the `target` grammar (which has
+//! three forms now: a bare shape ObjectId, `"<hex>:p<N>"` for a
+//! paragraph, and `"<hex>:p<N>:r<M>"` for a run), and
 //! [`bare_object_id_target_error`] is it: App. L C.2's op table calls
 //! `set_run_text`'s target a "run ObjectId", while SPEC-07 §"Interfaces"'s
 //! own worked example writes it as `"<hex-id>:p0:r0"`. This slice
@@ -76,7 +82,11 @@
 //! [`crate::json::array_elements`]/[`crate::json::object_fields`] rather
 //! than copied.
 
-use xenon_model::edit::{NewShapeKind, NewShapeSpec, ShapeTransformEdit};
+use xenon_model::edit::{
+    NewShapeKind, NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit,
+    ZOrderMove,
+};
+use xenon_model::tree::AlignKind;
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{array_elements, object_fields, parse_string};
@@ -92,6 +102,17 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "reset_all",
     "add_shape",
     "delete_shape",
+    "set_run_style",
+    "set_paragraph_align",
+    "set_shape_fill",
+    "reorder_shape_z",
+    "duplicate_shape",
+    "set_shape_line",
+    "insert_paragraph",
+    "delete_paragraph",
+    "insert_run",
+    "delete_run",
+    "set_run_hyperlink",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -146,7 +167,27 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.2";
+pub(crate) const OP_SET_VERSION: &str = "0.4";
+
+/// `set_paragraph_align`'s accepted values, matching
+/// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
+/// variants one-for-one. `null` is accepted alongside these and means
+/// "remove the attribute, restore inheritance" — a state no member of this
+/// list can spell, which is why the field is nullable rather than
+/// defaulting to `left`.
+pub(crate) const SUPPORTED_ALIGNMENTS: &[&str] = &[
+    "left",
+    "center",
+    "right",
+    "justify",
+    "justify_low",
+    "distribute",
+    "thai_distribute",
+];
+
+/// `reorder_shape_z`'s accepted directions, matching
+/// [`xenon_model::edit::ZOrderMove`]'s four variants.
+pub(crate) const SUPPORTED_Z_DIRECTIONS: &[&str] = &["forward", "backward", "front", "back"];
 
 /// DM-REQ-17's `add_shape` kinds, matching
 /// [`xenon_model::edit::NewShapeKind`]'s three v1 variants one-for-one.
@@ -220,6 +261,92 @@ pub(crate) enum TxnOp {
     DeleteShape {
         target: String,
         shape_hex: String,
+    },
+    /// `set_run_style{target:"<hex>:p<N>:r<M>", bold?, italic?, underline?,
+    /// size_centipt?, color_rgb?}` — the same composite run target
+    /// `set_run_text` takes.
+    SetRunStyle {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        run: u32,
+        edit: RunStyleEdit,
+    },
+    /// `set_paragraph_align{target:"<hex>:p<N>", align}` — a **paragraph**
+    /// target, this grammar's third target form after the bare shape id and
+    /// the composite run id. `align` is a string or `null`.
+    SetParagraphAlign {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        align: Option<AlignKind>,
+    },
+    /// `set_shape_fill{target:"<hex>", fill}`.
+    SetShapeFill {
+        target: String,
+        shape_hex: String,
+        fill: ShapeFillEdit,
+    },
+    /// `reorder_shape_z{target:"<hex>", direction}`.
+    ReorderShapeZ {
+        target: String,
+        shape_hex: String,
+        direction: ZOrderMove,
+    },
+    /// `duplicate_shape{target:"<hex>"}` — reports the copy's own id in the
+    /// result's `created` field, the same way `add_shape` does.
+    DuplicateShape {
+        target: String,
+        shape_hex: String,
+    },
+    /// `set_shape_line{target:"<hex>", color_rgb?, width_emu?}`.
+    SetShapeLine {
+        target: String,
+        shape_hex: String,
+        line: ShapeLineEdit,
+    },
+    /// `insert_paragraph{target:"<hex>", at, text}` — a SHAPE target plus
+    /// an index, because the paragraph being created does not exist yet
+    /// and so cannot be named by a `:p<N>` target. Same reasoning
+    /// `add_shape` takes a slide index rather than a shape target.
+    InsertParagraph {
+        target: String,
+        shape_hex: String,
+        at: u32,
+        text: String,
+    },
+    /// `delete_paragraph{target:"<hex>:p<N>"}` — the paragraph exists, so
+    /// it is named directly.
+    DeleteParagraph {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+    },
+    /// `insert_run{target:"<hex>:p<N>", at, text}` — a PARAGRAPH target
+    /// plus an index, for the same reason `insert_paragraph` takes a shape
+    /// target plus one.
+    InsertRun {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        at: u32,
+        text: String,
+    },
+    /// `delete_run{target:"<hex>:p<N>:r<M>"}`.
+    DeleteRun {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        run: u32,
+    },
+    /// `set_run_hyperlink{target:"<hex>:p<N>:r<M>", url}` — `url` is a
+    /// string to set or replace, or `null` to remove.
+    SetRunHyperlink {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        run: u32,
+        url: Option<String>,
     },
 }
 
@@ -305,7 +432,162 @@ impl PartialEq for TxnOp {
                     target: b_target,
                     shape_hex: b_hex,
                 },
+            )
+            | (
+                TxnOp::DuplicateShape {
+                    target: a_target,
+                    shape_hex: a_hex,
+                },
+                TxnOp::DuplicateShape {
+                    target: b_target,
+                    shape_hex: b_hex,
+                },
             ) => (a_target, a_hex) == (b_target, b_hex),
+            (
+                TxnOp::SetRunStyle {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    run: a_r,
+                    edit: a_edit,
+                },
+                TxnOp::SetRunStyle {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    run: b_r,
+                    edit: b_edit,
+                },
+            ) => {
+                (a_target, a_hex, a_p, a_r) == (b_target, b_hex, b_p, b_r)
+                    && run_style_fields(a_edit) == run_style_fields(b_edit)
+            }
+            (
+                TxnOp::SetParagraphAlign {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    align: a_align,
+                },
+                TxnOp::SetParagraphAlign {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    align: b_align,
+                },
+            ) => (a_target, a_hex, a_p, a_align) == (b_target, b_hex, b_p, b_align),
+            (
+                TxnOp::SetShapeFill {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    fill: a_fill,
+                },
+                TxnOp::SetShapeFill {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    fill: b_fill,
+                },
+            ) => (a_target, a_hex) == (b_target, b_hex) && fill_fields(a_fill) == fill_fields(b_fill),
+            (
+                TxnOp::ReorderShapeZ {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    direction: a_dir,
+                },
+                TxnOp::ReorderShapeZ {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    direction: b_dir,
+                },
+            ) => (a_target, a_hex) == (b_target, b_hex) && z_name(*a_dir) == z_name(*b_dir),
+            (
+                TxnOp::SetShapeLine {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    line: a_line,
+                },
+                TxnOp::SetShapeLine {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    line: b_line,
+                },
+            ) => {
+                (a_target, a_hex) == (b_target, b_hex)
+                    && (a_line.rgb_hex.as_deref(), a_line.width_emu)
+                        == (b_line.rgb_hex.as_deref(), b_line.width_emu)
+            }
+            (
+                TxnOp::InsertParagraph {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    at: a_at,
+                    text: a_text,
+                },
+                TxnOp::InsertParagraph {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    at: b_at,
+                    text: b_text,
+                },
+            ) => (a_target, a_hex, a_at, a_text) == (b_target, b_hex, b_at, b_text),
+            (
+                TxnOp::DeleteParagraph {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                },
+                TxnOp::DeleteParagraph {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                },
+            ) => (a_target, a_hex, a_p) == (b_target, b_hex, b_p),
+            (
+                TxnOp::InsertRun {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    at: a_at,
+                    text: a_text,
+                },
+                TxnOp::InsertRun {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    at: b_at,
+                    text: b_text,
+                },
+            ) => (a_target, a_hex, a_p, a_at, a_text) == (b_target, b_hex, b_p, b_at, b_text),
+            (
+                TxnOp::DeleteRun {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    run: a_r,
+                },
+                TxnOp::DeleteRun {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    run: b_r,
+                },
+            ) => (a_target, a_hex, a_p, a_r) == (b_target, b_hex, b_p, b_r),
+            (
+                TxnOp::SetRunHyperlink {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    run: a_r,
+                    url: a_url,
+                },
+                TxnOp::SetRunHyperlink {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    run: b_r,
+                    url: b_url,
+                },
+            ) => (a_target, a_hex, a_p, a_r, a_url) == (b_target, b_hex, b_p, b_r, b_url),
             _ => false,
         }
     }
@@ -323,6 +605,17 @@ impl TxnOp {
             TxnOp::ResetAll => "reset_all",
             TxnOp::AddShape { .. } => "add_shape",
             TxnOp::DeleteShape { .. } => "delete_shape",
+            TxnOp::SetRunStyle { .. } => "set_run_style",
+            TxnOp::SetParagraphAlign { .. } => "set_paragraph_align",
+            TxnOp::SetShapeFill { .. } => "set_shape_fill",
+            TxnOp::ReorderShapeZ { .. } => "reorder_shape_z",
+            TxnOp::DuplicateShape { .. } => "duplicate_shape",
+            TxnOp::SetShapeLine { .. } => "set_shape_line",
+            TxnOp::InsertParagraph { .. } => "insert_paragraph",
+            TxnOp::DeleteParagraph { .. } => "delete_paragraph",
+            TxnOp::InsertRun { .. } => "insert_run",
+            TxnOp::DeleteRun { .. } => "delete_run",
+            TxnOp::SetRunHyperlink { .. } => "set_run_hyperlink",
         }
     }
 
@@ -332,7 +625,18 @@ impl TxnOp {
         match self {
             TxnOp::SetRunText { target, .. }
             | TxnOp::SetShapeTransform { target, .. }
-            | TxnOp::DeleteShape { target, .. } => Some(target),
+            | TxnOp::DeleteShape { target, .. }
+            | TxnOp::SetRunStyle { target, .. }
+            | TxnOp::SetParagraphAlign { target, .. }
+            | TxnOp::SetShapeFill { target, .. }
+            | TxnOp::ReorderShapeZ { target, .. }
+            | TxnOp::DuplicateShape { target, .. }
+            | TxnOp::SetShapeLine { target, .. }
+            | TxnOp::InsertParagraph { target, .. }
+            | TxnOp::DeleteParagraph { target, .. }
+            | TxnOp::InsertRun { target, .. }
+            | TxnOp::DeleteRun { target, .. }
+            | TxnOp::SetRunHyperlink { target, .. } => Some(target),
             // `reset_all` addresses the whole session rather than an
             // object; `add_shape` addresses a slide, which this field's
             // grammar (a shape ObjectId) cannot spell -- see
@@ -364,7 +668,18 @@ impl TxnOp {
         match self {
             TxnOp::SetRunText { shape_hex, .. }
             | TxnOp::SetShapeTransform { shape_hex, .. }
-            | TxnOp::DeleteShape { shape_hex, .. } => Some(shape_hex),
+            | TxnOp::DeleteShape { shape_hex, .. }
+            | TxnOp::SetRunStyle { shape_hex, .. }
+            | TxnOp::SetParagraphAlign { shape_hex, .. }
+            | TxnOp::SetShapeFill { shape_hex, .. }
+            | TxnOp::ReorderShapeZ { shape_hex, .. }
+            | TxnOp::DuplicateShape { shape_hex, .. }
+            | TxnOp::SetShapeLine { shape_hex, .. }
+            | TxnOp::InsertParagraph { shape_hex, .. }
+            | TxnOp::DeleteParagraph { shape_hex, .. }
+            | TxnOp::InsertRun { shape_hex, .. }
+            | TxnOp::DeleteRun { shape_hex, .. }
+            | TxnOp::SetRunHyperlink { shape_hex, .. } => Some(shape_hex),
             TxnOp::ResetAll | TxnOp::AddShape { .. } => None,
         }
     }
@@ -392,6 +707,49 @@ fn new_shape_fields(spec: &NewShapeSpec) -> NewShapeFields {
         spec.text.clone(),
         spec.name.clone(),
     )
+}
+
+/// [`RunStyleEdit`]'s five public fields as one comparable tuple — the
+/// same device [`transform_fields`] and [`new_shape_fields`] already use,
+/// and for the same reason: the type comes from `xenon-model` without
+/// `PartialEq`.
+type RunStyleFields = (
+    Option<(u8, u8, u8)>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<i32>,
+);
+
+fn run_style_fields(edit: &RunStyleEdit) -> RunStyleFields {
+    (
+        edit.color_rgb,
+        edit.bold,
+        edit.italic,
+        edit.underline,
+        edit.size_centipt,
+    )
+}
+
+/// [`ShapeFillEdit`] as one comparable value. `Solid` compares by its
+/// normalized hex; `None` compares equal only to itself.
+fn fill_fields(fill: &ShapeFillEdit) -> Option<String> {
+    match fill {
+        ShapeFillEdit::Solid { rgb_hex } => Some(rgb_hex.clone()),
+        ShapeFillEdit::None => None,
+    }
+}
+
+/// [`ZOrderMove`] back to the spelling this grammar accepts. Exhaustive by
+/// construction, so a new variant in `xenon-model` fails to compile here
+/// until this grammar decides what to call it.
+fn z_name(direction: ZOrderMove) -> &'static str {
+    match direction {
+        ZOrderMove::Forward => "forward",
+        ZOrderMove::Backward => "backward",
+        ZOrderMove::ToFront => "front",
+        ZOrderMove::ToBack => "back",
+    }
 }
 
 /// [`NewShapeKind`] back to the lowercase spelling this grammar accepts.
@@ -556,6 +914,17 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_transform" => parse_set_shape_transform(index, body),
         "add_shape" => parse_add_shape(index, body),
         "delete_shape" => parse_delete_shape(index, body),
+        "set_run_style" => parse_set_run_style(index, body),
+        "set_paragraph_align" => parse_set_paragraph_align(index, body),
+        "set_shape_fill" => parse_set_shape_fill(index, body),
+        "reorder_shape_z" => parse_reorder_shape_z(index, body),
+        "duplicate_shape" => parse_duplicate_shape(index, body),
+        "set_shape_line" => parse_set_shape_line(index, body),
+        "insert_paragraph" => parse_insert_paragraph(index, body),
+        "delete_paragraph" => parse_delete_paragraph(index, body),
+        "insert_run" => parse_insert_run(index, body),
+        "delete_run" => parse_delete_run(index, body),
+        "set_run_hyperlink" => parse_set_run_hyperlink(index, body),
         "reset_all" => {
             // The value carries no fields (DM-REQ-17), but it must still
             // *be* an object: `{"reset_all":{}}`. Any field inside is
@@ -760,6 +1129,474 @@ fn supported_shape_kinds_detail() -> String {
         .map(|k| json_string(k))
         .collect();
     format!("{{\"supported_shape_kinds\":[{}]}}", items.join(","))
+}
+
+/// `set_run_style{target:"<hex>:p<N>:r<M>", bold?, italic?, underline?,
+/// size_centipt?, color_rgb?}`.
+///
+/// **At least one field is required**, and an all-absent edit is an
+/// `E_MUTATION_REJECTED` rather than a silent success — the same rule and
+/// the same reasoning `set_shape_transform` already applies to its own
+/// five optional fields.
+///
+/// `color_rgb` is six hex digits (`"RRGGBB"`), the spelling every other
+/// colour in this grammar and in `xenon_model::edit` uses; a `#` prefix is
+/// rejected rather than stripped, because accepting two spellings for one
+/// value is how a caller ends up unsure which is canonical.
+///
+/// `size_centipt` is centipoints (1800 = 18pt), matching
+/// `model_view`'s own `sz_centipt` field so a caller can read a size and
+/// write it back without converting.
+fn parse_set_run_style(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_run_style", body)?;
+    let target = required_string(index, "set_run_style", &fields, "target")?;
+    let (shape_hex, paragraph, run) = parse_run_target(&target)?;
+
+    let size_centipt = match integer_field(index, "set_run_style", &fields, "size_centipt")? {
+        None => None,
+        Some(v) => Some(i32::try_from(v).map_err(|_| {
+            rejected(
+                index,
+                "set_run_style",
+                Some(&target),
+                &format!("size_centipt {v} is outside i32"),
+            )
+        })?),
+    };
+
+    let color_rgb = match optional_string(index, "set_run_style", &fields, "color_rgb")? {
+        None => None,
+        Some(hex) => Some(parse_rgb_triplet(index, "set_run_style", &target, &hex)?),
+    };
+
+    let edit = RunStyleEdit {
+        color_rgb,
+        bold: bool_field(index, "set_run_style", &fields, "bold")?,
+        italic: bool_field(index, "set_run_style", &fields, "italic")?,
+        underline: bool_field(index, "set_run_style", &fields, "underline")?,
+        size_centipt,
+    };
+    if edit.is_empty() {
+        return Err(rejected(
+            index,
+            "set_run_style",
+            Some(&target),
+            "names no field to change (bold/italic/underline/size_centipt/color_rgb \
+             are each optional, but at least one is required)",
+        ));
+    }
+    Ok(TxnOp::SetRunStyle {
+        target,
+        shape_hex,
+        paragraph,
+        run,
+        edit,
+    })
+}
+
+/// `set_paragraph_align{target:"<hex>:p<N>", align}`.
+///
+/// **`align` is required but nullable**, and the two are different things.
+/// Omitting the field entirely is a caller mistake (`E_INVALID_ARG`) —
+/// this op exists only to set alignment, so a transaction that does not
+/// say what to set it to is malformed. Setting it to JSON `null` is a real
+/// request: remove `a:pPr@algn` and restore inheritance from the
+/// layout/master chain. Collapsing "absent" and "null" would make the
+/// typo and the deliberate deinherit indistinguishable.
+fn parse_set_paragraph_align(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_paragraph_align", body)?;
+    let target = required_string(index, "set_paragraph_align", &fields, "target")?;
+    let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
+
+    let raw = last_field(&fields, "align").ok_or_else(|| {
+        invalid_arg(&format!(
+            "ops[{index}].set_paragraph_align has no \"align\" field (use null to clear it)"
+        ))
+    })?;
+    let align = if raw == "null" {
+        None
+    } else {
+        let name = optional_string(index, "set_paragraph_align", &fields, "align")?
+            .ok_or_else(|| {
+                invalid_arg(&format!(
+                    "ops[{index}].set_paragraph_align.align must be a JSON string or null"
+                ))
+            })?;
+        Some(match name.as_str() {
+            "left" => AlignKind::Left,
+            "center" => AlignKind::Center,
+            "right" => AlignKind::Right,
+            "justify" => AlignKind::Justify,
+            "justify_low" => AlignKind::JustifyLow,
+            "distribute" => AlignKind::Distribute,
+            "thai_distribute" => AlignKind::ThaiDistribute,
+            other => {
+                return Err(XnError::with_details(
+                    XnCode::InvalidArg,
+                    STAGE,
+                    format!(
+                        "ops[{index}].set_paragraph_align.align {other:?} is not a supported alignment"
+                    ),
+                    &named_list_detail("supported_alignments", SUPPORTED_ALIGNMENTS),
+                ))
+            }
+        })
+    };
+
+    Ok(TxnOp::SetParagraphAlign {
+        target,
+        shape_hex,
+        paragraph,
+        align,
+    })
+}
+
+/// `set_shape_fill{target:"<hex>", fill}` where `fill` is either
+/// `{"solid":"RRGGBB"}` or the string `"none"`.
+///
+/// **`"none"` writes an explicit `<a:noFill/>`; it does not remove the
+/// fill.** That is `xenon_model::edit::ShapeFillEdit::None`'s own
+/// documented meaning and the grammar keeps the same word rather than
+/// inventing a clearer one, so a reader moving between the two layers does
+/// not have to translate. There is no spelling for "return this shape to
+/// inheriting its fill" because no write primitive offers it.
+fn parse_set_shape_fill(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_fill", body)?;
+    let target = required_string(index, "set_shape_fill", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let raw = last_field(&fields, "fill").ok_or_else(|| {
+        invalid_arg(&format!("ops[{index}].set_shape_fill has no \"fill\" field"))
+    })?;
+
+    // Two shapes: the string "none", or an object naming one colour.
+    let fill = if raw.trim_start().starts_with('"') {
+        let word = optional_string(index, "set_shape_fill", &fields, "fill")?.unwrap_or_default();
+        if word == "none" {
+            ShapeFillEdit::None
+        } else {
+            return Err(invalid_arg(&format!(
+                "ops[{index}].set_shape_fill.fill {word:?} is not recognized \
+                 (expected \"none\" or {{\"solid\":\"RRGGBB\"}})"
+            )));
+        }
+    } else {
+        let inner = object_fields(raw).map_err(|e| {
+            invalid_arg(&format!(
+                "ops[{index}].set_shape_fill.fill must be \"none\" or a JSON object: {e}"
+            ))
+        })?;
+        let hex = required_string(index, "set_shape_fill", &inner, "solid")?;
+        // Validated here as well as in the write primitive: this is the
+        // pre-dispatch check SPEC-07's Security section requires, and it
+        // means a malformed colour is refused before any op in the
+        // transaction has run rather than mid-apply.
+        parse_rgb_triplet(index, "set_shape_fill", &target, &hex)?;
+        ShapeFillEdit::Solid { rgb_hex: hex }
+    };
+
+    Ok(TxnOp::SetShapeFill {
+        target,
+        shape_hex,
+        fill,
+    })
+}
+
+/// `reorder_shape_z{target:"<hex>", direction}`.
+fn parse_reorder_shape_z(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "reorder_shape_z", body)?;
+    let target = required_string(index, "reorder_shape_z", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let name = required_string(index, "reorder_shape_z", &fields, "direction")?;
+    let direction = match name.as_str() {
+        "forward" => ZOrderMove::Forward,
+        "backward" => ZOrderMove::Backward,
+        "front" => ZOrderMove::ToFront,
+        "back" => ZOrderMove::ToBack,
+        other => {
+            return Err(XnError::with_details(
+                XnCode::InvalidArg,
+                STAGE,
+                format!(
+                    "ops[{index}].reorder_shape_z.direction {other:?} is not a supported direction"
+                ),
+                &named_list_detail("supported_directions", SUPPORTED_Z_DIRECTIONS),
+            ))
+        }
+    };
+    Ok(TxnOp::ReorderShapeZ {
+        target,
+        shape_hex,
+        direction,
+    })
+}
+
+/// `duplicate_shape{target:"<hex>"}` — no options, the same bare shape
+/// target `delete_shape` takes.
+fn parse_duplicate_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "duplicate_shape", body)?;
+    let target = required_string(index, "duplicate_shape", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    Ok(TxnOp::DuplicateShape { target, shape_hex })
+}
+
+/// `set_shape_line{target:"<hex>", color_rgb?, width_emu?}` — the natural
+/// pair to `set_shape_fill`, and optional-fielded like
+/// `set_shape_transform` because an outline has two independent
+/// properties a caller may want to change separately.
+fn parse_set_shape_line(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_line", body)?;
+    let target = required_string(index, "set_shape_line", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let rgb_hex = match optional_string(index, "set_shape_line", &fields, "color_rgb")? {
+        None => None,
+        Some(hex) => {
+            // Validated here, then handed on as the string the primitive
+            // wants: the check is what belongs pre-dispatch, the
+            // normalization is the primitive's.
+            parse_rgb_triplet(index, "set_shape_line", &target, &hex)?;
+            Some(hex)
+        }
+    };
+    let width_emu = integer_field(index, "set_shape_line", &fields, "width_emu")?;
+    if let Some(w) = width_emu {
+        if w < 0 {
+            return Err(rejected(
+                index,
+                "set_shape_line",
+                Some(&target),
+                &format!("width_emu {w} is negative"),
+            ));
+        }
+    }
+
+    let line = ShapeLineEdit { rgb_hex, width_emu };
+    if line.rgb_hex.is_none() && line.width_emu.is_none() {
+        return Err(rejected(
+            index,
+            "set_shape_line",
+            Some(&target),
+            "names no field to change (color_rgb/width_emu are each optional, \
+             but at least one is required)",
+        ));
+    }
+    Ok(TxnOp::SetShapeLine {
+        target,
+        shape_hex,
+        line,
+    })
+}
+
+/// `insert_paragraph{target:"<hex>", at, text}`.
+///
+/// **A shape target plus an index, not a `:p<N>` target.** The paragraph
+/// being created does not exist, so it cannot be named; `at` says where it
+/// should land, with `0..=len` splice semantics (an `at` equal to the
+/// current count appends). This is the same shape `add_shape` takes for
+/// the same reason.
+fn parse_insert_paragraph(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "insert_paragraph", body)?;
+    let target = required_string(index, "insert_paragraph", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let at = required_ordinal(index, "insert_paragraph", &fields, "at")?;
+    let text = required_string(index, "insert_paragraph", &fields, "text")?;
+    check_text_ceiling(index, "insert_paragraph", &target, &text)?;
+    Ok(TxnOp::InsertParagraph {
+        target,
+        shape_hex,
+        at,
+        text,
+    })
+}
+
+/// `delete_paragraph{target:"<hex>:p<N>"}` — the paragraph exists, so it is
+/// named rather than indexed.
+fn parse_delete_paragraph(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "delete_paragraph", body)?;
+    let target = required_string(index, "delete_paragraph", &fields, "target")?;
+    let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
+    Ok(TxnOp::DeleteParagraph {
+        target,
+        shape_hex,
+        paragraph,
+    })
+}
+
+/// `insert_run{target:"<hex>:p<N>", at, text}` — a paragraph target plus an
+/// index, mirroring `insert_paragraph` one level down.
+fn parse_insert_run(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "insert_run", body)?;
+    let target = required_string(index, "insert_run", &fields, "target")?;
+    let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
+    let at = required_ordinal(index, "insert_run", &fields, "at")?;
+    let text = required_string(index, "insert_run", &fields, "text")?;
+    check_text_ceiling(index, "insert_run", &target, &text)?;
+    Ok(TxnOp::InsertRun {
+        target,
+        shape_hex,
+        paragraph,
+        at,
+        text,
+    })
+}
+
+/// `delete_run{target:"<hex>:p<N>:r<M>"}`.
+fn parse_delete_run(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "delete_run", body)?;
+    let target = required_string(index, "delete_run", &fields, "target")?;
+    let (shape_hex, paragraph, run) = parse_run_target(&target)?;
+    Ok(TxnOp::DeleteRun {
+        target,
+        shape_hex,
+        paragraph,
+        run,
+    })
+}
+
+/// `set_run_hyperlink{target:"<hex>:p<N>:r<M>", url}`.
+///
+/// **`url` is required but nullable**, the same distinction
+/// `set_paragraph_align` draws for `align`: `null` means "remove the link
+/// this run has", omitting the field is a malformed op. An empty string is
+/// neither — it is a rejected value, because an `a:hlinkClick` pointing at
+/// nothing is not a link.
+fn parse_set_run_hyperlink(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_run_hyperlink", body)?;
+    let target = required_string(index, "set_run_hyperlink", &fields, "target")?;
+    let (shape_hex, paragraph, run) = parse_run_target(&target)?;
+
+    let raw = last_field(&fields, "url").ok_or_else(|| {
+        invalid_arg(&format!(
+            "ops[{index}].set_run_hyperlink has no \"url\" field (use null to remove one)"
+        ))
+    })?;
+    let url = if raw == "null" {
+        None
+    } else {
+        let value = optional_string(index, "set_run_hyperlink", &fields, "url")?.ok_or_else(
+            || {
+                invalid_arg(&format!(
+                    "ops[{index}].set_run_hyperlink.url must be a JSON string or null"
+                ))
+            },
+        )?;
+        if value.is_empty() {
+            return Err(rejected(
+                index,
+                "set_run_hyperlink",
+                Some(&target),
+                "url is empty; use null to remove a link rather than setting an empty one",
+            ));
+        }
+        check_text_ceiling(index, "set_run_hyperlink", &target, &value)?;
+        Some(value)
+    };
+
+    Ok(TxnOp::SetRunHyperlink {
+        target,
+        shape_hex,
+        paragraph,
+        run,
+        url,
+    })
+}
+
+/// A required non-negative `u32` field — the `at` index the two insert ops
+/// take. Separate from [`integer_field`] because these are ordinals, and a
+/// negative ordinal is a caller mistake worth its own message rather than
+/// an `i64` that fails a conversion later.
+fn required_ordinal(
+    index: usize,
+    op: &str,
+    fields: &[(String, String)],
+    key: &str,
+) -> Result<u32, XnError> {
+    let value = integer_field(index, op, fields, key)?
+        .ok_or_else(|| invalid_arg(&format!("ops[{index}].{op} has no {key:?} field")))?;
+    u32::try_from(value).map_err(|_| {
+        invalid_arg(&format!(
+            "ops[{index}].{op}.{key} {value} is not a 0-based index"
+        ))
+    })
+}
+
+/// DM-REQ-17's 100k-char text ceiling, applied to every op that writes
+/// text. Shared rather than repeated so the four cannot drift apart.
+fn check_text_ceiling(
+    index: usize,
+    op: &str,
+    target: &str,
+    text: &str,
+) -> Result<(), XnError> {
+    if text.chars().count() > MAX_RUN_TEXT_CHARS {
+        return Err(rejected(
+            index,
+            op,
+            Some(target),
+            &format!(
+                "text is {} chars, over DM-REQ-17's {MAX_RUN_TEXT_CHARS}-char ceiling",
+                text.chars().count()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Six hex digits to an `(r, g, b)` triple. `#RRGGBB` is refused rather
+/// than stripped: accepting two spellings for one value leaves a caller
+/// unsure which is canonical, and the write primitives accept only this
+/// one.
+fn parse_rgb_triplet(
+    index: usize,
+    op: &str,
+    target: &str,
+    hex: &str,
+) -> Result<(u8, u8, u8), XnError> {
+    let bad = || {
+        rejected(
+            index,
+            op,
+            Some(target),
+            &format!("colour {hex:?} is not six hex digits (\"RRGGBB\", no leading #)"),
+        )
+    };
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let channel = |at: usize| -> Result<u8, XnError> {
+        let slice = hex.get(at..at + 2).ok_or_else(bad)?;
+        u8::from_str_radix(slice, 16).map_err(|_| bad())
+    };
+    Ok((channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// `{"<name>":[...]}` — the shared shape of every "here is what *is*
+/// accepted" error detail in this module.
+fn named_list_detail(name: &str, items: &[&str]) -> String {
+    let rendered: Vec<String> = items.iter().map(|i| json_string(i)).collect();
+    format!("{{{}:[{}]}}", json_string(name), rendered.join(","))
+}
+
+/// `"<hex>:p<N>"` — this grammar's third target form, after the bare shape
+/// ObjectId and the composite run id.
+///
+/// Deliberately reuses [`parse_index`], so `p+0` and `pX` fail here for
+/// the identical reasons they fail in a run target; a caller does not have
+/// to learn two index spellings.
+fn parse_paragraph_target(target: &str) -> Result<(String, u32), XnError> {
+    let parts: Vec<&str> = target.split(':').collect();
+    let [hex, para] = parts[..] else {
+        return Err(invalid_arg(&format!(
+            "target {target:?} is not of the form \"<shape-object-id-hex>:p<paragraph>\""
+        )));
+    };
+    if !is_object_id_hex(hex) {
+        return Err(invalid_arg(&format!(
+            "target {target:?} does not start with a 32-lowercase-hex ObjectId"
+        )));
+    }
+    Ok((hex.to_string(), parse_index(target, para, 'p')?))
 }
 
 /// `{"target":"<hex>"}` — the whole of `set_shape_transform`'s target
@@ -1089,7 +1926,17 @@ mod tests {
         );
         assert_eq!(one_op(&json).name(), "set_run_text");
 
-        let err = parse_transaction(r#"{"ops":[{"set_run_style":{"target":"x"}}]}"#).unwrap_err();
+        // `set_run_font`, not `set_run_style`: this test used the latter as
+        // its "unknown op" example until that became a real op, at which
+        // point it started asserting about a target error instead. The
+        // example has to be a name the set genuinely does not contain, and
+        // `SUPPORTED_OPS` is checked below so a future addition of this one
+        // fails here loudly rather than silently weakening the test.
+        assert!(
+            !SUPPORTED_OPS.contains(&"set_run_font"),
+            "this test's example op must not be a real op"
+        );
+        let err = parse_transaction(r#"{"ops":[{"set_run_font":{"target":"x"}}]}"#).unwrap_err();
         assert_eq!(err.code(), 1);
         assert_eq!(err.name(), "E_INVALID_ARG");
         assert!(err.message().contains("unknown op"));
@@ -1269,7 +2116,21 @@ mod tests {
         );
         assert_eq!(
             &SUPPORTED_OPS[3..],
-            &["add_shape", "delete_shape"],
+            &[
+                "add_shape",
+                "delete_shape",
+                "set_run_style",
+                "set_paragraph_align",
+                "set_shape_fill",
+                "reorder_shape_z",
+                "duplicate_shape",
+                "set_shape_line",
+                "insert_paragraph",
+                "delete_paragraph",
+                "insert_run",
+                "delete_run",
+                "set_run_hyperlink",
+            ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
         );
@@ -1323,7 +2184,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.2");
+        assert_eq!(OP_SET_VERSION, "0.4");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -1488,5 +2349,395 @@ mod tests {
             record.contains(&format!(r#""op_set_version":"{OP_SET_VERSION}""#)),
             "the refusal must say which op-set revision answered: {record}"
         );
+    }
+
+    /// The five style/order ops parse their whole field sets.
+    #[test]
+    fn the_style_and_order_ops_parse_their_field_sets() {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_run_style":{{"target":"{HEX}:p1:r2","bold":true,"italic":false,"underline":true,"size_centipt":2400,"color_rgb":"ff8800"}}}}]}}"#
+        ))
+        .expect("a full set_run_style must parse");
+        assert_eq!(
+            ops,
+            vec![TxnOp::SetRunStyle {
+                target: format!("{HEX}:p1:r2"),
+                shape_hex: HEX.to_string(),
+                paragraph: 1,
+                run: 2,
+                edit: RunStyleEdit {
+                    color_rgb: Some((0xFF, 0x88, 0x00)),
+                    bold: Some(true),
+                    italic: Some(false),
+                    underline: Some(true),
+                    size_centipt: Some(2400),
+                },
+            }]
+        );
+
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_paragraph_align":{{"target":"{HEX}:p0","align":"center"}}}}]}}"#
+        ))
+        .expect("set_paragraph_align must parse");
+        assert_eq!(
+            ops,
+            vec![TxnOp::SetParagraphAlign {
+                target: format!("{HEX}:p0"),
+                shape_hex: HEX.to_string(),
+                paragraph: 0,
+                align: Some(AlignKind::Center),
+            }]
+        );
+
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":{{"solid":"00FF00"}}}}}}]}}"#
+        ))
+        .expect("a solid fill must parse");
+        assert_eq!(
+            ops,
+            vec![TxnOp::SetShapeFill {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                fill: ShapeFillEdit::Solid {
+                    rgb_hex: "00FF00".to_string()
+                },
+            }]
+        );
+
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"reorder_shape_z":{{"target":"{HEX}","direction":"front"}}}}]}}"#
+        ))
+        .expect("reorder_shape_z must parse");
+        assert_eq!(
+            ops,
+            vec![TxnOp::ReorderShapeZ {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                direction: ZOrderMove::ToFront,
+            }]
+        );
+
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"duplicate_shape":{{"target":"{HEX}"}}}}]}}"#
+        ))
+        .expect("duplicate_shape must parse");
+        assert_eq!(
+            ops,
+            vec![TxnOp::DuplicateShape {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+            }]
+        );
+    }
+
+    /// **`align: null` and an absent `align` are different things**, and
+    /// the grammar must keep them apart: `null` means "remove the
+    /// attribute, restore inheritance", while omitting the field is a
+    /// malformed op. Collapsing the two would make a typo silently perform
+    /// a deinherit.
+    #[test]
+    fn a_null_alignment_clears_it_while_an_absent_one_is_malformed() {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_paragraph_align":{{"target":"{HEX}:p0","align":null}}}}]}}"#
+        ))
+        .expect("an explicit null must parse");
+        let TxnOp::SetParagraphAlign { align, .. } = &ops[0] else {
+            panic!("expected SetParagraphAlign");
+        };
+        assert_eq!(*align, None, "null means clear, and reaches the engine as None");
+
+        let err = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_paragraph_align":{{"target":"{HEX}:p0"}}}}]}}"#
+        ))
+        .expect_err("an absent align must be refused, not treated as null");
+        assert_eq!(err.code(), XnCode::InvalidArg.as_i32(), "{}", err.record());
+    }
+
+    /// `set_shape_fill` takes two differently-shaped values, and the string
+    /// one is not a colour.
+    #[test]
+    fn set_shape_fill_accepts_a_solid_object_or_the_none_string() {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":"none"}}}}]}}"#
+        ))
+        .expect(r#""none" must parse"#);
+        let TxnOp::SetShapeFill { fill, .. } = &ops[0] else {
+            panic!("expected SetShapeFill");
+        };
+        assert!(matches!(fill, ShapeFillEdit::None));
+
+        for bad in [
+            format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":"transparent"}}}}]}}"#),
+            format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}"}}}}]}}"#),
+            format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":{{}}}}}}]}}"#),
+        ] {
+            assert!(parse_transaction(&bad).is_err(), "must be refused: {bad}");
+        }
+    }
+
+    /// Colours are six bare hex digits. A `#` prefix is REFUSED rather than
+    /// stripped: two accepted spellings for one value leaves a caller
+    /// unsure which is canonical, and the write primitives accept only one.
+    #[test]
+    fn colours_are_six_bare_hex_digits_and_a_hash_prefix_is_refused() {
+        for good in ["000000", "ffffff", "AbCdEf"] {
+            let txn = format!(
+                r#"{{"ops":[{{"set_run_style":{{"target":"{HEX}:p0:r0","color_rgb":"{good}"}}}}]}}"#
+            );
+            assert!(parse_transaction(&txn).is_ok(), "{good} must be accepted");
+        }
+        for bad in ["#ffffff", "fff", "ffffffff", "gggggg", ""] {
+            let txn = format!(
+                r#"{{"ops":[{{"set_run_style":{{"target":"{HEX}:p0:r0","color_rgb":"{bad}"}}}}]}}"#
+            );
+            let err = parse_transaction(&txn).expect_err("must be refused: {bad}");
+            assert_eq!(
+                err.code(),
+                XnCode::MutationRejected.as_i32(),
+                "{bad}: {}",
+                err.record()
+            );
+        }
+    }
+
+    /// An all-absent `set_run_style` is a refusal, not a silent success —
+    /// the same rule `set_shape_transform` already applies.
+    #[test]
+    fn a_run_style_naming_no_field_is_refused() {
+        let err = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_run_style":{{"target":"{HEX}:p0:r0"}}}}]}}"#
+        ))
+        .expect_err("an empty style edit must be refused");
+        assert_eq!(err.code(), XnCode::MutationRejected.as_i32());
+        assert!(err.message().contains("at least one"), "{}", err.message());
+    }
+
+    /// The paragraph target is this grammar's third form, and it is
+    /// distinct from both neighbours: a run target has one segment too
+    /// many, a bare shape id one too few.
+    #[test]
+    fn the_paragraph_target_form_is_distinct_from_shape_and_run_targets() {
+        assert_eq!(
+            parse_paragraph_target(&format!("{HEX}:p3")).expect("valid"),
+            (HEX.to_string(), 3)
+        );
+        for bad in [
+            format!("{HEX}:p0:r0"),
+            HEX.to_string(),
+            format!("{HEX}:r0"),
+            format!("{HEX}:p+0"),
+            format!("{HEX}:pX"),
+        ] {
+            assert!(
+                parse_paragraph_target(&bad).is_err(),
+                "{bad} must not parse as a paragraph target"
+            );
+        }
+    }
+
+    /// Unknown enum values list what *is* accepted, the same discovery
+    /// shape unknown op names and shape kinds already use.
+    #[test]
+    fn unknown_alignments_and_directions_list_the_accepted_values() {
+        let err = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_paragraph_align":{{"target":"{HEX}:p0","align":"middle"}}}}]}}"#
+        ))
+        .expect_err("an unknown alignment must be refused");
+        for name in SUPPORTED_ALIGNMENTS {
+            assert!(err.record().contains(name), "{}", err.record());
+        }
+
+        let err = parse_transaction(&format!(
+            r#"{{"ops":[{{"reorder_shape_z":{{"target":"{HEX}","direction":"up"}}}}]}}"#
+        ))
+        .expect_err("an unknown direction must be refused");
+        for name in SUPPORTED_Z_DIRECTIONS {
+            assert!(err.record().contains(name), "{}", err.record());
+        }
+    }
+
+    /// The six text-structure / line / hyperlink ops parse their field
+    /// sets, across all three target forms.
+    #[test]
+    fn the_structure_ops_parse_across_all_three_target_forms() {
+        // Shape target + index, because the paragraph does not exist yet.
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"insert_paragraph":{{"target":"{HEX}","at":2,"text":"hi"}}}}]}}"#
+            ))
+            .expect("insert_paragraph"),
+            vec![TxnOp::InsertParagraph {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                at: 2,
+                text: "hi".to_string(),
+            }]
+        );
+        // Paragraph target, because it does.
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"delete_paragraph":{{"target":"{HEX}:p3"}}}}]}}"#
+            ))
+            .expect("delete_paragraph"),
+            vec![TxnOp::DeleteParagraph {
+                target: format!("{HEX}:p3"),
+                shape_hex: HEX.to_string(),
+                paragraph: 3,
+            }]
+        );
+        // Paragraph target + index, one level down from insert_paragraph.
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"insert_run":{{"target":"{HEX}:p1","at":0,"text":"x"}}}}]}}"#
+            ))
+            .expect("insert_run"),
+            vec![TxnOp::InsertRun {
+                target: format!("{HEX}:p1"),
+                shape_hex: HEX.to_string(),
+                paragraph: 1,
+                at: 0,
+                text: "x".to_string(),
+            }]
+        );
+        // Run target.
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"delete_run":{{"target":"{HEX}:p1:r4"}}}}]}}"#
+            ))
+            .expect("delete_run"),
+            vec![TxnOp::DeleteRun {
+                target: format!("{HEX}:p1:r4"),
+                shape_hex: HEX.to_string(),
+                paragraph: 1,
+                run: 4,
+            }]
+        );
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_line":{{"target":"{HEX}","color_rgb":"0033CC","width_emu":38100}}}}]}}"#
+            ))
+            .expect("set_shape_line"),
+            vec![TxnOp::SetShapeLine {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                line: ShapeLineEdit {
+                    rgb_hex: Some("0033CC".to_string()),
+                    width_emu: Some(38100),
+                },
+            }]
+        );
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{HEX}:p0:r0","url":"https://example.com"}}}}]}}"#
+            ))
+            .expect("set_run_hyperlink"),
+            vec![TxnOp::SetRunHyperlink {
+                target: format!("{HEX}:p0:r0"),
+                shape_hex: HEX.to_string(),
+                paragraph: 0,
+                run: 0,
+                url: Some("https://example.com".to_string()),
+            }]
+        );
+    }
+
+    /// **The op-to-target-form mapping is not interchangeable**, and this
+    /// is what stops a caller silently addressing the wrong thing: an op
+    /// that names an existing node takes that node's target, and an op that
+    /// creates one takes its parent's plus an index.
+    #[test]
+    fn each_structure_op_accepts_only_its_own_target_form() {
+        let shape = HEX.to_string();
+        let para = format!("{HEX}:p0");
+        let run = format!("{HEX}:p0:r0");
+
+        // Each row: op, the ONE target form it accepts, and the two it must not.
+        let cases: [(&str, &str, [&str; 2]); 4] = [
+            ("delete_paragraph", &para, [&shape, &run]),
+            ("delete_run", &run, [&shape, &para]),
+            ("insert_paragraph", &shape, [&para, &run]),
+            ("insert_run", &para, [&shape, &run]),
+        ];
+        for (op, good, bad_forms) in cases {
+            let extra = if op.starts_with("insert") {
+                r#","at":0,"text":"t""#
+            } else {
+                ""
+            };
+            let ok = format!(r#"{{"ops":[{{"{op}":{{"target":"{good}"{extra}}}}}]}}"#);
+            if let Err(e) = parse_transaction(&ok) {
+                panic!("{op} must accept {good}: {}", e.record());
+            }
+            for bad in bad_forms {
+                let txn = format!(r#"{{"ops":[{{"{op}":{{"target":"{bad}"{extra}}}}}]}}"#);
+                assert!(
+                    parse_transaction(&txn).is_err(),
+                    "{op} must not accept the target form {bad}"
+                );
+            }
+        }
+    }
+
+    /// `url: null` removes, an absent `url` is malformed, and an empty
+    /// string is rejected as a value — three distinct outcomes that a
+    /// laxer grammar would collapse into one.
+    #[test]
+    fn a_hyperlink_url_distinguishes_null_absent_and_empty() {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{HEX}:p0:r0","url":null}}}}]}}"#
+        ))
+        .expect("null must parse as a removal");
+        let TxnOp::SetRunHyperlink { url, .. } = &ops[0] else {
+            panic!("expected SetRunHyperlink");
+        };
+        assert_eq!(*url, None);
+
+        let absent = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{HEX}:p0:r0"}}}}]}}"#
+        ))
+        .expect_err("an absent url must be malformed");
+        assert_eq!(absent.code(), XnCode::InvalidArg.as_i32());
+
+        let empty = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{HEX}:p0:r0","url":""}}}}]}}"#
+        ))
+        .expect_err("an empty url must be rejected as a value");
+        assert_eq!(empty.code(), XnCode::MutationRejected.as_i32());
+        assert!(empty.message().contains("use null"), "{}", empty.message());
+    }
+
+    /// `set_shape_line` refuses an empty edit and a negative width, the
+    /// same value discipline every other optional-fielded op follows.
+    #[test]
+    fn set_shape_line_refuses_an_empty_edit_and_a_negative_width() {
+        let empty = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_shape_line":{{"target":"{HEX}"}}}}]}}"#
+        ))
+        .expect_err("an edit naming nothing must be refused");
+        assert_eq!(empty.code(), XnCode::MutationRejected.as_i32());
+
+        let negative = parse_transaction(&format!(
+            r#"{{"ops":[{{"set_shape_line":{{"target":"{HEX}","width_emu":-1}}}}]}}"#
+        ))
+        .expect_err("a negative width must be refused");
+        assert_eq!(negative.code(), XnCode::MutationRejected.as_i32());
+    }
+
+    /// An insert index is an ordinal: negative is a caller mistake with its
+    /// own message, not a conversion failure reported later.
+    #[test]
+    fn a_negative_insert_index_is_refused_as_an_index() {
+        for txn in [
+            format!(r#"{{"ops":[{{"insert_paragraph":{{"target":"{HEX}","at":-1,"text":"x"}}}}]}}"#),
+            format!(r#"{{"ops":[{{"insert_run":{{"target":"{HEX}:p0","at":-1,"text":"x"}}}}]}}"#),
+        ] {
+            let err = parse_transaction(&txn).expect_err("must be refused");
+            assert_eq!(err.code(), XnCode::InvalidArg.as_i32(), "{}", err.record());
+            assert!(
+                err.message().contains("0-based index"),
+                "the message must say what was wrong: {}",
+                err.message()
+            );
+        }
     }
 }

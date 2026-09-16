@@ -29,10 +29,18 @@ use std::path::PathBuf;
 
 use xenon_model::edit::{
     add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
-    delete_shape_and_reserialize_recording, insert_paragraph_and_reserialize,
-    set_run_text_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
-    NewShapeKind, NewShapeSpec, ShapeTransformEdit,
+    delete_paragraph_and_reserialize_recording, delete_run_and_reserialize_recording,
+    delete_shape_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
+    insert_paragraph_and_reserialize, insert_paragraph_and_reserialize_recording,
+    insert_run_and_reserialize_recording, reorder_shape_z_order_and_reserialize_recording,
+    set_paragraph_alignment_and_reserialize_recording,
+    set_run_hyperlink_and_reserialize_recording, set_run_style_and_reserialize_recording,
+    set_run_text_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
+    set_shape_line_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
+    NewShapeKind, NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit,
+    ZOrderMove,
 };
+use xenon_model::tree::AlignKind;
 use xenon_model::object_id::ObjectId;
 use xenon_opc::changeset::{ChangeSet, StructureChange, Touch};
 
@@ -637,4 +645,368 @@ fn a_refused_shape_lifecycle_call_hands_back_no_declaration() {
     bad.ext = (-1, 10);
     let err = add_shape_and_reserialize_recording(&original, SLIDE1_PART, bad);
     assert!(err.is_err(), "a negative extent must be refused");
+}
+
+// --------------------------------------------- style / order / duplicate
+
+/// `set_run_style` declares one touch PER APPLIED FIELD, in
+/// [`RunStyleEdit`]'s own field order, and nothing for a field left
+/// `None`.
+///
+/// The two-call contrast is what gives this teeth: a caller that only
+/// bolded and a caller that only resized both rewrote one part, and a
+/// single whole-part touch could not tell them apart.
+#[test]
+fn set_run_style_declares_one_touch_per_applied_field() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let (_, all_fields) = set_run_style_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            color_rgb: Some((1, 2, 3)),
+            bold: Some(true),
+            italic: Some(false),
+            underline: Some(true),
+            size_centipt: Some(2400),
+        },
+    )
+    .expect("a five-field style edit");
+    let hex = shape_id.to_hex();
+    assert_eq!(
+        touch_rows(&all_fields),
+        vec![
+            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr/solidFill").as_str())),
+            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str())),
+            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@i").as_str())),
+            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@u").as_str())),
+            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@sz").as_str())),
+        ]
+    );
+    assert!(all_fields.structure().is_empty());
+
+    let (_, bold_only) = set_run_style_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        RunStyleEdit {
+            bold: Some(true),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("a one-field style edit");
+    assert_eq!(
+        touch_rows(&bold_only),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str()))],
+        "a field left None must produce no record at all"
+    );
+}
+
+/// Alignment declares a touch in BOTH directions — setting it and clearing
+/// it. Clearing restores inheritance, which is a real change to the
+/// document, not an absence of one.
+#[test]
+fn set_paragraph_alignment_declares_a_touch_when_clearing_too() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let expected = format!("shape({})/txBody/p[0]/pPr@algn", shape_id.to_hex());
+
+    let (set_bytes, set_log) = set_paragraph_alignment_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        Some(AlignKind::Center),
+    )
+    .expect("setting an alignment");
+    assert_eq!(
+        touch_rows(&set_log),
+        vec![(SLIDE1_PART, Some(expected.as_str()))]
+    );
+
+    let (_, cleared_log) = set_paragraph_alignment_and_reserialize_recording(
+        &set_bytes,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        None,
+    )
+    .expect("clearing it again");
+    assert_eq!(
+        touch_rows(&cleared_log),
+        vec![(SLIDE1_PART, Some(expected.as_str()))],
+        "a clear is a change and must be declared"
+    );
+}
+
+/// Fill declares one touch for a solid colour and for an explicit
+/// `a:noFill` alike — both write the same slot.
+#[test]
+fn set_shape_fill_declares_one_touch_for_either_variant() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let expected = format!("shape({})/spPr/fill", shape_id.to_hex());
+
+    for fill in [
+        ShapeFillEdit::Solid {
+            rgb_hex: "00FF00".to_string(),
+        },
+        ShapeFillEdit::None,
+    ] {
+        let (_, log) = set_shape_fill_and_reserialize_recording(
+            &original,
+            SLIDE1_PART,
+            shape_id,
+            fill,
+        )
+        .expect("a fill edit");
+        assert_eq!(
+            touch_rows(&log),
+            vec![(SLIDE1_PART, Some(expected.as_str()))]
+        );
+        assert!(log.structure().is_empty());
+    }
+}
+
+/// A z-order move declares the DIRECTION it was asked for, so two
+/// different moves on the same shape produce two different records.
+#[test]
+fn reorder_z_declares_the_direction_it_was_asked_for() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let hex = shape_id.to_hex();
+
+    let (_, front) = reorder_shape_z_order_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ZOrderMove::ToFront,
+    )
+    .expect("a z-order move");
+    let (_, back) = reorder_shape_z_order_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ZOrderMove::ToBack,
+    )
+    .expect("the opposite move");
+
+    assert_eq!(
+        touch_rows(&front),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})@z:front").as_str()))]
+    );
+    assert_eq!(
+        touch_rows(&back),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})@z:back").as_str()))]
+    );
+    assert_ne!(
+        touch_rows(&front),
+        touch_rows(&back),
+        "opposite moves must not declare the same thing"
+    );
+}
+
+/// Duplicating a plain shape declares one content touch and no structural
+/// change — no relationship was minted because none was needed.
+///
+/// The `p:pic` case (which DOES mint one, and is the only reachable op
+/// that records a `StructureChange`) needs a fixture carrying an embedded
+/// image; `corpus/00_smoke` has none, so that arm is exercised by
+/// `duplicate_shape_and_reserialize_recording`'s own doc comment and by
+/// the `xenon-model` suite's picture tests rather than claimed here. This
+/// test asserts the arm it can actually reach, and says which one it
+/// cannot.
+#[test]
+fn duplicating_a_plain_shape_declares_a_touch_and_no_structure() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let (_, new_id, log) =
+        duplicate_shape_and_reserialize_recording(&original, SLIDE1_PART, shape_id)
+            .expect("duplicating a real shape");
+
+    assert_ne!(new_id, shape_id, "the copy must have its own identity");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(
+            SLIDE1_PART,
+            Some(format!("spTree/shape({})+", new_id.to_hex()).as_str())
+        )],
+        "one touch, naming the copy"
+    );
+    assert!(
+        log.structure().is_empty(),
+        "a shape with no image relationship mints none, so nothing structural"
+    );
+}
+
+// ------------------------------- text structure / line / hyperlink
+
+const SLIDE1_RELS: &str = "/ppt/slides/_rels/slide1.xml.rels";
+
+/// Paragraph and run lifecycle each declare one touch naming the index
+/// they acted at, marked `+` or `-`.
+#[test]
+fn paragraph_and_run_lifecycle_declare_the_index_they_acted_at() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let hex = shape_id.to_hex();
+
+    let (after_insert, log) = insert_paragraph_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        1,
+        "second".to_string(),
+    )
+    .expect("inserting a paragraph");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[1]+").as_str()))]
+    );
+
+    let (_, log) =
+        delete_paragraph_and_reserialize_recording(&after_insert, SLIDE1_PART, shape_id, 1)
+            .expect("deleting it again");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[1]-").as_str()))]
+    );
+
+    let (after_run, log) =
+        insert_run_and_reserialize_recording(&original, SLIDE1_PART, shape_id, 0, 1, "x".to_string())
+            .expect("inserting a run");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[1]+").as_str()))]
+    );
+
+    let (_, log) = delete_run_and_reserialize_recording(&after_run, SLIDE1_PART, shape_id, 0, 1)
+        .expect("deleting it again");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[1]-").as_str()))]
+    );
+}
+
+/// The line op splits colour and width, the same way the run-style op
+/// splits its five fields.
+#[test]
+fn set_shape_line_declares_one_touch_per_applied_field() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let hex = shape_id.to_hex();
+
+    let (_, both) = set_shape_line_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: Some("0033CC".to_string()),
+            width_emu: Some(38100),
+        },
+    )
+    .expect("a two-field line edit");
+    assert_eq!(
+        touch_rows(&both),
+        vec![
+            (SLIDE1_PART, Some(format!("shape({hex})/spPr/ln/solidFill").as_str())),
+            (SLIDE1_PART, Some(format!("shape({hex})/spPr/ln@w").as_str())),
+        ]
+    );
+
+    let (_, width_only) = set_shape_line_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        ShapeLineEdit {
+            rgb_hex: None,
+            width_emu: Some(12700),
+        },
+    )
+    .expect("a one-field line edit");
+    assert_eq!(
+        touch_rows(&width_only),
+        vec![(SLIDE1_PART, Some(format!("shape({hex})/spPr/ln@w").as_str()))],
+        "a field left None must produce no record"
+    );
+}
+
+/// **The hyperlink op is the only one that can record `RelRemoved`, and
+/// the only one whose log shape has four distinct forms.** Each is
+/// asserted here against the table in its own doc comment.
+#[test]
+fn the_hyperlink_op_declares_relationships_added_and_removed() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+
+    let rel_rows = |cs: &ChangeSet| -> Vec<(&'static str, String)> {
+        cs.structure()
+            .iter()
+            .filter_map(|c| match c {
+                StructureChange::RelAdded { rel_id, .. } => Some(("added", rel_id.clone())),
+                StructureChange::RelRemoved { rel_id, .. } => Some(("removed", rel_id.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Set on a run with no link: one addition, and the rels member touched.
+    let (with_link, first) = set_run_hyperlink_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/one".to_string()),
+    )
+    .expect("setting a first link");
+    let added = rel_rows(&first);
+    assert_eq!(added.len(), 1, "exactly one addition: {added:?}");
+    assert_eq!(added[0].0, "added");
+    assert!(
+        first.touches().iter().any(|t| t.part == SLIDE1_RELS),
+        "the rels member's changed bytes must be explained by a touch"
+    );
+    assert!(
+        first.covers_part_content_change(SLIDE1_RELS),
+        "and it must be the declaration container_loss actually consults"
+    );
+
+    // Replace: a removal of the OLD rid, then an addition of the new one.
+    let (replaced_bytes, replaced) = set_run_hyperlink_and_reserialize_recording(
+        &with_link,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        Some("https://example.com/two".to_string()),
+    )
+    .expect("replacing the link");
+    let rows = rel_rows(&replaced);
+    assert_eq!(rows.len(), 2, "a replace is both, not one: {rows:?}");
+    assert_eq!(rows[0].0, "removed");
+    assert_eq!(rows[0].1, added[0].1, "the rid removed is the one added before");
+    assert_eq!(rows[1].0, "added");
+
+    // Clear: a removal and nothing else.
+    let (_, cleared) = set_run_hyperlink_and_reserialize_recording(
+        &replaced_bytes,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        0,
+        None,
+    )
+    .expect("clearing the link");
+    let rows = rel_rows(&cleared);
+    assert_eq!(rows.len(), 1, "one removal: {rows:?}");
+    assert_eq!(rows[0].0, "removed");
+    assert_eq!(rows[0].1, rel_rows(&replaced)[1].1, "the rid it had");
 }
