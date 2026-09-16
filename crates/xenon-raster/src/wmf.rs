@@ -239,7 +239,29 @@ const PLACEABLE_HEADER_LEN: usize = 22;
 /// `METAHEADER.mtHeaderSize`: always `9` (WORDs) for a conformant WMF.
 const META_HEADER_SIZE_WORDS: u16 = 9;
 
+/// The `META_SETROP2` binary raster operations this module implements.
+///
+/// `R2_COPYPEN` (GDI's own default) simply paints the source. The other
+/// three are not a generality either -- they are the three halves of the
+/// standard Windows *drop-shadow* idiom, and all three occur together in
+/// `poi_45541_Footer`'s own "Project Feasibility Map" preview:
+///
+/// * `R2_NOP` draws nothing at all. It is exact by definition, not an
+///   approximation: GDI evaluates the op and writes the destination back
+///   unchanged, so skipping the paint entirely is the same pixel.
+/// * `R2_XORPEN` is `D ^ S`, used there with a 50%-grey brush over 24
+///   polygons -- the classic "XOR grey" shadow.
+/// * `R2_MASKPEN` is `D & S`, used there with the 8x8 black/white
+///   checkerboard pattern brush below -- the classic halftone shadow.
+///
+/// Every other op (`R2_NOT`, `R2_BLACK`, `R2_MERGEPEN`, ...) still bails
+/// rather than being approximated, for the reason the module doc comment
+/// gives for raster ops generally: a misread op paints a confidently
+/// wrong *color* rather than failing visibly.
 const R2_COPYPEN: u16 = 13;
+const R2_XORPEN: u16 = 7;
+const R2_MASKPEN: u16 = 9;
+const R2_NOP: u16 = 11;
 const POLYFILLMODE_ALTERNATE: u16 = 1;
 const POLYFILLMODE_WINDING: u16 = 2;
 const PS_SOLID: u16 = 0;
@@ -278,6 +300,10 @@ const ROP_SRCCOPY: u32 = 0x00CC_0020;
 const ROP_SRCAND: u32 = 0x0088_00C6;
 const ROP_SRCPAINT: u32 = 0x00EE_0086;
 
+/// `COLORREF`'s `PALETTERGB` form marker -- see [`colorref_to_rgb`] for
+/// why this one resolves and `PALETTEINDEX` does not.
+const COLORREF_PALETTE_RGB: u32 = 0x02;
+
 /// `META_SETBKMODE` values GDI defines: `TRANSPARENT` and `OPAQUE`.
 const BKMODE_TRANSPARENT: u16 = 1;
 const BKMODE_OPAQUE: u16 = 2;
@@ -287,14 +313,32 @@ const BKMODE_OPAQUE: u16 = 2;
 const ETO_OPAQUE: u16 = 0x0002;
 const ETO_CLIPPED: u16 = 0x0004;
 
-/// `META_SETTEXTALIGN`'s only supported value: `TA_LEFT | TA_TOP |
-/// TA_NOUPDATECP`, all three of which are zero -- GDI's own defaults, and
-/// the only value any `Test_Examples` metafile authors. Every other
-/// alignment moves the reference point [`paint_ext_text`] treats as the
-/// text's own left edge (`TA_CENTER`/`TA_RIGHT`) or as its top
-/// (`TA_BASELINE`/`TA_BOTTOM`), so an unrecognized value bails rather
-/// than painting the label in the wrong place.
+/// `META_SETTEXTALIGN` values [`paint_ext_text`] understands.
+///
+/// `TA_DEFAULT` is `TA_LEFT | TA_TOP | TA_NOUPDATECP`, all three of which
+/// are zero -- GDI's own defaults.
+///
+/// `TA_BASELINE` (`0x18`) changes only the *vertical* reference: the
+/// record's own `Y` is the text baseline itself rather than the top of
+/// its cell. That makes it the **easier** of the two to place correctly,
+/// not the harder one -- the baseline is stated outright instead of being
+/// derived from a cell rectangle through the selected face's own
+/// ascent/descent ratio -- and it is what lets a record carrying no
+/// `Rectangle` at all be painted exactly (see [`paint_ext_text`]).
+/// `poi_45541_Footer`'s preview sets it for all 136 of its text records.
+///
+/// The horizontal bits (`TA_RIGHT` = 2, `TA_CENTER` = 6) and `TA_UPDATECP`
+/// (1) are still refused: each moves the point the record's `X` names, so
+/// honoring the value without implementing it would place every label in
+/// the wrong column.
 const TA_DEFAULT: u16 = 0;
+const TA_BASELINE: u16 = 0x0018;
+
+/// The bits of a `META_SETTEXTALIGN` value that select the *vertical*
+/// reference point, isolated so the horizontal and update-CP bits are
+/// checked separately rather than by comparing the whole word against a
+/// short list of literals.
+const TA_VERTICAL_MASK: u16 = 0x0018;
 
 /// `BITMAPINFOHEADER.biSize`: the only DIB header this module reads.
 /// `BITMAPCOREHEADER` (12), `BITMAPV4HEADER` (108) and `BITMAPV5HEADER`
@@ -520,17 +564,64 @@ enum PenState {
     },
 }
 
+/// The side length of a GDI pattern brush tile, in device pixels. GDI
+/// fixes this at 8x8 for `META_DIBCREATEPATTERNBRUSH`, and every such
+/// record in `Test_Examples` declares exactly that; any other size bails
+/// rather than being tiled at a guessed period.
+const PATTERN_TILE_SIDE: usize = 8;
+
+/// One `META_DIBCREATEPATTERNBRUSH` tile, already resolved through its own
+/// DIB color table to plain RGB -- row-major, `PATTERN_TILE_SIDE` square.
+///
+/// The tile is addressed in **device (canvas) pixels** with its origin at
+/// the canvas origin, which is GDI's own rule: a pattern brush's period is
+/// a property of the destination surface, not of the logical coordinate
+/// system, so it does not scale with `META_SETWINDOWEXT`. That is why this
+/// is a flat pixel array rather than anything mapped through
+/// [`map_point`].
+#[derive(Clone, Copy)]
+struct PatternTile {
+    px: [[u8; 3]; PATTERN_TILE_SIDE * PATTERN_TILE_SIDE],
+}
+
+impl PatternTile {
+    fn color_at(&self, x: usize, y: usize) -> [u8; 3] {
+        self.px[(y % PATTERN_TILE_SIDE) * PATTERN_TILE_SIDE + (x % PATTERN_TILE_SIDE)]
+    }
+}
+
 /// A selected brush's resolved paint state, [`PenState`]'s fill-side
 /// sibling.
 #[derive(Clone, Copy)]
 enum BrushState {
     /// `BS_NULL` -- selected, but fills nothing.
     Null,
-    /// `BS_SOLID` only (the ticket's own "solid-color brush fills only --
-    /// no hatch/pattern brushes"); any other `LOGBRUSH.lbStyle` bails at
-    /// `META_CREATEBRUSHINDIRECT` itself, so this variant is the only one
-    /// that ever exists.
+    /// `BS_SOLID`. Hatch brushes still bail at
+    /// `META_CREATEBRUSHINDIRECT` itself.
     Solid { rgb: [u8; 3] },
+    /// A `META_DIBCREATEPATTERNBRUSH` tile. Unlike a hatch brush, nothing
+    /// about this is inferred -- the file states all 64 pixels and their
+    /// own color table, so tiling them is reproduction rather than
+    /// approximation.
+    Pattern { tile: PatternTile },
+}
+
+/// Where a fill's color comes from for one pixel: a single color for a
+/// solid brush, or the tile for a pattern brush. Exists so
+/// [`composite_rop2`] has one loop rather than one per brush kind.
+#[derive(Clone, Copy)]
+enum RopSrc {
+    Solid([u8; 3]),
+    Pattern(PatternTile),
+}
+
+impl RopSrc {
+    fn color_at(&self, x: usize, y: usize) -> [u8; 3] {
+        match self {
+            RopSrc::Solid(rgb) => *rgb,
+            RopSrc::Pattern(tile) => tile.color_at(x, y),
+        }
+    }
 }
 
 /// One MS-WMF Metafile Object Table entry this module tracks. Every
@@ -676,9 +767,96 @@ fn pen_rgb(dc: &DcState) -> Option<[u8; 3]> {
 
 fn brush_rgb(dc: &DcState) -> Option<[u8; 3]> {
     match dc.brush {
-        BrushState::Null => None,
+        BrushState::Null | BrushState::Pattern { .. } => None,
         BrushState::Solid { rgb } => Some(rgb),
     }
+}
+
+/// The current brush as a [`RopSrc`], or `None` for `BS_NULL` (nothing to
+/// fill with).
+fn brush_src(dc: &DcState) -> Option<RopSrc> {
+    match dc.brush {
+        BrushState::Null => None,
+        BrushState::Solid { rgb } => Some(RopSrc::Solid(rgb)),
+        BrushState::Pattern { tile } => Some(RopSrc::Pattern(tile)),
+    }
+}
+
+/// Whether the current DC paints through [`composite_rop2`]'s own
+/// whole-pixel path rather than `tiny-skia`'s anti-aliased fill.
+///
+/// This is deliberately narrow. Anything GDI's default `R2_COPYPEN` with
+/// a solid brush already painted keeps painting through the exact same
+/// anti-aliased `fill_path` it always did, byte for byte -- only a
+/// non-default raster op or a pattern brush (neither of which could be
+/// decoded at all before) takes the new path. A broader switch would
+/// silently re-render every metafile this module already handled.
+fn needs_rop_composite(dc: &DcState) -> bool {
+    dc.rop2 != R2_COPYPEN || matches!(dc.brush, BrushState::Pattern { .. })
+}
+
+/// Applies one GDI **binary** raster operation between the destination
+/// pixels a path covers and the brush's own color, in place.
+///
+/// `tiny-skia` has no bitwise blend mode, so this is a hand-written loop
+/// over the covered pixels -- the same posture, and the same reasoning, as
+/// [`blit_dib_rop`]'s ternary-op loop: it keeps the result a pure function
+/// of the destination bytes, the brush and the coverage mask, with no
+/// blend approximation in between.
+///
+/// **Coverage is whole-pixel, never anti-aliased.** A GDI raster op is
+/// defined on whole device pixels; there is no such thing as XOR-ing 40%
+/// of a pixel. The mask is therefore filled with `anti_alias` off and read
+/// as a strict in/out test, which is also what keeps the operation
+/// *involutive* -- XOR-ing the same region twice must restore the original
+/// pixels exactly, and a fractional blend would not.
+///
+/// **Only fully opaque destination pixels are touched**, for the reason
+/// [`blit_dib_rop`] gives at length: this module's canvas uses alpha 0 for
+/// "no record has painted here yet", a state GDI's own alpha-less playback
+/// surface cannot express and therefore gives no answer for. Skipping
+/// those leaves the canvas as unpainted as it already was and keeps
+/// `tiny-skia`'s premultiplication invariant intact. Where alpha is 255,
+/// premultiplied and straight bytes coincide, so the op runs on the file's
+/// own color values with no conversion.
+fn composite_rop2(
+    pm: &mut Pixmap,
+    path: &tiny_skia::Path,
+    rule: FillRule,
+    rop2: u16,
+    src: RopSrc,
+) -> Option<()> {
+    if rop2 == R2_NOP {
+        return Some(());
+    }
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let mut mask = Mask::new(pm.width(), pm.height())?;
+    mask.fill_path(path, rule, false, Transform::identity());
+    let cov = mask.data();
+    let data = pm.data_mut();
+    for y in 0..h {
+        for x in 0..w {
+            if cov[y * w + x] < 128 {
+                continue;
+            }
+            let d = (y * w + x) * 4;
+            if data[d + 3] != 255 {
+                continue;
+            }
+            let s = src.color_at(x, y);
+            for c in 0..3 {
+                data[d + c] = match rop2 {
+                    R2_XORPEN => data[d + c] ^ s[c],
+                    R2_MASKPEN => data[d + c] & s[c],
+                    // R2_COPYPEN, reached only for a pattern brush (a
+                    // solid COPYPEN fill never enters this function --
+                    // see `needs_rop_composite`).
+                    _ => s[c],
+                };
+            }
+        }
+    }
+    Some(())
 }
 
 /// The current pen's stroke width in raster pixels, or `None` for
@@ -724,8 +902,35 @@ fn fill_rule_for(poly_fill_mode: u16) -> FillRule {
 /// using the pen and is filled using using the brush... defined in the
 /// playback device context" wording for both records essentially
 /// verbatim.
-fn paint_box(pm: &mut Pixmap, cw: u32, dc: &DcState, rect: Rect, ellipse: bool) {
-    if let Some(rgb) = brush_rgb(dc) {
+fn paint_box(pm: &mut Pixmap, cw: u32, dc: &DcState, rect: Rect, ellipse: bool) -> Option<()> {
+    // `R2_NOP` writes the destination back unchanged, so it paints
+    // neither the fill nor the outline. Returning here is the whole
+    // operation, exactly.
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    if needs_rop_composite(dc) {
+        if let Some(src) = brush_src(dc) {
+            let mut pb = PathBuilder::new();
+            if ellipse {
+                pb.push_oval(rect);
+            } else {
+                pb.push_rect(rect);
+            }
+            if let Some(path) = pb.finish() {
+                composite_rop2(pm, &path, FillRule::Winding, dc.rop2, src)?;
+            }
+        }
+        // Compositing a *stroke* under a binary raster op would need the
+        // pen's own outline converted to a path and run through the same
+        // loop. No `Test_Examples` metafile does it -- every non-COPYPEN
+        // record in the corpus selects `PS_NULL` first -- so it bails
+        // rather than silently painting the outline as a plain copy,
+        // which would draw a solid border where GDI XOR-ed one.
+        if dc.rop2 != R2_COPYPEN && pen_rgb(dc).is_some() {
+            return None;
+        }
+    } else if let Some(rgb) = brush_rgb(dc) {
         let paint = solid_paint(rgb);
         let mut pb = PathBuilder::new();
         if ellipse {
@@ -753,6 +958,7 @@ fn paint_box(pm: &mut Pixmap, cw: u32, dc: &DcState, rect: Rect, ellipse: bool) 
             pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
+    Some(())
 }
 
 /// `META_PATBLT`'s fill: the brush color over `rect`, and **nothing
@@ -1109,18 +1315,36 @@ fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> 
 /// measurably worse -- mean absolute error over the control 0.52 against
 /// 0.87, where painting no label at all scores 1.59.
 ///
+/// Under **`TA_BASELINE`** none of that derivation happens at all: the
+/// record's own `Y` *is* the baseline, stated outright, so it is used
+/// directly. That is both more accurate and strictly less assumption-laden
+/// than the `TA_TOP` rule above -- and it is what makes a record carrying
+/// no `Rectangle` paintable, since the cell rectangle was the only thing
+/// the `TA_TOP` path needed it for.
+///
 /// **`ETO_CLIPPED` is honored as a real clip**, not just as the extent
 /// bound it also serves: a hostile record whose `Dx` values run the pen
-/// far past its own declared rectangle paints nothing outside it.
+/// far past its own declared rectangle paints nothing outside it. A record
+/// with no `Rectangle` has no clip to apply and none is invented.
+///
+/// **Rotation** (`LOGFONT.Escapement`) advances the pen along the rotated
+/// baseline and rotates each glyph about its own origin by the same angle.
+/// GDI measures escapement in tenths of a degree counterclockwise from the
+/// x-axis; raster space is y-down, so a counterclockwise logical rotation
+/// is a negative `tiny-skia` angle. `Orientation` must equal `Escapement`
+/// -- GDI ties the two together in every mode this module can encounter,
+/// and a file that set them independently would be rotating each glyph
+/// relative to its own line, which is not modeled here.
 ///
 /// `None` -- which declines the whole file -- for every form this cannot
 /// paint faithfully: no selected font, a face the caller could not
-/// resolve, a positive or zero `LOGFONT.Height`, rotated text, an
-/// underlined/struck-out `LOGFONT`, a non-`TRANSPARENT` background mode,
-/// a non-default text alignment, a non-ASCII byte in the string, or a
-/// missing `Dx` array. Each is refused rather than approximated for the
-/// same reason as everywhere else in this module, and each is pinned by
-/// its own test.
+/// resolve, a positive or zero `LOGFONT.Height`, an escapement that
+/// disagrees with its orientation, an underlined/struck-out `LOGFONT`, a
+/// non-`TRANSPARENT` background mode, a horizontal or update-CP text
+/// alignment, a `TA_TOP` record with no `Rectangle` to derive a baseline
+/// from, a non-ASCII byte in the string, or a missing `Dx` array. Each is
+/// refused rather than approximated for the same reason as everywhere else
+/// in this module, and each is pinned by its own test.
 #[allow(clippy::too_many_arguments)]
 fn paint_ext_text(
     pm: &mut Pixmap,
@@ -1128,18 +1352,45 @@ fn paint_ext_text(
     ch: u32,
     dc: &DcState,
     start_x: i32,
-    rect: (i32, i32, i32, i32),
+    start_y: i32,
+    rect: Option<(i32, i32, i32, i32)>,
     text: &[u8],
     dx: &[i16],
 ) -> Option<()> {
-    if dc.bk_mode != BKMODE_TRANSPARENT || dc.text_align != TA_DEFAULT {
-        return None;
+    if dc.bk_mode != BKMODE_TRANSPARENT {
+        return refuse_text("background mode is not TRANSPARENT");
     }
-    let font = dc.font?;
-    if font.escapement != 0 || font.orientation != 0 || font.decorated || font.height >= 0 {
-        return None;
+    // Text under a binary raster op would have to composite every glyph
+    // through `composite_rop2`. No corpus metafile does it, so it bails
+    // rather than painting the label as a plain copy.
+    if dc.rop2 != R2_COPYPEN {
+        return refuse_text("text under a non-COPYPEN raster op");
     }
-    let face = font.face?;
+    // Only the vertical reference point varies; a horizontal alignment
+    // (`TA_RIGHT`/`TA_CENTER`) or `TA_UPDATECP` moves the point `start_x`
+    // names and is refused.
+    if dc.text_align & !TA_VERTICAL_MASK != 0 {
+        return refuse_text("horizontal or update-CP text alignment");
+    }
+    let vertical = dc.text_align & TA_VERTICAL_MASK;
+    if vertical != TA_DEFAULT && vertical != TA_BASELINE {
+        return refuse_text("unrecognized vertical text alignment");
+    }
+    let Some(font) = dc.font else {
+        return refuse_text("no font selected");
+    };
+    if font.escapement != font.orientation {
+        return refuse_text("escapement disagrees with orientation");
+    }
+    if font.decorated {
+        return refuse_text("underlined or struck-out LOGFONT");
+    }
+    if font.height >= 0 {
+        return refuse_text("LOGFONT.Height is not negative (em size)");
+    }
+    let Some(face) = font.face else {
+        return refuse_text("caller resolved no face for the LOGFONT");
+    };
     // Every byte must be plain ASCII. `LOGFONT.CharSet` names a Windows
     // single- or double-byte code page this module has no tables for,
     // but every one of them agrees with ASCII below 0x80 -- so an
@@ -1147,22 +1398,31 @@ fn paint_ext_text(
     // and a string with any high byte is refused rather than guessed at
     // under an assumed code page.
     if !text.iter().all(|b| (0x20..0x7F).contains(b)) {
-        return None;
+        return refuse_text("non-ASCII byte in the string");
     }
     if text.len() != dx.len() {
-        return None;
+        return refuse_text("Dx advance array missing or the wrong length");
     }
-    let (left, top, right, bottom) = rect;
-    let clip_rect = box_rect(dc, cw, ch, left, top, right, bottom)?;
-    let mut clip = Mask::new(pm.width(), pm.height())?;
-    let mut clip_pb = PathBuilder::new();
-    clip_pb.push_rect(clip_rect);
-    clip.fill_path(
-        &clip_pb.finish()?,
-        FillRule::Winding,
-        true,
-        Transform::identity(),
-    );
+    // `ETO_CLIPPED` brought a rectangle; honor it as a real clip. A
+    // record without one has nothing to clip against and none is
+    // invented -- the glyphs are simply unclipped, exactly as GDI would
+    // paint them.
+    let clip = match rect {
+        Some((left, top, right, bottom)) => {
+            let clip_rect = box_rect(dc, cw, ch, left, top, right, bottom)?;
+            let mut mask = Mask::new(pm.width(), pm.height())?;
+            let mut clip_pb = PathBuilder::new();
+            clip_pb.push_rect(clip_rect);
+            mask.fill_path(
+                &clip_pb.finish()?,
+                FillRule::Winding,
+                true,
+                Transform::identity(),
+            );
+            Some(mask)
+        }
+        None => None,
+    };
 
     // The em size in canvas pixels. `canvas_dims` is aspect-ratio
     // preserving, so the x and y logical-to-canvas factors agree to
@@ -1175,12 +1435,31 @@ fn paint_ext_text(
     if !(ppem.is_finite() && ppem > 0.0) {
         return None;
     }
-    let (ascent, descent) = crate::glyph::vertical_metrics(face, ppem)?;
-    let cell = ascent + descent;
-    if !(cell.is_finite() && cell > 0.0) {
-        return None;
-    }
-    let baseline = f64::from(top) + f64::from(bottom - top) * f64::from(ascent / cell);
+    // The baseline. Under `TA_BASELINE` the record states it outright;
+    // under `TA_TOP` it is derived from the declared cell rectangle by the
+    // substituted face's own ascent:descent ratio (see this function's own
+    // doc comment for the measurement behind that rule).
+    let baseline = if vertical == TA_BASELINE {
+        f64::from(start_y)
+    } else {
+        let Some((_, top, _, bottom)) = rect else {
+            return refuse_text("TA_TOP record carries no Rectangle to derive a baseline from");
+        };
+        let (ascent, descent) = crate::glyph::vertical_metrics(face, ppem)?;
+        let cell = ascent + descent;
+        if !(cell.is_finite() && cell > 0.0) {
+            return None;
+        }
+        f64::from(top) + f64::from(bottom - top) * f64::from(ascent / cell)
+    };
+
+    // GDI's escapement is tenths of a degree, counterclockwise from the
+    // x-axis. The pen advances along that direction in logical space --
+    // `+x` scaled by cos, `-y` by sin, because logical y grows downward
+    // here while the angle is measured the conventional way up.
+    let angle_deg = f64::from(font.escapement) / 10.0;
+    let rotated = font.escapement != 0;
+    let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
 
     // The pen starts at the record's own `X` (under `TA_LEFT`, the left
     // edge of the first character's own cell) and advances by each
@@ -1188,21 +1467,26 @@ fn paint_ext_text(
     // substituted face, which is exactly what would misplace every
     // character after the first.
     let paint = solid_paint(dc.text_color);
-    let mut pen_x = f64::from(start_x);
+    let mut pen = 0f64;
     for (byte, advance) in text.iter().zip(dx.iter()) {
         let glyph = crate::glyph::glyph_id_for_char(face, char::from(*byte))?;
-        let (ox, oy) = map_point_f64(dc, cw, ch, pen_x, baseline);
+        let lx = f64::from(start_x) + pen * cos_a;
+        let ly = baseline - pen * sin_a;
+        let (ox, oy) = map_point_f64(dc, cw, ch, lx, ly);
         let outline = crate::glyph::glyph_path_at(face, glyph, ppem, ox, oy, false)?;
         if let Some(path) = crate::backend::glyph_sk_path(&outline) {
-            pm.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                Some(&clip),
-            );
+            // Raster space is y-down, so a counterclockwise logical
+            // rotation is a negative angle here. Rotating about the
+            // glyph's own origin keeps it anchored to the baseline point
+            // the advance chain just placed.
+            let transform = if rotated {
+                Transform::from_rotate_at(-angle_deg as f32, ox, oy)
+            } else {
+                Transform::identity()
+            };
+            pm.fill_path(&path, &paint, FillRule::Winding, transform, clip.as_ref());
         }
-        pen_x += f64::from(*advance);
+        pen += f64::from(*advance);
     }
     Some(())
 }
@@ -1220,8 +1504,32 @@ fn box_rect(dc: &DcState, cw: u32, ch: u32, left: i32, top: i32, right: i32, bot
 /// e.g. an inner contour subtracting a hole under `EvenOdd`), then each
 /// contour's own outline stroked with the current pen. `META_POLYGON`
 /// calls this with a single-element `subpaths`.
-fn paint_polygon(pm: &mut Pixmap, cw: u32, ch: u32, dc: &DcState, subpaths: &[Vec<(i32, i32)>]) {
-    if let Some(rgb) = brush_rgb(dc) {
+fn paint_polygon(
+    pm: &mut Pixmap,
+    cw: u32,
+    ch: u32,
+    dc: &DcState,
+    subpaths: &[Vec<(i32, i32)>],
+) -> Option<()> {
+    // See `paint_box`: `R2_NOP` paints neither fill nor outline.
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    if needs_rop_composite(dc) {
+        if let Some(src) = brush_src(dc) {
+            let mut pb = PathBuilder::new();
+            for pts in subpaths {
+                add_closed_contour(&mut pb, dc, cw, ch, pts);
+            }
+            if let Some(path) = pb.finish() {
+                composite_rop2(pm, &path, fill_rule_for(dc.poly_fill_mode), dc.rop2, src)?;
+            }
+        }
+        // Same refusal, and the same reason, as `paint_box`'s.
+        if dc.rop2 != R2_COPYPEN && pen_rgb(dc).is_some() {
+            return None;
+        }
+    } else if let Some(rgb) = brush_rgb(dc) {
         let mut pb = PathBuilder::new();
         for pts in subpaths {
             add_closed_contour(&mut pb, dc, cw, ch, pts);
@@ -1251,6 +1559,7 @@ fn paint_polygon(pm: &mut Pixmap, cw: u32, ch: u32, dc: &DcState, subpaths: &[Ve
             pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
+    Some(())
 }
 
 fn add_closed_contour(pb: &mut PathBuilder, dc: &DcState, cw: u32, ch: u32, pts: &[(i32, i32)]) {
@@ -1267,12 +1576,29 @@ fn add_closed_contour(pb: &mut PathBuilder, dc: &DcState, cw: u32, ch: u32, pts:
 }
 
 /// `META_POLYLINE`: pen-only, open (never closed/filled).
-fn stroke_polyline(pm: &mut Pixmap, cw: u32, ch: u32, dc: &DcState, pts: &[(i32, i32)]) {
+fn stroke_polyline(
+    pm: &mut Pixmap,
+    cw: u32,
+    ch: u32,
+    dc: &DcState,
+    pts: &[(i32, i32)],
+) -> Option<()> {
+    // `R2_NOP` writes the destination back unchanged: nothing to stroke.
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    // A stroke under a binary raster op would need the pen's own outline
+    // converted to a path and composited, exactly as `paint_box` explains.
+    // No corpus metafile strokes under one, so it bails rather than
+    // painting the line as a plain copy.
+    if dc.rop2 != R2_COPYPEN {
+        return None;
+    }
     let (Some(rgb), Some(width)) = (pen_rgb(dc), pen_width_px(dc, cw)) else {
-        return;
+        return Some(());
     };
     let Some(&(fx, fy)) = pts.first() else {
-        return;
+        return Some(());
     };
     let mut pb = PathBuilder::new();
     let (x0, y0) = map_point(dc, cw, ch, fx, fy);
@@ -1289,11 +1615,19 @@ fn stroke_polyline(pm: &mut Pixmap, cw: u32, ch: u32, dc: &DcState, pts: &[(i32,
         };
         pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
+    Some(())
 }
 
 /// `META_LINETO`: a single open segment from the DC's current position.
-fn stroke_line(pm: &mut Pixmap, cw: u32, ch: u32, dc: &DcState, from: (i32, i32), to: (i32, i32)) {
-    stroke_polyline(pm, cw, ch, dc, &[from, to]);
+fn stroke_line(
+    pm: &mut Pixmap,
+    cw: u32,
+    ch: u32,
+    dc: &DcState,
+    from: (i32, i32),
+    to: (i32, i32),
+) -> Option<()> {
+    stroke_polyline(pm, cw, ch, dc, &[from, to])
 }
 
 fn push_object(objects: &mut Vec<Option<GdiObject>>, obj: GdiObject) {
@@ -1304,12 +1638,32 @@ fn push_object(objects: &mut Vec<Option<GdiObject>>, obj: GdiObject) {
     }
 }
 
-/// A palette-relative `COLORREF` (top byte nonzero: `0x01` =
-/// `PALETTEINDEX`, `0x02` = `PALETTERGB`) returns `None` -- this module's
-/// own doc comment explains why that bails rather than approximates. A
-/// plain `0x00BBGGRR` triple returns its `(R, G, B)` bytes.
+/// A `COLORREF`'s `(R, G, B)` bytes, for the two of its four forms whose
+/// color this module can know exactly.
+///
+/// A plain `0x00BBGGRR` triple is its own answer.
+///
+/// `PALETTERGB` (`0x02BBGGRR`) **also carries its literal RGB**, and that
+/// is the whole difference between it and the form below. It means "the
+/// closest color in the realized logical palette to this RGB" -- a
+/// qualifier that only bites on a palettized display. On a true-color
+/// device GDI uses the stated RGB unchanged, and a true-color device is
+/// precisely what both PowerPoint's own render and this module's canvas
+/// are. So resolving it to its own bytes is exact here, not an
+/// approximation of something unknowable. `poi_45541_Footer`'s preview
+/// writes all 285 of its `META_SETTEXTCOLOR` records and 5 of its pens
+/// this way, which is ordinary for a Windows application of its vintage.
+///
+/// `PALETTEINDEX` (`0x01000000 | index`) still returns `None`, and the
+/// distinction is the point: it carries an *index* into a palette table,
+/// not a color. This module has no palette (`META_CREATEPALETTE` is
+/// unimplemented), so there is nothing to resolve the index against, and
+/// reading its low bytes as if they were RGB would paint a confidently
+/// wrong color -- the exact failure the module doc comment's own
+/// "confidently wrong, worse than the honest hatch" section describes.
+/// `DIBINDEX` (`0x10`) bails for the same reason.
 fn colorref_to_rgb(v: u32) -> Option<[u8; 3]> {
-    if v >> 24 != 0 {
+    if v >> 24 != 0 && v >> 24 != COLORREF_PALETTE_RGB {
         return None;
     }
     Some([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8])
@@ -1337,6 +1691,44 @@ fn ensure_canvas<'a>(
     canvas.as_mut()
 }
 
+/// Names the record that made a decode decline, on stderr, when
+/// `XENON_WMF_TRACE` is set in the environment. Silent otherwise, and it
+/// changes no pixel either way.
+///
+/// **Why a diagnostic rather than a skip.** This module's contract is
+/// all-or-nothing on purpose (see the module doc comment), so a single
+/// unimplemented record silently turns a whole metafile into the caller's
+/// hatch/OLE placeholder. That posture is deliberate and stays -- but its
+/// cost is that the *reason* is invisible from outside, and a wrong guess
+/// at which record was responsible is expensive: this function exists
+/// because two separate investigations of `poi_45541_Footer`'s preview
+/// each named a set of opcodes that in fact already had match arms, and
+/// the real refusals (a `META_EXTTEXTOUT` carrying no `Rectangle`, a
+/// `TA_BASELINE` alignment, three non-`COPYPEN` raster ops, and a pattern
+/// brush) were nowhere on either list. One `XENON_WMF_TRACE=1` run now
+/// answers in a second what a byte-level census got wrong twice.
+///
+/// It reports the *first* refusal only, because that is where the decode
+/// actually stops -- there is no second one to find until the first is
+/// fixed.
+fn trace_decline(rd_function: u16, record_index: usize, why: &str) {
+    if std::env::var_os("XENON_WMF_TRACE").is_some() {
+        eprintln!("wmf: declined at record {record_index} ({rd_function:#06x}): {why}");
+    }
+}
+
+/// [`paint_ext_text`]'s own refusal channel: names which of its many
+/// guards declined, then returns `None` so the caller's `?` declines the
+/// file exactly as before. `META_EXTTEXTOUT` has by far the most refusal
+/// conditions of any record here, so "the decode stopped at an
+/// EXTTEXTOUT" on its own is rarely enough to act on.
+fn refuse_text(why: &str) -> Option<()> {
+    if std::env::var_os("XENON_WMF_TRACE").is_some() {
+        eprintln!("wmf: EXTTEXTOUT refused: {why}");
+    }
+    None
+}
+
 /// Decode a WMF byte stream into a fully-rasterized [`ImagePaint`], per
 /// this module's own record-opcode allowlist -- `None` on anything that
 /// allowlist does not cover (REL-REQ-5: never a partial result, never a
@@ -1353,6 +1745,26 @@ fn ensure_canvas<'a>(
 /// [`decode_gif`](crate::image::decode_gif) already establish.
 #[must_use]
 pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
+    // `at` is the record the decode last *entered*, so that a refusal
+    // inside an implemented arm (which returns through `?` from deep in a
+    // helper) is still attributable. Purely diagnostic: nothing here
+    // changes what is decoded or painted.
+    let mut at = None;
+    let out = decode_wmf_inner(bytes, faces, &mut at);
+    if out.is_none() {
+        match at {
+            Some((index, func)) => trace_decline(func, index, "record refused by its own handler"),
+            None => trace_decline(0, 0, "malformed or unrecognized metafile header"),
+        }
+    }
+    out
+}
+
+fn decode_wmf_inner(
+    bytes: &[u8],
+    faces: &dyn WmfFaces,
+    at: &mut Option<(usize, u16)>,
+) -> Option<ImagePaint> {
     let mut cur = WmfCursor::new(bytes);
     if bytes.len() >= 4 && bytes[0..4] == WMF_PLACEABLE_MAGIC_LE {
         cur.take(PLACEABLE_HEADER_LEN)?;
@@ -1374,6 +1786,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
     let mut canvas: Option<Pixmap> = None;
     let mut canvas_w = 0u32;
     let mut canvas_h = 0u32;
+    let mut record_index = 0usize;
 
     loop {
         let record_start = cur.pos;
@@ -1388,6 +1801,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
             return None;
         }
         let params = &bytes[cur.pos..record_end];
+        *at = Some((record_index, rd_function));
 
         match rd_function {
             META_EOF => break,
@@ -1435,9 +1849,12 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 dc.poly_fill_mode = mode;
             }
             0x0104 => {
-                // META_SETROP2
+                // META_SETROP2. Only the four binary ops this module
+                // actually implements (see `R2_COPYPEN`'s own doc
+                // comment); every other one bails rather than being
+                // painted as if it were a plain copy.
                 let rop2 = WmfCursor::new(params).u16_le()?;
-                if rop2 != R2_COPYPEN {
+                if !matches!(rop2, R2_COPYPEN | R2_XORPEN | R2_MASKPEN | R2_NOP) {
                     return None;
                 }
                 dc.rop2 = rop2;
@@ -1460,7 +1877,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 let x = pc.i16_le()?;
                 let to = (i32::from(x), i32::from(y));
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                stroke_line(pm, canvas_w, canvas_h, &dc, dc.current_pos, to);
+                stroke_line(pm, canvas_w, canvas_h, &dc, dc.current_pos, to)?;
                 dc.current_pos = to;
             }
             0x041B | 0x0418 => {
@@ -1486,7 +1903,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     i32::from(right),
                     i32::from(bottom),
                 ) {
-                    paint_box(pm, canvas_w, &dc, rect, ellipse);
+                    paint_box(pm, canvas_w, &dc, rect, ellipse)?;
                 }
             }
             0x0324 => {
@@ -1499,7 +1916,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     return None;
                 }
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                paint_polygon(pm, canvas_w, canvas_h, &dc, std::slice::from_ref(&pts));
+                paint_polygon(pm, canvas_w, canvas_h, &dc, std::slice::from_ref(&pts))?;
             }
             0x0325 => {
                 // META_POLYLINE
@@ -1511,7 +1928,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     return None;
                 }
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                stroke_polyline(pm, canvas_w, canvas_h, &dc, &pts);
+                stroke_polyline(pm, canvas_w, canvas_h, &dc, &pts)?;
             }
             0x0538 => {
                 // META_POLYPOLYGON.
@@ -1545,7 +1962,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 }
                 let subpaths = read_poly_polygon(params)?;
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                paint_polygon(pm, canvas_w, canvas_h, &dc, &subpaths);
+                paint_polygon(pm, canvas_w, canvas_h, &dc, &subpaths)?;
             }
             0x02FA => {
                 // META_CREATEPENINDIRECT
@@ -1583,6 +2000,60 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     return None;
                 };
                 push_object(&mut objects, GdiObject::Brush(brush));
+            }
+            0x0142 => {
+                // META_DIBCREATEPATTERNBRUSH -- MS-WMF 2.3.4.4: Style
+                // (u16), ColorUsage (u16), then a DeviceIndependentBitmap.
+                //
+                // Unlike a *hatch* brush (which `META_CREATEBRUSHINDIRECT`
+                // still refuses) nothing about this is inferred: the file
+                // states every pixel of the tile and its own color table,
+                // so tiling them is reproduction, not approximation. That
+                // is the whole reason this one is implemented and hatch
+                // brushes are not.
+                //
+                // It must take an object-table slot even though it is only
+                // usable as a fill: `META_SELECTOBJECT` indexes one shared
+                // table by position, so dropping it would renumber every
+                // later object and silently select the wrong brush or
+                // font. That is the same trap `META_CREATEFONTINDIRECT`'s
+                // own comment below describes, and this record is why
+                // `poi_45541_Footer`'s preview has 893 SELECTOBJECTs
+                // riding on 12 of these landing in the right slots.
+                let mut pc = WmfCursor::new(params);
+                let style = pc.u16_le()?;
+                // BS_PATTERN(3) and BS_DIBPATTERNPT(5) are the two styles
+                // that carry a DIB here; anything else names a brush kind
+                // whose parameter is not a bitmap at all.
+                if style != 3 && style != 5 {
+                    return None;
+                }
+                // ColorUsage: DIB_RGB_COLORS only, for the same reason
+                // META_STRETCHDIB restricts it -- a palette-indexed color
+                // table has no palette to resolve against here.
+                if pc.u16_le()? != 0 {
+                    return None;
+                }
+                let dib = read_dib(params.get(pc.pos..)?)?;
+                // GDI fixes a pattern brush at 8x8 device pixels. Any
+                // other size would have to be tiled at a period this
+                // module would be guessing at, so it bails.
+                if dib.width as usize != PATTERN_TILE_SIDE
+                    || dib.height as usize != PATTERN_TILE_SIDE
+                {
+                    return None;
+                }
+                let mut px = [[0u8; 3]; PATTERN_TILE_SIDE * PATTERN_TILE_SIDE];
+                for (i, slot) in px.iter_mut().enumerate() {
+                    let s = i * 4;
+                    *slot = [dib.rgba[s], dib.rgba[s + 1], dib.rgba[s + 2]];
+                }
+                push_object(
+                    &mut objects,
+                    GdiObject::Brush(BrushState::Pattern {
+                        tile: PatternTile { px },
+                    }),
+                );
             }
             0x02FB => {
                 // META_CREATEFONTINDIRECT (MS-WMF 2.3.4.2), whose one
@@ -1710,8 +2181,29 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 let (top, bottom) = (y_left.min(y_left + height), y_left.max(y_left + height));
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
                 if let Some(rect) = box_rect(&dc, canvas_w, canvas_h, left, top, right, bottom) {
-                    if let Some(rgb) = brush_rgb(&dc) {
-                        fill_rect_no_outline(pm, rect, rgb);
+                    match dc.brush {
+                        // The overwhelmingly common case, byte-for-byte
+                        // the fill it always was.
+                        BrushState::Solid { rgb } => fill_rect_no_outline(pm, rect, rgb),
+                        // A pattern brush tiles instead of filling flat.
+                        // `PATCOPY` is `D = P`, which `composite_rop2`
+                        // expresses as its `R2_COPYPEN` case -- and it is
+                        // already non-anti-aliased, which is what a
+                        // bit-block fill needs.
+                        BrushState::Pattern { tile } => {
+                            let mut pb = PathBuilder::new();
+                            pb.push_rect(rect);
+                            if let Some(path) = pb.finish() {
+                                composite_rop2(
+                                    pm,
+                                    &path,
+                                    FillRule::Winding,
+                                    R2_COPYPEN,
+                                    RopSrc::Pattern(tile),
+                                )?;
+                            }
+                        }
+                        BrushState::Null => {}
                     }
                 }
             }
@@ -1738,26 +2230,31 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     return None;
                 }
                 let mut pc = WmfCursor::new(params);
-                let _y = pc.i16_le()?;
+                let y = i32::from(pc.i16_le()?);
                 let x = i32::from(pc.i16_le()?);
                 let str_len = pc.i16_le()?;
                 let opts = pc.u16_le()?;
-                if opts & (ETO_OPAQUE | ETO_CLIPPED) == 0 {
-                    // No `Rectangle` field is present at all, so the
-                    // text cell `paint_ext_text` derives its baseline
-                    // from would have to be guessed from font metrics.
+                // `ETO_OPAQUE` means "fill the rectangle with the
+                // background color first", which `paint_ext_text` does
+                // not model, so it bails rather than being silently
+                // treated as a clip.
+                if opts & ETO_OPAQUE != 0 || opts & !ETO_CLIPPED != 0 || str_len <= 0 {
                     return None;
                 }
-                if opts != ETO_CLIPPED || str_len <= 0 {
-                    // The `Rectangle` is present but means something
-                    // else (`ETO_OPAQUE`: fill it with the background
-                    // color first), or there is no string to paint.
-                    return None;
-                }
-                let left = i32::from(pc.i16_le()?);
-                let top = i32::from(pc.i16_le()?);
-                let right = i32::from(pc.i16_le()?);
-                let bottom = i32::from(pc.i16_le()?);
+                // The `Rectangle` field is present only when one of the
+                // two option bits asks for it. Without it there is no
+                // clip and no cell -- which is paintable exactly when
+                // the alignment states the baseline outright
+                // (`TA_BASELINE`), the check `paint_ext_text` makes.
+                let rect = if opts & ETO_CLIPPED != 0 {
+                    let left = i32::from(pc.i16_le()?);
+                    let top = i32::from(pc.i16_le()?);
+                    let right = i32::from(pc.i16_le()?);
+                    let bottom = i32::from(pc.i16_le()?);
+                    Some((left, top, right, bottom))
+                } else {
+                    None
+                };
                 let str_len = str_len as usize;
                 let text = pc.take(str_len)?.to_vec();
                 // MS-WMF: an odd-length string carries one padding byte
@@ -1770,16 +2267,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                     dx.push(pc.i16_le()?);
                 }
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                paint_ext_text(
-                    pm,
-                    canvas_w,
-                    canvas_h,
-                    &dc,
-                    x,
-                    (left, top, right, bottom),
-                    &text,
-                    &dx,
-                )?;
+                paint_ext_text(pm, canvas_w, canvas_h, &dc, x, y, rect, &text, &dx)?;
             }
             0x0940 => {
                 // META_DIBBITBLT -- MS-WMF 2.3.1.2: RasterOperation
@@ -2009,9 +2497,13 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
                 }
                 *slot = None;
             }
-            _ => return None,
+            _ => {
+                trace_decline(rd_function, record_index, "unimplemented record type");
+                return None;
+            }
         }
 
+        record_index += 1;
         cur.pos = record_end;
     }
 

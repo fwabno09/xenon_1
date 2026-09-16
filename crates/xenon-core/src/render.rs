@@ -4493,7 +4493,20 @@ fn drop_undecodable_metafile_previews(
         .into_iter()
         .filter(|(_, bytes, _)| {
             xenon_raster::placeholder::sniff_metafile(bytes).is_none()
-                || xenon_raster::wmf::decode_wmf(bytes, &xenon_raster::wmf::NoFaces).is_some()
+                // `WmfControlFaces`, **not** `NoFaces`, and the identity
+                // is load-bearing for exactly the reason `decode_wmf`'s
+                // own doc comment gives: this gate decides whether a
+                // preview is kept, and `render_slide_png_with_theme`
+                // below is where those pixels are produced -- so the two
+                // must ask the same question. With `NoFaces` here, every
+                // `META_EXTTEXTOUT` in a preview resolved to no face and
+                // declined, so any WMF preview carrying *text* was judged
+                // undecodable and dropped to the OLE placeholder, even
+                // though the painter (which does have fonts) could render
+                // it perfectly. `poi_45541_Footer` slide 8's "Project
+                // Feasibility Map" is 136 text records, so it was dropped
+                // in full.
+                || xenon_raster::wmf::decode_wmf(bytes, &WmfControlFaces).is_some()
                 // EMF as well as WMF: this filter arrived on one branch,
                 // the EMF decoder on another, so together they dropped
                 // every EMF preview the decoder had just learned to read.
