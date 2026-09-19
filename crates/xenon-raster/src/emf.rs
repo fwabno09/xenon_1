@@ -787,6 +787,54 @@ fn paint_contours(
 /// posture every other decoder in this crate establishes.
 #[must_use]
 pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
+    // `at` is the record the decode last *entered*, so a refusal inside
+    // an implemented arm (returning through `?` from a helper) is still
+    // attributable. Purely diagnostic: nothing here changes what is
+    // decoded or painted.
+    let mut at = None;
+    let out = decode_emf_inner(bytes, &mut at);
+    if out.is_none() {
+        match at {
+            Some((index, record_type)) => {
+                trace_decline(record_type, index, "record refused by its own handler");
+            }
+            None => trace_decline(EMR_HEADER, 0, "malformed or unrecognized EMF header"),
+        }
+    }
+    out
+}
+
+/// Names the record that made a decode decline, on stderr, when
+/// `XENON_EMF_TRACE` is set in the environment. Silent otherwise, and it
+/// changes no pixel either way -- `crate::wmf`'s own `XENON_WMF_TRACE`,
+/// for the other container, and for the same reason: this module's
+/// all-or-nothing contract turns one unimplemented record into a whole
+/// placeholder, and a byte-level census of which opcodes "have arms" is
+/// not the same question as where the decode actually stops.
+///
+/// `record_index` counts the header as record 0, in stream order.
+/// Reports the *first* refusal only, because that is where the decode
+/// stops. Refusals that are not tied to one record (the end-of-stream
+/// gates) name the record the decode was on when it gave up, plus a
+/// reason from [`refuse`].
+fn trace_decline(record_type: u32, record_index: usize, why: &str) {
+    if std::env::var_os("XENON_EMF_TRACE").is_some() {
+        eprintln!("emf: declined at record {record_index} (type {record_type}): {why}");
+    }
+}
+
+/// A refusal with a stated reason, for the guards whose record alone does
+/// not say why (the end-of-stream gates, the text guards): names the
+/// reason under `XENON_EMF_TRACE`, then returns `None` so the caller's `?`
+/// declines exactly as before.
+fn refuse<T>(why: &str) -> Option<T> {
+    if std::env::var_os("XENON_EMF_TRACE").is_some() {
+        eprintln!("emf: refused: {why}");
+    }
+    None
+}
+
+fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<ImagePaint> {
     // ---- EMR_HEADER -------------------------------------------------
     if bytes.len() < MIN_HEADER_SIZE {
         return None;
@@ -874,7 +922,9 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
     // ---- record loop ------------------------------------------------
     let mut pos = header_size;
     let mut saw_eof = false;
+    let mut record_index = 0usize;
     while pos + 8 <= bytes.len() {
+        record_index += 1;
         let record_type = u32::from_le_bytes([
             bytes[pos],
             bytes[pos + 1],
@@ -898,6 +948,7 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
         // its own record even if a length field inside it lies.
         let params = &bytes[pos + 8..record_end];
         let mut p = EmfCursor::new(params);
+        *at = Some((record_index, record_type));
 
         match record_type {
             EMR_EOF => {
@@ -1174,12 +1225,12 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
                 // a dual metafile's EMF+ payload. MS-EMF's own documented
                 // playback behavior is to ignore it.
             }
-            _ => return None,
+            _ => return refuse("unimplemented record type"),
         }
         pos = record_end;
     }
     if !saw_eof {
-        return None;
+        return refuse("stream ended without EMR_EOF");
     }
 
     // The omitted-ink gate, checked once, here -- so a file that omits
@@ -1189,13 +1240,13 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
         && (largest_rect_fill < MIN_PAINTED_COVERAGE * frame_area
             || omitted_ink > MAX_OMITTED_INK * frame_area)
     {
-        return None;
+        return refuse("omitted-ink gate: no full-frame background, or too much omitted ink");
     }
     // A stream that parsed cleanly but painted nothing at all is not a
     // successful decode -- it is indistinguishable from the blank the
     // caller's placeholder exists to avoid.
     if pixmap.data().iter().all(|&b| b == 0) {
-        return None;
+        return refuse("the stream painted nothing");
     }
 
     Some(ImagePaint {
