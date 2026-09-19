@@ -312,6 +312,20 @@ const MIN_PAINTED_COVERAGE: f64 = 0.90;
 /// fraction of the frame.
 const MAX_OMITTED_INK: f64 = 0.50;
 
+/// The farthest from the canvas origin, in canvas pixels, any point this
+/// module rasterizes may lie. Real content sits within a few canvases of
+/// the frame; this bound exists because `tiny-skia` itself does not
+/// tolerate unbounded geometry. Measured, not assumed: random polygons
+/// filled on a corpus-sized canvas trip its scan converter's internal
+/// consistency checks at coordinate magnitudes of `1e10` and above, and
+/// fill cleanly at `1e8`. A hostile world transform reaches `1e10` easily.
+const MAX_CANVAS_COORD: f32 = 1_048_576.0;
+
+/// The widest pen [`pen_stroke`] will stroke with, in multiples of the
+/// canvas's own `width + height`. Real pens are a few pixels; anything
+/// near this is a corrupt or hostile width, refused rather than rasterized.
+const MAX_PEN_WIDTH_CANVASES: f32 = 1.0;
+
 /// How close to a right angle a filled contour's corners must be for it
 /// to count as "axis-aligned rectangular" toward [`MIN_PAINTED_COVERAGE`]
 /// -- in device pixels, on the canvas the contour was just mapped onto.
@@ -425,6 +439,19 @@ impl Xform {
             x * self.m11 + y * self.m21 + self.dx,
             x * self.m12 + y * self.m22 + self.dy,
         )
+    }
+
+    /// [`Self::apply`] for a point about to become canvas geometry: `None`
+    /// -- decline -- when the result lies more than [`MAX_CANVAS_COORD`]
+    /// pixels from the origin (or is not finite). Every point this module
+    /// hands `tiny-skia` goes through here.
+    fn apply_checked(self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (cx, cy) = self.apply(x, y);
+        if cx.abs() <= MAX_CANVAS_COORD && cy.abs() <= MAX_CANVAS_COORD {
+            Some((cx, cy))
+        } else {
+            refuse("a point maps absurdly far outside the canvas")
+        }
     }
 
     /// The isotropic scale factor a geometric pen's logical width is
@@ -697,7 +724,7 @@ fn read_contours16(
         for _ in 0..n {
             let x = cur.i16_le()?;
             let y = cur.i16_le()?;
-            contour.push(world.apply(f32::from(x), f32::from(y)));
+            contour.push(world.apply_checked(f32::from(x), f32::from(y))?);
         }
         out.push(contour);
     }
@@ -744,7 +771,7 @@ fn paint_contours(
             }
         }
     }
-    if let Some((paint, stroke)) = pen_stroke(dc) {
+    if let Some((paint, stroke)) = pen_stroke(dc, pm)? {
         for contour in contours {
             if contour.len() < 2 {
                 continue;
@@ -765,12 +792,13 @@ fn paint_contours(
     Some(largest_rect_fill)
 }
 
-/// The selected pen as a `tiny-skia` paint and stroke, or `None` for
-/// `PS_NULL` (selected, strokes nothing). `PS_COSMETIC` is exactly one
-/// device pixel; `PS_GEOMETRIC` widths scale by [`Xform::pen_scale`] of
-/// the world transform current *when the stroke happens*, never less than
-/// one pixel.
-fn pen_stroke(dc: &DcState) -> Option<(Paint<'static>, Stroke)> {
+/// The selected pen as a `tiny-skia` paint and stroke: `Some(None)` for
+/// `PS_NULL` (selected, strokes nothing), and `None` -- decline -- for a
+/// pen wider than [`MAX_PEN_WIDTH_CANVASES`] canvases. `PS_COSMETIC` is
+/// exactly one device pixel; `PS_GEOMETRIC` widths scale by
+/// [`Xform::pen_scale`] of the world transform current *when the stroke
+/// happens*, never less than one pixel.
+fn pen_stroke(dc: &DcState, pm: &Pixmap) -> Option<Option<(Paint<'static>, Stroke)>> {
     let PenState::Solid {
         cosmetic,
         width_logical,
@@ -779,20 +807,29 @@ fn pen_stroke(dc: &DcState) -> Option<(Paint<'static>, Stroke)> {
         join,
     } = dc.pen
     else {
-        return None;
+        return Some(None);
     };
     let width = if cosmetic {
         1.0
     } else {
         (width_logical as f32 * dc.world.pen_scale()).max(1.0)
     };
+    // A pen wider than the picture itself is not something a real writer
+    // emits, and a huge one is exactly what trips `tiny-skia`'s own
+    // scan-converter consistency checks (the path fuzz below found it: a
+    // mutated `EXTCREATEPEN` width of 0xE0000004). Refuse it rather than
+    // hand the rasterizer geometry it cannot represent.
+    let canvas_span = (pm.width() + pm.height()) as f32;
+    if !(width.is_finite() && width <= MAX_PEN_WIDTH_CANVASES * canvas_span) {
+        return refuse("pen wider than the canvas");
+    }
     let stroke = Stroke {
         width,
         line_cap: cap,
         line_join: join,
         ..Stroke::default()
     };
-    Some((solid_paint(rgb), stroke))
+    Some(Some((solid_paint(rgb), stroke)))
 }
 
 // ---------------------------------------------------------------------
@@ -867,7 +904,14 @@ fn build_path(segs: &[PathSeg], close_all: bool) -> Option<tiny_skia::Path> {
 /// order for `StrokeAndFillPath`. The outline closes open figures only
 /// when the path is also filled, which is exactly the difference between
 /// `EMR_STROKEANDFILLPATH` and `EMR_STROKEPATH`.
-fn paint_path(pm: &mut Pixmap, dc: &DcState, segs: &[PathSeg], fill: bool, stroke: bool, mask: Option<&Mask>) {
+fn paint_path(
+    pm: &mut Pixmap,
+    dc: &DcState,
+    segs: &[PathSeg],
+    fill: bool,
+    stroke: bool,
+    mask: Option<&Mask>,
+) -> Option<()> {
     if fill {
         if let BrushState::Solid { rgb } = dc.brush {
             if let Some(path) = build_path(segs, true) {
@@ -882,12 +926,13 @@ fn paint_path(pm: &mut Pixmap, dc: &DcState, segs: &[PathSeg], fill: bool, strok
         }
     }
     if stroke {
-        if let Some((paint, pen)) = pen_stroke(dc) {
+        if let Some((paint, pen)) = pen_stroke(dc, pm)? {
             if let Some(path) = build_path(segs, fill) {
                 pm.stroke_path(&path, &paint, &pen, Transform::identity(), mask);
             }
         }
     }
+    Some(())
 }
 
 /// The polygon/polyline records inside a path bracket: each contour
@@ -1281,18 +1326,18 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                     record_type != EMR_STROKEPATH,
                     record_type != EMR_FILLPATH,
                     mask.as_ref(),
-                );
+                )?;
             }
             EMR_LINETO | EMR_POLYLINETO16 | EMR_POLYBEZIERTO16 => {
                 // The three records that draw *from the current position*
                 // and leave it at their own last point.
                 let world = dc.world.then(to_canvas);
-                let map = |(x, y): (i32, i32)| world.apply(x as f32, y as f32);
+                let map = |(x, y): (i32, i32)| world.apply_checked(x as f32, y as f32);
                 let mut added = Vec::new();
                 let mut end = dc.current_pos;
                 if record_type == EMR_LINETO {
                     end = (p.i32_le()?, p.i32_le()?);
-                    added.push(PathSeg::Line(map(end)));
+                    added.push(PathSeg::Line(map(end)?));
                 } else {
                     let _bounds = p.rect_l()?;
                     let count = p.u32_le()?;
@@ -1308,17 +1353,19 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                             return refuse("EMR_POLYBEZIERTO16 count is not a multiple of 3");
                         }
                         for c in pts.chunks_exact(3) {
-                            added.push(PathSeg::Cubic(map(c[0]), map(c[1]), map(c[2])));
+                            added.push(PathSeg::Cubic(map(c[0])?, map(c[1])?, map(c[2])?));
                         }
                     } else {
-                        added.extend(pts.iter().map(|&pt| PathSeg::Line(map(pt))));
+                        for &pt in &pts {
+                            added.push(PathSeg::Line(map(pt)?));
+                        }
                     }
                     if let Some(&last) = pts.last() {
                         end = last;
                     }
                 }
                 if !added.is_empty() {
-                    let start = PathSeg::Move(map(dc.current_pos));
+                    let start = PathSeg::Move(map(dc.current_pos)?);
                     match &mut path {
                         PathState::Open { segs, figure_open } => {
                             if !*figure_open {
@@ -1332,7 +1379,7 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                             segs.push(start);
                             segs.extend(added);
                             let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
-                            paint_path(&mut pixmap, &dc, &segs, false, true, mask.as_ref());
+                            paint_path(&mut pixmap, &dc, &segs, false, true, mask.as_ref())?;
                         }
                     }
                 }
@@ -1819,8 +1866,8 @@ mod tests {
             (85, "EMR_POLYBEZIER16"),
             (17, "EMR_SETMAPMODE"),
             (11, "EMR_SETVIEWPORTEXTEX"),
-            (59, "EMR_BEGINPATH"),
-            (62, "EMR_FILLPATH"),
+            (65, "EMR_FLATTENPATH"),
+            (66, "EMR_WIDENPATH"),
             (67, "EMR_SELECTCLIPPATH"),
             (30, "EMR_INTERSECTCLIPRECT"),
             (80, "EMR_SETDIBITSTODEVICE"),
@@ -2117,5 +2164,424 @@ mod tests {
             // does not unwind.
             let _ = decode_emf(&m);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Paths and the current position
+    // -----------------------------------------------------------------
+
+    const RED: [u8; 3] = [220, 30, 30];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const BLACK: [u8; 3] = [0, 0, 0];
+
+    fn point_record(record_type: u32, x: i32, y: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_i32(&mut p, x);
+        push_i32(&mut p, y);
+        record(record_type, &p)
+    }
+
+    fn move_to(x: i32, y: i32) -> Vec<u8> {
+        point_record(EMR_MOVETOEX, x, y)
+    }
+
+    fn line_to(x: i32, y: i32) -> Vec<u8> {
+        point_record(EMR_LINETO, x, y)
+    }
+
+    /// Any `{Bounds, Count, aPoints: PointS[]}` record.
+    fn points16(record_type: u32, pts: &[(i16, i16)]) -> Vec<u8> {
+        let mut p = Vec::new();
+        for v in [0, 0, 0, 0] {
+            push_i32(&mut p, v); // Bounds (advisory; unread)
+        }
+        push_u32(&mut p, pts.len() as u32);
+        for &(x, y) in pts {
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+        }
+        record(record_type, &p)
+    }
+
+    /// A record with no parameters (`BEGINPATH`, `ENDPATH`, ...).
+    fn bare(record_type: u32) -> Vec<u8> {
+        record(record_type, &[])
+    }
+
+    /// `FILLPATH`/`STROKEPATH`/`STROKEANDFILLPATH`: a `Bounds` and nothing
+    /// else.
+    fn paint_path_record(record_type: u32) -> Vec<u8> {
+        record(record_type, &[0u8; 16])
+    }
+
+    /// A solid geometric pen, flat caps, mitered joins.
+    fn solid_pen(handle: u32, width: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, handle);
+        for _ in 0..4 {
+            push_u32(&mut p, 0); // offBmi/cbBmi/offBits/cbBits
+        }
+        push_u32(&mut p, PS_GEOMETRIC | PS_ENDCAP_FLAT | PS_JOIN_MITER | PS_SOLID);
+        push_u32(&mut p, width);
+        push_u32(&mut p, BS_SOLID);
+        push_u32(&mut p, u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16));
+        push_u32(&mut p, 0); // BrushHatch
+        push_u32(&mut p, 0); // NumStyleEntries
+        record(EMR_EXTCREATEPEN, &p)
+    }
+
+    fn set_fill_mode(mode: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, mode);
+        record(EMR_SETPOLYFILLMODE, &p)
+    }
+
+    /// The white background, then a 1:1 world transform so the shapes
+    /// below are written directly in canvas pixels.
+    fn canvas_1to1() -> Vec<u8> {
+        let mut body = background();
+        body.extend_from_slice(&set_world_transform(1.0));
+        body
+    }
+
+    /// Selects a red brush (handle 2) and the null pen.
+    fn red_fill_no_pen() -> Vec<u8> {
+        let mut out = create_brush(2, RED);
+        out.extend_from_slice(&select(2));
+        out.extend_from_slice(&select(0x8000_0008)); // NULL_PEN
+        out
+    }
+
+    /// Selects a black pen of `width` (handle 3) and the null brush.
+    fn black_pen_no_fill(width: u32) -> Vec<u8> {
+        let mut out = solid_pen(3, width, BLACK);
+        out.extend_from_slice(&select(3));
+        out.extend_from_slice(&select(0x8000_0005)); // NULL_BRUSH
+        out
+    }
+
+    fn rgb(img: &ImagePaint, x: u32, y: u32) -> [u8; 3] {
+        let p = px(img, x, y);
+        [p[0], p[1], p[2]]
+    }
+
+    #[test]
+    fn a_bezier_path_fills_the_true_cubic_not_its_control_polygon() {
+        // One closed figure: (100,500) -> cubic via (100,100),(500,100)
+        // -> (500,500). The curve's apex is y = 200 at x = 300
+        // (0.125*500 + 0.375*100 + 0.375*100 + 0.125*500), so it never
+        // reaches y < 200. A decoder that drew straight lines through the
+        // control points would fill the whole square (100..500)^2
+        // instead, painting (300,150) and (120,150).
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&red_fill_no_pen());
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&move_to(100, 500));
+        body.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(100, 100), (500, 100), (500, 500)]));
+        body.extend_from_slice(&bare(EMR_CLOSEFIGURE));
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 300, 250), RED, "inside the curve");
+        assert_eq!(rgb(&img, 300, 150), WHITE, "above the curve's apex, inside the control polygon");
+        assert_eq!(rgb(&img, 120, 150), WHITE, "the control polygon's corner, outside the curve");
+        assert_eq!(rgb(&img, 300, 510), WHITE, "below the closing edge");
+    }
+
+    /// The aascu chart frame's own construction, at a size a pixel test
+    /// can resolve: an outer contour with bezier-rounded corners, then a
+    /// reversed inner contour, filled under `WINDING` so the inner one
+    /// cuts a hole -- MOVETOEX, POLYBEZIERTO16 + LINETO alternating,
+    /// CLOSEFIGURE, MOVETOEX, POLYLINETO16, CLOSEFIGURE.
+    fn rounded_frame_path() -> Vec<u8> {
+        let mut out = set_fill_mode(POLYFILL_WINDING);
+        out.extend_from_slice(&bare(EMR_BEGINPATH));
+        out.extend_from_slice(&move_to(100, 140));
+        out.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(100, 118), (118, 100), (140, 100)]));
+        out.extend_from_slice(&line_to(460, 100));
+        out.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(482, 100), (500, 118), (500, 140)]));
+        out.extend_from_slice(&line_to(500, 460));
+        out.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(500, 482), (482, 500), (460, 500)]));
+        out.extend_from_slice(&line_to(140, 500));
+        out.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(118, 500), (100, 482), (100, 460)]));
+        out.extend_from_slice(&bare(EMR_CLOSEFIGURE));
+        out.extend_from_slice(&move_to(140, 460));
+        out.extend_from_slice(&points16(EMR_POLYLINETO16, &[(460, 460), (460, 140), (140, 140)]));
+        out.extend_from_slice(&bare(EMR_CLOSEFIGURE));
+        out.extend_from_slice(&bare(EMR_ENDPATH));
+        out
+    }
+
+    #[test]
+    fn stroke_and_fill_path_paints_a_rounded_frame_with_a_winding_hole() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_brush(2, RED));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&solid_pen(3, 4, BLACK));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&rounded_frame_path());
+        body.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 120, 300), RED, "the ring between the two contours");
+        assert_eq!(rgb(&img, 300, 300), WHITE, "the reversed inner contour is a hole under WINDING");
+        assert_eq!(rgb(&img, 100, 300), BLACK, "the outer contour is stroked");
+        assert_eq!(rgb(&img, 140, 300), BLACK, "the inner contour is stroked");
+        // The rounded corner: the curve passes about (106.4, 106.4), so
+        // (103,103) is inside the square the rounding cuts off -- still
+        // background -- where a square corner would have painted it.
+        assert_eq!(rgb(&img, 103, 103), WHITE, "the corner is rounded, not square");
+    }
+
+    #[test]
+    fn fill_path_does_not_outline_and_stroke_path_does_not_fill_or_close() {
+        // An open "L": (100,100) -> (300,100) -> (300,300), no CLOSEFIGURE.
+        let l_path = |paint: u32| {
+            let mut out = bare(EMR_BEGINPATH);
+            out.extend_from_slice(&move_to(100, 100));
+            out.extend_from_slice(&line_to(300, 100));
+            out.extend_from_slice(&line_to(300, 300));
+            out.extend_from_slice(&bare(EMR_ENDPATH));
+            out.extend_from_slice(&paint_path_record(paint));
+            out
+        };
+        // A red brush AND a black pen are both selected every time; only
+        // the record decides which of them is used.
+        let setup = || {
+            let mut out = canvas_1to1();
+            out.extend_from_slice(&create_brush(2, RED));
+            out.extend_from_slice(&select(2));
+            out.extend_from_slice(&solid_pen(3, 6, BLACK));
+            out.extend_from_slice(&select(3));
+            out
+        };
+
+        let mut body = setup();
+        body.extend_from_slice(&l_path(EMR_FILLPATH));
+        let img = decode_emf(&build(&body)).expect("FILLPATH decodes");
+        assert_eq!(rgb(&img, 250, 150), RED, "FILLPATH closes the figure and fills the triangle");
+        assert_eq!(rgb(&img, 200, 98), WHITE, "FILLPATH draws no outline outside the fill");
+
+        let mut body = setup();
+        body.extend_from_slice(&l_path(EMR_STROKEPATH));
+        let img = decode_emf(&build(&body)).expect("STROKEPATH decodes");
+        assert_eq!(rgb(&img, 200, 100), BLACK, "STROKEPATH outlines the first edge");
+        assert_eq!(rgb(&img, 300, 200), BLACK, "STROKEPATH outlines the second edge");
+        assert_eq!(rgb(&img, 250, 150), WHITE, "STROKEPATH fills nothing");
+        assert_eq!(rgb(&img, 200, 200), WHITE, "STROKEPATH leaves an open figure open");
+
+        let mut body = setup();
+        body.extend_from_slice(&l_path(EMR_STROKEANDFILLPATH));
+        let img = decode_emf(&build(&body)).expect("STROKEANDFILLPATH decodes");
+        assert_eq!(rgb(&img, 250, 150), RED, "STROKEANDFILLPATH fills");
+        assert_eq!(rgb(&img, 200, 200), BLACK, "STROKEANDFILLPATH closes the figure before stroking it");
+    }
+
+    #[test]
+    fn drawing_records_inside_a_bracket_add_to_the_path_instead_of_painting() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&red_fill_no_pen());
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&polygon16_rect(100, 100, 200, 200));
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        let unpainted = decode_emf(&build(&body)).expect("an unpainted completed path is legitimate GDI");
+        assert_eq!(rgb(&unpainted, 150, 150), WHITE, "a polygon inside a bracket must not paint by itself");
+
+        body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+        let painted = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&painted, 150, 150), RED, "the polygon became a figure of the path");
+
+        // ABORTPATH discards the path: nothing paints, and there is then
+        // no path for FILLPATH to consume.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&red_fill_no_pen());
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&polygon16_rect(100, 100, 200, 200));
+        body.extend_from_slice(&bare(EMR_ABORTPATH));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 150, 150), WHITE);
+        body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+        assert!(decode_emf(&build(&body)).is_none(), "ABORTPATH leaves no path to paint");
+    }
+
+    #[test]
+    fn line_records_draw_from_the_current_position_and_leave_it_at_their_end() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&black_pen_no_fill(6));
+        body.extend_from_slice(&move_to(100, 100));
+        body.extend_from_slice(&line_to(300, 100));
+        body.extend_from_slice(&line_to(300, 300));
+        body.extend_from_slice(&points16(EMR_POLYLINETO16, &[(500, 300), (500, 500)]));
+        // From (500,500): a cubic bowing down to y = 650 at x = 600.
+        body.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(500, 700), (700, 700), (700, 500)]));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 200, 100), BLACK, "LINETO from the MOVETOEX point");
+        assert_eq!(rgb(&img, 300, 200), BLACK, "the second LINETO continues from the first's end");
+        assert_eq!(rgb(&img, 400, 300), BLACK, "POLYLINETO16 continues from the LINETO's end");
+        assert_eq!(rgb(&img, 500, 400), BLACK, "... through its own points");
+        assert_eq!(rgb(&img, 600, 650), BLACK, "POLYBEZIERTO16 continues, as a real curve");
+        assert_eq!(rgb(&img, 600, 500), WHITE, "not the straight chord");
+        assert_eq!(rgb(&img, 200, 200), WHITE, "outside every segment");
+    }
+
+    #[test]
+    fn an_empty_path_paints_nothing_and_still_decodes() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&red_fill_no_pen());
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&move_to(100, 100)); // a move alone: no figure
+        body.extend_from_slice(&bare(EMR_CLOSEFIGURE)); // nothing to close
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        body.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
+        let img = decode_emf(&build(&body)).expect("an empty path is not an error");
+        assert_eq!(rgb(&img, 100, 100), WHITE);
+    }
+
+    #[test]
+    fn malformed_path_streams_decline_rather_than_guess() {
+        let open_figure = || {
+            let mut out = bare(EMR_BEGINPATH);
+            out.extend_from_slice(&move_to(100, 100));
+            out.extend_from_slice(&line_to(200, 100));
+            out.extend_from_slice(&line_to(200, 200));
+            out
+        };
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("ENDPATH with no BEGINPATH", bare(EMR_ENDPATH)),
+            ("FILLPATH with no path", paint_path_record(EMR_FILLPATH)),
+            ("CLOSEFIGURE outside a bracket", bare(EMR_CLOSEFIGURE)),
+            ("a bracket never closed before the end of the stream", open_figure()),
+        ];
+        let mut c = open_figure();
+        c.extend_from_slice(&paint_path_record(EMR_STROKEPATH));
+        cases.push(("STROKEPATH while the bracket is still open", c));
+        let mut c = open_figure();
+        c.extend_from_slice(&bare(EMR_ENDPATH));
+        c.extend_from_slice(&paint_path_record(EMR_STROKEPATH));
+        c.extend_from_slice(&paint_path_record(EMR_STROKEPATH));
+        cases.push(("a path painted twice (the first paint consumes it)", c));
+        let mut c = bare(EMR_BEGINPATH);
+        c.extend_from_slice(&move_to(100, 100));
+        c.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(100, 200), (200, 200)]));
+        c.extend_from_slice(&bare(EMR_ENDPATH));
+        c.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+        cases.push(("a bezier count that is not a multiple of 3", c));
+        let mut c = move_to(100, 100);
+        c.extend_from_slice(&points16(
+            EMR_POLYBEZIERTO16,
+            &[(100, 200), (200, 200), (200, 100), (300, 100)],
+        ));
+        cases.push(("the same, outside a bracket", c));
+        let mut c = open_figure();
+        c.extend_from_slice(&bare(EMR_SAVEDC));
+        cases.push(("SAVEDC while a path exists", c));
+        let mut c = open_figure();
+        c.extend_from_slice(&ext_text_out_w((130, 100, 146, 117)));
+        cases.push(("text inside a bracket", c));
+
+        for (name, tail) in cases {
+            let mut body = canvas_1to1();
+            body.extend_from_slice(&red_fill_no_pen());
+            body.extend_from_slice(&tail);
+            assert!(decode_emf(&build(&body)).is_none(), "{name} must decline the whole decode");
+        }
+    }
+
+    /// Deterministic xorshift mutation of `base`: random byte overwrites,
+    /// sometimes a truncation. The assertion is only that every call
+    /// returns.
+    fn fuzz_decode(base: &[u8], mut seed: u64, iterations: usize) {
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..iterations {
+            let mut m = base.to_vec();
+            for _ in 0..(1 + next() as usize % 6) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            let _ = decode_emf(&m);
+        }
+    }
+
+    /// The record types a stream contains, in order.
+    fn record_types(emf: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos + 8 <= emf.len() {
+            let t = u32::from_le_bytes([emf[pos], emf[pos + 1], emf[pos + 2], emf[pos + 3]]);
+            let size = u32::from_le_bytes([emf[pos + 4], emf[pos + 5], emf[pos + 6], emf[pos + 7]]) as usize;
+            out.push(t);
+            if size < 8 {
+                break;
+            }
+            pos += size;
+        }
+        out
+    }
+
+    /// Asserts a fuzz seed really exercises what it is meant to: it
+    /// decodes, and it contains every record type in `required`. A past
+    /// fuzz in this project silently never reached its new code because
+    /// its seed lacked the record.
+    fn assert_seed_reaches(base: &[u8], required: &[u32]) {
+        assert!(decode_emf(base).is_some(), "the fuzz seed must itself decode");
+        let present = record_types(base);
+        for t in required {
+            assert!(present.contains(t), "the fuzz seed must contain record type {t}");
+        }
+    }
+
+    #[test]
+    fn no_mutation_of_a_path_record_stream_can_panic_the_decoder() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_brush(2, RED));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&solid_pen(3, 4, BLACK));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&rounded_frame_path());
+        body.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&polygon16_rect(600, 100, 700, 200));
+        body.extend_from_slice(&polypolygon16_rects(&[(600, 300, 700, 400)]));
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&move_to(800, 100));
+        body.extend_from_slice(&line_to(900, 100));
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        body.extend_from_slice(&paint_path_record(EMR_STROKEPATH));
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&bare(EMR_ABORTPATH));
+        body.extend_from_slice(&move_to(800, 300));
+        body.extend_from_slice(&line_to(900, 300));
+        body.extend_from_slice(&points16(EMR_POLYLINETO16, &[(900, 400)]));
+        body.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(900, 500), (1000, 500), (1000, 400)]));
+        let base = build(&body);
+        assert_seed_reaches(
+            &base,
+            &[
+                EMR_BEGINPATH,
+                EMR_ENDPATH,
+                EMR_ABORTPATH,
+                EMR_CLOSEFIGURE,
+                EMR_FILLPATH,
+                EMR_STROKEPATH,
+                EMR_STROKEANDFILLPATH,
+                EMR_MOVETOEX,
+                EMR_LINETO,
+                EMR_POLYLINETO16,
+                EMR_POLYBEZIERTO16,
+                EMR_POLYGON16,
+                EMR_POLYPOLYGON16,
+            ],
+        );
+        fuzz_decode(&base, 0x9E37_79B9_7F4A_7C15, 4000);
     }
 }
