@@ -40,6 +40,9 @@
 //! | `EMR_POLYPOLYGON16` (91) | many closed contours filled as **one** path under the current poly-fill mode (GDI's own `PolyPolygon` semantics), then each contour outlined |
 //! | `EMR_POLYLINE16` (87) | one open contour, pen only |
 //! | `EMR_POLYPOLYLINE16` (90) | many open contours, pen only |
+//! | `EMR_LINETO` (54) / `EMR_POLYLINETO16` (89) / `EMR_POLYBEZIERTO16` (88) | draw from the current position and leave it at their last point; pen only. The bezier form is a true cubic per `(control, control, end)` triple (see "Paths and the current position") |
+//! | `EMR_FILLPATH` (62) / `EMR_STROKEPATH` (64) / `EMR_STROKEANDFILLPATH` (63) | paint and consume the path `EMR_ENDPATH` completed |
+//! | `EMR_EXTTEXTOUTW` (84) | a label, painted in the face the caller's [`WmfFaces`] resolves (see "Text") |
 //!
 //! **Records that only change device-context state** the painting
 //! records above consult:
@@ -55,9 +58,11 @@
 //! | `EMR_DELETEOBJECT` (40) | frees an object-table slot |
 //! | `EMR_CREATEBRUSHINDIRECT` (39) | `BS_SOLID`/`BS_NULL` only -- hatch/pattern/DIB brushes bail |
 //! | `EMR_EXTCREATEPEN` (95) | `PS_SOLID`/`PS_NULL`, `BS_SOLID` pen brush, no style entries, no DIB payload. Dashed styles, pattern pens and DIB pens all bail |
-//! | `EMR_EXTCREATEFONTINDIRECTW` (82) | **occupies its object-table slot and nothing else** (see "Text", below) |
+//! | `EMR_EXTCREATEFONTINDIRECTW` (82) | the `LogFont` a later `EMR_EXTTEXTOUTW` paints with (see "Text") |
 //! | `EMR_SETPOLYFILLMODE` (19) | `ALTERNATE`(1)/`WINDING`(2) |
-//! | `EMR_MOVETOEX` (27) | current position |
+//! | `EMR_MOVETOEX` (27) | current position; inside a path bracket, also ends the current figure |
+//! | `EMR_BEGINPATH` (59) / `EMR_ENDPATH` (60) / `EMR_CLOSEFIGURE` (61) / `EMR_ABORTPATH` (68) | the path bracket (see "Paths and the current position") |
+//! | `EMR_SETTEXTCOLOR` (24) / `EMR_SETBKMODE` (18) / `EMR_SETTEXTALIGN` (22) | text state. `SETBKMODE` accepts `TRANSPARENT`/`OPAQUE` only; text paints under `TRANSPARENT` alone |
 //! | `EMR_EXTSELECTCLIPRGN` (75) | `RGN_COPY` of a region holding **zero or one** rectangle. Multi-rect regions and the combining modes (`AND`/`OR`/`XOR`/`DIFF`) bail |
 //! | `EMR_SETMETARGN` (28) | folds the current clip into the meta region and clears the clip -- MS-EMF's own wording, not an approximation |
 //!
@@ -67,8 +72,7 @@
 //!
 //! | Record | Why ignoring it is lossless |
 //! |---|---|
-//! | `EMR_SETBKMODE` (18) | `TRANSPARENT`/`OPAQUE` only. Background mode applies to text backgrounds and hatch-brush gaps; this module paints neither |
-//! | `EMR_SETBKCOLOR` (25), `EMR_SETTEXTCOLOR` (24), `EMR_SETTEXTALIGN` (22) | text/hatch-only state, and no record here paints text |
+//! | `EMR_SETBKCOLOR` (25) | the colour of an opaque text background or hatch gap. Text never paints under `OPAQUE` here and hatch brushes bail at creation, so nothing consults it |
 //! | `EMR_SETROP2` (20) | `R2_COPYPEN`(13), GDI's own default, **only**. Every other binary raster op bails rather than silently painting as a plain copy |
 //! | `EMR_SETSTRETCHBLTMODE` (21) | in-range enum only; consumed solely by the bitmap records this module does not paint |
 //! | `EMR_SETLAYOUT` (115) | `LAYOUT_LTR`(0) only. `LAYOUT_RTL` mirrors the entire coordinate space -- honoring it silently is unthinkable, so it bails |
@@ -98,33 +102,81 @@
 //! that chart's outer border box within one pixel on all four sides,
 //! where the `rclBounds` mapping is off by three to four.
 //!
-//! # Text, and the bounded "omitted ink" exception
+//! # Paths and the current position
 //!
-//! Two record types here produce ink this module does not reproduce:
-//! `EMR_EXTTEXTOUTW` (84) and `EMR_STRETCHDIBITS` (81). They may be
-//! **skipped rather than drawn**, under the same two-sided gate
-//! `crate::wmf` established, and never on a file where doing so could
-//! turn "a picture is the whole content" into a blank canvas.
+//! The **current position** is DC state in logical units, set by
+//! `EMR_MOVETOEX` and saved/restored with the rest of the DC. `LINETO`,
+//! `POLYLINETO16` and `POLYBEZIERTO16` draw from it, mapping it through
+//! the world transform current *at that record*, and leave it at their own
+//! last point.
 //!
-//! `EMR_EXTTEXTOUTW` is not skipped because it is hard. Every one of its
-//! inputs is present and unambiguous -- the record carries the baseline
-//! origin, the UTF-16 string, and an explicit per-character advance
-//! array, so no shaping or metric lookup is even required. It is skipped
-//! because **this crate cannot reach a font**: ARCH-REQ-1 pins
+//! Between `EMR_BEGINPATH` and `EMR_ENDPATH` every drawing record adds to
+//! the DC's path instead of painting: the three current-position records
+//! extend the current figure (starting one at the current position if none
+//! is open), and the polygon/polyline records each add whole figures.
+//! Points are mapped to canvas pixels **as they are added**, GDI's own
+//! device-space path, so a transform change mid-path moves only what comes
+//! after it. `EMR_CLOSEFIGURE` closes the current figure; the next drawing
+//! record starts a new one. Bezier segments are kept as true cubics and
+//! rasterized by `tiny-skia` as curves -- never replaced by a polyline
+//! through their control points.
+//!
+//! `EMR_FILLPATH` closes every open figure and fills with the current brush
+//! and poly-fill mode; `EMR_STROKEPATH` strokes with the current pen and
+//! leaves open figures open; `EMR_STROKEANDFILLPATH` closes, fills, then
+//! strokes. Each consumes the path. Declines, rather than guesses: an
+//! `ENDPATH` with no open bracket, painting with no completed path,
+//! `CLOSEFIGURE` outside a bracket, a bezier count that is not a multiple
+//! of 3, `SAVEDC`/`RESTOREDC` while a path exists (GDI saves the path
+//! with the DC; that is not modeled), text or a bitmap inside a bracket,
+//! and a bracket still open at `EMR_EOF`.
+//!
+//! # Text
+//!
+//! `EMR_EXTTEXTOUTW` paints. This module once skipped it, not because it
+//! is hard -- the record carries the reference point, the UTF-16 string
+//! and an explicit per-character advance array, so no shaping is needed
+//! -- but because **this crate cannot reach a font**: ARCH-REQ-1 pins
 //! `xenon-raster -> xenon-layout` as the whole outbound edge set, and the
 //! bundled Carlito/Tinos/Cousine/Caladea bytes live in `xenon-core`,
-//! which sits *above* this crate and depends on it. Painting text here
-//! would mean either inverting that dependency or widening
-//! [`decode_emf`]'s signature to carry font bytes down through
-//! `crate::render`'s whole image-dispatch chain. That is a real,
-//! separable follow-up, not a difficulty -- recorded here so the residual
-//! is understood as an architectural boundary rather than an oversight.
+//! above this crate. `crate::wmf` crossed that boundary first, without
+//! inverting anything: the caller hands a [`WmfFaces`] resolver *down*
+//! through `crate::render`'s image dispatch, and `xenon-core` implements
+//! it with its own face policy. [`decode_emf`] now takes the same
+//! parameter, and `xenon-core` passes it the same resolver it passes
+//! `decode_wmf` -- so a metafile label resolves `Calibri` to Carlito, or
+//! to the real host face under `XENON_HOST_FONTS=1`, exactly as body text
+//! does. The glyphs are filled by `crate::wmf`'s own painter
+//! (`paint_glyph_run`); only the record parsing and the coordinate
+//! mapping are EMF's.
 //!
-//! The gate, checked once at `EMR_EOF`, requires **both**:
+//! Positions come from the record under the current world transform: the
+//! reference point, then each character's own `Dx`. The em size is the
+//! `LogFont`'s `-Height`. `TA_BASELINE` takes the reference `y` as the
+//! baseline; `TA_TOP` (GDI's default) hangs the cell from it, one ascent
+//! above the baseline in the painted face's metrics.
+//!
+//! # The bounded "omitted ink" exception
+//!
+//! Two kinds of record may still be **skipped rather than drawn**, under
+//! the same two-sided gate `crate::wmf` established, and never on a file
+//! where doing so could turn "a picture is the whole content" into a
+//! blank canvas: `EMR_STRETCHDIBITS` (81), always; and an
+//! `EMR_EXTTEXTOUTW` whose form `paint_ext_text_w` cannot paint
+//! faithfully (no face from the caller, an opaque background, a centred,
+//! right- or bottom-aligned or update-CP alignment, an option other than
+//! `ETO_NO_RECT`, a rotated, sheared or flipped transform, a condensed,
+//! rotated, underlined or struck-out font, or a character the face has no
+//! glyph for). Such a record paints nothing at all -- never half a label
+//! -- and is accounted exactly as every text record was before text was
+//! painted, so no file that decoded before declines because of its text.
+//!
+//! The gate, checked once at `EMR_EOF`, applies only when something was
+//! skipped, and then requires **both**:
 //!
 //! 1. some single **axis-aligned rectangular** brush fill covered at
 //!    least [`MIN_PAINTED_COVERAGE`] of the frame, so a metafile whose
-//!    only content is its text or its bitmaps (nothing painted
+//!    only content is its skipped text or bitmaps (nothing painted
 //!    underneath) still declines exactly as if the records had bailed on
 //!    sight; and
 //! 2. the skipped records' combined **self-declared** destination area is
@@ -158,12 +210,12 @@
 //!
 //! # Explicitly out of scope, bails on sight
 //!
-//! Every record type not named above, including: all path-bracket
-//! records (`BEGINPATH`/`ENDPATH`/`FILLPATH`/`STROKEPATH`/
-//! `STROKEANDFILLPATH`/`SELECTCLIPPATH`/`FLATTENPATH`/`WIDENPATH`/
-//! `ABORTPATH`/`CLOSEFIGURE`), every curve and arc record (`ARC`/`ARCTO`/
-//! `CHORD`/`PIE`/`ELLIPSE`/`ROUNDRECT`/`ANGLEARC`/the whole `POLYBEZIER`
-//! family), `EMR_RECTANGLE`, the 32-bit `POLYGON`/`POLYLINE`/
+//! Every record type not named above, including: the path records that
+//! turn a path into something other than ink (`SELECTCLIPPATH`/
+//! `FLATTENPATH`/`WIDENPATH`), every curve and arc record other than
+//! `POLYBEZIERTO16` (`ARC`/`ARCTO`/`CHORD`/`PIE`/`ELLIPSE`/`ROUNDRECT`/
+//! `ANGLEARC`/`POLYBEZIER16`/`POLYDRAW16` and the 32-bit bezier forms),
+//! `EMR_RECTANGLE`, the 32-bit `POLYGON`/`POLYLINE`/
 //! `POLYPOLYGON`/`POLYPOLYLINE` forms (the corpus uses only the `16`
 //! variants; admitting the 32-bit forms untested would be guessing at a
 //! layout nothing here exercises), every raster/DIB record other than the
@@ -2730,7 +2782,7 @@ mod tests {
     /// Deterministic xorshift mutation of `base`: random byte overwrites,
     /// sometimes a truncation. The assertion is only that every call
     /// returns.
-    fn fuzz_decode(base: &[u8], mut seed: u64, iterations: usize) {
+    fn fuzz_decode(base: &[u8], faces: &dyn WmfFaces, mut seed: u64, iterations: usize) {
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -2747,7 +2799,7 @@ mod tests {
                 let keep = next() as usize % m.len();
                 m.truncate(keep);
             }
-            let _ = decode(&m);
+            let _ = decode_emf(&m, faces);
         }
     }
 
@@ -2771,12 +2823,13 @@ mod tests {
     /// decodes, and it contains every record type in `required`. A past
     /// fuzz in this project silently never reached its new code because
     /// its seed lacked the record.
-    fn assert_seed_reaches(base: &[u8], required: &[u32]) {
-        assert!(decode(base).is_some(), "the fuzz seed must itself decode");
+    fn assert_seed_reaches(base: &[u8], faces: &dyn WmfFaces, required: &[u32]) -> ImagePaint {
+        let decoded = decode_emf(base, faces).expect("the fuzz seed must itself decode");
         let present = record_types(base);
         for t in required {
             assert!(present.contains(t), "the fuzz seed must contain record type {t}");
         }
+        decoded
     }
 
     #[test]
@@ -2807,6 +2860,7 @@ mod tests {
         let base = build(&body);
         assert_seed_reaches(
             &base,
+            &NoFaces,
             &[
                 EMR_BEGINPATH,
                 EMR_ENDPATH,
@@ -2823,6 +2877,273 @@ mod tests {
                 EMR_POLYPOLYGON16,
             ],
         );
-        fuzz_decode(&base, 0x9E37_79B9_7F4A_7C15, 4000);
+        fuzz_decode(&base, &NoFaces, 0x9E37_79B9_7F4A_7C15, 4000);
+    }
+
+    // -----------------------------------------------------------------
+    // Text
+    // -----------------------------------------------------------------
+
+    /// Hands back the same real, well-formed font for every family.
+    /// `font_test_data::AHEM`'s glyphs are solid em boxes (ascent 0.8 em,
+    /// descent 0.2 em), so where a label painted is a pixel probe, not a
+    /// shaping argument -- the fixture `crate::wmf`'s own text tests use.
+    struct AhemFaces;
+
+    impl WmfFaces for AhemFaces {
+        fn face(&self, _family: &str, _bold: bool, _italic: bool) -> Option<&'static [u8]> {
+            Some(font_test_data::AHEM)
+        }
+    }
+
+    /// `EMR_EXTCREATEFONTINDIRECTW` with a bare 92-byte `LogFont`.
+    fn create_font(handle: u32, height: i32, escapement: i32, underline: u8) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, handle);
+        for v in [height, 0, escapement, escapement, 400] {
+            push_i32(&mut p, v); // Height, Width, Escapement, Orientation, Weight
+        }
+        p.extend_from_slice(&[0, underline, 0, 0, 0, 0, 0, 0]); // Italic..PitchAndFamily
+        let mut name = [0u8; 64];
+        for (i, u) in "Calibri".encode_utf16().enumerate() {
+            name[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        p.extend_from_slice(&name);
+        record(EMR_EXTCREATEFONTINDIRECTW, &p)
+    }
+
+    fn set_u32_record(record_type: u32, v: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, v);
+        record(record_type, &p)
+    }
+
+    /// `EMR_EXTTEXTOUTW` with a real string and `Dx` array. `options`
+    /// with `ETO_NO_RECT` omits the `Rectangle` field, as the format does.
+    fn text_out(x: i32, y: i32, text: &str, dx: &[i32], options: u32) -> Vec<u8> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let rect_len = if options & ETO_NO_RECT != 0 { 0 } else { 16 };
+        // Record offsets: 8 (type/size) + 16 Bounds + 12 (mode, scales)
+        // + 8 Reference + 12 (Chars, offString, Options) + Rectangle + 4 offDx.
+        let off_string = 8 + 16 + 12 + 8 + 12 + rect_len + 4;
+        let string_len = (units.len() * 2 + 3) / 4 * 4;
+        let off_dx = off_string + string_len;
+        let mut p = Vec::new();
+        for v in [0, 0, 0, 0] {
+            push_i32(&mut p, v); // Bounds
+        }
+        push_u32(&mut p, GM_ADVANCED);
+        push_f32(&mut p, 1.0);
+        push_f32(&mut p, 1.0);
+        push_i32(&mut p, x);
+        push_i32(&mut p, y);
+        push_u32(&mut p, units.len() as u32);
+        push_u32(&mut p, off_string as u32);
+        push_u32(&mut p, options);
+        if rect_len != 0 {
+            for v in [0, 0, -1, -1] {
+                push_i32(&mut p, v); // the empty Rectangle real writers emit
+            }
+        }
+        push_u32(&mut p, off_dx as u32);
+        assert_eq!(p.len() + 8, off_string);
+        for u in &units {
+            p.extend_from_slice(&u.to_le_bytes());
+        }
+        while p.len() + 8 < off_dx {
+            p.push(0);
+        }
+        for &d in dx {
+            push_i32(&mut p, d);
+        }
+        record(EMR_EXTTEXTOUTW, &p)
+    }
+
+    /// Gives a `text_out` record the real `Bounds` GDI would declare for
+    /// "XX" at (200,300) -- the extent the bounded omission is measured
+    /// by when the text cannot be painted.
+    fn with_bounds(mut t: Vec<u8>) -> Vec<u8> {
+        for (i, v) in [200i32, 268, 340, 308].into_iter().enumerate() {
+            t[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        t
+    }
+
+    /// A 1:1 canvas with a 40-unit Ahem font selected, red text,
+    /// `TRANSPARENT`, and `align`.
+    fn text_setup(align: u32) -> Vec<u8> {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_font(4, -40, 0, 0));
+        body.extend_from_slice(&select(4));
+        body.extend_from_slice(&set_u32_record(EMR_SETTEXTCOLOR, 0x001E_1EDC)); // RED
+        body.extend_from_slice(&set_u32_record(EMR_SETBKMODE, BKMODE_TRANSPARENT));
+        body.extend_from_slice(&set_u32_record(EMR_SETTEXTALIGN, align));
+        body
+    }
+
+    #[test]
+    fn text_paints_at_its_reference_point_with_the_records_own_advances() {
+        // "XX" on baseline y=300 from x=200, Dx = 100 each. Ahem's X is a
+        // 40x40 box from baseline-32 to baseline+8. The face's own
+        // advance is 40, which would put the second X at 240..280; the
+        // record says 300..340, and the record wins.
+        let mut body = text_setup(TA_BASELINE);
+        body.extend_from_slice(&text_out(200, 300, "XX", &[100, 100], 0));
+        let img = decode_emf(&build(&body), &AhemFaces).expect("decodes");
+        assert_eq!(rgb(&img, 220, 290), RED, "first glyph");
+        assert_eq!(rgb(&img, 270, 290), WHITE, "the gap the record's own Dx leaves");
+        assert_eq!(rgb(&img, 320, 290), RED, "second glyph, at x + Dx[0]");
+        assert_eq!(rgb(&img, 220, 265), WHITE, "above the ascent");
+        assert_eq!(rgb(&img, 220, 306), RED, "the descent hangs below the baseline");
+        assert_eq!(rgb(&img, 220, 311), WHITE, "below the descent");
+    }
+
+    #[test]
+    fn top_aligned_text_hangs_its_cell_from_the_reference_y() {
+        // TA_TOP (GDI's default): the baseline is one ascent (32) below y.
+        let mut body = text_setup(TA_TOP_LEFT);
+        body.extend_from_slice(&text_out(200, 300, "X", &[40], ETO_NO_RECT));
+        let img = decode_emf(&build(&body), &AhemFaces).expect("decodes");
+        assert_eq!(rgb(&img, 220, 297), WHITE, "nothing above the reference y");
+        assert_eq!(rgb(&img, 220, 302), RED, "the cell starts at the reference y");
+        assert_eq!(rgb(&img, 220, 337), RED, "... and is one em tall");
+        assert_eq!(rgb(&img, 220, 342), WHITE);
+    }
+
+    #[test]
+    fn text_is_placed_and_sized_by_the_world_transform() {
+        // aascu's own pattern: a fixed reference point translated into
+        // place by the world transform -- here also scaled x2, so the em
+        // becomes 80 pixels and the Dx advance 2 x 30.
+        let mut body = text_setup(TA_BASELINE);
+        let mut p = Vec::new();
+        for v in [2.0f32, 0.0, 0.0, 2.0, 100.0, 50.0] {
+            push_f32(&mut p, v);
+        }
+        push_u32(&mut p, MWT_SET);
+        body.extend_from_slice(&record(EMR_MODIFYWORLDTRANSFORM, &p));
+        // Logical (50,125) -> canvas (200,300); 80-px em.
+        body.extend_from_slice(&text_out(50, 125, "XX", &[60, 60], 0));
+        let img = decode_emf(&build(&body), &AhemFaces).expect("decodes");
+        assert_eq!(rgb(&img, 240, 250), RED, "first glyph: 200..280 x 236..316");
+        assert_eq!(rgb(&img, 290, 250), WHITE, "gap: the second glyph starts at 200 + 2*60");
+        assert_eq!(rgb(&img, 360, 250), RED, "second glyph: 320..400");
+        assert_eq!(rgb(&img, 240, 230), WHITE, "above the scaled ascent");
+    }
+
+    #[test]
+    fn a_text_form_that_cannot_be_painted_falls_back_to_the_bounded_omission() {
+        // Each variant must paint no text at all -- never a wrong one --
+        // while the file still decodes over its painted background,
+        // exactly as every text record did before text was painted.
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            ("OPAQUE background", set_u32_record(EMR_SETBKMODE, BKMODE_OPAQUE)),
+            ("TA_CENTER", set_u32_record(EMR_SETTEXTALIGN, 6)),
+            ("TA_UPDATECP", set_u32_record(EMR_SETTEXTALIGN, 1)),
+            ("TA_BOTTOM", set_u32_record(EMR_SETTEXTALIGN, 8)),
+            ("a stock font", select(0x8000_000D)),
+            ("an escapement", {
+                let mut v = create_font(5, -40, 900, 0);
+                v.extend_from_slice(&select(5));
+                v
+            }),
+            ("an underline", {
+                let mut v = create_font(5, -40, 0, 1);
+                v.extend_from_slice(&select(5));
+                v
+            }),
+            ("a positive (cell) height", {
+                let mut v = create_font(5, 40, 0, 0);
+                v.extend_from_slice(&select(5));
+                v
+            }),
+        ];
+        for (name, tweak) in variants {
+            let mut body = text_setup(TA_BASELINE);
+            body.extend_from_slice(&tweak);
+            body.extend_from_slice(&with_bounds(text_out(200, 300, "XX", &[100, 100], 0)));
+            let img = decode_emf(&build(&body), &AhemFaces).unwrap_or_else(|| panic!("{name}: still decodes"));
+            assert_eq!(rgb(&img, 220, 290), WHITE, "{name}: no text is painted");
+        }
+
+        // Option bits that change what the record paints.
+        for (name, options) in [("ETO_OPAQUE", 0x2), ("ETO_CLIPPED", 0x4), ("ETO_GLYPH_INDEX", 0x10)] {
+            let mut body = text_setup(TA_BASELINE);
+            body.extend_from_slice(&with_bounds(text_out(200, 300, "XX", &[100, 100], options)));
+            let img = decode_emf(&build(&body), &AhemFaces).unwrap_or_else(|| panic!("{name}: still decodes"));
+            assert_eq!(rgb(&img, 220, 290), WHITE, "{name}: no text is painted");
+        }
+
+        // A string with a control character, and one the Dx array is too
+        // short for.
+        for (name, text, dx) in [("a control character", "X\u{7}", &[100, 100][..]), ("a short Dx array", "XX", &[100][..])] {
+            let mut body = text_setup(TA_BASELINE);
+            body.extend_from_slice(&with_bounds(text_out(200, 300, text, dx, 0)));
+            // A short Dx array may run the record out entirely; either
+            // way nothing may paint.
+            if let Some(img) = decode_emf(&build(&body), &AhemFaces) {
+                assert_eq!(rgb(&img, 220, 290), WHITE, "{name}: no text is painted");
+            }
+        }
+
+        // No face at all: the same fallback.
+        let mut body = text_setup(TA_BASELINE);
+        body.extend_from_slice(&with_bounds(text_out(200, 300, "XX", &[100, 100], 0)));
+        let img = decode_emf(&build(&body), &NoFaces).expect("no face: still decodes over the background");
+        assert_eq!(rgb(&img, 220, 290), WHITE, "no face: no text is painted");
+    }
+
+    #[test]
+    fn text_with_a_face_needs_no_painted_background() {
+        // The omitted-ink gate guards *omission*. Text that really paints
+        // is ink like any other, so a text-only metafile now decodes --
+        // while the same file with no face still declines, as before.
+        let mut body = Vec::new();
+        body.extend_from_slice(&set_world_transform(1.0));
+        body.extend_from_slice(&create_font(4, -40, 0, 0));
+        body.extend_from_slice(&select(4));
+        body.extend_from_slice(&set_u32_record(EMR_SETBKMODE, BKMODE_TRANSPARENT));
+        body.extend_from_slice(&set_u32_record(EMR_SETTEXTALIGN, TA_BASELINE));
+        body.extend_from_slice(&with_bounds(text_out(200, 300, "XX", &[100, 100], 0)));
+        let img = decode_emf(&build(&body), &AhemFaces).expect("painted text is real ink");
+        assert_eq!(px(&img, 220, 290), [0, 0, 0, 255], "default text colour is black");
+        assert_eq!(px(&img, 270, 290), [0, 0, 0, 0], "transparent between glyphs");
+        assert!(decode_emf(&build(&body), &NoFaces).is_none(), "omitted text alone still declines");
+    }
+
+    #[test]
+    fn text_inside_a_path_bracket_still_declines_even_with_a_face() {
+        let mut body = text_setup(TA_BASELINE);
+        body.extend_from_slice(&bare(EMR_BEGINPATH));
+        body.extend_from_slice(&text_out(200, 300, "XX", &[100, 100], 0));
+        body.extend_from_slice(&bare(EMR_ENDPATH));
+        assert!(decode_emf(&build(&body), &AhemFaces).is_none());
+    }
+
+    #[test]
+    fn no_mutation_of_a_text_record_stream_can_panic_the_decoder() {
+        // Seeded from a stream that paints real text with a real face, so
+        // the mutations reach the LogFont parse, the string/Dx offsets
+        // and the glyph painter -- asserted below, not assumed.
+        let mut body = text_setup(TA_BASELINE);
+        body.extend_from_slice(&text_out(200, 300, "XX", &[100, 100], 0));
+        body.extend_from_slice(&set_u32_record(EMR_SETTEXTALIGN, TA_TOP_LEFT));
+        body.extend_from_slice(&text_out(200, 400, "XXX", &[45, 45, 45], ETO_NO_RECT));
+        let base = build(&body);
+        let img = assert_seed_reaches(
+            &base,
+            &AhemFaces,
+            &[
+                EMR_EXTCREATEFONTINDIRECTW,
+                EMR_EXTTEXTOUTW,
+                EMR_SETTEXTALIGN,
+                EMR_SETTEXTCOLOR,
+                EMR_SETBKMODE,
+                EMR_SELECTOBJECT,
+            ],
+        );
+        assert_eq!(rgb(&img, 220, 290), RED, "the seed's first label must really paint");
+        assert_eq!(rgb(&img, 220, 420), RED, "the seed's second label must really paint");
+        fuzz_decode(&base, &AhemFaces, 0xD1B5_4A32_D192_ED03, 4000);
     }
 }
