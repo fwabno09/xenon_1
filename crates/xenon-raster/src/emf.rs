@@ -884,6 +884,93 @@ fn clip_px(dc: &DcState, to_canvas: Xform, canvas_w: u32, canvas_h: u32) -> Opti
     Some(Rect::from_ltrb(left, top, right, bottom).filter(|r| r.width() > 0.0 && r.height() > 0.0))
 }
 
+/// What [`decode_emf`] keeps of the canvas while a clipped record paints:
+/// the `crate::wmf` design (snapshot before, put back outside the clip
+/// after), keeping only the pixels that will be put back.
+///
+/// That matters here in a way it does not for WMF. An EMF canvas is up to
+/// 2048 x 2048, and real writers clip nearly every record to a rectangle
+/// a few pixels inside the frame (`poi_bug54570` does it 56 times, twice
+/// over since the preview gate decodes too), so copying the whole canvas
+/// per record cost more than the rest of that file's decode put together.
+/// The bands outside such a clip are a few rows and columns.
+enum ClipSnapshot {
+    /// A clip on whole canvas pixels -- every clip on an unclamped canvas,
+    /// since clips are device-pixel rectangles: exactly the pixels outside
+    /// `x0..x1 x y0..y1`, in row order.
+    Bands {
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        saved: Vec<u8>,
+    },
+    /// Anything else -- an empty clip, or fractional edges on a canvas the
+    /// size clamp rescaled: the whole canvas, put back through
+    /// [`crate::wmf::restore_outside_clip`].
+    Whole { rect: Option<Rect>, before: Vec<u8> },
+}
+
+impl ClipSnapshot {
+    fn take(pm: &Pixmap, rect: Option<Rect>) -> Self {
+        if let Some((x0, x1, y0, y1)) = rect.and_then(|r| whole_pixel_span(pm, r)) {
+            let (w, h) = (pm.width() as usize, pm.height() as usize);
+            let (stride, data) = (w * 4, pm.data());
+            let mut saved = Vec::with_capacity((h - (y1 - y0)) * stride + (y1 - y0) * (w - (x1 - x0)) * 4);
+            saved.extend_from_slice(&data[..y0 * stride]);
+            for y in y0..y1 {
+                saved.extend_from_slice(&data[y * stride..y * stride + x0 * 4]);
+                saved.extend_from_slice(&data[y * stride + x1 * 4..(y + 1) * stride]);
+            }
+            saved.extend_from_slice(&data[y1 * stride..]);
+            return Self::Bands { x0, x1, y0, y1, saved };
+        }
+        Self::Whole {
+            rect,
+            before: pm.data().to_vec(),
+        }
+    }
+
+    fn restore(self, pm: &mut Pixmap) -> Option<()> {
+        match self {
+            Self::Bands { x0, x1, y0, y1, saved } => {
+                let stride = pm.width() as usize * 4;
+                let data = pm.data_mut();
+                let len = data.len();
+                let mut from = saved.as_slice();
+                let mut put_back = |range: std::ops::Range<usize>| {
+                    let (head, rest) = from.split_at(range.len());
+                    data[range].copy_from_slice(head);
+                    from = rest;
+                };
+                put_back(0..y0 * stride);
+                for y in y0..y1 {
+                    put_back(y * stride..y * stride + x0 * 4);
+                    put_back(y * stride + x1 * 4..(y + 1) * stride);
+                }
+                put_back(y1 * stride..len);
+                Some(())
+            }
+            Self::Whole { rect, before } => crate::wmf::restore_outside_clip(pm, Some(&before), rect),
+        }
+    }
+}
+
+/// `rect` as whole canvas pixels `(x0, x1, y0, y1)`, clamped to the
+/// canvas, when all four edges lie on pixel boundaries and it is not
+/// empty; `None` otherwise.
+fn whole_pixel_span(pm: &Pixmap, r: Rect) -> Option<(usize, usize, usize, usize)> {
+    let edges = [r.left(), r.top(), r.right(), r.bottom()];
+    if !(r.width() > 0.0 && r.height() > 0.0) || edges.iter().any(|e| e.fract() != 0.0) {
+        return None;
+    }
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let px = |v: f32, hi: usize| (v.max(0.0) as usize).min(hi);
+    let (x0, x1) = (px(r.left(), w), px(r.right(), w));
+    let (y0, y1) = (px(r.top(), h), px(r.bottom(), h));
+    (x0 <= x1 && y0 <= y1).then_some((x0, x1, y0, y1))
+}
+
 /// Whether record `record_type` can put ink on the canvas -- the records
 /// [`decode_emf`] brackets with a canvas snapshot and
 /// [`crate::wmf::restore_outside_clip`] while a clip is active, the design
@@ -1464,7 +1551,7 @@ fn decode_emf_inner(
         // record is kept, and whatever the record painted outside the clip
         // is put back afterwards (`crate::wmf::restore_outside_clip`).
         let clip_guard = if record_paints(record_type) {
-            clip_px(&dc, to_canvas, canvas_w, canvas_h).map(|rect| (rect, pixmap.data().to_vec()))
+            clip_px(&dc, to_canvas, canvas_w, canvas_h).map(|rect| ClipSnapshot::take(&pixmap, rect))
         } else {
             None
         };
@@ -1943,8 +2030,8 @@ fn decode_emf_inner(
             }
             _ => return refuse("unimplemented record type"),
         }
-        if let Some((rect, before)) = clip_guard {
-            crate::wmf::restore_outside_clip(&mut pixmap, Some(&before), rect)?;
+        if let Some(snapshot) = clip_guard {
+            snapshot.restore(&mut pixmap)?;
         }
         pos = record_end;
     }
@@ -3579,5 +3666,50 @@ mod tests {
         );
         assert_eq!(rgb(&img, 170, 200), RED, "the seed's clipped bar must really paint");
         fuzz_decode(&base, &AhemFaces, 0xA076_1D64_78BD_642F, 4000);
+    }
+
+    #[test]
+    fn the_band_snapshot_puts_back_exactly_what_the_whole_canvas_snapshot_does() {
+        // `ClipSnapshot::Bands` keeps only the pixels outside the clip; it
+        // must restore the same canvas `crate::wmf::restore_outside_clip`
+        // produces from a full snapshot, byte for byte, including for
+        // clips touching or hanging off the canvas edges.
+        let (w, h) = (41u32, 29u32);
+        let mut seed = 0xC1_1_u64.wrapping_mul(0x9E37_79B9);
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut canvas = || {
+            let mut pm = Pixmap::new(w, h).unwrap();
+            for px in pm.data_mut().chunks_exact_mut(4) {
+                let a = (next() % 256) as u8;
+                for c in &mut px[..3] {
+                    *c = (next() % (u64::from(a) + 1)) as u8;
+                }
+                px[3] = a;
+            }
+            pm
+        };
+        for (l, t, r, b) in [
+            (0.0, 0.0, 41.0, 29.0),
+            (7.0, 7.0, 34.0, 22.0),
+            (-3.0, 5.0, 12.0, 40.0),
+            (0.0, 0.0, 1.0, 1.0),
+            (40.0, 28.0, 41.0, 29.0),
+        ] {
+            let rect = Rect::from_ltrb(l, t, r, b);
+            let before = canvas();
+            let snapshot = ClipSnapshot::take(&before, rect);
+            assert!(matches!(snapshot, ClipSnapshot::Bands { .. }), "({l},{t})-({r},{b}) is whole-pixel");
+            let after = canvas();
+            let mut banded = after.clone();
+            snapshot.restore(&mut banded).unwrap();
+            let mut whole = after.clone();
+            crate::wmf::restore_outside_clip(&mut whole, Some(before.data()), rect).unwrap();
+            assert_eq!(banded.data(), whole.data(), "({l},{t})-({r},{b})");
+        }
     }
 }
