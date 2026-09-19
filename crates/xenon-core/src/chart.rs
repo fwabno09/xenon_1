@@ -376,6 +376,97 @@ pub struct ChartOverlay {
     pub series: Vec<RawChartSeries>,
 }
 
+/// ECMA-376's own default for `c:bar3DChart/c:gapDepth@val`
+/// (`ST_GapAmount`, `150`) — the empty depth in front of and behind a row
+/// of 3-D bars, as a percentage of one bar's own depth.
+const DEFAULT_GAP_DEPTH_PCT: i64 = 150;
+
+/// What a `c:bar3DChart`/`c:pie3DChart` adds on top of its 2-D sibling's
+/// model — present on [`RawChart::three_d`] only when the plot area's
+/// primary chart-type element is one of those two.
+///
+/// **Why this is a side record and not a new [`ChartKind`].** A 3-D bar
+/// chart has exactly the 2-D bar chart's categories, series, gap width,
+/// legend and title; only the geometry the painter builds from them
+/// differs. Keeping [`RawChart::kind`] at [`ChartKind::BarCol`]/
+/// [`ChartKind::Pie`] lets every shared decision (legend entries, title,
+/// plot reservation) stay one code path, and the painter branches on
+/// this field alone — which is also what guarantees a 2-D chart, whose
+/// field is `None`, cannot be reached by any of the new code.
+///
+/// Real and visible: `poi_aascu.org_workarea_downloadasset.aspx_id=5864.
+/// pptx` slide 5 (21 teal 3-D columns) and five slides of
+/// `poi_LIBRE_OFFICE-100610-0.pptx` (one `c:bar3DChart` and one
+/// `c:pie3DChart` each) rendered nothing at all where the chart belongs,
+/// because neither element was a recognized plot type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart3D {
+    /// `c:view3D/c:rotX@val`, degrees — the elevation. `None` when absent:
+    /// the caller supplies the per-type default (PowerPoint draws an
+    /// absent value as 15 for a bar chart — measured, see
+    /// `crate::render::paint_bar3d` — and the files' own authored 30 for
+    /// every pie in this corpus).
+    pub rot_x_deg: Option<i32>,
+    /// `c:view3D/c:rotY@val`, degrees — the rotation. `None` when absent
+    /// (20 for a bar chart, measured the same way).
+    pub rot_y_deg: Option<i32>,
+    /// `c:view3D/c:rAngAx@val` — right-angle axes, i.e. an oblique
+    /// projection in which the front face of every bar is an undistorted
+    /// 2-D rectangle and depth is a fixed screen-space offset. `None` when
+    /// absent.
+    pub right_angle_axes: Option<bool>,
+    /// `c:view3D/c:depthPercent@val` (`ST_DepthPercent`, 20..=2000,
+    /// default 100).
+    pub depth_pct: i64,
+    /// `c:bar3DChart/c:gapDepth@val` (`ST_GapAmount`, 0..=500, default
+    /// [`DEFAULT_GAP_DEPTH_PCT`]). `0` for a pie.
+    pub gap_depth_pct: i64,
+    /// `c:floor/c:spPr`.
+    pub floor: Chart3DSurface,
+    /// `c:backWall/c:spPr`.
+    pub back_wall: Chart3DSurface,
+    /// `c:sideWall/c:spPr`.
+    pub side_wall: Chart3DSurface,
+    /// `c:valAx/c:delete val="1"` — the value axis draws no labels (its
+    /// gridlines, a separate element, still draw).
+    pub value_axis_deleted: bool,
+    /// `c:catAx/c:delete val="1"` — no category labels and no tick marks.
+    pub category_axis_deleted: bool,
+    /// `c:catAx/c:majorTickMark@val == "none"`.
+    pub category_ticks_none: bool,
+    /// The primary series' own `c:dLbls/c:showVal` (or the chart-type
+    /// element's), with the label's own `c:txPr` style — `None` when no
+    /// value label is shown.
+    pub data_labels: Option<ChartTextStyle>,
+    /// The value labels' number format is a whole-number one (`0` or
+    /// `#,##0`) — the labels' own `c:dLbls/c:numFmt@formatCode` when
+    /// authored, else the first series' `c:val` cache `c:formatCode`. Any
+    /// other format (above all `General`) prints the value as cached.
+    pub data_labels_integer: bool,
+}
+
+/// One 3-D chart wall or floor: `c:spPr`'s solid fill and its outline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart3DSurface {
+    /// `c:spPr/a:solidFill`. `None` for `a:noFill`, an absent element, or
+    /// any other fill kind.
+    pub fill: Option<FillColorRef>,
+    /// `c:spPr/a:ln`.
+    pub line: SurfaceLine,
+}
+
+/// A 3-D wall/floor outline as the file authors it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SurfaceLine {
+    /// No `c:spPr/a:ln` at all (or no element): PowerPoint's own default,
+    /// which for the floor is a visible grey outline.
+    Default,
+    /// `a:ln/a:noFill`.
+    None,
+    /// `a:ln/a:solidFill`.
+    Solid(FillRef),
+}
+
 /// `c:legend/c:legendPos@val` — where [`crate::render::
 /// chart_paint_additions`] lays out the legend swatch/label column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +738,9 @@ pub struct RawChart {
     /// `poi_chart-picture-bg.pptx` itself), an absent `c:spPr`, or an
     /// unrecognized fill kind.
     pub plot_area_bg: Option<ChartBgFill>,
+    /// The 3-D half of a `c:bar3DChart`/`c:pie3DChart` — see [`Chart3D`].
+    /// `None` for every 2-D chart.
+    pub three_d: Option<Chart3D>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -722,10 +816,17 @@ pub fn load_chart(
 pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let chart = direct_child_by_local(tree, tree.root_index(), b"chart")?;
     let plot_area = direct_child_by_local(tree, chart, b"plotArea")?;
-    let (kind, type_node) = find_chart_type_node(tree, plot_area)?;
+    let Some((kind, type_node)) = find_chart_type_node(tree, plot_area) else {
+        trace_unrecognized_plot_area(tree, plot_area);
+        return None;
+    };
 
     let ser_nodes = direct_children_by_local(tree, type_node, b"ser");
     if ser_nodes.is_empty() {
+        chart_trace(&format!(
+            "chart: `{}` has no c:ser; nothing to paint",
+            String::from_utf8_lossy(element_local_tag(tree, type_node))
+        ));
         return None;
     }
 
@@ -827,6 +928,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
 
     let (value_axis_min, value_axis_max) = value_axis_bounds(tree, plot_area);
     let plot_area_inner = plot_area_inner_layout(tree, plot_area);
+    let three_d = is_3d_chart_type(element_local_tag(tree, type_node))
+        .then(|| chart_3d_of(tree, chart, plot_area, type_node));
 
     Some(RawChart {
         kind,
@@ -854,7 +957,177 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         auto_title_deleted,
         chart_space_bg,
         plot_area_bg,
+        three_d,
     })
+}
+
+/// `c:bar3DChart` and `c:pie3DChart` — the two 3-D plot types this module
+/// recognizes (as the *primary* type only; see [`find_chart_type_node`]).
+fn is_3d_chart_type(local: &[u8]) -> bool {
+    matches!(local, b"bar3DChart" | b"pie3DChart")
+}
+
+/// [`Chart3D`]'s reader: `c:view3D` off `c:chart`, the walls and floor off
+/// `c:chart`, axis deletion off the plot area's axes, and the gap depth
+/// and value labels off the chart-type element itself.
+fn chart_3d_of(tree: &RawTree, chart: usize, plot_area: usize, type_node: usize) -> Chart3D {
+    let view = direct_child_by_local(tree, chart, b"view3D");
+    let view_int = |tag: &[u8]| -> Option<i64> {
+        let n = direct_child_by_local(tree, view?, tag)?;
+        element_attr_utf8(tree, n, b"val")?.trim().parse::<i64>().ok()
+    };
+    let rot_x_deg = view_int(b"rotX")
+        .and_then(|v| i32::try_from(v.clamp(-90, 90)).ok());
+    let rot_y_deg = view_int(b"rotY")
+        .and_then(|v| i32::try_from(v.rem_euclid(360)).ok());
+    let right_angle_axes = view
+        .and_then(|v| direct_child_by_local(tree, v, b"rAngAx"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .map(|v| matches!(v.trim(), "1" | "true"));
+    let depth_pct = view_int(b"depthPercent").unwrap_or(100).clamp(20, 2000);
+    let gap_depth_pct = if element_local_tag(tree, type_node) == b"bar3DChart" {
+        direct_child_by_local(tree, type_node, b"gapDepth")
+            .and_then(|n| element_attr_utf8(tree, n, b"val"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(DEFAULT_GAP_DEPTH_PCT)
+            .clamp(0, 500)
+    } else {
+        0
+    };
+    let surface = |tag: &[u8]| -> Chart3DSurface {
+        let sp_pr = direct_child_by_local(tree, chart, tag)
+            .and_then(|n| direct_child_by_local(tree, n, b"spPr"));
+        let fill = sp_pr
+            .and_then(|sp| direct_child_by_local(tree, sp, b"solidFill"))
+            .and_then(|sf| scheme_or_srgb_color_in(tree, sf));
+        let line = match sp_pr.and_then(|sp| direct_child_by_local(tree, sp, b"ln")) {
+            None => SurfaceLine::Default,
+            Some(ln) => {
+                if direct_child_by_local(tree, ln, b"noFill").is_some() {
+                    SurfaceLine::None
+                } else {
+                    direct_child_by_local(tree, ln, b"solidFill")
+                        .and_then(|sf| solid_fill_ref_in(tree, sf))
+                        .map_or(SurfaceLine::Default, SurfaceLine::Solid)
+                }
+            }
+        };
+        Chart3DSurface { fill, line }
+    };
+    let axis_deleted = |tag: &[u8]| -> bool {
+        direct_children_by_local(tree, plot_area, tag)
+            .into_iter()
+            .next()
+            .and_then(|ax| direct_child_by_local(tree, ax, b"delete"))
+            .and_then(|n| element_attr_utf8(tree, n, b"val"))
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+    };
+    let category_ticks_none = direct_children_by_local(tree, plot_area, b"catAx")
+        .into_iter()
+        .next()
+        .and_then(|ax| direct_child_by_local(tree, ax, b"majorTickMark"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_some_and(|v| v.trim() == "none");
+    Chart3D {
+        rot_x_deg,
+        rot_y_deg,
+        right_angle_axes,
+        depth_pct,
+        gap_depth_pct,
+        floor: surface(b"floor"),
+        back_wall: surface(b"backWall"),
+        side_wall: surface(b"sideWall"),
+        value_axis_deleted: axis_deleted(b"valAx"),
+        category_axis_deleted: axis_deleted(b"catAx"),
+        category_ticks_none,
+        data_labels: data_labels_of(tree, type_node),
+        data_labels_integer: data_labels_integer_of(tree, type_node),
+    }
+}
+
+/// [`Chart3D::data_labels_integer`]'s reader.
+fn data_labels_integer_of(tree: &RawTree, type_node: usize) -> bool {
+    let first_ser = direct_children_by_local(tree, type_node, b"ser").into_iter().next();
+    let authored = first_ser
+        .and_then(|ser| direct_child_by_local(tree, ser, b"dLbls"))
+        .or_else(|| direct_child_by_local(tree, type_node, b"dLbls"))
+        .and_then(|d| direct_child_by_local(tree, d, b"numFmt"))
+        .and_then(|n| element_attr_utf8(tree, n, b"formatCode"));
+    let cached = || {
+        first_ser
+            .and_then(|ser| direct_child_by_local(tree, ser, b"val"))
+            .and_then(|v| direct_child_by_local(tree, v, b"numRef"))
+            .and_then(|r| direct_child_by_local(tree, r, b"numCache"))
+            .and_then(|c| direct_child_by_local(tree, c, b"formatCode"))
+            .and_then(|n| xenon_xml::text::element_text(tree, n).ok())
+    };
+    authored
+        .or_else(cached)
+        .is_some_and(|f| matches!(f.trim(), "0" | "#,##0"))
+}
+
+/// The value-label switch for a 3-D chart: the first series' own
+/// `c:dLbls` (every 3-D chart in this corpus authors it there), else the
+/// chart-type element's own `c:dLbls`. `Some(style)` only when that
+/// element says `c:showVal val="1"`; the style is its own `c:txPr`.
+///
+/// Per-point `c:dLbl` overrides are not read: the one corpus file that
+/// authors them (`poi_LIBRE_OFFICE-100610-0.pptx`'s pies) repeats the
+/// series-level `showVal` on every one.
+fn data_labels_of(tree: &RawTree, type_node: usize) -> Option<ChartTextStyle> {
+    let d_lbls = direct_children_by_local(tree, type_node, b"ser")
+        .into_iter()
+        .next()
+        .and_then(|ser| direct_child_by_local(tree, ser, b"dLbls"))
+        .or_else(|| direct_child_by_local(tree, type_node, b"dLbls"))?;
+    let show_val = direct_child_by_local(tree, d_lbls, b"showVal")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    show_val.then(|| tx_pr_style(tree, d_lbls))
+}
+
+/// `XENON_CHART_TRACE`: one line to stderr per chart part this module
+/// declines, naming why. Silent otherwise, and it changes no pixel either
+/// way -- the metafile decoders' `XENON_WMF_TRACE`/`XENON_EMF_TRACE`
+/// precedent.
+///
+/// It exists because an unsupported plot type renders as *nothing*, with
+/// no diagnostic at all: the corpus's two worst-scoring slides were blank
+/// charts that went unnoticed for exactly that reason.
+fn chart_trace(msg: &str) {
+    if std::env::var_os("XENON_CHART_TRACE").is_some() {
+        eprintln!("{msg}");
+    }
+}
+
+/// Names every element child of a plot area that holds no chart type
+/// this module recognizes -- `c:area3DChart`, `c:doughnutChart`, … --
+/// under `XENON_CHART_TRACE`.
+fn trace_unrecognized_plot_area(tree: &RawTree, plot_area: usize) {
+    if std::env::var_os("XENON_CHART_TRACE").is_none() {
+        return;
+    }
+    let RawKind::Element { children, .. } = &tree.node(plot_area).kind else {
+        return;
+    };
+    let names: Vec<String> = children
+        .iter()
+        .filter(|&&c| matches!(tree.node(c).kind, RawKind::Element { .. }))
+        .map(|&c| String::from_utf8_lossy(element_local_tag(tree, c)).into_owned())
+        .filter(|n| n.ends_with("Chart"))
+        .collect();
+    chart_trace(&format!(
+        "chart: no recognized plot type in c:plotArea (found: [{}]); chart not painted",
+        names.join(", ")
+    ));
+}
+
+/// `node`'s own local element name, or empty for a non-element.
+fn element_local_tag(tree: &RawTree, node: usize) -> &[u8] {
+    match &tree.node(node).kind {
+        RawKind::Element { name, .. } => local_tag(name),
+        _ => b"",
+    }
 }
 
 /// [`ChartBgFill`]'s own reader: `node`'s direct `c:spPr` child's own
@@ -982,6 +1255,13 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, bool) {
 /// The first recognized chart-type direct child of `c:plotArea` (module
 /// doc comment item 1) plus that element's own node index (so the caller
 /// can walk its `c:ser` children next).
+///
+/// `c:bar3DChart` is recognized here, as a primary type, and deliberately
+/// **not** in [`other_chart_type_nodes`]: a 3-D element riding along as a
+/// combo overlay on a 2-D chart would start painting over that 2-D chart,
+/// and no file in this corpus authors one. It lifts to the same
+/// [`ChartKind::BarCol`] its 2-D sibling does, with [`RawChart::three_d`]
+/// carrying what is different.
 fn find_chart_type_node(tree: &RawTree, plot_area: usize) -> Option<(ChartKind, usize)> {
     let RawKind::Element { children, .. } = &tree.node(plot_area).kind else {
         return None;
@@ -991,7 +1271,7 @@ fn find_chart_type_node(tree: &RawTree, plot_area: usize) -> Option<(ChartKind, 
             continue;
         };
         let kind = match local_tag(name) {
-            b"barChart" => {
+            b"barChart" | b"bar3DChart" => {
                 let horizontal = direct_child_by_local(tree, child, b"barDir")
                     .and_then(|n| element_attr_utf8(tree, n, b"val"))
                     .as_deref()
@@ -2301,5 +2581,98 @@ mod tests {
         let chart = parse_chart_space(&tree).expect("real fixture must parse");
         assert_eq!(chart.chart_space_bg, None);
         assert_eq!(chart.plot_area_bg, None);
+    }
+
+    // ------------------------------------------------------------ 3-D charts
+
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`'s own
+    /// `chart1.xml` (slide 5), caches trimmed to two points: a
+    /// `c:bar3DChart` whose `c:view3D` authors only `rAngAx`.
+    fn aascu_bar3d_xml() -> &'static [u8] {
+        br##"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:view3D><c:rAngAx val="1"/></c:view3D><c:plotArea><c:layout><c:manualLayout><c:layoutTarget val="inner"/><c:xMode val="edge"/><c:yMode val="edge"/><c:x val="8.5593128983877054E-2"/><c:y val="2.8571428571428574E-2"/><c:w val="0.90916455755530567"/><c:h val="0.75600487439070141"/></c:manualLayout></c:layout><c:bar3DChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1400" b="1"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:showVal val="1"/></c:dLbls><c:cat><c:strRef><c:f>Data!$A$9:$A$10</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>100 years and over</c:v></c:pt><c:pt idx="1"><c:v>95 to 99 years</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Data!$B$9:$B$10</c:f><c:numCache><c:formatCode>#,##0</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>79.626390103711074</c:v></c:pt><c:pt idx="1"><c:v>83.57194565858245</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:shape val="box"/><c:axId val="171811200"/><c:axId val="171812736"/><c:axId val="0"/></c:bar3DChart><c:catAx><c:axId val="171811200"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="b"/><c:tickLblPos val="nextTo"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr b="1"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:crossAx val="171812736"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/></c:catAx><c:valAx><c:axId val="171812736"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="1"/><c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="#,##0" sourceLinked="1"/><c:tickLblPos val="none"/><c:crossAx val="171811200"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx></c:plotArea><c:plotVisOnly val="1"/></c:chart></c:chartSpace>"##
+    }
+
+    /// A `c:bar3DChart` lifts to the same [`ChartKind::BarCol`] its 2-D
+    /// sibling does, with everything 3-D-specific on [`RawChart::three_d`].
+    #[test]
+    fn parse_bar3d_chart_lifts_to_bar_col_plus_its_3d_record() {
+        let tree = RawTree::parse(aascu_bar3d_xml(), &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("a bar3DChart is a recognized plot type");
+        assert_eq!(chart.kind, ChartKind::BarCol { horizontal: false });
+        assert_eq!(chart.categories.len(), 2);
+        assert_eq!(chart.series[0].values, vec![79_626_390, 83_571_946]);
+        assert_eq!(chart.bar_gap_width_pct, 150, "ECMA default gap width applies to 3-D too");
+        assert!(chart.value_axis_gridlines);
+        let t = chart.three_d.expect("3-D record present");
+        assert_eq!(t.rot_x_deg, None, "rotX absent stays absent; the painter supplies 15");
+        assert_eq!(t.rot_y_deg, None);
+        assert_eq!(t.right_angle_axes, Some(true));
+        assert_eq!(t.depth_pct, 100);
+        assert_eq!(t.gap_depth_pct, 150);
+        assert_eq!(
+            t.floor,
+            Chart3DSurface {
+                fill: None,
+                line: SurfaceLine::Default
+            }
+        );
+        assert!(t.value_axis_deleted);
+        assert!(!t.category_axis_deleted);
+        assert!(!t.category_ticks_none);
+        let labels = t.data_labels.expect("showVal is on");
+        assert_eq!(labels.sz_centipt, Some(1400));
+        assert_eq!(labels.bold, Some(true));
+        assert!(t.data_labels_integer, "#,##0 is a whole-number format");
+    }
+
+    /// `poi_LIBRE_OFFICE-100610-0.pptx`'s `chart18.xml` shape: authored
+    /// view angles, hidden floor, a filled back wall, both axes deleted,
+    /// a General value format.
+    #[test]
+    fn parse_bar3d_reads_authored_view_angles_hidden_walls_and_deleted_axes() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:view3D><c:rotX val="15"/><c:rotY val="20"/><c:rAngAx val="1"/><c:perspective val="30"/></c:view3D><c:floor><c:spPr><a:noFill/><a:ln w="6480"><a:noFill/></a:ln></c:spPr></c:floor><c:backWall><c:spPr><a:solidFill><a:srgbClr val="d9d9d9"/></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr></c:backWall><c:plotArea><c:bar3DChart><c:barDir val="bar"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls><c:showVal val="1"/></c:dLbls><c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="1"/><c:pt idx="0"><c:v>6</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:gapWidth val="0"/><c:gapDepth val="80"/><c:shape val="box"/></c:bar3DChart><c:catAx><c:axId val="1"/><c:delete val="1"/><c:majorTickMark val="none"/></c:catAx><c:valAx><c:axId val="2"/><c:delete val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.kind, ChartKind::BarCol { horizontal: true });
+        assert_eq!(chart.bar_gap_width_pct, 0);
+        let t = chart.three_d.expect("3-D record present");
+        assert_eq!((t.rot_x_deg, t.rot_y_deg), (Some(15), Some(20)));
+        assert_eq!(t.gap_depth_pct, 80);
+        assert_eq!(t.floor.line, SurfaceLine::None);
+        assert_eq!(t.floor.fill, None);
+        assert_eq!(
+            t.back_wall.fill,
+            Some(FillColorRef::Srgb(parse_hex_rgb("d9d9d9").expect("hex")))
+        );
+        assert_eq!(
+            t.side_wall,
+            Chart3DSurface {
+                fill: None,
+                line: SurfaceLine::Default
+            }
+        );
+        assert!(t.value_axis_deleted && t.category_axis_deleted && t.category_ticks_none);
+        assert_eq!(t.data_labels, Some(ChartTextStyle::default()));
+        assert!(!t.data_labels_integer, "General prints the value as cached");
+    }
+
+    /// Every 2-D chart keeps `three_d: None` -- the painter's only switch
+    /// into the 3-D path.
+    #[test]
+    fn parse_2d_bar_chart_has_no_3d_record() {
+        let tree = RawTree::parse(&bar_chart_xml(), &XmlLimits::default()).expect("parses");
+        assert_eq!(parse_chart_space(&tree).expect("parses").three_d, None);
+    }
+
+    /// A 3-D type is admitted as the PRIMARY plot type only: riding along
+    /// after a 2-D one it must not become a combo overlay that paints
+    /// over the 2-D chart.
+    #[test]
+    fn a_bar3d_after_a_2d_bar_chart_is_not_an_overlay() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:bar3DChart><c:barDir val="col"/><c:ser><c:idx val="1"/><c:order val="1"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:bar3DChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.three_d, None);
+        assert!(chart.overlays.is_empty());
     }
 }

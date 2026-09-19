@@ -5579,6 +5579,81 @@ impl ChartPaintCtx<'_> {
         id
     }
 
+    /// One line of text rotated 45 degrees to read up and to the right,
+    /// placed so that the END of its cap-height middle line — the point
+    /// just past its last glyph, halfway up the capitals — lands on
+    /// `(end_x, end_y)`. That is how PowerPoint hangs an auto-rotated
+    /// category label from its category (see
+    /// [`CHART_3D_ROT45_LABEL_DROP_PCT`]).
+    ///
+    /// The box is the same two-em carrier [`Self::text_rotated`] uses,
+    /// baseline one em below its top and the capitals' middle at
+    /// [`CHART_ROT_LABEL_CAP_MID_PCT`]; it rotates about its own centre
+    /// ([`shape_local_transform`]), so the centre is solved for from the
+    /// rotated end vector `(W/2, cap_mid - H/2)`.
+    fn text_rotated_45(
+        &mut self,
+        end_x: i64,
+        end_y: i64,
+        s: &str,
+        sz_centipt: i32,
+        color: Rgba8,
+        bold: bool,
+    ) -> ObjectId {
+        const ROT_60K: i32 = -2_700_000;
+        let id = self.next_id();
+        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        let em = chart_text_line_emu(sz_centipt);
+        let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
+        let h = em * 2;
+        let (vx, vy) = (w / 2, em * CHART_ROT_LABEL_CAP_MID_PCT / 100 - h / 2);
+        let (sin_fx, cos_fx) = sincos_60kdeg(ROT_60K);
+        let fx = i128::from(FX_ONE);
+        let rx = round_emu(
+            i128::from(cos_fx) * i128::from(vx) - i128::from(sin_fx) * i128::from(vy),
+            fx,
+        );
+        let ry = round_emu(
+            i128::from(sin_fx) * i128::from(vx) + i128::from(cos_fx) * i128::from(vy),
+            fx,
+        );
+        let (cx, cy) = (end_x - rx, end_y - ry);
+        let (x0, y0) = (cx - w / 2, cy - h / 2);
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: shape_local_transform(x0, y0, w, h, ROT_60K, false, false),
+            local_off: (x0, y0),
+            local_ext: (w, h),
+            rot_60kdeg: i64::from(ROT_60K),
+            flip_h: false,
+            flip_v: false,
+        });
+        self.glyph_runs.push((
+            id,
+            GlyphRunPaint {
+                line_index: 0,
+                sz_centipt,
+                color,
+                bold,
+                italic: false,
+                font_bytes: None,
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                line_top_offset_emu: 0,
+                glyphs,
+                shadow: None,
+                symbol_bullet: None,
+                warp: None,
+                text_image: None,
+                highlight: None,
+                baseline_from_line_index: None,
+            },
+        ));
+        id
+    }
+
     /// One marker glyph at `(cx, cy)` — [`Self::marker`]'s own
     /// symbol-aware sibling, used for a line series' own `c:marker` and
     /// for the legend key that stands for it. `d` is the marker's full
@@ -6618,6 +6693,617 @@ fn paint_radar(
     }
 }
 
+// ---------------------------------------------------------------------
+// 3-D bar charts (`c:bar3DChart` with right-angle axes). Flat geometry on
+// top of the 2-D bar layout: with `c:view3D/c:rAngAx val="1"` PowerPoint
+// draws an OBLIQUE projection -- every front face is an undistorted 2-D
+// rectangle and depth is one fixed screen-space vector -- so no general
+// 3-D projection is needed or built here. Every constant below was
+// measured on PowerPoint's own exports of
+// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 5 (21
+// columns, walls and floor visible) and cross-checked on
+// `poi_LIBRE_OFFICE-100610-0.pptx` slides 2/4/6/8/10 (horizontal bars,
+// 2-4 series, walls and floor hidden).
+// ---------------------------------------------------------------------
+
+/// `c:view3D/c:rotX` when the file leaves it out, degrees.
+///
+/// Measured, not ECMA's own `0`: aascu slide 5 authors only
+/// `<c:rAngAx val="1"/>`, and PowerPoint still draws visible depth. Its
+/// floor recedes by `(12.76, -9.57)` px over a 37.31 px depth, i.e.
+/// `(sin 20deg, sin 15deg)` to within 0.1 px -- the same 15/20 PowerPoint
+/// uses when it creates a 3-D column chart, and the same pair the five
+/// `LIBRE_OFFICE` charts author outright.
+const CHART_3D_DEFAULT_ROT_X_DEG: i32 = 15;
+
+/// `c:view3D/c:rotY` when absent, degrees — see
+/// [`CHART_3D_DEFAULT_ROT_X_DEG`].
+const CHART_3D_DEFAULT_ROT_Y_DEG: i32 = 20;
+
+/// A bar's (or wall's) TOP face colour, as a fraction of the series
+/// colour, per mille — 755.
+///
+/// Measured on six different series colours across both decks: teal
+/// `2DA2BF`, blue `5B9BD5`, orange `ED7D31`, grey `A5A5A5`, yellow `FFC000`
+/// all come out at 0.74-0.77 of their own RGB, channel by channel
+/// (`FFC000` -> `C19100`, `A5A5A5` -> `7E7E7E`). The front face is the
+/// series colour itself, to within one level.
+const CHART_3D_TOP_SHADE_PERMILLE: i64 = 755;
+
+/// A bar's SIDE face colour, per mille of the series colour — 640.
+/// Measured on the same five colours at 0.63-0.65 (`2DA2BF` -> `1C687A`,
+/// `5B9BD5` -> `3A6487`, `FFC000` -> `A37C00`).
+const CHART_3D_SIDE_SHADE_PERMILLE: i64 = 640;
+
+/// The gap PowerPoint leaves between a 3-D chart's inner plot rectangle
+/// (`c:plotArea/c:layout`, `layoutTarget="inner"`) and the projected
+/// box it fits inside it, per side, EMU: left 8.04 px, right 10.24 px,
+/// top 4.23 px, bottom 2.03 px.
+///
+/// Measured on aascu slide 5, the one export whose floor and back wall
+/// are both drawn, so all four sides of the projected box can be read
+/// directly: its floor's front-left corner sits 8.04 px right of and
+/// 2.03 px above the inner rectangle's corner, and the back wall's top
+/// gridline and right end sit 4.23 px and 10.24 px inside the other two
+/// sides. On `LIBRE_OFFICE` slide 8 (walls hidden, so read back through
+/// the bars) the same four come out 7.6 / 10.2 / 3.4 / 1.8 px. The
+/// horizontal pair drifts with depth on the other four `LIBRE_OFFICE`
+/// charts (left 9.1-11.3 px at 2-3 series), which this model does not
+/// explain; those land up to ~3 px left of PowerPoint's.
+const CHART_3D_INSET_L_EMU: i64 = 76_581;
+/// See [`CHART_3D_INSET_L_EMU`].
+const CHART_3D_INSET_R_EMU: i64 = 97_536;
+/// See [`CHART_3D_INSET_L_EMU`].
+const CHART_3D_INSET_T_EMU: i64 = 40_291;
+/// See [`CHART_3D_INSET_L_EMU`].
+const CHART_3D_INSET_B_EMU: i64 = 19_336;
+
+/// A 3-D category axis tick mark's length below the floor's front edge,
+/// EMU — 4.5 px, measured on aascu slide 5's 22 ticks (rows 534-537, the
+/// last one half-covered).
+const CHART_3D_TICK_EMU: i64 = 42_863;
+
+/// Chart text size when a 3-D chart authors none anywhere, centipoints —
+/// 10pt. aascu slide 5's category axis authors `b="1"` and no size, and
+/// PowerPoint sets its labels in 10pt Lucida Sans Unicode: `100 years
+/// and over` measures 120.9 px of ink against that face's own 124 px
+/// advance at 10pt (148 px at the 12pt [`CHART_TEXT_SZ_CENTIPT`] the 2-D
+/// path falls back to). The 2-D path keeps its own fallback: changing it
+/// would move every 2-D chart that authors no size.
+const CHART_3D_TEXT_SZ_CENTIPT: i32 = 1_000;
+
+/// Where a 45-degree category label's text END sits below the floor's
+/// front edge, as a percentage of one em — 134%.
+///
+/// PowerPoint rotates category labels that do not fit their slot by 45
+/// degrees, reading up and to the right, and hangs each one from its
+/// category: on aascu slide 5 all 21 labels END (along the middle of
+/// their cap height) at their category's own centre, x within 0.5 px, at
+/// y 551.1 -- 17.8 px below the floor edge at 10pt.
+const CHART_3D_ROT45_LABEL_DROP_PCT: i64 = 134;
+
+/// How far a column's value label's BASELINE sits above the back edge
+/// of that column's top face, as a percentage of one em of label text —
+/// 59%. aascu slide 5's twenty 14pt bold labels all sit 11.0 px above
+/// it (0.59 em), centred on the column's front face to within ~1 px.
+const CHART_3D_COL_LABEL_RISE_PCT: i64 = 59;
+
+/// `c = v * permille / 1000`, per channel, rounded — one face's shade.
+fn chart_3d_shade(c: Rgba8, permille: i64) -> Rgba8 {
+    let f = |v: u8| -> u8 {
+        u8::try_from(round_emu(i128::from(v) * i128::from(permille), 1000).clamp(0, 255))
+            .unwrap_or(v)
+    };
+    Rgba8 {
+        r: f(c.r),
+        g: f(c.g),
+        b: f(c.b),
+        a: c.a,
+    }
+}
+
+/// [`chart_value_axis`] as a 3-D chart scales it: the same step rule,
+/// but the maximum is the first step AT OR ABOVE the data, not strictly
+/// above it.
+///
+/// Measured on the five `LIBRE_OFFICE` bar charts, whose bar lengths pin
+/// the axis maximum exactly (the frame and inner layout are identical on
+/// all five, so the per-unit length can only come from the axis): data
+/// 6, 11, 13, 14, 15 scale against maxima 6, 12, 14, 14, 15. A 2-D
+/// chart's strictly-above rule predicts 7, 12, 14, 16, 16, which does not
+/// even fit the plot on the first. Every one is reproduced by a step of
+/// [`nice_ceil`]`(data / 7)` rounded up to (horizontal value axis), and
+/// aascu slide 5's 85.2 -> 90 by the vertical axis's own 9.
+///
+/// An authored `c:scaling/c:min`/`c:max` wins outright, exactly as in 2-D
+/// ([`chart_value_axis_authored`]).
+fn chart_value_axis_3d(
+    values: impl Iterator<Item = i64>,
+    target_intervals: i64,
+    authored_min: Option<i64>,
+    authored_max: Option<i64>,
+) -> (i64, i64, i64) {
+    let mut data_min = 0i64;
+    let mut data_max = 0i64;
+    for v in values {
+        data_min = data_min.min(v);
+        data_max = data_max.max(v);
+    }
+    let auto_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
+    let span = data_max - auto_min;
+    let (auto_max, auto_step) = if span <= 0 {
+        (auto_min + VALUE_MICROS_SCALE, VALUE_MICROS_SCALE)
+    } else {
+        let step = nice_ceil(span / target_intervals.max(1)).max(1);
+        let n = (span + step - 1) / step;
+        (auto_min + n * step, step)
+    };
+    if authored_min.is_none() && authored_max.is_none() {
+        return (auto_min, auto_max, auto_step);
+    }
+    let min = authored_min.unwrap_or(auto_min);
+    let max = authored_max.unwrap_or(auto_max);
+    if max <= min {
+        return (auto_min, auto_max, auto_step);
+    }
+    (min, max, nice_ceil((max - min) / target_intervals.max(1)).max(1))
+}
+
+/// One filled straight-edged polygon given in absolute EMU — the box
+/// and `0..=100_000` fractions [`ChartPaintCtx::custom_polygon`] wants
+/// are derived here. A polygon with a zero-width or zero-height bounding
+/// box paints nothing.
+fn chart_fill_poly(ctx: &mut ChartPaintCtx, pts: &[(i64, i64)], fill: Rgba8) {
+    let Some(&(fx, fy)) = pts.first() else {
+        return;
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (fx, fy, fx, fy);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let frac = |v: i64, o: i64, s: i64| -> i32 {
+        i32::try_from(round_emu(i128::from(v - o) * 100_000, i128::from(s))).unwrap_or(0)
+    };
+    let fr: Vec<(i32, i32)> = pts
+        .iter()
+        .map(|&(x, y)| (frac(x, x0, w), frac(y, y0, h)))
+        .collect();
+    ctx.custom_polygon((x0, y0), (w, h), &fr, Some(fill), None);
+}
+
+/// One 3-D box bar: its front face `(x0, y0)..(x1, y1)` (`y0` the top)
+/// plus a top and a right-hand side face receding by `(dx, -dy)`.
+///
+/// Painted side, top, front, with the two back faces each carried one
+/// pixel in under the front face. Faces that merely abut leave a seam
+/// where both edges are antialiased and the background shows through
+/// both; PowerPoint's own export has none (its front/side boundary pixel
+/// is a clean mix of the two face colours), so each back face is painted
+/// a little too large and the front face covers the excess.
+#[allow(clippy::too_many_arguments)]
+fn paint_3d_box(
+    ctx: &mut ChartPaintCtx,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    dx: i64,
+    dy: i64,
+    color: Rgba8,
+) {
+    if x1 <= x0 || y1 < y0 {
+        return;
+    }
+    let e = xenon_layout::math::EMU_PER_PX_AT_SCALE_1.min((x1 - x0) / 2).min((y1 - y0) / 2).max(0);
+    if dx > 0 && y1 > y0 {
+        chart_fill_poly(
+            ctx,
+            &[
+                (x1 - e, y1),
+                (x1, y1),
+                (x1 + dx, y1 - dy),
+                (x1 + dx, y0 - dy),
+                (x1, y0),
+                (x1 - e, y0),
+            ],
+            chart_3d_shade(color, CHART_3D_SIDE_SHADE_PERMILLE),
+        );
+    }
+    if dy > 0 {
+        chart_fill_poly(
+            ctx,
+            &[
+                (x0, y0 + e),
+                (x1, y0 + e),
+                (x1, y0),
+                (x1 + dx, y0 - dy),
+                (x0 + dx, y0 - dy),
+                (x0, y0),
+            ],
+            chart_3d_shade(color, CHART_3D_TOP_SHADE_PERMILLE),
+        );
+    }
+    if y1 > y0 {
+        ctx.fill_rect(x0, y0, x1, y1, color);
+    }
+}
+
+/// `c:bar3DChart` with right-angle axes — see this section's header.
+///
+/// **The projected box.** A 3-D bar chart is a box `W` wide, `H` tall and
+/// `D` deep, drawn as its front face plus the depth vector
+/// `(D sin rotY, -D sin rotX)`. Measured: every bar's side face is
+/// `0.342` of its own depth wide and its top face `0.259` deep on all six
+/// charts (`sin 20deg`, `sin 15deg`; not `tan`, not the angle in
+/// radians, not a true rotation's `cos rotY sin rotX`).
+///
+/// **How deep.** A bar is as deep as it is wide (times
+/// `c:depthPercent`), and the floor is `1 + c:gapDepth` bars deep, the
+/// bars centred on it. aascu's 14.93 px columns have side faces 5.10 px
+/// wide (`14.93 * sin 20`) and sit 2.86 px behind the floor's front edge
+/// and 2.85 px in front of the back wall -- `0.75` bars each at the
+/// default 150% gap depth; the five `LIBRE_OFFICE` charts' bars are 62.6,
+/// 79.9 and 110.2 px thick with side faces 21.5, 27.3 and 37.7 px wide.
+/// Because the depth is tied to the bar width, which is tied to the box's
+/// own category extent, the fit is solved for that extent directly.
+///
+/// **How big.** The whole projected box fits inside the plot's inner
+/// rectangle less [`CHART_3D_INSET_L_EMU`] and its siblings: along the
+/// category direction `extent + D * sin(angle) = available`, with `D`
+/// proportional to `extent`, and the value direction takes what the
+/// depth leaves.
+///
+/// **What is drawn**, back to front: wall and floor fills (when the file
+/// asks for one), the value gridlines along the back wall and down the
+/// side wall (or across the floor, for horizontal bars), the floor's
+/// outline (drawn by default; a file's `c:floor/c:spPr/a:ln/a:noFill`
+/// turns it off), category tick marks, the bars -- left to right, or
+/// bottom to top, so each bar's front face covers its neighbour's back
+/// faces -- then the category labels and the value labels. Horizontal
+/// bars put series 0 at the BOTTOM of its category, as PowerPoint's
+/// export of `LIBRE_OFFICE` slide 8 does.
+///
+/// **Declined, painting nothing and saying so under `XENON_CHART_TRACE`:**
+/// perspective (`rAngAx` off), and any rotation outside `0..=90` on
+/// either axis, where the visible faces and paint order change.
+#[allow(clippy::too_many_lines)]
+fn paint_bar3d(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    three_d: &crate::chart::Chart3D,
+    horizontal: bool,
+    inner: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let trace = |msg: &str| {
+        if std::env::var_os("XENON_CHART_TRACE").is_some() {
+            eprintln!("chart: bar3DChart declined: {msg}");
+        }
+    };
+    if three_d.right_angle_axes != Some(true) {
+        trace("perspective projection (c:rAngAx is not 1) is not modelled");
+        return;
+    }
+    let rot_x = three_d.rot_x_deg.unwrap_or(CHART_3D_DEFAULT_ROT_X_DEG);
+    let rot_y = three_d.rot_y_deg.unwrap_or(CHART_3D_DEFAULT_ROT_Y_DEG);
+    if !(0..=90).contains(&rot_x) || !(0..=90).contains(&rot_y) {
+        trace(&format!("rotX {rot_x} / rotY {rot_y} outside 0..=90 is not modelled"));
+        return;
+    }
+    let n = chart.categories.len();
+    let s = chart.series.len();
+    if n == 0 || s == 0 {
+        return;
+    }
+    let fx = i128::from(FX_ONE);
+    let (sin_y, _) = sincos_60kdeg(rot_y * 60_000);
+    let (sin_x, _) = sincos_60kdeg(rot_x * 60_000);
+    let (a_fx, b_fx) = (i128::from(sin_y), i128::from(sin_x));
+    let depth_dx = |z: i64| round_emu(i128::from(z) * a_fx, fx);
+    let depth_dy = |z: i64| round_emu(i128::from(z) * b_fx, fx);
+
+    let avail_w = (inner.2 - inner.0) - CHART_3D_INSET_L_EMU - CHART_3D_INSET_R_EMU;
+    let avail_h = (inner.3 - inner.1) - CHART_3D_INSET_T_EMU - CHART_3D_INSET_B_EMU;
+    if avail_w <= 0 || avail_h <= 0 {
+        return;
+    }
+    let n64 = n as i64;
+    let s64 = s as i64;
+    let gap_pct = chart.bar_gap_width_pct;
+    let overlap_pct = chart.bar_overlap_pct;
+    let den = (gap_pct + 100 + (s64 - 1) * (100 - overlap_pct)).max(1);
+    // Floor depth per unit of category extent: one bar is
+    // `extent * 100 / (n * den)` wide, as deep as that times
+    // `depthPercent`, and the floor is `1 + gapDepth` of those deep.
+    let depth_num = i128::from(three_d.depth_pct) * i128::from(100 + three_d.gap_depth_pct);
+    let depth_den = i128::from(n64) * i128::from(den) * 100;
+    let angle_fx = if horizontal { b_fx } else { a_fx };
+    let avail_cat = if horizontal { avail_h } else { avail_w };
+    let extent = round_emu(
+        i128::from(avail_cat) * depth_den * fx,
+        depth_den * fx + depth_num * angle_fx,
+    );
+    let floor_d = round_emu(i128::from(extent) * depth_num, depth_den);
+    let bar_d = round_emu(
+        i128::from(extent) * i128::from(three_d.depth_pct),
+        i128::from(n64) * i128::from(den),
+    );
+    let (fdx, fdy) = (depth_dx(floor_d), depth_dy(floor_d));
+    let z_front = (floor_d - bar_d) / 2;
+    let (zdx, zdy) = (depth_dx(z_front), depth_dy(z_front));
+    let (bdx, bdy) = (depth_dx(bar_d), depth_dy(bar_d));
+    let (w, h) = if horizontal {
+        (avail_w - fdx, extent)
+    } else {
+        (extent, avail_h - fdy)
+    };
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // The floor's front-left corner, the origin of everything below.
+    let x0 = inner.0 + CHART_3D_INSET_L_EMU;
+    let y0 = inner.3 - CHART_3D_INSET_B_EMU;
+
+    let (axis_min, axis_max, step) = chart_value_axis_3d(
+        chart_axis_values(chart),
+        if horizontal { 7 } else { 9 },
+        chart.value_axis_min,
+        chart.value_axis_max,
+    );
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    let val_len = if horizontal { w } else { h };
+    let vpx = |v: i64| -> i64 {
+        round_emu(
+            i128::from(v.clamp(axis_min, axis_max) - axis_min) * i128::from(val_len),
+            i128::from(range),
+        )
+    };
+
+    // Walls and floor fills (only when authored).
+    if let Some(c) = &three_d.floor.fill {
+        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        chart_fill_poly(
+            ctx,
+            &[(x0, y0), (x0 + w, y0), (x0 + w + fdx, y0 - fdy), (x0 + fdx, y0 - fdy)],
+            rgba,
+        );
+    }
+    if let Some(c) = &three_d.side_wall.fill {
+        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        chart_fill_poly(
+            ctx,
+            &[(x0, y0), (x0 + fdx, y0 - fdy), (x0 + fdx, y0 - fdy - h), (x0, y0 - h)],
+            rgba,
+        );
+    }
+    if let Some(c) = &three_d.back_wall.fill {
+        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        ctx.fill_rect(x0 + fdx, y0 - fdy - h, x0 + fdx + w, y0 - fdy, rgba);
+    }
+
+    let floor_line = match &three_d.floor.line {
+        crate::chart::SurfaceLine::None => None,
+        crate::chart::SurfaceLine::Default => Some(CHART_GRIDLINE_DEFAULT_COLOR),
+        crate::chart::SurfaceLine::Solid(f) => {
+            Some(resolve_chart_fill_ref(f, clr_map, scheme).unwrap_or(CHART_GRIDLINE_DEFAULT_COLOR))
+        }
+    };
+
+    // Value gridlines: along the back wall, then back to the front along
+    // the side wall (columns) or the floor (horizontal bars). The zero
+    // line is the floor's own back and left edges, which the outline
+    // below already draws when it is visible.
+    if chart.value_axis_gridlines && step > 0 {
+        let gc = ctx.gridline_color;
+        let mut v = axis_min;
+        let mut guard = 0;
+        while v <= axis_max && guard < 64 {
+            guard += 1;
+            let p = vpx(v);
+            if !(p == 0 && floor_line.is_some()) {
+                if horizontal {
+                    let x = x0 + fdx + p;
+                    ctx.axis_line(x, y0 - fdy - h, x, y0 - fdy, gc);
+                    ctx.diagonal_segment(x, y0 - fdy, x - fdx, y0, gc);
+                } else {
+                    let y = y0 - fdy - p;
+                    ctx.axis_line(x0 + fdx, y, x0 + fdx + w, y, gc);
+                    ctx.diagonal_segment(x0 + fdx, y, x0, y + fdy, gc);
+                }
+            }
+            v += step;
+        }
+    }
+
+    if let Some(lc) = floor_line {
+        ctx.axis_line(x0, y0, x0 + w, y0, lc);
+        ctx.axis_line(x0 + fdx, y0 - fdy, x0 + fdx + w, y0 - fdy, lc);
+        ctx.diagonal_segment(x0, y0, x0 + fdx, y0 - fdy, lc);
+        ctx.diagonal_segment(x0 + w, y0, x0 + w + fdx, y0 - fdy, lc);
+    }
+
+    let show_categories = !three_d.category_axis_deleted;
+    if show_categories && !three_d.category_ticks_none {
+        let tc = floor_line.unwrap_or(CHART_GRIDLINE_DEFAULT_COLOR);
+        for i in 0..=n64 {
+            if horizontal {
+                let y = y0 - round_emu(i128::from(i) * i128::from(h), i128::from(n64));
+                ctx.axis_line(x0 - CHART_3D_TICK_EMU, y, x0, y, tc);
+            } else {
+                let x = x0 + round_emu(i128::from(i) * i128::from(w), i128::from(n64));
+                ctx.axis_line(x, y0, x, y0 + CHART_3D_TICK_EMU, tc);
+            }
+        }
+    }
+
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+    let t0 = vpx(0);
+    let slot = (if horizontal { h } else { w }) / n64;
+    // (front-face rect, value end) per bar, for the labels painted after
+    // every bar is down.
+    let mut label_anchors: Vec<(i64, i64, i64, i64, i64)> = Vec::new();
+    for i in 0..n {
+        for j in 0..s {
+            let v = chart.series[j].values.get(i).copied().unwrap_or(0);
+            let pv = vpx(v);
+            if horizontal {
+                // Category 0 at the bottom, and series 0 at the bottom of
+                // its own category.
+                let slot_bottom = y0 - (i as i64) * slot;
+                let (d0, d1) = bar_slot_span(slot, gap_pct, overlap_pct, s64, j as i64);
+                let (by_bottom, by_top) = (slot_bottom - d0 - zdy, slot_bottom - d1 - zdy);
+                let (bx0, bx1) = (x0 + t0.min(pv) + zdx, x0 + t0.max(pv) + zdx);
+                paint_3d_box(ctx, bx0, by_top, bx1, by_bottom, bdx, bdy, series_colors[j]);
+                label_anchors.push((bx0, by_top, bx1, by_bottom, v));
+            } else {
+                let slot_x0 = x0 + (i as i64) * slot;
+                let (d0, d1) = bar_slot_span(slot, gap_pct, overlap_pct, s64, j as i64);
+                let (bx0, bx1) = (slot_x0 + d0 + zdx, slot_x0 + d1 + zdx);
+                let (by0, by1) = (y0 - t0.max(pv) - zdy, y0 - t0.min(pv) - zdy);
+                paint_3d_box(ctx, bx0, by0, bx1, by1, bdx, bdy, series_colors[j]);
+                label_anchors.push((bx0, by0, bx1, by1, v));
+            }
+        }
+    }
+
+    let label_sz = chart.label_style.sz_centipt.unwrap_or(CHART_3D_TEXT_SZ_CENTIPT);
+    let label_bold = chart.label_style.bold.unwrap_or(false);
+    let label_color = ctx.label_color;
+    if show_categories {
+        for (i, label) in chart.categories.iter().enumerate() {
+            if horizontal {
+                let cy = y0 - (i as i64) * slot - slot / 2;
+                let tw = chart_text_width_emu(label, label_sz);
+                ctx.text_styled(
+                    x0 - CHART_3D_TICK_EMU - chart_text_gap_emu(label_sz) - tw,
+                    cy - chart_text_half_h_emu(label_sz),
+                    label,
+                    label_sz,
+                    label_color,
+                    label_bold,
+                );
+            } else {
+                let cx = x0 + (i as i64) * slot + slot / 2;
+                let widest = chart
+                    .categories
+                    .iter()
+                    .map(|c| chart_text_width_emu(c, label_sz))
+                    .max()
+                    .unwrap_or(0);
+                match chart.cat_label_rot_60kdeg {
+                    Some(rot) => {
+                        paint_category_label(ctx, cx, y0, label, Some(rot));
+                    }
+                    None if widest > slot => {
+                        let drop = chart_text_line_emu(label_sz) * CHART_3D_ROT45_LABEL_DROP_PCT / 100;
+                        ctx.text_rotated_45(cx, y0 + drop, label, label_sz, label_color, label_bold);
+                    }
+                    None => {
+                        let tw = chart_text_width_emu(label, label_sz);
+                        ctx.text_styled(
+                            cx - tw / 2,
+                            y0 + chart_text_gap_emu(label_sz),
+                            label,
+                            label_sz,
+                            label_color,
+                            label_bold,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Value tick labels, down the front edge of the side wall (columns) or
+    // along the floor's front edge (horizontal bars). No corpus 3-D chart
+    // shows its value axis -- all six delete it -- so this is the 2-D
+    // placement carried onto the box's front plane, not a measured one.
+    if !three_d.value_axis_deleted && step > 0 {
+        let mut v = axis_min;
+        let mut guard = 0;
+        while v <= axis_max && guard < 64 {
+            guard += 1;
+            let label = format_value_micros(v);
+            let tw = chart_text_width_emu(&label, label_sz);
+            let p = vpx(v);
+            if horizontal {
+                ctx.text(x0 + p - tw / 2, y0 + chart_text_gap_emu(label_sz), &label, label_sz, label_color);
+            } else {
+                ctx.text(
+                    x0 - chart_text_gap_emu(label_sz) - tw,
+                    y0 - p - chart_text_half_h_emu(label_sz),
+                    &label,
+                    label_sz,
+                    label_color,
+                );
+            }
+            v += step;
+        }
+    }
+
+    // Value labels (`c:dLbls/c:showVal`). A column's sits above it,
+    // centred on its front face, baseline [`CHART_3D_COL_LABEL_RISE_PCT`]
+    // above the back edge of its top face; a horizontal bar's is centred
+    // on the middle of its end face, which is where every label on the
+    // five `LIBRE_OFFICE` charts sits (x within 0.8 px of the side face's
+    // centre, y on the front face's own middle).
+    if let Some(style) = &three_d.data_labels {
+        let sz = style.sz_centipt.unwrap_or(label_sz);
+        let bold = style.bold.unwrap_or(false);
+        let color = style
+            .color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(Rgba8::BLACK);
+        let em = chart_text_line_emu(sz);
+        for &(bx0, by0, bx1, by1, v) in &label_anchors {
+            let text = if three_d.data_labels_integer {
+                format_value_micros(round_half_away_to_unit(v))
+            } else {
+                format_value_micros(v)
+            };
+            let tw = chart_text_width_emu(&text, sz);
+            if horizontal {
+                let x_end = if v < 0 { bx0 } else { bx1 };
+                ctx.text_styled(
+                    x_end + bdx / 2 - tw / 2,
+                    (by0 + by1) / 2 - chart_text_half_h_emu(sz),
+                    &text,
+                    sz,
+                    color,
+                    bold,
+                );
+            } else {
+                let baseline = by0 - bdy - em * CHART_3D_COL_LABEL_RISE_PCT / 100;
+                ctx.text_styled((bx0 + bx1) / 2 - tw / 2, baseline - em, &text, sz, color, bold);
+            }
+        }
+    }
+}
+
+/// A [`VALUE_MICROS_SCALE`] value rounded half-away-from-zero to a whole
+/// number — how a whole-number format (`0`, `#,##0`) labels it: aascu
+/// slide 5's `79.626390103711074` under `#,##0` is labelled `80`.
+fn round_half_away_to_unit(v: i64) -> i64 {
+    round_emu(i128::from(v), i128::from(VALUE_MICROS_SCALE)) * VALUE_MICROS_SCALE
+}
+
 /// One legend entry: the key PowerPoint paints beside a series' own name.
 #[derive(Debug, Clone)]
 struct LegendItem {
@@ -6816,6 +7502,18 @@ fn chart_paint_additions(
                     }
                 })
                 .collect(),
+        };
+        // A horizontal 3-D bar chart lists its series bottom-up, the way
+        // they stack: all three `LIBRE_OFFICE` 3-D bar legends PowerPoint
+        // exported read in reverse series order (`Preto Branco Vermelho
+        // Prata` for series Prata, Vermelho, Branco, Preto). Only the 3-D
+        // path does this; the 2-D path's order is left as it was.
+        let legend_items = if chart.three_d.is_some()
+            && matches!(chart.kind, ChartKind::BarCol { horizontal: true })
+        {
+            legend_items.into_iter().rev().collect()
+        } else {
+            legend_items
         };
         let legend_pos = chart.legend.filter(|_| !legend_items.is_empty());
         // The chart's own title: an explicit `c:title/c:tx/c:rich`; else,
@@ -7091,7 +7789,11 @@ fn chart_paint_additions(
 
         match chart.kind {
             ChartKind::BarCol { horizontal } => {
-                paint_bar_col(&mut ctx, chart, horizontal, plot, clr_map, scheme);
+                if let Some(three_d) = &chart.three_d {
+                    paint_bar3d(&mut ctx, chart, three_d, horizontal, plot, clr_map, scheme);
+                } else {
+                    paint_bar_col(&mut ctx, chart, horizontal, plot, clr_map, scheme);
+                }
             }
             ChartKind::Line => paint_line(&mut ctx, chart, plot, clr_map, scheme),
             ChartKind::Scatter => paint_scatter(&mut ctx, chart, plot, clr_map, scheme),
@@ -7100,8 +7802,13 @@ fn chart_paint_additions(
         }
         // Combo overlays go on top of the primary's own geometry, which
         // is where PowerPoint puts them: slide 11's red 1995 markers sit
-        // *over* the navy 2005 bars they share a category with.
-        paint_combo_overlays(&mut ctx, chart, plot, clr_map, scheme);
+        // *over* the navy 2005 bars they share a category with. A 3-D
+        // primary never carries one (`crate::chart::find_chart_type_node`
+        // only admits a 3-D type as the primary, and nothing here projects
+        // a 2-D overlay onto its box).
+        if chart.three_d.is_none() {
+            paint_combo_overlays(&mut ctx, chart, plot, clr_map, scheme);
+        }
 
         if legend_pos.is_some() {
             // The legend's own size, when it authors one -- a chart can
@@ -14000,6 +14707,48 @@ mod chart_bar_geometry_tests {
     /// Working in thousandths of a pixel keeps the assertion readable
     /// (`bar_slot_span` is a pure linear map, so its unit is whatever
     /// the caller's `slot` is in).
+    /// The 3-D value axis, against the six maxima PowerPoint's exports
+    /// pin down: five `poi_LIBRE_OFFICE-100610-0.pptx` horizontal bar
+    /// charts (target 7) and aascu slide 5's columns (target 9). The 2-D
+    /// rule's "strictly above the data" would give 7 for the first, which
+    /// does not fit that chart's plot at all.
+    #[test]
+    fn chart_value_axis_3d_matches_powerpoint_maxima() {
+        let m = VALUE_MICROS_SCALE;
+        for (data_max, target, want) in [
+            (6 * m, 7, 6 * m),
+            (11 * m, 7, 12 * m),
+            (13 * m, 7, 14 * m),
+            (14 * m, 7, 14 * m),
+            (15 * m, 7, 15 * m),
+            (85_201_726, 9, 90 * m),
+        ] {
+            let (lo, hi, _) = chart_value_axis_3d([data_max].into_iter(), target, None, None);
+            assert_eq!((lo, hi), (0, want), "data max {data_max}");
+        }
+        // An authored bound still wins outright.
+        assert_eq!(
+            chart_value_axis_3d([6 * m].into_iter(), 7, None, Some(10 * m)).1,
+            10 * m
+        );
+    }
+
+    /// A face shade is a per-channel multiply: PowerPoint's own
+    /// `FFC000` side face is `A37C00`, its top face `C19100`.
+    #[test]
+    fn chart_3d_face_shades_match_powerpoint() {
+        let c = Rgba8 {
+            r: 0xFF,
+            g: 0xC0,
+            b: 0x00,
+            a: 255,
+        };
+        let side = chart_3d_shade(c, CHART_3D_SIDE_SHADE_PERMILLE);
+        let top = chart_3d_shade(c, CHART_3D_TOP_SHADE_PERMILLE);
+        assert!((i32::from(side.r) - 0xA3).abs() <= 1 && (i32::from(side.g) - 0x7C).abs() <= 1);
+        assert!((i32::from(top.r) - 0xC1).abs() <= 1 && (i32::from(top.g) - 0x91).abs() <= 1);
+    }
+
     #[test]
     fn chart_bar_slot_span_matches_powerpoint_gapwidth_overlap() {
         const SLOT: i64 = 202_000; // 202px, in thousandths of a pixel

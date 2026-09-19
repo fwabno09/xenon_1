@@ -184,3 +184,79 @@ fn real_bar_chart_fixture_resolves_exactly_one_chart_frame() {
     let charts = xenon_core::shape_kind::slide_chart_frames(&lifted.tree);
     assert_eq!(charts.len(), 1, "exactly one chart frame on this fixture's own slide1");
 }
+
+// ---------------------------------------------------------------------
+// 3-D bar charts (`c:bar3DChart`). Before these rendered, a 3-D chart
+// frame painted nothing at all: the two worst-scoring slides in the
+// corpus were blank charts.
+// ---------------------------------------------------------------------
+
+fn render_slide_n(bytes: &[u8], n: u32) -> (u32, u32, Vec<u8>) {
+    let png_bytes = xenon_core::render::render_slide_by_index(bytes, Some(n), None, Some("png"))
+        .expect("renders");
+    decode_png(&png_bytes)
+}
+
+/// Pixels within `tol` (every channel) of `(r, g, b)` inside the region.
+fn colour_count(
+    width: u32,
+    pixels: &[u8],
+    region: (u32, u32, u32, u32),
+    rgb: (u8, u8, u8),
+    tol: i32,
+) -> u32 {
+    let (x0, y0, x1, y1) = region;
+    let mut n = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * width + x) * 4) as usize;
+            let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs();
+            if d(pixels[i], rgb.0) <= tol && d(pixels[i + 1], rgb.1) <= tol && d(pixels[i + 2], rgb.2) <= tol {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 5: 21
+/// `accent1` (`2DA2BF`) columns in right-angle-axes 3-D. Every bar shows
+/// three faces in PowerPoint's own export -- front `2CA1BF`, top `227C91`,
+/// side `1C687A` -- and all three must be there in quantity.
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (3-D bar geometry on a real fixture)
+#[test]
+fn real_bar3d_column_chart_paints_front_top_and_side_faces() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx")
+    else {
+        return;
+    };
+    let (width, _h, pixels) = render_slide_n(&bytes, 5);
+    // The plot's inner rectangle: x 100..915, y 112..535 at 96 dpi.
+    let plot = (100, 112, 915, 535);
+    let front = colour_count(width, &pixels, plot, (0x2D, 0xA2, 0xBF), 4);
+    let top = colour_count(width, &pixels, plot, (0x22, 0x7A, 0x90), 5);
+    let side = colour_count(width, &pixels, plot, (0x1D, 0x68, 0x7A), 5);
+    // PowerPoint's own export: 93,654 front, 2,425 top, 28,214 side.
+    assert!(front > 60_000, "front faces: {front} px");
+    assert!(side > 15_000, "side faces: {side} px");
+    assert!(top > 800, "top faces: {top} px");
+}
+
+/// `poi_LIBRE_OFFICE-100610-0.pptx` slide 8: a horizontal 3-D bar chart
+/// (four series, one category) in the right-hand chart frame. The blue
+/// series (`5B9BD5`) and its side face must both be painted there.
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (horizontal 3-D bars on a real fixture)
+#[test]
+fn real_bar3d_horizontal_chart_paints_its_bars() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_LIBRE_OFFICE-100610-0.pptx") else {
+        return;
+    };
+    let (width, _h, pixels) = render_slide_n(&bytes, 8);
+    // The right-hand chart frame: x 670..1210, y 269..665.
+    let frame = (670, 269, 1210, 665);
+    let front = colour_count(width, &pixels, frame, (0x5B, 0x9B, 0xD5), 4);
+    let side = colour_count(width, &pixels, frame, (0x3A, 0x63, 0x88), 5);
+    // PowerPoint's own export: 24,222 front and 1,181 side pixels.
+    assert!(front > 15_000, "blue front face: {front} px");
+    assert!(side > 700, "blue side face: {side} px");
+}
