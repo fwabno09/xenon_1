@@ -1561,27 +1561,60 @@ fn paint_ext_text(
     // character's own `Dx` -- never by an advance read out of the
     // substituted face, which is exactly what would misplace every
     // character after the first.
-    let paint = solid_paint(dc.text_color);
+    let mut glyphs = Vec::with_capacity(text.len());
     let mut pen = 0f64;
     for (byte, advance) in text.iter().zip(dx.iter()) {
-        let glyph = crate::glyph::glyph_id_for_char(face, char::from(*byte))?;
         let lx = f64::from(start_x) + pen * cos_a;
         let ly = baseline - pen * sin_a;
         let (ox, oy) = map_point_f64(dc, cw, ch, lx, ly);
+        glyphs.push((char::from(*byte), ox, oy));
+        pen += f64::from(*advance);
+    }
+    let angle = if rotated { angle_deg } else { 0.0 };
+    paint_glyph_run(pm, face, ppem, &glyphs, angle, &solid_paint(dc.text_color), clip.as_ref())
+}
+
+/// Fills a run of glyphs from `face` at `ppem`, each character at its own
+/// canvas-space baseline origin -- the painting half of both metafile
+/// decoders' text records ([`paint_ext_text`] here, and `crate::emf`'s
+/// `EMR_EXTTEXTOUTW`). Both containers state every character's position
+/// themselves (a `Dx` advance array), so this is a plain `cmap` lookup
+/// and outline fill per character: no shaping, no advance read from the
+/// face.
+///
+/// `angle_deg` is GDI's escapement direction, counterclockwise in logical
+/// space. Raster space is y-down, so that is a negative `tiny-skia`
+/// angle; each glyph rotates about its own origin, which keeps it
+/// anchored to the baseline point its caller placed it at. `0.0` is the
+/// identity.
+///
+/// Every outline is resolved **before** any is filled, so a `None` (font
+/// bytes that do not parse) paints nothing at all rather than half a
+/// label.
+pub(crate) fn paint_glyph_run(
+    pm: &mut Pixmap,
+    face: &[u8],
+    ppem: f32,
+    glyphs: &[(char, f32, f32)],
+    angle_deg: f64,
+    paint: &Paint<'_>,
+    clip: Option<&Mask>,
+) -> Option<()> {
+    let mut outlines = Vec::with_capacity(glyphs.len());
+    for &(ch, ox, oy) in glyphs {
+        let glyph = crate::glyph::glyph_id_for_char(face, ch)?;
         let outline = crate::glyph::glyph_path_at(face, glyph, ppem, ox, oy, false)?;
-        if let Some(path) = crate::backend::glyph_sk_path(&outline) {
-            // Raster space is y-down, so a counterclockwise logical
-            // rotation is a negative angle here. Rotating about the
-            // glyph's own origin keeps it anchored to the baseline point
-            // the advance chain just placed.
-            let transform = if rotated {
+        outlines.push((crate::backend::glyph_sk_path(&outline), ox, oy));
+    }
+    for (path, ox, oy) in outlines {
+        if let Some(path) = path {
+            let transform = if angle_deg != 0.0 {
                 Transform::from_rotate_at(-angle_deg as f32, ox, oy)
             } else {
                 Transform::identity()
             };
-            pm.fill_path(&path, &paint, FillRule::Winding, transform, clip.as_ref());
+            pm.fill_path(&path, paint, FillRule::Winding, transform, clip);
         }
-        pen += f64::from(*advance);
     }
     Some(())
 }

@@ -647,7 +647,7 @@ fn decode_real_image(
         // the record stream beats a deterministic placeholder, and each
         // decoder re-validates its own container signature so the order
         // between the two is free of cross-talk.
-        .or_else(|| crate::emf::decode_emf(raw_bytes))
+        .or_else(|| crate::emf::decode_emf(raw_bytes, metafile_faces))
         .map(|mut img| {
             img.tile_px = crop
                 .tile
@@ -11265,7 +11265,7 @@ mod tests {
         );
         assert!(
             crate::wmf::decode_wmf(&wmf_bytes, &crate::wmf::NoFaces).is_none()
-                && crate::emf::decode_emf(&wmf_bytes).is_none(),
+                && crate::emf::decode_emf(&wmf_bytes, &crate::wmf::NoFaces).is_none(),
             "premise: no decoder in this crate can actually read them"
         );
 

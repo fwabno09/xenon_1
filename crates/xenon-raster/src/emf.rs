@@ -183,6 +183,7 @@
 //! trailing no-op. Every other raster operation bails.
 
 use crate::backend::{ImageCrop, ImagePaint};
+use crate::wmf::WmfFaces;
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
@@ -260,6 +261,27 @@ const R2_COPYPEN: u32 = 13;
 const LAYOUT_LTR: u32 = 0;
 const BKMODE_TRANSPARENT: u32 = 1;
 const BKMODE_OPAQUE: u32 = 2;
+
+/// `SETTEXTALIGN` values [`paint_ext_text_w`] paints: `TA_LEFT` with
+/// `TA_TOP` (0, GDI's default) or `TA_BASELINE` (24). Every other bit --
+/// `TA_UPDATECP`, `TA_RIGHT`/`TA_CENTER`, `TA_BOTTOM`, `TA_RTLREADING` --
+/// is refused.
+const TA_TOP_LEFT: u32 = 0;
+const TA_BASELINE: u32 = 24;
+
+/// `EMR_EXTTEXTOUTW.iGraphicsMode`: `GM_COMPATIBLE` / `GM_ADVANCED`.
+const GM_COMPATIBLE: u32 = 1;
+const GM_ADVANCED: u32 = 2;
+
+/// `ExtTextOut` option: the record carries no `Rectangle` field at all.
+/// The only option bit [`paint_ext_text_w`] accepts; `ETO_OPAQUE`,
+/// `ETO_CLIPPED`, `ETO_GLYPH_INDEX`, `ETO_PDY`, `ETO_RTLREADING` and the
+/// rest each change what or where the record paints, and are refused.
+const ETO_NO_RECT: u32 = 0x0100;
+
+/// `LOGFONT.Weight` at or above which GDI's font mapper picks a bold face
+/// -- the same `FW_BOLD` threshold `crate::wmf` uses.
+const FW_BOLD: i32 = 700;
 
 /// ROP3 `0x00AA0029` is the boolean expression `D` -- "the destination
 /// unchanged". The one raster operation [`decode_emf`] accepts on
@@ -501,14 +523,72 @@ enum BrushState {
 enum GdiObject {
     Pen(PenState),
     Brush(BrushState),
-    /// An `EMR_EXTCREATEFONTINDIRECTW` font. Deliberately carries **no
-    /// state**: this module never paints text (see the module doc
-    /// comment's "Text" section), so nothing about the `LogFont` is
-    /// load-bearing. The variant exists purely to hold the object-table
-    /// slot the font really occupies -- `EMR_SELECTOBJECT` indexes that
-    /// shared table by handle, so omitting the entry would let a later
-    /// select silently resolve to a stale pen or brush.
-    Font,
+    /// An `EMR_EXTCREATEFONTINDIRECTW` font, or a stock font. `None` is a
+    /// font [`paint_ext_text_w`] cannot paint with (a stock font, which
+    /// names no face; or a `LogFont` too short to read) -- selecting one
+    /// is still legal, and still occupies the object-table slot the font
+    /// really holds, so a later select can never resolve to a stale pen or
+    /// brush. Only *drawing* with it refuses.
+    Font(Option<FontState>),
+}
+
+/// One `EMR_EXTCREATEFONTINDIRECTW` `LogFont`, reduced to the fields
+/// [`paint_ext_text_w`] uses or refuses on -- the EMF twin of
+/// `crate::wmf`'s own `FontState`, copied out of the object table at
+/// select time for the same reason. Nothing is refused at creation: a
+/// metafile may create fonts it never draws with.
+#[derive(Clone, Copy)]
+struct FontState {
+    /// Raw `LogFont.Height`. Negative is the em size and the only form
+    /// painted.
+    height: i32,
+    /// `LogFont.Width`; nonzero condenses or widens every glyph and is
+    /// refused.
+    width: i32,
+    /// `LogFont.Escapement` / `Orientation`, tenths of a degree. Nonzero
+    /// is refused.
+    escapement: i32,
+    orientation: i32,
+    /// `Underline` or `StrikeOut` set; refused (GDI draws those rules from
+    /// the selected face's own metrics).
+    decorated: bool,
+    /// The face bytes the caller's [`WmfFaces`] resolved for the
+    /// `FaceName`, weight and slope, or `None` if it had none.
+    face: Option<&'static [u8]>,
+}
+
+impl FontState {
+    /// Parses a `LogFont` (MS-EMF 2.2.13): five `i32`s, eight bytes, then
+    /// a 32-`WCHAR` `FaceName`. `None` when the record is too short to
+    /// hold one.
+    fn read(cur: &mut EmfCursor<'_>, faces: &dyn WmfFaces) -> Option<Self> {
+        let height = cur.i32_le()?;
+        let width = cur.i32_le()?;
+        let escapement = cur.i32_le()?;
+        let orientation = cur.i32_le()?;
+        let weight = cur.i32_le()?;
+        let flags = cur.take(8)?;
+        let (italic, underline, strike_out) = (flags[0], flags[1], flags[2]);
+        let name_units: Vec<u16> = cur
+            .take(64)?
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        // A face name that is not valid UTF-16 resolves to no face, so it
+        // refuses at draw time rather than being matched on a guess.
+        let face = String::from_utf16(&name_units)
+            .ok()
+            .and_then(|name| faces.face(&name, weight >= FW_BOLD, italic != 0));
+        Some(Self {
+            height,
+            width,
+            escapement,
+            orientation,
+            decorated: underline != 0 || strike_out != 0,
+            face,
+        })
+    }
 }
 
 /// The subset of an EMF playback device context this module's own record
@@ -528,6 +608,19 @@ struct DcState {
     /// The meta region, which `EMR_SETMETARGN` folds the clip into. The
     /// effective clip is the intersection of the two.
     meta_clip: Option<(i32, i32, i32, i32)>,
+    /// The selected font; `None` when the selected font is not one
+    /// [`paint_ext_text_w`] can paint (GDI's own default is the stock
+    /// `SYSTEM_FONT`, which names no face).
+    font: Option<FontState>,
+    /// `EMR_SETTEXTCOLOR`'s colour. GDI's default is black.
+    text_color: [u8; 3],
+    /// `EMR_SETBKMODE`. GDI's default is `OPAQUE`, which is *not* a mode
+    /// text paints under here (an opaque text background is refused), so
+    /// a stream that draws text without ever setting `TRANSPARENT` falls
+    /// back rather than painting the wrong thing.
+    bk_mode: u32,
+    /// `EMR_SETTEXTALIGN`. GDI's default is `TA_LEFT | TA_TOP` (0).
+    text_align: u32,
 }
 
 impl Default for DcState {
@@ -551,6 +644,10 @@ impl Default for DcState {
             current_pos: (0, 0),
             clip: None,
             meta_clip: None,
+            font: None,
+            text_color: [0, 0, 0],
+            bk_mode: BKMODE_OPAQUE,
+            text_align: TA_TOP_LEFT,
         }
     }
 }
@@ -584,7 +681,7 @@ fn stock_object(handle: u32) -> Option<GdiObject> {
         // OEM_FIXED / ANSI_FIXED / ANSI_VAR / SYSTEM / DEVICE_DEFAULT /
         // SYSTEM_FIXED / DEFAULT_GUI fonts. Selecting a font changes no
         // paint state here, exactly as selecting a created one does.
-        0x8000_000A..=0x8000_000E | 0x8000_0010 | 0x8000_0011 => Some(GdiObject::Font),
+        0x8000_000A..=0x8000_000E | 0x8000_0010 | 0x8000_0011 => Some(GdiObject::Font(None)),
         _ => None,
     }
 }
@@ -954,6 +1051,123 @@ fn add_contours_to_path(segs: &mut Vec<PathSeg>, figure_open: &mut bool, contour
     *figure_open = false;
 }
 
+/// Paints one `EMR_EXTTEXTOUTW` record (MS-EMF 2.3.5.8), or returns `None`
+/// -- painting **nothing** -- for every form it cannot paint faithfully,
+/// which the caller turns into the module doc comment's bounded omission.
+///
+/// Everything positional comes from the record: the reference point, and
+/// each character's own `Dx` advance in logical units, so no shaping and
+/// no advance read from the (possibly substituted) face. The em size is
+/// the selected `LogFont`'s own `-Height`. Under `TA_BASELINE` the
+/// reference point's `y` *is* the baseline; under `TA_TOP` the baseline
+/// is one ascent below it in the painted face's own metrics -- GDI's
+/// definition of `TA_TOP`, and `crate::wmf`'s own measured rule for a
+/// record with no cell rectangle (which every corpus EMF text record is:
+/// `Rectangle` is the empty `(0,0,-1,-1)` and no option asks for it).
+/// The glyphs themselves are filled by [`crate::wmf::paint_glyph_run`],
+/// the same code that paints WMF labels.
+///
+/// Refused: no paintable font or no face for it, a non-negative
+/// `Height`, a nonzero `Width` or escapement, an underlined or struck-out
+/// font, an `OPAQUE` background, any alignment other than left-top or
+/// left-baseline, any option bit other than `ETO_NO_RECT`, a world
+/// transform that rotates, shears or flips, a string with a control
+/// character, an unpaired surrogate or a character the face has no glyph
+/// for (which would paint the face's `.notdef` box), and a `Dx` array that
+/// is missing or short.
+fn paint_ext_text_w(pm: &mut Pixmap, dc: &DcState, world: Xform, params: &[u8], mask: Option<&Mask>) -> Option<()> {
+    let mut c = EmfCursor::new(params);
+    let _bounds = c.rect_l()?;
+    let graphics_mode = c.u32_le()?;
+    let _ex_scale = c.f32_le()?;
+    let _ey_scale = c.f32_le()?;
+    let (ref_x, ref_y) = (c.i32_le()?, c.i32_le()?);
+    let chars = usize::try_from(c.u32_le()?).ok()?;
+    let off_string = usize::try_from(c.u32_le()?).ok()?;
+    let options = c.u32_le()?;
+    if graphics_mode != GM_COMPATIBLE && graphics_mode != GM_ADVANCED {
+        return refuse("unrecognized text graphics mode");
+    }
+    if options & !ETO_NO_RECT != 0 {
+        return refuse("ExtTextOut option other than ETO_NO_RECT");
+    }
+    if options & ETO_NO_RECT == 0 {
+        // Present, and meaningless without ETO_CLIPPED/ETO_OPAQUE.
+        let _rectangle = c.rect_l()?;
+    }
+    let off_dx = usize::try_from(c.u32_le()?).ok()?;
+
+    if dc.bk_mode != BKMODE_TRANSPARENT {
+        return refuse("text under an OPAQUE background mode");
+    }
+    if dc.text_align != TA_TOP_LEFT && dc.text_align != TA_BASELINE {
+        return refuse("text alignment other than left-top or left-baseline");
+    }
+    let Some(font) = dc.font else {
+        return refuse("no paintable font selected");
+    };
+    let Some(face) = font.face else {
+        return refuse("the caller resolved no face for the LogFont");
+    };
+    if font.height >= 0 || font.width != 0 || font.escapement != 0 || font.orientation != 0 {
+        return refuse("LogFont height/width/escapement form not painted");
+    }
+    if font.decorated {
+        return refuse("underlined or struck-out LogFont");
+    }
+    // Glyph shapes are scaled isotropically by the vertical factor; any
+    // rotation, shear or flip in the transform would have to reach them
+    // too, and is refused rather than approximated.
+    if world.m12 != 0.0 || world.m21 != 0.0 || !(world.m11 > 0.0) || !(world.m22 > 0.0) {
+        return refuse("text under a rotating, shearing or flipping transform");
+    }
+
+    // Offsets are from the start of the record, which is 8 bytes before
+    // `params`.
+    let string_bytes = params.get(off_string.checked_sub(8)?..)?.get(..chars.checked_mul(2)?)?;
+    let dx_bytes = params.get(off_dx.checked_sub(8)?..)?.get(..chars.checked_mul(4)?)?;
+    let units = string_bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let mut text = Vec::with_capacity(chars);
+    for ch in char::decode_utf16(units) {
+        let Ok(ch) = ch else {
+            return refuse("unpaired surrogate in the string");
+        };
+        if ch.is_control() {
+            return refuse("control character in the string");
+        }
+        if crate::glyph::glyph_id_for_char(face, ch)? == 0 {
+            return refuse("the face has no glyph for a character");
+        }
+        text.push(ch);
+    }
+    // `decode_utf16` can yield fewer chars than units only via surrogate
+    // pairs, each of which GDI gives one `Dx` entry per *unit*; refuse
+    // rather than guess which entry goes with which character.
+    if text.len() != chars {
+        return refuse("surrogate pairs in the string");
+    }
+
+    let em = font.height.unsigned_abs() as f32;
+    let ppem = em * world.m22;
+    if !(ppem.is_finite() && ppem > 0.0) {
+        return None;
+    }
+    let baseline = if dc.text_align == TA_BASELINE {
+        ref_y as f32
+    } else {
+        let (ascent, _descent) = crate::glyph::vertical_metrics(face, ppem)?;
+        ref_y as f32 + em * (ascent / ppem)
+    };
+    let mut glyphs = Vec::with_capacity(chars);
+    let mut pen = ref_x as f32;
+    for (ch, dx) in text.into_iter().zip(dx_bytes.chunks_exact(4)) {
+        let (ox, oy) = world.apply_checked(pen, baseline)?;
+        glyphs.push((ch, ox, oy));
+        pen += i32::from_le_bytes([dx[0], dx[1], dx[2], dx[3]]) as f32;
+    }
+    crate::wmf::paint_glyph_run(pm, face, ppem, &glyphs, 0.0, &solid_paint(dc.text_color), mask)
+}
+
 /// Reads a `*16` record's `aPoints` as raw logical `PointS` values.
 fn read_points16(cur: &mut EmfCursor<'_>, count: u32) -> Option<Vec<(i16, i16)>> {
     let n = usize::try_from(count).ok()?;
@@ -976,13 +1190,13 @@ fn read_points16(cur: &mut EmfCursor<'_>, count: u32) -> Option<Vec<(i16, i16)>>
 /// same "each decoder is independently callable, no shared pre-sniff"
 /// posture every other decoder in this crate establishes.
 #[must_use]
-pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
+pub fn decode_emf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
     // `at` is the record the decode last *entered*, so a refusal inside
     // an implemented arm (returning through `?` from a helper) is still
     // attributable. Purely diagnostic: nothing here changes what is
     // decoded or painted.
     let mut at = None;
-    let out = decode_emf_inner(bytes, &mut at);
+    let out = decode_emf_inner(bytes, faces, &mut at);
     if out.is_none() {
         match at {
             Some((index, record_type)) => {
@@ -1024,7 +1238,11 @@ fn refuse<T>(why: &str) -> Option<T> {
     None
 }
 
-fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<ImagePaint> {
+fn decode_emf_inner(
+    bytes: &[u8],
+    faces: &dyn WmfFaces,
+    at: &mut Option<(usize, u32)>,
+) -> Option<ImagePaint> {
     // ---- EMR_HEADER -------------------------------------------------
     if bytes.len() < MIN_HEADER_SIZE {
         return None;
@@ -1189,7 +1407,7 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 match obj {
                     GdiObject::Pen(pen) => dc.pen = pen,
                     GdiObject::Brush(brush) => dc.brush = brush,
-                    GdiObject::Font => {}
+                    GdiObject::Font(font) => dc.font = font,
                 }
             }
             EMR_DELETEOBJECT => {
@@ -1263,10 +1481,11 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 objects.insert(handle, GdiObject::Pen(pen));
             }
             EMR_EXTCREATEFONTINDIRECTW => {
-                // Holds its object-table slot and nothing else; see
-                // `GdiObject::Font`.
                 let handle = p.u32_le()?;
-                objects.insert(handle, GdiObject::Font);
+                // A `LogFont` too short to read still occupies its slot;
+                // it just cannot be drawn with (see `GdiObject::Font`).
+                let font = FontState::read(&mut p, faces);
+                objects.insert(handle, GdiObject::Font(font));
             }
             EMR_SETPOLYFILLMODE => {
                 let mode = p.u32_le()?;
@@ -1482,7 +1701,18 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 // Neither is modeled, so neither is guessed at.
                 return refuse("text or bitmap inside a path bracket");
             }
-            EMR_EXTTEXTOUTW | EMR_STRETCHDIBITS => {
+            EMR_EXTTEXTOUTW => {
+                let bounds = p.rect_l()?;
+                let world = dc.world.then(to_canvas);
+                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
+                if paint_ext_text_w(&mut pixmap, &dc, world, params, mask.as_ref()).is_none() {
+                    // A form this module cannot paint faithfully falls
+                    // back to the bounded omission below, exactly as every
+                    // text record did before text was painted at all.
+                    omitted_ink += declared_area(bounds)? * clamp * clamp;
+                }
+            }
+            EMR_STRETCHDIBITS => {
                 let bounds = p.rect_l()?;
                 // Scaled by the same clamp the canvas was, so the
                 // comparison against `frame_area` stays like-for-like.
@@ -1515,10 +1745,13 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 if mode != BKMODE_TRANSPARENT && mode != BKMODE_OPAQUE {
                     return None;
                 }
+                dc.bk_mode = mode;
             }
-            EMR_SETTEXTCOLOR | EMR_SETBKCOLOR => {
+            EMR_SETTEXTCOLOR => dc.text_color = colorref(p.u32_le()?)?,
+            EMR_SETBKCOLOR => {
                 colorref(p.u32_le()?)?;
             }
+            EMR_SETTEXTALIGN => dc.text_align = p.u32_le()?,
             EMR_SETSTRETCHBLTMODE => {
                 // BLACKONWHITE(1)..HALFTONE(4); an out-of-range value is
                 // a malformed stream, not a mode to ignore.
@@ -1534,7 +1767,7 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                     return None;
                 }
             }
-            EMR_SETTEXTALIGN | EMR_SETMITERLIMIT | EMR_SETBRUSHORGEX | EMR_SETWINDOWEXTEX
+            EMR_SETMITERLIMIT | EMR_SETBRUSHORGEX | EMR_SETWINDOWEXTEX
             | EMR_SETWINDOWORGEX => {
                 // Present, parsed for length, and lossless to ignore --
                 // each for the reason its row in the module doc comment
@@ -1592,6 +1825,14 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wmf::NoFaces;
+
+    /// Every structural test decodes with no font machinery at all, as
+    /// this crate's own callers without fonts do; the text tests below
+    /// hand in a real face explicitly.
+    fn decode(bytes: &[u8]) -> Option<ImagePaint> {
+        decode_emf(bytes, &NoFaces)
+    }
 
     // -----------------------------------------------------------------
     // Synthetic EMF construction, shaped exactly like the corpus
@@ -1771,7 +2012,7 @@ mod tests {
         // them: against PowerPoint's own render of poi_bug54570, the
         // frame mapping lands the chart border within a pixel and the
         // bounds mapping is three to four out.
-        let img = decode_emf(&build(&background())).expect("decodes");
+        let img = decode(&build(&background())).expect("decodes");
         assert_eq!(
             (img.width, img.height),
             (1575, 1012),
@@ -1785,7 +2026,7 @@ mod tests {
         // (104,104)-(25048,16040) under a 1/16 world scale is device
         // (6.5,6.5)-(1565.5,1002.5). So (3,3) is outside it and (100,100)
         // and (1500,900) are inside.
-        let img = decode_emf(&build(&background())).expect("decodes");
+        let img = decode(&build(&background())).expect("decodes");
         assert_eq!(px(&img, 3, 3), [0, 0, 0, 0], "outside the mapped rect");
         assert_eq!(px(&img, 100, 100), [255, 255, 255, 255], "inside");
         assert_eq!(px(&img, 1500, 900), [255, 255, 255, 255], "inside");
@@ -1818,7 +2059,7 @@ mod tests {
                 (x0 + 480, 6000, x0 + 624, 11_216),
             ]));
         }
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         for (i, rgb) in [PPT_BLUE, PPT_ORANGE, PPT_GREY].into_iter().enumerate() {
             // Logical x0+72 (bar centre) / 16 = device x.
             let cx = ((3200 + (i as u32) * 160) + 72) / 16;
@@ -1837,7 +2078,7 @@ mod tests {
         body.extend_from_slice(&select(0x8000_0005)); // NULL_BRUSH
         body.extend_from_slice(&select(0x8000_0008)); // NULL_PEN
         body.extend_from_slice(&polygon16_rect(4000, 4000, 8000, 8000));
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         // Still the background white, not a black outline or a fill.
         assert_eq!(px(&img, 375, 375), [255, 255, 255, 255]);
     }
@@ -1879,7 +2120,7 @@ mod tests {
             // must come from the record *type*, not from a length check.
             body.extend_from_slice(&record(record_type, &[0u8; 40]));
             assert!(
-                decode_emf(&build(&body)).is_none(),
+                decode(&build(&body)).is_none(),
                 "{name} ({record_type}) is not in the allowlist and must bail the whole decode"
             );
         }
@@ -1899,7 +2140,7 @@ mod tests {
         let mut body = background();
         body.extend_from_slice(&record(EMR_BITBLT, &p));
         assert!(
-            decode_emf(&build(&body)).is_none(),
+            decode(&build(&body)).is_none(),
             "SRCCOPY paints real ink; only the ROP3 `D` no-op may be accepted"
         );
     }
@@ -1910,7 +2151,7 @@ mod tests {
         let mut p = Vec::new();
         push_u32(&mut p, 1); // LAYOUT_RTL
         body.extend_from_slice(&record(EMR_SETLAYOUT, &p));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -1919,7 +2160,7 @@ mod tests {
         let mut p = Vec::new();
         push_u32(&mut p, 7); // R2_XORPEN
         body.extend_from_slice(&record(EMR_SETROP2, &p));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -1931,7 +2172,7 @@ mod tests {
         push_u32(&mut p, 0);
         push_u32(&mut p, 0);
         body.extend_from_slice(&record(EMR_CREATEBRUSHINDIRECT, &p));
-        assert!(decode_emf(&build(&body)).is_none(), "hatch brush must bail");
+        assert!(decode(&build(&body)).is_none(), "hatch brush must bail");
 
         let mut body = background();
         let mut p = Vec::new();
@@ -1946,7 +2187,7 @@ mod tests {
         push_u32(&mut p, 0);
         push_u32(&mut p, 0);
         body.extend_from_slice(&record(EMR_EXTCREATEPEN, &p));
-        assert!(decode_emf(&build(&body)).is_none(), "dashed pen must bail");
+        assert!(decode(&build(&body)).is_none(), "dashed pen must bail");
     }
 
     #[test]
@@ -1961,7 +2202,7 @@ mod tests {
         push_u32(&mut p, 0x0100_0007); // PALETTEINDEX(7)
         push_u32(&mut p, 0);
         body.extend_from_slice(&record(EMR_CREATEBRUSHINDIRECT, &p));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -1969,17 +2210,17 @@ mod tests {
         let mut body = background();
         body.extend_from_slice(&select(9)); // never created
         body.extend_from_slice(&polygon16_rect(4000, 4000, 8000, 8000));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
     fn refuses_a_wmf_and_a_png_it_is_handed_by_mistake() {
         // Each decoder in this crate is independently callable and
         // re-validates its own container.
-        assert!(decode_emf(&[0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0]).is_none());
-        assert!(decode_emf(b"\x89PNG\r\n\x1a\n").is_none());
-        assert!(decode_emf(&[]).is_none());
-        assert!(decode_emf(&[0u8; 87]).is_none());
+        assert!(decode(&[0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0]).is_none());
+        assert!(decode(b"\x89PNG\r\n\x1a\n").is_none());
+        assert!(decode(&[]).is_none());
+        assert!(decode(&[0u8; 87]).is_none());
     }
 
     #[test]
@@ -1988,7 +2229,7 @@ mod tests {
         h[40..44].copy_from_slice(b"WMF ");
         let mut emf = h;
         emf.extend_from_slice(&eof());
-        assert!(decode_emf(&emf).is_none());
+        assert!(decode(&emf).is_none());
     }
 
     #[test]
@@ -1997,7 +2238,7 @@ mod tests {
         emf.extend_from_slice(&background());
         // No EMR_EOF: a truncated file, which must not decode as if the
         // records it does have were the whole picture.
-        assert!(decode_emf(&emf).is_none());
+        assert!(decode(&emf).is_none());
     }
 
     // -----------------------------------------------------------------
@@ -2023,7 +2264,7 @@ mod tests {
             body.extend_from_slice(&ext_text_out_w((130, y, 146, y + 17)));
         }
         assert!(
-            decode_emf(&build(&body)).is_some(),
+            decode(&build(&body)).is_some(),
             "a chart whose only missing ink is its labels must still render"
         );
     }
@@ -2035,7 +2276,7 @@ mod tests {
         let mut body = Vec::new();
         body.extend_from_slice(&set_world_transform(0.0625));
         body.extend_from_slice(&ext_text_out_w((130, 100, 400, 130)));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -2049,7 +2290,7 @@ mod tests {
         p.extend_from_slice(&[0u8; 60]);
         let mut body = background();
         body.extend_from_slice(&record(EMR_STRETCHDIBITS, &p));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -2057,7 +2298,7 @@ mod tests {
         // An inverted `Bounds` has no area to bound the omission by.
         let mut body = background();
         body.extend_from_slice(&ext_text_out_w((0, 0, -1, -1)));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     #[test]
@@ -2085,7 +2326,7 @@ mod tests {
         }
         body.extend_from_slice(&record(EMR_POLYGON16, &p));
         body.extend_from_slice(&ext_text_out_w((130, 100, 146, 117)));
-        assert!(decode_emf(&build(&body)).is_none());
+        assert!(decode(&build(&body)).is_none());
     }
 
     // -----------------------------------------------------------------
@@ -2095,8 +2336,8 @@ mod tests {
     #[test]
     fn decoding_is_deterministic_across_calls() {
         let emf = build(&background());
-        let a = decode_emf(&emf).expect("decodes");
-        let b = decode_emf(&emf).expect("decodes");
+        let a = decode(&emf).expect("decodes");
+        let b = decode(&emf).expect("decodes");
         assert_eq!(a.premultiplied_rgba, b.premultiplied_rgba);
         assert_eq!((a.width, a.height), (b.width, b.height));
     }
@@ -2110,7 +2351,7 @@ mod tests {
         let mut emf = h;
         emf.extend_from_slice(&background());
         emf.extend_from_slice(&eof());
-        if let Some(img) = decode_emf(&emf) {
+        if let Some(img) = decode(&emf) {
             assert!(img.width <= MAX_CANVAS_SIDE && img.height <= MAX_CANVAS_SIDE);
         }
     }
@@ -2162,7 +2403,7 @@ mod tests {
             }
             // Must return, either way -- the assertion is that this call
             // does not unwind.
-            let _ = decode_emf(&m);
+            let _ = decode(&m);
         }
     }
 
@@ -2281,7 +2522,7 @@ mod tests {
         body.extend_from_slice(&bare(EMR_CLOSEFIGURE));
         body.extend_from_slice(&bare(EMR_ENDPATH));
         body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         assert_eq!(rgb(&img, 300, 250), RED, "inside the curve");
         assert_eq!(rgb(&img, 300, 150), WHITE, "above the curve's apex, inside the control polygon");
         assert_eq!(rgb(&img, 120, 150), WHITE, "the control polygon's corner, outside the curve");
@@ -2321,7 +2562,7 @@ mod tests {
         body.extend_from_slice(&select(3));
         body.extend_from_slice(&rounded_frame_path());
         body.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         assert_eq!(rgb(&img, 120, 300), RED, "the ring between the two contours");
         assert_eq!(rgb(&img, 300, 300), WHITE, "the reversed inner contour is a hole under WINDING");
         assert_eq!(rgb(&img, 100, 300), BLACK, "the outer contour is stroked");
@@ -2357,13 +2598,13 @@ mod tests {
 
         let mut body = setup();
         body.extend_from_slice(&l_path(EMR_FILLPATH));
-        let img = decode_emf(&build(&body)).expect("FILLPATH decodes");
+        let img = decode(&build(&body)).expect("FILLPATH decodes");
         assert_eq!(rgb(&img, 250, 150), RED, "FILLPATH closes the figure and fills the triangle");
         assert_eq!(rgb(&img, 200, 98), WHITE, "FILLPATH draws no outline outside the fill");
 
         let mut body = setup();
         body.extend_from_slice(&l_path(EMR_STROKEPATH));
-        let img = decode_emf(&build(&body)).expect("STROKEPATH decodes");
+        let img = decode(&build(&body)).expect("STROKEPATH decodes");
         assert_eq!(rgb(&img, 200, 100), BLACK, "STROKEPATH outlines the first edge");
         assert_eq!(rgb(&img, 300, 200), BLACK, "STROKEPATH outlines the second edge");
         assert_eq!(rgb(&img, 250, 150), WHITE, "STROKEPATH fills nothing");
@@ -2371,7 +2612,7 @@ mod tests {
 
         let mut body = setup();
         body.extend_from_slice(&l_path(EMR_STROKEANDFILLPATH));
-        let img = decode_emf(&build(&body)).expect("STROKEANDFILLPATH decodes");
+        let img = decode(&build(&body)).expect("STROKEANDFILLPATH decodes");
         assert_eq!(rgb(&img, 250, 150), RED, "STROKEANDFILLPATH fills");
         assert_eq!(rgb(&img, 200, 200), BLACK, "STROKEANDFILLPATH closes the figure before stroking it");
     }
@@ -2383,11 +2624,11 @@ mod tests {
         body.extend_from_slice(&bare(EMR_BEGINPATH));
         body.extend_from_slice(&polygon16_rect(100, 100, 200, 200));
         body.extend_from_slice(&bare(EMR_ENDPATH));
-        let unpainted = decode_emf(&build(&body)).expect("an unpainted completed path is legitimate GDI");
+        let unpainted = decode(&build(&body)).expect("an unpainted completed path is legitimate GDI");
         assert_eq!(rgb(&unpainted, 150, 150), WHITE, "a polygon inside a bracket must not paint by itself");
 
         body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
-        let painted = decode_emf(&build(&body)).expect("decodes");
+        let painted = decode(&build(&body)).expect("decodes");
         assert_eq!(rgb(&painted, 150, 150), RED, "the polygon became a figure of the path");
 
         // ABORTPATH discards the path: nothing paints, and there is then
@@ -2397,10 +2638,10 @@ mod tests {
         body.extend_from_slice(&bare(EMR_BEGINPATH));
         body.extend_from_slice(&polygon16_rect(100, 100, 200, 200));
         body.extend_from_slice(&bare(EMR_ABORTPATH));
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         assert_eq!(rgb(&img, 150, 150), WHITE);
         body.extend_from_slice(&paint_path_record(EMR_FILLPATH));
-        assert!(decode_emf(&build(&body)).is_none(), "ABORTPATH leaves no path to paint");
+        assert!(decode(&build(&body)).is_none(), "ABORTPATH leaves no path to paint");
     }
 
     #[test]
@@ -2413,7 +2654,7 @@ mod tests {
         body.extend_from_slice(&points16(EMR_POLYLINETO16, &[(500, 300), (500, 500)]));
         // From (500,500): a cubic bowing down to y = 650 at x = 600.
         body.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(500, 700), (700, 700), (700, 500)]));
-        let img = decode_emf(&build(&body)).expect("decodes");
+        let img = decode(&build(&body)).expect("decodes");
         assert_eq!(rgb(&img, 200, 100), BLACK, "LINETO from the MOVETOEX point");
         assert_eq!(rgb(&img, 300, 200), BLACK, "the second LINETO continues from the first's end");
         assert_eq!(rgb(&img, 400, 300), BLACK, "POLYLINETO16 continues from the LINETO's end");
@@ -2432,7 +2673,7 @@ mod tests {
         body.extend_from_slice(&bare(EMR_CLOSEFIGURE)); // nothing to close
         body.extend_from_slice(&bare(EMR_ENDPATH));
         body.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
-        let img = decode_emf(&build(&body)).expect("an empty path is not an error");
+        let img = decode(&build(&body)).expect("an empty path is not an error");
         assert_eq!(rgb(&img, 100, 100), WHITE);
     }
 
@@ -2482,7 +2723,7 @@ mod tests {
             let mut body = canvas_1to1();
             body.extend_from_slice(&red_fill_no_pen());
             body.extend_from_slice(&tail);
-            assert!(decode_emf(&build(&body)).is_none(), "{name} must decline the whole decode");
+            assert!(decode(&build(&body)).is_none(), "{name} must decline the whole decode");
         }
     }
 
@@ -2506,7 +2747,7 @@ mod tests {
                 let keep = next() as usize % m.len();
                 m.truncate(keep);
             }
-            let _ = decode_emf(&m);
+            let _ = decode(&m);
         }
     }
 
@@ -2531,7 +2772,7 @@ mod tests {
     /// fuzz in this project silently never reached its new code because
     /// its seed lacked the record.
     fn assert_seed_reaches(base: &[u8], required: &[u32]) {
-        assert!(decode_emf(base).is_some(), "the fuzz seed must itself decode");
+        assert!(decode(base).is_some(), "the fuzz seed must itself decode");
         let present = record_types(base);
         for t in required {
             assert!(present.contains(t), "the fuzz seed must contain record type {t}");
