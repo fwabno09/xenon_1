@@ -1948,6 +1948,58 @@ fn apply_clip(pm: &mut Pixmap, before: Option<&[u8]>, clip: ClipRect) -> Option<
         (clip.right * f64::from(w)) as f32,
         (clip.bottom * f64::from(h)) as f32,
     );
+    restore_outside_clip(pm, before, rect)
+}
+
+/// [`apply_clip`]'s pixel work, shared with `crate::emf`, whose clip
+/// regions arrive in device units rather than as a [`ClipRect`]: every
+/// canvas pixel `rect` (canvas pixels) does not cover is put back to
+/// `before`, blended by coverage along its anti-aliased edges. `None`, or
+/// an empty rectangle, covers nothing -- the whole record is undone. See
+/// [`apply_clip`] for why clipping is done after the fact, and why that is
+/// exact.
+pub(crate) fn restore_outside_clip(pm: &mut Pixmap, before: Option<&[u8]>, rect: Option<Rect>) -> Option<()> {
+    // Fast path, and exact: a rectangle whose edges all lie on whole
+    // pixels covers each pixel either fully or not at all, so the blend
+    // below reduces to "keep" inside and "put back" outside -- whole-row
+    // and whole-span copies, no mask and no per-pixel arithmetic. (A
+    // coverage of 0 gives back `old` exactly: `(old * 255 + 127) / 255`.)
+    // EMF clips are device-pixel rectangles and always take this path on
+    // an unclamped canvas; `restore_fast_path_matches_the_mask_path`
+    // pins the equivalence.
+    if let Some(r) = rect.filter(|r| r.width() > 0.0 && r.height() > 0.0) {
+        let aligned = [r.left(), r.top(), r.right(), r.bottom()].iter().all(|e| e.fract() == 0.0);
+        let snapshot_fits = before.is_none_or(|b| b.len() == pm.data().len());
+        if aligned && snapshot_fits {
+            let (w, h) = (pm.width() as usize, pm.height() as usize);
+            let px = |v: f32, hi: usize| (v.max(0.0) as usize).min(hi);
+            let (x0, x1) = (px(r.left(), w), px(r.right(), w));
+            let (y0, y1) = (px(r.top(), h), px(r.bottom(), h));
+            let stride = w * 4;
+            let data = pm.data_mut();
+            let mut put_back = |start: usize, end: usize| match before {
+                Some(b) => data[start..end].copy_from_slice(&b[start..end]),
+                None => data[start..end].fill(0),
+            };
+            for y in 0..h {
+                let row = y * stride;
+                if y < y0 || y >= y1 {
+                    put_back(row, row + stride);
+                } else {
+                    put_back(row, row + x0 * 4);
+                    put_back(row + x1 * 4, row + stride);
+                }
+            }
+            return Some(());
+        }
+    }
+    restore_outside_clip_masked(pm, before, rect)
+}
+
+/// [`restore_outside_clip`]'s general path: per-pixel blending by the
+/// anti-aliased coverage of `rect`, for a rectangle with fractional edges.
+fn restore_outside_clip_masked(pm: &mut Pixmap, before: Option<&[u8]>, rect: Option<Rect>) -> Option<()> {
+    let (w, h) = (pm.width(), pm.height());
     // An empty (or unrepresentable) region covers nothing: the whole
     // record is undone.
     let mask = match rect {
@@ -5595,5 +5647,52 @@ mod tests {
         let b = decode_wmf(&wmf, &AhemFaces).unwrap();
         assert_eq!(a.premultiplied_rgba, b.premultiplied_rgba);
         assert_eq!((a.width, a.height), (b.width, b.height));
+    }
+
+    #[test]
+    fn restore_fast_path_matches_the_mask_path() {
+        // The whole-pixel fast path must be the mask path, byte for byte,
+        // for every rectangle it takes -- including ones hanging off the
+        // canvas -- or sharing it with `crate::emf` would have changed
+        // pixels. Canvases are filled with arbitrary premultiplied-valid
+        // bytes so that "kept" and "put back" are distinguishable.
+        let (w, h) = (37u32, 23u32);
+        let mut seed = 0x51F1_5EED_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut canvas = |salt: u64| {
+            let mut pm = Pixmap::new(w, h).unwrap();
+            for px in pm.data_mut().chunks_exact_mut(4) {
+                let a = ((next() ^ salt) % 256) as u8;
+                for c in &mut px[..3] {
+                    *c = (next() % (u64::from(a) + 1)) as u8;
+                }
+                px[3] = a;
+            }
+            pm
+        };
+        let rects = [
+            (0.0, 0.0, 37.0, 23.0),
+            (3.0, 4.0, 20.0, 11.0),
+            (-5.0, -2.0, 10.0, 30.0),
+            (30.0, 20.0, 60.0, 40.0),
+            (0.0, 5.0, 1.0, 6.0),
+        ];
+        for (i, &(l, t, r, b)) in rects.iter().enumerate() {
+            let rect = Rect::from_ltrb(l, t, r, b);
+            let before = canvas(i as u64).data().to_vec();
+            for snapshot in [Some(before.as_slice()), None] {
+                let after = canvas(100 + i as u64);
+                let mut fast = after.clone();
+                let mut masked = after.clone();
+                restore_outside_clip(&mut fast, snapshot, rect).unwrap();
+                restore_outside_clip_masked(&mut masked, snapshot, rect).unwrap();
+                assert_eq!(fast.data(), masked.data(), "rect {i} ({l},{t})-({r},{b})");
+            }
+        }
     }
 }

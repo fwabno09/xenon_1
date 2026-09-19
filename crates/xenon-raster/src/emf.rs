@@ -58,6 +58,7 @@
 //! | `EMR_DELETEOBJECT` (40) | frees an object-table slot |
 //! | `EMR_CREATEBRUSHINDIRECT` (39) | `BS_SOLID`/`BS_NULL` only -- hatch/pattern/DIB brushes bail |
 //! | `EMR_EXTCREATEPEN` (95) | `PS_SOLID`/`PS_NULL`, `BS_SOLID` pen brush, no style entries, no DIB payload. Dashed styles, pattern pens and DIB pens all bail |
+//! | `EMR_CREATEPEN` (38) | `PS_SOLID`/`PS_NULL` `LogPen`s: width 0 is GDI's one-pixel cosmetic pen, any other width is logical units with round caps and joins. Dashed, dotted and inside-frame styles bail |
 //! | `EMR_EXTCREATEFONTINDIRECTW` (82) | the `LogFont` a later `EMR_EXTTEXTOUTW` paints with (see "Text") |
 //! | `EMR_SETPOLYFILLMODE` (19) | `ALTERNATE`(1)/`WINDING`(2) |
 //! | `EMR_MOVETOEX` (27) | current position; inside a path bracket, also ends the current figure |
@@ -65,6 +66,15 @@
 //! | `EMR_SETTEXTCOLOR` (24) / `EMR_SETBKMODE` (18) / `EMR_SETTEXTALIGN` (22) | text state. `SETBKMODE` accepts `TRANSPARENT`/`OPAQUE` only; text paints under `TRANSPARENT` alone |
 //! | `EMR_EXTSELECTCLIPRGN` (75) | `RGN_COPY` of a region holding **zero or one** rectangle. Multi-rect regions and the combining modes (`AND`/`OR`/`XOR`/`DIFF`) bail |
 //! | `EMR_SETMETARGN` (28) | folds the current clip into the meta region and clears the clip -- MS-EMF's own wording, not an approximation |
+//! | `EMR_INTERSECTCLIPRECT` (30) | intersects the clip with a logical rectangle, mapped to device space through the world transform when it is set (right and bottom edges excluded). A rotating or shearing transform bails |
+//!
+//! Every clip is applied the way `crate::wmf` applies its own: the canvas
+//! is snapshotted before each painting record while a clip is active, and
+//! whatever the record painted outside the clip is put back afterwards
+//! (`crate::wmf::restore_outside_clip`, shared by both decoders). One
+//! clipping mechanism around every painting record, rather than a mask
+//! threaded into each paint helper; the clip region itself is part of the
+//! DC state, saved and restored with it.
 //!
 //! **Parsed, validated, and painting nothing** -- state no painting
 //! record here ever consults. Each is still *validated*, so "we ignored
@@ -221,11 +231,11 @@
 //! layout nothing here exercises), every raster/DIB record other than the
 //! bounded `EMR_STRETCHDIBITS` skip above (`BITBLT`/`STRETCHBLT`/
 //! `MASKBLT`/`PLGBLT`/`SETDIBITSTODEVICE`/`ALPHABLEND`/`TRANSPARENTBLT`/
-//! `GRADIENTFILL`), the remaining clip records (`INTERSECTCLIPRECT`/
-//! `EXCLUDECLIPRECT`/`OFFSETCLIPRGN`), the region-paint records
+//! `GRADIENTFILL`), the remaining clip records (`EXCLUDECLIPRECT`/
+//! `OFFSETCLIPRGN`), the region-paint records
 //! (`FILLRGN`/`FRAMERGN`/`INVERTRGN`/`PAINTRGN`), `EMR_SETMAPMODE` and
 //! every viewport record, the whole palette and colour-space family,
-//! `EMR_CREATEPEN`/`CREATEMONOBRUSH`/`CREATEDIBPATTERNBRUSHPT`,
+//! `CREATEMONOBRUSH`/`CREATEDIBPATTERNBRUSHPT`,
 //! `EMR_EXTTEXTOUTA`, `EMR_SMALLTEXTOUT`, both `POLYTEXTOUT` forms, and
 //! `EMR_SETPIXELV`.
 //!
@@ -237,7 +247,7 @@
 use crate::backend::{ImageCrop, ImagePaint};
 use crate::wmf::WmfFaces;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
 // ---------------------------------------------------------------------
@@ -260,11 +270,13 @@ const EMR_SETTEXTCOLOR: u32 = 24;
 const EMR_SETBKCOLOR: u32 = 25;
 const EMR_MOVETOEX: u32 = 27;
 const EMR_SETMETARGN: u32 = 28;
+const EMR_INTERSECTCLIPRECT: u32 = 30;
 const EMR_SAVEDC: u32 = 33;
 const EMR_RESTOREDC: u32 = 34;
 const EMR_SETWORLDTRANSFORM: u32 = 35;
 const EMR_MODIFYWORLDTRANSFORM: u32 = 36;
 const EMR_SELECTOBJECT: u32 = 37;
+const EMR_CREATEPEN: u32 = 38;
 const EMR_CREATEBRUSHINDIRECT: u32 = 39;
 const EMR_DELETEOBJECT: u32 = 40;
 const EMR_LINETO: u32 = 54;
@@ -654,8 +666,14 @@ struct DcState {
     brush: BrushState,
     poly_fill_mode: u32,
     current_pos: (i32, i32),
-    /// The clip region set by `EMR_EXTSELECTCLIPRGN`, in device units.
-    /// `None` is "no clip", not "an empty clip".
+    /// The clip region set by `EMR_EXTSELECTCLIPRGN` and narrowed by
+    /// `EMR_INTERSECTCLIPRECT`, as a **half-open** device-unit rectangle
+    /// `(left, top, right, bottom)` -- GDI's own region convention, which
+    /// excludes the right and bottom edges. `None` is "no clip", not "an
+    /// empty clip"; an empty region (`left >= right` or `top >= bottom`)
+    /// is representable and paints nothing. Part of the `Copy` DC state,
+    /// so `EMR_SAVEDC`/`EMR_RESTOREDC` save and restore it with everything
+    /// else, as GDI does.
     clip: Option<(i32, i32, i32, i32)>,
     /// The meta region, which `EMR_SETMETARGN` folds the clip into. The
     /// effective clip is the intersection of the two.
@@ -822,41 +840,74 @@ fn axis_aligned_rect_area(pts: &[(f32, f32)]) -> Option<f64> {
     Some(f64::from(w) * f64::from(h))
 }
 
+/// GDI's region intersection of two half-open rectangles. Disjoint inputs
+/// give an empty (never an inverted-and-reinterpreted) region.
+fn intersect_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))
+}
+
 /// The effective clip -- meta region intersected with the clip region --
-/// as a `tiny-skia` [`Mask`], or `None` when nothing is clipped.
-/// Rebuilt only when the effective rectangle changes (`cache`), since a
-/// mask is a full-canvas alpha buffer and the corpus sets the same clip
-/// dozens of times.
-fn clip_mask<'a>(
-    dc: &DcState,
-    canvas_w: u32,
-    canvas_h: u32,
-    cache: &'a mut Option<((i32, i32, i32, i32), Mask)>,
-) -> Option<&'a Mask> {
-    let effective = match (dc.meta_clip, dc.clip) {
-        (None, None) => return None,
-        (Some(r), None) | (None, Some(r)) => r,
-        (Some(a), Some(b)) => (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)),
-    };
-    if cache.as_ref().map(|(r, _)| *r) != Some(effective) {
-        let mut mask = Mask::new(canvas_w, canvas_h)?;
-        // Inclusive-inclusive device units -> a half-open pixel rect.
-        let x = effective.0 as f32;
-        let y = effective.1 as f32;
-        let w = (effective.2 - effective.0 + 1) as f32;
-        let h = (effective.3 - effective.1 + 1) as f32;
-        if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-            let mut pb = PathBuilder::new();
-            pb.push_rect(rect);
-            if let Some(path) = pb.finish() {
-                mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-            }
-        }
-        // An empty or inverted effective clip leaves the mask all-zero,
-        // which is exactly right: nothing paints.
-        *cache = Some((effective, mask));
+/// in half-open device units, or `None` when nothing is clipped.
+fn effective_clip(dc: &DcState) -> Option<(i32, i32, i32, i32)> {
+    match (dc.meta_clip, dc.clip) {
+        (None, None) => None,
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (Some(a), Some(b)) => Some(intersect_rect(a, b)),
     }
-    cache.as_ref().map(|(_, m)| m)
+}
+
+/// The effective clip in canvas pixels, for
+/// [`crate::wmf::restore_outside_clip`] -- the clipping design `crate::wmf`
+/// uses, applied here the same way (see [`record_paints`]). `None` when
+/// nothing is clipped, or when the clip leaves the whole canvas visible
+/// (clipping is then the identity, and skipped). `Some(None)` for an empty
+/// clip: the record is undone entirely. Device units reach the canvas
+/// through `to_canvas`, exactly as painted geometry does; the result is
+/// clamped to the canvas, which is exact (nothing outside it is ever
+/// painted) and keeps what reaches `tiny-skia` bounded.
+fn clip_px(dc: &DcState, to_canvas: Xform, canvas_w: u32, canvas_h: u32) -> Option<Option<Rect>> {
+    let r = effective_clip(dc)?;
+    let (w, h) = (canvas_w as f32, canvas_h as f32);
+    let (x0, y0) = to_canvas.apply(r.0 as f32, r.1 as f32);
+    let (x1, y1) = to_canvas.apply(r.2 as f32, r.3 as f32);
+    let clamp_to = |v: f32, hi: f32| if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 };
+    let (left, right) = (clamp_to(x0.min(x1), w), clamp_to(x0.max(x1), w));
+    let (top, bottom) = (clamp_to(y0.min(y1), h), clamp_to(y0.max(y1), h));
+    // An inverted (empty) region maps to an inverted rectangle; ordering
+    // the corners above must not turn it back into a real one.
+    if r.0 >= r.2 || r.1 >= r.3 {
+        return Some(None);
+    }
+    if left <= 0.0 && top <= 0.0 && right >= w && bottom >= h {
+        return None;
+    }
+    Some(Rect::from_ltrb(left, top, right, bottom).filter(|r| r.width() > 0.0 && r.height() > 0.0))
+}
+
+/// Whether record `record_type` can put ink on the canvas -- the records
+/// [`decode_emf`] brackets with a canvas snapshot and
+/// [`crate::wmf::restore_outside_clip`] while a clip is active, the design
+/// `crate::wmf` established for `META_INTERSECTCLIPRECT`. Every other
+/// record only changes DC, path or object-table state.
+///
+/// **A new painting arm must be added here**, or it would paint straight
+/// through an active clip. `every_painting_record_honors_an_empty_clip`
+/// pins each record listed.
+fn record_paints(record_type: u32) -> bool {
+    matches!(
+        record_type,
+        EMR_POLYGON16
+            | EMR_POLYLINE16
+            | EMR_POLYPOLYGON16
+            | EMR_POLYPOLYLINE16
+            | EMR_LINETO
+            | EMR_POLYLINETO16
+            | EMR_POLYBEZIERTO16
+            | EMR_FILLPATH
+            | EMR_STROKEPATH
+            | EMR_STROKEANDFILLPATH
+            | EMR_EXTTEXTOUTW
+    )
 }
 
 /// Reads the `aPoints` of a `*16` record as already-mapped device
@@ -888,7 +939,6 @@ fn paint_contours(
     dc: &DcState,
     contours: &[Vec<(f32, f32)>],
     closed: bool,
-    mask: Option<&Mask>,
 ) -> Option<f64> {
     let mut largest_rect_fill = 0f64;
     if closed {
@@ -915,7 +965,7 @@ fn paint_contours(
                     &solid_paint(rgb),
                     fill_rule_for(dc.poly_fill_mode),
                     Transform::identity(),
-                    mask,
+                    None,
                 );
             }
         }
@@ -934,7 +984,7 @@ fn paint_contours(
                 pb.close();
             }
             if let Some(path) = pb.finish() {
-                pm.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+                pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
         }
     }
@@ -1059,7 +1109,6 @@ fn paint_path(
     segs: &[PathSeg],
     fill: bool,
     stroke: bool,
-    mask: Option<&Mask>,
 ) -> Option<()> {
     if fill {
         if let BrushState::Solid { rgb } = dc.brush {
@@ -1069,7 +1118,7 @@ fn paint_path(
                     &solid_paint(rgb),
                     fill_rule_for(dc.poly_fill_mode),
                     Transform::identity(),
-                    mask,
+                    None,
                 );
             }
         }
@@ -1077,7 +1126,7 @@ fn paint_path(
     if stroke {
         if let Some((paint, pen)) = pen_stroke(dc, pm)? {
             if let Some(path) = build_path(segs, fill) {
-                pm.stroke_path(&path, &paint, &pen, Transform::identity(), mask);
+                pm.stroke_path(&path, &paint, &pen, Transform::identity(), None);
             }
         }
     }
@@ -1127,7 +1176,7 @@ fn add_contours_to_path(segs: &mut Vec<PathSeg>, figure_open: &mut bool, contour
 /// character, an unpaired surrogate or a character the face has no glyph
 /// for (which would paint the face's `.notdef` box), and a `Dx` array that
 /// is missing or short.
-fn paint_ext_text_w(pm: &mut Pixmap, dc: &DcState, world: Xform, params: &[u8], mask: Option<&Mask>) -> Option<()> {
+fn paint_ext_text_w(pm: &mut Pixmap, dc: &DcState, world: Xform, params: &[u8]) -> Option<()> {
     let mut c = EmfCursor::new(params);
     let _bounds = c.rect_l()?;
     let graphics_mode = c.u32_le()?;
@@ -1217,7 +1266,7 @@ fn paint_ext_text_w(pm: &mut Pixmap, dc: &DcState, world: Xform, params: &[u8], 
         glyphs.push((ch, ox, oy));
         pen += i32::from_le_bytes([dx[0], dx[1], dx[2], dx[3]]) as f32;
     }
-    crate::wmf::paint_glyph_run(pm, face, ppem, &glyphs, 0.0, &solid_paint(dc.text_color), mask)
+    crate::wmf::paint_glyph_run(pm, face, ppem, &glyphs, 0.0, &solid_paint(dc.text_color), None)
 }
 
 /// Reads a `*16` record's `aPoints` as raw logical `PointS` values.
@@ -1371,7 +1420,6 @@ fn decode_emf_inner(
     let mut dc = DcState::default();
     let mut dc_stack: Vec<DcState> = Vec::new();
     let mut objects: std::collections::BTreeMap<u32, GdiObject> = std::collections::BTreeMap::new();
-    let mut mask_cache: Option<((i32, i32, i32, i32), Mask)> = None;
     let mut path = PathState::Idle;
 
     // The omitted-ink gate's two accumulators; see the module doc
@@ -1410,6 +1458,16 @@ fn decode_emf_inner(
         let params = &bytes[pos + 8..record_end];
         let mut p = EmfCursor::new(params);
         *at = Some((record_index, record_type));
+
+        // An active clip is applied around the record as a whole, the way
+        // `crate::wmf` applies its own: the canvas as it stood before the
+        // record is kept, and whatever the record painted outside the clip
+        // is put back afterwards (`crate::wmf::restore_outside_clip`).
+        let clip_guard = if record_paints(record_type) {
+            clip_px(&dc, to_canvas, canvas_w, canvas_h).map(|rect| (rect, pixmap.data().to_vec()))
+        } else {
+            None
+        };
 
         match record_type {
             EMR_EOF => {
@@ -1532,6 +1590,32 @@ fn decode_emf_inner(
                 };
                 objects.insert(handle, GdiObject::Pen(pen));
             }
+            EMR_CREATEPEN => {
+                // A `LogPen` (MS-EMF 2.2.19): style, width as a `PointL`
+                // whose `y` is unused, colour. `CreatePen` pens have round
+                // caps and joins; width 0 is exactly one pixel whatever
+                // the transform (GDI's cosmetic pen), any other width is
+                // in logical units and scales with it.
+                let handle = p.u32_le()?;
+                let style = p.u32_le()?;
+                let width = p.i32_le()?;
+                let _width_y = p.i32_le()?;
+                let color = p.u32_le()?;
+                let pen = match style {
+                    PS_SOLID => PenState::Solid {
+                        cosmetic: width == 0,
+                        width_logical: u32::try_from(width).ok()?,
+                        rgb: colorref(color)?,
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                    },
+                    PS_NULL => PenState::Null,
+                    // Dashed, dotted and inside-frame pens, and any other
+                    // bits, are not modeled.
+                    _ => return refuse("EMR_CREATEPEN style other than PS_SOLID/PS_NULL"),
+                };
+                objects.insert(handle, GdiObject::Pen(pen));
+            }
             EMR_EXTCREATEFONTINDIRECTW => {
                 let handle = p.u32_le()?;
                 // A `LogFont` too short to read still occupies its slot;
@@ -1589,14 +1673,12 @@ fn decode_emf_inner(
                 let PathState::Closed(segs) = std::mem::replace(&mut path, PathState::Idle) else {
                     return refuse("path painted with no completed path");
                 };
-                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
                 paint_path(
                     &mut pixmap,
                     &dc,
                     &segs,
                     record_type != EMR_STROKEPATH,
                     record_type != EMR_FILLPATH,
-                    mask.as_ref(),
                 )?;
             }
             EMR_LINETO | EMR_POLYLINETO16 | EMR_POLYBEZIERTO16 => {
@@ -1649,8 +1731,7 @@ fn decode_emf_inner(
                             let mut segs = Vec::with_capacity(added.len() + 1);
                             segs.push(start);
                             segs.extend(added);
-                            let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
-                            paint_path(&mut pixmap, &dc, &segs, false, true, mask.as_ref())?;
+                            paint_path(&mut pixmap, &dc, &segs, false, true)?;
                         }
                     }
                 }
@@ -1674,9 +1755,10 @@ fn decode_emf_inner(
                         0 => dc.clip = None,
                         1 => {
                             // RegionData rectangles are RECTL, in device
-                            // units and exclusive on the right/bottom.
+                            // units and exclusive on the right/bottom --
+                            // the half-open form `DcState::clip` keeps.
                             let r = p.rect_l()?;
-                            dc.clip = Some((r.0, r.1, r.2 - 1, r.3 - 1));
+                            dc.clip = Some(r);
                         }
                         _ => return None,
                     }
@@ -1686,14 +1768,46 @@ fn decode_emf_inner(
                 // MS-EMF: intersect the meta region with the clip
                 // region, make that the new meta region, and set the
                 // clip region to null.
-                dc.meta_clip = match (dc.meta_clip, dc.clip) {
-                    (None, None) => None,
-                    (Some(r), None) | (None, Some(r)) => Some(r),
-                    (Some(a), Some(b)) => {
-                        Some((a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)))
+                dc.meta_clip = effective_clip(&dc);
+                dc.clip = None;
+            }
+            EMR_INTERSECTCLIPRECT => {
+                // The new clip is the old one intersected with this
+                // logical rectangle, or the rectangle itself when there
+                // was none (GDI's default region is the whole surface).
+                // GDI fixes a region in device space when it is set, so
+                // the rectangle goes through the world transform *now*;
+                // a later transform change moves drawing, not the clip.
+                // Its right and bottom edges are excluded -- the
+                // half-open form `DcState::clip` already keeps.
+                let (left, top, right, bottom) = p.rect_l()?;
+                let w = dc.world;
+                // A rotated or sheared rectangle is not a rectangle in
+                // device space; GDI would build a polygonal region, which
+                // is not modeled.
+                if w.m12 != 0.0 || w.m21 != 0.0 {
+                    return refuse("EMR_INTERSECTCLIPRECT under a rotating or shearing transform");
+                }
+                let (x0, y0) = w.apply(left as f32, top as f32);
+                let (x1, y1) = w.apply(right as f32, bottom as f32);
+                let device = |v: f32| {
+                    let v = v.round();
+                    if v.is_finite() && v.abs() <= 1.0e9 {
+                        Some(v as i32)
+                    } else {
+                        refuse("EMR_INTERSECTCLIPRECT maps outside the device range")
                     }
                 };
-                dc.clip = None;
+                let rect = (
+                    device(x0.min(x1))?,
+                    device(y0.min(y1))?,
+                    device(x0.max(x1))?,
+                    device(y0.max(y1))?,
+                );
+                dc.clip = Some(match dc.clip {
+                    Some(old) => intersect_rect(old, rect),
+                    None => rect,
+                });
             }
             EMR_POLYGON16 | EMR_POLYLINE16 => {
                 let _bounds = p.rect_l()?;
@@ -1705,13 +1819,11 @@ fn decode_emf_inner(
                     pos = record_end;
                     continue;
                 }
-                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
                 let rect_fill = paint_contours(
                     &mut pixmap,
                     &dc,
                     &contours,
                     record_type == EMR_POLYGON16,
-                    mask.as_ref(),
                 )?;
                 largest_rect_fill = largest_rect_fill.max(rect_fill);
             }
@@ -1736,13 +1848,11 @@ fn decode_emf_inner(
                     pos = record_end;
                     continue;
                 }
-                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
                 let rect_fill = paint_contours(
                     &mut pixmap,
                     &dc,
                     &contours,
                     record_type == EMR_POLYPOLYGON16,
-                    mask.as_ref(),
                 )?;
                 largest_rect_fill = largest_rect_fill.max(rect_fill);
             }
@@ -1756,8 +1866,7 @@ fn decode_emf_inner(
             EMR_EXTTEXTOUTW => {
                 let bounds = p.rect_l()?;
                 let world = dc.world.then(to_canvas);
-                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
-                if paint_ext_text_w(&mut pixmap, &dc, world, params, mask.as_ref()).is_none() {
+                if paint_ext_text_w(&mut pixmap, &dc, world, params).is_none() {
                     // A form this module cannot paint faithfully falls
                     // back to the bounded omission below, exactly as every
                     // text record did before text was painted at all.
@@ -1833,6 +1942,9 @@ fn decode_emf_inner(
                 // playback behavior is to ignore it.
             }
             _ => return refuse("unimplemented record type"),
+        }
+        if let Some((rect, before)) = clip_guard {
+            crate::wmf::restore_outside_clip(&mut pixmap, Some(&before), rect)?;
         }
         pos = record_end;
     }
@@ -2162,7 +2274,7 @@ mod tests {
             (65, "EMR_FLATTENPATH"),
             (66, "EMR_WIDENPATH"),
             (67, "EMR_SELECTCLIPPATH"),
-            (30, "EMR_INTERSECTCLIPRECT"),
+            (29, "EMR_EXCLUDECLIPRECT"),
             (80, "EMR_SETDIBITSTODEVICE"),
             (83, "EMR_EXTTEXTOUTA"),
         ];
@@ -3145,5 +3257,327 @@ mod tests {
         assert_eq!(rgb(&img, 220, 290), RED, "the seed's first label must really paint");
         assert_eq!(rgb(&img, 220, 420), RED, "the seed's second label must really paint");
         fuzz_decode(&base, &AhemFaces, 0xD1B5_4A32_D192_ED03, 4000);
+    }
+
+    // -----------------------------------------------------------------
+    // Clipping and EMR_CREATEPEN
+    // -----------------------------------------------------------------
+
+    fn intersect_clip(l: i32, t: i32, r: i32, b: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        for v in [l, t, r, b] {
+            push_i32(&mut p, v);
+        }
+        record(EMR_INTERSECTCLIPRECT, &p)
+    }
+
+    /// `EMR_EXTSELECTCLIPRGN`, `RGN_COPY`, one device rectangle -- the
+    /// form aascu's chart sets around each label.
+    fn select_clip_rect(l: i32, t: i32, r: i32, b: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, 48); // cbRgnData
+        push_u32(&mut p, RGN_COPY);
+        for v in [32u32, 1, 1, 16] {
+            push_u32(&mut p, v); // dwSize, iType, nCount, nRgnSize
+        }
+        for v in [l, t, r, b, l, t, r, b] {
+            push_i32(&mut p, v); // rcBound, then the one rectangle
+        }
+        record(EMR_EXTSELECTCLIPRGN, &p)
+    }
+
+    fn create_pen(handle: u32, style: u32, width: i32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, handle);
+        push_u32(&mut p, style);
+        push_i32(&mut p, width);
+        push_i32(&mut p, 0);
+        push_u32(&mut p, u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16));
+        record(EMR_CREATEPEN, &p)
+    }
+
+    /// A red square (50,50)-(250,250), no outline.
+    fn red_square() -> Vec<u8> {
+        let mut out = red_fill_no_pen();
+        out.extend_from_slice(&polygon16_rect(50, 50, 250, 250));
+        out
+    }
+
+    #[test]
+    fn intersect_clip_rect_clips_later_drawing_and_excludes_its_right_and_bottom_edges() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&intersect_clip(100, 100, 200, 200));
+        body.extend_from_slice(&red_square());
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 150, 150), RED, "inside the clip");
+        assert_eq!(rgb(&img, 100, 100), RED, "the left/top edges are inside");
+        assert_eq!(rgb(&img, 199, 199), RED);
+        assert_eq!(rgb(&img, 200, 150), WHITE, "the right edge is excluded");
+        assert_eq!(rgb(&img, 150, 200), WHITE, "the bottom edge is excluded");
+        assert_eq!(rgb(&img, 60, 60), WHITE, "outside the clip, inside the square");
+    }
+
+    #[test]
+    fn clip_rects_intersect_and_are_saved_and_restored_with_the_dc() {
+        // Two intersecting clips leave only their overlap.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&intersect_clip(50, 50, 200, 200));
+        body.extend_from_slice(&intersect_clip(100, 100, 250, 250));
+        body.extend_from_slice(&red_square());
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 150, 150), RED, "the overlap");
+        assert_eq!(rgb(&img, 75, 75), WHITE, "only in the first clip");
+        assert_eq!(rgb(&img, 225, 225), WHITE, "only in the second clip");
+
+        // RESTOREDC brings back the unclipped DC.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&bare(EMR_SAVEDC));
+        body.extend_from_slice(&intersect_clip(100, 100, 200, 200));
+        let mut p = Vec::new();
+        push_i32(&mut p, -1);
+        body.extend_from_slice(&record(EMR_RESTOREDC, &p));
+        body.extend_from_slice(&red_square());
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 60, 60), RED, "the clip went with the restored DC");
+
+        // A clip set in logical units is fixed in device space when it
+        // is set: under a x2 world transform (100,100)-(150,150) is device
+        // (200,200)-(300,300), and it stays there after the transform
+        // changes back.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&set_world_transform(2.0));
+        body.extend_from_slice(&intersect_clip(100, 100, 150, 150));
+        body.extend_from_slice(&set_world_transform(1.0));
+        body.extend_from_slice(&red_fill_no_pen());
+        body.extend_from_slice(&polygon16_rect(150, 150, 350, 350));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 250, 250), RED, "inside the device-space clip");
+        assert_eq!(rgb(&img, 175, 175), WHITE, "the clip is not re-read in the new transform");
+        assert_eq!(rgb(&img, 320, 320), WHITE);
+    }
+
+    #[test]
+    fn extselectcliprgn_and_intersectcliprect_compose() {
+        // aascu's own pattern (a one-rectangle RGN_COPY), then a narrower
+        // INTERSECTCLIPRECT on top.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&select_clip_rect(50, 50, 200, 200));
+        body.extend_from_slice(&intersect_clip(100, 0, 1000, 1000));
+        body.extend_from_slice(&red_square());
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 150, 150), RED);
+        assert_eq!(rgb(&img, 75, 150), WHITE, "cut by the INTERSECTCLIPRECT");
+        assert_eq!(rgb(&img, 150, 225), WHITE, "cut by the region");
+    }
+
+    #[test]
+    fn every_painting_record_honors_an_empty_clip() {
+        // Two disjoint INTERSECTCLIPRECTs leave an empty region: every
+        // record `record_paints` lists must then leave the canvas exactly
+        // as the background left it.
+        let painting: Vec<(&str, Vec<u8>)> = vec![
+            ("POLYGON16", polygon16_rect(50, 50, 250, 250)),
+            ("POLYPOLYGON16", polypolygon16_rects(&[(50, 50, 250, 250)])),
+            ("POLYLINE16", points16(EMR_POLYLINE16, &[(50, 150), (250, 150)])),
+            ("POLYPOLYLINE16", {
+                let mut p = Vec::new();
+                for v in [0, 0, 0, 0] {
+                    push_i32(&mut p, v);
+                }
+                push_u32(&mut p, 1);
+                push_u32(&mut p, 2);
+                push_u32(&mut p, 2);
+                for (x, y) in [(50i16, 150i16), (250, 150)] {
+                    p.extend_from_slice(&x.to_le_bytes());
+                    p.extend_from_slice(&y.to_le_bytes());
+                }
+                record(EMR_POLYPOLYLINE16, &p)
+            }),
+            ("LINETO", {
+                let mut v = move_to(50, 150);
+                v.extend_from_slice(&line_to(250, 150));
+                v
+            }),
+            ("POLYLINETO16", {
+                let mut v = move_to(50, 150);
+                v.extend_from_slice(&points16(EMR_POLYLINETO16, &[(250, 150)]));
+                v
+            }),
+            ("POLYBEZIERTO16", {
+                let mut v = move_to(50, 150);
+                v.extend_from_slice(&points16(EMR_POLYBEZIERTO16, &[(100, 50), (200, 250), (250, 150)]));
+                v
+            }),
+            ("FILLPATH", {
+                let mut v = bare(EMR_BEGINPATH);
+                v.extend_from_slice(&polygon16_rect(50, 50, 250, 250));
+                v.extend_from_slice(&bare(EMR_ENDPATH));
+                v.extend_from_slice(&paint_path_record(EMR_FILLPATH));
+                v
+            }),
+            ("STROKEPATH", {
+                let mut v = bare(EMR_BEGINPATH);
+                v.extend_from_slice(&polygon16_rect(50, 50, 250, 250));
+                v.extend_from_slice(&bare(EMR_ENDPATH));
+                v.extend_from_slice(&paint_path_record(EMR_STROKEPATH));
+                v
+            }),
+            ("STROKEANDFILLPATH", {
+                let mut v = bare(EMR_BEGINPATH);
+                v.extend_from_slice(&polygon16_rect(50, 50, 250, 250));
+                v.extend_from_slice(&bare(EMR_ENDPATH));
+                v.extend_from_slice(&paint_path_record(EMR_STROKEANDFILLPATH));
+                v
+            }),
+            ("EXTTEXTOUTW", text_out(100, 180, "XX", &[60, 60], 0)),
+        ];
+        let listed = [
+            EMR_POLYGON16,
+            EMR_POLYPOLYGON16,
+            EMR_POLYLINE16,
+            EMR_POLYPOLYLINE16,
+            EMR_LINETO,
+            EMR_POLYLINETO16,
+            EMR_POLYBEZIERTO16,
+            EMR_FILLPATH,
+            EMR_STROKEPATH,
+            EMR_STROKEANDFILLPATH,
+            EMR_EXTTEXTOUTW,
+        ];
+        for t in listed {
+            assert!(record_paints(t), "record {t} must be clipped");
+        }
+        let setup = || {
+            let mut body = text_setup(TA_BASELINE);
+            body.extend_from_slice(&create_brush(2, RED));
+            body.extend_from_slice(&select(2));
+            body.extend_from_slice(&solid_pen(3, 9, [0, 0, 0]));
+            body.extend_from_slice(&select(3));
+            body
+        };
+        for (name, tail) in painting {
+            // Unclipped, each really paints -- otherwise "paints nothing
+            // under an empty clip" would prove nothing.
+            let mut open = setup();
+            open.extend_from_slice(&tail);
+            let img = decode_emf(&build(&open), &AhemFaces).unwrap_or_else(|| panic!("{name}: decodes"));
+            let painted = (40..260).any(|y| (40..260).any(|x| rgb(&img, x, y) != WHITE));
+            assert!(painted, "{name}: must paint something when unclipped");
+
+            let mut body = setup();
+            body.extend_from_slice(&intersect_clip(0, 0, 10, 10));
+            body.extend_from_slice(&intersect_clip(500, 500, 600, 600));
+            body.extend_from_slice(&tail);
+            let img = decode_emf(&build(&body), &AhemFaces).unwrap_or_else(|| panic!("{name}: decodes"));
+            for y in (40..260).step_by(3) {
+                for x in (40..260).step_by(3) {
+                    assert_eq!(rgb(&img, x, y), WHITE, "{name} painted through an empty clip at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn createpen_strokes_solid_and_null_pens_and_refuses_the_rest() {
+        // Width 0: GDI's one-pixel cosmetic pen, whatever the transform.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_pen(3, PS_SOLID, 0, RED));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&move_to(100, 150));
+        body.extend_from_slice(&line_to(300, 150));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_ne!(rgb(&img, 200, 150), WHITE, "a width-0 pen draws");
+        assert_eq!(rgb(&img, 200, 152), WHITE, "one pixel wide, not more");
+
+        // A logical width scales with the world transform: width 4 at x2
+        // is 8 pixels.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&set_world_transform(2.0));
+        body.extend_from_slice(&create_pen(3, PS_SOLID, 4, RED));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&move_to(50, 75));
+        body.extend_from_slice(&line_to(150, 75));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 200, 153), RED, "inside the 8-px stroke");
+        assert_eq!(rgb(&img, 200, 156), WHITE, "outside it");
+
+        // PS_NULL: selected, strokes nothing.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_pen(3, PS_NULL, 5, RED));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&move_to(100, 150));
+        body.extend_from_slice(&line_to(300, 150));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 200, 150), WHITE);
+
+        // Dashed, inside-frame, extra bits, a negative width: refused.
+        for (name, style, width) in [
+            ("PS_DASH", 1, 1),
+            ("PS_INSIDEFRAME", 6, 1),
+            ("PS_SOLID with end-cap bits", PS_SOLID | PS_ENDCAP_FLAT, 1),
+            ("a negative width", PS_SOLID, -2),
+        ] {
+            let mut body = canvas_1to1();
+            body.extend_from_slice(&create_pen(3, style, width, RED));
+            assert!(decode(&build(&body)).is_none(), "{name} must decline");
+        }
+    }
+
+    #[test]
+    fn a_clip_rotated_by_the_world_transform_declines() {
+        let mut body = canvas_1to1();
+        let mut p = Vec::new();
+        for v in [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0] {
+            push_f32(&mut p, v); // a 90-degree rotation
+        }
+        body.extend_from_slice(&record(EMR_SETWORLDTRANSFORM, &p));
+        body.extend_from_slice(&intersect_clip(100, 100, 200, 200));
+        assert!(decode(&build(&body)).is_none());
+    }
+
+    #[test]
+    fn no_mutation_of_a_clipped_line_stream_can_panic_the_decoder() {
+        // The ecodesign charts' own shape: CREATEPEN pens, nested
+        // SAVEDC/INTERSECTCLIPRECT/RESTOREDC brackets, MOVETOEX+LINETO
+        // gridlines, polygon bars, top-aligned text -- seeded from a stream
+        // that really decodes and really contains each record.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&create_font(1, -24, 0, 0));
+        body.extend_from_slice(&select(1));
+        body.extend_from_slice(&set_u32_record(EMR_SETBKMODE, BKMODE_TRANSPARENT));
+        body.extend_from_slice(&bare(EMR_SAVEDC));
+        body.extend_from_slice(&intersect_clip(0, 0, 693, 462));
+        body.extend_from_slice(&create_pen(2, PS_SOLID, 1, [0, 0, 0]));
+        body.extend_from_slice(&select(2));
+        for y in [100, 150, 200, 250] {
+            body.extend_from_slice(&move_to(90, y));
+            body.extend_from_slice(&line_to(600, y));
+        }
+        body.extend_from_slice(&select_clip_rect(80, 80, 620, 300));
+        body.extend_from_slice(&create_brush(3, RED));
+        body.extend_from_slice(&select(3));
+        body.extend_from_slice(&polygon16_rect(140, 120, 200, 250));
+        let mut p = Vec::new();
+        push_i32(&mut p, -1);
+        body.extend_from_slice(&record(EMR_RESTOREDC, &p));
+        body.extend_from_slice(&text_out(40, 90, "100", &[14, 14, 14], 0));
+        let base = build(&body);
+        let img = assert_seed_reaches(
+            &base,
+            &AhemFaces,
+            &[
+                EMR_CREATEPEN,
+                EMR_INTERSECTCLIPRECT,
+                EMR_EXTSELECTCLIPRGN,
+                EMR_SAVEDC,
+                EMR_RESTOREDC,
+                EMR_MOVETOEX,
+                EMR_LINETO,
+                EMR_POLYGON16,
+                EMR_EXTTEXTOUTW,
+            ],
+        );
+        assert_eq!(rgb(&img, 170, 200), RED, "the seed's clipped bar must really paint");
+        fuzz_decode(&base, &AhemFaces, 0xA076_1D64_78BD_642F, 4000);
     }
 }
