@@ -6854,28 +6854,7 @@ fn chart_value_axis_3d(
 /// are derived here. A polygon with a zero-width or zero-height bounding
 /// box paints nothing.
 fn chart_fill_poly(ctx: &mut ChartPaintCtx, pts: &[(i64, i64)], fill: Rgba8) {
-    let Some(&(fx, fy)) = pts.first() else {
-        return;
-    };
-    let (mut x0, mut y0, mut x1, mut y1) = (fx, fy, fx, fy);
-    for &(x, y) in pts {
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x);
-        y1 = y1.max(y);
-    }
-    let (w, h) = (x1 - x0, y1 - y0);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let frac = |v: i64, o: i64, s: i64| -> i32 {
-        i32::try_from(round_emu(i128::from(v - o) * 100_000, i128::from(s))).unwrap_or(0)
-    };
-    let fr: Vec<(i32, i32)> = pts
-        .iter()
-        .map(|&(x, y)| (frac(x, x0, w), frac(y, y0, h)))
-        .collect();
-    ctx.custom_polygon((x0, y0), (w, h), &fr, Some(fill), None);
+    chart_poly(ctx, pts, Some(fill), None);
 }
 
 /// One 3-D box bar: its front face `(x0, y0)..(x1, y1)` (`y0` the top)
@@ -7297,6 +7276,419 @@ fn paint_bar3d(
     }
 }
 
+// ---------------------------------------------------------------------
+// 3-D pie charts (`c:pie3DChart`). A pie has no right-angle-axes mode:
+// PowerPoint draws it in true perspective. The disk is planar, though, so
+// every point needed -- rim, apex, label anchors -- comes from one small
+// closed-form projection of the unit disk (and the same disk one pie
+// thickness lower), not from a general 3-D renderer. Measured on
+// PowerPoint's export of `poi_LIBRE_OFFICE-100610-0.pptx` slide 8, whose
+// four wedge boundaries, apex and outline this model reproduces to 1-2 px;
+// the other four `LIBRE_OFFICE` pies share its frame and layout.
+// ---------------------------------------------------------------------
+
+/// Camera distance over pie radius at `c:perspective val="30"`, per mille
+/// — 4.74.
+///
+/// Measured through the one thing perspective changes that an ellipse
+/// cannot fake: the apex. Slide 8's outline is a clean ellipse whose
+/// vertical middle is y 476.0, but its four wedge boundaries meet at
+/// y 457.4 -- 18.6 px nearer the far rim -- and the near half is 1.447x
+/// the far half. For a disk tilted 30 degrees that ratio is
+/// `(D + R cos 30) / (D - R cos 30)`, i.e. `D = 4.74 R`. An orthographic
+/// tilt puts the apex at the ellipse's middle and misplaces two of the
+/// four rim boundary points by 20.7 and 20.8 px.
+///
+/// Other `c:perspective` values scale the distance inversely (a wider
+/// field of view is a nearer camera); no corpus pie authors one, so that
+/// scaling is unmeasured. `0` is an orthographic view.
+const PIE3D_DISTANCE_PERMILLE_AT_30: i64 = 4_740;
+
+/// The pie's thickness over its radius, per mille — 0.274. Measured from
+/// slide 8's front band: 51 px deep at the front, against a 196 px
+/// vertical radius scale, under the perspective above.
+const PIE3D_HEIGHT_PERMILLE: i64 = 274;
+
+/// A 3-D pie's top face, per mille of the slice colour — 985. Slide 8's
+/// `5B9BD5` top face is `5A99D3`, `ED7D31` is `E97C30`, `FFC000` is
+/// `FBBD00`.
+const PIE3D_TOP_SHADE_PERMILLE: i64 = 985;
+
+/// The pie's side band is lit by one light from the left-front: its shade
+/// is `ambient + diffuse * max(0, cos(phi - azimuth))` of the slice colour,
+/// `phi` clockwise from 12 o'clock. Fitted to 44 samples of slide 8's grey
+/// and orange bands (0.842 at 239.5 degrees down to a flat 0.398 from 160
+/// degrees on), every one within 0.005.
+const PIE3D_BAND_AMBIENT_PERMILLE: i64 = 398;
+/// See [`PIE3D_BAND_AMBIENT_PERMILLE`].
+const PIE3D_BAND_DIFFUSE_PERMILLE: i64 = 451;
+/// See [`PIE3D_BAND_AMBIENT_PERMILLE`]; 250 degrees, in 60000ths.
+const PIE3D_LIGHT_AZIMUTH_60K: i32 = 15_000_000;
+
+/// The pie's projected outline inside its plot rectangle, EMU: 13 px
+/// either side, 3.4 px above, 4.5 px below — slide 8's grey plot area is
+/// x 75..535, y 371..633 and the pie's own edges run x 88.0..522.0,
+/// y 374.4..628.5.
+const PIE3D_INSET_X_EMU: i64 = 123_825;
+/// See [`PIE3D_INSET_X_EMU`].
+const PIE3D_INSET_T_EMU: i64 = 32_385;
+/// See [`PIE3D_INSET_X_EMU`].
+const PIE3D_INSET_B_EMU: i64 = 42_863;
+
+/// Where a 3-D pie's value labels sit, as a fraction of the radius along
+/// each slice's middle, per mille — 850. Slide 8's four labels
+/// (`dLblPos val="bestFit"`) sit at 0.77-0.90 of the radius.
+const PIE3D_LABEL_RADIUS_PERMILLE: i64 = 850;
+
+/// A 3-D pie's automatic plot rectangle, as ten-thousandths of its chart
+/// frame: 8.84% either side, 19.07% above under a title and 16.26% below
+/// over a bottom legend.
+///
+/// Measured on the one 3-D pie layout in the corpus -- all five
+/// `LIBRE_OFFICE` pies share it -- whose grey plot area sits at x 75..535,
+/// y 371..633 in a frame x 25.6..584.5, y 293.8..698.9. It is much
+/// narrower than the 2-D pie's box ([`chart_plot_rect`]'s 4% insets), which
+/// would paint that grey area 54 px wider and 30 px taller. The bands with
+/// no title (4%) or no bottom legend (4%), and the 18% side band for a
+/// side legend, are [`chart_plot_rect`]'s own, not measurements.
+const PIE3D_PLOT_INSET_X_10K: i64 = 884;
+/// See [`PIE3D_PLOT_INSET_X_10K`].
+const PIE3D_PLOT_TITLE_TOP_10K: i64 = 1_907;
+/// See [`PIE3D_PLOT_INSET_X_10K`].
+const PIE3D_PLOT_LEGEND_BOTTOM_10K: i64 = 1_626;
+
+/// [`PIE3D_PLOT_INSET_X_10K`]'s rectangle.
+fn pie3d_plot_rect(
+    frame: (i64, i64, i64, i64),
+    title: bool,
+    legend: Option<LegendPos>,
+) -> (i64, i64, i64, i64) {
+    let (fx0, fy0, fx1, fy1) = frame;
+    let (fw, fh) = (fx1 - fx0, fy1 - fy0);
+    let (mut l, mut r) = (PIE3D_PLOT_INSET_X_10K, PIE3D_PLOT_INSET_X_10K);
+    let mut t = if title { PIE3D_PLOT_TITLE_TOP_10K } else { 400 };
+    let mut b = 400;
+    match legend {
+        Some(LegendPos::Bottom) => b = PIE3D_PLOT_LEGEND_BOTTOM_10K,
+        Some(LegendPos::Top) => t += 1_000,
+        Some(LegendPos::Right | LegendPos::TopRight) => r += 1_800,
+        Some(LegendPos::Left) => l += 1_800,
+        None => {}
+    }
+    (
+        fx0 + fw * l / 10_000,
+        fy0 + fh * t / 10_000,
+        fx1 - fw * r / 10_000,
+        fy1 - fh * b / 10_000,
+    )
+}
+
+/// A 3-D pie slice's colour: the file's own `c:dPt` fill for that point
+/// ([`crate::chart::Chart3D::point_colors`]), else the accent cycle the 2-D
+/// pie uses.
+fn pie3d_slice_color(
+    three_d: &crate::chart::Chart3D,
+    i: usize,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Rgba8 {
+    let direct = three_d
+        .point_colors
+        .iter()
+        .find(|(idx, _)| *idx == i)
+        .map(|(_, c)| c);
+    resolve_chart_color(direct, i, clr_map, scheme)
+}
+
+/// The perspective map from the pie's unit disk to the slide, fitted to a
+/// plot rectangle — see this section's header and
+/// [`PIE3D_DISTANCE_PERMILLE_AT_30`].
+///
+/// A disk point at angle `phi` (clockwise from 12 o'clock, 12 o'clock
+/// being the FAR rim), radius `r` and height `y` (0 the top face,
+/// `-h` the bottom) lies `v = r cos phi` back and `u = r sin phi` right of
+/// the apex. Tilted by the elevation `t` and seen from `D` away it lands at
+///
+/// ```text
+///   q = 1 + (v cos t - y sin t) / D
+///   X = ax + Sx u / q,    Y = ay - Sy (v sin t + y cos t) / q
+/// ```
+///
+/// with `Sx`, `Sy` the horizontal and vertical scales. PowerPoint fills the
+/// plot rectangle in each direction on its own (slide 8: `Sx` 213.4 px,
+/// `Sy` 196.3 px), so both are solved from the rectangle: the rim's widest
+/// points are at `cos phi = -R cos t / D`, `1 / sqrt(1 - k^2)` of `Sx` out,
+/// and the height runs from the top face's far rim to the bottom face's
+/// near rim.
+struct Pie3DProj {
+    ax: i64,
+    ay: i64,
+    sx: i64,
+    sy: i64,
+    sin_t: i64,
+    cos_t: i64,
+    /// `R / D`, Q16.
+    inv_d: i64,
+}
+
+impl Pie3DProj {
+    fn fit(
+        rect: (i64, i64, i64, i64),
+        tilt_deg: i32,
+        perspective: i64,
+    ) -> Option<Pie3DProj> {
+        let fx = i128::from(FX_ONE);
+        let (sin_t, cos_t) = sincos_60kdeg(tilt_deg * 60_000);
+        let inv_d = if perspective <= 0 {
+            0
+        } else {
+            round_emu(
+                fx * 1000 * i128::from(perspective),
+                i128::from(PIE3D_DISTANCE_PERMILLE_AT_30) * 30,
+            )
+        };
+        let (x0, y0, x1, y1) = rect;
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0 || h <= 0 || sin_t <= 0 {
+            return None;
+        }
+        // k = R cos t / D, Q16; the widest rim point sits 1/sqrt(1-k^2) out.
+        let k = round_emu(i128::from(cos_t) * i128::from(inv_d), fx);
+        let widen = i64::try_from((fx * fx - i128::from(k) * i128::from(k)).max(1).isqrt()).ok()?;
+        let sx = round_emu(i128::from(w / 2) * i128::from(widen), fx);
+        let hh = i128::from(PIE3D_HEIGHT_PERMILLE) * fx / 1000;
+        let (st, ct) = (i128::from(sin_t), i128::from(cos_t));
+        // Far rim of the top face above the apex (v = 1, y = 0), and near
+        // rim of the bottom face below it (v = -1, y = -h), per unit of
+        // `Sy`, Q16.
+        let q_far = fx + i128::from(k);
+        let far = round_emu(st * fx, q_far.max(1));
+        let q_near = fx + (hh * st / fx - ct) * i128::from(inv_d) / fx;
+        let near = round_emu((st + hh * ct / fx) * fx, q_near.max(1));
+        let span = far + near;
+        if span <= 0 {
+            return None;
+        }
+        let sy = round_emu(i128::from(h) * fx, i128::from(span));
+        Some(Pie3DProj {
+            ax: x0 + w / 2,
+            ay: y0 + round_emu(i128::from(sy) * i128::from(far), fx),
+            sx,
+            sy,
+            sin_t,
+            cos_t,
+            inv_d,
+        })
+    }
+
+    /// `k = R cos t / D`, Q16 — the cosine at which the rim is widest.
+    fn k(&self) -> i64 {
+        round_emu(i128::from(self.cos_t) * i128::from(self.inv_d), i128::from(FX_ONE))
+    }
+
+    /// The slide point of disk angle `angle_60k`, radius `r_pm` per mille,
+    /// height `y_pm` per mille of the radius (0 top, negative below).
+    fn at(&self, angle_60k: i32, r_pm: i64, y_pm: i64) -> (i64, i64) {
+        let fx = i128::from(FX_ONE);
+        let (s, c) = sincos_60kdeg(angle_60k);
+        let u = i128::from(s) * i128::from(r_pm) / 1000;
+        let v = i128::from(c) * i128::from(r_pm) / 1000;
+        let y = fx * i128::from(y_pm) / 1000;
+        let depth = (v * i128::from(self.cos_t) - y * i128::from(self.sin_t)) / fx;
+        let q = (fx + depth * i128::from(self.inv_d) / fx).max(1);
+        let rise = (v * i128::from(self.sin_t) + y * i128::from(self.cos_t)) / fx;
+        (
+            self.ax + round_emu(i128::from(self.sx) * u, q),
+            self.ay - round_emu(i128::from(self.sy) * rise, q),
+        )
+    }
+}
+
+/// `c:pie3DChart` — see this section's header for the projection.
+///
+/// Painted back to front: each slice's visible stretch of side band (the
+/// near rim, between the two silhouette angles where the rim is widest),
+/// in 2-degree strips shaded by [`PIE3D_BAND_AMBIENT_PERMILLE`]'s light and
+/// outlined per slice; then every slice's top face; then the value labels.
+/// Slices start at 12 o'clock plus `c:view3D/c:rotY` and run clockwise,
+/// as the 2-D pie's do. Every outline is the one-pixel white line
+/// PowerPoint draws there -- `LIBRE_OFFICE`'s pies author a white
+/// `c:dPt/c:spPr/a:ln`, and those lines are 1 px in the export.
+///
+/// Not modelled: exploded slices, `c:firstSliceAng`, the flat cut faces
+/// of a slice (hidden unless a slice is exploded), and `bestFit` label
+/// placement beyond a fixed radius.
+#[allow(clippy::too_many_lines)]
+fn paint_pie3d(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    three_d: &crate::chart::Chart3D,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let Some(first) = chart.series.first() else {
+        return;
+    };
+    let n = first.values.len();
+    let total: i64 = first.values.iter().take(n).map(|&v| v.max(0)).sum();
+    if n == 0 || total <= 0 {
+        return;
+    }
+    let tilt = three_d.rot_x_deg.unwrap_or(CHART_3D_DEFAULT_ROT_X_DEG).clamp(1, 90);
+    let rect = (
+        plot.0 + PIE3D_INSET_X_EMU,
+        plot.1 + PIE3D_INSET_T_EMU,
+        plot.2 - PIE3D_INSET_X_EMU,
+        plot.3 - PIE3D_INSET_B_EMU,
+    );
+    let Some(proj) = Pie3DProj::fit(rect, tilt, three_d.perspective) else {
+        return;
+    };
+    let full = i64::from(CHART_FULL_CIRCLE_60K);
+    let start = i64::from(three_d.rot_y_deg.unwrap_or(0)) * 60_000;
+    // Slice i spans [a0, a1) in 60000ths of a degree, unwrapped.
+    let mut slices: Vec<(i64, i64, Rgba8)> = Vec::with_capacity(n);
+    let mut acc = 0i64;
+    for i in 0..n {
+        let v = first.values[i].max(0);
+        let a0 = start + round_emu(i128::from(acc) * i128::from(full), i128::from(total));
+        acc += v;
+        let a1 = start + round_emu(i128::from(acc) * i128::from(full), i128::from(total));
+        slices.push((a0, a1, pie3d_slice_color(three_d, i, clr_map, scheme)));
+    }
+    let white = Rgba8 {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    let h_pm = -PIE3D_HEIGHT_PERMILLE;
+    let angle = |a: i64| -> i32 { i32::try_from(a.rem_euclid(full)).unwrap_or(0) };
+
+    // The near rim's visible stretch: from the first angle past 3 o'clock
+    // whose cosine reaches -k, to its mirror.
+    let k = proj.k();
+    let mut sil = 5_400_000i64;
+    while sil < 10_800_000 && i64::from(sincos_60kdeg(angle(sil)).1) > -k {
+        sil += 15_000;
+    }
+    let visible = [(sil, full - sil), (sil + full, 2 * full - sil)];
+
+    const STRIP_60K: i64 = 120_000;
+    const ARC_STEP_60K: i64 = 180_000;
+    for &(a0, a1, color) in &slices {
+        for &(v0, v1) in &visible {
+            let (b0, b1) = (a0.max(v0), a1.min(v1));
+            if b1 <= b0 {
+                continue;
+            }
+            let mut s0 = b0;
+            while s0 < b1 {
+                let s1 = (s0 + STRIP_60K).min(b1);
+                // Each strip reaches half a degree into the next, which
+                // paints over it: abutting strips would leave a seam.
+                let s1x = if s1 < b1 { (s1 + 30_000).min(b1) } else { s1 };
+                let mid = angle((s0 + s1) / 2);
+                let (_, cos_l) = sincos_60kdeg(mid - PIE3D_LIGHT_AZIMUTH_60K);
+                let lit = PIE3D_BAND_AMBIENT_PERMILLE
+                    + round_emu(
+                        i128::from(PIE3D_BAND_DIFFUSE_PERMILLE) * i128::from(cos_l.max(0)),
+                        i128::from(FX_ONE),
+                    );
+                chart_fill_poly(
+                    ctx,
+                    &[
+                        proj.at(angle(s0), 1000, 0),
+                        proj.at(angle(s1x), 1000, 0),
+                        proj.at(angle(s1x), 1000, h_pm),
+                        proj.at(angle(s0), 1000, h_pm),
+                    ],
+                    chart_3d_shade(color, lit),
+                );
+                s0 = s1;
+            }
+            // The slice's band outline.
+            let steps = ((b1 - b0) / ARC_STEP_60K + 1).clamp(1, 60);
+            let mut pts: Vec<(i64, i64)> = (0..=steps)
+                .map(|j| proj.at(angle(b0 + (b1 - b0) * j / steps), 1000, 0))
+                .collect();
+            pts.extend((0..=steps).rev().map(|j| proj.at(angle(b0 + (b1 - b0) * j / steps), 1000, h_pm)));
+            chart_stroke_poly(ctx, &pts, white);
+        }
+    }
+
+    // Top faces.
+    for &(a0, a1, color) in &slices {
+        if a1 <= a0 {
+            continue;
+        }
+        let steps = ((a1 - a0) / ARC_STEP_60K + 1).clamp(1, 120);
+        let mut pts = Vec::with_capacity(usize::try_from(steps).unwrap_or(1) + 2);
+        pts.push(proj.at(0, 0, 0));
+        pts.extend((0..=steps).map(|j| proj.at(angle(a0 + (a1 - a0) * j / steps), 1000, 0)));
+        chart_poly(
+            ctx,
+            &pts,
+            Some(chart_3d_shade(color, PIE3D_TOP_SHADE_PERMILLE)),
+            Some(white),
+        );
+    }
+
+    if let Some(style) = &three_d.data_labels {
+        let sz = style.sz_centipt.unwrap_or(ctx.label_sz);
+        let bold = style.bold.unwrap_or(false);
+        let lcolor = style
+            .color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(Rgba8::BLACK);
+        for (i, &(a0, a1, _)) in slices.iter().enumerate() {
+            let v = first.values[i];
+            let text = if three_d.data_labels_integer {
+                format_value_micros(round_half_away_to_unit(v))
+            } else {
+                format_value_micros(v)
+            };
+            let (lx, ly) = proj.at(angle((a0 + a1) / 2), PIE3D_LABEL_RADIUS_PERMILLE, 0);
+            let tw = chart_text_width_emu(&text, sz);
+            ctx.text_styled(lx - tw / 2, ly - chart_text_half_h_emu(sz), &text, sz, lcolor, bold);
+        }
+    }
+}
+
+/// [`chart_fill_poly`] with an optional fill and an optional one-pixel
+/// outline.
+fn chart_poly(ctx: &mut ChartPaintCtx, pts: &[(i64, i64)], fill: Option<Rgba8>, stroke: Option<Rgba8>) {
+    let Some(&(fx, fy)) = pts.first() else {
+        return;
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (fx, fy, fx, fy);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let frac = |v: i64, o: i64, s: i64| -> i32 {
+        i32::try_from(round_emu(i128::from(v - o) * 100_000, i128::from(s))).unwrap_or(0)
+    };
+    let fr: Vec<(i32, i32)> = pts
+        .iter()
+        .map(|&(x, y)| (frac(x, x0, w), frac(y, y0, h)))
+        .collect();
+    ctx.custom_polygon((x0, y0), (w, h), &fr, fill, stroke);
+}
+
+/// [`chart_poly`], outline only.
+fn chart_stroke_poly(ctx: &mut ChartPaintCtx, pts: &[(i64, i64)], stroke: Rgba8) {
+    chart_poly(ctx, pts, None, Some(stroke));
+}
+
 /// A [`VALUE_MICROS_SCALE`] value rounded half-away-from-zero to a whole
 /// number — how a whole-number format (`0`, `#,##0`) labels it: aascu
 /// slide 5's `79.626390103711074` under `#,##0` is labelled `80`.
@@ -7459,7 +7851,10 @@ fn chart_paint_additions(
                 .enumerate()
                 .map(|(i, name)| LegendItem {
                     label: name.clone(),
-                    color: resolve_chart_color(None, i, clr_map, scheme),
+                    color: match &chart.three_d {
+                        Some(t) => pie3d_slice_color(t, i, clr_map, scheme),
+                        None => resolve_chart_color(None, i, clr_map, scheme),
+                    },
                     marker: None,
                 })
                 .collect(),
@@ -7556,7 +7951,11 @@ fn chart_paint_additions(
         // `title_style`) instead of the flat 12pt/14pt/black this used
         // to hardcode. The fallbacks below are only reached by a file
         // that authors no `c:txPr` anywhere.
-        let label_sz = chart.label_style.sz_centipt.unwrap_or(CHART_TEXT_SZ_CENTIPT);
+        let label_sz = chart.label_style.sz_centipt.unwrap_or(if chart.three_d.is_some() {
+            CHART_3D_TEXT_SZ_CENTIPT
+        } else {
+            CHART_TEXT_SZ_CENTIPT
+        });
         let label_color = chart
             .label_style
             .color
@@ -7704,6 +8103,9 @@ fn chart_paint_additions(
                 let py0 = fy0 + scale(fh, y);
                 (px0, py0, px0 + scale(fw, w), py0 + scale(fh, h))
             }
+            None if chart.three_d.is_some() && matches!(chart.kind, ChartKind::Pie) => {
+                pie3d_plot_rect(frame, title_text.is_some(), legend_pos)
+            }
             None => chart_plot_rect(
                 frame,
                 has_axis,
@@ -7797,7 +8199,13 @@ fn chart_paint_additions(
             }
             ChartKind::Line => paint_line(&mut ctx, chart, plot, clr_map, scheme),
             ChartKind::Scatter => paint_scatter(&mut ctx, chart, plot, clr_map, scheme),
-            ChartKind::Pie => paint_pie(&mut ctx, chart, plot, clr_map, scheme),
+            ChartKind::Pie => {
+                if let Some(three_d) = &chart.three_d {
+                    paint_pie3d(&mut ctx, chart, three_d, plot, clr_map, scheme);
+                } else {
+                    paint_pie(&mut ctx, chart, plot, clr_map, scheme);
+                }
+            }
             ChartKind::Radar => paint_radar(&mut ctx, chart, plot, clr_map, scheme),
         }
         // Combo overlays go on top of the primary's own geometry, which
@@ -14731,6 +15139,62 @@ mod chart_bar_geometry_tests {
             chart_value_axis_3d([6 * m].into_iter(), 7, None, Some(10 * m)).1,
             10 * m
         );
+    }
+
+    /// The 3-D pie projection, fitted to `poi_LIBRE_OFFICE-100610-0.pptx`
+    /// slide 8's own plot rectangle, puts the pie where PowerPoint's
+    /// export does: edges x 88.0..522.0 and y 374.4 (far rim) / 577.5
+    /// (near rim of the top face), apex at y 457.4, and the
+    /// blue/orange boundary (4 of 19 round from 12 o'clock) meeting the
+    /// rim at (502.5, 434). Pixel units, EMU inside; 1 px tolerance.
+    #[test]
+    fn pie3d_projection_matches_powerpoint_slide_8() {
+        const PX: i64 = 9_525;
+        let plot = (75 * PX, 371 * PX, 535 * PX, 633 * PX);
+        let rect = (
+            plot.0 + PIE3D_INSET_X_EMU,
+            plot.1 + PIE3D_INSET_T_EMU,
+            plot.2 - PIE3D_INSET_X_EMU,
+            plot.3 - PIE3D_INSET_B_EMU,
+        );
+        let proj = Pie3DProj::fit(rect, 30, 30).expect("fits");
+        let px = |(x, y): (i64, i64)| (x as f64 / PX as f64, y as f64 / PX as f64);
+        let near = |got: (f64, f64), want: (f64, f64), what: &str| {
+            assert!(
+                (got.0 - want.0).abs() <= 1.0 && (got.1 - want.1).abs() <= 1.0,
+                "{what}: got ({:.1}, {:.1}), PowerPoint ({:.1}, {:.1})",
+                got.0,
+                got.1,
+                want.0,
+                want.1
+            );
+        };
+        near(px(proj.at(0, 0, 0)), (305.0, 457.4), "apex");
+        near(px(proj.at(0, 1000, 0)), (305.0, 374.4), "far rim");
+        near(px(proj.at(10_800_000, 1000, 0)), (305.0, 577.5), "near rim");
+        near(px(proj.at(10_800_000, 1000, -PIE3D_HEIGHT_PERMILLE)), (305.0, 628.5), "band bottom");
+        let boundary = i32::try_from(21_600_000i64 * 4 / 19).expect("fits");
+        near(px(proj.at(boundary, 1000, 0)), (502.5, 434.0), "blue/orange boundary");
+        // An orthographic tilt of the same outline would put the apex at
+        // the ellipse's middle, y 476 -- 18.6 px low.
+        assert!(px(proj.at(0, 0, 0)).1 < 460.0);
+    }
+
+    /// The band's lighting, against slide 8's own grey and orange bands.
+    #[test]
+    fn pie3d_band_shade_matches_powerpoint() {
+        let shade = |deg: i32| -> i64 {
+            let (_, c) = sincos_60kdeg(deg * 60_000 - PIE3D_LIGHT_AZIMUTH_60K);
+            PIE3D_BAND_AMBIENT_PERMILLE
+                + round_emu(
+                    i128::from(PIE3D_BAND_DIFFUSE_PERMILLE) * i128::from(c.max(0)),
+                    i128::from(FX_ONE),
+                )
+        };
+        // (angle, measured shade per mille)
+        for (deg, want) in [(240, 842), (209, 739), (187, 608), (174, 505), (150, 398)] {
+            assert!((shade(deg) - want).abs() <= 8, "{deg} deg: {} vs {want}", shade(deg));
+        }
     }
 
     /// A face shade is a per-channel multiply: PowerPoint's own

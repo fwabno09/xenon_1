@@ -54,7 +54,11 @@
 //!    combo chart; this slice reads only the first, a disclosed
 //!    narrowing — the remaining plotted type(s) resolve geometry nowhere
 //!    and paint nothing, the same honest "not fabricated" degrade every
-//!    other scope limit in this crate already has).
+//!    other scope limit in this crate already has). `c:bar3DChart` and
+//!    `c:pie3DChart` are recognized too, as their 2-D sibling's kind plus
+//!    a [`Chart3D`] record ([`RawChart::three_d`]); every other plot type
+//!    (`c:area3DChart`, `c:doughnutChart`, …) still paints nothing, and
+//!    `XENON_CHART_TRACE` names it.
 //! 2. each series (`c:ser`): its own name (`c:tx`), directly-authored
 //!    color (`c:spPr/a:solidFill/a:schemeClr` or `a:srgbClr` — gradient/
 //!    picture/pattern fills are not read, same disclosed narrowing
@@ -89,7 +93,10 @@
 //! series' own single resolved color), and stacked/percent-stacked
 //! bar grouping (`c:grouping` is read nowhere; every bar chart paints as
 //! `clustered`, the ECMA default and the only grouping any driving
-//! fixture authors).
+//! fixture authors). The one exception is the 3-D record ([`Chart3D`]):
+//! it reads the value labels' `c:dLbls/c:showVal` and a pie's `c:dPt`
+//! fills, for the 3-D painters alone -- every 2-D chart still ignores
+//! both.
 //!
 //! Every scan here shares the same real limitation every other raw-XML
 //! reader in this crate already discloses: `c:pt/c:v`'s own text content
@@ -443,6 +450,16 @@ pub struct Chart3D {
     /// authored, else the first series' `c:val` cache `c:formatCode`. Any
     /// other format (above all `General`) prints the value as cached.
     pub data_labels_integer: bool,
+    /// `c:view3D/c:perspective@val` (`ST_Perspective`, 0..=240, default
+    /// 30). Only a pie reads it: right-angle axes have no perspective.
+    pub perspective: i64,
+    /// The first series' `c:dPt` fills, `(point index, colour)` — a
+    /// varied-colour pie's per-slice colours. PowerPoint uses them over
+    /// the theme's accent cycle: `poi_LIBRE_OFFICE-100610-0.pptx`'s pies
+    /// author `5B9BD5`/`ED7D31`/`A5A5A5`/`FFC000` per point in a deck whose
+    /// theme accents are `4F81BD`/`C0504D`/`9BBB59`/`8064A2`, and its export
+    /// shows the per-point ones.
+    pub point_colors: Vec<(usize, FillColorRef)>,
 }
 
 /// One 3-D chart wall or floor: `c:spPr`'s solid fill and its outline.
@@ -1042,7 +1059,29 @@ fn chart_3d_of(tree: &RawTree, chart: usize, plot_area: usize, type_node: usize)
         category_ticks_none,
         data_labels: data_labels_of(tree, type_node),
         data_labels_integer: data_labels_integer_of(tree, type_node),
+        perspective: view_int(b"perspective").unwrap_or(30).clamp(0, 240),
+        point_colors: point_colors_of(tree, type_node),
     }
+}
+
+/// [`Chart3D::point_colors`]' reader: the first series' `c:dPt` entries
+/// with both a `c:idx` and a `c:spPr/a:solidFill`.
+fn point_colors_of(tree: &RawTree, type_node: usize) -> Vec<(usize, FillColorRef)> {
+    let Some(ser) = direct_children_by_local(tree, type_node, b"ser").into_iter().next() else {
+        return Vec::new();
+    };
+    direct_children_by_local(tree, ser, b"dPt")
+        .into_iter()
+        .filter_map(|d| {
+            let idx = direct_child_by_local(tree, d, b"idx")
+                .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                .and_then(|v| v.trim().parse::<usize>().ok())?;
+            let color = direct_child_by_local(tree, d, b"spPr")
+                .and_then(|sp| direct_child_by_local(tree, sp, b"solidFill"))
+                .and_then(|sf| scheme_or_srgb_color_in(tree, sf))?;
+            Some((idx, color))
+        })
+        .collect()
 }
 
 /// [`Chart3D::data_labels_integer`]'s reader.
@@ -1256,12 +1295,14 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, bool) {
 /// doc comment item 1) plus that element's own node index (so the caller
 /// can walk its `c:ser` children next).
 ///
-/// `c:bar3DChart` is recognized here, as a primary type, and deliberately
-/// **not** in [`other_chart_type_nodes`]: a 3-D element riding along as a
-/// combo overlay on a 2-D chart would start painting over that 2-D chart,
-/// and no file in this corpus authors one. It lifts to the same
-/// [`ChartKind::BarCol`] its 2-D sibling does, with [`RawChart::three_d`]
-/// carrying what is different.
+/// `c:bar3DChart` and `c:pie3DChart` are recognized here, as primary
+/// types, and deliberately **not** in [`other_chart_type_nodes`]: a 3-D
+/// element riding along as a combo overlay on a 2-D chart would start
+/// painting over that 2-D chart,
+/// and no file in this corpus authors one. Each lifts to the same
+/// [`ChartKind`] its 2-D sibling does ([`ChartKind::BarCol`],
+/// [`ChartKind::Pie`]), with [`RawChart::three_d`] carrying what is
+/// different.
 fn find_chart_type_node(tree: &RawTree, plot_area: usize) -> Option<(ChartKind, usize)> {
     let RawKind::Element { children, .. } = &tree.node(plot_area).kind else {
         return None;
@@ -1279,7 +1320,7 @@ fn find_chart_type_node(tree: &RawTree, plot_area: usize) -> Option<(ChartKind, 
                 ChartKind::BarCol { horizontal }
             }
             b"lineChart" => ChartKind::Line,
-            b"pieChart" => ChartKind::Pie,
+            b"pieChart" | b"pie3DChart" => ChartKind::Pie,
             b"scatterChart" => ChartKind::Scatter,
             b"radarChart" => ChartKind::Radar,
             _ => continue,
@@ -2674,5 +2715,37 @@ mod tests {
         let chart = parse_chart_space(&tree).expect("parses");
         assert_eq!(chart.three_d, None);
         assert!(chart.overlays.is_empty());
+    }
+
+    /// `poi_LIBRE_OFFICE-100610-0.pptx`'s `chart17.xml` shape: a
+    /// `c:pie3DChart` with per-point `c:dPt` colours and a perspective.
+    #[test]
+    fn parse_pie3d_lifts_to_pie_with_point_colours_and_perspective() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:view3D><c:rotX val="30"/><c:rotY val="0"/><c:rAngAx val="0"/><c:perspective val="30"/></c:view3D><c:plotArea><c:pie3DChart><c:varyColors val="1"/><c:ser><c:idx val="0"/><c:order val="0"/><c:spPr><a:solidFill><a:srgbClr val="5b9bd5"/></a:solidFill></c:spPr><c:dPt><c:idx val="0"/><c:spPr><a:solidFill><a:srgbClr val="5b9bd5"/></a:solidFill></c:spPr></c:dPt><c:dPt><c:idx val="1"/><c:spPr><a:solidFill><a:srgbClr val="ed7d31"/></a:solidFill></c:spPr></c:dPt><c:dLbls><c:showVal val="1"/></c:dLbls><c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Branco</c:v></c:pt><c:pt idx="1"><c:v>Prata</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>4</c:v></c:pt><c:pt idx="1"><c:v>6</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:pie3DChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("a pie3DChart is a recognized plot type");
+        assert_eq!(chart.kind, ChartKind::Pie);
+        let t = chart.three_d.expect("3-D record present");
+        assert_eq!((t.rot_x_deg, t.rot_y_deg), (Some(30), Some(0)));
+        assert_eq!(t.right_angle_axes, Some(false));
+        assert_eq!(t.perspective, 30);
+        assert_eq!(t.gap_depth_pct, 0, "gap depth is a bar-only setting");
+        assert_eq!(
+            t.point_colors,
+            vec![
+                (0, FillColorRef::Srgb(parse_hex_rgb("5b9bd5").expect("hex"))),
+                (1, FillColorRef::Srgb(parse_hex_rgb("ed7d31").expect("hex"))),
+            ]
+        );
+        assert!(t.data_labels.is_some());
+    }
+
+    /// A plot type this module does not paint still resolves `None` -- the
+    /// frame paints nothing, as before -- and never panics.
+    #[test]
+    fn an_unrecognized_3d_plot_type_still_resolves_none() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:area3DChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:area3DChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        assert!(parse_chart_space(&tree).is_none());
     }
 }

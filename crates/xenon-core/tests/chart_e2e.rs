@@ -260,3 +260,29 @@ fn real_bar3d_horizontal_chart_paints_its_bars() {
     assert!(front > 15_000, "blue front face: {front} px");
     assert!(side > 700, "blue side face: {side} px");
 }
+
+/// `poi_LIBRE_OFFICE-100610-0.pptx` slide 8's `c:pie3DChart`, in the
+/// left-hand chart frame: the four slices in their own `c:dPt` colours
+/// (not the deck theme's accents), and the orange slice's side band in
+/// the darkest shade the band's lighting reaches (`5E3212`, 0.40 of the
+/// slice colour).
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (3-D pie geometry on a real fixture)
+#[test]
+fn real_pie3d_chart_paints_its_slices_and_shaded_band() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_LIBRE_OFFICE-100610-0.pptx") else {
+        return;
+    };
+    let (width, _h, pixels) = render_slide_n(&bytes, 8);
+    // The left-hand chart frame: x 26..584, y 294..698.
+    let frame = (26, 294, 584, 698);
+    let blue = colour_count(width, &pixels, frame, (0x5A, 0x99, 0xD3), 4);
+    let orange = colour_count(width, &pixels, frame, (0xE9, 0x7B, 0x30), 4);
+    let band = colour_count(width, &pixels, frame, (0x5E, 0x32, 0x12), 4);
+    let grey_plot = colour_count(width, &pixels, frame, (0xD9, 0xD9, 0xD9), 1);
+    // PowerPoint's own export: 10,342 blue, 25,860 orange, 5,872 dark band
+    // and 29,601 plot-area grey pixels.
+    assert!(blue > 8_000, "blue slice: {blue} px");
+    assert!(orange > 18_000, "orange slice: {orange} px");
+    assert!(band > 3_000, "orange band, darkest shade: {band} px");
+    assert!(grey_plot > 20_000, "plot area fill: {grey_plot} px");
+}
