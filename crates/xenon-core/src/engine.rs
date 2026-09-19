@@ -132,15 +132,19 @@ use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
 use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
     add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
-    delete_paragraph_and_reserialize_recording, delete_run_and_reserialize_recording,
-    delete_shape_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
+    add_title_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
+    delete_run_and_reserialize_recording, delete_shape_and_reserialize_recording,
+    duplicate_shape_and_reserialize_recording, group_shapes_and_reserialize_recording,
     insert_paragraph_and_reserialize_recording, insert_run_and_reserialize_recording,
     reorder_shape_z_order_and_reserialize_recording,
     set_paragraph_alignment_and_reserialize_recording,
-    set_run_hyperlink_and_reserialize_recording, set_run_style_and_reserialize_recording,
-    set_run_text_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
-    set_shape_line_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
-    NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit, ZOrderMove,
+    set_paragraph_bullet_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
+    set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
+    set_shape_fill_and_reserialize_recording, set_shape_line_and_reserialize_recording,
+    set_shape_shadow_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
+    set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
+    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
+    ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::tree::AlignKind;
 use xenon_model::lift::lift_part;
@@ -738,9 +742,40 @@ fn find_shape_by_hex(nodes: &[ShapeNode], hex: &str) -> Option<ObjectId> {
 /// than a `"target":null` placeholder: it addresses the session, not an
 /// object, and a null would invite a consumer to treat "no target" and
 /// "target unknown" as the same thing.
+/// What `apply_transaction`'s pre-pass resolved one op's target to.
+///
+/// **An enum rather than parallel vectors**, which is what this used to be
+/// (`Vec<Option<(String, ObjectId)>>`) until `group_shapes` arrived with a
+/// LIST of targets. A second parallel vector for multi-target ops would
+/// have left `apply_one_op` free to read the wrong one for an op, with
+/// nothing but convention stopping it; one enum per op makes the shape of
+/// the resolution part of the type.
+enum Resolved {
+    /// No shape target: session-level, slide-addressed, or targetless ops.
+    Nothing,
+    /// One shape, on one part.
+    Shape(String, ObjectId),
+    /// Several shapes, all on the SAME part — the pre-pass refuses the op
+    /// otherwise, so holding one part name here is a checked fact, not an
+    /// assumption.
+    Shapes(String, Vec<ObjectId>),
+}
+
+/// What one applied op created, if anything, for the result's `created`
+/// field.
+///
+/// `Slide` carries the new slide's presentation index as well as its id,
+/// because every op that addresses a slide does so by index: handing back
+/// only the id would leave a caller to look the index up before it could
+/// put anything on the slide it just made.
+enum Created {
+    Shape(ObjectId),
+    Slide { id: ObjectId, index: u32 },
+}
+
 fn transaction_result_json(
     ops: &[TxnOp],
-    created: &[Option<ObjectId>],
+    created: &[Option<Created>],
     dirty_parts: Vec<String>,
 ) -> String {
     let applied: Vec<String> = ops
@@ -753,18 +788,39 @@ fn transaction_result_json(
             // sends `add_shape`, so it never sees a field it does not know
             // -- which is what makes the growth additive in practice and
             // not merely in intent (`crate::transaction::OP_SET_VERSION`).
-            let created = created
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|id| format!(",\"created\":{}", json_string(&id.to_hex())))
+            let created = match created.get(index).and_then(Option::as_ref) {
+                None => String::new(),
+                Some(Created::Shape(id)) => {
+                    format!(",\"created\":{}", json_string(&id.to_hex()))
+                }
+                // `slide` appears only on an `add_slide` entry -- an op no
+                // earlier caller sends -- so, like `created` itself, it is
+                // an addition no existing consumer can trip over.
+                Some(Created::Slide { id, index }) => format!(
+                    ",\"created\":{},\"slide\":{index}",
+                    json_string(&id.to_hex())
+                ),
+            };
+            // `group_shapes` is the one op whose targets are a list; echo
+            // them as the caller sent them, under a plural name, rather
+            // than inventing a single `target` that names only one member.
+            let targets = op
+                .shape_hexes()
+                .map(|list| {
+                    let items: Vec<String> = list.iter().map(|t| json_string(t)).collect();
+                    format!(",\"targets\":[{}]", items.join(","))
+                })
                 .unwrap_or_default();
             match op.target() {
                 Some(target) => format!(
-                    "{{\"op\":{},\"target\":{}{created}}}",
+                    "{{\"op\":{},\"target\":{}{targets}{created}}}",
                     json_string(op.name()),
                     json_string(target)
                 ),
-                None => format!("{{\"op\":{}{created}}}", json_string(op.name())),
+                None => format!(
+                    "{{\"op\":{}{targets}{created}}}",
+                    json_string(op.name())
+                ),
             }
         })
         .collect();
@@ -2805,6 +2861,140 @@ impl Engine {
         self.adopt_mutation("set_run_hyperlink", bytes, unit)
     }
 
+    /// `set_paragraph_bullet`: give one paragraph a glyph bullet, an
+    /// auto-numbered one, or an explicit "no bullet".
+    ///
+    /// [`ParagraphBulletEdit::None`] writes `<a:buNone/>` — an explicit
+    /// override of an inherited bullet — rather than removing the
+    /// bullet-choice slot. There is no op for returning a paragraph to
+    /// inheriting its bullet, because no write primitive offers one.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph ordinal past the end, `E_MUTATION_REJECTED` for an
+    /// auto-number scheme outside ECMA's `ST_TextAutonumberScheme`.
+    pub fn set_paragraph_bullet(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        bullet: ParagraphBulletEdit,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = set_paragraph_bullet_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            bullet,
+        )
+        .map_err(|e| map_edit_error("set_paragraph_bullet", &e))?;
+        self.adopt_mutation("set_paragraph_bullet", bytes, unit)
+    }
+
+    /// `set_slide_background`: a solid colour, or an explicit "no fill",
+    /// for one slide's own `p:bg`.
+    ///
+    /// The one op on this surface that addresses a **slide** rather than
+    /// anything on it, which is why its transaction form takes a slide
+    /// index the way `add_shape` does.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part that does not resolve,
+    /// `E_MUTATION_REJECTED` for a malformed colour.
+    pub fn set_slide_background(
+        &mut self,
+        part_name: &str,
+        fill: SlideBackgroundEdit,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_slide_background_and_reserialize_recording(&self.current, part_name, fill)
+                .map_err(|e| map_edit_error("set_slide_background", &e))?;
+        self.adopt_mutation("set_slide_background", bytes, unit)
+    }
+
+    /// `group_shapes`: wrap two or more top-level shapes in a new `p:grpSp`
+    /// and return the group's own [`ObjectId`].
+    ///
+    /// **Every target must be a top-level `p:spTree` child on the same
+    /// slide** — the write primitive does not nest groups or reach across
+    /// parts. Two or more targets, none repeated. The members keep their
+    /// own identities, so every id a caller held before the group still
+    /// addresses the same shape after it.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part that does not resolve;
+    /// `E_MUTATION_REJECTED` for fewer than two targets, a repeated target,
+    /// a target that is not top-level, or one that does not exist.
+    pub fn group_shapes(
+        &mut self,
+        part_name: &str,
+        shape_ids: &[ObjectId],
+    ) -> Result<ObjectId, XnError> {
+        let (bytes, group_id, unit) =
+            group_shapes_and_reserialize_recording(&self.current, part_name, shape_ids)
+                .map_err(|e| map_edit_error("group_shapes", &e))?;
+        self.adopt_mutation("group_shapes", bytes, unit)?;
+        Ok(group_id)
+    }
+
+    /// `ungroup_shapes`: dissolve one group, promoting its children into
+    /// the group's own parent.
+    ///
+    /// The children keep their identities, so ids a caller held for them
+    /// still resolve afterwards; only the group's own id stops resolving.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when the part or the group does not resolve;
+    /// `E_MUTATION_REJECTED` when the target is not a group.
+    pub fn ungroup_shapes(&mut self, part_name: &str, group_id: ObjectId) -> Result<(), XnError> {
+        let (bytes, unit) =
+            ungroup_shapes_and_reserialize_recording(&self.current, part_name, group_id)
+                .map_err(|e| map_edit_error("ungroup_shapes", &e))?;
+        self.adopt_mutation("ungroup_shapes", bytes, unit)
+    }
+
+    /// `set_shape_shadow`: write an outer drop shadow onto one shape, or
+    /// remove the one it has (`None`).
+    ///
+    /// Outer shadows only — no inner shadow, glow, reflection or soft edge,
+    /// because the write primitive offers none of them.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a malformed colour, a negative blur or
+    /// distance, an alpha above 100 000, or a direction outside a full turn.
+    pub fn set_shape_shadow(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        shadow: Option<ShapeShadowEdit>,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_shadow_and_reserialize_recording(&self.current, part_name, shape_id, shadow)
+                .map_err(|e| map_edit_error("set_shape_shadow", &e))?;
+        self.adopt_mutation("set_shape_shadow", bytes, unit)
+    }
+
+    /// `add_title`: add a title shape to one slide, positioned by the
+    /// slide's own layout title placeholder, and return its [`ObjectId`].
+    ///
+    /// **Depends on the layout, not just the slide.** The new shape is a
+    /// `ph type="title"` bound to the layout's own title placeholder, so a
+    /// slide whose layout has none cannot take one — the refusal says so
+    /// rather than inventing a position.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part that does not resolve;
+    /// `E_MUTATION_REJECTED` for a layout with no title placeholder or text
+    /// carrying a character XML 1.0 forbids.
+    pub fn add_title(&mut self, part_name: &str, text: String) -> Result<ObjectId, XnError> {
+        let (bytes, title_id, unit) =
+            add_title_and_reserialize_recording(&self.current, part_name, text)
+                .map_err(|e| map_edit_error("add_title", &e))?;
+        self.adopt_mutation("add_title", bytes, unit)?;
+        Ok(title_id)
+    }
+
     /// DM-REQ-17's fifth transaction op, `delete_shape`: remove one node
     /// from the named part's shape tree, then re-open the mutated package
     /// and record the edit.
@@ -3035,7 +3225,7 @@ impl Engine {
         // have rolled it back, so this is about reporting the caller's
         // mistake as the *pre-validation* failure it is, rather than as a
         // mid-apply internal error.)
-        let mut targets: Vec<Option<(String, ObjectId)>> = Vec::with_capacity(ops.len());
+        let mut targets: Vec<Resolved> = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             if let Some(slide) = op.slide_index() {
                 if self.slide_part_name(slide).is_none() {
@@ -3050,34 +3240,76 @@ impl Engine {
                     ));
                 }
             }
-            match op.shape_hex() {
-                None => targets.push(None),
-                Some(hex) => {
-                    let resolved = self.resolve_shape_target(hex).ok_or_else(|| {
+            let resolved = if let Some(list) = op.shape_hexes() {
+                // **Multi-target: every entry must resolve, and all to ONE
+                // part.** The write primitive takes a single part name, so
+                // a group spanning two slides is not merely unsupported --
+                // it has no meaning, and applying it would group only the
+                // members that happened to share the first one's slide.
+                let mut part: Option<String> = None;
+                let mut ids: Vec<ObjectId> = Vec::with_capacity(list.len());
+                for hex in list {
+                    let (found_part, id) = self.resolve_shape_target(hex).ok_or_else(|| {
                         crate::transaction::rejected(
                             index,
                             op.name(),
-                            op.target(),
+                            Some(hex),
                             "target resolves to no shape on any slide of this document",
                         )
                     })?;
-                    targets.push(Some(resolved));
+                    match &part {
+                        None => part = Some(found_part),
+                        Some(first) if *first != found_part => {
+                            return Err(crate::transaction::rejected(
+                                index,
+                                op.name(),
+                                Some(hex),
+                                &format!(
+                                    "is on {found_part}, but an earlier target is on {first}; \
+                                     every member of one group must be on the same slide"
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                    ids.push(id);
                 }
-            }
+                match part {
+                    Some(part) => Resolved::Shapes(part, ids),
+                    // Unreachable: the grammar refuses a list shorter than
+                    // two. Answered as nothing-resolved rather than a panic,
+                    // and `apply_one_op` turns that into E_INTERNAL.
+                    None => Resolved::Nothing,
+                }
+            } else if let Some(hex) = op.shape_hex() {
+                let (part, id) = self.resolve_shape_target(hex).ok_or_else(|| {
+                    crate::transaction::rejected(
+                        index,
+                        op.name(),
+                        op.target(),
+                        "target resolves to no shape on any slide of this document",
+                    )
+                })?;
+                Resolved::Shape(part, id)
+            } else {
+                Resolved::Nothing
+            };
+            targets.push(resolved);
         }
 
         let snapshot_bytes = self.current.clone();
         let snapshot_log = self.changeset.clone();
         let touches_before = self.changeset.touches().len();
+        let structure_before = self.changeset.structure().len();
 
-        // Parallel to `ops`: `Some(id)` where that op created a shape.
-        // Built during apply, so a rolled-back transaction never produces
-        // one -- the early `return` below leaves this vector dropped.
-        let mut created: Vec<Option<ObjectId>> = Vec::with_capacity(ops.len());
+        // Parallel to `ops`: what each op created, if anything. Built during
+        // apply, so a rolled-back transaction never produces one -- the
+        // early `return` below leaves this vector dropped.
+        let mut created: Vec<Option<Created>> = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
-            let target = targets.get(index).and_then(Option::as_ref);
+            let target = targets.get(index).unwrap_or(&Resolved::Nothing);
             match self.apply_one_op(op, target) {
-                Ok(new_id) => created.push(new_id),
+                Ok(new) => created.push(new),
                 Err(e) => {
                     self.restore(snapshot_bytes, snapshot_log);
                     return Err(e);
@@ -3088,7 +3320,7 @@ impl Engine {
         Ok(transaction_result_json(
             &ops,
             &created,
-            self.dirty_parts_since(touches_before),
+            self.dirty_parts_since(touches_before, structure_before),
         ))
     }
 
@@ -3098,37 +3330,56 @@ impl Engine {
     /// resolve never reaches here, so a missing target for a shape op is a
     /// detected-impossible and is reported as such rather than silently
     /// skipped.
-    /// Returns the [`ObjectId`] this op created, if it created one — only
-    /// `add_shape` does. Deliberately a return value rather than a field on
-    /// `Engine`: session state would have to be restored by
+    /// Returns what this op created, if anything — `add_shape`,
+    /// `duplicate_shape`, `group_shapes` and `add_title` create a shape,
+    /// and `add_slide` a slide (see [`Created`]). Deliberately a return
+    /// value rather than a field on `Engine`: session state would have to be restored by
     /// [`Engine::apply_transaction`]'s own snapshot/rollback, one more
     /// thing to remember on precisely the path DM-REQ-18 requires to leave
     /// no observable partial state behind. A rolled-back transaction never
     /// reaches the line that collects this.
-    fn apply_one_op(
-        &mut self,
-        op: &TxnOp,
-        target: Option<&(String, ObjectId)>,
-    ) -> Result<Option<ObjectId>, XnError> {
+    fn apply_one_op(&mut self, op: &TxnOp, target: &Resolved) -> Result<Option<Created>, XnError> {
         /// The pre-pass resolved every shape target before any op ran, so a
-        /// `None` here means this method and `apply_transaction` disagree
+        /// mismatch here means this method and `apply_transaction` disagree
         /// about which ops carry one — a bug in this file, not a caller
-        /// mistake, hence `E_INTERNAL`. Written once rather than five times
-        /// because five copies of the same eight lines is five places for
-        /// the message to drift.
-        fn resolved<'a>(
-            target: Option<&'a (String, ObjectId)>,
-            op: &str,
-        ) -> Result<(&'a str, ObjectId), XnError> {
-            target
-                .map(|(part, shape_id)| (part.as_str(), *shape_id))
-                .ok_or_else(|| {
-                    XnError::new(
-                        XnCode::Internal,
-                        "apply_transaction",
-                        format!("E_INTERNAL: a {op} op reached apply with no resolved target"),
-                    )
-                })
+        /// mistake, hence `E_INTERNAL`. One helper for every single-target
+        /// arm rather than a copy per arm, because a copy per arm is a
+        /// place per arm for the message to drift.
+        fn one<'a>(target: &'a Resolved, op: &str) -> Result<(&'a str, ObjectId), XnError> {
+            match target {
+                Resolved::Shape(part, shape_id) => Ok((part.as_str(), *shape_id)),
+                _ => Err(XnError::new(
+                    XnCode::Internal,
+                    "apply_transaction",
+                    format!("E_INTERNAL: a {op} op reached apply with no resolved target"),
+                )),
+            }
+        }
+
+        /// The same guarantee for the one op resolved to a LIST.
+        fn many<'a>(target: &'a Resolved, op: &str) -> Result<(&'a str, &'a [ObjectId]), XnError> {
+            match target {
+                Resolved::Shapes(part, ids) => Ok((part.as_str(), ids.as_slice())),
+                _ => Err(XnError::new(
+                    XnCode::Internal,
+                    "apply_transaction",
+                    format!("E_INTERNAL: a {op} op reached apply with no resolved target list"),
+                )),
+            }
+        }
+
+        /// A slide index the pre-pass already confirmed exists. Written as
+        /// a real error rather than an `expect` because "cannot fail" is a
+        /// claim about two pieces of code agreeing, and this crate denies
+        /// `expect` for exactly that class of claim.
+        fn slide_part(engine: &Engine, slide: u32, op: &str) -> Result<String, XnError> {
+            engine.slide_part_name(slide).ok_or_else(|| {
+                XnError::new(
+                    XnCode::Internal,
+                    "apply_transaction",
+                    format!("E_INTERNAL: a {op} op reached apply with an unresolvable slide"),
+                )
+            })
         }
 
         match op {
@@ -3138,25 +3389,13 @@ impl Engine {
                 text,
                 ..
             } => {
-                let (part, shape_id) = target.ok_or_else(|| {
-                    XnError::new(
-                        XnCode::Internal,
-                        "apply_transaction",
-                        "E_INTERNAL: a set_run_text op reached apply with no resolved target",
-                    )
-                })?;
-                self.set_run_text(part, *shape_id, *paragraph, *run, text)?;
+                let (part, shape_id) = one(target, "set_run_text")?;
+                self.set_run_text(part, shape_id, *paragraph, *run, text)?;
                 Ok(None)
             }
             TxnOp::SetShapeTransform { edit, .. } => {
-                let (part, shape_id) = target.ok_or_else(|| {
-                    XnError::new(
-                        XnCode::Internal,
-                        "apply_transaction",
-                        "E_INTERNAL: a set_shape_transform op reached apply with no resolved target",
-                    )
-                })?;
-                self.set_shape_transform(part, *shape_id, *edit)?;
+                let (part, shape_id) = one(target, "set_shape_transform")?;
+                self.set_shape_transform(part, shape_id, *edit)?;
                 Ok(None)
             }
             TxnOp::ResetAll => {
@@ -3164,30 +3403,14 @@ impl Engine {
                 Ok(None)
             }
             TxnOp::AddShape { slide, spec } => {
-                // Resolved here rather than in the pre-pass's `targets`
-                // vector because that vector's element type is a *shape*
-                // identity and `add_shape` has none. The slide's existence
-                // WAS checked pre-apply (see `apply_transaction`), so this
-                // lookup cannot legitimately fail; it is written as a real
-                // error rather than an `expect` because "cannot fail" is a
-                // claim about two pieces of code agreeing, and this crate
-                // denies `expect` for exactly that class of claim.
-                let part = self.slide_part_name(*slide).ok_or_else(|| {
-                    XnError::new(
-                        XnCode::Internal,
-                        "apply_transaction",
-                        "E_INTERNAL: an add_shape op reached apply with an unresolvable slide",
-                    )
-                })?;
-                // Handed back so `transaction_result_json` can report it:
-                // the caller has no other way to learn the id of the thing
-                // it just created, and re-deriving it afterwards would mean
-                // duplicating `mint_next_cnvpr_id`'s logic against a
-                // document that has already changed under it.
-                self.add_shape(&part, spec.clone()).map(Some)
+                let part = slide_part(self, *slide, "add_shape")?;
+                // Handed back so the result can report it: the caller has
+                // no other way to learn the id of the thing it just made.
+                let id = self.add_shape(&part, spec.clone())?;
+                Ok(Some(Created::Shape(id)))
             }
             TxnOp::DeleteShape { .. } => {
-                let (part, shape_id) = resolved(target, "delete_shape")?;
+                let (part, shape_id) = one(target, "delete_shape")?;
                 self.delete_shape(part, shape_id)?;
                 Ok(None)
             }
@@ -3197,67 +3420,126 @@ impl Engine {
                 edit,
                 ..
             } => {
-                let (part, shape_id) = resolved(target, "set_run_style")?;
+                let (part, shape_id) = one(target, "set_run_style")?;
                 self.set_run_style(part, shape_id, *paragraph, *run, *edit)?;
                 Ok(None)
             }
             TxnOp::SetParagraphAlign {
                 paragraph, align, ..
             } => {
-                let (part, shape_id) = resolved(target, "set_paragraph_align")?;
+                let (part, shape_id) = one(target, "set_paragraph_align")?;
                 self.set_paragraph_align(part, shape_id, *paragraph, *align)?;
                 Ok(None)
             }
             TxnOp::SetShapeFill { fill, .. } => {
-                let (part, shape_id) = resolved(target, "set_shape_fill")?;
+                let (part, shape_id) = one(target, "set_shape_fill")?;
                 self.set_shape_fill(part, shape_id, fill.clone())?;
                 Ok(None)
             }
             TxnOp::ReorderShapeZ { direction, .. } => {
-                let (part, shape_id) = resolved(target, "reorder_shape_z")?;
+                let (part, shape_id) = one(target, "reorder_shape_z")?;
                 self.reorder_shape_z(part, shape_id, *direction)?;
                 Ok(None)
             }
             TxnOp::DuplicateShape { .. } => {
-                let (part, shape_id) = resolved(target, "duplicate_shape")?;
-                // Reported in the result's `created` field, exactly as
-                // `add_shape`'s is: both mint an id the caller could not
-                // have known in advance.
-                self.duplicate_shape(part, shape_id).map(Some)
+                let (part, shape_id) = one(target, "duplicate_shape")?;
+                let id = self.duplicate_shape(part, shape_id)?;
+                Ok(Some(Created::Shape(id)))
             }
             TxnOp::SetShapeLine { line, .. } => {
-                let (part, shape_id) = resolved(target, "set_shape_line")?;
+                let (part, shape_id) = one(target, "set_shape_line")?;
                 self.set_shape_line(part, shape_id, line.clone())?;
                 Ok(None)
             }
             TxnOp::InsertParagraph { at, text, .. } => {
-                let (part, shape_id) = resolved(target, "insert_paragraph")?;
+                let (part, shape_id) = one(target, "insert_paragraph")?;
                 self.insert_paragraph(part, shape_id, *at, text.clone())?;
                 Ok(None)
             }
             TxnOp::DeleteParagraph { paragraph, .. } => {
-                let (part, shape_id) = resolved(target, "delete_paragraph")?;
+                let (part, shape_id) = one(target, "delete_paragraph")?;
                 self.delete_paragraph(part, shape_id, *paragraph)?;
                 Ok(None)
             }
             TxnOp::InsertRun {
                 paragraph, at, text, ..
             } => {
-                let (part, shape_id) = resolved(target, "insert_run")?;
+                let (part, shape_id) = one(target, "insert_run")?;
                 self.insert_run(part, shape_id, *paragraph, *at, text.clone())?;
                 Ok(None)
             }
             TxnOp::DeleteRun { paragraph, run, .. } => {
-                let (part, shape_id) = resolved(target, "delete_run")?;
+                let (part, shape_id) = one(target, "delete_run")?;
                 self.delete_run(part, shape_id, *paragraph, *run)?;
                 Ok(None)
             }
             TxnOp::SetRunHyperlink {
                 paragraph, run, url, ..
             } => {
-                let (part, shape_id) = resolved(target, "set_run_hyperlink")?;
+                let (part, shape_id) = one(target, "set_run_hyperlink")?;
                 self.set_run_hyperlink(part, shape_id, *paragraph, *run, url.clone())?;
                 Ok(None)
+            }
+            TxnOp::SetParagraphBullet {
+                paragraph, bullet, ..
+            } => {
+                let (part, shape_id) = one(target, "set_paragraph_bullet")?;
+                self.set_paragraph_bullet(part, shape_id, *paragraph, bullet.clone())?;
+                Ok(None)
+            }
+            TxnOp::SetShapeShadow { shadow, .. } => {
+                let (part, shape_id) = one(target, "set_shape_shadow")?;
+                self.set_shape_shadow(part, shape_id, shadow.clone())?;
+                Ok(None)
+            }
+            TxnOp::GroupShapes { .. } => {
+                let (part, ids) = many(target, "group_shapes")?;
+                let part = part.to_string();
+                let ids = ids.to_vec();
+                let id = self.group_shapes(&part, &ids)?;
+                Ok(Some(Created::Shape(id)))
+            }
+            TxnOp::UngroupShapes { .. } => {
+                let (part, group_id) = one(target, "ungroup_shapes")?;
+                self.ungroup_shapes(part, group_id)?;
+                Ok(None)
+            }
+            TxnOp::SetSlideBackground { slide, fill } => {
+                let part = slide_part(self, *slide, "set_slide_background")?;
+                self.set_slide_background(&part, fill.clone())?;
+                Ok(None)
+            }
+            TxnOp::AddTitle { slide, text } => {
+                let part = slide_part(self, *slide, "add_title")?;
+                let id = self.add_title(&part, text.clone())?;
+                Ok(Some(Created::Shape(id)))
+            }
+            TxnOp::AddSlide => {
+                let new_part = self.add_slide()?;
+                // The new slide's index is looked up in presentation order
+                // rather than assumed to be `slide_count() - 1`: whether
+                // the primitive appends to `p:sldIdLst` or inserts is its
+                // business, and a caller told the wrong index would put its
+                // next shape on the wrong slide.
+                let index = self
+                    .ordered_slide_part_names()
+                    .iter()
+                    .position(|p| *p == new_part)
+                    .and_then(|i| u32::try_from(i).ok())
+                    .ok_or_else(|| {
+                        XnError::new(
+                            XnCode::Internal,
+                            "apply_transaction",
+                            format!(
+                                "E_INTERNAL: add_slide minted {new_part} but it is not in \
+                                 presentation order"
+                            ),
+                        )
+                    })?;
+                Ok(Some(Created::Slide {
+                    id: ObjectId::derive_part(&new_part),
+                    index,
+                }))
             }
         }
     }
@@ -3348,16 +3630,40 @@ impl Engine {
     /// order, deduplicated. `Vec::contains` rather than a `HashSet`
     /// because ARCH-REQ-18/DM-REQ-14 ban hashed containers on
     /// output-affecting paths and this list *is* output.
-    fn dirty_parts_since(&self, touches_before: usize) -> Vec<String> {
+    ///
+    /// **Added parts count as dirty too**, and that is the arm this method's
+    /// own earlier doc comment said `add_slide` would need: "An op that
+    /// changes the part *set* ... would need that arm added here." A part
+    /// that did not exist before the transaction is as changed as a part
+    /// can be, yet `add_slide_and_reserialize_recording` declares it with
+    /// `PartAdded`, not with a touch -- so reading touches alone reported
+    /// the slide deck's `presentation.xml` as dirty and silently omitted the
+    /// new slide itself. Touch-derived parts come first, then added ones,
+    /// each in first-appearance order.
+    fn dirty_parts_since(&self, touches_before: usize, structure_before: usize) -> Vec<String> {
+        use xenon_opc::changeset::StructureChange;
         let mut parts: Vec<String> = Vec::new();
+        let mut note = |part: &str| {
+            if !parts.iter().any(|p| p == part) {
+                parts.push(part.to_string());
+            }
+        };
         for touch in self
             .changeset
             .touches()
             .get(touches_before..)
             .unwrap_or_default()
         {
-            if !parts.iter().any(|p| p == &touch.part) {
-                parts.push(touch.part.clone());
+            note(&touch.part);
+        }
+        for change in self
+            .changeset
+            .structure()
+            .get(structure_before..)
+            .unwrap_or_default()
+        {
+            if let StructureChange::PartAdded { part } = change {
+                note(part);
             }
         }
         parts
@@ -5863,6 +6169,145 @@ mod tests {
             result.contains("/ppt/slides/_rels/slide1.xml.rels"),
             "the rels part must appear in dirty_parts: {result}"
         );
+    }
+
+    /// **The group/ungroup trap is closed, end to end through the grammar.**
+    ///
+    /// Reproduces the exact sequence that exposed it: `add_title` makes a
+    /// placeholder that inherits its position from the layout, so it has no
+    /// `a:xfrm` of its own. Grouping it used to succeed and yield a group no
+    /// op could ungroup. Now the group is refused, the refusal names the
+    /// fix, and nothing is applied.
+    #[test]
+    fn grouping_a_placeholder_is_refused_rather_than_trapping_it() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let placeholder = one_title_shape().to_hex(); // a title placeholder, no a:xfrm
+
+        let result = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":100,"cy":100}}}]}"#,
+            )
+            .expect("a positioned partner shape");
+        let partner = result
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created id")
+            .to_string();
+        let before = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{placeholder}","{partner}"]}}}}]}}"#
+            ))
+            .expect_err("grouping a position-less placeholder must be refused");
+        let record = err.record();
+        assert!(record.contains("E_MUTATION_REJECTED"), "{record}");
+        assert!(
+            record.contains("set_shape_transform"),
+            "the refusal must name the way out: {record}"
+        );
+        assert_eq!(
+            engine
+                .model_view(r#"{"kind":"slide","index":0}"#)
+                .expect("a slide model view"),
+            before,
+            "nothing may be applied"
+        );
+
+        // The way out works: give the placeholder a position, and the same
+        // group now succeeds -- and, crucially, can be taken apart again.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{placeholder}","off_emu":{{"x":500,"y":500}},"ext_emu":{{"cx":900,"cy":300}}}}}}]}}"#
+            ))
+            .expect("giving the placeholder an explicit position");
+        let grouped = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{placeholder}","{partner}"]}}}}]}}"#
+            ))
+            .expect("the same group, now that both members are positioned");
+        let group_id = grouped
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created group id")
+            .to_string();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"ungroup_shapes":{{"target":"{group_id}"}}}}]}}"#
+            ))
+            .expect("a group this op built must be dissolvable -- the symmetry the fix restores");
+    }
+
+    /// `add_slide` reports the new slide's id AND its index, and lists the
+    /// ADDED parts in `dirty_parts` -- the arm `dirty_parts_since` needed
+    /// once an op could change the part set.
+    #[test]
+    fn add_slide_reports_its_index_and_lists_the_parts_it_added() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let before = engine.slide_count();
+
+        let result = engine
+            .apply_transaction(r#"{"ops":[{"add_slide":{}}]}"#)
+            .expect("add_slide");
+        assert_eq!(engine.slide_count(), before + 1);
+        assert!(
+            result.contains(&format!(r#""slide":{before}"#)),
+            "the new slide's 0-based index: {result}"
+        );
+        assert!(
+            result.contains("/ppt/slides/slide2.xml"),
+            "an ADDED part must appear in dirty_parts, not only touched ones: {result}"
+        );
+
+        // The reported index really addresses the new slide: a shape added
+        // there lands on it and nowhere else.
+        let placed = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"add_shape":{{"slide":{before},"kind":"ellipse","off_emu":{{"x":0,"y":0}},"ext_emu":{{"cx":10,"cy":10}}}}}}]}}"#
+            ))
+            .expect("a shape on the new slide");
+        let id = placed
+            .split_once(r#""created":""#)
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("a created id")
+            .to_string();
+        let new_slide = engine
+            .model_view(&format!(r#"{{"kind":"slide","index":{before}}}"#))
+            .expect("the new slide's view");
+        assert!(new_slide.contains(&id), "{new_slide}");
+    }
+
+    /// A group whose members sit on two different slides is refused in the
+    /// pre-pass: the write primitive takes one part, so such a group has no
+    /// meaning, and applying it would have grouped only the first slide's
+    /// members.
+    #[test]
+    fn a_group_spanning_two_slides_is_refused_before_anything_applies() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let mut ids = Vec::new();
+        for slide in 0..2 {
+            let result = engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"add_shape":{{"slide":{slide},"kind":"rectangle","off_emu":{{"x":0,"y":0}},"ext_emu":{{"cx":10,"cy":10}}}}}}]}}"#
+                ))
+                .expect("a shape on each slide");
+            ids.push(
+                result
+                    .split_once(r#""created":""#)
+                    .and_then(|(_, rest)| rest.split('"').next())
+                    .expect("a created id")
+                    .to_string(),
+            );
+        }
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{}","{}"]}}}}]}}"#,
+                ids[0], ids[1]
+            ))
+            .expect_err("a cross-slide group must be refused");
+        assert!(err.record().contains("same slide"), "{}", err.record());
     }
 
     #[test]

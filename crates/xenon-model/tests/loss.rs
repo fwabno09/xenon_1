@@ -135,6 +135,30 @@ fn run_fixture_pkg() -> Vec<u8> {
 const SLIDE_ZORDER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="101" name="First"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>First</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="102" name="Second"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="103" name="Third"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Third</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
 
+/// [`SLIDE_ZORDER_XML`]'s positioned twin: the same three text boxes, ids,
+/// names and text, but each with an `a:xfrm` of its own.
+///
+/// **Why a second fixture rather than editing the first.** The z-order
+/// fixture's shapes deliberately have empty `<p:spPr/>` -- position is
+/// irrelevant to reordering -- and seven tests share it. Grouping is
+/// different: `group_shapes` now refuses a member with no position of its
+/// own (`EditError::GroupTargetHasNoXfrm`), because it used to union a
+/// fabricated `(0, 0)` into the group's box and build a group
+/// `ungroup_shapes` then could not dissolve. The grouping loss tests below
+/// were quietly exercising exactly that fabrication; they need real
+/// positions, and giving them their own fixture leaves the z-order tests
+/// testing what they always tested.
+const SLIDE_GROUPABLE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="101" name="First"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100000" y="100000"/><a:ext cx="200000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>First</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="102" name="Second"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="400000" y="100000"/><a:ext cx="200000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="103" name="Third"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100000" y="400000"/><a:ext cx="200000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Third</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+fn groupable_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_GROUPABLE_XML),
+    ])
+}
+
 fn zorder_fixture_pkg() -> Vec<u8> {
     build_zip(&[
         ("[Content_Types].xml", CT_XML),
@@ -3085,7 +3109,7 @@ fn shapes_reordered_with_corrupted_content_still_reports_loss() {
 /// this test's own clean `unexplained` is the proof that never happens.
 #[test]
 fn shapes_grouped_is_explained_with_no_false_loss() {
-    let original = zorder_fixture_pkg();
+    let original = groupable_fixture_pkg();
     let (edited, group_id) =
         group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_id(101), shape_id(103)])
             .expect("edit must succeed");
@@ -3121,7 +3145,7 @@ fn shapes_grouped_is_explained_with_no_false_loss() {
 /// corruption must surface as a real, unexplained loss.
 #[test]
 fn shapes_grouped_with_corrupted_content_still_reports_loss() {
-    let original = zorder_fixture_pkg();
+    let original = groupable_fixture_pkg();
     let (edited, group_id) =
         group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_id(101), shape_id(103)])
             .expect("edit must succeed");

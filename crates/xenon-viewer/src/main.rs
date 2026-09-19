@@ -76,9 +76,9 @@
 //!   neither the query nor the transaction, and forwards the engine's own
 //!   answer -- including its own `error-0.1` refusals -- unaltered. The
 //!   editing surface is therefore *exactly* the engine's own op set
-//!   (sixteen ops — see `xenon_core::transaction::OP_SET_VERSION` for the
-//!   list and for the growth rule they were added under) and cannot drift
-//!   wider, because nothing here knows how to compose a seventeenth.
+//!   (twenty-three ops — see `xenon_core::transaction::OP_SET_VERSION` for
+//!   the list and for the growth rule they were added under) and cannot
+//!   drift wider, because nothing here knows how to compose another.
 //!   `the_edit_panel_composes_exactly_the_engines_current_op_set` pins
 //!   that at the page level, and is what fails if the engine's set and
 //!   this page's ever diverge — DM-REQ-17 requires them to grow
@@ -116,12 +116,10 @@
 //!   comparison** (flow V4).
 //! - **Report export to file.** The page holds the report verbatim and
 //!   never turns it into one.
-//! - **Every mutation outside the engine's sixteen ops**: no slide
-//!   add/remove, no grouping, no shadow, no slide background, no bullet,
-//!   no title placeholder. Those are absent because the *engine* has no
-//!   op for them, not because the page declines to offer them --
-//!   `xenon_model::edit` ships 36 write primitives and `Engine` reaches
-//!   seventeen of them.
+//! - **Every mutation outside the engine's twenty-three ops**: no slide
+//!   delete, reorder or duplicate, and no gradient or picture fill. Those
+//!   are absent because no write primitive exists for them, not because
+//!   the page declines to offer them.
 //! - **Styling a run this session just inserted.** `insert_run` creates a
 //!   run with no `a:rPr`, and `set_run_style`/`set_run_hyperlink` require
 //!   one, so both refuse it (naming the reason). Its *text* is editable.
@@ -164,16 +162,17 @@ const UI_HTML: &str = include_str!("ui.html");
 /// came from. The engine is rebuilt (not mutated) whenever a different
 /// deck is opened, matching SPEC-09's "the viewer holds no document state
 /// outside the worker (refresh = reopen)" stance.
+///
+/// **Holds no copy of anything the engine can answer.** It used to cache
+/// `slide_count` and the slide size at open time, and that was correct
+/// exactly as long as no mutation could change them. `add_slide` can, and
+/// the first time it ran the page was told the deck still had one slide
+/// while the engine held two -- the cached count had been silently stale
+/// since the mutation surface first shipped, with no op able to expose it
+/// until now. [`deck_state_json`] reads all three from the engine on every
+/// request instead; a value with no copy cannot go out of date.
 struct Session {
     path: String,
-    slide_count: u32,
-    /// The deck's own `p:sldSz`, straight from [`Engine::slide_size_emu`].
-    /// The page needs it to reserve a correctly-shaped box for every entry
-    /// in its *virtualized* slide strip (VV-REQ-10) before the thumbnail for
-    /// that entry has been fetched -- a virtualized list has to know its row
-    /// height up front, and guessing 16:9 would make a 4:3 deck's strip jump.
-    slide_cx_emu: i64,
-    slide_cy_emu: i64,
     engine: Engine,
 }
 
@@ -352,10 +351,11 @@ the listener binds 127.0.0.1 only and the page loads nothing off-machine
 (VV-INV-2).
 
 The page can browse this machine for a deck, step through slides, present
-full screen, run the engine's verify, and apply the engine's sixteen
-mutation ops (text, transform, style, fill, outline, alignment, links,
-z-order, paragraph and run insert/delete, shape insert/duplicate/delete,
-reset) before saving a copy. It never overwrites the deck it opened.
+full screen, run the engine's verify, and apply the engine's twenty-three
+mutation ops (text, style, bullets, links, transform, fill, outline,
+shadow, z-order, grouping, paragraph and run insert/delete, shape
+insert/duplicate/delete, titles, slide backgrounds, new slides, reset)
+before saving a copy. It never overwrites the deck it opened.
 
   FILE.pptx      deck to open at startup (optional; the page can browse)
   --port, -p N   port to bind on 127.0.0.1 (default 7391)
@@ -499,7 +499,6 @@ fn open_deck(path: &str) -> Result<u32, String> {
         Engine::open(&blobs, "{}").map_err(|e| format!("{e}"))?
     };
     let slide_count = engine.slide_count();
-    let (slide_cx_emu, slide_cy_emu) = engine.slide_size_emu();
 
     // Bump the cache generation BEFORE publishing the new session, so no
     // request can observe a new deck while stale entries are still keyed
@@ -513,9 +512,6 @@ fn open_deck(path: &str) -> Result<u32, String> {
         .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
     *guard = Some(Session {
         path: path.to_string(),
-        slide_count,
-        slide_cx_emu,
-        slide_cy_emu,
         engine,
     });
     // A new deck invalidates any report the previous one produced. Dropping
@@ -532,19 +528,27 @@ fn open_deck(path: &str) -> Result<u32, String> {
 /// -- the page's whole idea of document state. Deliberately tiny: SPEC-09's
 /// "the viewer holds no document state outside the worker" means the page
 /// should be able to rebuild its entire view from this plus per-slide image
-/// requests. The slide size is here for the strip's virtualization arithmetic
-/// (see [`Session::slide_cx_emu`]) and is the engine's own
-/// [`Engine::slide_size_emu`] value, not a viewer guess.
+/// requests.
+///
+/// **Every number is read from the engine on every call** -- see
+/// [`Session`]'s doc comment for the stale-cache bug that rule replaced. The
+/// slide size is here for the strip's virtualization arithmetic: a
+/// virtualized list has to know its row height before any thumbnail
+/// arrives, and guessing 16:9 would make a 4:3 deck's strip jump. It is the
+/// engine's own [`Engine::slide_size_emu`], not a viewer guess.
 fn deck_state_json() -> String {
     match SESSION.lock() {
         Ok(guard) => match guard.as_ref() {
-            Some(session) => format!(
-                r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{}}}"#,
-                http::json_escape(&session.path),
-                session.slide_count,
-                session.slide_cx_emu,
-                session.slide_cy_emu
-            ),
+            Some(session) => {
+                let (cx, cy) = session.engine.slide_size_emu();
+                format!(
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{}}}"#,
+                    http::json_escape(&session.path),
+                    session.engine.slide_count(),
+                    cx,
+                    cy
+                )
+            }
             None => r#"{"open":false,"path":"","slide_count":0}"#.to_string(),
         },
         Err(_) => r#"{"open":false,"path":"","slide_count":0,"error":"session lock poisoned"}"#
@@ -2190,6 +2194,35 @@ mod tests {
         out
     }
 
+    /// **The regression test for a stale cache that no op could expose
+    /// until `add_slide` existed.** `/api/deck` must report the slide count
+    /// the engine holds NOW, not the one it held when the deck was opened.
+    #[test]
+    fn deck_state_tracks_the_slide_count_after_a_structural_edit() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+
+        let (_, before) = http_call(port, "GET", "/api/deck");
+        assert!(
+            String::from_utf8_lossy(&before).contains(r#""slide_count":1"#),
+            "the fixture opens with one slide"
+        );
+
+        let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "{result}");
+        assert!(result.contains(r#""slide":1"#), "the new slide's index: {result}");
+
+        let (_, after) = http_call(port, "GET", "/api/deck");
+        let after = String::from_utf8_lossy(&after).into_owned();
+        assert!(
+            after.contains(r#""slide_count":2"#),
+            "the page must be told the deck grew, not a count cached at open: {after}"
+        );
+    }
+
     #[test]
     fn open_deck_reports_the_engines_own_slide_count() {
         let _guard = lock_globals();
@@ -2496,8 +2529,8 @@ mod tests {
         for absent in [
             "no report export",
             "no before/after compare",
-            "no slide add/remove",
-            "no grouping, bullets or slide background",
+            "no slide delete or reorder",
+            "no gradient or picture fills",
         ] {
             assert!(
                 scope.contains(absent),
@@ -2598,18 +2631,25 @@ mod tests {
             "insert_run",
             "delete_run",
             "set_run_hyperlink",
-        ] {
-            assert!(UI_HTML.contains(op), "the panel must offer {op}");
-        }
-        for absent in [
-            "add_slide",
-            "delete_slide",
             "set_paragraph_bullet",
             "set_shape_shadow",
             "group_shapes",
             "ungroup_shapes",
             "set_slide_background",
             "add_title",
+            "add_slide",
+        ] {
+            assert!(UI_HTML.contains(op), "the panel must offer {op}");
+        }
+        // No write primitive exists for any of these, so no op does either;
+        // the page composing one would be building a transaction the engine
+        // must refuse.
+        for absent in [
+            "delete_slide",
+            "reorder_slide",
+            "duplicate_slide",
+            "set_shape_gradient",
+            "set_run_font",
         ] {
             assert!(
                 !UI_HTML.contains(absent),
@@ -2619,7 +2659,7 @@ mod tests {
         // And the scope line has to say how many it means, because "editing"
         // with no qualifier reads as "any editing".
         assert!(
-            UI_HTML.contains("sixteen ops"),
+            UI_HTML.contains("twenty-three ops"),
             "the page must say how many ops it actually has"
         );
     }

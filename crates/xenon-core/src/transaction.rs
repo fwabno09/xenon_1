@@ -14,16 +14,17 @@
 //! point of DM-REQ-17's "mutation crosses every boundary as one
 //! `apply_transaction(txn_json)` call".
 //!
-//! **The op set is sixteen: DM-REQ-17's frozen three plus thirteen added
-//! under its own growth rule.** The frozen three are `set_run_text`,
+//! **The op set is twenty-three: DM-REQ-17's frozen three plus twenty
+//! added under its own growth rule.** The frozen three are `set_run_text`,
 //! `set_shape_transform`, `reset_all` (DM-REQ-17 verbatim; App. A's
 //! glossary row "Whitelist (mutation)" lists the same three; App. E's
 //! `transaction.schema.json` has exactly those three `oneOf` arms). This
 //! build adds `add_shape`, `delete_shape`, `set_run_style`,
 //! `set_paragraph_align`, `set_shape_fill`, `reorder_shape_z`,
 //! `duplicate_shape`, `set_shape_line`, `insert_paragraph`,
-//! `delete_paragraph`, `insert_run`, `delete_run` and
-//! `set_run_hyperlink`.
+//! `delete_paragraph`, `insert_run`, `delete_run`, `set_run_hyperlink`,
+//! `set_paragraph_bullet`, `set_shape_shadow`, `group_shapes`,
+//! `ungroup_shapes`, `set_slide_background`, `add_title` and `add_slide`.
 //!
 //! That addition is the spec's own sanctioned path, not a break of the
 //! freeze: DM-REQ-17 continues "The op set grows additively with the API
@@ -32,12 +33,16 @@
 //! records how each of those three obligations was discharged — read it
 //! before adding a sixth.
 //!
-//! What is still narrow is everything underneath: sixteen of the 36 write
-//! primitives `xenon_model::edit` ships are reachable from `Engine`
-//! through this grammar, and `add_slide` (a recording `Engine` method) is
-//! deliberately **not** wired here — it changes the package's part set, which no op in
-//! this grammar does, and giving it an op name would mean extending the
-//! result and ChangeSet shapes for the structural case too.
+//! What is still narrow is everything underneath: twenty-three of the 36
+//! write primitives `xenon_model::edit` ships are reachable from `Engine`
+//! through this grammar. `add_slide` is the one op that changes the
+//! package's part set, and wiring it needed two things the earlier
+//! additions did not: `dirty_parts` had to learn to count ADDED parts (it
+//! used to read touches only, and would have omitted the new slide
+//! itself), and the result had to report a slide index as well as an id,
+//! because every op that addresses a slide does so by index. What remains
+//! unreachable has no write primitive at all: there is no slide delete,
+//! reorder or duplicate, and no gradient or picture fill.
 //!
 //! **On the "recognized but not implemented" vs. "unrecognized" split**
 //! that [`crate::model_view::not_yet_implemented_error`] makes for query
@@ -83,8 +88,8 @@
 //! than copied.
 
 use xenon_model::edit::{
-    NewShapeKind, NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit,
-    ZOrderMove,
+    NewShapeKind, NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
+    ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::tree::AlignKind;
 
@@ -113,6 +118,13 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "insert_run",
     "delete_run",
     "set_run_hyperlink",
+    "set_paragraph_bullet",
+    "set_shape_shadow",
+    "group_shapes",
+    "ungroup_shapes",
+    "set_slide_background",
+    "add_title",
+    "add_slide",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -167,7 +179,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.4";
+pub(crate) const OP_SET_VERSION: &str = "0.5";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -348,6 +360,39 @@ pub(crate) enum TxnOp {
         run: u32,
         url: Option<String>,
     },
+    /// `set_paragraph_bullet{target:"<hex>:p<N>", bullet}`.
+    SetParagraphBullet {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        bullet: ParagraphBulletEdit,
+    },
+    /// `set_shape_shadow{target:"<hex>", shadow}` — `shadow` is an object,
+    /// or `null` to remove the outer shadow the shape has.
+    SetShapeShadow {
+        target: String,
+        shape_hex: String,
+        shadow: Option<ShapeShadowEdit>,
+    },
+    /// `group_shapes{targets:["<hex>", ...]}` — **the only op with more
+    /// than one target**, which is why it has a list field rather than the
+    /// `target` string every other op carries. Every entry is resolved in
+    /// `apply_transaction`'s pre-pass, and all must land on one slide.
+    GroupShapes { targets: Vec<String> },
+    /// `ungroup_shapes{target:"<hex>"}` — the group's own id.
+    UngroupShapes { target: String, shape_hex: String },
+    /// `set_slide_background{slide, fill}` — a slide index, like
+    /// `add_shape`, because the background belongs to the slide itself.
+    SetSlideBackground {
+        slide: u32,
+        fill: SlideBackgroundEdit,
+    },
+    /// `add_title{slide, text}` — a slide index, and a created id.
+    AddTitle { slide: u32, text: String },
+    /// `add_slide{}` — **no target at all**, and the one op in the set
+    /// that changes the package's part set. Reports the new slide's id in
+    /// `created` and its 0-based presentation index in `slide`.
+    AddSlide,
 }
 
 /// `ShapeTransformEdit`'s five public fields as one comparable tuple.
@@ -588,6 +633,66 @@ impl PartialEq for TxnOp {
                     url: b_url,
                 },
             ) => (a_target, a_hex, a_p, a_r, a_url) == (b_target, b_hex, b_p, b_r, b_url),
+            // The four below hold types that derive `PartialEq` themselves,
+            // so they compare directly rather than through a field tuple.
+            (
+                TxnOp::SetParagraphBullet {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    paragraph: a_p,
+                    bullet: a_b,
+                },
+                TxnOp::SetParagraphBullet {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    paragraph: b_p,
+                    bullet: b_b,
+                },
+            ) => (a_target, a_hex, a_p, a_b) == (b_target, b_hex, b_p, b_b),
+            (
+                TxnOp::SetShapeShadow {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    shadow: a_s,
+                },
+                TxnOp::SetShapeShadow {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    shadow: b_s,
+                },
+            ) => (a_target, a_hex, a_s) == (b_target, b_hex, b_s),
+            (TxnOp::GroupShapes { targets: a }, TxnOp::GroupShapes { targets: b }) => a == b,
+            (
+                TxnOp::UngroupShapes {
+                    target: a_target,
+                    shape_hex: a_hex,
+                },
+                TxnOp::UngroupShapes {
+                    target: b_target,
+                    shape_hex: b_hex,
+                },
+            ) => (a_target, a_hex) == (b_target, b_hex),
+            (
+                TxnOp::SetSlideBackground {
+                    slide: a_slide,
+                    fill: a_fill,
+                },
+                TxnOp::SetSlideBackground {
+                    slide: b_slide,
+                    fill: b_fill,
+                },
+            ) => (a_slide, a_fill) == (b_slide, b_fill),
+            (
+                TxnOp::AddTitle {
+                    slide: a_slide,
+                    text: a_text,
+                },
+                TxnOp::AddTitle {
+                    slide: b_slide,
+                    text: b_text,
+                },
+            ) => (a_slide, a_text) == (b_slide, b_text),
+            (TxnOp::AddSlide, TxnOp::AddSlide) => true,
             _ => false,
         }
     }
@@ -616,6 +721,13 @@ impl TxnOp {
             TxnOp::InsertRun { .. } => "insert_run",
             TxnOp::DeleteRun { .. } => "delete_run",
             TxnOp::SetRunHyperlink { .. } => "set_run_hyperlink",
+            TxnOp::SetParagraphBullet { .. } => "set_paragraph_bullet",
+            TxnOp::SetShapeShadow { .. } => "set_shape_shadow",
+            TxnOp::GroupShapes { .. } => "group_shapes",
+            TxnOp::UngroupShapes { .. } => "ungroup_shapes",
+            TxnOp::SetSlideBackground { .. } => "set_slide_background",
+            TxnOp::AddTitle { .. } => "add_title",
+            TxnOp::AddSlide => "add_slide",
         }
     }
 
@@ -636,12 +748,21 @@ impl TxnOp {
             | TxnOp::DeleteParagraph { target, .. }
             | TxnOp::InsertRun { target, .. }
             | TxnOp::DeleteRun { target, .. }
-            | TxnOp::SetRunHyperlink { target, .. } => Some(target),
-            // `reset_all` addresses the whole session rather than an
-            // object; `add_shape` addresses a slide, which this field's
+            | TxnOp::SetRunHyperlink { target, .. }
+            | TxnOp::SetParagraphBullet { target, .. }
+            | TxnOp::SetShapeShadow { target, .. }
+            | TxnOp::UngroupShapes { target, .. } => Some(target),
+            // `reset_all` addresses the whole session; `add_slide` nothing
+            // at all; the slide-level ops a slide, which this field's
             // grammar (a shape ObjectId) cannot spell -- see
-            // [`TxnOp::slide_index`], which is how the engine reaches it.
-            TxnOp::ResetAll | TxnOp::AddShape { .. } => None,
+            // [`TxnOp::slide_index`]. `group_shapes` has a LIST of targets,
+            // reached through [`TxnOp::shape_hexes`].
+            TxnOp::ResetAll
+            | TxnOp::AddShape { .. }
+            | TxnOp::GroupShapes { .. }
+            | TxnOp::SetSlideBackground { .. }
+            | TxnOp::AddTitle { .. }
+            | TxnOp::AddSlide => None,
         }
     }
 
@@ -655,7 +776,24 @@ impl TxnOp {
     /// up front, not mid-transaction.
     pub(crate) fn slide_index(&self) -> Option<u32> {
         match self {
-            TxnOp::AddShape { slide, .. } => Some(*slide),
+            TxnOp::AddShape { slide, .. }
+            | TxnOp::SetSlideBackground { slide, .. }
+            | TxnOp::AddTitle { slide, .. } => Some(*slide),
+            _ => None,
+        }
+    }
+
+    /// Every shape target of a MULTI-target op, or `None` for a single- or
+    /// no-target one. Only `group_shapes` has more than one.
+    ///
+    /// Separate from [`TxnOp::shape_hex`] rather than widening it to a
+    /// slice for every op, because the pre-pass must do something a
+    /// single target never needs: check that every entry landed on the
+    /// SAME slide. Keeping the two paths apart is what keeps that check
+    /// from silently not running.
+    pub(crate) fn shape_hexes(&self) -> Option<&[String]> {
+        match self {
+            TxnOp::GroupShapes { targets } => Some(targets),
             _ => None,
         }
     }
@@ -679,8 +817,16 @@ impl TxnOp {
             | TxnOp::DeleteParagraph { shape_hex, .. }
             | TxnOp::InsertRun { shape_hex, .. }
             | TxnOp::DeleteRun { shape_hex, .. }
-            | TxnOp::SetRunHyperlink { shape_hex, .. } => Some(shape_hex),
-            TxnOp::ResetAll | TxnOp::AddShape { .. } => None,
+            | TxnOp::SetRunHyperlink { shape_hex, .. }
+            | TxnOp::SetParagraphBullet { shape_hex, .. }
+            | TxnOp::SetShapeShadow { shape_hex, .. }
+            | TxnOp::UngroupShapes { shape_hex, .. } => Some(shape_hex),
+            TxnOp::ResetAll
+            | TxnOp::AddShape { .. }
+            | TxnOp::GroupShapes { .. }
+            | TxnOp::SetSlideBackground { .. }
+            | TxnOp::AddTitle { .. }
+            | TxnOp::AddSlide => None,
         }
     }
 }
@@ -925,6 +1071,21 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "insert_run" => parse_insert_run(index, body),
         "delete_run" => parse_delete_run(index, body),
         "set_run_hyperlink" => parse_set_run_hyperlink(index, body),
+        "set_paragraph_bullet" => parse_set_paragraph_bullet(index, body),
+        "set_shape_shadow" => parse_set_shape_shadow(index, body),
+        "group_shapes" => parse_group_shapes(index, body),
+        "ungroup_shapes" => parse_ungroup_shapes(index, body),
+        "set_slide_background" => parse_set_slide_background(index, body),
+        "add_title" => parse_add_title(index, body),
+        "add_slide" => {
+            // No fields, but still an object -- the same rule `reset_all`
+            // follows, and for the same reason: `{"add_slide":true}` is a
+            // typo, not a request.
+            object_fields(body).map_err(|e| {
+                invalid_arg(&format!("ops[{index}].add_slide must be a JSON object: {e}"))
+            })?;
+            Ok(TxnOp::AddSlide)
+        }
         "reset_all" => {
             // The value carries no fields (DM-REQ-17), but it must still
             // *be* an object: `{"reset_all":{}}`. Any field inside is
@@ -1499,6 +1660,247 @@ fn parse_set_run_hyperlink(index: usize, body: &str) -> Result<TxnOp, XnError> {
         paragraph,
         run,
         url,
+    })
+}
+
+/// `set_paragraph_bullet{target:"<hex>:p<N>", bullet}` where `bullet` is
+/// `"none"`, `{"char":"•"}` or `{"auto_num":"arabicPeriod"}`.
+///
+/// `"none"` writes an explicit `<a:buNone/>` — the same "an explicit
+/// override, not an absence" meaning `set_shape_fill`'s `"none"` has, and
+/// spelled the same way so a caller learns one convention. There is no
+/// spelling for "return to inheriting the bullet", because no write
+/// primitive offers it.
+///
+/// A glyph is exactly one Unicode scalar value. That is
+/// `ParagraphBulletEdit::Char`'s own `char` payload, narrower than the
+/// model's `String`, and a multi-scalar glyph (a combining sequence) is
+/// refused here rather than truncated to its first scalar.
+fn parse_set_paragraph_bullet(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_paragraph_bullet", body)?;
+    let target = required_string(index, "set_paragraph_bullet", &fields, "target")?;
+    let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
+    let raw = last_field(&fields, "bullet").ok_or_else(|| {
+        invalid_arg(&format!("ops[{index}].set_paragraph_bullet has no \"bullet\" field"))
+    })?;
+
+    let bullet = if raw.trim_start().starts_with('"') {
+        let word =
+            optional_string(index, "set_paragraph_bullet", &fields, "bullet")?.unwrap_or_default();
+        if word != "none" {
+            return Err(invalid_arg(&format!(
+                "ops[{index}].set_paragraph_bullet.bullet {word:?} is not recognized \
+                 (expected \"none\", {{\"char\":\"...\"}} or {{\"auto_num\":\"...\"}})"
+            )));
+        }
+        ParagraphBulletEdit::None
+    } else {
+        let inner = object_fields(raw).map_err(|e| {
+            invalid_arg(&format!(
+                "ops[{index}].set_paragraph_bullet.bullet must be \"none\" or an object: {e}"
+            ))
+        })?;
+        if let Some(glyph) = optional_string(index, "set_paragraph_bullet", &inner, "char")? {
+            let mut scalars = glyph.chars();
+            match (scalars.next(), scalars.next()) {
+                (Some(ch), None) => ParagraphBulletEdit::Char { ch },
+                _ => {
+                    return Err(rejected(
+                        index,
+                        "set_paragraph_bullet",
+                        Some(&target),
+                        &format!(
+                            "bullet char {glyph:?} is not exactly one Unicode scalar value"
+                        ),
+                    ))
+                }
+            }
+        } else if let Some(scheme) =
+            optional_string(index, "set_paragraph_bullet", &inner, "auto_num")?
+        {
+            // The scheme's legality is the write primitive's to judge
+            // (`InvalidAutoNumScheme`, against ECMA's own enumeration);
+            // restating that 41-value list here would be a second copy to
+            // drift.
+            ParagraphBulletEdit::AutoNum { scheme }
+        } else {
+            return Err(invalid_arg(&format!(
+                "ops[{index}].set_paragraph_bullet.bullet names neither \"char\" nor \"auto_num\""
+            )));
+        }
+    };
+
+    Ok(TxnOp::SetParagraphBullet {
+        target,
+        shape_hex,
+        paragraph,
+        bullet,
+    })
+}
+
+/// `set_shape_shadow{target:"<hex>", shadow}` where `shadow` is `null` (to
+/// remove) or `{color_rgb, alpha_pct1000, blur_emu, dist_emu,
+/// direction_60kdeg}` — all five required, because a shadow has no
+/// sensible partial form and no prior value to leave unchanged.
+fn parse_set_shape_shadow(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_shadow", body)?;
+    let target = required_string(index, "set_shape_shadow", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let raw = last_field(&fields, "shadow").ok_or_else(|| {
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_shadow has no \"shadow\" field (use null to remove one)"
+        ))
+    })?;
+
+    let shadow = if raw == "null" {
+        None
+    } else {
+        let inner = object_fields(raw).map_err(|e| {
+            invalid_arg(&format!(
+                "ops[{index}].set_shape_shadow.shadow must be an object or null: {e}"
+            ))
+        })?;
+        let rgb_hex = required_string(index, "set_shape_shadow", &inner, "color_rgb")?;
+        parse_rgb_triplet(index, "set_shape_shadow", &target, &rgb_hex)?;
+        let need = |key: &str| -> Result<i64, XnError> {
+            integer_field(index, "set_shape_shadow", &inner, key)?.ok_or_else(|| {
+                invalid_arg(&format!("ops[{index}].set_shape_shadow.shadow has no {key:?}"))
+            })
+        };
+        let to_u32 = |key: &str, v: i64| -> Result<u32, XnError> {
+            u32::try_from(v).map_err(|_| {
+                rejected(
+                    index,
+                    "set_shape_shadow",
+                    Some(&target),
+                    &format!("{key} {v} is outside 0..=u32::MAX"),
+                )
+            })
+        };
+        Some(ShapeShadowEdit {
+            rgb_hex,
+            alpha_pct1000: to_u32("alpha_pct1000", need("alpha_pct1000")?)?,
+            blur_emu: need("blur_emu")?,
+            dist_emu: need("dist_emu")?,
+            direction_60kdeg: to_u32("direction_60kdeg", need("direction_60kdeg")?)?,
+        })
+    };
+
+    Ok(TxnOp::SetShapeShadow {
+        target,
+        shape_hex,
+        shadow,
+    })
+}
+
+/// `group_shapes{targets:["<hex>", ...]}` — two or more distinct shape ids.
+///
+/// **The count and distinctness rules are checked here, before the
+/// document is consulted**, because they are properties of the request
+/// rather than of the document: a two-element list naming the same shape
+/// twice is malformed whatever the deck contains. Whether each id
+/// resolves, and whether they all land on one slide, needs the document
+/// and is `apply_transaction`'s pre-pass.
+fn parse_group_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "group_shapes", body)?;
+    let raw = last_field(&fields, "targets").ok_or_else(|| {
+        invalid_arg(&format!("ops[{index}].group_shapes has no \"targets\" field"))
+    })?;
+    let elements = array_elements(raw).map_err(|e| {
+        invalid_arg(&format!("ops[{index}].group_shapes.targets must be an array: {e}"))
+    })?;
+
+    let mut targets: Vec<String> = Vec::with_capacity(elements.len());
+    for (slot, element) in elements.iter().enumerate() {
+        let chars: Vec<char> = element.chars().collect();
+        let (hex, _) = parse_string(&chars, 0).map_err(|_| {
+            invalid_arg(&format!(
+                "ops[{index}].group_shapes.targets[{slot}] must be a JSON string"
+            ))
+        })?;
+        let hex = parse_shape_target(&hex)?;
+        if targets.contains(&hex) {
+            return Err(rejected(
+                index,
+                "group_shapes",
+                Some(&hex),
+                "names the same shape twice; a group's members must be distinct",
+            ));
+        }
+        targets.push(hex);
+    }
+    if targets.len() < 2 {
+        return Err(rejected(
+            index,
+            "group_shapes",
+            None,
+            &format!(
+                "names {} shape(s); a group needs at least two",
+                targets.len()
+            ),
+        ));
+    }
+    Ok(TxnOp::GroupShapes { targets })
+}
+
+/// `ungroup_shapes{target:"<hex>"}` — the group's own id.
+fn parse_ungroup_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "ungroup_shapes", body)?;
+    let target = required_string(index, "ungroup_shapes", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    Ok(TxnOp::UngroupShapes { target, shape_hex })
+}
+
+/// `set_slide_background{slide, fill}` — the same two `fill` spellings
+/// `set_shape_fill` takes, `"none"` or `{"solid":"RRGGBB"}`, so one
+/// convention covers both.
+fn parse_set_slide_background(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_slide_background", body)?;
+    let slide = required_slide(index, "set_slide_background", &fields)?;
+    let raw = last_field(&fields, "fill").ok_or_else(|| {
+        invalid_arg(&format!("ops[{index}].set_slide_background has no \"fill\" field"))
+    })?;
+    let fill = if raw.trim_start().starts_with('"') {
+        let word =
+            optional_string(index, "set_slide_background", &fields, "fill")?.unwrap_or_default();
+        if word != "none" {
+            return Err(invalid_arg(&format!(
+                "ops[{index}].set_slide_background.fill {word:?} is not recognized \
+                 (expected \"none\" or {{\"solid\":\"RRGGBB\"}})"
+            )));
+        }
+        SlideBackgroundEdit::None
+    } else {
+        let inner = object_fields(raw).map_err(|e| {
+            invalid_arg(&format!(
+                "ops[{index}].set_slide_background.fill must be \"none\" or an object: {e}"
+            ))
+        })?;
+        let hex = required_string(index, "set_slide_background", &inner, "solid")?;
+        parse_rgb_triplet(index, "set_slide_background", "slide", &hex)?;
+        SlideBackgroundEdit::Solid { rgb_hex: hex }
+    };
+    Ok(TxnOp::SetSlideBackground { slide, fill })
+}
+
+/// `add_title{slide, text}`.
+fn parse_add_title(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "add_title", body)?;
+    let slide = required_slide(index, "add_title", &fields)?;
+    let text = required_string(index, "add_title", &fields, "text")?;
+    check_text_ceiling(index, "add_title", "slide", &text)?;
+    Ok(TxnOp::AddTitle { slide, text })
+}
+
+/// A required 0-based slide index — shared by the three slide-addressed
+/// ops so they refuse a negative or missing index identically.
+fn required_slide(index: usize, op: &str, fields: &[(String, String)]) -> Result<u32, XnError> {
+    let value = integer_field(index, op, fields, "slide")?
+        .ok_or_else(|| invalid_arg(&format!("ops[{index}].{op} has no \"slide\" field")))?;
+    u32::try_from(value).map_err(|_| {
+        invalid_arg(&format!(
+            "ops[{index}].{op}.slide {value} is not a 0-based slide index"
+        ))
     })
 }
 
@@ -2130,6 +2532,13 @@ mod tests {
                 "insert_run",
                 "delete_run",
                 "set_run_hyperlink",
+                "set_paragraph_bullet",
+                "set_shape_shadow",
+                "group_shapes",
+                "ungroup_shapes",
+                "set_slide_background",
+                "add_title",
+                "add_slide",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -2184,7 +2593,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.4");
+        assert_eq!(OP_SET_VERSION, "0.5");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -2739,5 +3148,110 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    /// The seven slide/group/bullet/shadow ops parse their field sets.
+    #[test]
+    fn the_slide_group_and_decoration_ops_parse() {
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"add_slide":{}}]}"#).expect("add_slide"),
+            vec![TxnOp::AddSlide]
+        );
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"add_title":{"slide":2,"text":"Agenda"}}]}"#)
+                .expect("add_title"),
+            vec![TxnOp::AddTitle {
+                slide: 2,
+                text: "Agenda".to_string()
+            }]
+        );
+        assert_eq!(
+            parse_transaction(
+                r#"{"ops":[{"set_slide_background":{"slide":0,"fill":{"solid":"102030"}}}]}"#
+            )
+            .expect("set_slide_background"),
+            vec![TxnOp::SetSlideBackground {
+                slide: 0,
+                fill: SlideBackgroundEdit::Solid {
+                    rgb_hex: "102030".to_string()
+                },
+            }]
+        );
+        let other = "fedcba9876543210fedcba9876543210";
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{HEX}","{other}"]}}}}]}}"#
+            ))
+            .expect("group_shapes"),
+            vec![TxnOp::GroupShapes {
+                targets: vec![HEX.to_string(), other.to_string()]
+            }]
+        );
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{HEX}:p0","bullet":{{"char":"\u2022"}}}}}}]}}"#
+            ))
+            .expect("a glyph bullet"),
+            vec![TxnOp::SetParagraphBullet {
+                target: format!("{HEX}:p0"),
+                shape_hex: HEX.to_string(),
+                paragraph: 0,
+                bullet: ParagraphBulletEdit::Char { ch: '\u{2022}' },
+            }]
+        );
+        assert_eq!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_shadow":{{"target":"{HEX}","shadow":{{"color_rgb":"000000","alpha_pct1000":40000,"blur_emu":38100,"dist_emu":25400,"direction_60kdeg":2700000}}}}}}]}}"#
+            ))
+            .expect("a shadow"),
+            vec![TxnOp::SetShapeShadow {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                shadow: Some(ShapeShadowEdit {
+                    rgb_hex: "000000".to_string(),
+                    alpha_pct1000: 40_000,
+                    blur_emu: 38_100,
+                    dist_emu: 25_400,
+                    direction_60kdeg: 2_700_000,
+                }),
+            }]
+        );
+    }
+
+    /// `group_shapes`'s count and distinctness rules are properties of the
+    /// REQUEST, so they are refused before the document is consulted.
+    #[test]
+    fn group_shapes_refuses_fewer_than_two_and_repeated_targets() {
+        let one = format!(r#"{{"ops":[{{"group_shapes":{{"targets":["{HEX}"]}}}}]}}"#);
+        let err = parse_transaction(&one).expect_err("one member is not a group");
+        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+
+        let twice = format!(r#"{{"ops":[{{"group_shapes":{{"targets":["{HEX}","{HEX}"]}}}}]}}"#);
+        let err = parse_transaction(&twice).expect_err("the same shape twice");
+        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+        assert!(err.message().contains("twice"), "{}", err.message());
+
+        let empty = r#"{"ops":[{"group_shapes":{"targets":[]}}]}"#;
+        assert!(parse_transaction(empty).is_err(), "an empty list is not a group");
+    }
+
+    /// A bullet glyph is exactly one Unicode scalar value. A combining
+    /// sequence is refused rather than silently truncated to its first
+    /// scalar, which would write a different glyph than the one asked for.
+    #[test]
+    fn a_multi_scalar_bullet_glyph_is_refused_not_truncated() {
+        let txn = format!(
+            r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{HEX}:p0","bullet":{{"char":"e\u0301"}}}}}}]}}"#
+        );
+        let err = parse_transaction(&txn).expect_err("two scalars must be refused");
+        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+    }
+
+    /// `add_slide` takes no fields but must still be an object — the same
+    /// rule `reset_all` follows, because `{"add_slide":true}` is a typo.
+    #[test]
+    fn add_slide_must_still_be_an_object() {
+        assert!(parse_transaction(r#"{"ops":[{"add_slide":true}]}"#).is_err());
+        assert!(parse_transaction(r#"{"ops":[{"add_slide":{}}]}"#).is_ok());
     }
 }

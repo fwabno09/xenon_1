@@ -40,6 +40,12 @@ use xenon_model::edit::{
     NewShapeKind, NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit,
     ZOrderMove,
 };
+use xenon_model::edit::{
+    add_title_and_reserialize_recording, group_shapes_and_reserialize_recording,
+    set_paragraph_bullet_and_reserialize_recording, set_shape_shadow_and_reserialize_recording,
+    set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
+    ParagraphBulletEdit, ShapeShadowEdit, SlideBackgroundEdit,
+};
 use xenon_model::tree::AlignKind;
 use xenon_model::object_id::ObjectId;
 use xenon_opc::changeset::{ChangeSet, StructureChange, Touch};
@@ -1009,4 +1015,131 @@ fn the_hyperlink_op_declares_relationships_added_and_removed() {
     assert_eq!(rows.len(), 1, "one removal: {rows:?}");
     assert_eq!(rows[0].0, "removed");
     assert_eq!(rows[0].1, rel_rows(&replaced)[1].1, "the rid it had");
+}
+
+// ------------------------ bullet / background / shadow / group / title
+
+/// Bullets, background and shadow each declare exactly one content touch,
+/// for every variant -- the explicit "none" forms included, because each
+/// writes a real override rather than removing a slot.
+#[test]
+fn decoration_ops_declare_one_touch_for_every_variant() {
+    let original = corpus_pptx("one-title.pptx");
+    let shape_id = slide1_shape();
+    let hex = shape_id.to_hex();
+
+    for bullet in [
+        ParagraphBulletEdit::None,
+        ParagraphBulletEdit::Char { ch: '\u{2022}' },
+        ParagraphBulletEdit::AutoNum {
+            scheme: "arabicPeriod".to_string(),
+        },
+    ] {
+        let (_, log) = set_paragraph_bullet_and_reserialize_recording(
+            &original,
+            SLIDE1_PART,
+            shape_id,
+            0,
+            bullet.clone(),
+        )
+        .unwrap_or_else(|e| panic!("bullet {bullet:?}: {e}"));
+        assert_eq!(
+            touch_rows(&log),
+            vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/pPr/bullet").as_str()))],
+            "{bullet:?}"
+        );
+    }
+
+    for fill in [
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "112233".to_string(),
+        },
+        SlideBackgroundEdit::None,
+    ] {
+        let (_, log) = set_slide_background_and_reserialize_recording(&original, SLIDE1_PART, fill)
+            .expect("a background edit");
+        // The one record in this module that names no shape: a background
+        // belongs to the slide.
+        assert_eq!(touch_rows(&log), vec![(SLIDE1_PART, Some("cSld/bg"))]);
+    }
+
+    let shadow = ShapeShadowEdit {
+        rgb_hex: "000000".to_string(),
+        alpha_pct1000: 40_000,
+        blur_emu: 38_100,
+        dist_emu: 25_400,
+        direction_60kdeg: 2_700_000,
+    };
+    let (with_shadow, log) =
+        set_shape_shadow_and_reserialize_recording(&original, SLIDE1_PART, shape_id, Some(shadow))
+            .expect("adding a shadow");
+    let expected = format!("shape({hex})/spPr/effectLst/outerShdw");
+    assert_eq!(touch_rows(&log), vec![(SLIDE1_PART, Some(expected.as_str()))]);
+    let (_, log) =
+        set_shape_shadow_and_reserialize_recording(&with_shadow, SLIDE1_PART, shape_id, None)
+            .expect("removing it again");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(expected.as_str()))],
+        "a removal is a change and must be declared"
+    );
+}
+
+/// Group declares the group it created; ungroup declares the group it
+/// dissolved. Neither declares the members, which were re-parented, not
+/// edited.
+#[test]
+fn group_and_ungroup_declare_the_group_and_not_its_members() {
+    // Two positioned shapes: `group_shapes` refuses position-less members.
+    let original = corpus_pptx("one-title.pptx");
+    let make = |bytes: &[u8]| {
+        add_shape_and_reserialize_recording(
+            bytes,
+            SLIDE1_PART,
+            NewShapeSpec {
+                kind: NewShapeKind::Rectangle,
+                off: (0, 0),
+                ext: (100, 100),
+                text: None,
+                name: None,
+            },
+        )
+        .expect("a positioned shape")
+    };
+    let (one, a, _) = make(&original);
+    let (two, b, _) = make(&one);
+
+    let (grouped, group_id, log) =
+        group_shapes_and_reserialize_recording(&two, SLIDE1_PART, &[a, b]).expect("grouping");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("spTree/shape({})+", group_id.to_hex()).as_str()))],
+        "one touch, naming the new group and not its members"
+    );
+
+    let (_, log) = ungroup_shapes_and_reserialize_recording(&grouped, SLIDE1_PART, group_id)
+        .expect("a group this op built must be dissolvable");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(format!("shape({})-", group_id.to_hex()).as_str()))]
+    );
+}
+
+/// `add_title` declares the title it created, the same record an
+/// `add_shape` makes.
+#[test]
+fn add_title_declares_the_title_it_created() {
+    // A blank slide, so there is no existing title to conflict with.
+    let (with_slide, new_part, _) = add_slide_and_reserialize_recording(&corpus_pptx("one-title.pptx"))
+        .expect("a fresh slide");
+    let (_, title_id, log) =
+        add_title_and_reserialize_recording(&with_slide, &new_part, "Agenda".to_string())
+            .expect("a title on the new slide");
+    assert_eq!(
+        touch_rows(&log),
+        vec![(
+            new_part.as_str(),
+            Some(format!("spTree/shape({})+", title_id.to_hex()).as_str())
+        )]
+    );
 }

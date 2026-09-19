@@ -393,10 +393,11 @@ pub fn compile_timeline(engine: &mut Engine, slide: u32) -> Result<String, XnErr
 /// A literal pass-through to [`Engine::apply_transaction`] — see this
 /// module's own doc comment for why no containment layer belongs here.
 /// Parses and applies `txn_json` — DM-REQ-17's frozen three
-/// (`set_run_text`, `set_shape_transform`, `reset_all`) plus the thirteen
+/// (`set_run_text`, `set_shape_transform`, `reset_all`) plus the twenty
 /// added under that requirement's own growth rule (shape insert/delete/
-/// duplicate, run and paragraph insert/delete, run style, paragraph
-/// alignment, shape fill and line, z-order, and run hyperlink; see
+/// duplicate/group/ungroup, run and paragraph insert/delete, run style,
+/// paragraph alignment and bullets, shape fill/line/shadow, z-order, run
+/// hyperlink, slide background, title, and slide add; see
 /// `xenon_core::transaction::OP_SET_VERSION` for the list) — atomically:
 /// every op
 /// runs against a snapshot of the document and the API-REQ-17 log taken

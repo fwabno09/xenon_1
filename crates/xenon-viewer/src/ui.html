@@ -255,6 +255,7 @@
     text-transform: uppercase; letter-spacing: .4px;
   }
   .shapeRow.locked { opacity: .62; }
+  .shapeRow.inGroupSet { outline: 2px dashed var(--warn); outline-offset: -2px; }
   .shapeRow.locked .k { color: var(--warn); }
   .fieldGrid { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 6px 8px; align-items: center; }
   .fieldGrid label { font-size: 11.5px; color: var(--ink-dim); }
@@ -451,6 +452,31 @@
     <div id="shapeList"></div>
     <div id="shapeNote" class="hint"></div>
 
+    <h2>This slide</h2>
+    <div class="fieldGrid">
+      <label for="bgHex">Background</label><input id="bgHex" type="text" placeholder="RRGGBB">
+      <label for="titleText">Title</label><input id="titleText" type="text" value="Title">
+    </div>
+    <div class="btnRow">
+      <button id="applyBg">Apply background</button>
+      <button id="clearBg">No background fill</button>
+      <button id="addTitleBtn">Add title</button>
+      <button id="addSlideBtn" class="primary">+ New slide</button>
+    </div>
+    <div class="hint">A title is positioned by the slide&rsquo;s layout, so a layout with no title
+      placeholder refuses it. A new slide is appended and copies slide&nbsp;1&rsquo;s layout;
+      there is no op to delete a slide.</div>
+
+    <h2>Group</h2>
+    <div class="hint" id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
+      them, then group. Members must be top-level shapes on this slide, and each must have a
+      position of its own &mdash; a placeholder that inherits its position from the layout (a
+      title, say) is refused until you move it once, which gives it one.</div>
+    <div class="btnRow">
+      <button id="groupBtn" disabled>Group 0 shapes</button>
+      <button id="clearGroupSet">Clear</button>
+    </div>
+
     <h2>Insert a shape</h2>
     <div class="fieldGrid">
       <label for="nkind">Kind</label>
@@ -561,6 +587,22 @@
         you just inserted can have its <em>text</em> edited but not its style or link, and the
         refusal says exactly that. Style an existing run instead, or edit the inserted run&rsquo;s
         text and style a sibling.</div>
+
+      <h2>Effects</h2>
+      <div class="btnRow">
+        <button id="shadowOn">Drop shadow</button>
+        <button id="shadowOff">Remove shadow</button>
+        <button id="ungroupBtn">Ungroup</button>
+      </div>
+      <div class="btnRow">
+        <button id="bulNone">No bullet</button>
+        <button id="bulDot">&bull; Bullet</button>
+        <button id="bulNum">1. Numbered</button>
+      </div>
+      <div class="hint">Bullets act on the paragraph chosen under Text style. &ldquo;No
+        bullet&rdquo; writes an explicit override; there is no op to return a paragraph to
+        inheriting one. The drop shadow is a fixed soft black one &mdash; the engine takes
+        colour, alpha, blur, distance and angle, and this panel does not expose them yet.</div>
 
       <h2>Arrange</h2>
       <div class="btnRow">
@@ -681,7 +723,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, alignment, links and z-order · insert and delete paragraphs and runs · insert, duplicate and delete shapes (the engine’s sixteen ops) · save a copy — still no report export, no before/after compare, no slide add/remove, and no grouping, bullets or slide background</span>
+  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · add slides, titles and slide backgrounds (the engine’s twenty-three ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
 </footer>
 
 <script>
@@ -805,6 +847,7 @@ function applyDeck(state) {
   // generation exists to prevent on the server side.
   slideShapes = [];
   shapesAsked = false;
+  groupSet.clear();
   clearSelection();
   seedInsertDefaults();
   dirty = false;
@@ -1621,6 +1664,18 @@ async function postEdit(txn, label) {
   // server dropped its own render cache on the same event; this drops the
   // page's.
   dropThumbs();
+  // Re-read the deck's own state, because an edit can now change the slide
+  // COUNT (`add_slide`). The strip is sized from `slideCount`, so a stale
+  // one would leave a new slide with no thumbnail and no way to reach it.
+  // Asked of the server rather than predicted from the op, for the same
+  // reason `/api/deck` reads the engine rather than a cache.
+  try {
+    const deck = await (await fetch("/api/deck")).json();
+    if (deck.open && deck.slide_count !== slideCount) {
+      slideCount = deck.slide_count;
+      measureThumb();
+    }
+  } catch (e) { /* the strip keeps its old count; the next open fixes it */ }
   paintStrip();
   await showSlide(current);
   await loadShapes();
@@ -1731,10 +1786,22 @@ function paintShapeList(pending) {
     b.style.marginLeft = (s.depth * 12) + "px";
     const kind = s.kind + (!asked ? " · asking…" : s.readable ? "" : " · read-only here");
     b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
-    b.addEventListener("click", () => selectShape(s.id));
+    b.dataset.id = s.id;
+    b.addEventListener("click", (e) => {
+      // Ctrl/Cmd-click collects the shape for grouping; a plain click
+      // selects it as before. Two gestures for two different sets, so a
+      // user cannot add to one while believing they are changing the other.
+      if (e.ctrlKey || e.metaKey) toggleGroupMember(s.id);
+      else selectShape(s.id);
+    });
     return b;
   });
   list.replaceChildren(...rows);
+  // A shape that is no longer on this slide cannot stay collected.
+  for (const id of [...groupSet]) {
+    if (!slideShapes.some((s) => s.id === id)) groupSet.delete(id);
+  }
+  paintGroupSet();
 
   if (pending) {
     $("shapeNote").className = "hint";
@@ -2279,6 +2346,96 @@ function seedStyleFields() {
   $("align").value = fromEcma[align] || "";
 }
 
+// ---------------------------------------------------------------------------
+// Slide-level ops, grouping, effects.
+// ---------------------------------------------------------------------------
+
+async function addSlide() {
+  const result = await postEdit({ ops: [{ add_slide: {} }] }, "add_slide");
+  const entry = result && (result.applied || []).find((a) => a.op === "add_slide");
+  // The engine reports the new slide's index; go there, since a user who
+  // just made a slide almost certainly wants to see it.
+  if (entry && Number.isInteger(entry.slide)) await showSlide(entry.slide);
+}
+
+async function addTitle() {
+  const result = await postEdit(
+    { ops: [{ add_title: { slide: current, text: $("titleText").value } }] },
+    "add_title"
+  );
+  const created = result && (result.applied || []).map((a) => a.created).find(Boolean);
+  if (created) await selectShape(created);
+}
+
+async function applyBackground(kind) {
+  let fill;
+  if (kind === "none") fill = "none";
+  else {
+    const hex = normHex("bgHex");
+    if (!hex) { logEdit("background colour must be six hex digits (RRGGBB)", "bad"); return; }
+    fill = { solid: hex };
+  }
+  await postEdit({ ops: [{ set_slide_background: { slide: current, fill } }] }, "set_slide_background");
+}
+
+/// The shapes collected for grouping. Separate from the single selection
+/// the rest of the panel acts on, because every other op here takes ONE
+/// target and must not start silently taking several.
+const groupSet = new Set();
+
+function paintGroupSet() {
+  const n = groupSet.size;
+  $("groupBtn").textContent = `Group ${n} shape${n === 1 ? "" : "s"}`;
+  $("groupBtn").disabled = n < 2;
+  for (const row of document.querySelectorAll(".shapeRow")) {
+    row.classList.toggle("inGroupSet", groupSet.has(row.dataset.id));
+  }
+}
+
+function toggleGroupMember(id) {
+  if (groupSet.has(id)) groupSet.delete(id); else groupSet.add(id);
+  paintGroupSet();
+}
+
+async function groupSelected() {
+  if (groupSet.size < 2) return;
+  const targets = [...groupSet];
+  groupSet.clear();
+  paintGroupSet();
+  const result = await postEdit({ ops: [{ group_shapes: { targets } }] }, "group_shapes");
+  const created = result && (result.applied || []).map((a) => a.created).find(Boolean);
+  if (created) await selectShape(created);
+}
+
+async function ungroupSelected() {
+  if (!selectedId) return;
+  const target = selectedId;
+  clearSelection();
+  await postEdit({ ops: [{ ungroup_shapes: { target } }] }, "ungroup_shapes");
+}
+
+async function setShadow(on) {
+  if (!selectedId) return;
+  // A fixed, conventional soft shadow: 40% black, 3pt blur, 2pt offset,
+  // down-right. The engine takes all five values; the panel exposing none
+  // of them is a disclosed simplification, not a limit of the op.
+  const shadow = on
+    ? { color_rgb: "000000", alpha_pct1000: 40000, blur_emu: 38100, dist_emu: 25400, direction_60kdeg: 2700000 }
+    : null;
+  await postEdit({ ops: [{ set_shape_shadow: { target: selectedId, shadow } }] }, "set_shape_shadow");
+}
+
+async function setBullet(kind) {
+  if (!selectedId) return;
+  const bullet = kind === "none" ? "none"
+    : kind === "dot" ? { char: "\u2022" }
+    : { auto_num: "arabicPeriod" };
+  await postEdit(
+    { ops: [{ set_paragraph_bullet: { target: paraTarget(), bullet } }] },
+    "set_paragraph_bullet"
+  );
+}
+
 async function resetAll() {
   await postEdit({ ops: [{ reset_all: {} }] }, "reset_all");
   dirty = false;
@@ -2477,6 +2634,18 @@ $("zForward").addEventListener("click", () => moveZ("forward"));
 $("zFront").addEventListener("click", () => moveZ("front"));
 $("dupBtn").addEventListener("click", duplicateSelected);
 $("applyLine").addEventListener("click", applyLine);
+$("addSlideBtn").addEventListener("click", addSlide);
+$("addTitleBtn").addEventListener("click", addTitle);
+$("applyBg").addEventListener("click", () => applyBackground("solid"));
+$("clearBg").addEventListener("click", () => applyBackground("none"));
+$("groupBtn").addEventListener("click", groupSelected);
+$("clearGroupSet").addEventListener("click", () => { groupSet.clear(); paintGroupSet(); });
+$("ungroupBtn").addEventListener("click", ungroupSelected);
+$("shadowOn").addEventListener("click", () => setShadow(true));
+$("shadowOff").addEventListener("click", () => setShadow(false));
+$("bulNone").addEventListener("click", () => setBullet("none"));
+$("bulDot").addEventListener("click", () => setBullet("dot"));
+$("bulNum").addEventListener("click", () => setBullet("num"));
 $("insPara").addEventListener("click", insertParagraph);
 $("delPara").addEventListener("click", deleteParagraph);
 $("insRun").addEventListener("click", insertRun);

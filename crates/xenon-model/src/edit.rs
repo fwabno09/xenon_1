@@ -813,6 +813,39 @@ pub enum EditError {
     GroupTargetNotTopLevel {
         shape_id: ObjectId,
     },
+    /// One of [`group_shapes_and_reserialize`]'s own `shape_ids` has no
+    /// `a:xfrm` of its own — typically a placeholder that inherits its
+    /// position from its layout.
+    ///
+    /// **Refused because accepting it did two wrong things at once**, both
+    /// found by composing ops rather than by reading this function:
+    ///
+    /// 1. **It wrote a fabricated coordinate into the document.** The
+    ///    group's box is the union of its members' boxes, and
+    ///    [`node_off_ext`] answers `(0, 0)` with zero extent for a node with
+    ///    no transform. That point is not where the member is; it is where
+    ///    a missing value defaults to. A group containing a title placeholder
+    ///    therefore got an `a:off`/`a:chOff` stretched to the slide's
+    ///    top-left corner, written as though it were measured.
+    /// 2. **It made a group nothing could dissolve.**
+    ///    [`ungroup_shapes_and_reserialize`] must remap every child's
+    ///    `a:xfrm` from child space back to slide space, and refuses a child
+    ///    that has none ([`EditError::UngroupChildHasNoXfrm`]). That guard's
+    ///    own doc comment calls such a child "adversarial/malformed input" —
+    ///    true of a file off the wire, false of a group this crate's own
+    ///    grouping op had just built. Group then ungroup was a one-way trip.
+    ///
+    /// Refusing here restores the pair's symmetry: anything this op accepts,
+    /// `ungroup_shapes_and_reserialize` can take apart again. It narrows the
+    /// accepted input and changes nothing about any group this op still
+    /// builds, so no existing successful call's output moves.
+    ///
+    /// A caller who wants the placeholder grouped gives it an explicit
+    /// position first (`set_shape_transform` writes an `a:xfrm`), after
+    /// which it is an ordinary positioned shape and groups normally.
+    GroupTargetHasNoXfrm {
+        shape_id: ObjectId,
+    },
     /// [`ungroup_shapes_and_reserialize`]'s own `group_id` does not resolve
     /// to a [`crate::tree::ShapeNode::Group`] among the named part's own
     /// TOP-LEVEL `p:spTree` children — either no node with this id exists
@@ -1474,6 +1507,14 @@ impl core::fmt::Display for EditError {
             EditError::GroupTargetNotTopLevel { shape_id } => write!(
                 f,
                 "group: shape {} exists but is already nested inside another group",
+                shape_id.to_hex()
+            ),
+            EditError::GroupTargetHasNoXfrm { shape_id } => write!(
+                f,
+                "group: shape {} has no a:xfrm of its own (it inherits its position, \
+                 e.g. from a layout placeholder), so it cannot be placed in a group -- \
+                 and a group containing it could never be ungrouped; give it an explicit \
+                 position with set_shape_transform first",
                 shape_id.to_hex()
             ),
             EditError::UngroupTargetNotFound { group_id } => write!(
@@ -2258,7 +2299,7 @@ pub fn set_run_color_and_reserialize(
 //     number, `p:sldId@id`, and `r:id` are none of them knowable from the
 //     call's arguments — it takes only `pptx_bytes`).
 //
-// Thirteen more joined them as DM-REQ-17's op set grew past its original three
+// Nineteen more joined them as DM-REQ-17's op set grew past its original three
 // (see `xenon_core::transaction::OP_SET_VERSION` for that growth and the
 // rule it follows):
 //
@@ -2301,14 +2342,28 @@ pub fn set_run_color_and_reserialize(
 //     touches and structural records (that function's own doc comment has
 //     the four-case table).
 //
+//   * [`set_paragraph_bullet_and_reserialize_recording`],
+//     [`set_slide_background_and_reserialize_recording`] and
+//     [`set_shape_shadow_and_reserialize_recording`] — one touch each, for
+//     every variant including the explicit "none" forms, which write an
+//     override rather than removing a slot. The background's record is the
+//     only one here naming no shape: a background belongs to the slide.
+//   * [`group_shapes_and_reserialize_recording`] /
+//     [`ungroup_shapes_and_reserialize_recording`] — one touch naming the
+//     group created or dissolved, and none for its members, which are
+//     re-parented rather than edited.
+//   * [`add_title_and_reserialize_recording`] — one touch naming the title
+//     created, the same record `add_shape` makes.
+//
 // Of these, `duplicate_shape` and `set_run_hyperlink` are the two that can
 // record a `StructureChange`: every other rewrites one existing part and
 // adds or removes no package member, so the package-level vocabulary would
 // be an overclaim (each function's own doc comment carries the reasoning).
+// `add_slide_and_reserialize_recording` records structure too, and is
+// listed above.
 //
 // Every OTHER entry point in this module (the run-color convenience
-// wrapper, paragraph bullet, background, group/ungroup, shape shadow, and
-// title-placeholder paths) does NOT record: calling them still returns correct bytes and no
+// wrapper) does NOT record: calling them still returns correct bytes and no
 // `ChangeSet` at all. That is a stated scope limit, not an oversight — a
 // caller must not read "no records" as "nothing changed" for those paths.
 // `Engine`'s own mutation surface (`xenon_core::engine`) therefore exposes
@@ -3281,6 +3336,13 @@ fn run_lifecycle_node_path(shape_id: ObjectId, paragraph: u32, run: u32, verb: &
     )
 }
 
+/// The `node_path` for a slide-level property touch (`p:cSld/p:bg`). A
+/// slide background belongs to the slide, not to any shape on it, so this
+/// path has no `shape(...)` segment at all.
+fn slide_node_path(leaf: &str) -> String {
+    format!("cSld{leaf}")
+}
+
 fn added_shape_node_path(shape_id: ObjectId) -> String {
     shape_lifecycle_node_path("spTree/", shape_id, "+")
 }
@@ -3966,6 +4028,28 @@ pub fn set_slide_background_and_reserialize(
     part_name: &str,
     fill: SlideBackgroundEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_slide_background_and_reserialize_recording(pptx_bytes, part_name, fill)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_slide_background_and_reserialize`]'s own implementation,
+/// additionally returning the IO-REQ-22 [`ChangeSet`] declaring what it
+/// touched.
+///
+/// **The one recording primitive whose record names no shape.** A slide's
+/// background is `p:cSld/p:bg` — a property of the slide itself — so the
+/// node path is slide-relative ([`slide_node_path`]) rather than routed
+/// through a `shape(...)` segment that would have nothing to name.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`set_slide_background_and_reserialize`]'s own.
+pub fn set_slide_background_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    fill: SlideBackgroundEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let rgb_hex = match &fill {
         SlideBackgroundEdit::Solid { rgb_hex } => match parse_rgb_hex(rgb_hex) {
             Some(normalized) => Some(normalized),
@@ -4001,13 +4085,17 @@ pub fn set_slide_background_and_reserialize(
     let bg_pr_bytes = synthesize_bg_pr_xml(rgb_hex.as_deref());
     let new_part_bytes = emit_part_with_bg(&tree, &lifted, bg_pr_bytes);
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(slide_node_path("/bg")))?;
+    Ok((final_bytes, changeset))
 }
 
 // -------------------------------------------------------- group/ungroup path
@@ -4262,6 +4350,29 @@ pub fn group_shapes_and_reserialize(
     part_name: &str,
     shape_ids: &[ObjectId],
 ) -> Result<(Vec<u8>, ObjectId), EditError> {
+    group_shapes_and_reserialize_recording(pptx_bytes, part_name, shape_ids)
+        .map(|(bytes, group_id, _changeset)| (bytes, group_id))
+}
+
+/// [`group_shapes_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// **One touch, naming the group that now exists.** The members are moved
+/// into it, not edited: their own identities, properties and relative
+/// order survive, so they get no records of their own — the same reasoning
+/// [`ungroup_shapes_and_reserialize_recording`] applies in the other
+/// direction. The new group's id is returned and named in the log, so an
+/// audit reader can join the record to the id a caller went on to target.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`group_shapes_and_reserialize`]'s own.
+pub fn group_shapes_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_ids: &[ObjectId],
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
     if shape_ids.len() < 2 {
         return Err(EditError::TooFewGroupTargets {
             count: shape_ids.len(),
@@ -4297,10 +4408,17 @@ pub fn group_shapes_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    let mut min_x = i64::MAX;
-    let mut min_y = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut max_y = i64::MIN;
+    // **Validated in two passes, and the order is deliberate.** Pass one
+    // asks whether each target is a real top-level node at all; pass two
+    // asks whether each one has a position of its own. A request with
+    // problems of both kinds reports the structural one first, because it
+    // is the one a caller cannot fix within the request: a nested target
+    // has to be ungrouped out of its current group, while a missing
+    // position is one `set_shape_transform` away. One interleaved loop
+    // would instead report whichever problem happened to sit on the
+    // earliest-listed target, making the error depend on the caller's
+    // list order rather than on what is actually wrong.
+    let mut nodes: Vec<(ObjectId, &ShapeNode)> = Vec::with_capacity(shape_ids.len());
     for &shape_id in shape_ids {
         let Some(node) = lifted.tree.shapes.iter().find(|n| n.id() == shape_id) else {
             let nested = found_anywhere(&lifted.tree.shapes, shape_id);
@@ -4310,6 +4428,22 @@ pub fn group_shapes_and_reserialize(
                 EditError::GroupTargetNotFound { shape_id }
             });
         };
+        nodes.push((shape_id, node));
+    }
+    // Checked BEFORE `node_off_ext`, whose `(0, 0)` answer for a node with
+    // no transform would otherwise enter the union below as if it were a
+    // measured position. See `EditError::GroupTargetHasNoXfrm`.
+    for &(shape_id, node) in &nodes {
+        if node_xfrm(node).is_none() {
+            return Err(EditError::GroupTargetHasNoXfrm { shape_id });
+        }
+    }
+
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for &(_, node) in &nodes {
         let (off, ext) = node_off_ext(node);
         let (x0, x1) = (off.x, off.x.saturating_add(ext.cx));
         let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
@@ -4347,7 +4481,10 @@ pub fn group_shapes_and_reserialize(
         &new_part_bytes,
     )?;
 
-    Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
+    let created = ObjectId::derive_shape(part_name, minted_id);
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(added_shape_node_path(created)))?;
+    Ok((final_bytes, created, changeset))
 }
 
 /// **Mathematical inverse of [`group_shapes_and_reserialize`]** — see this
@@ -4427,6 +4564,29 @@ pub fn ungroup_shapes_and_reserialize(
     part_name: &str,
     group_id: ObjectId,
 ) -> Result<Vec<u8>, EditError> {
+    ungroup_shapes_and_reserialize_recording(pptx_bytes, part_name, group_id)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`ungroup_shapes_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it removed.
+///
+/// **One touch, naming the group that no longer exists.** Its former
+/// children survive with their own identities intact and are promoted into
+/// the group's parent; they are not edited, only re-parented, so they get
+/// no records of their own — the same "renumbered, not edited" reasoning
+/// [`insert_paragraph_and_reserialize_recording`] applies to its later
+/// siblings.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`ungroup_shapes_and_reserialize`]'s own.
+pub fn ungroup_shapes_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    group_id: ObjectId,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -4577,13 +4737,17 @@ pub fn ungroup_shapes_and_reserialize(
             ),
         })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(deleted_shape_node_path(group_id)))?;
+    Ok((final_bytes, changeset))
 }
 
 // ----------------------------------------------------------- run-list path
@@ -6243,6 +6407,27 @@ pub fn set_shape_shadow_and_reserialize(
     shape_id: ObjectId,
     shadow: Option<ShapeShadowEdit>,
 ) -> Result<Vec<u8>, EditError> {
+    set_shape_shadow_and_reserialize_recording(pptx_bytes, part_name, shape_id, shadow)
+        .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_shape_shadow_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it touched.
+///
+/// **One touch whether the shadow is written or removed** — `None` removes
+/// the outer shadow, which changes the document exactly as much as adding
+/// one does.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`set_shape_shadow_and_reserialize`]'s own.
+pub fn set_shape_shadow_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    shadow: Option<ShapeShadowEdit>,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let write = match &shadow {
         None => None,
         Some(edit) => {
@@ -6335,13 +6520,20 @@ pub fn set_shape_shadow_and_reserialize(
             },
         )?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(shape_pr_node_path(shape_id, "/effectLst/outerShdw")),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // ------------------------------------------------------- title-placeholder path
@@ -6629,6 +6821,25 @@ pub fn add_title_and_reserialize(
     part_name: &str,
     text: String,
 ) -> Result<(Vec<u8>, ObjectId), EditError> {
+    add_title_and_reserialize_recording(pptx_bytes, part_name, text)
+        .map(|(bytes, title_id, _changeset)| (bytes, title_id))
+}
+
+/// [`add_title_and_reserialize`]'s own implementation, additionally
+/// returning the IO-REQ-22 [`ChangeSet`] declaring what it wrote.
+///
+/// One content touch naming the created title shape — the same record
+/// [`add_shape_and_reserialize_recording`] makes, because this is the same
+/// kind of change: one new `p:spTree` child, one part rewritten, no package
+/// member added.
+///
+/// # Errors
+/// Identical to [`add_title_and_reserialize`]'s own.
+pub fn add_title_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    text: String,
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
     if contains_illegal_xml_char(&text) {
         return Err(EditError::InvalidTitleText);
     }
@@ -6702,7 +6913,10 @@ pub fn add_title_and_reserialize(
         &new_part_bytes,
     )?;
 
-    Ok((final_bytes, shape_id))
+    let created = shape_id;
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(part_name, Some(added_shape_node_path(created)))?;
+    Ok((final_bytes, created, changeset))
 }
 
 // ----------------------------------------------------- new-slide path
@@ -7604,6 +7818,38 @@ pub fn set_paragraph_bullet_and_reserialize(
     paragraph_index: u32,
     bullet: ParagraphBulletEdit,
 ) -> Result<Vec<u8>, EditError> {
+    set_paragraph_bullet_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        bullet,
+    )
+    .map(|(bytes, _changeset)| bytes)
+}
+
+/// [`set_paragraph_bullet_and_reserialize`]'s own implementation,
+/// additionally returning the IO-REQ-22 [`ChangeSet`] declaring what it
+/// touched.
+///
+/// **One touch on the paragraph's bullet-choice slot, for all three
+/// variants.** [`ParagraphBulletEdit::None`] writes an explicit
+/// `<a:buNone/>` rather than removing the slot, so it is as much a write as
+/// a glyph or an auto-number — the same "paint nothing" vs. "say nothing"
+/// distinction [`set_shape_fill_and_reserialize_recording`] records on the
+/// fill side.
+///
+/// No structural record: one existing member rewritten.
+///
+/// # Errors
+/// Identical to [`set_paragraph_bullet_and_reserialize`]'s own.
+pub fn set_paragraph_bullet_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    bullet: ParagraphBulletEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let write = match &bullet {
         ParagraphBulletEdit::None => BulletWrite::None,
         ParagraphBulletEdit::Char { ch } => {
@@ -7691,13 +7937,20 @@ pub fn set_paragraph_bullet_and_reserialize(
             ),
         })?;
 
-    reassemble_with_edited_part(
+    let final_bytes = reassemble_with_edited_part(
         pptx_bytes,
         &inventory,
         &opc_limits,
         part_name,
         &new_part_bytes,
-    )
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(paragraph_props_node_path(shape_id, paragraph_index, "/bullet")),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // -------------------------------------------------------- hyperlink path

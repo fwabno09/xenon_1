@@ -297,11 +297,28 @@ fn a_rejected_transaction_exits_2_normally_but_1_under_dry_run() {
 /// `xn_error_exit_code` maps to usage-error (3) outside `--dry-run` -- the
 /// caller's malformed `--txn` file, not the document's fault.
 #[test]
-fn an_op_outside_the_frozen_three_is_a_usage_error_naming_the_unknown_op() {
+/// An op name outside the engine's op set is a usage error (exit 3) that
+/// names the op the caller sent, and writes no output file.
+///
+/// **This test's example op has been re-pointed twice, and that is by
+/// design.** It used `add_slide` -- a real primitive with no op name at the
+/// time -- until DM-REQ-17's additive growth gave it one, at which point
+/// the edit SUCCEEDED and this test failed on the exit code, exactly as a
+/// guard should. `rotate_slide` is used now: no write primitive for it
+/// exists anywhere in `xenon_model::edit`, so it cannot become an op
+/// without someone writing one first.
+///
+/// It is also checked against the engine's own refusal, which lists every
+/// op it accepts. A CLI integration test cannot import `SUPPORTED_OPS`,
+/// but it can read the list the refusal prints -- so if this name ever
+/// joins the set, the failure says so in plain words instead of as an
+/// unexplained `0 != 3`.
+fn an_op_outside_the_op_set_is_a_usage_error_naming_the_unknown_op() {
+    const NOT_AN_OP: &str = "rotate_slide";
     let dir = scratch_dir("unknown_op");
     let fixture = corpus_fixture("one-title.pptx");
-    let txn_json = r#"{"ops":[{"add_slide":{}}]}"#;
-    let txn_path = write_txn(&dir, "txn.json", txn_json);
+    let txn_json = format!(r#"{{"ops":[{{"{NOT_AN_OP}":{{}}}}]}}"#);
+    let txn_path = write_txn(&dir, "txn.json", &txn_json);
     let out = dir.join("never-written.pptx");
 
     let output = run_xenon(&[
@@ -312,13 +329,51 @@ fn an_op_outside_the_frozen_three_is_a_usage_error_naming_the_unknown_op() {
         "-o",
         out.to_str().expect("utf8 path"),
     ]);
-    assert_eq!(exit_code(&output), 3);
-    assert!(!out.exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        exit_code(&output),
+        0,
+        "{NOT_AN_OP:?} was ACCEPTED, so it has joined the op set -- re-point this \
+         test at a name that is still not an op (stderr: {stderr:?})"
+    );
+    assert_eq!(exit_code(&output), 3, "got stderr: {stderr:?}");
+    assert!(!out.exists());
     assert!(stderr.contains("E_INVALID_ARG"), "got stderr: {stderr:?}");
     assert!(
-        stderr.contains("add_slide"),
+        stderr.contains(NOT_AN_OP),
         "the rejected op name should be named in the error, got: {stderr:?}"
+    );
+
+    // The refusal's own `supported_ops` list must not contain the example.
+    // Read from what the engine printed, not from a copy in this file. The
+    // list travels in the error record's `details`, which only `--json`
+    // mode emits (on stdout); the human-mode line above is a one-line
+    // summary and deliberately does not repeat a 20-plus-item list.
+    let json_run = run_xenon(&[
+        "edit",
+        fixture.to_str().expect("utf8 path"),
+        "--txn",
+        txn_path.to_str().expect("utf8 path"),
+        "-o",
+        out.to_str().expect("utf8 path"),
+        "--json",
+    ]);
+    assert!(!out.exists(), "a refused --json run must not write output either");
+    let record = String::from_utf8_lossy(&json_run.stdout);
+    let listed = record
+        .split_once(r#""supported_ops":["#)
+        .and_then(|(_, rest)| rest.split(']').next())
+        .expect("the refusal must list the ops it does accept");
+    assert!(
+        !listed.contains(&format!("\"{NOT_AN_OP}\"")),
+        "{NOT_AN_OP:?} appears in the engine's own supported_ops ({listed}); \
+         re-point this test"
+    );
+    // And a genuine op DOES appear there, so the check above is looking at
+    // a real list rather than passing against an empty one.
+    assert!(
+        listed.contains("\"set_run_text\""),
+        "the list must contain the ops the engine accepts: {listed}"
     );
 }
 

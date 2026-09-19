@@ -487,16 +487,16 @@
 //! module is `pub(crate)`, not reachable from here, hence plain text
 //! rather than an intra-doc link -- see
 //! `crates/xenon-core/src/transaction.rs`) is explicit that the op grammar
-//! covers **sixteen of `xenon_model::edit`'s 36 write primitives** --
+//! covers **twenty-three of `xenon_model::edit`'s 36 write primitives** --
 //! DM-REQ-17's frozen `set_run_text`, `set_shape_transform`, `reset_all`,
 //! plus `add_shape`, `delete_shape`, `set_run_style`,
 //! `set_paragraph_align`, `set_shape_fill`, `reorder_shape_z`,
 //! `duplicate_shape`, `set_shape_line`, `insert_paragraph`,
-//! `delete_paragraph`, `insert_run`, `delete_run` and
-//! `set_run_hyperlink` added under that requirement's own additive-growth
-//! rule -- and that `add_slide` (a working `Engine` mutation method) is
-//! still deliberately not wired into the op set, because it changes the
-//! package's part set and no op in the grammar does. This command inherits that grammar exactly and cannot widen it: a
+//! `delete_paragraph`, `insert_run`, `delete_run`, `set_run_hyperlink`,
+//! `set_paragraph_bullet`, `set_shape_shadow`, `group_shapes`,
+//! `ungroup_shapes`, `set_slide_background`, `add_title` and `add_slide`
+//! added under that requirement's own additive-growth rule. There is no
+//! slide delete or reorder, because no write primitive exists for one. This command inherits that grammar exactly and cannot widen it: a
 //! `--txn` file naming any other op comes back as the engine's own
 //! `E_INVALID_ARG`, unedited, exactly as it would from any other caller of
 //! `apply_transaction`. That refusal now names the op-set version
@@ -782,12 +782,14 @@ runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
 SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
 full statement is printed to stderr on every successful `serialize` run.
 
-`edit` reaches Engine::apply_transaction, whose op grammar covers 16 of
+`edit` reaches Engine::apply_transaction, whose op grammar covers 23 of
 xenon_model::edit's 36 write primitives (set_run_text,
 set_shape_transform, reset_all, add_shape, delete_shape, set_run_style,
 set_paragraph_align, set_shape_fill, reorder_shape_z, duplicate_shape,
 set_shape_line, insert_paragraph, delete_paragraph, insert_run,
-delete_run, set_run_hyperlink -- DM-REQ-17's own whitelist plus the growth that requirement itself provides
+delete_run, set_run_hyperlink, set_paragraph_bullet, set_shape_shadow,
+group_shapes, ungroup_shapes, set_slide_background, add_title, add_slide --
+DM-REQ-17's own whitelist plus the growth that requirement itself provides
 for, not a limit this CLI invented); --changeset-out is not implemented and is
 rejected as an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
 doc comment for why.

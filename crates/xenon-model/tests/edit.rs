@@ -9193,3 +9193,53 @@ fn set_run_hyperlink_and_reserialize_does_not_panic_when_existing_rid_is_u64_max
         Some("https://example.com/plain".to_string()),
     );
 }
+
+/// **Regression: grouping a shape with no position of its own is refused,
+/// rather than fabricating one.**
+///
+/// `TopSibling` (`cNvPr id="2"`) has an empty `<p:spPr/>`. Before this
+/// guard, `group_shapes_and_reserialize` unioned `node_off_ext`'s `(0, 0)`
+/// default into the group's box -- writing a made-up coordinate into the
+/// document -- and produced a group `ungroup_shapes_and_reserialize` then
+/// refused to dissolve (`UngroupChildHasNoXfrm`). Found by composing the
+/// two ops in the viewer, not by reading either one.
+#[test]
+fn group_refuses_a_target_with_no_position_of_its_own() {
+    let original = tiny_pkg_with_group_slide();
+    let positionless = zid(2);
+    let other_positionless = zid(20);
+
+    let err = group_shapes_and_reserialize(&original, SLIDE_PART, &[positionless, other_positionless])
+        .expect_err("a target with no a:xfrm must be refused");
+    assert_eq!(
+        err,
+        EditError::GroupTargetHasNoXfrm {
+            shape_id: positionless
+        }
+    );
+}
+
+/// **A structural problem is reported ahead of a missing position,
+/// whatever order the caller listed the targets in.**
+///
+/// The two targets here have one problem each: `zid(2)` has no position,
+/// `zid(11)` is nested inside another group. The nesting error wins in
+/// BOTH orders, because it is the one that cannot be fixed within the
+/// request. Asserting only one order would not distinguish "structure is
+/// validated first" from "the first-listed target is validated first".
+#[test]
+fn a_nesting_error_outranks_a_missing_position_in_either_order() {
+    let original = tiny_pkg_with_group_slide();
+    let positionless = zid(2);
+    let nested = zid(11);
+
+    for order in [[positionless, nested], [nested, positionless]] {
+        let err = group_shapes_and_reserialize(&original, SLIDE_PART, &order)
+            .expect_err("this request has two problems");
+        assert_eq!(
+            err,
+            EditError::GroupTargetNotTopLevel { shape_id: nested },
+            "order {order:?} must report the nesting problem, not the position one"
+        );
+    }
+}
