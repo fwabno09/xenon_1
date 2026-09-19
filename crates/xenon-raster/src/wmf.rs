@@ -4202,15 +4202,12 @@ mod tests {
         // module's own all-or-nothing contract requires now that the
         // record is implemented at all.
         let base_rect = Some([10i16, 10, 90, 32]);
+        //
+        // A `TA_TOP` record with no Rectangle used to be the first case
+        // here. It is no longer refused -- it takes GDI's own `TA_TOP`
+        // definition instead, see `paint_ext_text` -- and is pinned by
+        // `top_aligned_text_without_a_rectangle_hangs_from_its_own_y`.
         let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
-            (
-                "no Rectangle (neither ETO_OPAQUE nor ETO_CLIPPED)",
-                vec![
-                    record(0x02FB, &pack_font("Arial")),
-                    record(0x012D, &(0u16).to_le_bytes()),
-                    record(0x0A32, &pack_exttextout(10, 10, "hi", 0, None, Some(8))),
-                ],
-            ),
             (
                 "ETO_OPAQUE (fill the rectangle first -- a different record)",
                 vec![
