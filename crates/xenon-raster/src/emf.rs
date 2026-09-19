@@ -214,7 +214,15 @@ const EMR_MODIFYWORLDTRANSFORM: u32 = 36;
 const EMR_SELECTOBJECT: u32 = 37;
 const EMR_CREATEBRUSHINDIRECT: u32 = 39;
 const EMR_DELETEOBJECT: u32 = 40;
+const EMR_LINETO: u32 = 54;
 const EMR_SETMITERLIMIT: u32 = 58;
+const EMR_BEGINPATH: u32 = 59;
+const EMR_ENDPATH: u32 = 60;
+const EMR_CLOSEFIGURE: u32 = 61;
+const EMR_FILLPATH: u32 = 62;
+const EMR_STROKEANDFILLPATH: u32 = 63;
+const EMR_STROKEPATH: u32 = 64;
+const EMR_ABORTPATH: u32 = 68;
 const EMR_COMMENT: u32 = 70;
 const EMR_EXTSELECTCLIPRGN: u32 = 75;
 const EMR_BITBLT: u32 = 76;
@@ -223,6 +231,8 @@ const EMR_EXTCREATEFONTINDIRECTW: u32 = 82;
 const EMR_EXTTEXTOUTW: u32 = 84;
 const EMR_POLYGON16: u32 = 86;
 const EMR_POLYLINE16: u32 = 87;
+const EMR_POLYBEZIERTO16: u32 = 88;
+const EMR_POLYLINETO16: u32 = 89;
 const EMR_POLYPOLYLINE16: u32 = 90;
 const EMR_POLYPOLYGON16: u32 = 91;
 const EMR_EXTCREATEPEN: u32 = 95;
@@ -734,26 +744,7 @@ fn paint_contours(
             }
         }
     }
-    if let PenState::Solid {
-        cosmetic,
-        width_logical,
-        rgb,
-        cap,
-        join,
-    } = dc.pen
-    {
-        let width = if cosmetic {
-            1.0
-        } else {
-            (width_logical as f32 * dc.world.pen_scale()).max(1.0)
-        };
-        let stroke = Stroke {
-            width,
-            line_cap: cap,
-            line_join: join,
-            ..Stroke::default()
-        };
-        let paint = solid_paint(rgb);
+    if let Some((paint, stroke)) = pen_stroke(dc) {
         for contour in contours {
             if contour.len() < 2 {
                 continue;
@@ -772,6 +763,160 @@ fn paint_contours(
         }
     }
     Some(largest_rect_fill)
+}
+
+/// The selected pen as a `tiny-skia` paint and stroke, or `None` for
+/// `PS_NULL` (selected, strokes nothing). `PS_COSMETIC` is exactly one
+/// device pixel; `PS_GEOMETRIC` widths scale by [`Xform::pen_scale`] of
+/// the world transform current *when the stroke happens*, never less than
+/// one pixel.
+fn pen_stroke(dc: &DcState) -> Option<(Paint<'static>, Stroke)> {
+    let PenState::Solid {
+        cosmetic,
+        width_logical,
+        rgb,
+        cap,
+        join,
+    } = dc.pen
+    else {
+        return None;
+    };
+    let width = if cosmetic {
+        1.0
+    } else {
+        (width_logical as f32 * dc.world.pen_scale()).max(1.0)
+    };
+    let stroke = Stroke {
+        width,
+        line_cap: cap,
+        line_join: join,
+        ..Stroke::default()
+    };
+    Some((solid_paint(rgb), stroke))
+}
+
+// ---------------------------------------------------------------------
+// Paths and the current position (module doc comment's "Paths")
+// ---------------------------------------------------------------------
+
+/// One element of a path, **already mapped to canvas pixels** by the
+/// world transform current when the record that added it was played --
+/// GDI's own rule: a path is stored in device space as it is built, so a
+/// later `EMR_SETWORLDTRANSFORM` moves what is added after it, never what
+/// is already there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PathSeg {
+    /// Starts a figure.
+    Move((f32, f32)),
+    Line((f32, f32)),
+    /// A true cubic Bezier: two control points, then the end point. Never
+    /// flattened here -- `tiny-skia` rasterizes the curve itself.
+    Cubic((f32, f32), (f32, f32), (f32, f32)),
+    /// `EMR_CLOSEFIGURE`: a straight edge back to the figure's start.
+    Close,
+}
+
+/// The path state of the device context: GDI's own three states.
+enum PathState {
+    /// No path. Drawing records paint.
+    Idle,
+    /// Between `EMR_BEGINPATH` and `EMR_ENDPATH`: every drawing record adds
+    /// to `segs` instead of painting. `figure_open` is whether a figure is
+    /// in progress -- when it is not, the next current-position record
+    /// (`LINETO`/`POLYLINETO16`/`POLYBEZIERTO16`) first starts one with a
+    /// [`PathSeg::Move`] at the current position.
+    Open { segs: Vec<PathSeg>, figure_open: bool },
+    /// `EMR_ENDPATH` closed the bracket; the path waits for
+    /// `EMR_FILLPATH`/`STROKEPATH`/`STROKEANDFILLPATH`, which consume it.
+    /// Drawing records paint normally again meanwhile.
+    Closed(Vec<PathSeg>),
+}
+
+/// A `tiny-skia` path from path elements. `close_all` closes every figure
+/// left open -- what `EMR_FILLPATH` and `EMR_STROKEANDFILLPATH` do before
+/// painting, and what `EMR_STROKEPATH` does not. `None` for a path with
+/// no drawable geometry (empty, or only moves), which paints nothing.
+fn build_path(segs: &[PathSeg], close_all: bool) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let mut open = false;
+    for seg in segs {
+        match *seg {
+            PathSeg::Move(p) => {
+                if close_all && open {
+                    pb.close();
+                }
+                pb.move_to(p.0, p.1);
+                open = true;
+            }
+            PathSeg::Line(p) => pb.line_to(p.0, p.1),
+            PathSeg::Cubic(c1, c2, p) => pb.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1),
+            PathSeg::Close => {
+                pb.close();
+                open = false;
+            }
+        }
+    }
+    if close_all && open {
+        pb.close();
+    }
+    pb.finish()
+}
+
+/// Paints path elements: the fill first (current brush, current poly-fill
+/// mode, every figure closed), then the outline (current pen) -- GDI's own
+/// order for `StrokeAndFillPath`. The outline closes open figures only
+/// when the path is also filled, which is exactly the difference between
+/// `EMR_STROKEANDFILLPATH` and `EMR_STROKEPATH`.
+fn paint_path(pm: &mut Pixmap, dc: &DcState, segs: &[PathSeg], fill: bool, stroke: bool, mask: Option<&Mask>) {
+    if fill {
+        if let BrushState::Solid { rgb } = dc.brush {
+            if let Some(path) = build_path(segs, true) {
+                pm.fill_path(
+                    &path,
+                    &solid_paint(rgb),
+                    fill_rule_for(dc.poly_fill_mode),
+                    Transform::identity(),
+                    mask,
+                );
+            }
+        }
+    }
+    if stroke {
+        if let Some((paint, pen)) = pen_stroke(dc) {
+            if let Some(path) = build_path(segs, fill) {
+                pm.stroke_path(&path, &paint, &pen, Transform::identity(), mask);
+            }
+        }
+    }
+}
+
+/// The polygon/polyline records inside a path bracket: each contour
+/// becomes its own figure (closed for the polygon forms, open for the
+/// polyline forms) instead of painting. None of them uses or moves the
+/// current position, so the next current-position record starts a fresh
+/// figure from it.
+fn add_contours_to_path(segs: &mut Vec<PathSeg>, figure_open: &mut bool, contours: &[Vec<(f32, f32)>], closed: bool) {
+    for contour in contours {
+        let Some((&first, rest)) = contour.split_first() else {
+            continue;
+        };
+        segs.push(PathSeg::Move(first));
+        segs.extend(rest.iter().map(|&pt| PathSeg::Line(pt)));
+        if closed {
+            segs.push(PathSeg::Close);
+        }
+    }
+    *figure_open = false;
+}
+
+/// Reads a `*16` record's `aPoints` as raw logical `PointS` values.
+fn read_points16(cur: &mut EmfCursor<'_>, count: u32) -> Option<Vec<(i16, i16)>> {
+    let n = usize::try_from(count).ok()?;
+    let mut out = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        out.push((cur.i16_le()?, cur.i16_le()?));
+    }
+    Some(out)
 }
 
 /// Decode an EMF byte stream into a fully-rasterized [`ImagePaint`], per
@@ -912,6 +1057,7 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
     let mut dc_stack: Vec<DcState> = Vec::new();
     let mut objects: std::collections::BTreeMap<u32, GdiObject> = std::collections::BTreeMap::new();
     let mut mask_cache: Option<((i32, i32, i32, i32), Mask)> = None;
+    let mut path = PathState::Idle;
 
     // The omitted-ink gate's two accumulators; see the module doc
     // comment. Both are device-unit areas, comparable against
@@ -954,6 +1100,14 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
             EMR_EOF => {
                 saw_eof = true;
                 break;
+            }
+            EMR_SAVEDC | EMR_RESTOREDC if !matches!(path, PathState::Idle) => {
+                // GDI saves and restores the path with the rest of the
+                // DC. That is not modeled -- the path lives outside the
+                // `Copy` DC state -- so a DC-stack record while a path
+                // exists declines rather than silently keeping the
+                // wrong one. No corpus file does it.
+                return refuse("EMR_SAVEDC/EMR_RESTOREDC while a path exists");
             }
             EMR_SAVEDC => dc_stack.push(dc),
             EMR_RESTOREDC => {
@@ -1078,6 +1232,111 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
             }
             EMR_MOVETOEX => {
                 dc.current_pos = (p.i32_le()?, p.i32_le()?);
+                // Inside a path bracket a move ends the current figure;
+                // the next figure starts lazily, at whatever the current
+                // position is when something is next drawn -- so a run
+                // of moves adds no empty figures.
+                if let PathState::Open { figure_open, .. } = &mut path {
+                    *figure_open = false;
+                }
+            }
+            // ---- paths (module doc comment's "Paths") ---------------
+            EMR_BEGINPATH => {
+                // GDI discards any previous path, open or closed.
+                path = PathState::Open {
+                    segs: Vec::new(),
+                    figure_open: false,
+                };
+            }
+            EMR_ENDPATH => match std::mem::replace(&mut path, PathState::Idle) {
+                PathState::Open { segs, .. } => path = PathState::Closed(segs),
+                _ => return refuse("EMR_ENDPATH with no open path bracket"),
+            },
+            EMR_ABORTPATH => path = PathState::Idle,
+            EMR_CLOSEFIGURE => match &mut path {
+                PathState::Open { segs, figure_open } => {
+                    // Closing with no figure in progress is a no-op, not
+                    // an error: there is nothing to draw an edge back to.
+                    if *figure_open {
+                        segs.push(PathSeg::Close);
+                        *figure_open = false;
+                    }
+                }
+                _ => return refuse("EMR_CLOSEFIGURE outside a path bracket"),
+            },
+            EMR_FILLPATH | EMR_STROKEPATH | EMR_STROKEANDFILLPATH => {
+                let _bounds = p.rect_l()?;
+                // Only a path that `EMR_ENDPATH` completed can be painted;
+                // GDI fails the call for an open bracket or no path at
+                // all, and a stream that asks for it is misread or
+                // malformed. The path is consumed either way.
+                let PathState::Closed(segs) = std::mem::replace(&mut path, PathState::Idle) else {
+                    return refuse("path painted with no completed path");
+                };
+                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
+                paint_path(
+                    &mut pixmap,
+                    &dc,
+                    &segs,
+                    record_type != EMR_STROKEPATH,
+                    record_type != EMR_FILLPATH,
+                    mask.as_ref(),
+                );
+            }
+            EMR_LINETO | EMR_POLYLINETO16 | EMR_POLYBEZIERTO16 => {
+                // The three records that draw *from the current position*
+                // and leave it at their own last point.
+                let world = dc.world.then(to_canvas);
+                let map = |(x, y): (i32, i32)| world.apply(x as f32, y as f32);
+                let mut added = Vec::new();
+                let mut end = dc.current_pos;
+                if record_type == EMR_LINETO {
+                    end = (p.i32_le()?, p.i32_le()?);
+                    added.push(PathSeg::Line(map(end)));
+                } else {
+                    let _bounds = p.rect_l()?;
+                    let count = p.u32_le()?;
+                    let pts: Vec<(i32, i32)> = read_points16(&mut p, count)?
+                        .into_iter()
+                        .map(|(x, y)| (i32::from(x), i32::from(y)))
+                        .collect();
+                    if record_type == EMR_POLYBEZIERTO16 {
+                        // Each curve is (control, control, end). A count
+                        // that is not a whole number of curves has no
+                        // reading that is not a guess.
+                        if pts.len() % 3 != 0 {
+                            return refuse("EMR_POLYBEZIERTO16 count is not a multiple of 3");
+                        }
+                        for c in pts.chunks_exact(3) {
+                            added.push(PathSeg::Cubic(map(c[0]), map(c[1]), map(c[2])));
+                        }
+                    } else {
+                        added.extend(pts.iter().map(|&pt| PathSeg::Line(map(pt))));
+                    }
+                    if let Some(&last) = pts.last() {
+                        end = last;
+                    }
+                }
+                if !added.is_empty() {
+                    let start = PathSeg::Move(map(dc.current_pos));
+                    match &mut path {
+                        PathState::Open { segs, figure_open } => {
+                            if !*figure_open {
+                                segs.push(start);
+                                *figure_open = true;
+                            }
+                            segs.extend(added);
+                        }
+                        PathState::Idle | PathState::Closed(_) => {
+                            let mut segs = Vec::with_capacity(added.len() + 1);
+                            segs.push(start);
+                            segs.extend(added);
+                            let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
+                            paint_path(&mut pixmap, &dc, &segs, false, true, mask.as_ref());
+                        }
+                    }
+                }
+                dc.current_pos = end;
             }
             EMR_EXTSELECTCLIPRGN => {
                 let cb_rgn_data = p.u32_le()?;
@@ -1123,6 +1382,11 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 let count = p.u32_le()?;
                 let world = dc.world.then(to_canvas);
                 let contours = read_contours16(&mut p, &[count], world)?;
+                if let PathState::Open { segs, figure_open } = &mut path {
+                    add_contours_to_path(segs, figure_open, &contours, record_type == EMR_POLYGON16);
+                    pos = record_end;
+                    continue;
+                }
                 let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
                 let rect_fill = paint_contours(
                     &mut pixmap,
@@ -1149,6 +1413,11 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 }
                 let world = dc.world.then(to_canvas);
                 let contours = read_contours16(&mut p, &counts, world)?;
+                if let PathState::Open { segs, figure_open } = &mut path {
+                    add_contours_to_path(segs, figure_open, &contours, record_type == EMR_POLYPOLYGON16);
+                    pos = record_end;
+                    continue;
+                }
                 let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
                 let rect_fill = paint_contours(
                     &mut pixmap,
@@ -1160,6 +1429,12 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
                 largest_rect_fill = largest_rect_fill.max(rect_fill);
             }
             // ---- bounded omitted ink (module doc comment) ------------
+            EMR_EXTTEXTOUTW | EMR_STRETCHDIBITS if matches!(path, PathState::Open { .. }) => {
+                // Inside a path bracket text adds its glyph outlines to
+                // the path, and a bitmap is not path geometry at all.
+                // Neither is modeled, so neither is guessed at.
+                return refuse("text or bitmap inside a path bracket");
+            }
             EMR_EXTTEXTOUTW | EMR_STRETCHDIBITS => {
                 let bounds = p.rect_l()?;
                 // Scaled by the same clamp the canvas was, so the
@@ -1231,6 +1506,15 @@ fn decode_emf_inner(bytes: &[u8], at: &mut Option<(usize, u32)>) -> Option<Image
     }
     if !saw_eof {
         return refuse("stream ended without EMR_EOF");
+    }
+    // A bracket still open at the end swallowed every drawing record
+    // since its `EMR_BEGINPATH` without painting them. GDI would not paint
+    // them either, but a stream that never closes its own bracket is
+    // malformed or misread, so it declines rather than rendering a
+    // picture with a silent hole in it. (A *completed* path that is never
+    // painted is legitimate GDI and paints nothing, exactly as here.)
+    if matches!(path, PathState::Open { .. }) {
+        return refuse("path bracket still open at EMR_EOF");
     }
 
     // The omitted-ink gate, checked once, here -- so a file that omits
