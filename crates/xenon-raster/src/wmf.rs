@@ -39,10 +39,13 @@
 //! | `META_SETROP2` | `R2_COPYPEN`(13, GDI's own default) only -- anything else bails rather than silently painting as if it were a plain copy |
 //! | `META_MOVETO` / `META_LINETO` | current position + a stroked line segment |
 //! | `META_RECTANGLE` / `META_ELLIPSE` | axis-aligned bounding-box fill+stroke |
+//! | `META_ARC` | an open elliptical arc on the same ellipse `META_ELLIPSE` draws, stroked with the current pen, counter-clockwise from the start radial to the end radial ([`arc_path`]) -- GDI's default direction, the only one reachable since `META_SETARCDIRECTION` bails. A window extent that flips exactly one axis (which reverses what counter-clockwise means on the page) bails too |
 //! | `META_POLYGON` / `META_POLYLINE` / `META_POLYPOLYGON` | closed fill+stroke / open stroke-only / multi-contour fill+stroke |
 //! | `META_CREATEPENINDIRECT` | `PS_SOLID`(0) or `PS_NULL`(5) only -- dashed/dotted styles bail |
 //! | `META_CREATEBRUSHINDIRECT` | `BS_SOLID`(0) or `BS_NULL`(1) only -- hatch/pattern/DIB-pattern brushes bail (the ticket's own "solid-color brush fills only -- no hatch/pattern brushes") |
 //! | `META_SELECTOBJECT` / `META_DELETEOBJECT` | the GDI object table (pens/brushes/fonts; index reuse follows GDI's documented "smallest free slot" rule) |
+//! | `META_INTERSECTCLIPRECT` | intersects the DC's rectangular clip region with the record's rectangle; every painting record is clipped to it while it is active ([`apply_clip`]) |
+//! | `META_SELECTCLIPREGION` | the index-0 "no region" form only, which resets the clip to the whole surface. Any other index bails: no region object can exist, because `META_CREATEREGION` bails |
 //! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_DIBBITBLT` | `SRCCOPY`(`0x00CC0020`) only, carrying an uncompressed bottom-up 24-bit `BI_RGB` `BITMAPINFOHEADER` DIB, blitted whole and 1:1 ([`read_dib`]/[`blit_dib`]). Every other raster op, header form, bit depth, compression and a partial source rectangle bail |
 //! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`) and `SRCPAINT`(`0x00EE0086`) -- the last two being the AND-mask/OR-image pair every Windows icon blit is made of ([`ROP_SRCAND`]). The DIB is the 24-bit form above or a two-entry 1-bit mask; the source rectangle must still be the whole bitmap at the origin, but the destination may stretch it ([`blit_dib_rop`]). Every other raster op and DIB form bails |
@@ -69,10 +72,10 @@
 //! `META_DIBBITBLT`/`META_DIBSTRETCHBLT` forms above
 //! (`META_STRETCHDIB`/`META_BITBLT`/
 //! `META_STRETCHBLT`/`META_SETDIBTODEV`/`META_DIBCREATEPATTERNBRUSH`),
-//! every clip-region record
-//! (`META_SELECTCLIPREGION`/`META_INTERSECTCLIPRECT`/
-//! `META_EXCLUDECLIPRECT`/`META_OFFSETCLIPRGN`/`META_CREATEREGION`), the
-//! whole palette family, arcs/pies/chords/round-rects/flood-fills/
+//! every clip-region record other than the two above
+//! (`META_EXCLUDECLIPRECT`/`META_OFFSETCLIPRGN`/`META_CREATEREGION`), the
+//! whole palette family, `META_SETARCDIRECTION`,
+//! pies/chords/round-rects/flood-fills/
 //! set-pixel, viewport records (`META_SETVIEWPORTORG`/`EXT`,
 //! `META_OFFSETWINDOWORG`/`VIEWPORTORG`, `META_SCALEWINDOWEXT`/
 //! `VIEWPORTEXT`), and any WMF opcode this module does not name above at
@@ -193,9 +196,10 @@
 //! resolves a face name to bytes through [`WmfFaces`], and a family it
 //! cannot resolve declines the file rather than being substituted down
 //! here. No raster content beyond the single `META_DIBBITBLT` form above
-//! (`META_DIBSTRETCHBLT` and siblings all bail). No clipping other than
-//! `ETO_CLIPPED`'s own per-record text clip -- every `META_*CLIP*`
-//! record still bails. No dash patterns, hatch/pattern
+//! (`META_DIBSTRETCHBLT` and siblings all bail). No clip regions other
+//! than rectangles -- `ETO_CLIPPED`'s own per-record text clip and
+//! `META_INTERSECTCLIPRECT`'s; every other `META_*CLIP*`/region record
+//! still bails. No dash patterns, hatch/pattern
 //! brushes, or non-`COPYPEN` raster ops. **EMF is not this module's
 //! concern at all** -- `crate::placeholder::sniff_metafile`'s
 //! [`crate::placeholder::MetafileKind::Emf`] arm is untouched, and stays on
@@ -671,6 +675,78 @@ struct DcState {
     bk_mode: u16,
     /// `META_SETTEXTALIGN`'s current value; only [`TA_DEFAULT`] paints.
     text_align: u16,
+    /// The clip region `META_INTERSECTCLIPRECT` built, or `None` for
+    /// GDI's default of no clip region at all (the whole surface). Part of
+    /// the DC on purpose: GDI's `SaveDC`/`RestoreDC` save and restore the
+    /// clip region with everything else, so `META_SAVEDC`'s plain copy
+    /// already has the right semantics. See [`ClipRect`].
+    clip: Option<ClipRect>,
+}
+
+/// A rectangular clip region, in **canvas-normalized** coordinates:
+/// `(logical - window_org) / window_ext` per axis, i.e. [`map_point`]'s
+/// own arithmetic with the canvas size left out, so `0.0..1.0` spans the
+/// canvas on each axis once it exists.
+///
+/// Normalized rather than logical because GDI fixes a clip region in
+/// *device* space at the moment `IntersectClipRect` is called: a later
+/// `META_SETWINDOWORG`/`EXT` moves what subsequent records draw, not the
+/// clip already set. Normalized rather than in canvas pixels because a
+/// clip may be set before the first drawing record allocates the canvas
+/// (and fixes its size); scaling by the canvas size at paint time is the
+/// same multiplication [`map_point`] performs, deferred.
+///
+/// Always stored ordered (`left <= right`, `top <= bottom`), including
+/// after a flipping (negative) window extent. An **empty** region is
+/// representable (`left == right` or `top == bottom`) and is what
+/// intersecting two disjoint rectangles yields: every drawing record
+/// under it paints nothing, exactly as in GDI.
+#[derive(Clone, Copy, PartialEq)]
+struct ClipRect {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl ClipRect {
+    /// The clip rectangle `IntersectClipRect(left, top, right, bottom)`
+    /// adds, under the DC's current window mapping. `None` only for a DC
+    /// with no window established, which the caller refuses first.
+    fn from_logical(dc: &DcState, left: i32, top: i32, right: i32, bottom: i32) -> Option<Self> {
+        if !dc.has_window || dc.window_ext.0 == 0 || dc.window_ext.1 == 0 {
+            return None;
+        }
+        let nx = |x: i32| f64::from(x - dc.window_org.0) / f64::from(dc.window_ext.0);
+        let ny = |y: i32| f64::from(y - dc.window_org.1) / f64::from(dc.window_ext.1);
+        let (x0, x1, y0, y1) = (nx(left), nx(right), ny(top), ny(bottom));
+        Some(Self {
+            left: x0.min(x1),
+            top: y0.min(y1),
+            right: x0.max(x1),
+            bottom: y0.max(y1),
+        })
+    }
+
+    /// GDI's `IntersectClipRect`: the overlap of two regions. Disjoint
+    /// rectangles give an empty one (collapsed onto its own left/top
+    /// edge), never an inverted one.
+    fn intersect(self, other: Self) -> Self {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        Self {
+            left,
+            top,
+            right: self.right.min(other.right).max(left),
+            bottom: self.bottom.min(other.bottom).max(top),
+        }
+    }
+
+    /// Whether this region leaves the whole canvas visible, in which case
+    /// clipping to it is the identity and [`apply_clip`] is skipped.
+    fn covers_canvas(self) -> bool {
+        self.left <= 0.0 && self.top <= 0.0 && self.right >= 1.0 && self.bottom >= 1.0
+    }
 }
 
 impl Default for DcState {
@@ -696,6 +772,7 @@ impl Default for DcState {
             text_color: [0, 0, 0],
             bk_mode: BKMODE_OPAQUE,
             text_align: TA_DEFAULT,
+            clip: None,
         }
     }
 }
@@ -1322,6 +1399,20 @@ fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> 
 /// no `Rectangle` paintable, since the cell rectangle was the only thing
 /// the `TA_TOP` path needed it for.
 ///
+/// A **`TA_TOP` record with no `Rectangle`** has no declared cell to
+/// split, and takes GDI's own definition of `TA_TOP` instead: `Y` is the
+/// top of the cell, so the baseline is one ascent below it,
+/// `Y + ascent / ppem * em` in the substituted face's own metrics. It is
+/// the rule the rectangle split above is measured *against* rather than
+/// a new guess, and it was measured again for this case: on
+/// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 10 (six such
+/// Arial labels, no `SETTEXTALIGN` at all) it scored blurred mean
+/// absolute error 7.382 against PowerPoint, ahead of Arial's own
+/// `usWinAscent` hard-coded (7.413) and of splitting the active clip
+/// rectangle as if it were the cell (7.462). The clip-split loses
+/// because those clip rectangles are the authoring tool's text boxes,
+/// 12 to 16 logical units tall for one 10-unit em, not GDI's cell.
+///
 /// **`ETO_CLIPPED` is honored as a real clip**, not just as the extent
 /// bound it also serves: a hostile record whose `Dx` values run the pen
 /// far past its own declared rectangle paints nothing outside it. A record
@@ -1341,8 +1432,7 @@ fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> 
 /// resolve, a positive or zero `LOGFONT.Height`, an escapement that
 /// disagrees with its orientation, an underlined/struck-out `LOGFONT`, a
 /// non-`TRANSPARENT` background mode, a horizontal or update-CP text
-/// alignment, a `TA_TOP` record with no `Rectangle` to derive a baseline
-/// from, a non-ASCII byte in the string, or a missing `Dx` array. Each is
+/// alignment, a non-ASCII byte in the string, or a missing `Dx` array. Each is
 /// refused rather than approximated for the same reason as everywhere else
 /// in this module, and each is pinned by its own test.
 #[allow(clippy::too_many_arguments)]
@@ -1442,15 +1532,20 @@ fn paint_ext_text(
     let baseline = if vertical == TA_BASELINE {
         f64::from(start_y)
     } else {
-        let Some((_, top, _, bottom)) = rect else {
-            return refuse_text("TA_TOP record carries no Rectangle to derive a baseline from");
-        };
         let (ascent, descent) = crate::glyph::vertical_metrics(face, ppem)?;
         let cell = ascent + descent;
         if !(cell.is_finite() && cell > 0.0) {
             return None;
         }
-        f64::from(top) + f64::from(bottom - top) * f64::from(ascent / cell)
+        match rect {
+            Some((_, top, _, bottom)) => {
+                f64::from(top) + f64::from(bottom - top) * f64::from(ascent / cell)
+            }
+            // No cell to split: GDI's own definition of `TA_TOP` -- the
+            // record's `Y` is the top of the cell, so the baseline sits
+            // one ascent below it (see the doc comment's measurement).
+            None => f64::from(start_y) + em_logical * f64::from(ascent / ppem),
+        }
     };
 
     // GDI's escapement is tenths of a degree, counterclockwise from the
@@ -1630,6 +1725,226 @@ fn stroke_line(
     stroke_polyline(pm, cw, ch, dc, &[from, to])
 }
 
+/// `META_ARC`: an open elliptical arc, stroked with the current pen and
+/// never filled.
+///
+/// `rect` is the arc's bounding rectangle already mapped to canvas space
+/// by [`box_rect`] -- the **same** ellipse [`paint_box`] draws for a
+/// `META_ELLIPSE` with that rectangle, so an arc and an ellipse authored
+/// on one bounding box coincide. `start`/`end` are the record's two
+/// radial points, also mapped: each names a *ray* from the ellipse's
+/// center, and the arc begins and ends where those rays cross the ellipse
+/// ([`arc_path`]). GDI does not require the radial points to lie on the
+/// curve; the corpus file that motivated this arm happens to place them
+/// there, which is also the evidence its field order was read correctly.
+///
+/// Refusals mirror [`stroke_polyline`]'s, for the same reason: `R2_NOP`
+/// paints nothing (exactly), and any other non-`COPYPEN` raster op
+/// declines rather than stroking as a plain copy. A degenerate bounding
+/// rectangle (zero width or height) paints nothing -- there is no ellipse
+/// to take a piece of -- and never divides by zero.
+fn stroke_arc(
+    pm: &mut Pixmap,
+    cw: u32,
+    dc: &DcState,
+    rect: Rect,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> Option<()> {
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    if dc.rop2 != R2_COPYPEN {
+        return None;
+    }
+    let (Some(rgb), Some(width)) = (pen_rgb(dc), pen_width_px(dc, cw)) else {
+        return Some(());
+    };
+    let Some(path) = arc_path(rect, start, end) else {
+        return Some(());
+    };
+    let paint = solid_paint(rgb);
+    let stroke = Stroke {
+        width,
+        ..Stroke::default()
+    };
+    pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    Some(())
+}
+
+/// The canvas-space path of a GDI arc: the piece of the ellipse inscribed
+/// in `rect` from the ray through `start` to the ray through `end`,
+/// swept **counter-clockwise as seen on the canvas**.
+///
+/// **Direction.** GDI's default arc direction is `AD_COUNTERCLOCKWISE`,
+/// and `META_SETARCDIRECTION` is not implemented here (it falls through
+/// to the decoder's refusal arm), so every arc this module can reach is
+/// counter-clockwise. It is evaluated on the canvas, after the
+/// logical-to-canvas mapping. The canvas is y-down, so counter-clockwise
+/// on the page is a *decreasing* `atan2` angle. Evaluating it before the
+/// mapping instead would give the same sweep for every orientation-
+/// preserving window (both extents positive, or both negative) -- and
+/// the one case where the two readings disagree, a window that flips
+/// exactly one axis, is refused at the `META_ARC` arm rather than
+/// decided here: no corpus file draws an arc under one, so there is no
+/// ground truth to choose between them. The direction was settled against PowerPoint's own render of
+/// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 10 rather than
+/// assumed: its four angle marks are the 47, 54, 112 and 128 degree
+/// sweeps this rule gives, matching PowerPoint mark for mark, while the
+/// reversed rule draws the complementary 360-minus-theta loops through
+/// the neighbouring lines and scores measurably worse on the slide
+/// (blurred mean absolute error 7.739 against 7.382).
+///
+/// **Where the ray meets the ellipse.** A point at raster offset
+/// `(dx, dy)` from the center lies on the ray whose ellipse parameter is
+/// `atan2(dy / ry, dx / rx)` -- dividing by the radii first is what turns
+/// a direction into the matching point on a *non-circular* ellipse. That
+/// parameter is invariant under the axis-aligned logical-to-canvas map,
+/// so it does not matter that it is computed after mapping.
+///
+/// Coincident radials (equal parameters) are GDI's documented "draw the
+/// whole ellipse" case. A radial point at the exact center has no
+/// direction; `atan2(0, 0)` is `0` in Rust (never NaN), which starts the
+/// arc at the ellipse's rightmost point -- a defined, panic-free answer
+/// to an input GDI itself leaves undefined.
+///
+/// `None` (paint nothing) for a zero-width or zero-height rectangle.
+fn arc_path(rect: Rect, start: (f32, f32), end: (f32, f32)) -> Option<tiny_skia::Path> {
+    let rx = f64::from(rect.width()) / 2.0;
+    let ry = f64::from(rect.height()) / 2.0;
+    if !(rx > 0.0 && ry > 0.0 && rx.is_finite() && ry.is_finite()) {
+        return None;
+    }
+    let cx = f64::from(rect.left()) + rx;
+    let cy = f64::from(rect.top()) + ry;
+    let param = |p: (f32, f32)| ((f64::from(p.1) - cy) / ry).atan2((f64::from(p.0) - cx) / rx);
+    let t0 = param(start);
+    let t1 = param(end);
+    let tau = std::f64::consts::TAU;
+    // Counter-clockwise on a y-down canvas is a decreasing parameter, so
+    // the sweep runs from `t0` *down* to `t1`.
+    let mut sweep = (t0 - t1).rem_euclid(tau);
+    if !(sweep > 0.0) {
+        sweep = tau;
+    }
+    // At most a quarter turn per cubic keeps the standard
+    // `4/3 tan(delta/4)` approximation well inside a hundredth of a pixel
+    // at this canvas's size.
+    let segments = (sweep / std::f64::consts::FRAC_PI_2).ceil().clamp(1.0, 4.0);
+    let delta = -sweep / segments;
+    let k = 4.0 / 3.0 * (delta / 4.0).tan();
+    let point = |t: f64| (cx + rx * t.cos(), cy + ry * t.sin());
+    let tangent = |t: f64| (-rx * t.sin(), ry * t.cos());
+    let mut pb = PathBuilder::new();
+    let (x0, y0) = point(t0);
+    pb.move_to(x0 as f32, y0 as f32);
+    let mut a = t0;
+    for _ in 0..segments as usize {
+        let b = a + delta;
+        let (p0, d0) = (point(a), tangent(a));
+        let (p3, d3) = (point(b), tangent(b));
+        pb.cubic_to(
+            (p0.0 + k * d0.0) as f32,
+            (p0.1 + k * d0.1) as f32,
+            (p3.0 - k * d3.0) as f32,
+            (p3.1 - k * d3.1) as f32,
+            p3.0 as f32,
+            p3.1 as f32,
+        );
+        a = b;
+    }
+    pb.finish()
+}
+
+/// Whether record `rd_function` can put ink on the canvas -- the records
+/// [`decode_wmf`] brackets with [`apply_clip`] while a clip region is
+/// active. Every other record only changes DC or object-table state, so
+/// snapshotting the canvas around it would be pure cost.
+///
+/// **A new painting arm must be added here**, or it would paint straight
+/// through an active clip. `every_painting_record_honors_an_empty_clip`
+/// pins each opcode listed.
+fn record_paints(rd_function: u16) -> bool {
+    matches!(
+        rd_function,
+        0x0213 // META_LINETO
+            | 0x041B // META_RECTANGLE
+            | 0x0418 // META_ELLIPSE
+            | 0x0817 // META_ARC
+            | 0x0324 // META_POLYGON
+            | 0x0325 // META_POLYLINE
+            | 0x0538 // META_POLYPOLYGON
+            | 0x061D // META_PATBLT
+            | 0x0A32 // META_EXTTEXTOUT
+            | 0x0940 // META_DIBBITBLT
+            | 0x0B41 // META_DIBSTRETCHBLT
+            | 0x0F43 // META_STRETCHDIB
+    )
+}
+
+/// Clips what one record just painted to `clip`: every canvas pixel is
+/// put back to `before` (the canvas as it was before the record, or
+/// all-transparent when the record itself allocated the canvas) wherever
+/// `clip` does not cover it, and blended by coverage along its edges.
+///
+/// **Why after the fact rather than a mask threaded into every helper.**
+/// It makes clipping one operation applied in one place, around every
+/// painting record alike, instead of a parameter every paint helper would
+/// have to take and remember to honor -- and it is exact, not an
+/// approximation: for a source-over paint, `lerp(before, after, cov)` is
+/// algebraically the same pixel `tiny-skia` produces when the same paint
+/// is filled through a coverage mask (`src * a * cov + dst * (1 - a *
+/// cov)`), which is how [`paint_ext_text`] already applies
+/// `ETO_CLIPPED`. The edge coverage is anti-aliased for that same
+/// consistency: the clip rectangle maps to fractional canvas pixels, and
+/// a hard edge would round it to a whole one.
+///
+/// Cost is one canvas-sized copy and one canvas-sized mask per painting
+/// record *while a clip is active* -- the same order of work
+/// [`composite_rop2`] already does per record, and skipped entirely for a
+/// clip that leaves the whole canvas visible.
+///
+/// The blend keeps `tiny-skia`'s premultiplied invariant: each channel is
+/// the same monotonic weighted average of two valid premultiplied pixels,
+/// so no color channel can end above its own alpha.
+fn apply_clip(pm: &mut Pixmap, before: Option<&[u8]>, clip: ClipRect) -> Option<()> {
+    let (w, h) = (pm.width(), pm.height());
+    let rect = Rect::from_ltrb(
+        (clip.left * f64::from(w)) as f32,
+        (clip.top * f64::from(h)) as f32,
+        (clip.right * f64::from(w)) as f32,
+        (clip.bottom * f64::from(h)) as f32,
+    );
+    // An empty (or unrepresentable) region covers nothing: the whole
+    // record is undone.
+    let mask = match rect {
+        Some(r) if r.width() > 0.0 && r.height() > 0.0 => {
+            let mut mask = Mask::new(w, h)?;
+            let mut pb = PathBuilder::new();
+            pb.push_rect(r);
+            if let Some(path) = pb.finish() {
+                mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+            }
+            Some(mask)
+        }
+        _ => None,
+    };
+    let coverage = mask.as_ref().map(Mask::data);
+    for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
+        let cov = coverage.and_then(|c| c.get(i)).copied().unwrap_or(0);
+        if cov == 255 {
+            continue;
+        }
+        let cov = u32::from(cov);
+        for (c, byte) in px.iter_mut().enumerate() {
+            let old = u32::from(before.and_then(|b| b.get(i * 4 + c)).copied().unwrap_or(0));
+            let new = u32::from(*byte);
+            *byte = ((old * (255 - cov) + new * cov + 127) / 255) as u8;
+        }
+    }
+    Some(())
+}
+
 fn push_object(objects: &mut Vec<Option<GdiObject>>, obj: GdiObject) {
     if let Some(slot) = objects.iter_mut().find(|s| s.is_none()) {
         *slot = Some(obj);
@@ -1803,6 +2118,18 @@ fn decode_wmf_inner(
         let params = &bytes[cur.pos..record_end];
         *at = Some((record_index, rd_function));
 
+        // An active clip region is applied around the record as a whole
+        // (see `apply_clip`): the canvas as it stood before the record is
+        // kept so that whatever lands outside the region can be put back.
+        // `None` inside means the record is about to allocate the canvas,
+        // whose "before" is all-transparent.
+        let clip_guard = match dc.clip {
+            Some(clip) if record_paints(rd_function) && !clip.covers_canvas() => {
+                Some((clip, canvas.as_ref().map(|pm| pm.data().to_vec())))
+            }
+            _ => None,
+        };
+
         match rd_function {
             META_EOF => break,
             0x001E => dc_stack.push(dc), // META_SAVEDC
@@ -1905,6 +2232,93 @@ fn decode_wmf_inner(
                 ) {
                     paint_box(pm, canvas_w, &dc, rect, ellipse)?;
                 }
+            }
+            0x0817 => {
+                // META_ARC: YEndArc, XEndArc, YStartArc, XStartArc, then
+                // the bounding rectangle as Bottom, Right, Top, Left --
+                // every field an i16, radial points (Y, X) like the
+                // other scalar setters. Verified against the real corpus
+                // record rather than assumed: read in this order, both
+                // radial points of all four of
+                // `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1`'s arcs
+                // land on the ellipse the rectangle inscribes (to within
+                // integer rounding), which no transposition of the
+                // fields reproduces.
+                if !dc.has_window {
+                    return None;
+                }
+                // A window that flips exactly one axis reverses
+                // orientation, so "counter-clockwise" in logical space is
+                // clockwise on the page. Which of the two GDI means there
+                // is not settled by any corpus file (the only one with
+                // arcs has both extents positive), so it declines rather
+                // than drawing a possibly-complementary sweep -- see
+                // `arc_path`.
+                if (dc.window_ext.0 < 0) != (dc.window_ext.1 < 0) {
+                    return None;
+                }
+                let mut pc = WmfCursor::new(params);
+                let y_end = i32::from(pc.i16_le()?);
+                let x_end = i32::from(pc.i16_le()?);
+                let y_start = i32::from(pc.i16_le()?);
+                let x_start = i32::from(pc.i16_le()?);
+                let bottom = i32::from(pc.i16_le()?);
+                let right = i32::from(pc.i16_le()?);
+                let top = i32::from(pc.i16_le()?);
+                let left = i32::from(pc.i16_le()?);
+                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                if let Some(rect) = box_rect(&dc, canvas_w, canvas_h, left, top, right, bottom) {
+                    let start = map_point(&dc, canvas_w, canvas_h, x_start, y_start);
+                    let end = map_point(&dc, canvas_w, canvas_h, x_end, y_end);
+                    stroke_arc(pm, canvas_w, &dc, rect, start, end)?;
+                }
+            }
+            0x0416 => {
+                // META_INTERSECTCLIPRECT: Bottom, Right, Top, Left (the
+                // same order as META_RECTANGLE). The new clip region is
+                // the old one intersected with this rectangle, or the
+                // rectangle itself when no clip was set (GDI's default
+                // region is the whole surface). Applied to every
+                // painting record while active -- see `apply_clip`.
+                //
+                // Verified against the corpus file behind this arm: each
+                // of `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1`'s
+                // label records is preceded by one of these whose Left
+                // and Top read in this order equal that label's own X and
+                // Y exactly.
+                if !dc.has_window {
+                    return None;
+                }
+                let mut pc = WmfCursor::new(params);
+                let bottom = i32::from(pc.i16_le()?);
+                let right = i32::from(pc.i16_le()?);
+                let top = i32::from(pc.i16_le()?);
+                let left = i32::from(pc.i16_le()?);
+                let rect = ClipRect::from_logical(&dc, left, top, right, bottom)?;
+                dc.clip = Some(match dc.clip {
+                    Some(old) => old.intersect(rect),
+                    None => rect,
+                });
+            }
+            0x012C => {
+                // META_SELECTCLIPREGION: its one parameter indexes the
+                // object table for a region to become the new clip.
+                // Index 0 is the "no region" form -- what GDI records for
+                // `SelectClipRgn(hdc, NULL)` -- and resets the clip to
+                // the whole surface. That is also how LibreOffice's WMF
+                // importer reads a 0 (it resets the clip rather than
+                // looking up slot 0), and in the corpus file behind this
+                // arm slot 0 holds a brush, which no reading could select
+                // as a clip region. Every other index
+                // declines: this module creates no region objects
+                // (`META_CREATEREGION` itself declines), so a nonzero
+                // index can only name a pen, brush or font, which is a
+                // malformed file rather than a clip to guess at.
+                let index = WmfCursor::new(params).u16_le()?;
+                if index != 0 {
+                    return None;
+                }
+                dc.clip = None;
             }
             0x0324 => {
                 // META_POLYGON
@@ -2501,6 +2915,10 @@ fn decode_wmf_inner(
                 trace_decline(rd_function, record_index, "unimplemented record type");
                 return None;
             }
+        }
+
+        if let (Some((clip, before)), Some(pm)) = (clip_guard, canvas.as_mut()) {
+            apply_clip(pm, before.as_deref(), clip)?;
         }
 
         record_index += 1;
@@ -4322,13 +4740,19 @@ mod tests {
     }
 
     #[test]
-    fn top_aligned_text_without_a_rectangle_declines() {
-        // TA_TOP needs the cell rectangle to place a baseline. Without
-        // one it must bail rather than guess from font metrics.
-        assert_eq!(
-            decode_wmf(&baseline_text_wmf(TA_DEFAULT, 0, None), &AhemFaces),
-            None
-        );
+    fn top_aligned_text_without_a_rectangle_hangs_from_its_own_y() {
+        // TA_TOP with no Rectangle: GDI's own definition puts the record's
+        // Y at the top of the cell, so the baseline is one ascent below
+        // it. Ahem is ascent 0.8 / descent 0.2 of a full-em box, so a
+        // 20-unit em at Y=50 inks exactly logical 50..70 -- where the
+        // TA_BASELINE reading of the same record would ink 34..54.
+        let img = decode_wmf(&baseline_text_wmf(TA_DEFAULT, 0, None), &AhemFaces)
+            .expect("TA_TOP text with no Rectangle now paints");
+        let x = img.width * 15 / 100;
+        assert_eq!(px(&img, x, img.height * 45 / 100)[3], 0, "nothing above the cell top");
+        assert_eq!(px(&img, x, img.height * 55 / 100)[3], 255, "ink just below Y");
+        assert_eq!(px(&img, x, img.height * 68 / 100)[3], 255, "ink down to the descent");
+        assert_eq!(px(&img, x, img.height * 72 / 100)[3], 0, "nothing below the cell");
     }
 
     #[test]
@@ -4373,6 +4797,410 @@ mod tests {
         // ignored escapement would have put it.
         let right = px(&img, img.width * 85 / 100, img.height * 79 / 100);
         assert_eq!(right[3], 0, "an ignored escapement would paint here");
+    }
+
+    /// A 100x100 window with a solid pen of logical width `pen_w`
+    /// (color pure green) and whatever `body` records follow, then EOF.
+    fn arc_wmf(pen_w: i16, window_ext: (i16, i16), body: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(window_ext.1, window_ext.0)),
+            record(0x02FA, &pack_pen(PS_SOLID, pen_w, [0, 200, 0])),
+            record(0x012D, &(0u16).to_le_bytes()),
+        ];
+        recs.extend(body);
+        recs.push(record(0x0000, &[]));
+        wrap(&recs, 1)
+    }
+
+    /// `META_ARC` params: YEnd, XEnd, YStart, XStart, Bottom, Right, Top,
+    /// Left -- the order the corpus record was verified in.
+    fn pack_arc(rect: [i16; 4], start: (i16, i16), end: (i16, i16)) -> Vec<u8> {
+        let [left, top, right, bottom] = rect;
+        let mut v = Vec::new();
+        for n in [end.1, end.0, start.1, start.0, bottom, right, top, left] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v
+    }
+
+    /// Strongest alpha within `r` canvas pixels of logical `(x, y)` in a
+    /// 100x100 window -- a stroke's centre line lands mid-pixel, so a
+    /// single-pixel probe would be testing anti-aliasing, not placement.
+    fn ink_near(img: &ImagePaint, x: f64, y: f64, r: i64) -> u8 {
+        let cx = (x * f64::from(img.width) / 100.0) as i64;
+        let cy = (y * f64::from(img.height) / 100.0) as i64;
+        let mut best = 0;
+        for yy in cy - r..=cy + r {
+            for xx in cx - r..=cx + r {
+                if xx >= 0 && yy >= 0 && (xx as u32) < img.width && (yy as u32) < img.height {
+                    best = best.max(px(img, xx as u32, yy as u32)[3]);
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn an_arc_sweeps_counter_clockwise_from_its_start_radial_to_its_end_radial() {
+        // Circle of radius 40 about (50,50). Start ray points right, end
+        // ray points up: counter-clockwise on the page is the short
+        // upper-right quarter. The reversed (clockwise) reading would be
+        // the other three quarters -- exactly the failure that would turn
+        // a small angle mark into a near-full loop.
+        let arc = record(0x0817, &pack_arc([10, 10, 90, 90], (95, 50), (50, 3)));
+        let img = decode_wmf(&arc_wmf(2, (100, 100), vec![arc]), &NoFaces).expect("an arc decodes");
+        let d = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(ink_near(&img, 50.0 + d, 50.0 - d, 2) > 200, "upper-right quarter is the arc");
+        assert!(ink_near(&img, 90.0, 50.0, 2) > 100, "the arc starts on the start ray");
+        assert!(ink_near(&img, 50.0, 10.0, 2) > 100, "and ends on the end ray");
+        for (x, y) in [
+            (50.0 - d, 50.0 - d),
+            (10.0, 50.0),
+            (50.0 - d, 50.0 + d),
+            (50.0, 90.0),
+            (50.0 + d, 50.0 + d),
+        ] {
+            assert_eq!(ink_near(&img, x, y, 2), 0, "({x:.0},{y:.0}) is on the clockwise complement");
+        }
+    }
+
+    #[test]
+    fn an_arc_ends_where_its_ray_crosses_a_non_circular_ellipse() {
+        // An 80x40 box: an endpoint is where the radial RAY crosses the
+        // ellipse, not the point at the ray's angle on a circle. The end
+        // ray here points at (90, 10), 45 degrees up-right on the page;
+        // it crosses this flat ellipse at (50 + 40/sqrt5, 50 - 40/sqrt5)
+        // = (67.9, 32.1), where a circle-angle reading would put it at
+        // (78.3, 35.9).
+        let arc = record(0x0817, &pack_arc([10, 30, 90, 70], (95, 50), (90, 10)));
+        let img = decode_wmf(&arc_wmf(1, (100, 100), vec![arc]), &NoFaces).expect("an arc decodes");
+        let r5 = 40.0 / 5f64.sqrt();
+        assert!(ink_near(&img, 50.0 + r5, 50.0 - r5, 3) > 100, "end point on the flat ellipse");
+        // Past the end point the sweep stops: the top of the ellipse is
+        // outside it.
+        assert_eq!(ink_near(&img, 45.0, 30.0, 2), 0, "the sweep stops at the end ray");
+        // A point on the ellipse mid-sweep: parameter 30 degrees up.
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        assert!(ink_near(&img, 50.0 + 40.0 * c, 50.0 - 20.0 * s, 2) > 100, "mid-sweep on the ellipse");
+        assert_eq!(ink_near(&img, 50.0, 70.0, 2), 0, "the bottom is outside the sweep");
+    }
+
+    #[test]
+    fn coincident_radials_draw_the_whole_ellipse() {
+        let arc = record(0x0817, &pack_arc([10, 10, 90, 90], (95, 50), (95, 50)));
+        let img = decode_wmf(&arc_wmf(2, (100, 100), vec![arc]), &NoFaces).expect("a full-ellipse arc decodes");
+        for (x, y) in [(90.0, 50.0), (50.0, 10.0), (10.0, 50.0), (50.0, 90.0)] {
+            assert!(ink_near(&img, x, y, 2) > 100, "({x},{y}) must be on the full ellipse");
+        }
+        assert_eq!(ink_near(&img, 50.0, 50.0, 3), 0, "an arc is never filled");
+    }
+
+    #[test]
+    fn degenerate_arcs_paint_nothing_and_never_panic() {
+        for rect in [[50, 10, 50, 90], [10, 50, 90, 50], [50, 50, 50, 50]] {
+            let arc = record(0x0817, &pack_arc(rect, (50, 50), (50, 50)));
+            let img = decode_wmf(&arc_wmf(1, (100, 100), vec![arc]), &NoFaces)
+                .expect("a zero-size arc is still well-formed");
+            assert!(img.premultiplied_rgba.iter().all(|&b| b == 0), "{rect:?} must paint nothing");
+        }
+        // A radial point at the exact center has no direction; it must
+        // still decode to a finite arc, not NaN geometry or a panic.
+        let arc = record(0x0817, &pack_arc([10, 10, 90, 90], (50, 50), (50, 10)));
+        assert!(decode_wmf(&arc_wmf(1, (100, 100), vec![arc]), &NoFaces).is_some());
+    }
+
+    #[test]
+    fn an_arc_refuses_what_it_cannot_draw_faithfully() {
+        let arc = || record(0x0817, &pack_arc([10, 10, 90, 90], (95, 50), (50, 3)));
+        // Under a binary raster op other than NOP: declines like every
+        // other stroke.
+        let xor = arc_wmf(1, (100, 100), vec![record(0x0104, &R2_XORPEN.to_le_bytes()), arc()]);
+        assert_eq!(decode_wmf(&xor, &NoFaces), None);
+        // R2_NOP paints nothing, exactly.
+        let nop = arc_wmf(1, (100, 100), vec![record(0x0104, &R2_NOP.to_le_bytes()), arc()]);
+        let img = decode_wmf(&nop, &NoFaces).expect("NOP is exact");
+        assert!(img.premultiplied_rgba.iter().all(|&b| b == 0));
+        // A window flipping exactly one axis reverses what
+        // counter-clockwise means on the page; no corpus evidence says
+        // which reading GDI takes there, so it declines ...
+        for ext in [(100, -100), (-100, 100)] {
+            assert_eq!(decode_wmf(&arc_wmf(1, ext, vec![arc()]), &NoFaces), None, "{ext:?}");
+        }
+        // ... while flipping both axes preserves orientation and draws.
+        assert!(decode_wmf(&arc_wmf(1, (-100, -100), vec![arc()]), &NoFaces).is_some());
+        // A truncated record declines rather than reading past its end.
+        let full = pack_arc([10, 10, 90, 90], (95, 50), (50, 3));
+        let short = arc_wmf(1, (100, 100), vec![record(0x0817, &full[..14])]);
+        assert_eq!(decode_wmf(&short, &NoFaces), None);
+    }
+
+    /// A 100x100 window whose `clip` records run before one opaque
+    /// full-window red `META_PATBLT`.
+    fn clipped_patblt_wmf(clip: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(BS_SOLID, [255, 0, 0], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+        ];
+        recs.extend(clip);
+        recs.push(record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)));
+        recs.push(record(0x0000, &[]));
+        wrap(&recs, 1)
+    }
+
+    /// `META_INTERSECTCLIPRECT` params: Bottom, Right, Top, Left.
+    fn clip_rect(left: i16, top: i16, right: i16, bottom: i16) -> Vec<u8> {
+        record(0x0416, &pack_i16_quad(bottom, right, top, left))
+    }
+
+    fn alpha_at(img: &ImagePaint, x: u32, y: u32) -> u8 {
+        px(img, img.width * x / 100, img.height * y / 100)[3]
+    }
+
+    fn all_red(img: &ImagePaint) -> bool {
+        img.premultiplied_rgba.chunks_exact(4).all(|p| p == [255, 0, 0, 255])
+    }
+
+    fn all_clear(img: &ImagePaint) -> bool {
+        img.premultiplied_rgba.iter().all(|&b| b == 0)
+    }
+
+    #[test]
+    fn intersect_clip_rect_keeps_ink_inside_and_removes_it_outside() {
+        // Set before the first painting record, i.e. before the canvas
+        // even exists -- the normalized clip must still land right.
+        let img = decode_wmf(&clipped_patblt_wmf(vec![clip_rect(25, 25, 75, 75)]), &NoFaces).unwrap();
+        assert_eq!(px(&img, img.width / 2, img.height / 2), [255, 0, 0, 255]);
+        for (x, y) in [(10, 50), (90, 50), (50, 10), (50, 90), (10, 10), (90, 90)] {
+            assert_eq!(alpha_at(&img, x, y), 0, "({x},{y}) is outside the clip");
+        }
+    }
+
+    #[test]
+    fn nested_clip_rects_intersect_and_disjoint_ones_clip_everything() {
+        let img = decode_wmf(
+            &clipped_patblt_wmf(vec![clip_rect(0, 0, 60, 60), clip_rect(40, 40, 100, 100)]),
+            &NoFaces,
+        )
+        .unwrap();
+        assert_eq!(alpha_at(&img, 50, 50), 255, "inside both");
+        assert_eq!(alpha_at(&img, 30, 30), 0, "inside only the first");
+        assert_eq!(alpha_at(&img, 70, 70), 0, "inside only the second");
+        let img = decode_wmf(
+            &clipped_patblt_wmf(vec![clip_rect(0, 0, 40, 40), clip_rect(60, 60, 100, 100)]),
+            &NoFaces,
+        )
+        .unwrap();
+        assert!(all_clear(&img), "disjoint rectangles leave an empty clip");
+        // The corpus file's own idiom: an all-zero rectangle, an empty
+        // clip under which nothing paints.
+        let img = decode_wmf(&clipped_patblt_wmf(vec![clip_rect(0, 0, 0, 0)]), &NoFaces).unwrap();
+        assert!(all_clear(&img));
+    }
+
+    #[test]
+    fn select_clip_region_zero_and_restore_dc_both_lift_the_clip() {
+        let reset = decode_wmf(
+            &clipped_patblt_wmf(vec![clip_rect(0, 0, 0, 0), record(0x012C, &(0u16).to_le_bytes())]),
+            &NoFaces,
+        )
+        .unwrap();
+        assert!(all_red(&reset));
+        let restored = decode_wmf(
+            &clipped_patblt_wmf(vec![
+                record(0x001E, &[]),
+                clip_rect(0, 0, 0, 0),
+                record(0x0127, &(-1i16).to_le_bytes()),
+            ]),
+            &NoFaces,
+        )
+        .unwrap();
+        assert!(all_red(&restored));
+        // ...and a clip set before SAVEDC survives it.
+        let kept = decode_wmf(
+            &clipped_patblt_wmf(vec![clip_rect(0, 0, 0, 0), record(0x001E, &[])]),
+            &NoFaces,
+        )
+        .unwrap();
+        assert!(all_clear(&kept));
+    }
+
+    #[test]
+    fn clip_records_refuse_what_they_cannot_honor() {
+        // A nonzero region index can only name a pen/brush/font here.
+        assert_eq!(
+            decode_wmf(&clipped_patblt_wmf(vec![record(0x012C, &(1u16).to_le_bytes())]), &NoFaces),
+            None
+        );
+        // No window yet: a clip rectangle has no mapping to live in.
+        let recs = vec![clip_rect(0, 0, 10, 10), record(0x0000, &[])];
+        assert_eq!(decode_wmf(&wrap(&recs, 0), &NoFaces), None);
+        // Truncated parameters decline rather than read past the record.
+        assert_eq!(
+            decode_wmf(&clipped_patblt_wmf(vec![record(0x0416, &pack_i16_pair(10, 10))]), &NoFaces),
+            None
+        );
+        assert_eq!(decode_wmf(&clipped_patblt_wmf(vec![record(0x012C, &[])]), &NoFaces), None);
+    }
+
+    #[test]
+    fn every_painting_record_honors_an_empty_clip() {
+        // One well-formed instance of every opcode `record_paints` lists.
+        // Each is decoded twice: without a clip it must paint something
+        // (so the check below is not vacuous), and under an empty clip it
+        // must paint nothing at all. A painting arm missing from
+        // `record_paints` paints straight through the clip and fails
+        // here -- once it is added to this list.
+        let dib = pack_dib(2, 2, 24, 0, [0, 0, 255], [0, 0, 255]);
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&3u16.to_le_bytes());
+        for (x, y) in [(10i16, 10i16), (90, 10), (50, 90)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let mut polypoly = Vec::new();
+        polypoly.extend_from_slice(&1u16.to_le_bytes());
+        polypoly.extend_from_slice(&pts);
+        let painters: Vec<(u16, Vec<u8>)> = vec![
+            (0x0213, pack_i16_pair(90, 90)),
+            (0x041B, pack_i16_quad(90, 90, 10, 10)),
+            (0x0418, pack_i16_quad(90, 90, 10, 10)),
+            (0x0817, pack_arc([10, 10, 90, 90], (95, 50), (50, 3))),
+            (0x0324, pts.clone()),
+            (0x0325, pts.clone()),
+            (0x0538, polypoly),
+            (0x061D, pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            (0x0A32, pack_exttextout(50, 10, "AA", 0, None, Some(20))),
+            (0x0940, pack_dibbitblt(ROP_SRCCOPY, 2, 2, 40, 40, &dib)),
+            (0x0B41, pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 0, 0, 50, 50, 25, 25, &dib)),
+            (0x0F43, pack_stretchdib(ROP_SRCCOPY, 0, 2, 2, 0, 0, 50, 50, 25, 25, &dib)),
+        ];
+        for (op, params) in painters {
+            assert!(record_paints(op), "{op:#06x} must be in record_paints");
+            let build = |clipped: bool| {
+                let mut recs = vec![
+                    record(0x020B, &pack_i16_pair(0, 0)),
+                    record(0x020C, &pack_i16_pair(100, 100)),
+                    record(0x02FA, &pack_pen(PS_SOLID, 2, [0, 0, 0])),
+                    record(0x012D, &(0u16).to_le_bytes()),
+                    record(0x02FC, &pack_brush(BS_SOLID, [255, 0, 0], 0)),
+                    record(0x012D, &(1u16).to_le_bytes()),
+                    record(0x02FB, &pack_font_full("Arial", -20, 0, 400, 0, 0, 0)),
+                    record(0x012D, &(2u16).to_le_bytes()),
+                    record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+                    record(0x012E, &TA_BASELINE.to_le_bytes()),
+                ];
+                if clipped {
+                    recs.push(clip_rect(0, 0, 0, 0));
+                }
+                recs.push(record(op, &params));
+                recs.push(record(0x0000, &[]));
+                wrap(&recs, 3)
+            };
+            let open = decode_wmf(&build(false), &AhemFaces)
+                .unwrap_or_else(|| panic!("{op:#06x} fixture must decode unclipped"));
+            assert!(!all_clear(&open), "{op:#06x} must paint unclipped");
+            let clipped = decode_wmf(&build(true), &AhemFaces)
+                .unwrap_or_else(|| panic!("{op:#06x} fixture must decode clipped"));
+            assert!(all_clear(&clipped), "{op:#06x} painted through an empty clip");
+        }
+    }
+
+    /// A metafile shaped like `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1`'s
+    /// own diagram (`image5.wmf`, not rights-cleared so not embedded),
+    /// record for record in kind and order: a leading `META_ESCAPE`, a
+    /// null-brush green-pen `META_ARC` angle mark, then a label drawn
+    /// inside the file's own clip idiom (reset, empty rectangle, reset,
+    /// TRANSPARENT, reset, the label's box, a `TA_TOP` `META_EXTTEXTOUT`
+    /// with no Rectangle, reset), then a navy `META_POLYLINE` and a red
+    /// `META_ELLIPSE` dot.
+    fn build_geometry_diagram_wmf() -> Vec<u8> {
+        let mut line = Vec::new();
+        line.extend_from_slice(&2u16.to_le_bytes());
+        for n in [5i16, 60, 95, 55] {
+            line.extend_from_slice(&n.to_le_bytes());
+        }
+        let recs = vec![
+            record(0x0626, &[0x0F, 0x00, 0x04, 0x00, 1, 2, 3, 4]),
+            record(0x0103, &(8u16).to_le_bytes()),
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(80, 100)),
+            record(0x02FC, &pack_brush(BS_NULL, [0, 0, 0], 0)), // slot 0
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x02FA, &pack_pen(PS_SOLID, 1, [0, 128, 0])), // slot 1
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x0817, &pack_arc([20, 30, 60, 70], (62, 48), (52, 32))),
+            record(0x02FB, &pack_font_full("Arial", -10, 0, 400, 0, 0, 0)), // slot 2
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x0209, &0u32.to_le_bytes()),
+            record(0x012C, &(0u16).to_le_bytes()),
+            clip_rect(0, 0, 0, 0),
+            record(0x012C, &(0u16).to_le_bytes()),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012C, &(0u16).to_le_bytes()),
+            clip_rect(55, 30, 80, 42),
+            record(0x0A32, &pack_exttextout(30, 55, "Int 1", 0, None, Some(6))),
+            record(0x012C, &(0u16).to_le_bytes()),
+            record(0x0102, &(BKMODE_OPAQUE).to_le_bytes()),
+            record(0x02FA, &pack_pen(PS_SOLID, 1, [0, 0, 128])), // slot 3
+            record(0x012D, &(3u16).to_le_bytes()),
+            record(0x0325, &line),
+            record(0x0104, &R2_COPYPEN.to_le_bytes()),
+            record(0x02FC, &pack_brush(BS_SOLID, [255, 0, 0], 0)), // slot 4
+            record(0x012D, &(4u16).to_le_bytes()),
+            record(0x0418, &pack_i16_quad(52, 42, 48, 38)),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 5)
+    }
+
+    #[test]
+    fn the_geometry_diagram_record_shape_decodes_and_clips_its_label() {
+        // Guards the fuzz below against the trap that silently wasted an
+        // earlier one: a seed that does not decode never reaches the new
+        // arms, because every mutation of it bails before them.
+        let img = decode_wmf(&build_geometry_diagram_wmf(), &AhemFaces)
+            .expect("the fuzz seed must really exercise META_ARC and both clip records");
+        let again = decode_wmf(&build_geometry_diagram_wmf(), &AhemFaces).unwrap();
+        assert_eq!(img.premultiplied_rgba, again.premultiplied_rgba, "deterministic");
+        // "Int 1" is five 10-unit Ahem boxes (the space is blank) on
+        // 6-unit advances from x=55, so unclipped its last box would run
+        // to x=89. Its clip box stops at x=80.
+        let at = |x: u32, y: u32| px(&img, img.width * x / 100, img.height * y / 80)[3];
+        assert_eq!(at(60, 35), 255, "label ink inside its clip box");
+        assert_eq!(at(84, 35), 0, "nothing right of the clip box");
+    }
+
+    #[test]
+    fn no_mutation_of_a_geometry_diagram_can_panic_the_decoder() {
+        // The existing fuzzes seed from files containing none of
+        // META_ARC, META_INTERSECTCLIPRECT or META_SELECTCLIPREGION, so
+        // none reaches the arc geometry, the clip intersection or the
+        // clip restore. This one seeds from a file that contains all
+        // three (asserted to decode by the test above). Deterministic
+        // xorshift, as in the others, so a failure reproduces.
+        let base = build_geometry_diagram_wmf();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut m = base.clone();
+            for _ in 0..(1 + next() as usize % 8) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            let _ = decode_wmf(&m, &AhemFaces);
+        }
     }
 
     /// A polygon covering the whole window, painted over an opaque
