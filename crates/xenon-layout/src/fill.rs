@@ -212,7 +212,39 @@ pub struct FilledLine {
 /// remaining budget (mandatory breaks are about content, not width).
 #[must_use]
 pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<FilledLine> {
-    let mut lines = Vec::new();
+    greedy_fill_lines_hanging(tokens, max_width_emu, max_width_emu)
+}
+
+/// [`greedy_fill_lines`] with a **separate budget for the paragraph's own
+/// first line** — ECMA-376 §21.1.2.2.7's `a:pPr@indent`, which offsets
+/// only that first line's own start from the paragraph's own `@marL`.
+///
+/// Every word of [`greedy_fill_lines`]'s own algorithm description applies
+/// unchanged; the only difference is which budget a given line is measured
+/// against: the line at index 0 takes `first_line_max_width_emu`, every
+/// later line takes `max_width_emu`. Passing the same value for both is
+/// exactly [`greedy_fill_lines`], which is how that function is now
+/// implemented — a paragraph with no authored/inherited `@indent` fills
+/// byte-identically to before this budget existed.
+///
+/// A *hanging* indent (negative `@indent`, what PowerPoint writes on every
+/// bulleted outline level: `marL="342900" indent="-342900"`) starts the
+/// first line to the LEFT of `marL`, so that line has **more** room than
+/// its successors; a positive first-line indent has less. Both fall out of
+/// the caller simply subtracting the resolved `@indent` from the content
+/// width it already computed.
+///
+/// `first_line_max_width_emu <= 0` is a degenerate box, handled exactly as
+/// [`greedy_fill_lines`] already handles a degenerate `max_width_emu`
+/// (REL-REQ-5): no panic, every break-bearing token becomes its own
+/// overflowing line.
+#[must_use]
+pub fn greedy_fill_lines_hanging(
+    tokens: &[MeasuredToken],
+    first_line_max_width_emu: i64,
+    max_width_emu: i64,
+) -> Vec<FilledLine> {
+    let mut lines: Vec<FilledLine> = Vec::new();
     if tokens.is_empty() {
         return lines;
     }
@@ -225,6 +257,17 @@ pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<Fi
 
     let mut i = 0usize;
     while i < tokens.len() {
+        // Which budget the line currently being filled is measured
+        // against. Recomputed every iteration rather than hoisted: a line
+        // can close anywhere in this loop body (and the retreat branch
+        // below `continue`s without advancing `i`), so "how many lines
+        // have already been pushed" is the only reading of "is this still
+        // the first line" that stays correct at every one of those exits.
+        let max_width_emu = if lines.is_empty() {
+            first_line_max_width_emu
+        } else {
+            max_width_emu
+        };
         let next_running = running + tokens[i].advance_emu;
 
         if next_running > max_width_emu && i > line_start {
@@ -272,11 +315,16 @@ pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<Fi
     // never silently drops its own tail content.
     if line_start < tokens.len() {
         let advance_emu: i64 = tokens[line_start..].iter().map(|t| t.advance_emu).sum();
+        let budget = if lines.is_empty() {
+            first_line_max_width_emu
+        } else {
+            max_width_emu
+        };
         lines.push(FilledLine {
             first: line_start,
             last: tokens.len() - 1,
             advance_emu,
-            overflow: advance_emu > max_width_emu,
+            overflow: advance_emu > budget,
         });
     }
 
@@ -1252,6 +1300,94 @@ mod tests {
                 "levels {levels:?}: ranges {runs:?} must exactly partition \
                  0..{} with no gap, overlap, or duplicate",
                 tokens.len()
+            );
+        }
+    }
+
+    // ---- greedy_fill_lines_hanging --------------------------------------
+
+    #[test]
+    fn a_hanging_indent_lets_the_first_line_alone_hold_a_token_the_others_could_not() {
+        // Four equal tokens, every one break-bearing. The continuation
+        // budget (250) holds two per line; the first line's own budget
+        // (350) holds three -- the real shape of a hanging indent, where
+        // `indent` is negative and the first line starts LEFT of `marL`.
+        let tokens = vec![
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Mandatory)),
+        ];
+        let lines = greedy_fill_lines_hanging(&tokens, 350, 250);
+        assert_eq!(
+            lines.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(),
+            vec![(0, 2), (3, 3)],
+            "the first line takes its own wider budget, the rest the              narrower one: {lines:?}"
+        );
+        assert_eq!(
+            greedy_fill_lines(&tokens, 250)
+                .iter()
+                .map(|l| (l.first, l.last))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (2, 3)],
+            "sanity: with no indent at all the same tokens fill two-by-two"
+        );
+    }
+
+    #[test]
+    fn a_first_line_indent_narrows_only_the_first_line() {
+        // The mirror case: a POSITIVE `@indent` (a classic first-line
+        // indent) leaves the first line LESS room than its successors.
+        let tokens = vec![
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Mandatory)),
+        ];
+        let lines = greedy_fill_lines_hanging(&tokens, 150, 350);
+        assert_eq!(
+            lines.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(),
+            vec![(0, 0), (1, 3)],
+            "one token fits the narrowed first line, three the rest: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn equal_budgets_are_exactly_the_plain_fill() {
+        // The identity `greedy_fill_lines` itself now relies on: a
+        // paragraph with no authored/inherited `@indent` must fill
+        // exactly as it did before a first-line budget existed.
+        let tokens = vec![
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(400, Some(BreakOpportunity::Allowed)),
+            token(100, None),
+            token(100, Some(BreakOpportunity::Mandatory)),
+        ];
+        for budget in [0, 1, 99, 250, 350, 1000, 10_000] {
+            assert_eq!(
+                greedy_fill_lines_hanging(&tokens, budget, budget),
+                greedy_fill_lines(&tokens, budget),
+                "budget {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_degenerate_first_line_budget_never_panics() {
+        // REL-REQ-5: a non-positive budget is a degenerate box, not a
+        // crash -- the same contract `greedy_fill_lines` already carries
+        // for `max_width_emu`.
+        let tokens = vec![
+            token(100, Some(BreakOpportunity::Allowed)),
+            token(100, Some(BreakOpportunity::Mandatory)),
+        ];
+        for first in [i64::MIN, -1, 0] {
+            let lines = greedy_fill_lines_hanging(&tokens, first, 1000);
+            assert!(!lines.is_empty(), "first budget {first} dropped all content");
+            assert_eq!(
+                lines.last().expect("non-empty").last,
+                tokens.len() - 1,
+                "first budget {first} must still cover every token"
             );
         }
     }

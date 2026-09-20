@@ -12011,3 +12011,91 @@ fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines()
          PowerPoint's own is rows 180..182. got {band:?}"
     );
 }
+
+// ---------------------------------------------------------------------
+// `a:pPr@indent` -- the paragraph's own FIRST line gets its own wrap box
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+/// slide 14 -- the worst slide in this project's whole measured corpus
+/// before this fix (29.35 blur against PowerPoint's own 960x720 export,
+/// where LibreOffice scores 18.60), and entirely because of where its
+/// body text broke.
+///
+/// The body is a bare `<p:ph idx="1"/>` placeholder with no `a:xfrm` of
+/// its own, so its box comes from `slideMaster1.xml` (`off.x=457200`,
+/// `ext.cx=8229600`), and a bare `<a:bodyPr>`, so both insets are the
+/// ECMA default 91440 EMU. The master's own `bodyStyle` `lvl1pPr` carries
+/// `marL="342900" indent="-342900"` -- a hanging indent -- while every
+/// paragraph on the slide carries `<a:buNone/>`, so nothing consumes that
+/// hanging space and the first line simply starts 342900 EMU (36px at
+/// 960x720) to the left of its own continuation lines.
+///
+/// PowerPoint's export proves it: the first body line's ink runs
+/// x=61..881px while lines 2 and 3 of the same paragraph start at x=96,
+/// i.e. exactly `marL`. This engine used to wrap *every* line against the
+/// narrower `marL` box (7703820 EMU = 808.8px). "makeITfair ist eine
+/// Kampagne von europaeischen" measures 830.4px in Carlito at this
+/// paragraph's own resolved 32pt -- over that 808.8px, under the 844.8px
+/// the first line really has -- so "europaeischen" was pushed down and
+/// the paragraph took 4 lines where PowerPoint takes 3, shifting
+/// everything below it.
+///
+/// Asserted on the *rendered pixels* rather than on internal line
+/// structures: the topmost body-text row band must reach past x=860,
+/// which is unreachable for any line that ends before "europaeischen"
+/// (that shorter line's own ink stops at x=635).
+#[test]
+fn real_world_hanging_indent_gives_a_paragraphs_first_line_its_own_wider_wrap_box() {
+    let Some(bytes) = test_examples_pptx_or_skip(
+        "poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx",
+    ) else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide14 = names
+        .iter()
+        .find(|n| n.ends_with("slide14.xml"))
+        .expect("slide14 exists");
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide14, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    // sldSz 9144000x6858000 (4:3) / 9525 = 960x720 exactly.
+    assert_eq!((w, h), (960, 720));
+
+    let dark = |x: u32, y: u32| -> bool {
+        let idx = ((y * w + x) * 4) as usize;
+        pixels[idx] < 128 && pixels[idx + 1] < 128 && pixels[idx + 2] < 128
+    };
+    // The title ("Make IT fair!") occupies the top of the slide; the body
+    // placeholder starts at master `off.y=1600200` = 168px. Scan from
+    // there for the first row carrying body ink, then take that whole row
+    // band's own horizontal extent. Columns are capped at 730 to stay
+    // clear of the "makeITfair" logo picture (`off.x=7000875` = 735px),
+    // which is the only other ink on this slide.
+    const BODY_TOP: u32 = 168;
+    const LOGO_LEFT: u32 = 730;
+    let row_extent = |y: u32| -> Option<(u32, u32)> {
+        let cols: Vec<u32> = (0..LOGO_LEFT).filter(|&x| dark(x, y)).collect();
+        cols.first().map(|&lo| (lo, *cols.last().expect("non-empty")))
+    };
+    let first_body_row = (BODY_TOP..h)
+        .find(|&y| row_extent(y).is_some())
+        .expect("the body paragraph must paint some ink below the title");
+    let band_end = (first_body_row..h)
+        .find(|&y| row_extent(y).is_none())
+        .unwrap_or(h);
+    let (lo, hi) = (first_body_row..band_end)
+        .filter_map(row_extent)
+        .fold((u32::MAX, 0u32), |(a, b), (c, d)| (a.min(c), b.max(d)));
+
+    assert!(
+        (55..=70).contains(&lo),
+        "the first line starts at `marL + indent` = 0, i.e. at the left          inset alone (PowerPoint's own export: x=61); got x={lo}"
+    );
+    assert!(
+        hi > 860,
+        "the first line must still carry \"europaeischen\" -- PowerPoint's          own export ends this line's ink at x=881, and wrapping it against          the narrower `marL` box instead ends it at x=635; got x={hi}"
+    );
+}

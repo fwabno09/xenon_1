@@ -12,7 +12,7 @@ use xenon_layout::affine::{
     shape_local_transform, sincos_60kdeg, Affine2Fx, FX_ONE,
 };
 use xenon_layout::fill::{
-    greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
+    greedy_fill_lines_hanging, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
 use xenon_layout::math::round_emu;
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene, ResolvedShape};
@@ -3272,7 +3272,7 @@ const PPT_LINE_HEIGHT_PCT1000: i64 = 120_000;
 /// to a cell's own text.
 const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
 
-/// [`greedy_fill_lines`] with one correction it cannot express: a line's
+/// [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) with one correction it cannot express: a line's
 /// **trailing whitespace does not count against the width**.
 ///
 /// `MeasuredToken` carries a single advance, and a UAX #14 break falls
@@ -3291,7 +3291,7 @@ const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
 /// accumulates the line (its spaces are real between words), while
 /// `visible[i]` -- the same token measured without its trailing
 /// whitespace -- is what the fit test uses. Otherwise this is
-/// [`greedy_fill_lines`]'s own first-fit rule, including its
+/// [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines)'s own first-fit rule, including its
 /// "unbreakable over-wide token overflows rather than being split"
 /// behaviour.
 ///
@@ -3367,7 +3367,7 @@ struct TableCellLayout {
 
 /// Lay one table cell's text out against `content_width_emu`, wrapping
 /// each paragraph the same way an ordinary text shape wraps
-/// ([`greedy_fill_lines`] over [`segment_text`]'s UAX #14 break
+/// ([`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) over [`segment_text`]'s UAX #14 break
 /// opportunities), and measure the height the result needs.
 ///
 /// **Why the table path needs its own copy of the wrap rather than
@@ -8992,7 +8992,7 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// directly: every paragraph consumes exactly as many consecutive
 /// `line_index` values as it actually produced — 1 for every case except
 /// a wrapped paragraph (single- or multi-run), which consumes as many as
-/// [`greedy_fill_lines`] returned. `text_runs`' own document ordering
+/// [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) returned. `text_runs`' own document ordering
 /// (every paragraph of one shape contiguous, one shape fully visited
 /// before the next — `resolve_slide_text_runs`'s own tree-DFS traversal)
 /// is what makes a single linear pass with a per-shape reset sufficient;
@@ -9345,6 +9345,49 @@ fn build_glyph_runs(
         let wrap_width_emu = shape_width_emu
             .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
 
+        // **A paragraph's own FIRST line is measured against a different
+        // box than its continuation lines**, whenever `a:pPr@indent` is
+        // non-zero (ECMA-376 21.1.2.2.7): that line starts at
+        // `marL + indent`, every later line at `marL`. The engine already
+        // *positions* the first line that way (`para_first_line_indent_emu`
+        // is handed to `apply_paragraph_alignment` for `idx == 0` only) --
+        // it just never gave that line the matching amount of room to
+        // fill, so a hanging indent (negative `@indent`) wrapped the first
+        // line `-indent` EMU too early.
+        //
+        // Measured on
+        // `Test_Examples/pptx/poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+        // slide14's own body placeholder (960x720, 9525 EMU/px; master
+        // body placeholder `off.x=457200 ext.cx=8229600`, bare
+        // `<a:bodyPr>` so default `lIns/rIns=91440`, master `bodyStyle
+        // lvl1pPr marL="342900" indent="-342900"`, paragraphs carrying
+        // `<a:buNone/>`): the continuation box is 8229600 - 2x91440 -
+        // 342900 = 7703820 EMU = 808.8px, but the first line's own box is
+        // 8229600 - 2x91440 - 0 = 8046720 EMU = 844.8px. "makeITfair ist
+        // eine Kampagne von europaeischen" measures 830.4px in Carlito at
+        // this paragraph's own 32pt -- over the 808.8px this engine used
+        // for every line, under the 844.8px the first line really has.
+        // PowerPoint keeps it on line 1 (its export's own first body line
+        // runs x=61..881px, and its continuation lines start at x=93.6px,
+        // i.e. exactly at `marL`); this engine broke before
+        // "europaeischen" and took 4 lines where PowerPoint takes 3.
+        //
+        // A *bulleted* paragraph is deliberately unaffected:
+        // `para_first_line_indent_emu` is already forced to `0` for one
+        // (its text is tabbed to `marL` and the bullet mark alone takes
+        // `marL + indent`), so its first line keeps the continuation box
+        // it has always had. A pathological indent that would leave the
+        // first line no room at all falls back to the continuation box
+        // rather than handing the filler a degenerate budget (REL-REQ-5).
+        let first_line_wrap_width_emu = wrap_width_emu.map(|w| {
+            let first = w - para_first_line_indent_emu;
+            if first > 0 {
+                first
+            } else {
+                w
+            }
+        });
+
         // ECMA's text CONTENT box: the shape's own box minus its
         // `a:bodyPr` left/right insets minus this paragraph's own
         // `a:pPr@marL`/`@marR`. This -- not the raw shape width -- is what
@@ -9411,8 +9454,14 @@ fn build_glyph_runs(
                 let wrapped = if insets.wrap_none {
                     None
                 } else {
-                    wrap_width_emu
-                        .and_then(|w| wrap_multi_run_paragraph(&seg_runs, run_styles, w))
+                    wrap_width_emu.and_then(|w| {
+                        wrap_multi_run_paragraph(
+                            &seg_runs,
+                            run_styles,
+                            first_line_wrap_width_emu.unwrap_or(w),
+                            w,
+                        )
+                    })
                 };
                 match wrapped {
                     Some(lines) => {
@@ -9471,7 +9520,14 @@ fn build_glyph_runs(
                 let wrapped = if insets.wrap_none {
                     None
                 } else {
-                    wrap_width_emu.and_then(|w| wrap_single_run_paragraph(&run, run_styles, w))
+                    wrap_width_emu.and_then(|w| {
+                        wrap_single_run_paragraph(
+                            &run,
+                            run_styles,
+                            first_line_wrap_width_emu.unwrap_or(w),
+                            w,
+                        )
+                    })
                 };
                 match wrapped {
                     Some(lines) => {
@@ -10523,7 +10579,7 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// so the *fits* decision uses the same measurement that path would
 /// have used) already fits the shape's own resolved width; the shape's
 /// own width can't be found in `scene.shapes` at all (REL-REQ-5, should
-/// never happen for a real resolved shape); or [`greedy_fill_lines`]
+/// never happen for a real resolved shape); or [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines)
 /// itself only ever produced one line (a degenerate/zero-width box can
 /// still legally do this — see that function's own doc comment).
 ///
@@ -10531,7 +10587,7 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// a single `(ObjectId, GlyphRunPaint)`** — the direct consequence of this
 /// function now also applying LR-A3 step 5's "BiDi reorder per line"
 /// clause ([`visual_line_token_runs`], UAX #9 Rule L2) to every line
-/// [`greedy_fill_lines`] itself produced: a line whose own tokens are not
+/// [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) itself produced: a line whose own tokens are not
 /// all the same [`xenon_layout::fill::MeasuredToken::level`] (a genuinely
 /// mixed-direction line — e.g. an LTR-dominant paragraph with a short
 /// embedded RTL phrase) now splits into one entry per maximal same-level
@@ -10591,9 +10647,18 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// attempt is discarded (`None`), falling back to the caller's own
 /// single-line path, which itself degrades the identical way on the
 /// identical failure — never a partially-wrapped paragraph missing lines.
+/// **`first_line_wrap_width_emu`** is the budget for the paragraph's own
+/// first line alone; `wrap_width_emu` is every later line's. The two
+/// differ exactly when `a:pPr@indent` is non-zero on an unbulleted
+/// paragraph -- see `build_glyph_runs`'s own `first_line_wrap_width_emu`
+/// for the measured fixture and why the first line's box is the wider one
+/// under a hanging indent. The whole-paragraph "does this even need to
+/// wrap?" fast path below measures against the FIRST line's budget,
+/// because a paragraph that never wraps *is* its own first line.
 fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
+    first_line_wrap_width_emu: i64,
     wrap_width_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
@@ -10618,7 +10683,7 @@ fn wrap_single_run_paragraph(
         crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
     let unwrapped_width_emu =
         measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem);
-    if unwrapped_width_emu <= wrap_width_emu {
+    if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
     }
 
@@ -10629,7 +10694,7 @@ fn wrap_single_run_paragraph(
     if tokens.is_empty() {
         return None;
     }
-    let lines = greedy_fill_lines(&tokens, wrap_width_emu);
+    let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
     }
@@ -10730,7 +10795,7 @@ fn resolve_run_font(
 /// overwrites it with its own running per-shape counter); `None` for every
 /// case that must fall back to this paragraph's existing unwrapped
 /// rendering unchanged (the whole group already fits; `runs` is empty; no
-/// tokens; [`greedy_fill_lines`] only ever produced one line; or reshaping
+/// tokens; [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) only ever produced one line; or reshaping
 /// any wrapped sub-range failed, REL-REQ-5 should-never-happen).
 ///
 /// **Segmented as one continuous paragraph string, not per run** — a real
@@ -10788,9 +10853,18 @@ fn resolve_run_font(
 /// accounting of this pass's scope (only paragraphs that already wrap;
 /// never a reordered token's own interior shaping; L1/L3/L4 deferred) —
 /// every word of it applies here identically.
+/// **`first_line_wrap_width_emu`** is the budget for the paragraph's own
+/// first line alone; `wrap_width_emu` is every later line's. The two
+/// differ exactly when `a:pPr@indent` is non-zero on an unbulleted
+/// paragraph -- see `build_glyph_runs`'s own `first_line_wrap_width_emu`
+/// for the measured fixture and why the first line's box is the wider one
+/// under a hanging indent. The whole-paragraph "does this even need to
+/// wrap?" fast path below measures against the FIRST line's budget,
+/// because a paragraph that never wraps *is* its own first line.
 fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
+    first_line_wrap_width_emu: i64,
     wrap_width_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     runs.first()?;
@@ -10818,7 +10892,7 @@ fn wrap_multi_run_paragraph(
             measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem)
         })
         .sum();
-    if unwrapped_width_emu <= wrap_width_emu {
+    if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
     }
 
@@ -10828,7 +10902,7 @@ fn wrap_multi_run_paragraph(
         return None;
     }
 
-    let lines = greedy_fill_lines(&tokens, wrap_width_emu);
+    let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
     }
@@ -10964,7 +11038,7 @@ fn measure_paragraph_tokens(
 /// (`measure_with_ahem`). `0` on the REL-REQ-5, should-never-happen case
 /// of `font_bytes` failing to shape at all (never true for the bundled,
 /// tested Carlito weights) — a caller-visible zero-width token rather
-/// than a panic; [`greedy_fill_lines`] itself never divides by a token's
+/// than a panic; [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) itself never divides by a token's
 /// own advance, so a stray zero here cannot corrupt any other token's own
 /// placement, only (in the unreachable failure case) under-measure this
 /// one token.
