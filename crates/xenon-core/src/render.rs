@@ -9306,11 +9306,30 @@ fn build_glyph_runs(
         // directly; a bulleted one's text is tabbed to `marL` while the
         // bullet mark itself takes `marL + indent` (applied in the bullet
         // pass below). See `paragraph_paints_a_bullet` for the fixture.
+        //
+        // **Clamped at the text body's own left edge.** `@indent` places
+        // the first line at `marL + indent`, and a hanging indent can
+        // only hang as far left as `marL` itself reaches -- PowerPoint
+        // does not start a line outside the box it is laying out in.
+        // Real files author the degenerate combination: `Test_Examples/
+        // pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide11's
+        // five red `roundRect` callouts each carry `<a:pPr
+        // indent="-342900" algn="ctr">` with no `@marL` at all (and
+        // `<a:buNone/>`, so nothing consumes the hang), which unclamped
+        // reads as "start 342900 EMU LEFT of this 1752600-EMU box".
+        // PowerPoint lays "Too little studying" out as two ordinary
+        // centred lines in that box, i.e. `marL + indent` clamped to 0,
+        // which is what `.max(0)` here produces: the clamped value is
+        // expressed back as an offset from `marL` so every consumer
+        // below (the line-start offset AND the first line's own wrap
+        // width) keeps reading one number.
         let para_first_line_indent_emu =
             if paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets) {
                 0
             } else {
-                resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
+                let authored =
+                    resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns);
+                para_mar_l_emu.saturating_add(authored).max(0) - para_mar_l_emu
             };
         let shape_width_emu = scene
             .shapes
@@ -9372,14 +9391,25 @@ fn build_glyph_runs(
         // i.e. exactly at `marL`); this engine broke before
         // "europaeischen" and took 4 lines where PowerPoint takes 3.
         //
-        // A *bulleted* paragraph is deliberately unaffected:
-        // `para_first_line_indent_emu` is already forced to `0` for one
-        // (its text is tabbed to `marL` and the bullet mark alone takes
-        // `marL + indent`), so its first line keeps the continuation box
-        // it has always had. A pathological indent that would leave the
-        // first line no room at all falls back to the continuation box
-        // rather than handing the filler a degenerate budget (REL-REQ-5).
+        // A *bulleted* paragraph is deliberately unaffected: its text is
+        // tabbed to `marL` and the bullet mark alone takes `marL +
+        // indent`, so its first line keeps the continuation box it has
+        // always had. That question is asked via
+        // `paragraph_has_a_bullet_mark` rather than
+        // `paragraph_paints_a_bullet` -- an `a:buAutoNum` paragraph is a
+        // bulleted one in PowerPoint even though this engine does not
+        // paint its number yet, and widening its first line because of
+        // this engine's own painting gap wraps real text later than
+        // PowerPoint does. See that function's own doc comment for the
+        // two fixtures that measured it.
+        //
+        // A pathological indent that would leave the first line no room
+        // at all falls back to the continuation box rather than handing
+        // the filler a degenerate budget (REL-REQ-5).
         let first_line_wrap_width_emu = wrap_width_emu.map(|w| {
+            if paragraph_has_a_bullet_mark(shape_id, paragraph_index, paragraph_bullets) {
+                return w;
+            }
             let first = w - para_first_line_indent_emu;
             if first > 0 {
                 first
@@ -10302,6 +10332,51 @@ fn paragraph_paints_a_bullet(
         pb.shape_id == shape_id
             && pb.paragraph_index == paragraph_index
             && matches!(pb.kind, Some(BulletKind::Char(ref g)) if !g.is_empty())
+    })
+}
+
+/// Whether this paragraph **has** a bullet mark at all, whether or not
+/// this engine can paint it -- deliberately a *wider* condition than
+/// [`paragraph_paints_a_bullet`]: it also counts
+/// [`xenon_model::tree::BulletKind::AutoNum`], which resolves here but is
+/// not painted (it needs cross-sibling list-counter state -- see
+/// [`build_glyph_runs`]'s own bullet-painting pass).
+///
+/// The two conditions answer genuinely different questions and must not
+/// be merged:
+///
+/// * *Where does this paragraph's own first line START?* -- that depends
+///   on what is actually drawn, so it asks
+///   [`paragraph_paints_a_bullet`]. An unpainted `a:buAutoNum` leaves the
+///   hanging space empty, and this engine currently starts that
+///   paragraph's own text at `marL + indent` rather than at `marL`. That
+///   is a real, separate, pre-existing gap belonging to the unpainted
+///   auto-number itself, deliberately untouched here.
+/// * *How much room does that first line HAVE?* -- that depends on the
+///   authored paragraph, not on this engine's own painting gaps. An
+///   `a:buAutoNum` paragraph is a bulleted one in PowerPoint: its text is
+///   tabbed to `marL`, so its first line has exactly the same width as
+///   its continuation lines. Widening it by `-indent` because this engine
+///   happens not to paint the number wraps real text later than
+///   PowerPoint does. Measured on `Test_Examples/pptx/poi_customGeo.pptx`
+///   slide21 and `Test_Examples/pptx/poi_aptia.pptx` slide6, both
+///   `a:buAutoNum` lists with an item that fits a `-indent`-widened first
+///   line but not PowerPoint's own: 17.355 -> 22.428 and 9.262 -> 10.814
+///   blur against the PowerPoint export when this asked the narrower
+///   question.
+fn paragraph_has_a_bullet_mark(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_bullets: &[ResolvedParagraphBullet],
+) -> bool {
+    paragraph_bullets.iter().any(|pb| {
+        pb.shape_id == shape_id
+            && pb.paragraph_index == paragraph_index
+            && match pb.kind {
+                Some(BulletKind::Char(ref g)) => !g.is_empty(),
+                Some(BulletKind::AutoNum { .. }) => true,
+                Some(BulletKind::None) | None => false,
+            }
     })
 }
 

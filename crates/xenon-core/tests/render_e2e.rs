@@ -12099,3 +12099,91 @@ fn real_world_hanging_indent_gives_a_paragraphs_first_line_its_own_wider_wrap_bo
         "the first line must still carry \"europaeischen\" -- PowerPoint's          own export ends this line's ink at x=881, and wrapping it against          the narrower `marL` box instead ends it at x=635; got x={hi}"
     );
 }
+
+/// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+/// slide11's red `roundRect` callouts -- the clamp half of the same
+/// `a:pPr@indent` model
+/// `real_world_hanging_indent_gives_a_paragraphs_first_line_its_own_wider_wrap_box`
+/// exercises.
+///
+/// "Content Placeholder 6" (`cNvPr id="15"`, off `(5638800,2819400)` ext
+/// `(1752600,685800)` = x 592..776, y 296..368 at 960x720) authors
+/// `<a:pPr indent="-342900" algn="ctr">` with **no `@marL` at all**, plus
+/// `<a:buNone/>` so nothing consumes the hang. Read literally that says
+/// "start this line 342900 EMU (36px) to the LEFT of a 184px-wide box",
+/// which PowerPoint does not do: its own export lays "Too little
+/// studying" out as two ordinary centred lines, i.e. `marL + indent`
+/// clamped at the text body's own left edge.
+///
+/// Without the clamp the first line is both shifted 36px left AND given
+/// 36px of room it does not have, which is enough to keep "Too little
+/// studying" on one line: measured, one band at cols 597..745 centred on
+/// 671 instead of PowerPoint's two bands centred on 683.5/684.
+#[test]
+fn real_world_a_hanging_indent_with_no_left_margin_to_hang_from_is_clamped_at_the_box_edge() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide11 = names
+        .iter()
+        .find(|n| n.ends_with("slide11.xml"))
+        .expect("slide11 exists");
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide11, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+
+    // The callout is solid C00000 with FFFFFF bold text, so "white pixel
+    // inside this box" is exactly "text pixel". Rows 296..302 and
+    // 362..368 carry the roundRect's own light border and are excluded --
+    // this test is about the two text lines between them.
+    const BOX_L: u32 = 592;
+    const BOX_R: u32 = 776;
+    const TEXT_TOP: u32 = 303;
+    const TEXT_BOT: u32 = 362;
+    let white = |x: u32, y: u32| -> bool {
+        let idx = ((y * w + x) * 4) as usize;
+        pixels[idx] > 200 && pixels[idx + 1] > 200 && pixels[idx + 2] > 200
+    };
+    let row_extent = |y: u32| -> Option<(u32, u32)> {
+        let cols: Vec<u32> = (BOX_L..BOX_R).filter(|&x| white(x, y)).collect();
+        cols.first().map(|&lo| (lo, *cols.last().expect("non-empty")))
+    };
+
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    let mut run: Option<u32> = None;
+    for y in TEXT_TOP..TEXT_BOT {
+        match (row_extent(y).is_some(), run) {
+            (true, None) => run = Some(y),
+            (false, Some(start)) => {
+                bands.push((start, y - 1));
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run {
+        bands.push((start, TEXT_BOT - 1));
+    }
+
+    assert_eq!(
+        bands.len(),
+        2,
+        "PowerPoint wraps \"Too little studying\" onto two centred lines in          this 184px box; an unclamped -342900 EMU hang gives line 0 36px it          does not have and keeps it on one. got bands {bands:?}"
+    );
+    let box_mid = f64::from(BOX_L + BOX_R) / 2.0;
+    for (top, bot) in bands {
+        let (lo, hi) = (top..=bot)
+            .filter_map(row_extent)
+            .fold((u32::MAX, 0u32), |(a, b), (c, d)| (a.min(c), b.max(d)));
+        let mid = f64::from(lo + hi) / 2.0;
+        assert!(
+            (mid - box_mid).abs() <= 6.0,
+            "each line is centred in the box (PowerPoint's own two lines              centre on 683.5 and 684.0, box centre 684.0); rows {top}..{bot}              span {lo}..{hi}, centre {mid}"
+        );
+    }
+}
