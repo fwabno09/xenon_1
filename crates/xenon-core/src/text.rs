@@ -989,6 +989,46 @@ pub fn shape_line_top_offset_emu(
     sz_centipt: i32,
     font_bytes: Option<&[u8]>,
 ) -> i64 {
+    shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font_bytes, None)
+}
+
+/// [`shape_line_top_offset_emu`] with the owning shape's own
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` (Pct1000) applied to the
+/// ascent term — `None` is exactly [`shape_line_top_offset_emu`], so a
+/// shape with no autofit reduction places its first baseline
+/// bit-for-bit where it always has.
+///
+/// **Autofit's line-spacing reduction shrinks the FIRST line's own box
+/// too, not only the gaps between lines.** ECMA-376 states
+/// `@lnSpcReduction` as a reduction of line spacing, and this engine
+/// already applies it to every advance *between* lines
+/// (`crate::render::reduce_by_ln_spc_reduction`); the first line's
+/// distance from the text-box top was left at its full, unreduced
+/// ascent, so a shape that autofits sat several px too low as a whole.
+///
+/// Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide48's body
+/// placeholder (960x720, `<a:normAutofit fontScale="62500"
+/// lnSpcReduction="20000"/>`, `off.y=1905000` = 200px, default
+/// `tIns=45720` = 4.8px, resolved ~32.8px em): PowerPoint's first text
+/// row is 6px above this engine's. `ascent x (1 - reduction)` predicts
+/// exactly that 6.2px; the alternative reading — reduce the whole line
+/// box and subtract the descent — predicts 8.0px and is measurably
+/// wrong here. The same prediction holds at a different reduction on
+/// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik`
+/// slide14 (`lnSpcReduction="10000"`): 4.1px predicted, 5px measured
+/// band-to-band.
+///
+/// Clamped exactly as `crate::render::reduce_by_ln_spc_reduction` clamps
+/// (REL-REQ-5): a pathological `> 100%` authored reduction collapses the
+/// ascent to zero, never past it, and `saturating_sub` keeps a
+/// preserved-as-authored value near `i32::MIN` from overflowing.
+#[must_use]
+pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
+    insets: TextInsets,
+    sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+    ln_spc_reduction_pct1000: Option<i32>,
+) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
     let ascent_minus_em = font_bytes
         .and_then(win_ascent_ratio_pct1000)
@@ -997,8 +1037,18 @@ pub fn shape_line_top_offset_emu(
                 i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
                 100_000,
             );
+            let reduced_asc_pct1000 = match ln_spc_reduction_pct1000 {
+                Some(reduction) => {
+                    let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
+                    round_emu(
+                        i128::from(scaled_asc_pct1000) * i128::from(factor),
+                        100_000,
+                    )
+                }
+                None => scaled_asc_pct1000,
+            };
             round_emu(
-                i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
+                i128::from(sz_emu) * i128::from(reduced_asc_pct1000 - 100_000),
                 100_000,
             )
         });
@@ -5848,6 +5898,78 @@ mod tests {
              verbatim from its bag-preserved bytes: {spacing:?}"
         );
         assert_eq!(spacing[2].empty_line_sz_centipt, None);
+    }
+
+    /// `a:normAutofit/@lnSpcReduction` scales the first baseline's own
+    /// ascent, and `None` leaves it bit-for-bit where it always was.
+    ///
+    /// The 20% case is `Test_Examples/pptx/poi_customGeo.pptx` slide48's
+    /// own `<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>`;
+    /// the 10% case is
+    /// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+    /// slide14's. Both are asserted against the same arithmetic stated
+    /// independently here (ascent ratio x factor, minus the raster's own
+    /// baked-in 1em) rather than against a copied magic number, so a
+    /// change to the formula cannot quietly re-bless itself.
+    #[test]
+    fn ln_spc_reduction_scales_the_first_baselines_own_ascent() {
+        let insets = TextInsets::ZERO;
+        let sz_centipt = 3200;
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let font = Some(crate::fonts::CARLITO_REGULAR);
+        let asc_pct1000 =
+            win_ascent_ratio_pct1000(crate::fonts::CARLITO_REGULAR).expect("bundled font has OS/2");
+
+        assert_eq!(
+            shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font, None),
+            shape_line_top_offset_emu(insets, sz_centipt, font),
+            "no a:normAutofit reduction must be bit-for-bit the old model"
+        );
+
+        for reduction in [10_000i32, 20_000] {
+            let factor = 100_000 - reduction;
+            let expected = round_emu(
+                i128::from(sz_emu)
+                    * i128::from(
+                        round_emu(i128::from(asc_pct1000) * i128::from(factor), 100_000) - 100_000,
+                    ),
+                100_000,
+            );
+            assert_eq!(
+                shape_line_top_offset_emu_with_ln_spc_reduction(
+                    insets,
+                    sz_centipt,
+                    font,
+                    Some(reduction)
+                ),
+                expected,
+                "lnSpcReduction {reduction} must scale the ascent term"
+            );
+        }
+
+        // REL-REQ-5: a pathological authored value collapses the ascent
+        // to zero, never past it -- the same clamp
+        // `crate::render::reduce_by_ln_spc_reduction` applies to every
+        // advance between lines.
+        let collapsed = round_emu(i128::from(sz_emu) * i128::from(-100_000i64), 100_000);
+        for reduction in [100_000i32, 250_000, i32::MIN] {
+            let got =
+                shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font, Some(reduction));
+            if reduction < 0 {
+                assert_eq!(
+                    got,
+                    shape_line_top_offset_emu(insets, sz_centipt, font),
+                    "a negative reduction clamps back to the full ascent, \
+                     never grows it: {reduction}"
+                );
+            } else {
+                assert_eq!(
+                    got, collapsed,
+                    "a >=100% reduction collapses the ascent to zero, never \
+                     past it: {reduction}"
+                );
+            }
+        }
     }
 
     /// A run-less paragraph with no `@sz` of its own inherits the same

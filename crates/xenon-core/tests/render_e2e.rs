@@ -12187,3 +12187,52 @@ fn real_world_a_hanging_indent_with_no_left_margin_to_hang_from_is_clamped_at_th
         );
     }
 }
+
+/// `Test_Examples/pptx/poi_customGeo.pptx` slide48 -- the pixel half of
+/// `crate`-side `ln_spc_reduction_scales_the_first_baselines_own_ascent`.
+///
+/// Its body placeholder (`<p:ph idx="1"/>`, `off.y=1905000` = 200px,
+/// default `tIns=45720` = 4.8px) authors `<a:normAutofit fontScale="62500"
+/// lnSpcReduction="20000"/>` and no `a:lnSpc` anywhere, so the default
+/// pitch -- the one the first baseline's own winAscent term models -- is
+/// the height actually in force, and PowerPoint's 20% line-spacing
+/// reduction applies to it.
+///
+/// PowerPoint's own export starts the body's first text row at y=207.
+/// With the first baseline's ascent left unreduced this engine started it
+/// at y=213: the whole block, not one line, sat 6px low.
+#[test]
+fn real_world_autofit_ln_spc_reduction_lifts_the_whole_text_block_not_just_the_gaps() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_customGeo.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide48 = names
+        .iter()
+        .find(|n| n.ends_with("slide48.xml"))
+        .expect("slide48 exists");
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide48, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+
+    // The blue title banner occupies rows 47..145; scanning from 160
+    // reaches the body placeholder's own first text row and nothing else.
+    const BODY_SCAN_TOP: u32 = 160;
+    let dark_row = |y: u32| -> bool {
+        (0..w).any(|x| {
+            let idx = ((y * w + x) * 4) as usize;
+            pixels[idx] < 128 && pixels[idx + 1] < 128 && pixels[idx + 2] < 128
+        })
+    };
+    let first_body_row = (BODY_SCAN_TOP..h)
+        .find(|&y| dark_row(y))
+        .expect("the body placeholder must paint text below the title banner");
+
+    let delta = i64::from(first_body_row) - 207;
+    assert!(
+        delta.abs() <= 2,
+        "PowerPoint's own export starts this autofit-reduced body at y=207;          leaving the first baseline's ascent unreduced started it at y=213.          got y={first_body_row}"
+    );
+}

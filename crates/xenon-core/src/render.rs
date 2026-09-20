@@ -9647,8 +9647,6 @@ fn build_glyph_runs(
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
         let first = &out[k].1;
-        let base_top_offset =
-            crate::text::shape_line_top_offset_emu(insets, first.sz_centipt, first.font_bytes);
         // This shape's own `para_gaps` entries, in ascending `line_index`
         // order (built that way above — paragraphs are only ever appended
         // in increasing order) — a two-pointer walk alongside `out[k..end]`
@@ -9685,6 +9683,45 @@ fn build_glyph_runs(
         // first-line placement, which was already within ~5px of the real
         // PowerPoint export; only the advances BETWEEN lines change here.
         let gaps = paragraph_advances_for(shape_id, &para_gaps);
+        // `a:bodyPr/a:normAutofit/@lnSpcReduction` is a SHAPE-level value
+        // broadcast identically onto every one of this shape's paragraph
+        // entries (`crate::text::ResolvedParagraphSpacing::
+        // ln_spc_reduction_pct1000`'s own doc comment), so the first
+        // entry carries it for the whole shape; an entry-less shape (no
+        // resolved paragraphs) degrades to "no reduction", which is what
+        // it had before this was read here at all.
+        //
+        // **Only when the first line's height is the DEFAULT pitch.**
+        // `base_top_offset` models the first baseline as a multiple of
+        // the font's own winAscent and never consults a paragraph's own
+        // authored `a:lnSpc` -- so for a paragraph that authors one, the
+        // ascent it scales is already not the height PowerPoint is
+        // using, and scaling it by the reduction alone overshoots.
+        // Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide38
+        // (body `<a:normAutofit fontScale="85000" lnSpcReduction=
+        // "20000"/>` AND every paragraph authoring `<a:lnSpc><a:spcPct
+        // val="120000"/>`): PowerPoint's own first text row is 207px,
+        // this engine's unreduced one 206px, and reducing it puts it at
+        // 199px. Its slide48 sibling (same 20% reduction, no authored
+        // `a:lnSpc`) moves the right way by the same 6-7px. So the
+        // reduction applies exactly where the default pitch it scales is
+        // the one actually in force.
+        let shape_ln_spc_reduction = gaps
+            .first()
+            .filter(|g| g.authored_line_height_emu.is_none())
+            .and_then(|g| g.ln_spc_reduction_pct1000);
+        // The shape's own first baseline, reduced by that same
+        // `@lnSpcReduction`: autofit shrinks the first line's own box,
+        // not only the advances between lines -- see
+        // `crate::text::shape_line_top_offset_emu_with_ln_spc_reduction`
+        // for the two fixtures that measured it. A shape with no
+        // `a:normAutofit` reduction is unaffected, bit-for-bit.
+        let base_top_offset = crate::text::shape_line_top_offset_emu_with_ln_spc_reduction(
+            insets,
+            first.sz_centipt,
+            first.font_bytes,
+            shape_ln_spc_reduction,
+        );
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
         let mut current_authored_line_height_emu: Option<i64> = None;
