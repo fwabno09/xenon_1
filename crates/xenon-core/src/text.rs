@@ -1609,11 +1609,18 @@ pub struct ResolvedParagraphSpacing {
     /// ([`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`]/[`DEFAULT_SZ_CENTIPT`]),
     /// with the shape's own cached `a:normAutofit/@fontScale` applied on
     /// top exactly as [`resolve_slide_text_runs`] applies it to real runs.
-    /// The one tier of the run-size chain **not** consulted here is the
-    /// placeholder-matched master `p:txStyles` entry (FIX-PLAN-001 §3.3's
-    /// middle tier) -- this resolver has no master tree in hand, the same
-    /// direct-authoring-only posture its `line_spacing`/`space_before`/
-    /// `space_after` siblings already document.
+    /// The three inherited tiers between those two ends -- the
+    /// placeholder-matched layout/master shape's own `a:lstStyle`, the
+    /// master `p:txStyles` entry (FIX-PLAN-001 §3.3's middle tier), and
+    /// the presentation's own `p:defaultTextStyle` -- are walked here too,
+    /// in the same order and with the same helpers
+    /// [`resolve_shape_text_runs`] uses for a real run. An earlier version
+    /// of this comment recorded the `p:txStyles` tier as deliberately
+    /// skipped "because this resolver has no master tree in hand"; it has
+    /// had one (and the layout/master shape trees, and the presentation
+    /// tree) since `resolve_slide_paragraph_spacing_with_chain` grew them
+    /// for `a:lnSpc`/`a:spcBef`, and the gap was simply never closed for
+    /// the size.
     pub empty_line_sz_centipt: Option<i32>,
     /// The owning shape's own cached `a:bodyPr/a:normAutofit/
     /// @lnSpcReduction` (Pct1000), when present -- unlike
@@ -1839,7 +1846,53 @@ fn resolve_shape_paragraph_spacing(
                 .and_then(|p| p.space_after)
                 .map(|s| s.value);
             let empty_line_sz_centipt = para.runs.is_empty().then(|| {
-                let sz = end_para_rpr_sz_centipt(&para.unknown).unwrap_or(default_sz_centipt);
+                // The same three inherited tiers a REAL run with no
+                // `a:rPr@sz` of its own walks in `resolve_shape_text_runs`
+                // (placeholder-shape `a:lstStyle` -> master `p:txStyles`
+                // -> presentation `p:defaultTextStyle`), in that same
+                // order, before the same title-aware terminal default.
+                // This resolver used to stop at `a:endParaRPr@sz` and drop
+                // straight to that terminal default, which made a blank
+                // spacer paragraph in a body placeholder 18pt tall no
+                // matter how large the real text around it was.
+                //
+                // Measured on `Test_Examples/pptx/
+                // poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+                // slide14 (960x720): the body placeholder's own paragraphs
+                // resolve 32pt from `slideMaster1.xml`'s `<p:bodyStyle>
+                // <a:lvl1pPr><a:defRPr sz="3200">`, and its one run-less
+                // spacer paragraph authors `<a:endParaRPr lang="de-AT"/>`
+                // with no `@sz`. PowerPoint's own export steps 112px from
+                // the paragraph above it to the one below (2 x 46px line +
+                // 2 x 10px `spcBef`); at 18pt this engine stepped 87px,
+                // leaving every line after the spacer ~19px too high.
+                let sz = end_para_rpr_sz_centipt(&para.unknown)
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_def_rpr_sz(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                    )
+                                },
+                            )
+                            .map(|(sz, _level)| sz)
+                        })
+                    })
+                    .or_else(|| {
+                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                            master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
+                        })
+                    })
+                    .or_else(|| {
+                        presentation_tree
+                            .and_then(|pt| default_text_style_sz_centipt(pt, level))
+                    })
+                    .unwrap_or(default_sz_centipt);
                 // The identical fontScale application `resolve_paragraph_
                 // text_runs` performs on a real run's own size -- now
                 // literally the same function, so the two cannot drift.
@@ -5795,6 +5848,81 @@ mod tests {
              verbatim from its bag-preserved bytes: {spacing:?}"
         );
         assert_eq!(spacing[2].empty_line_sz_centipt, None);
+    }
+
+    /// A run-less paragraph with no `@sz` of its own inherits the same
+    /// master `p:txStyles` size a real run in that placeholder would --
+    /// the tier this resolver used to skip, leaving a blank spacer line
+    /// 18pt tall inside a 32pt body placeholder.
+    ///
+    /// The XML is a faithful abbreviation of `Test_Examples/pptx/
+    /// poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+    /// slide14: a bare `<p:ph idx="1"/>` body placeholder, a real 32pt
+    /// paragraph (32pt only by inheritance -- nothing authors `@sz`
+    /// anywhere on the slide), and a run-less spacer whose
+    /// `<a:endParaRPr lang="de-AT"/>` carries no size either. PowerPoint
+    /// gives that spacer a full 32pt line; this engine gave it 18pt and
+    /// painted every line below it ~19px too high.
+    ///
+    /// Both halves are asserted: chained (the master is reachable) and
+    /// unchained (it is not), so a change that dropped the terminal
+    /// default instead of adding a tier above it still fails.
+    #[test]
+    fn a_run_less_paragraph_inherits_the_master_tx_styles_size_a_real_run_would() {
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900"><a:defRPr sz="3200"/></a:lvl1pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Inhaltsplatzhalter 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr lang="de-AT"/><a:t>Real text</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:endParaRPr lang="de-AT"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+
+        // Sanity: a REAL run in this placeholder resolves 32pt from that
+        // same master tier, so 32pt is what the spacer must match.
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_raw),
+            None,
+            None,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(runs.len(), 1, "one real run: {runs:?}");
+        assert_eq!(
+            runs[0].sz_centipt, 3200,
+            "sanity: the real run inherits the master p:bodyStyle's own \
+             sz=\"3200\": {runs:?}"
+        );
+
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master_raw), None);
+        assert_eq!(chained.len(), 2, "one entry per paragraph: {chained:?}");
+        assert_eq!(
+            chained[0].empty_line_sz_centipt, None,
+            "the run-bearing paragraph keeps None: {chained:?}"
+        );
+        assert_eq!(
+            chained[1].empty_line_sz_centipt,
+            Some(3200),
+            "the spacer must take the SAME 32pt its neighbouring real run \
+             takes, not the 18pt terminal default: {chained:?}"
+        );
+
+        let unchained = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(
+            unchained[1].empty_line_sz_centipt,
+            Some(DEFAULT_SZ_CENTIPT),
+            "with no master reachable there is nothing to inherit, and the \
+             terminal default still applies -- this tier sits ABOVE that \
+             default, it does not replace it: {unchained:?}"
+        );
     }
 
     /// The two fallback tiers past a bag-authored `@sz`: no `@sz` on the
