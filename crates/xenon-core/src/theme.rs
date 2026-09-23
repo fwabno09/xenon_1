@@ -555,6 +555,58 @@ fn has_authored_bg(tree: &RawTree) -> bool {
         .is_some()
 }
 
+/// Which level of the slide -> layout -> master chain **owns** this
+/// slide's background, as an index into that fixed order (`0` slide, `1`
+/// layout, `2` master), or `None` when no level authors a `p:bg` at all.
+///
+/// ECMA-376 models `p:cSld/p:bg` as a single element carrying a single
+/// `EG_Background` choice (`p:bgPr`'s own `EG_FillProperties`, or a
+/// `p:bgRef` style-matrix index). Background inheritance is therefore
+/// resolved **at the element level, once**: the shallowest level that
+/// authors a `p:bg` supplies the whole background, and every deeper
+/// level's own `p:bg` is inert -- regardless of which fill *kind* each
+/// one happens to author.
+///
+/// This is what the three independent background chains
+/// ([`resolve_slide_background`], [`resolve_slide_background_gradient`]
+/// and [`crate::image::resolve_slide_background_image`]) each consult
+/// before looking at any level, and it closes the gap those functions'
+/// own doc comments previously disclosed: because each chain walked all
+/// three levels looking only for *its own* fill kind, a slide that
+/// authored one kind and a master that authored another produced **both**
+/// results at once, composited on top of each other.
+///
+/// Real file this was measured on: `Test_Examples/pptx/poi_themes.pptx`
+/// slide7 authors `<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg2">
+/// <a:lumMod val="90000"/></a:schemeClr></a:solidFill></p:bgPr></p:bg>`
+/// (its own visible text says so: "Overridden background -- Slide
+/// background overrides slide master"), while `slideMaster3.xml` authors
+/// `<p:bg><p:bgRef idx="1002"><a:schemeClr val="bg2"/></p:bgRef></p:bg>`
+/// and `theme3.xml`'s `a:bgFillStyleLst` entry 1002 is an `a:gradFill`.
+/// The solid chain correctly resolved the slide's own flat colour, the
+/// gradient chain independently resolved the master's gradient, and the
+/// renderer painted the gradient over the flat colour -- PowerPoint
+/// samples a flat `[189 239 87]` top to bottom where this engine ramped
+/// `[193 241 94]` -> `[128 163 61]`.
+///
+/// Deliberately keyed on "authors a `p:bg` element" rather than
+/// "authors a `p:bg` this engine can resolve": a level whose background
+/// is a fill kind with no geometry here still *blocks* its master, the
+/// same way PowerPoint blocks it, rather than silently falling through
+/// to a deeper level's unrelated background. That is the same
+/// authored-versus-resolvable distinction [`has_authored_bg`] was
+/// already introduced to draw for the terminal-default case.
+#[must_use]
+pub fn bg_owner_level(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+) -> Option<usize> {
+    [Some(slide_tree), layout_tree, master_tree]
+        .iter()
+        .position(|t| t.is_some_and(has_authored_bg))
+}
+
 /// What a shape's own `p:spPr/a:solidFill` (or a style-ref's own color
 /// child) declares as its *base* color, unresolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4688,10 +4740,16 @@ pub fn resolve_slide_background(
         (layout_tree, &clr_map_layout),
         (master_tree, clr_map),
     ];
-    let mut any_level_authors_bg = false;
-    for (tree, level_map) in levels {
+    // Exactly one level owns the background ([`bg_owner_level`]); a
+    // deeper level's own `p:bg` is inert even when this chain could
+    // resolve it and the owner's own fill kind is one it cannot.
+    let owner = bg_owner_level(slide_tree, layout_tree, master_tree);
+    let any_level_authors_bg = owner.is_some();
+    for (i, (tree, level_map)) in levels.into_iter().enumerate() {
         let Some(tree) = tree else { continue };
-        any_level_authors_bg |= has_authored_bg(tree);
+        if owner != Some(i) {
+            continue;
+        }
         if let Some(color) = resolve_bg_full(tree, theme_tree, level_map, scheme) {
             return color;
         }
@@ -4925,8 +4983,16 @@ pub fn resolve_slide_background_gradient(
         (layout_tree, &clr_map_layout),
         (master_tree, clr_map),
     ];
-    for (tree, level_map) in levels {
+    // Same single-owner gate the solid chain above applies -- this is
+    // the half that actually mis-painted `poi_themes.pptx` slide7, by
+    // reaching past the slide's own solid `p:bg` to the master's
+    // gradient `p:bgRef` ([`bg_owner_level`]'s own doc comment).
+    let owner = bg_owner_level(slide_tree, layout_tree, master_tree);
+    for (i, (tree, level_map)) in levels.into_iter().enumerate() {
         let Some(tree) = tree else { continue };
+        if owner != Some(i) {
+            continue;
+        }
         if let Some(grad) = resolve_bg_gradient_full(tree, level_map, scheme) {
             return Some(ResolvedBgGradient::Linear(grad));
         }

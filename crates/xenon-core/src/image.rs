@@ -43,7 +43,7 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_alpha_mod_fix, bg_blip_fill_fill_rect, bg_blip_fill_tile,
-    bg_style_ref, bg_style_slot_blip_duotone, bg_style_slot_blip_embed,
+    bg_owner_level, bg_style_ref, bg_style_slot_blip_duotone, bg_style_slot_blip_embed,
     bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, element_local_name,
     shape_blip_fill_alpha_mod_fix, shape_blip_fill_grayscl, shape_blip_fill_rid,
     shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
@@ -797,7 +797,17 @@ pub fn resolve_slide_background_image(
         (layout_tree, layout_part_name),
         (master_tree, master_part_name),
     ];
-    for (tree, part_name) in levels {
+    // The same single-owner gate the two `crate::theme` background
+    // chains apply (`crate::theme::bg_owner_level`): only the shallowest
+    // level that authors a `p:bg` at all contributes one, so a master's
+    // picture background can no longer be painted over a slide's own
+    // solid/gradient `p:bg`, nor a master's solid colour survive
+    // underneath a slide's own picture.
+    let owner = bg_owner_level(slide_tree, layout_tree, master_tree);
+    for (i, (tree, part_name)) in levels.into_iter().enumerate() {
+        if owner != Some(i) {
+            continue;
+        }
         // A missing tree/part name at *this* level (e.g. no layout found
         // at all) must fall through to the next level, not abort the
         // whole chain — unlike the `bg_blip_fill`/`resolve_embed_bytes`
