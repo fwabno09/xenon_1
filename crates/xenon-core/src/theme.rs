@@ -12436,6 +12436,122 @@ mod tests {
         );
     }
 
+    /// The real `poi_themes.pptx` slide7 shape, the worst slide in the
+    /// 3,383-point measured corpus before this gate existed: the slide
+    /// authors its own solid `p:bg` while its master authors a `p:bgRef`
+    /// that the style matrix resolves to a **gradient**. Because the
+    /// solid and gradient chains each walked all three levels looking
+    /// only for their own fill kind, both resolved -- at different
+    /// levels -- and the renderer painted the master's gradient straight
+    /// over the slide's own flat colour. PowerPoint paints a flat
+    /// [189 239 87] top to bottom; this engine ramped [193 241 94] ->
+    /// [128 163 61] (blur_abs 28.044, the corpus's number-one error).
+    ///
+    /// `p:cSld/p:bg` is one element carrying one `EG_Background` choice,
+    /// so the shallowest level that authors one owns the background
+    /// outright ([`bg_owner_level`]).
+    #[test]
+    fn a_slides_own_solid_bg_blocks_its_masters_gradient_bg_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = bg_grad_style_theme_tree();
+        let slide = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="BDEF57"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        // bgFillStyleLst position 3 (raw idx 1003) is an `a:lin` gradFill.
+        let master = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1003"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#,
+        ));
+
+        assert_eq!(
+            bg_owner_level(&slide, None, Some(&master)),
+            Some(0),
+            "the slide authors a p:bg, so it owns the background"
+        );
+        // The master's gradient is real and would resolve on its own --
+        // this test would pass vacuously if it did not.
+        assert!(
+            resolve_slide_background_gradient(&master, None, None, Some(&theme), &map, &scheme)
+                .is_some(),
+            "fixture check: the master's own bgRef does resolve to a gradient"
+        );
+        assert_eq!(
+            resolve_slide_background_gradient(
+                &slide,
+                None,
+                Some(&master),
+                Some(&theme),
+                &map,
+                &scheme
+            ),
+            None,
+            "the slide's own p:bg must block the master's gradient entirely"
+        );
+        let flat =
+            resolve_slide_background(&slide, None, Some(&master), Some(&theme), &map, &scheme);
+        assert_eq!((flat.r, flat.g, flat.b), (0xBD, 0xEF, 0x57));
+    }
+
+    /// The converse direction, so the gate is not silently one-sided: a
+    /// slide authoring a *gradient* `p:bg` must equally block a master's
+    /// own solid `p:bg`, rather than leaving that solid colour resolved
+    /// underneath it from a deeper level.
+    #[test]
+    fn a_slides_own_gradient_bg_blocks_its_masters_solid_bg() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let master = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        // Fixture check: that master solid resolves on its own.
+        let alone = resolve_slide_background(&master, None, None, None, &map, &scheme);
+        assert_eq!((alone.r, alone.g, alone.b), (0x44, 0x72, 0xC4));
+
+        let flat = resolve_slide_background(&slide, None, Some(&master), None, &map, &scheme);
+        assert_eq!(
+            (flat.r, flat.g, flat.b),
+            (255, 255, 255),
+            "the slide owns the background, so the master's accent1 is inert; \
+             the flat tier degrades to its authored-but-unresolvable white, \
+             not to a colour inherited past an authored p:bg"
+        );
+    }
+
+    /// The gate keys on "authors a `p:bg` element", not "authors one this
+    /// engine resolves" -- and it must not fire when a level authors no
+    /// `p:bg` at all, which is what keeps every ordinary single-`p:bg`
+    /// deck byte-identical (3,382 of the 3,383 measured slides were).
+    #[test]
+    fn bg_owner_level_picks_the_shallowest_level_authoring_a_bg_at_all() {
+        let with_bg = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        // A fill kind this engine gives no geometry to still *owns* the
+        // background -- PowerPoint blocks the master here too.
+        let opaque_kind = parse_bytes(&sld_with_bg(r#"<p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg>"#));
+        let no_bg = parse_bytes(&sld_with_bg(""));
+
+        assert_eq!(bg_owner_level(&with_bg, Some(&no_bg), Some(&no_bg)), Some(0));
+        assert_eq!(bg_owner_level(&no_bg, Some(&with_bg), Some(&with_bg)), Some(1));
+        assert_eq!(bg_owner_level(&no_bg, Some(&no_bg), Some(&with_bg)), Some(2));
+        assert_eq!(bg_owner_level(&no_bg, None, Some(&with_bg)), Some(2));
+        assert_eq!(
+            bg_owner_level(&opaque_kind, None, Some(&with_bg)),
+            Some(0),
+            "an authored but unresolvable p:bg still blocks the master"
+        );
+        assert_eq!(
+            bg_owner_level(&no_bg, Some(&no_bg), Some(&no_bg)),
+            None,
+            "no level authors a p:bg -- every chain stays empty and the \
+             spec's implicit bg1 default applies"
+        );
+    }
+
     #[test]
     fn resolve_slide_background_gradient_none_when_nothing_resolves() {
         let (scheme, map) = scheme_and_map();
