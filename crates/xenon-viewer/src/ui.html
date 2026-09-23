@@ -463,8 +463,10 @@
       <button id="addTitleBtn">Add title</button>
       <button id="addSlideBtn" class="primary">+ New slide</button>
     </div>
-    <div class="hint">A title is positioned by the slide&rsquo;s layout, so a layout with no title
-      placeholder refuses it. A new slide is appended and copies slide&nbsp;1&rsquo;s layout;
+    <div class="hint">A title is positioned by the slide&rsquo;s layout, and the engine matches
+      <code>type=&quot;title&quot;</code> only &mdash; a &ldquo;Title Slide&rdquo; layout uses
+      <code>ctrTitle</code> instead and is refused. Measured on 185 real decks, about two thirds
+      are refused for that reason. A new slide is appended and copies slide&nbsp;1&rsquo;s layout;
       there is no op to delete a slide.</div>
 
     <h2>Group</h2>
@@ -582,11 +584,12 @@
       <div class="hint">Insert places the new paragraph or run <em>at</em> the index above;
         an index equal to the current count appends. Removing a link from a run that has none
         is refused rather than reported as a no-op.</div>
-      <div class="hint warn">A newly inserted run carries no <code>a:rPr</code>, and the engine&rsquo;s
-        <code>set_run_style</code> / <code>set_run_hyperlink</code> both require one &mdash; so a run
-        you just inserted can have its <em>text</em> edited but not its style or link, and the
-        refusal says exactly that. Style an existing run instead, or edit the inserted run&rsquo;s
-        text and style a sibling.</div>
+      <div class="hint warn">Text this engine creates cannot be formatted. A run made by
+        <em>+&nbsp;Run</em>, <em>+&nbsp;Paragraph</em>, <em>Add to this slide</em> or
+        <em>Add title</em> carries no <code>a:rPr</code>, and the engine&rsquo;s
+        <code>set_run_style</code> / <code>set_run_hyperlink</code> both require one &mdash; so its
+        <em>text</em> is editable but its style and links are refused, and the refusal says exactly
+        that. Runs written by PowerPoint style normally.</div>
 
       <h2>Effects</h2>
       <div class="btnRow">

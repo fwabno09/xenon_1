@@ -120,13 +120,16 @@
 //!   delete, reorder or duplicate, and no gradient or picture fill. Those
 //!   are absent because no write primitive exists for them, not because
 //!   the page declines to offer them.
-//! - **Styling a run this session just inserted.** `insert_run` creates a
-//!   run with no `a:rPr`, and `set_run_style`/`set_run_hyperlink` require
-//!   one, so both refuse it (naming the reason). Its *text* is editable.
-//!   See `Engine::insert_run`'s own doc comment for why closing that is a
-//!   deliberate write-primitive change rather than a side effect of
-//!   wiring these ops up; the page surfaces the limit in its own
-//!   panel.
+//! - **Formatting any text this engine created.** Every text-creating op
+//!   (`add_shape`'s initial text, `add_title`, `insert_paragraph`,
+//!   `insert_run`) produces a run with no `a:rPr`, and
+//!   `set_run_style`/`set_run_hyperlink` require one, so both refuse such
+//!   a run (naming the reason). Its *text* is editable, and a run another
+//!   authoring tool wrote styles normally. So: text you add here can be
+//!   rewritten but not formatted or linked. See `Engine::insert_run`'s own
+//!   doc comment for why closing that is a deliberate write-primitive
+//!   change rather than a side effect of wiring ops up; the page surfaces
+//!   the limit in its own panel.
 //! - **The full normative keyboard map** (the implemented subset is listed
 //!   in the page's own footer).
 //!

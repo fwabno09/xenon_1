@@ -2766,6 +2766,17 @@ impl Engine {
     /// run-level mutate primitives, so [`Engine::set_run_style`] and
     /// [`Engine::set_run_hyperlink`] both refuse a run this op just
     /// created (`E_MUTATION_REJECTED`, naming the missing `a:rPr`).
+    ///
+    /// **It is not this op's limitation alone**, and an earlier version of
+    /// this comment framed it as though it were. EVERY op that creates text
+    /// produces an unstyleable run: [`Engine::add_shape`] (its initial
+    /// text), [`Engine::add_title`], [`Engine::insert_paragraph`] (its
+    /// single run) and this one. Only a run some other authoring tool
+    /// wrote arrives with an `a:rPr` to edit. The practical shape of it,
+    /// stated the way a user meets it: **text this engine creates can be
+    /// written and rewritten but not formatted or linked.**
+    /// `only_runs_that_already_carry_an_rpr_can_be_styled` pins that split
+    /// so it stays a measured fact rather than a remembered one.
     /// [`Engine::set_run_text`] does not — it reaches `a:t`, not `a:rPr` —
     /// so an inserted run's *text* is editable while its style is not.
     ///
@@ -6308,6 +6319,122 @@ mod tests {
             ))
             .expect_err("a cross-slide group must be refused");
         assert!(err.record().contains("same slide"), "{}", err.record());
+    }
+
+    /// **Exactly which runs can be styled, measured rather than assumed.**
+    ///
+    /// `set_run_style` and `set_run_hyperlink` need an `a:rPr` to write
+    /// into, and every op that CREATES text produces a run without one. The
+    /// practical consequence is worth stating in the form a user meets it:
+    /// text this engine creates can be rewritten but not formatted or
+    /// linked; text another authoring tool wrote can be both.
+    ///
+    /// This test exists because prose describing that split was wrong once
+    /// already — it named `insert_run` as the sole cause, when all four
+    /// text-creating ops share it. A table of measured outcomes cannot
+    /// drift the way a sentence can, and it fails loudly if a future change
+    /// to any creating op (or to the mutate primitives' `a:rPr`
+    /// requirement) moves a row.
+    #[test]
+    fn only_runs_that_already_carry_an_rpr_can_be_styled() {
+        /// `true` when `set_run_style` is accepted for `target`.
+        fn styleable(engine: &mut Engine, target: &str) -> bool {
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_run_style":{{"target":"{target}","bold":true}}}}]}}"#
+                ))
+                .is_ok()
+        }
+        fn created(result: &str) -> String {
+            result
+                .split_once(r#""created":""#)
+                .and_then(|(_, rest)| rest.split('"').next())
+                .expect("a created id")
+                .to_string()
+        }
+
+        // The one that CAN be styled: a run the fixture's own author wrote.
+        let mut engine = open_real_fixture("one-title.pptx");
+        let authored = one_title_shape().to_hex();
+        assert!(
+            styleable(&mut engine, &format!("{authored}:p0:r0")),
+            "a run authored outside this engine must be styleable"
+        );
+
+        // add_shape's initial text.
+        let mut engine = open_real_fixture("one-title.pptx");
+        let r = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":100,"cy":100},"text":"hi"}}]}"#,
+            )
+            .expect("add_shape");
+        assert!(
+            !styleable(&mut engine, &format!("{}:p0:r0", created(&r))),
+            "add_shape's initial run has no a:rPr"
+        );
+
+        // add_title's run.
+        let mut engine = open_real_fixture("one-title.pptx");
+        let r = engine
+            .apply_transaction(r#"{"ops":[{"add_slide":{}}]}"#)
+            .expect("add_slide");
+        let slide: u32 = r
+            .split_once(r#""slide":"#)
+            .and_then(|(_, rest)| rest.split(&[',', '}'][..]).next())
+            .and_then(|n| n.trim().parse().ok())
+            .expect("a slide index");
+        let r = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"add_title":{{"slide":{slide},"text":"T"}}}}]}}"#
+            ))
+            .expect("add_title");
+        assert!(
+            !styleable(&mut engine, &format!("{}:p0:r0", created(&r))),
+            "add_title's run has no a:rPr"
+        );
+
+        // insert_run's run.
+        let mut engine = open_real_fixture("one-title.pptx");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"insert_run":{{"target":"{authored}:p0","at":1,"text":"x"}}}}]}}"#
+            ))
+            .expect("insert_run");
+        assert!(
+            !styleable(&mut engine, &format!("{authored}:p0:r1")),
+            "insert_run's run has no a:rPr"
+        );
+
+        // insert_paragraph's run.
+        let mut engine = open_real_fixture("one-title.pptx");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"insert_paragraph":{{"target":"{authored}","at":1,"text":"y"}}}}]}}"#
+            ))
+            .expect("insert_paragraph");
+        assert!(
+            !styleable(&mut engine, &format!("{authored}:p1:r0")),
+            "insert_paragraph's run has no a:rPr"
+        );
+
+        // And the TEXT of a created run is editable, which is what makes
+        // this a formatting limit rather than a read-only one.
+        let mut engine = open_real_fixture("one-title.pptx");
+        let r = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","off_emu":{"x":0,"y":0},"ext_emu":{"cx":100,"cy":100},"text":"before"}}]}"#,
+            )
+            .expect("add_shape");
+        let id = created(&r);
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_text":{{"target":"{id}:p0:r0","text":"after"}}}}]}}"#
+            ))
+            .expect("a created run's TEXT must still be editable");
+        let text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
+            .expect("a text view");
+        assert!(text.contains("after"), "{text}");
     }
 
     #[test]

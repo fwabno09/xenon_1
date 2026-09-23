@@ -6781,12 +6781,26 @@ fn ensure_layout_has_title_placeholder(
 ///   reverse), and re-deriving its own type-equivalence table a second,
 ///   independently-maintained time here -- for a case this slice never
 ///   needed -- was rejected as scope creep, not an oversight.
+///
+///   **How often that bites, measured rather than guessed.** Across the
+///   185 real decks in `Test_Examples/pptx`, `slideLayout1.xml` carries a
+///   plain `type="title"` placeholder in 20, carries ONLY `ctrTitle` in
+///   **120**, and carries neither in 34 (11 would not open). So this
+///   function refuses roughly two thirds of real first layouts, and since
+///   `add_slide_and_reserialize` gives a new slide slide 1's layout, a
+///   freshly added slide usually cannot take a title either. An earlier
+///   version of this comment called the type-only match "the common case
+///   in practice"; the measurement says it is the minority case, and the
+///   sentence has been struck rather than left to reassure a reader who
+///   would then be surprised. Widening to `ctrTitle` is a real, bounded
+///   piece of work -- match the second literal, and decide which `ph@type`
+///   the synthesized shape should carry -- not the full LR-REQ-23 matcher
+///   the paragraph above rules out.
 /// - **No `idx`-based matching at all.** A title placeholder conventionally
 ///   carries no `idx` (confirmed against `corpus/00_smoke/one-title.pptx`'s
 ///   own layout AND slide, and against
 ///   `xenon_layout::placeholder::match_placeholder_shape`'s own idx-vs-
-///   absent distinction, before writing this), so this function's own
-///   type-only match is the common case in practice; an authored deck that
+///   absent distinction, before writing this); an authored deck that
 ///   unusually puts an `idx` on a title-typed placeholder still matches
 ///   here (this function never inspects `idx` either direction), a
 ///   deliberately looser rule than LR-REQ-23's own idx-first primacy.
