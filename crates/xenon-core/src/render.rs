@@ -42,8 +42,8 @@ use xenon_xml::rawtree::RawTree;
 use xenon_layout::color::{apply_color_transforms, densify_gradient_stops, ResolvedColor};
 
 use crate::chart::{
-    format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, MarkerSymbol, RawChart,
-    VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, LegendPos, MarkerSymbol,
+    RawChart, VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
 use crate::fonts::{
@@ -5902,6 +5902,11 @@ fn chart_plot_rect(
 /// plot's own height with labels below it (a horizontal bar chart's
 /// value axis). [`nice_step`]'s own doc comment has the real-fixture
 /// verification behind the tick spacing.
+///
+/// `percent` appends a `%` to each tick label — see
+/// [`format_axis_value`]. Every caller but the percent-stacked bar
+/// painter passes `false`, which is the identical string
+/// [`format_value_micros`] produced before the flag existed.
 fn paint_value_gridlines(
     ctx: &mut ChartPaintCtx,
     plot: (i64, i64, i64, i64),
@@ -5909,6 +5914,7 @@ fn paint_value_gridlines(
     axis_max: i64,
     step: i64,
     horizontal_lines: bool,
+    percent: bool,
 ) {
     let (px0, py0, px1, py1) = plot;
     let range = axis_max - axis_min;
@@ -5922,7 +5928,7 @@ fn paint_value_gridlines(
     let mut guard = 0;
     while v <= axis_max && guard < 64 {
         guard += 1;
-        let label = format_value_micros(v);
+        let label = format_axis_value(v, percent);
         if horizontal_lines {
             let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
             ctx.axis_line(px0, y, px1, y, ctx.gridline_color);
@@ -6124,6 +6130,18 @@ fn paint_bar_col(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) {
+    // `c:grouping` decides the geometry outright, so the two stacked
+    // members get their own painter rather than a branch inside this
+    // one: everything below this line is reached only by a `clustered`
+    // (or `standard`, or ungrouped) bar chart and is byte-for-byte what
+    // it was before stacking existed.
+    if matches!(
+        chart.bar_grouping,
+        BarGrouping::Stacked | BarGrouping::PercentStacked
+    ) {
+        paint_bar_stacked(ctx, chart, horizontal, plot, clr_map, scheme);
+        return;
+    }
     let (px0, py0, px1, py1) = plot;
     let n = chart.categories.len();
     let s = chart.series.len();
@@ -6154,7 +6172,7 @@ fn paint_bar_col(
         .collect();
 
     if !horizontal {
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
         let slot_w = (px1 - px0) / n64;
         for i in 0..n {
             let slot_x0 = px0 + (i as i64) * slot_w;
@@ -6182,7 +6200,7 @@ fn paint_bar_col(
             );
         }
     } else {
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false, false);
         let slot_h = (py1 - py0) / n64;
         for i in 0..n {
             let row = n - 1 - i; // reversed -- see this function's own doc comment
@@ -6211,6 +6229,281 @@ fn paint_bar_col(
                 label,
                 ctx.label_sz,
                 ctx.label_color,
+            );
+        }
+    }
+}
+
+/// One value-axis tick label: a bare number, or an integer percentage
+/// for a percent-stacked chart's own axis.
+///
+/// A `c:barChart` whose `c:grouping` is `percentStacked` always carries
+/// `c:valAx/c:numFmt formatCode="0%"` (ECMA leaves the format free, but
+/// the axis *means* a percentage and PowerPoint writes that code) — so
+/// this is the one place a number format is honoured without a general
+/// `c:numFmt` engine, which stays a disclosed gap
+/// ([`crate::chart`]'s own module doc comment).
+fn format_axis_value(v: i64, percent: bool) -> String {
+    if percent {
+        format!("{}%", format_value_micros(v))
+    } else {
+        format_value_micros(v)
+    }
+}
+
+/// A stacked bar chart's own value axis.
+///
+/// `percentStacked` is a **fixed** `0%..100%` in steps of `10%`, not an
+/// auto-scaled one: every column ends at exactly 100% by construction,
+/// so there is no data range to fit. Confirmed against
+/// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide 6's own
+/// PowerPoint export, whose eleven tick labels read `0%` … `100%` — the
+/// auto-scaler would have produced `0`…`120` in steps of `20` from the
+/// same normalised numbers. A chart that stacks negative values gets
+/// `-100%..100%` in steps of `20%` instead; none exists in this corpus,
+/// so that branch is reasoned, not measured.
+///
+/// `stacked` (absolute) auto-scales as usual, but over each category's
+/// own **stack totals** rather than its individual values: a column of
+/// 26 + 30 + 37 + 6 reaches 99, and an axis fitted to the largest single
+/// value (37) would clip three quarters of it off the top.
+fn bar_stacked_axis(chart: &RawChart, target_intervals: i64) -> (i64, i64, i64) {
+    if matches!(chart.bar_grouping, BarGrouping::PercentStacked) {
+        let has_negative = chart
+            .series
+            .iter()
+            .any(|s| s.values.iter().any(|&v| v < 0));
+        return if has_negative {
+            (
+                -100 * VALUE_MICROS_SCALE,
+                100 * VALUE_MICROS_SCALE,
+                20 * VALUE_MICROS_SCALE,
+            )
+        } else {
+            (0, 100 * VALUE_MICROS_SCALE, 10 * VALUE_MICROS_SCALE)
+        };
+    }
+    let totals: Vec<i64> = (0..chart.categories.len())
+        .flat_map(|i| {
+            let (pos, neg) = stacked_category_totals(chart, i);
+            [pos, neg]
+        })
+        .collect();
+    chart_value_axis_authored(
+        totals.into_iter(),
+        target_intervals,
+        chart.value_axis_min,
+        chart.value_axis_max,
+    )
+}
+
+/// Category `i`'s own `(positive total, negative total)` across every
+/// series — the two directions a stack grows in. Positives pile up from
+/// the axis zero, negatives down from it, which is what PowerPoint does
+/// with a mixed-sign stack.
+fn stacked_category_totals(chart: &RawChart, i: usize) -> (i64, i64) {
+    let mut pos = 0i64;
+    let mut neg = 0i64;
+    for ser in &chart.series {
+        let v = ser.values.get(i).copied().unwrap_or(0);
+        if v >= 0 {
+            pos = pos.saturating_add(v);
+        } else {
+            neg = neg.saturating_add(v);
+        }
+    }
+    (pos, neg)
+}
+
+/// `c:barChart` with `c:grouping` `stacked` or `percentStacked` — one bar
+/// per category slot, split into one coloured segment per series laid end
+/// to end ([`crate::chart::BarGrouping`]).
+///
+/// **Why the segment boundaries are converted, not the values.** A
+/// percent-stacked segment's own height is `v / total` of the column, and
+/// rounding each series' own share independently leaves the column short
+/// or long by a few hundred-thousandths of a percent — visible as a
+/// hairline gap between two segments, or as a last segment that overshoots
+/// the 100% gridline. Accumulating the *raw* values and converting each
+/// running total once puts every boundary on a single rounded position
+/// that the segment below and the segment above both use, so the segments
+/// tile exactly and the topmost lands on 100% to the EMU.
+///
+/// **One bar per slot, not one per series.** Every series shares the slot's
+/// single bar, so its width comes from [`bar_slot_span`] with a series
+/// count of `1` — `c:overlap` (which a stacked chart authors as `100`)
+/// has nothing left to describe. On the driving fixture's own PowerPoint
+/// export that is `slot * 100 / (100 + gapWidth)` = 61.7 px of a 108 px
+/// category pitch at `gapWidth="75"`, against 60.5 px measured.
+fn paint_bar_stacked(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    horizontal: bool,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let n = chart.categories.len();
+    let s = chart.series.len();
+    if n == 0 || s == 0 {
+        return;
+    }
+    let percent = matches!(chart.bar_grouping, BarGrouping::PercentStacked);
+    let (axis_min, axis_max, value_step) =
+        bar_stacked_axis(chart, if horizontal { 5 } else { 9 });
+    let value_range = axis_max - axis_min;
+    if value_range <= 0 {
+        return;
+    }
+    let n64 = n as i64;
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+
+    // Gridlines first, so every bar sits on top of them -- the same
+    // paint order `paint_bar_col` establishes and for the same measured
+    // reason (PowerPoint's own export shows unbroken blocks of colour).
+    paint_value_gridlines(
+        ctx,
+        plot,
+        axis_min,
+        axis_max,
+        value_step,
+        !horizontal,
+        percent,
+    );
+
+    let slot = if horizontal {
+        (py1 - py0) / n64
+    } else {
+        (px1 - px0) / n64
+    };
+    let (d0, d1) = bar_slot_span(slot, chart.bar_gap_width_pct, 0, 1, 0);
+    // An axis value -> its device coordinate along the value axis.
+    let coord = |av: i64| -> i64 {
+        let c = av.clamp(axis_min, axis_max);
+        if horizontal {
+            px0 + round_emu(
+                i128::from(c - axis_min) * i128::from(px1 - px0),
+                i128::from(value_range),
+            )
+        } else {
+            py1 - round_emu(
+                i128::from(c - axis_min) * i128::from(py1 - py0),
+                i128::from(value_range),
+            )
+        }
+    };
+    // Each painted segment's own box plus the raw (un-normalised) value
+    // it stands for -- what a `c:showVal` label prints, and PowerPoint
+    // prints the authored number, not its percentage share.
+    let mut label_anchors: Vec<(i64, i64, i64, i64, i64)> = Vec::new();
+
+    for i in 0..n {
+        let (pos_total, neg_total) = stacked_category_totals(chart, i);
+        let total_abs = pos_total.saturating_sub(neg_total);
+        // A category whose every value is blank has no stack at all, and
+        // in percent mode no denominator either.
+        let skip = if percent { total_abs <= 0 } else { false };
+        // Categories run bottom-to-top on a horizontal bar chart -- the
+        // same reversal `paint_bar_col` documents and measures.
+        let row = if horizontal { n - 1 - i } else { i };
+        let slot_start = if horizontal {
+            py0 + (row as i64) * slot
+        } else {
+            px0 + (row as i64) * slot
+        };
+        let (b0, b1) = (slot_start + d0, slot_start + d1);
+        // A running total -> the axis value of that stack boundary.
+        let axis_at = |raw: i64| -> i64 {
+            if percent {
+                round_emu(
+                    i128::from(raw) * 100 * i128::from(VALUE_MICROS_SCALE),
+                    i128::from(total_abs),
+                )
+            } else {
+                raw
+            }
+        };
+        let mut up = 0i64;
+        let mut down = 0i64;
+        for j in 0..s {
+            let v = chart.series[j].values.get(i).copied().unwrap_or(0);
+            let (from, to) = if v >= 0 {
+                let a = up;
+                up = up.saturating_add(v);
+                (a, up)
+            } else {
+                let a = down;
+                down = down.saturating_add(v);
+                (a, down)
+            };
+            if skip || v == 0 {
+                continue;
+            }
+            let (c0, c1) = (coord(axis_at(from)), coord(axis_at(to)));
+            let (rect, anchor) = if horizontal {
+                let r = (c0.min(c1), b0, c0.max(c1), b1);
+                (r, r)
+            } else {
+                let r = (b0, c0.min(c1), b1, c0.max(c1));
+                (r, r)
+            };
+            ctx.fill_rect(rect.0, rect.1, rect.2, rect.3, series_colors[j]);
+            label_anchors.push((anchor.0, anchor.1, anchor.2, anchor.3, v));
+        }
+
+        let label = &chart.categories[i];
+        if horizontal {
+            let tw = chart_text_width_emu(label, ctx.label_sz);
+            ctx.text(
+                px0 - chart_text_gap_emu(ctx.label_sz) - tw,
+                (b0 + b1) / 2 - chart_text_half_h_emu(ctx.label_sz),
+                label,
+                ctx.label_sz,
+                ctx.label_color,
+            );
+        } else {
+            paint_category_label(
+                ctx,
+                slot_start + slot / 2,
+                py1,
+                label,
+                chart.cat_label_rot_60kdeg,
+            );
+        }
+    }
+
+    // Value labels (`c:dLbls/c:showVal`), centred in their own segment --
+    // where PowerPoint puts a stacked chart's labels, since a segment has
+    // no free end to hang one off. `paint_bar_col` deliberately paints
+    // none (see `crate::chart::RawChart::bar_data_labels`).
+    if let Some(style) = &chart.bar_data_labels {
+        let sz = style.sz_centipt.unwrap_or(ctx.label_sz);
+        let bold = style.bold.unwrap_or(false);
+        let color = style
+            .color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(Rgba8::BLACK);
+        for &(x0, y0, x1, y1, v) in &label_anchors {
+            let text = if chart.bar_data_labels_integer {
+                format_value_micros(round_half_away_to_unit(v))
+            } else {
+                format_value_micros(v)
+            };
+            let tw = chart_text_width_emu(&text, sz);
+            ctx.text_styled(
+                (x0 + x1) / 2 - tw / 2,
+                (y0 + y1) / 2 - chart_text_half_h_emu(sz),
+                &text,
+                sz,
+                color,
+                bold,
             );
         }
     }
@@ -6287,7 +6580,7 @@ fn paint_line(
             chart.cat_label_rot_60kdeg,
         );
     }
-    paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
+    paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
 }
 
 /// ECMA's own documented default for `c:marker/c:size@val`
@@ -6489,7 +6782,7 @@ fn paint_scatter(
             ctx.marker(px, py, CHART_MARKER_RADIUS_EMU, color);
         }
     }
-    paint_value_gridlines(ctx, plot, y_min, y_max, y_step, true);
+    paint_value_gridlines(ctx, plot, y_min, y_max, y_step, true, false);
     paint_value_axis_labels_bottom(ctx, plot, x_min, x_max, x_step);
 }
 
@@ -7993,15 +8286,28 @@ fn chart_paint_additions(
             ) {
                 chart.categories.clone()
             } else {
-                let (amin, amax, step) = chart_value_axis(
-                    chart.series.iter().flat_map(|s| s.values.iter().copied()),
-                    9,
+                // A stacked chart's ticks are its own -- `0%`..`100%`, or
+                // the stack totals' range -- and they are wider than the
+                // individual values' would be. Reserving the unstacked
+                // column left this chart's `100%` hanging over the plot.
+                let stacked = matches!(
+                    chart.bar_grouping,
+                    BarGrouping::Stacked | BarGrouping::PercentStacked
                 );
+                let percent = matches!(chart.bar_grouping, BarGrouping::PercentStacked);
+                let (amin, amax, step) = if stacked {
+                    bar_stacked_axis(chart, 9)
+                } else {
+                    chart_value_axis(
+                        chart.series.iter().flat_map(|s| s.values.iter().copied()),
+                        9,
+                    )
+                };
                 let mut out = Vec::new();
                 let mut v = amin;
                 let mut guard = 0;
                 while v <= amax && guard < 64 {
-                    out.push(format_value_micros(v));
+                    out.push(format_axis_value(v, percent));
                     v += step;
                     guard += 1;
                 }

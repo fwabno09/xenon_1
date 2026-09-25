@@ -88,15 +88,20 @@
 //! `c:valAx/c:scaling/c:max`/`c:min` (axis range is always auto-computed
 //! from the cached data — `crate::render::chart_value_axis_range`'s own doc
 //! comment), `c:dLbls` (data labels), tick-label number formatting
-//! (`c:numFmt`), `c:dPt`
+//! (`c:numFmt`), and `c:dPt`
 //! (per-point color overrides — every point in a series paints that
-//! series' own single resolved color), and stacked/percent-stacked
-//! bar grouping (`c:grouping` is read nowhere; every bar chart paints as
-//! `clustered`, the ECMA default and the only grouping any driving
-//! fixture authors). The one exception is the 3-D record ([`Chart3D`]):
-//! it reads the value labels' `c:dLbls/c:showVal` and a pie's `c:dPt`
-//! fills, for the 3-D painters alone -- every 2-D chart still ignores
-//! both.
+//! series' own single resolved color). Two exceptions: the 3-D record
+//! ([`Chart3D`]) reads a pie's `c:dPt` fills for the 3-D painters alone,
+//! and `c:dLbls/c:showVal` is read for both the 3-D painters and a 2-D
+//! **stacked** bar chart ([`RawChart::bar_data_labels`], whose own doc
+//! comment states why a clustered one still paints no labels).
+//!
+//! `c:barChart/c:grouping` **is** read ([`BarGrouping`]) — its two
+//! stacked members change a bar chart's geometry outright; every other
+//! value, an absent element included, resolves to `clustered`, the ECMA
+//! default and what 21 of this corpus' 22 chart-bearing slides author.
+//! A `c:lineChart`/`c:areaChart`'s own `c:grouping` (a different member
+//! set) is still read nowhere.
 //!
 //! Every scan here shares the same real limitation every other raw-XML
 //! reader in this crate already discloses: `c:pt/c:v`'s own text content
@@ -154,6 +159,37 @@ pub const VALUE_MICROS_SCALE: i64 = 1_000_000;
 /// explicitly, so this constant is only ever reached by a file that
 /// authors neither.
 const DEFAULT_BAR_GAP_WIDTH_PCT: i64 = 150;
+
+/// `c:barChart/c:grouping@val` (`ST_BarGrouping`) — how a bar chart's
+/// several series share one category slot.
+///
+/// The two stacked members differ only in a normalisation step, which is
+/// why they are read and painted together: `stacked` lays each category's
+/// series values end to end in their own units, `percentStacked` divides
+/// each by that category's own absolute total first, so every column ends
+/// at 100%. Implementing one without the other would leave the sibling
+/// silently painting as `clustered`.
+///
+/// `standard` is ECMA's own fourth `ST_BarGrouping` member and is mapped
+/// onto [`BarGrouping::Clustered`] here rather than given a variant: a
+/// bar chart's `standard` differs from `clustered` only in a 3-D chart's
+/// own depth axis (each series gets its own row in depth instead of its
+/// own slice of one slot), which this 2-D painter has no way to express
+/// and which no file in this corpus authors on a `c:barChart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BarGrouping {
+    /// `"clustered"`, `"standard"`, an unrecognized value, or an absent
+    /// `c:grouping` — ECMA's own documented default and what every
+    /// non-stacked chart in this corpus authors.
+    #[default]
+    Clustered,
+    /// `"stacked"` — series values laid end to end in their own units.
+    Stacked,
+    /// `"percentStacked"` — each category's series values normalised to
+    /// its own absolute total, so every column fills the axis' own
+    /// `0%..100%`.
+    PercentStacked,
+}
 
 /// Which `c:plotArea` chart-type element this frame's own chart data
 /// authors — see the module doc comment's item 1 for the exact selection
@@ -634,6 +670,28 @@ pub struct RawChart {
     ///
     /// Clamped to `ST_Overlap`'s own documented `-100..=100`.
     pub bar_overlap_pct: i64,
+    /// `c:barChart/c:grouping@val` — see [`BarGrouping`].
+    /// [`BarGrouping::Clustered`] for every non-bar chart, where the
+    /// element is either absent or governs geometry this module does not
+    /// read.
+    pub bar_grouping: BarGrouping,
+    /// A 2-D bar chart's own value labels (`c:dLbls/c:showVal`) with the
+    /// label's own `c:txPr` style, or `None` when no value label is
+    /// shown — [`Chart3D::data_labels`]' 2-D counterpart, read by the
+    /// same [`data_labels_of`].
+    ///
+    /// **Only the stacked painter consults it.** A clustered bar chart
+    /// that authors `c:showVal` still paints no labels: label placement
+    /// around a free-standing bar (inside/outside end, and the collision
+    /// avoidance PowerPoint applies when two clustered bars' labels
+    /// meet) is a separate piece of work, and 18 of this corpus' 21
+    /// clustered/standard chart slides are already measured against
+    /// PowerPoint without them.
+    pub bar_data_labels: Option<ChartTextStyle>,
+    /// [`Self::bar_data_labels`]' number format is a whole-number one --
+    /// the same `c:dLbls/c:numFmt@formatCode`-then-cache rule
+    /// [`Chart3D::data_labels_integer`] uses.
+    pub bar_data_labels_integer: bool,
     /// The style every non-title chart label paints with (value tick
     /// labels, category labels, legend entries) — `c:catAx`'s own
     /// `c:txPr`, then `c:valAx`'s, then `c:legend`'s, then
@@ -888,6 +946,20 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     } else {
         (0, 0)
     };
+    // `c:grouping` and the 2-D value-label switch live on the same
+    // chart-type element, and both are meaningless off a bar chart:
+    // `c:lineChart`/`c:areaChart` author their own `c:grouping` with a
+    // different member set (`ST_Grouping`), which nothing here reads.
+    let (bar_grouping, bar_data_labels, bar_data_labels_integer) =
+        if matches!(kind, ChartKind::BarCol { .. }) {
+            (
+                bar_grouping_of(tree, type_node),
+                data_labels_of(tree, type_node),
+                data_labels_integer_of(tree, type_node),
+            )
+        } else {
+            (BarGrouping::Clustered, None, false)
+        };
     // Label/title character style, resolved down the same element
     // chain PowerPoint itself inherits along: the category axis' own
     // `c:txPr` first (it is the one every file authors), then the value
@@ -962,6 +1034,9 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         value_axis_max,
         bar_gap_width_pct,
         bar_overlap_pct,
+        bar_grouping,
+        bar_data_labels,
+        bar_data_labels_integer,
         label_style,
         title_style,
         chart_space_border,
@@ -976,6 +1051,24 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         plot_area_bg,
         three_d,
     })
+}
+
+/// [`RawChart::bar_grouping`]'s reader — `c:barChart/c:grouping@val`.
+/// Anything other than the two stacked members (including an absent
+/// element, ECMA's own `clustered` default, and the `standard` member
+/// [`BarGrouping`]'s own doc comment accounts for) is
+/// [`BarGrouping::Clustered`], so this can only ever move a file that
+/// literally says `stacked` or `percentStacked`.
+fn bar_grouping_of(tree: &RawTree, type_node: usize) -> BarGrouping {
+    match direct_child_by_local(tree, type_node, b"grouping")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("stacked") => BarGrouping::Stacked,
+        Some("percentStacked") => BarGrouping::PercentStacked,
+        _ => BarGrouping::Clustered,
+    }
 }
 
 /// `c:bar3DChart` and `c:pie3DChart` — the two 3-D plot types this module
