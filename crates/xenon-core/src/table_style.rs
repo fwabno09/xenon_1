@@ -84,7 +84,7 @@
 //! arrive as a raw byte span ([`crate::theme::color_ref_in`]'s own
 //! text-scanning reason for existing at all).
 
-use xenon_layout::color::{apply_color_transforms, ResolvedColor};
+use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_model::package::Package;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -1263,6 +1263,198 @@ fn local_tag(name: &[u8]) -> &[u8] {
     match name.iter().position(|&b| b == b':') {
         Some(pos) => &name[pos + 1..],
         None => name,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PowerPoint's own built-in table styles
+// ---------------------------------------------------------------------------
+
+/// `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}` — the GUID PowerPoint's UI
+/// labels "Medium Style 2 - Accent 1", and the one built-in this corpus
+/// actually exercises through an authored-but-undefined `a:tableStyleId`.
+const MEDIUM_STYLE_2_ACCENT_1: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+
+/// A built-in table style's definition, or [`None`] for a GUID this
+/// engine has no *measured* definition for.
+///
+/// **Why this function has to exist at all.** A `.pptx` may name a table
+/// style by GUID and never define it: `poi_customGeo.pptx` slide 30
+/// authors `<a:tableStyleId>{5C22544A-…}</a:tableStyleId>` while its whole
+/// `ppt/tableStyles.xml` is the 182-byte stub
+/// `<a:tblStyleLst def="{5C22544A-…}"/>` — a `def` attribute and not one
+/// `a:tblStyle` child. ECMA-376 does not define these GUIDs' appearance;
+/// they are *application* defaults that PowerPoint ships internally. With
+/// nothing to resolve, every cell fell through to no fill at all (plain
+/// white cells, dark header text), which is what made that slide the
+/// single worst in the measured corpus.
+///
+/// **Why the values below are theme references and not literal RGB.** The
+/// same GUID appears in decks with different themes, so a literal colour
+/// would be right on one deck and wrong on the next. Every entry here is a
+/// `a:schemeClr` reference plus a transform, resolved per deck through the
+/// same [`resolve_cell_fill`] path a file-authored style uses.
+///
+/// **How it was derived — measurement, not a copied table.** Sampled
+/// directly from real PowerPoint COM exports, and cross-checked on two
+/// decks whose `accent1` differs, which is what proves the values track
+/// the theme rather than one deck's palette:
+///
+///   * `poi_table-with-different-font-colors.pptx` (`accent1` = `156082`)
+///     — slide 1 sets `firstRow`/`lastRow`/`bandRow` over four rows and
+///     slide 2 sets `firstCol`/`lastCol`/`bandCol` over four columns, so
+///     between them the two slides exercise every part this style paints.
+///     Rows/columns measured, outermost inward: `accent1` exactly,
+///     `accent1` + `tint 40%`, `accent1` + `tint 20%`, `accent1` exactly.
+///   * `poi_customGeo.pptx` slide 30 (`accent1` = `4F81BD`) — header band
+///     `accent1` exactly (79, 129, 189), its one data row
+///     (208, 216, 232) = `accent1` + `tint 40%`.
+///
+/// Every one of those samples reproduces to **0/255 per channel** under
+/// `xenon_layout::color`'s own linear-light `Tint` arm, on both themes.
+/// (That arm's own doc comment records the same finding reached
+/// independently from a table-style band fixture, which is a second
+/// confirmation of the space these tints are computed in.)
+///
+/// Middle band (`band2H`/`band2V`) deliberately authors **no** fill: the
+/// measured `tint 20%` there is `wholeTbl` showing through, so encoding it
+/// twice would only make the two disagree later.
+///
+/// **Borders** are `lt1` throughout at 12700 EMU (1 pt) — every grid line
+/// on both fixtures is white, either pure white where a rule is wide
+/// enough to own a pixel or an exact 50/50 blend of white and the cell
+/// fill where 1 pt straddles two (`poi_customGeo` slide 30's column rules
+/// land at rgb(167, 192, 222), the precise midpoint of `accent1` and
+/// white). PowerPoint also draws the `firstRow`/`lastRow` separator at
+/// 38100 EMU (3 pt) — measured, 4 px of pure white — which this engine's
+/// per-table [`crate::render`] border model has no slot to express, so it
+/// is knowingly left at the uniform 1 pt rather than approximated
+/// elsewhere.
+///
+/// **Unknown GUIDs return [`None`] on purpose.** A wrong fill is worse
+/// than no fill, because no fill at least reads as "unstyled". The other
+/// built-in GUIDs this corpus references (`{2D5ABB26-…}`,
+/// `{5940675A-…}`, `{80500D46-…}`, `{69012ECD-…}`) are all *defined* in
+/// their own files, so they never reach this function; none is guessed at
+/// here.
+#[must_use]
+pub fn builtin_table_style(style_id: &str) -> Option<TableStyleEntry> {
+    match style_id {
+        MEDIUM_STYLE_2_ACCENT_1 => Some(medium_style_2_accent_1()),
+        _ => None,
+    }
+}
+
+/// [`builtin_table_style`]'s own resolution wrapper, so a caller does not
+/// have to spell the "file first, built-in second" order itself.
+///
+/// Order matters and is deliberate: a definition the *file* carries wins
+/// over the built-in of the same name. That is the conservative half of
+/// PowerPoint's real behaviour — real PowerPoint appears to prefer its own
+/// built-in even over a file that redefines the GUID (see
+/// [`read_tc_tx_style`]'s doc comment for the fixture that shows it) — and
+/// going further than "fill the gap where the file defines nothing" would
+/// change decks that are already correct, on no measurement demanding it.
+///
+/// [`Cow`] rather than a reference because a built-in is synthesized on
+/// demand and owns itself, while a file-authored entry is borrowed from
+/// the parsed list exactly as before.
+#[must_use]
+pub fn resolve_table_style<'a>(
+    list: Option<&'a TableStyleList>,
+    style_id: Option<&str>,
+) -> Option<std::borrow::Cow<'a, TableStyleEntry>> {
+    if let Some(entry) = list.and_then(|l| l.style_for(style_id)) {
+        return Some(std::borrow::Cow::Borrowed(entry));
+    }
+    // Only an *authored* id may reach the built-in table. A table that
+    // names no style at all resolves no style, `def` included --
+    // `TableStyleList::style_for`'s own doc comment has the fixture that
+    // pinned that down, and routing `None` here would undo it.
+    builtin_table_style(style_id?).map(std::borrow::Cow::Owned)
+}
+
+/// A `a:schemeClr val="<name>"` fill, optionally under one `a:tint`.
+fn scheme_fill(name: &str, tint_pct: Option<i64>) -> CellFillChoice {
+    CellFillChoice::Solid(scheme_ref(name, tint_pct))
+}
+
+fn scheme_ref(name: &str, tint_pct: Option<i64>) -> FillRef {
+    FillRef {
+        base: FillColorRef::Scheme(name.to_string()),
+        transforms: tint_pct.map(ColorTransformOp::Tint).into_iter().collect(),
+    }
+}
+
+/// The same `lt1` hairline on all six edges — see [`builtin_table_style`]'s
+/// doc comment for the pixels this came from.
+fn white_grid() -> [Option<BorderChoice>; BORDER_EDGES] {
+    let mut edges: [Option<BorderChoice>; BORDER_EDGES] = Default::default();
+    for edge in [
+        BorderEdge::Left,
+        BorderEdge::Right,
+        BorderEdge::Top,
+        BorderEdge::Bottom,
+        BorderEdge::InsideH,
+        BorderEdge::InsideV,
+    ] {
+        edges[edge.index()] = Some(BorderChoice {
+            fill: scheme_fill("lt1", None),
+            width_emu: 12_700,
+        });
+    }
+    edges
+}
+
+/// An `accent1`-filled part: white bold text over the flat accent, the
+/// treatment measured on `firstRow`/`lastRow`/`firstCol`/`lastCol`.
+fn accent_part() -> TableStylePart {
+    TableStylePart {
+        fill: Some(scheme_fill("accent1", None)),
+        bdr: white_grid(),
+        tx: TableStyleTextStyle {
+            color: Some(scheme_ref("lt1", None)),
+            bold: Some(true),
+            italic: None,
+        },
+    }
+}
+
+fn medium_style_2_accent_1() -> TableStyleEntry {
+    // `tint 40%` bands, no border or text opinion of their own.
+    let band = TableStylePart {
+        fill: Some(scheme_fill("accent1", Some(40_000))),
+        ..TableStylePart::default()
+    };
+    TableStyleEntry {
+        whole_tbl: TableStylePart {
+            fill: Some(scheme_fill("accent1", Some(20_000))),
+            bdr: white_grid(),
+            tx: TableStyleTextStyle {
+                color: Some(scheme_ref("dk1", None)),
+                bold: None,
+                italic: None,
+            },
+        },
+        band1_h: band.clone(),
+        // `band2H`/`band2V` author nothing: `wholeTbl`'s own tint 20% is
+        // what PowerPoint paints there.
+        band2_h: TableStylePart::default(),
+        band1_v: band,
+        band2_v: TableStylePart::default(),
+        first_row: accent_part(),
+        last_row: accent_part(),
+        first_col: accent_part(),
+        last_col: accent_part(),
+        // The four corner parts are left empty: nothing in this corpus
+        // puts a cell where two flagged edges meet under this style, so
+        // there is no measurement to base them on, and "no opinion" lets
+        // the row/column parts above decide rather than inventing a
+        // corner treatment.
+        nw_cell: TableStylePart::default(),
+        ne_cell: TableStylePart::default(),
+        sw_cell: TableStylePart::default(),
+        se_cell: TableStylePart::default(),
     }
 }
 

@@ -66,7 +66,8 @@ use crate::shape_kind::{
 use crate::table::{RawTable, RawTableCell};
 use crate::table_style::{
     read_style_matrix, read_table_style_list_for_presentation, resolve_cell_border_opinion,
-    resolve_cell_fill, resolve_cell_text_style, resolve_fill_ref, BorderEdge, CellPosition,
+    resolve_cell_fill, resolve_cell_text_style, resolve_fill_ref, resolve_table_style,
+    BorderEdge, CellPosition,
     StyleMatrixLists,
 };
 use crate::text::{
@@ -2754,9 +2755,14 @@ fn resolve_table_cell_fills(
 
     let mut fills = Vec::new();
     for (frame_id, table) in tables {
-        let style = style_list
-            .as_ref()
-            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        // `resolve_table_style` rather than `style_for` so a GUID the file
+        // names but never defines still resolves, through
+        // `table_style::builtin_table_style`'s own measured definitions.
+        let style = resolve_table_style(
+            style_list.as_ref(),
+            table.tbl_pr.table_style_id.as_deref(),
+        );
+        let style = style.as_deref();
         let row_count = table.rows.len();
         let col_count = table.col_widths_emu.len();
         for (row_idx, row) in table.rows.iter().enumerate() {
@@ -2997,9 +3003,14 @@ fn resolve_table_run_appearances(
     let style_list = read_table_style_list_for_presentation(package, xml_limits);
     let mut out = Vec::new();
     for (frame_id, table) in tables {
-        let style = style_list
-            .as_ref()
-            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        // `resolve_table_style` rather than `style_for` so a GUID the file
+        // names but never defines still resolves, through
+        // `table_style::builtin_table_style`'s own measured definitions.
+        let style = resolve_table_style(
+            style_list.as_ref(),
+            table.tbl_pr.table_style_id.as_deref(),
+        );
+        let style = style.as_deref();
         let row_count = table.rows.len();
         let col_count = table.col_widths_emu.len();
         for (row_idx, row) in table.rows.iter().enumerate() {
@@ -3195,12 +3206,15 @@ fn resolve_table_grid_borders(
         // style is free to have its say on every edge no cell overrides
         // -- which is the widening this guard's own doc comment
         // described.
-        let Some(style) = style_list
-            .as_ref()
-            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()))
-        else {
+        // See `resolve_table_cell_fills` for why this is
+        // `resolve_table_style` and not `style_for`.
+        let Some(style) = resolve_table_style(
+            style_list.as_ref(),
+            table.tbl_pr.table_style_id.as_deref(),
+        ) else {
             continue;
         };
+        let style = &*style;
         // Evaluated from an interior, unflagged cell so a first/last part
         // cannot leak onto a line shared by two ordinary rows.
         let pos = CellPosition {
