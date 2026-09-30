@@ -4493,6 +4493,31 @@ fn paint_glyph_run(
     // here is exact in binary32 and LR-INV-2's byte-identical
     // determinism is untouched; the residual baseline error is at most
     // `(line_index + 2) / 512` px.
+    //
+    // **Why glyph *rasterization* deliberately stays on the whole-pixel
+    // `ppem` above -- measured, not assumed.** Three designs were
+    // rendered over the whole 3,383-point ground-truth corpus and scored
+    // with the same `blur_abs` (sigma 2.0) that drives this project's
+    // rankings, each against the identical pre-change baseline (corpus
+    // mean 0.8677, median 0.1334):
+    //
+    //   * sub-pixel step, whole-pixel raster -- what this is:
+    //     mean 0.8281, median 0.1094, 2588 points better / 134 worse
+    //   * sub-pixel step, finished baseline then snapped back to a
+    //     whole pixel: mean 0.8370, median 0.1188, 2060 / 106
+    //   * sub-pixel everywhere, glyph outlines scaled at the fractional
+    //     em too: mean 0.8287, median 0.1099, 2529 / 194
+    //
+    // Snapping is clearly worse: it removes the accumulation but throws
+    // away every line's true sub-pixel position, and PowerPoint's own
+    // exports are evidently not baseline-snapped either. Scaling the
+    // outline at the fractional em is a tie on the mean, marginally
+    // worse on the median, and regresses 60 more points -- it buys
+    // nothing measurable while giving up one integral outline size per
+    // run, which is what keeps a glyph's antialiasing one fixed,
+    // reproducible thing instead of a function of where on the page it
+    // happened to land. Hence the split: exact where error accumulates,
+    // integral where it does not.
     #[allow(clippy::cast_precision_loss)]
     let ppem_step =
         emu_to_subpx_scaled(sz_emu, scale_fx) as f32 / SUBPX_UNITS_PER_PX as f32;
