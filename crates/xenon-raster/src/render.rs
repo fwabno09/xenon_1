@@ -6096,21 +6096,6 @@ mod tests {
         );
     }
 
-    /// Round 8's one *measured* constant, pinned against its own source
-    /// of truth. `smileyFace`'s eye sub-path declares ECMA-376's
-    /// `ST_PathFillMode` value `darkenLess`, for which the standard
-    /// supplies no numeric factor at all (see
-    /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s doc comment). The numbers below
-    /// come from a real PowerPoint 16.0 COM-automation export of
-    /// `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
-    /// whose "Smiley Face 4" fills with plain `accent1` = `#A5B592`
-    /// `(165, 181, 146)` and whose eyes PowerPoint paints `#859275`
-    /// `(133, 146, 117)`. A 1/255 tolerance absorbs the last-bit rounding
-    /// of this engine's own pinned linear-sRGB LUT versus the reference
-    /// implementation -- it is not slack for a wrong constant: the
-    /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
-    /// per channel and would fail this.
-    #[test]
     /// The four shading tiers against the exact colours PowerPoint 16.0
     /// paints on `lo_sd_tdf114848.pptx` slide 6's "Bevel 15", whose face
     /// is `#C0504D`. These are the numbers `path_shade_fill`'s own doc
@@ -6204,6 +6189,20 @@ mod tests {
         }
     }
 
+    /// Round 8's one *measured* constant, pinned against its own source
+    /// of truth. `smileyFace`'s eye sub-path declares ECMA-376's
+    /// `ST_PathFillMode` value `darkenLess`, for which the standard
+    /// supplies no numeric factor at all (see
+    /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s doc comment). The numbers below
+    /// come from a real PowerPoint 16.0 COM-automation export of
+    /// `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+    /// whose "Smiley Face 4" fills with plain `accent1` = `#A5B592`
+    /// `(165, 181, 146)` and whose eyes PowerPoint paints `#859275`
+    /// `(133, 146, 117)`. A 1/255 tolerance absorbs the last-bit rounding
+    /// of this engine's own pinned linear-sRGB LUT versus the reference
+    /// implementation -- it is not slack for a wrong constant: the
+    /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
+    /// per channel and would fail this.
     #[test]
     fn smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_eye_color() {
         let face = Rgba8 {
