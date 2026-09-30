@@ -178,9 +178,14 @@ pub const SUBPX_UNITS_PER_PX: i64 = 256;
 /// image blits, canvas sizing, glyph origins and every pinned test
 /// expectation want, and changing that mapping globally would move
 /// every one of them for the sake of one primitive. This function is a
-/// deliberately *parallel* mapping, used only by stroke geometry
+/// deliberately *parallel* mapping, used by stroke geometry
 /// ([`crate::scene::ResolvedShape`] corners -> `xenon_raster`'s stroke
-/// quad), leaving [`emu_to_px_scaled`] and all of its callers untouched.
+/// quad) and by per-line text baseline *stepping*
+/// (`xenon_raster::render::paint_glyph_run`'s own `ppem_step`, whose
+/// doc comment records the measured accumulating-drift bug that
+/// needed it -- glyph *rasterization* stays on the whole-pixel
+/// mapping), leaving [`emu_to_px_scaled`] and all of its callers
+/// untouched.
 ///
 /// The rule it must not break is that no *other* function performs its
 /// own division-based rounding on an output-affecting value — and it
