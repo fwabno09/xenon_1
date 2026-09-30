@@ -3270,29 +3270,54 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
 /// [`GradientPathKind::Circle`] (`Rect`/`Shape`: no real geometry yet,
 /// see [`PathGradient`]'s own doc comment).
 ///
-/// **Geometry, v1 approximation, disclosed**: `a:fillToRect`'s own
-/// `l`/`t`/`r`/`b` edge insets (percent of `quad`'s own device-space
-/// **axis-aligned bounding box** -- the same AABB-not-true-rotated-quad
-/// scope [`linear_gradient_shader`] already uses for `a:lin`, not a new
-/// narrowing this function introduces) locate a center point: the
-/// midpoint of the inset sub-rectangle's own left/right and top/bottom
-/// edges. The gradient's first stop (`pos=0`) sits at that center; the
-/// radius in each axis is the farthest distance from the center to the
-/// AABB's own edge on that axis, so the ellipse fully covers the shape
-/// by the last stop (`pos=100_000`) — `SpreadMode::Pad` repeats that
-/// last stop's own color past it, matching real PowerPoint's own
-/// "solid past the outermost ring" look for an off-center focus. This
-/// is a genuine, disclosed **approximation** of ECMA's own true
-/// concentric-rings `path="circle"` geometry (which grows self-similar
-/// rings matching the *shape's* own outline, not a plain ellipse) — not
-/// a pixel-exact reproduction, the same "narrower, honestly labeled v1
-/// slice" posture `xenon-core::theme::shape_path_grad_fill`'s own doc
-/// comment states for why `rect`/`shape` stay unresolved rather than
-/// guessed at further.
+/// **Geometry, measured against PowerPoint's own exports**:
+/// `a:fillToRect`'s own `l`/`t`/`r`/`b` edge insets (percent of `quad`'s
+/// own device-space **axis-aligned bounding box** -- the same
+/// AABB-not-true-rotated-quad scope [`linear_gradient_shader`] already
+/// uses for `a:lin`, not a new narrowing this function introduces)
+/// locate a focus point: the midpoint of the inset sub-rectangle's own
+/// left/right and top/bottom edges. The gradient's first stop (`pos=0`)
+/// sits at that focus, and the rings are **circles in device pixels**
+/// (never an ellipse normalised to the box) whose last one
+/// (`pos=100_000`) passes through the box's **farthest corner**: the
+/// radius is the Euclidean focus-to-farthest-corner distance, not the
+/// per-axis center-to-edge distance. `SpreadMode::Pad` repeats the last
+/// stop's own color past that circle, matching PowerPoint's own "solid
+/// past the outermost ring" look wherever the circle leaves the box.
+///
+/// Both facts are measurements, not guesses, taken from the PowerPoint
+/// COM exports under `PPTX_PNG's`:
+///
+/// * `poi_minimal-gradient-fill-issue.pptx` slide1's "radial 2 steps
+///   @ .5" square (144x144 px, focus on one corner via `a:fillToRect
+///   l="100000" t="100000"` plus `a:tileRect r="-100000" b="-100000"`)
+///   authors *both* stops at `pos=50000`, so its hard step traces one
+///   exact iso-radius -- and that step is a **circular** arc of radius
+///   101.91 px (measured: median over 102 scanlines, spread 0.68 px)
+///   against 101.82 px predicted by half the focus-to-farthest-corner
+///   distance (`144 * sqrt(2) / 2`). Half the center-to-edge distance
+///   would be 72 px.
+/// * `lo_sd_tdf114848.pptx` slide4's shape is 435.0 x 38.8 px -- nearly
+///   11:1 -- with the focus on its top-right corner. Along its top edge
+///   the three-stop ramp's `pos=50000` kink sits 218.3 px from the focus
+///   (measured by extrapolating the two straight blue-channel segments)
+///   against `436.73 / 2 = 218.37` predicted. A box-normalised ellipse
+///   would spend a whole unit of gradient parameter across the 38.8 px
+///   height; the export instead shows *no* vertical variation at all far
+///   from the focus (identical pixels at y=323 and y=360 for every x
+///   below ~700) and real variation only near it, which is the circle's
+///   signature and not the ellipse's.
+/// * `poi_themes.pptx` slide3 (a 960x720 slide whose layout's
+///   `p:bgRef idx="1003"` resolves to a two-stop centered
+///   `path="circle"` theme background) is isotropic to within 0.003 of
+///   gradient parameter across all angles at fixed radius, and reaches
+///   its last stop's exact color at radius 600 px -- the slide's own
+///   center-to-corner distance (`sqrt(480^2 + 360^2)`), not its
+///   center-to-edge 480 or 360.
 ///
 /// Implementation technique: a unit circle (center `(0, 0)`, radius `1`)
-/// defined in the shader's own local space, stretched into the target
-/// (generally non-circular) ellipse via `tiny_skia::RadialGradient::new`'s
+/// defined in the shader's own local space, scaled to the target radius
+/// via `tiny_skia::RadialGradient::new`'s
 /// own `transform` parameter — the identical "define a unit shape, place
 /// it with an explicit affine transform" technique `quad_ellipse_transform`
 /// already uses elsewhere in this crate for true-rotated-ellipse geometry,
@@ -3339,16 +3364,17 @@ fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Sh
     let center_x = min_x + ((left + right) / 2.0) * w;
     let center_y = min_y + ((top + bottom) / 2.0) * h;
 
-    let radius_x = (center_x - min_x)
-        .abs()
-        .max((max_x - center_x).abs())
-        .max(0.5);
-    let radius_y = (center_y - min_y)
-        .abs()
-        .max((max_y - center_y).abs())
-        .max(0.5);
+    let radius = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ]
+    .iter()
+    .map(|&(x, y)| ((x - center_x) * (x - center_x) + (y - center_y) * (y - center_y)).sqrt())
+    .fold(0.5f32, f32::max);
 
-    let transform = Transform::from_row(radius_x, 0.0, 0.0, radius_y, center_x, center_y);
+    let transform = Transform::from_row(radius, 0.0, 0.0, radius, center_x, center_y);
     tiny_skia::RadialGradient::new(
         Point::from_xy(0.0, 0.0),
         0.0,
