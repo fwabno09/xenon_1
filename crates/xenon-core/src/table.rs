@@ -208,6 +208,37 @@ pub struct RawTableParagraph {
     /// against the 11pt its `a:endParaRPr` actually authors), which grew
     /// five rows past the heights PowerPoint kept.
     pub end_para_sz_centipt: Option<i32>,
+    /// `a:pPr@marL` in EMU (`0` when absent) — the left indent **every**
+    /// line of this paragraph starts at, measured from the cell's own
+    /// text box (i.e. inside `a:tcPr@marL`, not instead of it).
+    pub mar_l_emu: i64,
+    /// `a:pPr@indent` in EMU (`0` when absent) — ECMA-376 §21.1.2.2.7's
+    /// first-line offset. It moves the **bullet mark**, to
+    /// `mar_l_emu + indent_emu`, and never the text: the hanging-indent
+    /// idiom authors it negative so the mark sits back in the gutter the
+    /// `marL` opened up.
+    pub indent_emu: i64,
+    /// `a:pPr/a:buChar` — the literal mark this paragraph is bulleted
+    /// with, or [`None`] for `a:buNone` and for a paragraph that authors
+    /// no bullet at all.
+    ///
+    /// **`a:buChar` only.** `a:buAutoNum` (numbered lists) is recognized
+    /// as present and left unmodelled rather than rendered as some
+    /// stand-in character — the numbering state it needs is per-list, not
+    /// per-paragraph, and this reader sees one paragraph at a time.
+    pub bullet: Option<TableBullet>,
+}
+
+/// A table cell paragraph's own `a:buChar` mark and the `a:buFont` it is
+/// drawn from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableBullet {
+    /// `a:buChar@char`, verbatim — normally one character, but the
+    /// attribute is a string and this carries whatever was authored.
+    pub ch: String,
+    /// `a:buFont@typeface`, if the paragraph names one. [`None`] leaves
+    /// the mark to be drawn in the text's own face.
+    pub typeface: Option<String>,
 }
 
 /// One directly-authored cell edge line (`a:tcPr/a:lnL`…`a:lnB`) — a
@@ -755,16 +786,63 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
             break;
         };
         let p_text = &rest[p_start..p_end];
+        let (mar_l_emu, indent_emu, bullet) = p_pr_indent_and_bullet(p_text);
         paragraphs.push(RawTableParagraph {
             runs: parse_runs(p_text),
             line_spacing_pct1000: p_pr_line_spacing_pct1000(p_text),
             end_para_sz_centipt: find_tag_start(p_text, "endParaRPr")
                 .and_then(|start| extract_own_attr(p_text, start, "sz"))
                 .and_then(|v| v.parse().ok()),
+            mar_l_emu,
+            indent_emu,
+            bullet,
         });
         rest = &rest[p_end..];
     }
     paragraphs
+}
+
+/// `a:p/a:pPr`'s own `@marL`/`@indent` and `a:buChar`/`a:buNone`.
+///
+/// Scoped to the `a:pPr` span exactly as
+/// [`p_pr_line_spacing_pct1000`] is, so a `a:buChar` belonging to
+/// something else inside the paragraph cannot be picked up. A paragraph
+/// with no `a:pPr` at all is `(0, 0, None)` — no indent, no bullet —
+/// which is byte-identical to how every cell laid out before this was
+/// read.
+///
+/// `a:buNone` wins over a sibling `a:buChar` (ECMA makes them a choice
+/// group; a file that somehow authors both is saying "no bullet" last and
+/// loudest, and painting one anyway is the worse failure). `a:buAutoNum`
+/// is deliberately not handled — see [`RawTableParagraph::bullet`].
+fn p_pr_indent_and_bullet(p_text: &str) -> (i64, i64, Option<TableBullet>) {
+    let Some(ppr_start) = find_tag_start(p_text, "pPr") else {
+        return (0, 0, None);
+    };
+    let Some(ppr_end) = find_tag_close(p_text, ppr_start, "pPr") else {
+        return (0, 0, None);
+    };
+    let span = &p_text[ppr_start..ppr_end];
+    let mar_l = extract_own_attr(p_text, ppr_start, "marL")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let indent = extract_own_attr(p_text, ppr_start, "indent")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let bullet = if find_tag_start(span, "buNone").is_some() {
+        None
+    } else {
+        find_tag_start(span, "buChar")
+            .and_then(|start| extract_own_attr(span, start, "char"))
+            .filter(|ch| !ch.is_empty())
+            .map(|ch| TableBullet {
+                ch,
+                typeface: find_tag_start(span, "buFont")
+                    .and_then(|start| extract_own_attr(span, start, "typeface"))
+                    .filter(|tf| !tf.is_empty()),
+            })
+    };
+    (mar_l, indent, bullet)
 }
 
 /// `a:p/a:pPr/a:lnSpc/a:spcPct@val` — the paragraph's own percentage

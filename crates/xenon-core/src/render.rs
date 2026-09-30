@@ -3352,6 +3352,19 @@ fn fill_lines_hanging_trailing_space(
     lines
 }
 
+/// A table cell paragraph's own bullet mark, carried on the line that
+/// paints it. `sz_centipt`/`color` come from the paragraph's own first
+/// run, which is what PowerPoint sizes and colours an unstyled
+/// `a:buChar` from.
+#[derive(Debug, Clone)]
+struct TableLineBullet {
+    ch: String,
+    typeface: Option<String>,
+    /// `a:pPr@marL + @indent` -- where the MARK sits, which is not
+    /// where the text starts.
+    mark_offset_emu: i64,
+}
+
 /// One laid-out line inside a table cell: which run fragments it paints,
 /// and how tall it is.
 #[derive(Debug, Clone)]
@@ -3359,6 +3372,16 @@ struct TableCellLine {
     /// `(paragraph index, run index, byte range within that run's own
     /// text)`, in visual order along the line.
     pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+    /// This line's own left start, relative to the cell's text box:
+    /// the owning paragraph's `a:pPr@marL`. Every line of a paragraph
+    /// starts here, the bulleted first line included -- ECMA-376
+    /// 21.1.2.2.7's hanging indent moves the MARK to `marL + indent`,
+    /// not the text.
+    start_offset_emu: i64,
+    /// The bullet mark this line carries, on the **first** line of a
+    /// bulleted paragraph only. `None` on every other line, and on
+    /// every paragraph that authors no `a:buChar`.
+    bullet: Option<TableLineBullet>,
     /// The size the raster will step this line's baseline by — the
     /// line's own first run's `sz_centipt`, matching
     /// `xenon_raster::render`'s own documented "first run's em" rule.
@@ -3411,6 +3434,20 @@ fn layout_table_cell(
         height_emu: cell.margins.t.saturating_add(cell.margins.b),
     };
     for (para_idx, para) in cell.paragraphs.iter().enumerate() {
+        // `a:pPr@marL` indents every line of the paragraph; `@indent`
+        // moves only the bullet MARK (it is normally negative, the
+        // hanging-indent idiom). Both are clamped at zero here: a
+        // negative `marL` would start text outside its own cell.
+        let mar_l = para.mar_l_emu.max(0);
+        let bullet = para.bullet.as_ref().map(|b| TableLineBullet {
+            ch: b.ch.clone(),
+            typeface: b.typeface.clone(),
+            mark_offset_emu: mar_l.saturating_add(para.indent_emu).max(0),
+        });
+        // Text wraps against what is left of the column once `marL` has
+        // taken its bite -- measuring against the full width would wrap
+        // a line that then paints past the cell's right edge.
+        let text_width_emu = content_width_emu.saturating_sub(mar_l);
         let spacing = para
             .line_spacing_pct1000
             .filter(|v| *v > 0)
@@ -3434,6 +3471,10 @@ fn layout_table_cell(
                 .unwrap_or(DEFAULT_SZ_CENTIPT);
             out.lines.push(TableCellLine {
                 pieces: Vec::new(),
+                start_offset_emu: mar_l,
+                // An empty paragraph paints no bullet: PowerPoint marks
+                // text, and there is none.
+                bullet: None,
                 sz_centipt: sz,
                 height_emu: line_height(sz),
             });
@@ -3524,11 +3565,12 @@ fn layout_table_cell(
 
         // One line covering the whole paragraph, for a degenerate box or
         // an unsegmentable paragraph -- the exact pre-wrap behaviour.
-        let filled = if tokens.is_empty() || content_width_emu <= 0 {
+        let filled = if tokens.is_empty() || text_width_emu <= 0 {
             vec![(0usize, para_text.len())]
         } else {
-            fill_lines_hanging_trailing_space(&tokens, &visible, content_width_emu)
+            fill_lines_hanging_trailing_space(&tokens, &visible, text_width_emu)
         };
+        let mut first_line_of_para = true;
 
         for (line_start, line_end) in filled {
             let mut pieces = Vec::new();
@@ -3545,9 +3587,16 @@ fn layout_table_cell(
                 .map_or(DEFAULT_SZ_CENTIPT, |&(_, k, _)| faces[k].2);
             out.lines.push(TableCellLine {
                 pieces,
+                start_offset_emu: mar_l,
+                bullet: if first_line_of_para {
+                    bullet.clone()
+                } else {
+                    None
+                },
                 sz_centipt: sz,
                 height_emu: line_height(sz),
             });
+            first_line_of_para = false;
         }
     }
     for line in &out.lines {
@@ -3904,7 +3953,7 @@ fn table_cell_paint_additions(
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
-                                line_start_offset_emu: cell.margins.l,
+                                line_start_offset_emu: cell.margins.l.saturating_add(line.start_offset_emu),
                                 line_top_offset_emu,
                                 baseline_from_line_index: None,
                                 glyphs,
@@ -3922,6 +3971,149 @@ fn table_cell_paint_additions(
                                 // it arrives here already resolved.
                                 highlight: appearance.highlight,
                                 symbol_bullet: None,
+                                warp: None,
+                                text_image: None,
+                            },
+                        ));
+                    }
+                    // This paragraph's own bullet MARK, on the line
+                    // that opens it. Built the same way the ordinary
+                    // shape-text bullet below is, and for the same
+                    // reasons its own comments give: a synthetic
+                    // `line_index` past every real one, so the raster
+                    // layer's same-line pen chaining never joins the
+                    // mark to the text it marks, plus
+                    // `baseline_from_line_index` so the mark still
+                    // seats on the baseline that line actually
+                    // painted at rather than on one re-derived from
+                    // the synthetic index (which drifts with scale --
+                    // see `GlyphRunPaint::baseline_from_line_index`).
+                    if let Some(bullet) = &line.bullet {
+                        let sz_centipt = line.sz_centipt;
+                        let host = bullet
+                            .typeface
+                            .as_deref()
+                            .and_then(|tf| host_face(tf, false, false));
+                        let face = host.unwrap_or_else(|| {
+                            bullet
+                                .typeface
+                                .as_deref()
+                                .map_or(CARLITO_REGULAR, |tf| {
+                                    resolve_face(family_for_typeface(tf), false, false)
+                                })
+                        });
+                        // Only when no real face loaded for the
+                        // `a:buFont` typeface -- a real symbol-encoded
+                        // face shapes its own authored codepoint
+                        // correctly and needs no stand-in.
+                        let outline = if host.is_none() {
+                            bullet.typeface.as_deref().and_then(|tf| {
+                                let mut chars = bullet.ch.chars();
+                                match (chars.next(), chars.next()) {
+                                    (Some(ch), None) => {
+                                        known_symbol_font_bullet_outline(tf, ch)
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let sz_emu = i64::from(sz_centipt) * 127;
+                        let glyphs = if let Some(o) = outline {
+                            vec![xenon_layout::shape::ShapedGlyphEmu {
+                                glyph_id: 0,
+                                x_advance: round_emu(
+                                    i128::from(o.advance) * i128::from(sz_emu),
+                                    i128::from(
+                                        xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM,
+                                    ),
+                                ),
+                                y_advance: 0,
+                                x_offset: 0,
+                                y_offset: 0,
+                            }]
+                        } else {
+                            let text = if host.is_none() {
+                                bullet.typeface.as_deref().map_or_else(
+                                    || bullet.ch.clone(),
+                                    |tf| {
+                                        bullet
+                                            .ch
+                                            .chars()
+                                            .map(|c| {
+                                                known_symbol_font_bullet_glyph_substitute(
+                                                    tf, c,
+                                                )
+                                                .unwrap_or(c)
+                                            })
+                                            .collect::<String>()
+                                    },
+                                )
+                            } else {
+                                bullet.ch.clone()
+                            };
+                            reshape_glyphs(&text, sz_centipt, face).unwrap_or_default()
+                        };
+                        // Colour follows the line's own first run --
+                        // PowerPoint colours an unstyled `a:buChar`
+                        // from the text it marks.
+                        let color = line
+                            .pieces
+                            .first()
+                            .map_or(DEFAULT_TABLE_RUN_APPEARANCE.color, |&(p, r, _)| {
+                                let id = frame_id.child_key(&format!(
+                                    ":tr{row_idx}:tc{col_idx}:p{p}:r{r}"
+                                ));
+                                run_appearances
+                                    .iter()
+                                    .find(|(rid, _)| *rid == id)
+                                    .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a)
+                                    .color
+                            });
+                        let text_top_offset_emu = shape_line_top_offset_emu(
+                            TextInsets {
+                                t: cell.margins.t,
+                                ..TextInsets::default()
+                            },
+                            sz_centipt,
+                            Some(face),
+                        )
+                        .saturating_add(line_delta);
+                        // One past every real line of this cell, and
+                        // distinct per line.
+                        let bullet_line_index = u32::try_from(
+                            layout.lines.len().saturating_add(line_no),
+                        )
+                        .unwrap_or(u32::MAX);
+                        let target_baseline_emu = (i64::from(line_index) + 1)
+                            .saturating_mul(line_em)
+                            .saturating_add(text_top_offset_emu);
+                        let bullet_top_offset_emu = target_baseline_emu.saturating_sub(
+                            (i64::from(bullet_line_index) + 1).saturating_mul(sz_emu),
+                        );
+                        glyph_runs.push((
+                            text_id,
+                            GlyphRunPaint {
+                                line_index: bullet_line_index,
+                                sz_centipt,
+                                color,
+                                bold: false,
+                                italic: false,
+                                font_bytes: Some(face),
+                                underline: xenon_raster::backend::TextDecoration::None,
+                                strike: xenon_raster::backend::TextDecoration::None,
+                                baseline_shift_pct1000: 0,
+                                line_start_offset_emu: cell
+                                    .margins
+                                    .l
+                                    .saturating_add(bullet.mark_offset_emu),
+                                line_top_offset_emu: bullet_top_offset_emu,
+                                baseline_from_line_index: Some(line_index),
+                                glyphs,
+                                shadow: None,
+                                highlight: None,
+                                symbol_bullet: outline,
                                 warp: None,
                                 text_image: None,
                             },
@@ -14756,6 +14948,9 @@ mod build_glyph_runs_wrapping_tests {
                 }],
                 line_spacing_pct1000,
                 end_para_sz_centipt: None,
+                mar_l_emu: 0,
+                indent_emu: 0,
+                bullet: None,
             }],
             margins,
             direct_borders: Default::default(),
@@ -14837,6 +15032,9 @@ mod build_glyph_runs_wrapping_tests {
                 runs: Vec::new(),
                 line_spacing_pct1000: None,
                 end_para_sz_centipt: Some(1100),
+                mar_l_emu: 0,
+                indent_emu: 0,
+                bullet: None,
             }],
             margins,
             direct_borders: Default::default(),
