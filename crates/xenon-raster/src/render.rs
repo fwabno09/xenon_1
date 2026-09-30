@@ -7772,6 +7772,22 @@ mod tests {
     /// multiply entirely, so the mark lands on the line's own *painted*
     /// baseline whatever the scale rounds to.
     ///
+    /// **That drift no longer exists at any scale.** [`paint_glyph_run`]
+    /// now steps baselines at a 1/256-px quantum (its own `ppem_step`)
+    /// rather than at a rounded whole pixel -- the same fix, applied at
+    /// the source, for every multi-line text block instead of only for a
+    /// bullet's synthetic index. This test's *intent* is unchanged and
+    /// both of its original claims are still asserted; what moved is the
+    /// control that made the first of them discriminating. The
+    /// historical 3px is now pinned as an **equality** (revert the
+    /// sub-pixel step and it comes straight back, failing here), and the
+    /// discriminating control is restated on an offset that is genuinely
+    /// *wrong* rather than on one that merely used to round badly. That
+    /// restatement is the stronger of the two: it pins that
+    /// [`GlyphRunPaint::baseline_from_line_index`] **overrides** the
+    /// entry's own `line_top_offset_emu`, which no amount of improved
+    /// rounding can ever make vacuous.
+    ///
     /// **Both halves are asserted**, because sharing the baseline must not
     /// also share the pen -- that is the sideways-shifted-body-text
     /// regression the synthetic `line_index` exists to avoid in the first
@@ -7899,17 +7915,67 @@ mod tests {
              {text_bottom}"
         );
 
-        // The discriminating half: the identical entry without the
-        // reference still drifts, so the assertion above is really pinning
-        // the fix and not merely restating arithmetic that already agreed.
+        // **The half that moved with the sub-pixel baseline step.** It
+        // used to read `drifted_bottom > text_bottom`: the exact-EMU
+        // solve and the painter's own *whole-pixel* evaluation drifted
+        // apart by `(MARK_LINE - TEXT_LINE) * (round(ppem) - ppem)` --
+        // `9 * (27 - 26.667)`, a full 3px at this size -- and that drift
+        // was what made the assertion above discriminating.
+        // `paint_glyph_run` now steps baselines at a 1/256-px quantum, so
+        // the identical solve lands within `9/512` px of the painted
+        // baseline and the two agree to the pixel. Asserted as an
+        // equality rather than deleted, because it is the direct
+        // regression guard for that step: put `ppem_step` back on a
+        // rounded `ppem` and the historical 3px reappears right here.
         let with_drift = render_with(&[(id, text.clone()), (id, drifted)]);
         let drifted_bottom = bottom_in_columns(&with_drift, 110, 300)
             .expect("the unreferenced mark paints in its own columns");
+        assert_eq!(
+            drifted_bottom, text_bottom,
+            "with baselines stepped at a 1/256-px quantum, the exact-EMU \
+             solve must land the mark on the text's own painted baseline \
+             even without the reference -- a difference here means the \
+             whole-pixel multiply is back: drifted_bottom={drifted_bottom} \
+             text_bottom={text_bottom}"
+        );
+
+        // The discriminating half, restated on a mechanism no rounding
+        // improvement can make vacuous -- and a stronger claim than the
+        // drift it replaces, because it pins *override* rather than the
+        // mere absence of a rounding error. An entry whose offset was
+        // solved for the WRONG line (two lines below the one it marks: a
+        // plausible producer bug, and the exact failure mode a reference
+        // exists to be immune to) lands two ems low while it carries no
+        // reference; the byte-identical entry with
+        // `baseline_from_line_index` set ignores that offset entirely and
+        // lands back on the referenced line's own painted baseline.
+        let mis_solved_top_offset_emu =
+            (i64::from(TEXT_LINE) + 3) * SZ_EMU - (i64::from(MARK_LINE) + 1) * SZ_EMU;
+        let mis_solved = run(MARK_LINE, MARK_START_EMU, mis_solved_top_offset_emu, None);
+        let with_mis_solved = render_with(&[(id, text.clone()), (id, mis_solved)]);
+        let mis_solved_bottom = bottom_in_columns(&with_mis_solved, 110, 300)
+            .expect("the mis-solved mark paints in its own columns");
         assert!(
-            drifted_bottom > text_bottom,
-            "the exact-EMU solve alone must still land the mark off the \
-             text's own baseline -- if it does not, this test no longer \
-             discriminates: drifted_bottom={drifted_bottom} \
+            mis_solved_bottom > text_bottom,
+            "a mark carrying an offset solved for the wrong line must land \
+             off the text's own baseline, or the assertion below cannot \
+             discriminate: mis_solved_bottom={mis_solved_bottom} \
+             text_bottom={text_bottom}"
+        );
+        let mis_solved_referenced = run(
+            MARK_LINE,
+            MARK_START_EMU,
+            mis_solved_top_offset_emu,
+            Some(TEXT_LINE),
+        );
+        let with_override = render_with(&[(id, text.clone()), (id, mis_solved_referenced)]);
+        let overridden_bottom = bottom_in_columns(&with_override, 110, 300)
+            .expect("the referenced mark paints in its own columns");
+        assert_eq!(
+            overridden_bottom, text_bottom,
+            "`baseline_from_line_index` must OVERRIDE this entry's own \
+             `line_top_offset_emu`, not merely agree with a correctly \
+             solved one: overridden_bottom={overridden_bottom} \
              text_bottom={text_bottom}"
         );
 

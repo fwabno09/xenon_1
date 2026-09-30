@@ -10580,12 +10580,18 @@ fn build_glyph_runs(
         //
         // **A fallback since this pass started naming its reference line
         // outright** (`baseline_from_line_index` below): this solve is
-        // exact in EMU, but the raster layer does not evaluate that
-        // formula in EMU -- its own `ppem` is an already-rounded
+        // exact in EMU, and the raster layer used not to evaluate that
+        // formula in EMU -- its `ppem` was an already-rounded
         // `emu_to_px_scaled(sz_emu, scale_fx)` (integer device pixels), so
         // an exact-EMU solve and the painter's own rounded-pixel
-        // evaluation drift apart by `(next_bullet_line_index -
-        // first_line_index) * (round(ppem) - ppem)`. Because the bullet's
+        // evaluation drifted apart by `(next_bullet_line_index -
+        // first_line_index) * (round(ppem) - ppem)`. **That divergence is
+        // gone**: `xenon_raster::render::paint_glyph_run` now steps
+        // baselines at a 1/256-px quantum (its own `ppem_step`), so this
+        // solve and the reference below now agree to well inside a pixel.
+        // The account that follows is kept because it is *why* the
+        // reference exists, and the reference is still the right way to
+        // say what this pass wants. Because the bullet's
         // own `line_index` is synthetic -- one past the shape's own
         // highest -- that multiplier is "however many lines this shape
         // has", so the drift grew with shape size rather than staying a

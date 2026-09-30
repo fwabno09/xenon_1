@@ -349,14 +349,27 @@ pub struct GlyphRunPaint {
     /// to avoid). That index used to be paid for by solving
     /// [`crate::render::paint_glyph_run`]'s own `(line_index + 1) *
     /// sz_emu + line_top_offset_emu` baseline formula backwards in exact
-    /// EMU — which does **not** reproduce the painter's own arithmetic,
-    /// because the painter evaluates that formula in *integer device
-    /// pixels*: its own `ppem` is an already-rounded
+    /// EMU — which, *at the time*, did **not** reproduce the painter's
+    /// own arithmetic, because the painter then evaluated that formula in
+    /// *integer device pixels*: its `ppem` was an already-rounded
     /// `emu_to_px_scaled(sz_emu, scale_fx)`. The exact-EMU solve and the
-    /// rounded-pixel evaluation drift apart by `(bullet_line_index -
-    /// text_line_index) * (round(ppem) - ppem)` — an error that grows
+    /// rounded-pixel evaluation drifted apart by `(bullet_line_index -
+    /// text_line_index) * (round(ppem) - ppem)` — an error that grew
     /// with how many lines the shape has, because the bullet's own
-    /// synthetic index does. Measured on `Test_Examples/pptx/
+    /// synthetic index does.
+    ///
+    /// **That premise no longer holds.** [`crate::render::
+    /// paint_glyph_run`] now steps baselines at a 1/256-px quantum (its
+    /// own `ppem_step`), because the identical mechanism was costing
+    /// every multi-line text block in the corpus a third of a pixel per
+    /// line and not only a bullet's synthetic index. The solve and the
+    /// painter's evaluation now agree to well inside a pixel, so this
+    /// field is no longer load-bearing *for rounding*. It is kept, and
+    /// is still the mechanism in use, because naming the line to share a
+    /// baseline with is the correct statement of the intent either way
+    /// — it shares the baseline a line *actually painted at*, whatever
+    /// arithmetic later decides that is, and it shares it without
+    /// sharing the pen. Measured on `Test_Examples/pptx/
     /// poi_aptia.pptx` slide 3 (20pt text: a true 26.667px em rounded to
     /// 27, nine lines between the bullet's own index and its text's) it
     /// seated every bullet a full 3px below the baseline of the line it
