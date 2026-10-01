@@ -4460,6 +4460,42 @@ fn paint_glyph_run(
     let sz_emu = i64::from(run.sz_centipt) * 127;
     #[allow(clippy::cast_precision_loss)]
     let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
+    // **The em that STEPS baselines, at a 1/256-px quantum -- not the
+    // whole-pixel `ppem` above.** `ppem` is an integral number of
+    // device pixels ([`emu_to_px_scaled`]), which is what rasterizing
+    // a glyph outline wants (one deterministic, crisp size per run,
+    // see this function's own doc comment) but is the wrong unit for
+    // the `(line_index + 1) * em` multiply below. `xenon_core`'s own
+    // running-baseline pass solves that multiply backwards in *exact
+    // EMU* (`line_top_offset_emu = base + gap + running -
+    // (line_index + 1) * sz_emu`, `xenon_core::render`'s own "running-
+    // baseline correction" comment), so its correction term and this
+    // multiply only cancel when the painter evaluates both at
+    // EMU-comparable precision. Evaluated at whole pixels each line
+    // instead gains `round(em_px) - em_px`, multiplied by its own line
+    // number -- the identical mechanism [`GlyphRunPaint::
+    // baseline_from_line_index`]'s own doc comment records for
+    // bullets, but paid by *every* multi-line text block, not only a
+    // bullet's synthetic index. Measured on `Test_Examples/pptx/
+    // poi_customGeo.pptx` slide 30 (14pt body text: a true 18.667px em
+    // rounded to 19) against that slide's real PowerPoint COM export,
+    // whose line *counts* this engine already matches exactly
+    // (13/13, 13/13, 8/8 -- so wrapping is not the variable): the
+    // table's body rows drift from +2px on the first to +6px on the
+    // thirteenth, a measured pitch of 22.75px where PowerPoint's is
+    // 22.417, i.e. exactly the one third of a pixel per line that
+    // `19 - 18.667` predicts. Rendering that same slide at scale 1.5,
+    // where 14pt lands on exactly 28px and nothing rounds, removes the
+    // drift entirely -- the proof that rounding, not layout, is the
+    // cause. [`emu_to_subpx_scaled`] makes its single rounding decision
+    // in the same exact i128 arithmetic at the same one rounding site
+    // (ARCH-REQ-18), and its quantum is a power of two, so the division
+    // here is exact in binary32 and LR-INV-2's byte-identical
+    // determinism is untouched; the residual baseline error is at most
+    // `(line_index + 2) / 512` px.
+    #[allow(clippy::cast_precision_loss)]
+    let ppem_step =
+        emu_to_subpx_scaled(sz_emu, scale_fx) as f32 / SUBPX_UNITS_PER_PX as f32;
     if ppem <= 0.0 {
         return (
             start_pen_x.unwrap_or(line_start_x),
@@ -4486,9 +4522,18 @@ fn paint_glyph_run(
         // centering, `GlyphRunPaint::line_top_offset_emu`) is folded into
         // each *fresh* baseline here; a continuing same-line run inherits it
         // via `shared_baseline_y` and so never re-adds it.
+        // Converted at the same 1/256-px quantum as `ppem_step`, and
+        // for the same reason: this value *is* `xenon_core`'s own
+        // exact-EMU `- (line_index + 1) * sz_emu` correction term
+        // (plus the shape's own inset/anchor/paragraph-gap stack), so
+        // rounding it to a whole pixel here would re-introduce up to
+        // half a pixel of the very error `ppem_step` exists to remove
+        // -- as jitter per line rather than as accumulation, but still
+        // a defeat of the cancellation.
         #[allow(clippy::cast_precision_loss)]
-        let top_offset_px = emu_to_px_scaled(run.line_top_offset_emu, scale_fx) as f32;
-        line_number * ppem + top_offset_px
+        let top_offset_px = emu_to_subpx_scaled(run.line_top_offset_emu, scale_fx) as f32
+            / SUBPX_UNITS_PER_PX as f32;
+        line_number * ppem_step + top_offset_px
     });
     // This run's own private vertical paint offset (superscript/subscript)
     // -- applied to glyphs/decorations below, never to the `baseline_y`
