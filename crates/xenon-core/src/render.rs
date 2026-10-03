@@ -13849,11 +13849,24 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
 
-        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
+        // Measured at the line's own last VISIBLE glyph: the wrap closed
+        // line 0 right after the break-bearing space, and that trailing
+        // space hangs past the right margin rather than eating part of
+        // the deficit (`trailing_space_advance_emu`). This assertion used
+        // to read the whole advance, which pinned the trailing space
+        // INSIDE the margin and left the visible text one space width
+        // short of it.
+        let line0_trailing_emu = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(
+            line0_trailing_emu > 0,
+            "sanity: line 0 must end in the trailing space this measures"
+        );
+        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs) - line0_trailing_emu;
         assert_eq!(
             line0_width_emu, shape_width_emu,
             "line 0 (\"aa bb cc \", not the paragraph's own last line) \
-             must be widened to exactly fill the shape's own width"
+             must be widened until its last VISIBLE glyph fills the \
+             shape's own width"
         );
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
 
