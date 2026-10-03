@@ -10229,27 +10229,12 @@ fn build_glyph_runs(
         // reduction applies exactly where the default pitch it scales is
         // the one actually in force.
         //
-        // **With the authored percentage now scaling the ascent too (see
-        // `first_line_spacing_pct1000` just below), that carve-out
-        // narrows to the EXACT form only**: for `a:spcPct` the reduction
-        // composes with the percentage exactly as
-        // `authored_line_advance_emu` already composes them for the
-        // advance BETWEEN lines, and slide38 is the fixture that shows
-        // it must — `1.20 x (1 - 0.20) = 0.96`, within a pixel of the
-        // unreduced `1.00` its 206px-vs-207px measurement pinned, where
-        // the reduction alone (`0.80`, the 199px reading) is the one that
-        // is measurably wrong. An exact `a:spcPts` keeps the carve-out
-        // unchanged, the same split `authored_line_advance_emu` documents.
-        let shape_ln_spc_reduction = gaps
-            .first()
-            .filter(|g| g.authored_line_height_emu.is_none() || g.authored_ln_spc_pct1000.is_some())
-            .and_then(|g| g.ln_spc_reduction_pct1000);
         // **The line-spacing percentage the FIRST baseline's own ascent is
-        // scaled by**: this shape's own first paragraph's authored
-        // `a:lnSpc` percentage when it authors one, else the shape-level
-        // default already resolved into [`TextInsets::
-        // line_spacing_pct1000`] (PowerPoint's built-in 85% title
-        // spacing, or 100%). Authored-wins-over-shape-default, not
+        // scaled by** (`first_line_spacing_pct1000`): this shape's own
+        // first paragraph's authored `a:lnSpc` percentage when it authors
+        // one, else the shape-level default already resolved into
+        // [`TextInsets::line_spacing_pct1000`] (PowerPoint's built-in 85%
+        // title spacing, or 100%). Authored-wins-over-shape-default, not
         // composed — exactly the precedence the per-line advance below
         // already applies, where an authored `a:lnSpc` replaces
         // `scaled_default_line_pitch_emu`'s own
@@ -10271,10 +10256,44 @@ fn build_glyph_runs(
         // per-paragraph one: only the first line's distance from the text
         // box top is modeled by this ascent term at all, and that line
         // belongs to the first paragraph that produced one.
-        let first_line_spacing_pct1000 = gaps
-            .first()
-            .and_then(|g| g.authored_ln_spc_pct1000)
-            .unwrap_or(insets.line_spacing_pct1000);
+        //
+        // **`@lnSpcReduction` composes with an authored percentage
+        // SUBTRACTIVELY, not multiplicatively**, so it is folded into the
+        // percentage here rather than passed on as its own factor.
+        // slide38 is the fixture that measures it: `a:spcPct val="120000"`
+        // with `lnSpcReduction="20000"`, where PowerPoint's own first text
+        // row is 206px and so is this engine's at an effective `1.00`
+        // (`1.20 - 0.20`). The multiplicative reading (`1.20 x 0.80 =
+        // 0.96`) puts it at 205px and costs 1.14 blur_abs across that
+        // slide; the reduction alone (`0.80`) puts it at 199px. Where
+        // either term is at its neutral value the two readings coincide,
+        // which is why slide48 (reduction 20%, no authored `a:lnSpc`:
+        // `1.00 - 0.20 = 1.00 x 0.80`) measured the same either way.
+        //
+        // An exact `a:spcPts` keeps the pre-existing carve-out: its
+        // authored measure is not a percentage and `@lnSpcReduction` does
+        // not touch it, the same split `authored_line_advance_emu`
+        // documents for the advance between lines.
+        let first_gap = gaps.first();
+        let (first_line_spacing_pct1000, shape_ln_spc_reduction) =
+            match first_gap.and_then(|g| g.authored_ln_spc_pct1000) {
+                Some(pct1000) => {
+                    let reduction =
+                        i64::from(first_gap.and_then(|g| g.ln_spc_reduction_pct1000).unwrap_or(0));
+                    // `.max(0)` for the same reason `spacing_to_emu`
+                    // clamps (REL-REQ-5): both terms are
+                    // preserved-as-authored, so a pathological pair must
+                    // collapse the first line onto the box top, never
+                    // lift it above.
+                    (pct1000.saturating_sub(reduction).max(0), None)
+                }
+                None => (
+                    insets.line_spacing_pct1000,
+                    first_gap
+                        .filter(|g| g.authored_line_height_emu.is_none())
+                        .and_then(|g| g.ln_spc_reduction_pct1000),
+                ),
+            };
         // The shape's own first baseline, reduced by that same
         // `@lnSpcReduction`: autofit shrinks the first line's own box,
         // not only the advances between lines -- see
