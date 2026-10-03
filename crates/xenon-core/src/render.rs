@@ -9796,6 +9796,15 @@ fn build_glyph_runs(
         let authored_line_height_emu = spacing
             .and_then(|s| s.line_spacing)
             .map(|v| authored_line_advance_emu(v, reference_sz, ln_spc_reduction_pct1000));
+        // Clamped at 0 the same way `spacing_to_emu` clamps its own
+        // result (REL-REQ-5): `a:spcPct@val` is preserved-as-authored at
+        // lift, and a negative percentage must never pull a first
+        // baseline ABOVE the text box rather than merely collapsing it
+        // onto the top edge.
+        let authored_ln_spc_pct1000 = spacing.and_then(|s| s.line_spacing).and_then(|v| match v {
+            PctOrPts::Pct(pct1000) => Some(i64::from(pct1000).max(0)),
+            PctOrPts::Pts(_) => None,
+        });
         para_gaps.push((
             shape_id,
             ParaAdvance {
@@ -9803,6 +9812,7 @@ fn build_glyph_runs(
                 cumulative_gap_emu,
                 authored_line_height_emu,
                 ln_spc_reduction_pct1000,
+                authored_ln_spc_pct1000,
             },
         ));
         para_first_line.push((shape_id, paragraph_index, next_line_index));
@@ -10218,10 +10228,53 @@ fn build_glyph_runs(
         // `a:lnSpc`) moves the right way by the same 6-7px. So the
         // reduction applies exactly where the default pitch it scales is
         // the one actually in force.
+        //
+        // **With the authored percentage now scaling the ascent too (see
+        // `first_line_spacing_pct1000` just below), that carve-out
+        // narrows to the EXACT form only**: for `a:spcPct` the reduction
+        // composes with the percentage exactly as
+        // `authored_line_advance_emu` already composes them for the
+        // advance BETWEEN lines, and slide38 is the fixture that shows
+        // it must — `1.20 x (1 - 0.20) = 0.96`, within a pixel of the
+        // unreduced `1.00` its 206px-vs-207px measurement pinned, where
+        // the reduction alone (`0.80`, the 199px reading) is the one that
+        // is measurably wrong. An exact `a:spcPts` keeps the carve-out
+        // unchanged, the same split `authored_line_advance_emu` documents.
         let shape_ln_spc_reduction = gaps
             .first()
-            .filter(|g| g.authored_line_height_emu.is_none())
+            .filter(|g| g.authored_line_height_emu.is_none() || g.authored_ln_spc_pct1000.is_some())
             .and_then(|g| g.ln_spc_reduction_pct1000);
+        // **The line-spacing percentage the FIRST baseline's own ascent is
+        // scaled by**: this shape's own first paragraph's authored
+        // `a:lnSpc` percentage when it authors one, else the shape-level
+        // default already resolved into [`TextInsets::
+        // line_spacing_pct1000`] (PowerPoint's built-in 85% title
+        // spacing, or 100%). Authored-wins-over-shape-default, not
+        // composed — exactly the precedence the per-line advance below
+        // already applies, where an authored `a:lnSpc` replaces
+        // `scaled_default_line_pitch_emu`'s own
+        // `insets.line_spacing_pct1000` term outright rather than
+        // multiplying with it.
+        //
+        // Measured on `Test_Examples/pptx/
+        // poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide7
+        // (960x720; body placeholder `off.y=1481328` = 155.5px, default
+        // `tIns` = 4.8px, `sz=2700` = 36px em, every paragraph authoring
+        // `<a:lnSpc><a:spcPct val="90000"/>`): the real PowerPoint export
+        // puts the first text row at 161px and steps the following rows
+        // by 38.6px — i.e. it applies the 90% to the line advance, which
+        // this engine already did, AND to the first line's own box, which
+        // it did not. The unscaled ascent placed that first row at 170px,
+        // 9px low, and dragged every later row down with it.
+        //
+        // Deliberately the FIRST paragraph's own percentage, not a
+        // per-paragraph one: only the first line's distance from the text
+        // box top is modeled by this ascent term at all, and that line
+        // belongs to the first paragraph that produced one.
+        let first_line_spacing_pct1000 = gaps
+            .first()
+            .and_then(|g| g.authored_ln_spc_pct1000)
+            .unwrap_or(insets.line_spacing_pct1000);
         // The shape's own first baseline, reduced by that same
         // `@lnSpcReduction`: autofit shrinks the first line's own box,
         // not only the advances between lines -- see
@@ -10229,7 +10282,10 @@ fn build_glyph_runs(
         // for the two fixtures that measured it. A shape with no
         // `a:normAutofit` reduction is unaffected, bit-for-bit.
         let base_top_offset = crate::text::shape_line_top_offset_emu_with_ln_spc_reduction(
-            insets,
+            TextInsets {
+                line_spacing_pct1000: first_line_spacing_pct1000,
+                ..insets
+            },
             first.sz_centipt,
             first.font_bytes,
             shape_ln_spc_reduction,
@@ -10712,6 +10768,19 @@ struct ParaAdvance {
     /// [`Self::authored_line_height_emu`] is `None` (an authored value
     /// already has it folded in).
     ln_spc_reduction_pct1000: Option<i32>,
+    /// This paragraph's own authored `a:lnSpc` **in its percentage form
+    /// only** (`a:spcPct@val`, Pct1000, clamped at `0`), `None` for an
+    /// exact `a:spcPts` and for no authored `a:lnSpc` at all.
+    ///
+    /// Carried separately from [`Self::authored_line_height_emu`] (which
+    /// is already an absolute advance, with the two forms indistinguishable
+    /// once converted) because [`build_glyph_runs`]'s own vertical-origin
+    /// pass needs the *factor*, not the advance: a shape's own FIRST
+    /// baseline sits at a fraction of the font's own winAscent scaled by
+    /// whatever line-spacing percentage is in force, and a percentage is
+    /// the only form that can scale it — see that pass's own
+    /// `first_line_spacing_pct1000` for the two fixtures that pin this.
+    authored_ln_spc_pct1000: Option<i64>,
 }
 
 /// This shape's own subset of `para_gaps`, filtered and stripped of the
