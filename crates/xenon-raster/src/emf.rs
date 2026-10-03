@@ -1301,6 +1301,16 @@ fn add_contours_to_path(segs: &mut Vec<PathSeg>, figure_open: &mut bool, contour
 /// the remainder of the destination is simply never written, which is
 /// GDI's own behaviour and is subtractive either way.
 ///
+/// **The obvious alternative was measured and is worse.** Clamping the
+/// source rectangle to the bitmap and stretching those pixels across the
+/// *whole* destination -- `right = xDest + cxDest` rather than the
+/// record's own scale -- is a 0.6% horizontal stretch on that file, and
+/// it measured `blur_abs` 3.898 / SSIM 0.796 against PowerPoint's own
+/// render of slide 23, where the rule above measures 3.146 / 0.822. The
+/// two rules coincide wherever `cxSrc == Width`, which is every other
+/// corpus record, so that A/B moves exactly the one file that
+/// distinguishes them.
+///
 /// So the bitmap's own `Width x Height` lands at `(xDest, yDest)` scaled
 /// by the record's stated factors, which is always inside the destination
 /// rectangle and never fabricates a pixel the file does not carry.
