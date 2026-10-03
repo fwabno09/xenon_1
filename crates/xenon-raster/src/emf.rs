@@ -43,6 +43,7 @@
 //! | `EMR_LINETO` (54) / `EMR_POLYLINETO16` (89) / `EMR_POLYBEZIERTO16` (88) | draw from the current position and leave it at their last point; pen only. The bezier form is a true cubic per `(control, control, end)` triple (see "Paths and the current position") |
 //! | `EMR_FILLPATH` (62) / `EMR_STROKEPATH` (64) / `EMR_STROKEANDFILLPATH` (63) | paint and consume the path `EMR_ENDPATH` completed |
 //! | `EMR_EXTTEXTOUTW` (84) | a label, painted in the face the caller's [`WmfFaces`] resolves (see "Text") |
+//! | `EMR_STRETCHDIBITS` (81) | a bitmap, read by [`crate::wmf::read_dib_split`] and stretched onto its destination rectangle by [`crate::wmf::blit_dib_rop`] -- the same DIB reader and the same nearest-neighbour blit `META_DIBSTRETCHBLT` uses. `SRCCOPY`/`SRCAND`/`SRCPAINT`, `DIB_RGB_COLORS`, and a source rectangle anchored at the bitmap's own origin covering all of it (see [`paint_stretch_dibits`]). Every other form falls back to the bounded omission below |
 //!
 //! **Records that only change device-context state** the painting
 //! records above consult:
@@ -171,15 +172,27 @@
 //! Two kinds of record may still be **skipped rather than drawn**, under
 //! the same two-sided gate `crate::wmf` established, and never on a file
 //! where doing so could turn "a picture is the whole content" into a
-//! blank canvas: `EMR_STRETCHDIBITS` (81), always; and an
-//! `EMR_EXTTEXTOUTW` whose form `paint_ext_text_w` cannot paint
-//! faithfully (no face from the caller, an opaque background, a centred,
-//! right- or bottom-aligned or update-CP alignment, an option other than
-//! `ETO_NO_RECT`, a rotated, sheared or flipped transform, a condensed,
-//! rotated, underlined or struck-out font, or a character the face has no
-//! glyph for). Such a record paints nothing at all -- never half a label
-//! -- and is accounted exactly as every text record was before text was
-//! painted, so no file that decoded before declines because of its text.
+//! blank canvas: an `EMR_EXTTEXTOUTW` whose form `paint_ext_text_w`
+//! cannot paint faithfully (no face from the caller, an opaque
+//! background, a centred, right- or bottom-aligned or update-CP
+//! alignment, an option other than `ETO_NO_RECT`, a rotated, sheared or
+//! flipped transform, a condensed, rotated, underlined or struck-out
+//! font, or a character the face has no glyph for); and an
+//! `EMR_STRETCHDIBITS` whose form [`paint_stretch_dibits`] cannot paint
+//! faithfully (the list in its own doc comment). Such a record paints
+//! nothing at all -- never half a label, never part of a bitmap -- and is
+//! accounted exactly as every record of its kind was before that kind was
+//! painted, so no file that decoded before declines because of its text
+//! or its bitmaps.
+//!
+//! Bitmaps were in this bucket *unconditionally* until
+//! [`paint_stretch_dibits`] existed, and the gate's second arm is what
+//! that cost: `poi_at.ecodesign...elektronik`'s `ppt/media/image24.emf`
+//! is three records -- header, one `EMR_STRETCHDIBITS`, EOF -- so its
+//! bitmap *is* the content, the gate correctly refused the whole decode,
+//! and slide 23 rendered as the undecodable-picture placeholder over what
+//! PowerPoint draws as a 12-row data table. Painting the record is what
+//! fixed it; the gate needed no change at all.
 //!
 //! The gate, checked once at `EMR_EOF`, applies only when something was
 //! skipped, and then requires **both**:
@@ -228,10 +241,12 @@
 //! `EMR_RECTANGLE`, the 32-bit `POLYGON`/`POLYLINE`/
 //! `POLYPOLYGON`/`POLYPOLYLINE` forms (the corpus uses only the `16`
 //! variants; admitting the 32-bit forms untested would be guessing at a
-//! layout nothing here exercises), every raster/DIB record other than the
-//! bounded `EMR_STRETCHDIBITS` skip above (`BITBLT`/`STRETCHBLT`/
-//! `MASKBLT`/`PLGBLT`/`SETDIBITSTODEVICE`/`ALPHABLEND`/`TRANSPARENTBLT`/
-//! `GRADIENTFILL`), the remaining clip records (`EXCLUDECLIPRECT`/
+//! layout nothing here exercises), every raster/DIB record other than
+//! `EMR_STRETCHDIBITS` (`STRETCHBLT`/`MASKBLT`/`PLGBLT`/
+//! `SETDIBITSTODEVICE`/`ALPHABLEND`/`TRANSPARENTBLT`/`GRADIENTFILL` --
+//! `EMR_STRETCHDIBITS` is the one the corpus actually contains, in two
+//! EMFs of the nine it carries, and each of the rest needs its own
+//! source-rectangle, mask or blend model), the remaining clip records (`EXCLUDECLIPRECT`/
 //! `OFFSETCLIPRGN`), the region-paint records
 //! (`FILLRGN`/`FRAMERGN`/`INVERTRGN`/`PAINTRGN`), `EMR_SETMAPMODE` and
 //! every viewport record, the whole palette and colour-space family,
@@ -2822,6 +2837,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     const RED: [u8; 3] = [220, 30, 30];
+    const BLUE: [u8; 3] = [40, 60, 210];
     const WHITE: [u8; 3] = [255, 255, 255];
     const BLACK: [u8; 3] = [0, 0, 0];
 
@@ -3676,6 +3692,7 @@ mod tests {
                 v
             }),
             ("EXTTEXTOUTW", text_out(100, 180, "XX", &[60, 60], 0)),
+            ("STRETCHDIBITS", blit_at(60, 60, 180, 180, 0)),
         ];
         let listed = [
             EMR_POLYGON16,
@@ -3689,6 +3706,7 @@ mod tests {
             EMR_STROKEPATH,
             EMR_STROKEANDFILLPATH,
             EMR_EXTTEXTOUTW,
+            EMR_STRETCHDIBITS,
         ];
         for t in listed {
             assert!(record_paints(t), "record {t} must be clipped");
@@ -3870,5 +3888,371 @@ mod tests {
             crate::wmf::restore_outside_clip(&mut whole, Some(before.data()), rect).unwrap();
             assert_eq!(banded.data(), whole.data(), "({l},{t})-({r},{b})");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // EMR_STRETCHDIBITS
+    // -----------------------------------------------------------------
+
+    /// A 32-bit `BI_RGB` `BITMAPINFOHEADER` and its pixel array, returned
+    /// **separately** because `EMR_STRETCHDIBITS` stores the two at
+    /// independent offsets and does not require them to be adjacent.
+    ///
+    /// Bottom-up, like every DIB this crate reads: the file's *last* row
+    /// is the image's *top* row. Only the image's own top-left pixel is
+    /// `corner`, so the marker is asymmetric in both axes and a row- or
+    /// column-order bug shows up instead of cancelling out.
+    ///
+    /// `reserved` fills the fourth byte of every pixel -- the byte the
+    /// format reserves and this crate discards. A test sets it to 0 (what
+    /// the corpus bitmap carries) to prove it is not read as alpha.
+    fn dib32(w: i32, h: i32, rgb: [u8; 3], corner: [u8; 3], reserved: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut bmi = Vec::new();
+        push_u32(&mut bmi, 40); // biSize
+        push_i32(&mut bmi, w);
+        push_i32(&mut bmi, h);
+        bmi.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        bmi.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        for _ in 0..6 {
+            push_u32(&mut bmi, 0); // BI_RGB, sizeImage, ppm x2, clrUsed, clrImportant
+        }
+        let (width, height) = (w.unsigned_abs() as usize, h.unsigned_abs() as usize);
+        let mut bits = Vec::new();
+        for row in 0..height {
+            let is_top = row + 1 == height;
+            for x in 0..width {
+                let c = if is_top && x == 0 { corner } else { rgb };
+                bits.extend_from_slice(&[c[2], c[1], c[0], reserved]);
+            }
+        }
+        (bmi, bits)
+    }
+
+    /// `EMR_STRETCHDIBITS` (MS-EMF 2.3.1.7). `bmi` and `bits` are laid
+    /// back to back after the fixed fields and `offBmiSrc`/`offBitsSrc`
+    /// are their real offsets from the *record's* own start, which is
+    /// what the record actually states.
+    ///
+    /// `Bounds` is derived from the destination rectangle, so a record
+    /// this arm declines still has the self-declared extent the
+    /// omitted-ink gate needs.
+    fn stretch_dibits(
+        dest: (i32, i32, i32, i32),
+        src: (i32, i32, i32, i32),
+        usage: u32,
+        rop: u32,
+        bmi: &[u8],
+        bits: &[u8],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        for v in [dest.0, dest.1, dest.0 + dest.2 - 1, dest.1 + dest.3 - 1] {
+            push_i32(&mut p, v); // Bounds, inclusive, as real writers emit
+        }
+        push_i32(&mut p, dest.0);
+        push_i32(&mut p, dest.1);
+        push_i32(&mut p, src.0);
+        push_i32(&mut p, src.1);
+        push_i32(&mut p, src.2);
+        push_i32(&mut p, src.3);
+        // 8 bytes of record header + 72 bytes of fixed fields.
+        let off_bmi = 8 + 72;
+        let bmi_padded = (bmi.len() + 3) & !3usize;
+        let off_bits = off_bmi + bmi_padded;
+        push_u32(&mut p, off_bmi as u32);
+        push_u32(&mut p, bmi.len() as u32);
+        push_u32(&mut p, off_bits as u32);
+        push_u32(&mut p, bits.len() as u32);
+        push_u32(&mut p, usage);
+        push_u32(&mut p, rop);
+        push_i32(&mut p, dest.2);
+        push_i32(&mut p, dest.3);
+        assert_eq!(p.len(), 72, "the fixed fields are 72 bytes");
+        p.extend_from_slice(bmi);
+        p.resize(72 + bmi_padded, 0);
+        p.extend_from_slice(bits);
+        while p.len() % 4 != 0 {
+            p.push(0);
+        }
+        record(EMR_STRETCHDIBITS, &p)
+    }
+
+    /// The whole-bitmap, 1:1, `SRCCOPY` form, which is every corpus
+    /// record's shape bar the stretch.
+    fn blit_at(x: i32, y: i32, w: i32, h: i32, reserved: u8) -> Vec<u8> {
+        let (bmi, bits) = dib32(w, h, RED, BLUE, reserved);
+        stretch_dibits(
+            (x, y, w, h),
+            (0, 0, w, h),
+            DIB_RGB_COLORS,
+            crate::wmf::ROP_SRCCOPY,
+            &bmi,
+            &bits,
+        )
+    }
+
+    #[test]
+    fn a_metafile_that_is_only_a_bitmap_paints_its_picture_instead_of_declining() {
+        // `poi_at.ecodesign...elektronik`'s own `ppt/media/image24.emf`,
+        // in miniature: header, one `EMR_STRETCHDIBITS` over the whole
+        // frame, EOF. Nothing else. The bitmap *is* the content, so the
+        // omitted-ink gate was right to refuse this shape while the
+        // record was skipped -- the fix is to paint it, after which the
+        // gate has nothing left to fire on.
+        let (bmi, bits) = dib32(16, 12, RED, BLUE, 0);
+        let body = stretch_dibits(
+            (0, 0, 1575, 1012),
+            (0, 0, 16, 12),
+            DIB_RGB_COLORS,
+            crate::wmf::ROP_SRCCOPY,
+            &bmi,
+            &bits,
+        );
+        let img = decode(&build(&body)).expect("a metafile that is only a bitmap must decode");
+        assert_eq!((img.width, img.height), (1575, 1012));
+        // Stretched 16x12 -> 1575x1012: the image's own top-left texel
+        // covers roughly the first 98 x 84 device pixels.
+        assert_eq!(rgb(&img, 10, 10), BLUE, "the image's top-left texel is at the top left");
+        assert_eq!(rgb(&img, 800, 500), RED, "the rest of the bitmap");
+        assert_eq!(rgb(&img, 1560, 1000), RED, "stretched all the way to the far corner");
+        assert_eq!(px(&img, 10, 10)[3], 255, "a BI_RGB bitmap is opaque");
+    }
+
+    #[test]
+    fn the_thirty_two_bit_forms_fourth_byte_is_reserved_rather_than_alpha() {
+        // The corpus bitmap has that byte at 0 in all 180,931 of its
+        // pixels. Reading it as alpha would turn a 493x367 data table
+        // into a fully transparent canvas, so this is not a detail.
+        for reserved in [0u8, 0x7F, 0xFF] {
+            let mut body = canvas_1to1();
+            body.extend_from_slice(&blit_at(100, 100, 40, 30, reserved));
+            let img = decode(&build(&body)).expect("decodes");
+            assert_eq!(
+                px(&img, 120, 115),
+                [RED[0], RED[1], RED[2], 255],
+                "reserved byte {reserved:#04x} must not reach the alpha channel"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bitmap_lands_on_the_destination_rectangle_the_right_way_up() {
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&blit_at(100, 100, 40, 30, 0));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 100, 100), BLUE, "the image's top-left texel at the destination's top left");
+        assert_eq!(rgb(&img, 139, 129), RED, "the far corner is not the marker");
+        assert_eq!(rgb(&img, 120, 115), RED, "the body of the bitmap");
+        assert_eq!(rgb(&img, 99, 115), WHITE, "nothing left of the destination");
+        assert_eq!(rgb(&img, 140, 115), WHITE, "nothing right of it");
+        assert_eq!(rgb(&img, 120, 99), WHITE, "nothing above it");
+        assert_eq!(rgb(&img, 120, 130), WHITE, "nothing below it");
+    }
+
+    #[test]
+    fn a_source_rectangle_larger_than_the_bitmap_keeps_the_records_own_scale() {
+        // The corpus record's own shape: `image24.emf` declares `cxSrc`
+        // 496 for a 493-wide bitmap, with `cxDest` 496 as well. GDI
+        // transfers the pixels the bitmap has at the scale the record
+        // states and never writes the remainder -- so the bitmap lands
+        // 1:1 and the columns it has no pixels for stay as they were,
+        // rather than the bitmap being stretched to fill them.
+        let (bmi, bits) = dib32(40, 30, RED, BLUE, 0);
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&stretch_dibits(
+            (100, 100, 43, 30),
+            (0, 0, 43, 30),
+            DIB_RGB_COLORS,
+            crate::wmf::ROP_SRCCOPY,
+            &bmi,
+            &bits,
+        ));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(rgb(&img, 100, 100), BLUE, "still 1:1 from the destination's corner");
+        assert_eq!(rgb(&img, 139, 115), RED, "the bitmap's own last column is painted");
+        assert_eq!(rgb(&img, 140, 115), WHITE, "the three columns it has no pixels for are not");
+    }
+
+    #[test]
+    fn the_source_bearing_raster_operations_composite_and_the_rest_decline() {
+        // `poi_bug54570`'s 16 bitmap records are the icon idiom: a
+        // `SRCPAINT` half and a `SRCAND` half over the same rectangle.
+        // Both must reach the canvas, and both must combine with what is
+        // already there rather than replace it.
+        let under = |rgbv: [u8; 3]| {
+            let mut body = canvas_1to1();
+            body.extend_from_slice(&create_brush(2, rgbv));
+            body.extend_from_slice(&select(2));
+            body.extend_from_slice(&select(0x8000_0008)); // NULL_PEN
+            body.extend_from_slice(&polygon16_rect(90, 90, 160, 150));
+            body
+        };
+        let (bmi, bits) = dib32(40, 30, [0x0F, 0xF0, 0x33], [0x0F, 0xF0, 0x33], 0);
+        for (rop, dest_rgb, want) in [
+            (crate::wmf::ROP_SRCAND, [0xFF, 0x0F, 0x55], [0x0F, 0x00, 0x11]),
+            (crate::wmf::ROP_SRCPAINT, [0xF0, 0x0F, 0x44], [0xFF, 0xFF, 0x77]),
+        ] {
+            let mut body = under(dest_rgb);
+            body.extend_from_slice(&stretch_dibits(
+                (100, 100, 40, 30),
+                (0, 0, 40, 30),
+                DIB_RGB_COLORS,
+                rop,
+                &bmi,
+                &bits,
+            ));
+            let img = decode(&build(&body)).expect("decodes");
+            assert_eq!(rgb(&img, 120, 115), want, "rop {rop:#010x} must combine with the destination");
+            assert_eq!(rgb(&img, 95, 115), dest_rgb, "and touch nothing outside its rectangle");
+        }
+    }
+
+    /// The forms `paint_stretch_dibits` declines, each paired with what
+    /// makes it unpaintable. Shared by the two tests below so the very
+    /// same list is proved to paint nothing *and* to be accounted as
+    /// omitted ink rather than to decline a file.
+    fn unpaintable_bitmap_records() -> Vec<(&'static str, Vec<u8>)> {
+        let (bmi, bits) = dib32(40, 30, RED, BLUE, 0);
+        let form = |usage, rop, src: (i32, i32, i32, i32)| {
+            stretch_dibits((100, 100, 40, 30), src, usage, rop, &bmi, &bits)
+        };
+        let whole = (0, 0, 40, 30);
+        let mut out = vec![
+            // DIB_PAL_COLORS: the color table is indices into the DC's
+            // own logical palette, which this module does not track.
+            ("DIB_PAL_COLORS", form(1, crate::wmf::ROP_SRCCOPY, whole)),
+            // SRCINVERT has a source operand but is not one of the three
+            // raster operations this module can express.
+            ("SRCINVERT", form(DIB_RGB_COLORS, 0x0066_0046, whole)),
+            // PATCOPY has no source operand at all.
+            ("PATCOPY", form(DIB_RGB_COLORS, 0x00F0_0021, whole)),
+            // A source rectangle offset into the bitmap would have to be
+            // resolved against a bottom-up DIB's bottom-left origin.
+            ("an offset source rectangle", form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, (1, 0, 39, 30))),
+            ("a source rectangle inside the bitmap", form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, (0, 0, 20, 15))),
+            ("an empty source rectangle", form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, (0, 0, 0, 0))),
+        ];
+        // A destination rectangle with no extent. Patched in place
+        // rather than built that way, so its `Bounds` stays a real
+        // rectangle: an *inverted* `Bounds` has no self-declared extent
+        // at all and declines the whole file (which
+        // `an_omitted_record_with_no_declared_extent_bails_rather_than_
+        // being_guessed_at` already pins), and that is a different rule
+        // from the one under test here.
+        let mut empty_dest = form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, whole);
+        empty_dest[8 + 64..8 + 68].copy_from_slice(&0i32.to_le_bytes()); // cxDest
+        out.push(("an empty destination rectangle", empty_dest));
+        // `offBitsSrc` past the end of the record: both slices are cut
+        // from the record, so this fails rather than reading past it.
+        let mut past_end = form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, whole);
+        past_end[8 + 48..8 + 52].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        out.push(("offBitsSrc past the record", past_end));
+        // A header declaring more rows than `cbBitsSrc` carries.
+        let mut short_bits = form(DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, whole);
+        short_bits[8 + 52..8 + 56].copy_from_slice(&64u32.to_le_bytes());
+        out.push(("a pixel array shorter than the header declares", short_bits));
+        // Absurd dimensions, rejected before anything is allocated for
+        // them: 10^10 pixels would be 40 GB of RGBA.
+        let (one_px, _) = dib32(1, 1, RED, BLUE, 0);
+        let mut huge = one_px.clone();
+        huge[4..8].copy_from_slice(&100_000i32.to_le_bytes());
+        huge[8..12].copy_from_slice(&100_000i32.to_le_bytes());
+        out.push((
+            "a header declaring a 100000x100000 bitmap",
+            stretch_dibits((100, 100, 40, 30), whole, DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, &huge, &[0u8; 4]),
+        ));
+        // A top-down DIB: legal, and the opposite row order.
+        let mut top_down = bmi.clone();
+        top_down[8..12].copy_from_slice(&(-30i32).to_le_bytes());
+        out.push((
+            "a top-down DIB",
+            stretch_dibits((100, 100, 40, 30), whole, DIB_RGB_COLORS, crate::wmf::ROP_SRCCOPY, &top_down, &bits),
+        ));
+        out
+    }
+
+    #[test]
+    fn an_unpaintable_bitmap_paints_nothing_at_all_rather_than_something_wrong() {
+        for (name, tail) in unpaintable_bitmap_records() {
+            let mut body = canvas_1to1();
+            body.extend_from_slice(&tail);
+            let img = decode(&build(&body))
+                .unwrap_or_else(|| panic!("{name}: must still decode over a background"));
+            for y in (95..140).step_by(3) {
+                for x in (95..145).step_by(3) {
+                    assert_eq!(rgb(&img, x, y), WHITE, "{name} painted at ({x},{y})");
+                }
+            }
+        }
+        // And the same shape really does paint when nothing is wrong
+        // with it, or the loop above would prove nothing.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&blit_at(100, 100, 40, 30, 0));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_ne!(rgb(&img, 120, 115), WHITE);
+    }
+
+    #[test]
+    fn an_unpaintable_bitmap_is_omitted_ink_rather_than_a_declined_file() {
+        // The whole point of the fallback: a form this arm cannot paint
+        // is accounted exactly as every bitmap record was before bitmaps
+        // were painted at all, so no file that decoded before can start
+        // declining because of its bitmaps. Over a background it decodes;
+        // as the only content in the file, the gate still refuses it.
+        for (name, tail) in unpaintable_bitmap_records() {
+            let mut over = canvas_1to1();
+            over.extend_from_slice(&tail);
+            assert!(decode(&build(&over)).is_some(), "{name}: omitted over a background still decodes");
+
+            let mut alone = set_world_transform(1.0);
+            alone.extend_from_slice(&tail);
+            assert!(
+                decode(&build(&alone)).is_none(),
+                "{name}: with nothing painted underneath the gate must still refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rotated_world_transform_declines_the_blit_rather_than_approximating_it() {
+        // `blit_dib_rop` samples axis-aligned device spans, so a rotation
+        // or a shear is not something it can express. Declined, and then
+        // accounted as omitted ink like any other unpaintable form.
+        let mut p = Vec::new();
+        for v in [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0] {
+            push_f32(&mut p, v); // a 90-degree rotation
+        }
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&record(EMR_SETWORLDTRANSFORM, &p));
+        body.extend_from_slice(&blit_at(100, 100, 40, 30, 0));
+        let img = decode(&build(&body)).expect("still decodes over a background");
+        for y in (95..140).step_by(3) {
+            for x in (95..145).step_by(3) {
+                assert_eq!(rgb(&img, x, y), WHITE, "a rotated blit painted at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn no_mutation_of_a_bitmap_record_stream_can_panic_the_decoder() {
+        // Seeded from a stream that really contains record 81 -- the trap
+        // `assert_seed_reaches` exists for, and the one a past fuzz in
+        // this project fell into by seeding from a file without it.
+        let mut body = canvas_1to1();
+        body.extend_from_slice(&blit_at(100, 100, 40, 30, 0));
+        body.extend_from_slice(&blit_at(300, 100, 40, 30, 0xFF));
+        let (bmi, bits) = dib32(16, 12, RED, BLUE, 0);
+        body.extend_from_slice(&stretch_dibits(
+            (500, 100, 160, 120),
+            (0, 0, 16, 12),
+            DIB_RGB_COLORS,
+            crate::wmf::ROP_SRCAND,
+            &bmi,
+            &bits,
+        ));
+        body.extend_from_slice(&intersect_clip(0, 0, 520, 520));
+        body.extend_from_slice(&blit_at(700, 100, 40, 30, 0));
+        let base = build(&body);
+        assert_seed_reaches(&base, &NoFaces, &[EMR_STRETCHDIBITS, EMR_INTERSECTCLIPRECT]);
+        fuzz_decode(&base, &NoFaces, 0x5D1B_C0DE_8A3F_1E77, 4000);
     }
 }

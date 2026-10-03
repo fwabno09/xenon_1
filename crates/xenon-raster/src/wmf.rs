@@ -48,10 +48,22 @@
 //! | `META_SELECTCLIPREGION` | the index-0 "no region" form only, which resets the clip to the whole surface. Any other index bails: no region object can exist, because `META_CREATEREGION` bails |
 //! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_DIBBITBLT` | `SRCCOPY`(`0x00CC0020`) only, carrying an uncompressed bottom-up 24-bit `BI_RGB` `BITMAPINFOHEADER` DIB, blitted whole and 1:1 ([`read_dib`]/[`blit_dib`]). Every other raster op, header form, bit depth, compression and a partial source rectangle bail |
-//! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`) and `SRCPAINT`(`0x00EE0086`) -- the last two being the AND-mask/OR-image pair every Windows icon blit is made of ([`ROP_SRCAND`]). The DIB is the 24-bit form above or a two-entry 1-bit mask; the source rectangle must still be the whole bitmap at the origin, but the destination may stretch it ([`blit_dib_rop`]). Every other raster op and DIB form bails |
+//! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`) and `SRCPAINT`(`0x00EE0086`) -- the last two being the AND-mask/OR-image pair every Windows icon blit is made of ([`ROP_SRCAND`]). The DIB is any form [`read_dib_parts`] admits; the source rectangle must still be the whole bitmap at the origin, but the destination may stretch it ([`blit_dib_rop`]). Every other raster op and DIB form bails |
 //! | `META_EXTTEXTOUT` | `ETO_CLIPPED` only, with the per-character `Dx` advance array present and an all-ASCII string ([`paint_ext_text`]). The record's own advances place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
 //! | `META_CREATEFONTINDIRECT` | the `LOGFONT`'s height/escapement/orientation/weight/italic/underline/face, resolved to real face bytes through [`WmfFaces`]. Nothing is refused here -- a font may be created and never drawn with -- so every refusal lives at [`paint_ext_text`] |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
+//!
+//! The DIB reader ([`read_dib_parts`], reached through [`read_dib`] here
+//! and [`read_dib_split`] from `crate::emf`) and the ternary-op blit
+//! ([`blit_dib_rop`]) are **shared with `crate::emf`**, whose
+//! `EMR_STRETCHDIBITS` carries the same `BITMAPINFOHEADER` + pixel-array
+//! shape with its own rectangles and raster op. The two containers keep
+//! their own opcode tables, for the reason `crate::emf`'s module doc
+//! comment gives; the *bitmap format* is one rule and lives here once.
+//! Admitting 32-bit `BI_RGB` for EMF's sake therefore admits it here too
+//! (see [`DIB_BITCOUNT_32`]), which changes nothing in the corpus: a
+//! census of every DIB-bearing record in every corpus metafile found the
+//! 32-bit form in one EMF and in no WMF at all.
 //!
 //! **Parsed, validated, and painting nothing** -- records that only ever
 //! change device-context state this module's own painting records never
@@ -3674,6 +3686,38 @@ mod tests {
         v
     }
 
+    /// [`pack_dib`]'s 32-bit sibling, packed **correctly** -- four bytes
+    /// a pixel, `BGR` then the format's own reserved byte, which this
+    /// sets to `reserved` so a test can prove it is not read as alpha.
+    ///
+    /// It exists because `pack_dib` writes 24-bit-sized rows whatever bit
+    /// count it is handed, which is fine for proving a *refusal* but
+    /// cannot prove an acceptance.
+    fn pack_dib_32bpp(w: i32, h: i32, rgb: [u8; 3], corner: [u8; 3], reserved: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        v.extend_from_slice(&DIB_BITCOUNT_32.to_le_bytes());
+        v.extend_from_slice(&DIB_BI_RGB.to_le_bytes());
+        for _ in 0..5 {
+            v.extend_from_slice(&0u32.to_le_bytes()); // size/ppm/clr fields
+        }
+        let (width, height) = (w.unsigned_abs() as usize, h.unsigned_abs() as usize);
+        for row in 0..height {
+            // Bottom-up, exactly as `pack_dib`: file row 0 is the image's
+            // own last row, so its top-left pixel is in the file's last.
+            let is_top = row + 1 == height;
+            for x in 0..width {
+                let c = if is_top && x == 0 { corner } else { rgb };
+                v.extend_from_slice(&[c[2], c[1], c[0], reserved]);
+            }
+            // 4 bytes a pixel is already 4-byte aligned: no row padding.
+        }
+        v
+    }
+
     /// `META_DIBBITBLT`: RasterOperation(u32), YSrc, XSrc, Height, Width,
     /// YDest, XDest, then the `DeviceIndependentBitmap` itself.
     fn pack_dibbitblt(rop: u32, h: i16, w: i16, y_dest: i16, x_dest: i16, dib: &[u8]) -> Vec<u8> {
@@ -3954,8 +3998,8 @@ mod tests {
                 pack_dib(8, 8, 8, DIB_BI_RGB, [1, 2, 3], [4, 5, 6]),
             ),
             (
-                "32bpp",
-                pack_dib(8, 8, 32, DIB_BI_RGB, [1, 2, 3], [4, 5, 6]),
+                "16bpp",
+                pack_dib(8, 8, 16, DIB_BI_RGB, [1, 2, 3], [4, 5, 6]),
             ),
             (
                 "BI_RLE8 compression",
@@ -3971,6 +4015,27 @@ mod tests {
                 "{name} must decline rather than be blitted as 24-bit BI_RGB"
             );
         }
+
+        // 32-bit `BI_RGB` is deliberately *not* in that list any more,
+        // and the shape of these refusals is why it needs a case of its
+        // own: `pack_dib` writes 24-bit-sized rows whatever bit count it
+        // is handed, so the "32bpp" entry this list used to carry
+        // declined because its pixel array was short -- it never proved
+        // the depth itself was refused. Packed correctly it decodes:
+        // `crate::emf`'s `EMR_STRETCHDIBITS` carries that form (see
+        // [`DIB_BITCOUNT_32`]) and the reader is shared, so the rule is
+        // the format's rather than the container's.
+        let wide = pack_dib_32bpp(8, 8, [1, 2, 3], [4, 5, 6], 0);
+        let painted = decode_wmf(&blit_only_wmf(8, 8, 0, 0, &wide), &NoFaces)
+            .expect("a correctly packed 32-bit BI_RGB DIB must decode");
+        // The reserved byte was 0 in every pixel. Had it been taken for
+        // alpha the whole bitmap would be transparent, which is exactly
+        // what the corpus EMF would have rendered as.
+        assert_eq!(
+            painted.premultiplied_rgba[..4],
+            [4, 5, 6, 255],
+            "the 32-bit form's fourth byte is reserved, not alpha"
+        );
 
         // A top-down DIB (negative Height) is a real, legal form -- and
         // its row order is the opposite of the one form this module has
