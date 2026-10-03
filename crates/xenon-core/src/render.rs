@@ -14126,6 +14126,135 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// The shape's own FIRST baseline, not just the advances between
+    /// lines: an authored `a:lnSpc/a:spcPct` scales the winAscent term
+    /// `crate::text::shape_line_top_offset_emu` places it by.
+    ///
+    /// Real fixture: `Test_Examples/pptx/
+    /// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide7 at
+    /// 960x720 — body placeholder `off.y=1481328` (155.5px) plus the
+    /// default `tIns` (4.8px), `sz=2700` (36px em), every paragraph
+    /// authoring `<a:lnSpc><a:spcPct val="90000"/>`. PowerPoint's own
+    /// first text row is 161px; this engine's unscaled ascent put it at
+    /// 170px and dragged every later row down with it.
+    ///
+    /// Deliberately a single-line paragraph: `line_top_offset_emu` for
+    /// line 0 then IS the shape's own base offset, with no inter-line
+    /// advance folded in to confuse what is being measured.
+    #[test]
+    fn build_glyph_runs_scales_the_first_baseline_by_an_authored_a_ln_spc_pct() {
+        let shape_id = ObjectId::from_key("lnspc_first_baseline#1");
+        let sz_centipt = 2700;
+        let run = run_with_text(shape_id, 0, 0, "short", sz_centipt);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pct(90_000)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: None,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run.clone()], &[], &[], &[], &spacing, &[], &scene);
+        assert_eq!(glyph_runs.len(), 1, "must not wrap: {glyph_runs:?}");
+
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let asc_pct1000 = crate::text::win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2")
+            .0;
+        let at = |pct1000: i64| -> i64 {
+            let scaled = round_emu(i128::from(asc_pct1000) * i128::from(pct1000), 100_000);
+            round_emu(i128::from(sz_emu) * i128::from(scaled - 100_000), 100_000)
+        };
+        assert_eq!(
+            glyph_runs[0].1.line_top_offset_emu,
+            at(90_000),
+            "the first baseline's own ascent must be scaled by the authored 90%"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_top_offset_emu,
+            at(100_000),
+            "the unscaled ascent is the exact pre-fix wrong answer"
+        );
+        // ...and the paragraph with nothing authored still lands there.
+        let bare = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
+        assert_eq!(bare[0].1.line_top_offset_emu, at(100_000));
+    }
+
+    /// The exact `a:spcPts` form carries no percentage, so it leaves the
+    /// first baseline's own ascent exactly where an unauthored paragraph
+    /// puts it — the same two-form split `authored_line_advance_emu`
+    /// documents for the advance BETWEEN lines.
+    #[test]
+    fn build_glyph_runs_leaves_the_first_baseline_alone_for_an_exact_a_ln_spc_pts() {
+        let shape_id = ObjectId::from_key("lnspc_first_baseline_pts#1");
+        let sz_centipt = 2700;
+        let run = run_with_text(shape_id, 0, 0, "short", sz_centipt);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(1_000)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: None,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run.clone()], &[], &[], &[], &spacing, &[], &scene);
+        let bare = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
+        assert_eq!(
+            glyph_runs[0].1.line_top_offset_emu, bare[0].1.line_top_offset_emu,
+            "an exact a:spcPts must not move the first baseline"
+        );
+    }
+
+    /// `@lnSpcReduction` composes with an authored percentage
+    /// **subtractively**, measured on `Test_Examples/pptx/
+    /// poi_customGeo.pptx` slide38 (`a:spcPct val="120000"` under
+    /// `<a:normAutofit fontScale="85000" lnSpcReduction="20000"/>`):
+    /// PowerPoint's own first text row is 206px and so is this engine's
+    /// at an effective `1.20 - 0.20 = 1.00`. The multiplicative reading
+    /// (`0.96`) moves it to 205px and costs 1.14 blur_abs on that slide.
+    #[test]
+    fn build_glyph_runs_composes_ln_spc_reduction_with_an_authored_pct_subtractively() {
+        let shape_id = ObjectId::from_key("lnspc_first_baseline_reduced#1");
+        let sz_centipt = 2700;
+        let run = run_with_text(shape_id, 0, 0, "short", sz_centipt);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pct(120_000)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: Some(20_000),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let asc_pct1000 = crate::text::win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2")
+            .0;
+        let at = |pct1000: i64| -> i64 {
+            let scaled = round_emu(i128::from(asc_pct1000) * i128::from(pct1000), 100_000);
+            round_emu(i128::from(sz_emu) * i128::from(scaled - 100_000), 100_000)
+        };
+        assert_eq!(
+            glyph_runs[0].1.line_top_offset_emu,
+            at(100_000),
+            "120% reduced by 20 points is 100%, not 96%"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_top_offset_emu,
+            at(96_000),
+            "the multiplicative reading is the measurably wrong one here"
+        );
+    }
+
     /// Regression-safety companion to the two tests above: an *absent*
     /// `a:lnSpc` (the overwhelming common case -- every fixture without
     /// an authored value) advances a wrapped paragraph's own consecutive
