@@ -11066,7 +11066,22 @@ fn apply_paragraph_alignment(
                 // above), not the raw shape box -- otherwise every
                 // justified line overhangs its own right margin by
                 // exactly `lIns + rIns + marL + marR`.
-                justify_line(entries, content_width_emu - line_width_emu);
+                //
+                // And it is measured against this line's own VISIBLE
+                // width, not its total advance: the wrap closes a
+                // non-final line right after the break-bearing space
+                // token, so `line_width_emu` above includes trailing
+                // whitespace that is never painted. Counting that space
+                // as part of the width the line already has makes the
+                // deficit too small by exactly the trailing advance, and
+                // the line's last *visible* glyph then stops that far
+                // short of the right margin -- the "post-fix it lands at
+                // 896px" against PowerPoint's own 900px recorded in
+                // `build_glyph_runs_justifies_against_the_content_box_not_the_raw_shape_width`'s
+                // own doc comment. Trailing spaces hang past the margin
+                // instead (`trailing_space_advance_emu`).
+                let visible_width_emu = line_width_emu - trailing_space_advance_emu(entries);
+                justify_line(entries, content_width_emu - visible_width_emu);
             }
         }
     }
@@ -11145,16 +11160,7 @@ fn justify_line(entries: &mut [(ObjectId, GlyphRunPaint)], deficit_emu: i64) {
         return;
     }
 
-    // Every glyph position in this line, in document order, as
-    // `(entry_idx, glyph_idx)`, paired with whether it is a "space" glyph
-    // under its own entry's own font.
-    let mut positions: Vec<(usize, usize, bool)> = Vec::new();
-    for (entry_idx, (_, g)) in entries.iter().enumerate() {
-        let space_id = g.font_bytes.and_then(space_glyph_id);
-        for (glyph_idx, glyph) in g.glyphs.iter().enumerate() {
-            positions.push((entry_idx, glyph_idx, space_id == Some(glyph.glyph_id)));
-        }
-    }
+    let positions = line_space_flags(entries);
 
     // The line's own last non-space glyph position -- everything at or
     // after this point is trailing whitespace (or the line is entirely
@@ -11177,6 +11183,58 @@ fn justify_line(entries: &mut [(ObjectId, GlyphRunPaint)], deficit_emu: i64) {
     for ((entry_idx, glyph_idx), delta) in gap_positions.into_iter().zip(deltas) {
         entries[entry_idx].1.glyphs[glyph_idx].x_advance += delta;
     }
+}
+
+/// Every glyph position in one assembled line, in `entries` order, as
+/// `(entry_idx, glyph_idx, is_space)` — `is_space` meaning "this glyph id
+/// equals its own entry's own font's shaped glyph id for a literal U+0020"
+/// ([`space_glyph_id`]). An entry with no [`GlyphRunPaint::font_bytes`],
+/// or whose font does not shape a lone space to exactly one glyph,
+/// contributes `is_space == false` for every one of its glyphs rather
+/// than guessing (REL-REQ-5) — the same graceful degradation
+/// [`justify_line`] documents for that case.
+///
+/// Shared by [`justify_line`] (which needs the flags to pick its gap set)
+/// and [`trailing_space_advance_emu`] (which needs them to find where the
+/// line's own visible text ends), so the two can never disagree about
+/// what counts as a space on the same line.
+fn line_space_flags(entries: &[(ObjectId, GlyphRunPaint)]) -> Vec<(usize, usize, bool)> {
+    let mut positions: Vec<(usize, usize, bool)> = Vec::new();
+    for (entry_idx, (_, g)) in entries.iter().enumerate() {
+        let space_id = g.font_bytes.and_then(space_glyph_id);
+        for (glyph_idx, glyph) in g.glyphs.iter().enumerate() {
+            positions.push((entry_idx, glyph_idx, space_id == Some(glyph.glyph_id)));
+        }
+    }
+    positions
+}
+
+/// The total `x_advance` of one assembled line's own **trailing**
+/// whitespace: every space glyph after its own last non-space glyph
+/// ([`line_space_flags`]). `0` for a line that ends in a visible glyph,
+/// and — deliberately — `0` for a line that is *entirely* whitespace
+/// (there is no visible text whose right edge could be measured, so there
+/// is nothing for a caller to correct; [`justify_line`] already returns
+/// early on exactly that line).
+///
+/// [`apply_paragraph_alignment`]'s own `Justify` arm subtracts this from
+/// the line's total advance before computing the deficit. A wrapped
+/// non-final line almost always carries one (the break-bearing space
+/// token that closed it — see [`xenon_layout::fill::greedy_fill_lines`]),
+/// and a source that double-spaces between sentences carries two; without
+/// this correction the deficit is short by exactly that much and the
+/// line's own last *visible* glyph stops one-to-two space widths inside
+/// the right margin, while the totals still sum correctly and the bug
+/// stays invisible to [`justify_deltas`]' own exact-sum invariant.
+fn trailing_space_advance_emu(entries: &[(ObjectId, GlyphRunPaint)]) -> i64 {
+    let positions = line_space_flags(entries);
+    let Some(last_visible) = positions.iter().rposition(|&(_, _, is_space)| !is_space) else {
+        return 0;
+    };
+    positions[last_visible + 1..]
+        .iter()
+        .map(|&(entry_idx, glyph_idx, _)| entries[entry_idx].1.glyphs[glyph_idx].x_advance)
+        .sum()
 }
 
 /// Shape a lone U+0020 space against `font_bytes` and return its own
@@ -14585,12 +14643,29 @@ mod build_glyph_runs_wrapping_tests {
         );
 
         // The first line is justified (only a paragraph's LAST line is not).
+        //
+        // Measured at the line's own last VISIBLE glyph, not at its total
+        // advance: the wrap closes this line right after the break-bearing
+        // space, and that trailing space now hangs past the right margin
+        // rather than eating part of the deficit (see
+        // `trailing_space_advance_emu`). This assertion used to read the
+        // total advance, which pinned the trailing space *inside* the
+        // margin -- the "896px against PowerPoint's 900px" undershoot this
+        // test's own doc comment already recorded.
         let (_, first) = &glyph_runs[0];
+        let trailing = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(
+            trailing > 0,
+            "sanity: this wrapped line must end in a trailing space, or it \
+             cannot measure what this test exists for"
+        );
         let right = first.line_start_offset_emu
-            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>();
+            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>()
+            - trailing;
         assert_eq!(
             right, expected_right,
-            "a justified line must end at the content box's own right edge"
+            "a justified line's last VISIBLE glyph must end at the content \
+             box's own right edge"
         );
         assert_ne!(
             right, shape_width_emu,
@@ -15229,6 +15304,78 @@ mod justify_line_tests {
             100 * 4 + 20 * 3 + 10,
             "the added width must sum to exactly the deficit, never drift"
         );
+    }
+
+    /// The width a justified line must NOT count as already-filled: the
+    /// advance of every space after the line's own last visible glyph.
+    #[test]
+    fn trailing_space_advance_emu_sums_only_the_spaces_after_the_last_visible_glyph() {
+        let shape_id = ObjectId::from_key("trailing_advance#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        // "A B  " -- one interior gap, then TWO trailing spaces (the
+        // double-space-between-sentences shape real decks author).
+        let entries = vec![entry(
+            shape_id,
+            vec![
+                glyph(a, 100),
+                glyph(space_id, 20),
+                glyph(b, 100),
+                glyph(space_id, 20),
+                glyph(space_id, 30),
+            ],
+        )];
+        assert_eq!(trailing_space_advance_emu(&entries), 50);
+    }
+
+    #[test]
+    fn trailing_space_advance_emu_is_zero_for_a_line_ending_in_a_visible_glyph() {
+        let shape_id = ObjectId::from_key("trailing_advance_none#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let (a, b) = (900_001, 900_002);
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(a, 100), glyph(space_id, 20), glyph(b, 100)],
+        )];
+        assert_eq!(trailing_space_advance_emu(&entries), 0);
+    }
+
+    /// An all-whitespace line has no visible right edge to correct, so the
+    /// helper reports `0` rather than the line's own whole advance —
+    /// otherwise a blank wrapped line would hand `justify_line` a deficit
+    /// equal to the full content width.
+    #[test]
+    fn trailing_space_advance_emu_is_zero_for_an_entirely_blank_line() {
+        let shape_id = ObjectId::from_key("trailing_advance_blank#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(space_id, 20), glyph(space_id, 20)],
+        )];
+        assert_eq!(trailing_space_advance_emu(&entries), 0);
+    }
+
+    /// Trailing whitespace is found across entry boundaries, not just
+    /// within the line's own last entry — a style change (or a BiDi split)
+    /// can put the break-bearing space in an entry of its own.
+    #[test]
+    fn trailing_space_advance_emu_spans_entries() {
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![
+            entry(
+                ObjectId::from_key("trailing_advance_multi#1"),
+                vec![glyph(900_001, 100), glyph(space_id, 20)],
+            ),
+            entry(
+                ObjectId::from_key("trailing_advance_multi#1"),
+                vec![glyph(space_id, 30)],
+            ),
+        ];
+        assert_eq!(trailing_space_advance_emu(&entries), 50);
     }
 
     #[test]
