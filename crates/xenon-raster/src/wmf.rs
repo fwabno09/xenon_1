@@ -286,7 +286,7 @@ const ROP_PATCOPY: u32 = 0x00F0_0021;
 /// field exists only when the raster op has no source operand), so the
 /// destination rectangle it reads is at a known offset rather than a
 /// guessed one.
-const ROP_SRCCOPY: u32 = 0x00CC_0020;
+pub(crate) const ROP_SRCCOPY: u32 = 0x00CC_0020;
 
 /// The other two source-bearing raster operations
 /// [`META_DIBSTRETCHBLT`](decode_wmf) recognizes: `SRCAND` (`D & S`) and
@@ -301,8 +301,8 @@ const ROP_SRCCOPY: u32 = 0x00CC_0020;
 /// `SRCCOPY`; no other op is accepted, and in particular no op *without*
 /// a source operand is (see [`ROP_SRCCOPY`] for why the presence of a
 /// source is what keeps the destination rectangle at a known offset).
-const ROP_SRCAND: u32 = 0x0088_00C6;
-const ROP_SRCPAINT: u32 = 0x00EE_0086;
+pub(crate) const ROP_SRCAND: u32 = 0x0088_00C6;
+pub(crate) const ROP_SRCPAINT: u32 = 0x00EE_0086;
 
 /// `COLORREF`'s `PALETTERGB` form marker -- see [`colorref_to_rgb`] for
 /// why this one resolves and `PALETTEINDEX` does not.
@@ -375,9 +375,27 @@ const BITMAPINFOHEADER_SIZE: u32 = 40;
 /// number of entries the header actually declares ([`read_dib`]), so a
 /// short table bails rather than resolving to an arbitrary color.
 ///
-/// 4-bit paletted and both 16- and 32-bit forms still bail: none occurs
-/// anywhere in `Test_Examples`, and each needs its own sub-byte unpacking
-/// or channel-mask handling that would otherwise be guessed at.
+/// `DIB_BITCOUNT_32` is 32-bit `BGRX`, four bytes per pixel with no color
+/// table. Under `BI_RGB` the fourth byte is the format's own *reserved*
+/// byte, not an alpha channel (`BI_BITFIELDS`, which is where a channel
+/// mask could say otherwise, bails below) -- so it is read and discarded
+/// and every pixel is opaque. That is not a convenience: the one corpus
+/// bitmap of this form, `poi_at.ecodesign...elektronik`'s
+/// `ppt/media/image24.emf`, has that byte at `0` in all 180,931 of its
+/// pixels, so taking it as alpha would turn a 493x367 data table into a
+/// fully transparent canvas.
+///
+/// It reaches here through `crate::emf`'s `EMR_STRETCHDIBITS` only: a
+/// census of every DIB-bearing record in every corpus metafile found the
+/// 32-bit form in that one EMF and in **no** WMF at all (WMF carries 24-,
+/// 8- and 1-bit only), so admitting it in this shared reader leaves every
+/// WMF decode in the corpus bit-identical. The rule is the format's, not
+/// the container's, which is why it lives here once rather than twice.
+///
+/// 4-bit paletted and the 16-bit form still bail: neither occurs anywhere
+/// in `Test_Examples`, and each needs its own sub-byte unpacking or
+/// channel-mask handling that would otherwise be guessed at.
+const DIB_BITCOUNT_32: u16 = 32;
 const DIB_BITCOUNT_24: u16 = 24;
 const DIB_BITCOUNT_8: u16 = 8;
 const DIB_BITCOUNT_1: u16 = 1;
@@ -385,6 +403,22 @@ const DIB_BITCOUNT_1: u16 = 1;
 /// The largest color table [`read_dib`] ever reads: `2^8`, the 8-bit
 /// form's own full palette.
 const DIB_PALETTE_MAX: usize = 256;
+
+/// Bounds on a `BITMAPINFOHEADER`'s own declared dimensions, checked
+/// before anything is allocated for them (MEDIA-REQ-4(e)).
+///
+/// The declared pixel-array length is checked against the bytes that
+/// actually follow as well, which already bounds the *source* read -- but
+/// not the *expansion*: a 1-bit bitmap costs one byte of file per eight
+/// pixels and 32 bytes of `Dib::rgba` for the same eight, so a small
+/// record can still name a large allocation. These are the ceiling on
+/// that, and they are nowhere near any real bitmap: the largest DIB
+/// anywhere in `Test_Examples` is 700x300, and both containers clamp
+/// their own canvas to [`crate::emf::MAX_CANVAS_SIDE`] (2048) regardless,
+/// so a bitmap past these bounds could not contribute more detail than
+/// the canvas can hold even if it were honored.
+const DIB_MAX_SIDE: i32 = 16_384;
+const DIB_MAX_PIXELS: u64 = 1 << 24;
 
 /// `BITMAPINFOHEADER.biCompression`: `BI_RGB`, uncompressed. `BI_RLE8`/
 /// `BI_RLE4`/`BI_BITFIELDS`/`BI_JPEG`/`BI_PNG` all bail.
@@ -1062,36 +1096,66 @@ fn fill_rect_no_outline(pm: &mut Pixmap, rect: Rect, rgb: [u8; 3]) {
 /// order and expanded to `tiny-skia`'s own premultiplied RGBA -- the
 /// single form [`blit_dib`] paints from, so no orientation or channel
 /// question survives past [`read_dib`].
-struct Dib {
-    width: u32,
-    height: u32,
+pub(crate) struct Dib {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     /// `width * height * 4` bytes, top row first, `RGBA` with every
     /// alpha at 255. A `BI_RGB` DIB has no alpha channel at all, so
     /// "opaque" is the format's own answer, not a chosen default.
-    rgba: Vec<u8>,
+    pub(crate) rgba: Vec<u8>,
 }
 
 /// Reads the `DeviceIndependentBitmap` that follows a `META_DIBBITBLT`'s
-/// or `META_DIBSTRETCHBLT`'s fixed fields (MS-WMF 2.2.2.9), for **exactly
-/// two** variants, both an uncompressed, bottom-up `BITMAPINFOHEADER`:
-/// 24-bit `BI_RGB` with no color table, and 1-bit `BI_RGB` with a
-/// two-entry one.
+/// or `META_DIBSTRETCHBLT`'s fixed fields (MS-WMF 2.2.2.9): header,
+/// color table and pixel array back to back in one buffer.
+///
+/// See [`read_dib_parts`] for the variants admitted and why.
+fn read_dib(bytes: &[u8]) -> Option<Dib> {
+    read_dib_parts(bytes, None)
+}
+
+/// [`read_dib`]'s split-buffer form, for a container that stores the
+/// `BITMAPINFOHEADER` and the pixel array at **two independent offsets**
+/// instead of back to back: `crate::emf`'s `EMR_STRETCHDIBITS` states
+/// `offBmiSrc`/`cbBmiSrc` and `offBitsSrc`/`cbBitsSrc` separately, and
+/// nothing in the record requires the two to be adjacent.
+///
+/// `bmi` is the header plus its color table; `bits` is the pixel array,
+/// already bounded by the caller to the bytes the record declares. The
+/// pixel data is read from `bits` and the declared image must fit inside
+/// it, so a header claiming more rows than the record carries fails here
+/// rather than reading whatever follows the record.
+///
+/// This is the one DIB reader in the crate. Splitting it this way is what
+/// lets `crate::emf` reuse the orientation flip, the palette bounds
+/// checking and the stride arithmetic rather than restating them, which
+/// is where a second implementation would drift.
+pub(crate) fn read_dib_split(bmi: &[u8], bits: &[u8]) -> Option<Dib> {
+    read_dib_parts(bmi, Some(bits))
+}
+
+/// The shared core of [`read_dib`] and [`read_dib_split`], for **four**
+/// variants, all an uncompressed, bottom-up `BITMAPINFOHEADER`: 32- and
+/// 24-bit `BI_RGB` with no color table, 8-bit with a table of up to 256
+/// entries, and 1-bit with a two-entry one.
 ///
 /// That is not a convenient subset -- it is every DIB-bearing record in
-/// `Test_Examples`, censused independently of this module's own opcode
-/// table: all 34 `META_DIBBITBLT` records are the 24-bit form, and every
-/// `META_DIBSTRETCHBLT` is either that or the 1-bit AND-mask half of the
-/// icon idiom at [`ROP_SRCAND`]. Every other header size, bit depth,
-/// compression, plane count and a top-down (`Height < 0`) orientation
-/// returns `None`, which declines the whole file: each of those needs a
-/// wider color table, a channel-mask set, an RLE decoder or a row-order
-/// flip this module would otherwise have to guess at, and a misread DIB
-/// blits confidently wrong *pixels* rather than failing visibly.
+/// `Test_Examples`, censused independently of either module's opcode
+/// table: all 34 `META_DIBBITBLT` records are the 24-bit form, every
+/// `META_DIBSTRETCHBLT` is that, the 8-bit form or the 1-bit AND-mask
+/// half of the icon idiom at [`ROP_SRCAND`], and the only 32-bit bitmap
+/// anywhere in the corpus is the EMF one at [`DIB_BITCOUNT_32`]. Every
+/// other header size, bit depth, compression, plane count and a top-down
+/// (`Height < 0`) orientation returns `None`, which declines the whole
+/// file: each of those needs a wider color table, a channel-mask set, an
+/// RLE decoder or a row-order flip this reader would otherwise have to
+/// guess at, and a misread DIB blits confidently wrong *pixels* rather
+/// than failing visibly.
 /// `dib_declines_every_variant_the_corpus_does_not_contain` pins the
 /// refusals so a future reader cannot mistake "unimplemented" for
 /// "unreachable".
-fn read_dib(bytes: &[u8]) -> Option<Dib> {
-    let mut cur = WmfCursor::new(bytes);
+fn read_dib_parts(bmi: &[u8], bits: Option<&[u8]>) -> Option<Dib> {
+    let mut cur = WmfCursor::new(bmi);
     let header_size = cur.u32_le()?;
     let width = cur.u32_le()? as i32;
     let height = cur.u32_le()? as i32;
@@ -1108,6 +1172,9 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
         || compression != DIB_BI_RGB
         || width <= 0
         || height <= 0
+        || width > DIB_MAX_SIDE
+        || height > DIB_MAX_SIDE
+        || u64::from(width as u32) * u64::from(height as u32) > DIB_MAX_PIXELS
     {
         return None;
     }
@@ -1118,7 +1185,7 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
     // pixel data with no color to resolve to and this module has no
     // corpus evidence for what GDI substitutes there.
     let palette_entries = match bit_count {
-        DIB_BITCOUNT_24 => {
+        DIB_BITCOUNT_32 | DIB_BITCOUNT_24 => {
             if colors_used != 0 {
                 return None;
             }
@@ -1159,6 +1226,7 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
     let row_bytes = match bit_count {
         DIB_BITCOUNT_1 => usize::try_from(width).ok()?.checked_add(7)? / 8,
         DIB_BITCOUNT_8 => usize::try_from(width).ok()?,
+        DIB_BITCOUNT_32 => usize::try_from(width).ok()?.checked_mul(4)?,
         _ => usize::try_from(width).ok()?.checked_mul(3)?,
     };
     let stride = row_bytes.checked_add(3)? & !3usize;
@@ -1167,7 +1235,14 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
     // a header claiming a huge bitmap its own record does not carry
     // fails here rather than after a large speculative `Vec`.
     let pixel_len = stride.checked_mul(usize::try_from(height).ok()?)?;
-    let pixels = cur.take(pixel_len)?;
+    let pixels = match bits {
+        // A split buffer's pixel array is already bounded by the
+        // caller to the bytes its own record declares; the image the
+        // header describes must fit inside that, so a header claiming
+        // more rows than the record carries fails here.
+        Some(b) => b.get(..pixel_len)?,
+        None => cur.take(pixel_len)?,
+    };
     let rgba_len = usize::try_from(width)
         .ok()?
         .checked_mul(4)?
@@ -1197,6 +1272,11 @@ fn read_dib(bytes: &[u8]) -> Option<Dib> {
                     return None;
                 }
                 palette[idx]
+            } else if bit_count == DIB_BITCOUNT_32 {
+                // BI_RGB 32bpp stores blue, green, red, *reserved* --
+                // the fourth byte is not alpha and is deliberately not
+                // read (see `DIB_BITCOUNT_32`).
+                [src_row[x * 4 + 2], src_row[x * 4 + 1], src_row[x * 4]]
             } else {
                 // BI_RGB 24bpp stores blue, green, red -- in that order.
                 [src_row[x * 3 + 2], src_row[x * 3 + 1], src_row[x * 3]]
@@ -1315,7 +1395,7 @@ fn device_span(lo: f32, hi: f32, limit: u32) -> (usize, usize) {
 /// button face, so nothing is lost in practice; a preview that blitted
 /// onto bare canvas would simply show the icon's opaque `SRCCOPY` half
 /// and not its mask.
-fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> {
+pub(crate) fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> {
     if dib.width == 0 || dib.height == 0 {
         return None;
     }

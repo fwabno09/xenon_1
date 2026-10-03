@@ -1962,9 +1962,22 @@ fn decode_emf_inner(
             }
             EMR_STRETCHDIBITS => {
                 let bounds = p.rect_l()?;
-                // Scaled by the same clamp the canvas was, so the
-                // comparison against `frame_area` stays like-for-like.
-                omitted_ink += declared_area(bounds)? * clamp * clamp;
+                let world = dc.world.then(to_canvas);
+                // `offBmiSrc`/`offBitsSrc` are offsets from the start of
+                // the *record*, not of its parameters, so the blit reads
+                // from the whole record -- still bounded by it, exactly
+                // as every other arm is bounded by `params`.
+                let record = bytes.get(pos..record_end)?;
+                if paint_stretch_dibits(&mut pixmap, world, record, params).is_none() {
+                    // A form this arm cannot paint faithfully falls back
+                    // to the bounded omission below, exactly as every
+                    // bitmap record did before bitmaps were painted at
+                    // all -- so no file that decoded before declines
+                    // because of its bitmaps. Scaled by the same clamp
+                    // the canvas was, so the comparison against
+                    // `frame_area` stays like-for-like.
+                    omitted_ink += declared_area(bounds)? * clamp * clamp;
+                }
             }
             EMR_BITBLT => {
                 // Accepted only as the trailing no-op real writers emit.
