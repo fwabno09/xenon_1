@@ -352,6 +352,15 @@ const FW_BOLD: i32 = 700;
 /// `EMR_BITBLT`, because painting nothing is exactly right.
 const ROP3_DEST_ONLY: u32 = 0x00AA_0029;
 
+/// `EMR_STRETCHDIBITS.UsageSrc`: the color table in the record's own
+/// `BITMAPINFOHEADER` holds literal `RGBQUAD`s. The alternative,
+/// `DIB_PAL_COLORS` (1), makes every table entry an index into the
+/// *device context's* currently selected logical palette -- state this
+/// module does not track at all (the whole palette record family bails
+/// on sight), so such a bitmap has no colors to resolve and is declined
+/// rather than resolved against a guessed palette.
+const DIB_RGB_COLORS: u32 = 0;
+
 const BS_SOLID: u32 = 0;
 const BS_NULL: u32 = 1;
 
@@ -994,6 +1003,7 @@ fn record_paints(record_type: u32) -> bool {
             | EMR_STROKEPATH
             | EMR_STROKEANDFILLPATH
             | EMR_EXTTEXTOUTW
+            | EMR_STRETCHDIBITS
     )
 }
 
@@ -1237,6 +1247,142 @@ fn add_contours_to_path(segs: &mut Vec<PathSeg>, figure_open: &mut bool, contour
         }
     }
     *figure_open = false;
+}
+
+/// Paints one `EMR_STRETCHDIBITS` record's bitmap (MS-EMF 2.3.1.7).
+///
+/// `record` is the whole record, parameters included: `offBmiSrc` and
+/// `offBitsSrc` are offsets from the record's own start, and the record
+/// does not require the header and the pixel array to be adjacent. Both
+/// slices are cut from `record` and so are bounded by it exactly as every
+/// other arm is bounded by `params`.
+///
+/// The bitmap itself is read by [`crate::wmf::read_dib_split`] and
+/// painted by [`crate::wmf::blit_dib_rop`] -- the same DIB reader and the
+/// same nearest-neighbour stretch `META_DIBSTRETCHBLT` uses. **The
+/// nearest-neighbour sampling is a measured choice carried over with it,
+/// not a default**: `blit_dib_rop`'s own comment records that bicubic and
+/// bilinear both measured *worse* on the fixture that motivated it.
+///
+/// What is EMF's own, and therefore lives here: the record's two
+/// rectangles, and the world transform they pass through.
+///
+/// # The source-to-destination mapping
+///
+/// GDI maps the source rectangle `(xSrc, ySrc, cxSrc, cySrc)` in the
+/// bitmap onto the destination rectangle `(xDest, yDest, cxDest, cyDest)`
+/// in logical space, at the scale `cxDest/cxSrc` by `cyDest/cySrc`.
+///
+/// This arm admits only a source rectangle anchored at the bitmap's own
+/// origin (`xSrc == ySrc == 0`) that covers all of it (`cxSrc >= Width`,
+/// `cySrc >= Height`). That is every record in the corpus, and it is what
+/// keeps the mapping provable rather than guessed: a source rectangle
+/// offset into the bitmap would have to resolve `ySrc` against a
+/// *bottom-up* DIB's origin, which is its bottom-left corner, and nothing
+/// here exercises that. A source rectangle *larger* than the bitmap is
+/// admitted because the corpus contains one -- `image24.emf` declares
+/// `cxSrc` 496 for a 493-wide bitmap -- and it needs no guess at all: the
+/// record states the scale, the bitmap supplies the pixels it has, and
+/// the remainder of the destination is simply never written, which is
+/// GDI's own behaviour and is subtractive either way.
+///
+/// So the bitmap's own `Width x Height` lands at `(xDest, yDest)` scaled
+/// by the record's stated factors, which is always inside the destination
+/// rectangle and never fabricates a pixel the file does not carry.
+///
+/// # Refused, and then accounted as omitted ink by the caller
+///
+/// A `UsageSrc` other than `DIB_RGB_COLORS` (a palette-indexed bitmap
+/// needs the DC's own palette, which this module does not track), a
+/// raster operation outside the three source-bearing ones
+/// [`crate::wmf::ROP_SRCCOPY`] admits, a source rectangle this arm cannot
+/// map, an empty or inverted rectangle, a DIB form
+/// [`crate::wmf::read_dib_split`] declines, and a world transform that
+/// rotates, shears or flips -- a stretch under one of those is not an
+/// axis-aligned rectangle at all, and `blit_dib_rop` samples axis-aligned
+/// spans.
+///
+/// Every one of those returns `None`, and the caller then accounts the
+/// record exactly as it did before this function existed. That is what
+/// makes painting bitmaps strictly non-regressive: a form this cannot
+/// paint is omitted ink, under the same gate, not a declined file.
+fn paint_stretch_dibits(
+    pm: &mut Pixmap,
+    world: Xform,
+    record: &[u8],
+    params: &[u8],
+) -> Option<()> {
+    let mut c = EmfCursor::new(params);
+    let _bounds = c.rect_l()?;
+    let x_dest = c.i32_le()?;
+    let y_dest = c.i32_le()?;
+    let x_src = c.i32_le()?;
+    let y_src = c.i32_le()?;
+    let cx_src = c.i32_le()?;
+    let cy_src = c.i32_le()?;
+    let off_bmi = c.u32_le()? as usize;
+    let cb_bmi = c.u32_le()? as usize;
+    let off_bits = c.u32_le()? as usize;
+    let cb_bits = c.u32_le()? as usize;
+    let usage_src = c.u32_le()?;
+    let rop = c.u32_le()?;
+    let cx_dest = c.i32_le()?;
+    let cy_dest = c.i32_le()?;
+
+    if usage_src != DIB_RGB_COLORS {
+        return None;
+    }
+    if rop != crate::wmf::ROP_SRCCOPY
+        && rop != crate::wmf::ROP_SRCAND
+        && rop != crate::wmf::ROP_SRCPAINT
+    {
+        return None;
+    }
+    // An empty or inverted rectangle on either side has no mapping, and
+    // a negative extent would invert the stretch rather than decline it.
+    if x_src != 0 || y_src != 0 || cx_src <= 0 || cy_src <= 0 || cx_dest <= 0 || cy_dest <= 0 {
+        return None;
+    }
+    // World must be a positive axis-aligned scale: `blit_dib_rop` samples
+    // axis-aligned device spans, so a rotation, shear or flip is not
+    // something it can express and is declined rather than approximated.
+    if world.m12 != 0.0 || world.m21 != 0.0 || !(world.m11 > 0.0) || !(world.m22 > 0.0) {
+        return None;
+    }
+
+    let bmi = record.get(off_bmi..off_bmi.checked_add(cb_bmi)?)?;
+    let bits = record.get(off_bits..off_bits.checked_add(cb_bits)?)?;
+    let dib = crate::wmf::read_dib_split(bmi, bits)?;
+    if dib.width == 0 || dib.height == 0 {
+        return None;
+    }
+    if i64::from(dib.width) > i64::from(cx_src) || i64::from(dib.height) > i64::from(cy_src) {
+        return None;
+    }
+
+    // The bitmap's own extent in logical units, at the record's stated
+    // scale. `f64` throughout: `cxDest * Width` overflows `i32` for
+    // perfectly ordinary numbers.
+    let left = f64::from(x_dest);
+    let top = f64::from(y_dest);
+    let right = left + f64::from(dib.width) * f64::from(cx_dest) / f64::from(cx_src);
+    let bottom = top + f64::from(dib.height) * f64::from(cy_dest) / f64::from(cy_src);
+    if !(right > left && bottom > top) {
+        return None;
+    }
+
+    // Into canvas pixels, bounded the way every other mapped point in
+    // this module is (`Xform::apply_checked`), but declining only this
+    // record rather than the file.
+    let (x0, y0) = world.apply(left as f32, top as f32);
+    let (x1, y1) = world.apply(right as f32, bottom as f32);
+    for v in [x0, y0, x1, y1] {
+        if !v.is_finite() || v.abs() > MAX_CANVAS_COORD {
+            return None;
+        }
+    }
+    let dest = Rect::from_ltrb(x0, y0, x1, y1)?;
+    crate::wmf::blit_dib_rop(pm, &dib, dest, rop)
 }
 
 /// Paints one `EMR_EXTTEXTOUTW` record (MS-EMF 2.3.5.8), or returns `None`
