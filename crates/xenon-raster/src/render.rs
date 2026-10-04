@@ -6155,7 +6155,6 @@ mod tests {
     /// implementation -- it is not slack for a wrong constant: the
     /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
     /// per channel and would fail this.
-    #[test]
     /// The four shading tiers against the exact colours PowerPoint 16.0
     /// paints on `lo_sd_tdf114848.pptx` slide 6's "Bevel 15", whose face
     /// is `#C0504D`. These are the numbers `path_shade_fill`'s own doc
@@ -7777,6 +7776,19 @@ mod tests {
     /// regression the synthetic `line_index` exists to avoid in the first
     /// place. The mark must land on the referenced line's own baseline
     /// *and* still start from its own `line_start_offset_emu`.
+    ///
+    /// **The drift the paragraph above describes is no longer
+    /// reproducible, and this test records that too.** [`paint_glyph_run`]
+    /// steps baselines at a 1/256-px quantum now rather than at a rounded
+    /// whole pixel (its own "The em that STEPS baselines" comment), so the
+    /// exact-EMU solve and the painter's own multiply are at last
+    /// evaluated at comparable precision and cancel. The pre-solved mark
+    /// is therefore pinned as an *equality* below -- it is the regression
+    /// guard for the whole-pixel step coming back -- and this test's
+    /// discriminating half is rebuilt on something that does not depend on
+    /// rounding at all: a mark carrying its own later `line_index` with no
+    /// solve paints a whole line low, and the reference alone is what
+    /// seats it on the text's own painted baseline.
     #[test]
     fn a_baseline_from_line_index_run_shares_that_lines_painted_baseline_but_not_its_pen() {
         const SZ_CENTIPT: i32 = 2000; // 20pt -- a 26.667px em, painted at 27
@@ -7844,7 +7856,8 @@ mod tests {
             solved_top_offset_emu,
             Some(TEXT_LINE),
         );
-        let drifted = run(MARK_LINE, MARK_START_EMU, solved_top_offset_emu, None);
+        let solved_only =
+            run(MARK_LINE, MARK_START_EMU, solved_top_offset_emu, None);
 
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7899,18 +7912,58 @@ mod tests {
              {text_bottom}"
         );
 
-        // The discriminating half: the identical entry without the
-        // reference still drifts, so the assertion above is really pinning
-        // the fix and not merely restating arithmetic that already agreed.
-        let with_drift = render_with(&[(id, text.clone()), (id, drifted)]);
-        let drifted_bottom = bottom_in_columns(&with_drift, 110, 300)
+        // The pre-solved control AGREES now, and that is a win rather
+        // than a hole. The drift this test was first written to catch came
+        // from the painter stepping baselines at a rounded whole pixel;
+        // `paint_glyph_run` steps them at a 1/256-px quantum now, so
+        // `xenon_core`'s exact-EMU solve finally cancels the painter's own
+        // multiply as it was always meant to. Pinned as an equality so the
+        // whole-pixel step cannot come back unnoticed.
+        let with_solve = render_with(&[(id, text.clone()), (id, solved_only)]);
+        let solved_bottom = bottom_in_columns(&with_solve, 110, 300)
+            .expect("the unreferenced mark paints in its own columns");
+        assert_eq!(
+            solved_bottom, text_bottom,
+            "the exact-EMU solve must survive the painter's own baseline \
+             stepping now that the step is a 1/256-px quantum -- a \
+             mismatch means the whole-pixel step is back: \
+             solved_bottom={solved_bottom} text_bottom={text_bottom}"
+        );
+
+        // The discriminating half, rebuilt on something that does not
+        // depend on rounding: the same mark carrying its own later
+        // `line_index`, with no solve and no reference, paints a whole
+        // line below the text -- and the single difference that pulls it
+        // back onto the text's own baseline is the reference itself. That
+        // is what makes the assertion above a real statement about
+        // `baseline_from_line_index` rather than a restatement of
+        // arithmetic that already agreed. One line, not nine: nine
+        // 26.667px steps would land the mark past this 200px scene's own
+        // bottom edge, painting nothing to measure.
+        const NEXT_LINE: u32 = TEXT_LINE + 1;
+        let with_unsolved = render_with(&[
+            (id, text.clone()),
+            (id, run(NEXT_LINE, MARK_START_EMU, 0, None)),
+        ]);
+        let unsolved_bottom = bottom_in_columns(&with_unsolved, 110, 300)
             .expect("the unreferenced mark paints in its own columns");
         assert!(
-            drifted_bottom > text_bottom,
-            "the exact-EMU solve alone must still land the mark off the \
-             text's own baseline -- if it does not, this test no longer \
-             discriminates: drifted_bottom={drifted_bottom} \
-             text_bottom={text_bottom}"
+            unsolved_bottom > text_bottom,
+            "a mark carrying its own later `line_index` and no reference \
+             must paint on its own line, below the text: \
+             unsolved_bottom={unsolved_bottom} text_bottom={text_bottom}"
+        );
+        let with_unsolved_ref = render_with(&[
+            (id, text.clone()),
+            (id, run(NEXT_LINE, MARK_START_EMU, 0, Some(TEXT_LINE))),
+        ]);
+        let unsolved_ref_bottom = bottom_in_columns(&with_unsolved_ref, 110, 300)
+            .expect("the referenced mark paints in its own columns");
+        assert_eq!(
+            unsolved_ref_bottom, text_bottom,
+            "the reference alone must seat that same mark on the text's \
+             own painted baseline: got {unsolved_ref_bottom}, expected \
+             {text_bottom}"
         );
 
         // ...and the mark must still start from its own offset, never from
