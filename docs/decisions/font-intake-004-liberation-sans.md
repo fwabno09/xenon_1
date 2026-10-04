@@ -79,18 +79,33 @@ precedent, not a measured improvement, and is reported as such.
 ## Not adopted this round, still deferred
 
 - **Changing the generic unrecognized-name fallback from Carlito to
-  Liberation Sans — deliberately held back as its own separately measured
-  step, not folded in here.** It is plausibly an improvement (the corpus's
-  single worst slide,
+  Liberation Sans — TRIED, MEASURED, AND REJECTED ON THE NUMBERS.** It was
+  plausible in both directions: the corpus's single worst slide,
   `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34, is
-  authored in Lucida Sans Unicode, where Carlito is 16.3% too narrow and
-  an Arial-metric face only 9.5% too narrow) and plausibly a regression
-  (the same default also catches serif and display families, where
-  Liberation Sans would be worse than Tinos). "Plausibly" is not a
-  measurement, and a change that touches every unmapped typeface in the
-  corpus does not belong in the same commit as one that touches two named
-  arms. `family_for_typeface` carries an inline comment saying exactly
-  this, so the next reader does not fold it in casually.
+  Lucida Sans Unicode, where Carlito is 16.3% too narrow and an
+  Arial-metric face only 9.5% too narrow — but the same default also
+  catches serif and display families, where Liberation Sans is worse than
+  Tinos. So it was built as its own variant and A/B'd over the full
+  corpus rather than argued about.
+
+  **Result: +28.031 blur — a regression.** Corpus total would go
+  2536.986 → 2565.017, giving back 18% of everything this intake just
+  won. 126 renders changed: **46 improved, 79 worsened**, 21 regressions
+  above 0.5. The upside was real but narrow (`…GeomLec1_s13` 20.157 →
+  10.722, the `lo_sd_slide-sections` family ≈ −2 each); the downside was
+  larger and broader (`poi_customGeo_s34` 10.716 → 24.093, `_s35` 4.382 →
+  17.097, `_s45` 3.276 → 13.719, `lo_oox_tdf139618_WordArtBitmapFill`
+  13.877 → 18.687).
+
+  The specific hypothesis about slide 34 was only half right: its blur did
+  improve, 23.957 → 23.360 (−0.598), but its SSIM got *worse*, 0.6512 →
+  0.6443, and it stays far behind LibreOffice's 18.077 / 0.6778. A 0.6
+  gain on the worst slide does not pay for +28 across the corpus.
+
+  The variant was therefore reverted and is not committed;
+  `family_for_typeface` keeps `FontFamily::Carlito` as its default, with
+  an inline comment saying so. Revisit only per-family (Lucida Sans
+  Unicode on its own evidence, say), not by moving the blanket default.
 - **`Arial Narrow` / `Helvetica Neue` and other prefix matches.** Both are
   separate designs with their own advance widths; routing them to an
   Arial-metric face would be a different, unmeasured claim. The exact-name

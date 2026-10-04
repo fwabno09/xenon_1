@@ -44,6 +44,15 @@
   the place to look** (the legacy `kern` table is not the source: none of
   the measured strings has a pair in it).
 
+  **The generic-fallback question was then tried, measured and
+  rejected**: pointing the unrecognized-name default at Liberation Sans
+  instead of Carlito costs **+28.031 blur** over the full corpus (126
+  changed, 46 improved, 79 worsened, 21 regressions >0.5 -- worst
+  `poi_customGeo_s34` 10.716 -> 24.093). Slide 34's own blur did improve
+  (23.957 -> 23.360) but its SSIM got worse (0.6512 -> 0.6443), so the
+  hypothesis was half right and nowhere near paying for the rest. Variant
+  reverted, not committed; the default stays Carlito.
+
   **Deliberately not done**: the generic unrecognized-name fallback is
   still Carlito. The corpus's worst slide
   (`poi_aascu...id_5864_s34`, 23.957 blur / 0.6512 SSIM vs LibreOffice's
