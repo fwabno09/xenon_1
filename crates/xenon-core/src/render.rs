@@ -82,7 +82,8 @@ use crate::text::{
 use crate::theme::{
     effective_clr_map_chained, read_clr_map, read_color_scheme, read_font_scheme,
     resolve_scheme_color_name, resolve_slide_background, resolve_slide_background_gradient,
-    resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
+    resolve_slide_background_shade_to_title, resolve_slide_fill_overlay_gradients,
+    resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
     resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
@@ -796,14 +797,22 @@ pub struct SlideSceneWithFills {
     /// `EG_ShadeProperties` is an XML choice — a single `a:gradFill` is
     /// `a:lin`-shaped or `a:path`-shaped, never both.
     ///
-    /// Reached today only through the `p:bg/p:bgRef` style-matrix
-    /// indirection ([`crate::theme::bg_style_slot_grad_fill`], whose own
-    /// doc comment names the real fixtures); a *direct*
-    /// `p:bgPr/a:gradFill` authoring `a:path` stays unresolved, a
-    /// disclosed gap with no corpus deck behind it (see
-    /// [`crate::theme::resolve_slide_background_gradient`]'s own scope
-    /// note). `path_kind` is always `Circle` — `rect`/`shape` are filtered
-    /// out during resolution rather than painted as a guessed circle.
+    /// Reached through either background tier: the `p:bg/p:bgRef`
+    /// style-matrix indirection
+    /// ([`crate::theme::bg_style_slot_grad_fill`], whose own doc comment
+    /// names the real fixtures) or a **direct** `p:bgPr/a:gradFill`
+    /// authoring `a:path` ([`crate::theme::bg_path_grad_fill`]).
+    /// `path_kind` can be any of the three shade geometries here: a
+    /// background's outline is always the slide's own rectangle, which
+    /// `rect`/`shape` geometry is measured against
+    /// (`xenon_raster::backend`'s own `rect_path_gradient_tile`), so the
+    /// `circle`-only narrowing the *per-shape* [`Self::path_gradients`]
+    /// still applies does not apply here.
+    ///
+    /// `fill_to_rect` is the authored `a:fillToRect`, **except** when the
+    /// owning level sets `p:bgPr@shadeToTitle`, which replaces it with
+    /// the slide's resolved title placeholder box
+    /// ([`title_placeholder_fill_to_rect`]).
     pub background_path_gradient: Option<PathGradient>,
     /// `(shape id, resolved outer drop shadow)` for every shape that
     /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
@@ -1226,6 +1235,25 @@ pub fn resolve_slide_scene_with_theme(
         }
         None => (None, None),
     };
+
+    // `p:bgPr@shadeToTitle` ([`resolve_slide_background_shade_to_title`],
+    // whose own doc comment carries the PowerPoint measurement): when the
+    // level that owns the background sets it, the path gradient's focus
+    // rectangle is the slide's resolved **title placeholder box**, not the
+    // `a:fillToRect` the gradient authored. Applied here rather than in the
+    // theme resolver because the title's box is resolved *geometry* (the
+    // placeholder chain's own slide->layout->master xfrm walk, already done
+    // in `scene` above) and `xenon_core::theme` neither has nor should have
+    // that. Absent a resolvable title box the authored `a:fillToRect`
+    // stands -- never a fabricated focus.
+    let background_path_gradient = background_path_gradient.map(|mut grad| {
+        if resolve_slide_background_shade_to_title(tree, layout_raw, master_raw) {
+            if let Some(fill_to_rect) = title_placeholder_fill_to_rect(&lifted.tree, &scene) {
+                grad.fill_to_rect = fill_to_rect;
+            }
+        }
+        grad
+    });
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -1807,6 +1835,58 @@ fn densify_resolved_background_gradient(grad: ResolvedGradient) -> LinearGradien
         stops,
         angle_60000ths: grad.angle_60000ths,
     }
+}
+
+/// The slide's own title placeholder box, expressed as the `a:fillToRect`
+/// edge insets (Pct1000 of the slide's own width/height) a path gradient
+/// takes its focus rectangle from -- the geometry half of
+/// `p:bgPr@shadeToTitle` (see
+/// [`crate::theme::resolve_slide_background_shade_to_title`] for the
+/// attribute, and for the PowerPoint measurement that establishes the
+/// title box *is* the focus rectangle).
+///
+/// `tree` supplies *which* shape is the title (ECMA's `p:ph@type`
+/// `title` or `ctrTitle`, the two types that address a layout/master
+/// title placeholder); `scene` supplies its resolved box, so a slide
+/// whose own title `p:sp` carries no `a:xfrm` -- the usual case, and this
+/// corpus' own -- still gets the box it inherits from the layout or
+/// master ([`resolve_scene_with_chain`]). Placeholders are only ever
+/// direct `p:spTree` children, so this looks at top-level shapes only --
+/// the same scope note every other placeholder lookup in this workspace
+/// carries.
+///
+/// `None` when the slide has no title placeholder, when that shape is
+/// absent from `scene` (dropped as `p:cNvPr@hidden`), when its box
+/// resolves degenerate, or when the slide size is degenerate -- in every
+/// case the caller keeps the gradient's own authored `a:fillToRect`
+/// rather than fabricating a focus.
+fn title_placeholder_fill_to_rect(
+    tree: &ShapeTree,
+    scene: &ResolvedScene,
+) -> Option<RasterFillToRect> {
+    let (slide_w, slide_h) = (scene.slide_w_emu, scene.slide_h_emu);
+    if slide_w <= 0 || slide_h <= 0 {
+        return None;
+    }
+    let id = tree.shapes.iter().find_map(|node| match node {
+        ShapeNode::Shape(s) => match s.ph.as_ref()?.ph_type.as_deref() {
+            Some("title" | "ctrTitle") => Some(s.id),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    let shape = scene.shapes.iter().find(|s| s.id == id)?;
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let pct = |v: i64, total: i64| round_emu(i128::from(v) * 100_000, i128::from(total));
+    Some(RasterFillToRect {
+        l: pct(min_x, slide_w),
+        t: pct(min_y, slide_h),
+        r: pct(slide_w - max_x, slide_w),
+        b: pct(slide_h - max_y, slide_h),
+    })
 }
 
 /// [`resolve_gradients_for`]'s `a:path path="circle"` sibling -- direct

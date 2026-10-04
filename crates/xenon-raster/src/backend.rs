@@ -18,8 +18,8 @@
 //! about the trait's eventual full shape.
 
 use tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapRef, Point, Rect,
-    Shader, SpreadMode, Stroke, StrokeDash, Transform,
+    Color, ColorU8, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapRef, Point,
+    Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
@@ -1125,13 +1125,13 @@ pub struct LinearGradient {
 
 /// `a:path@path` -- backend-agnostic mirror of
 /// `xenon_core::theme::GradientPathKind` (same posture as every other
-/// type in this module vs. its `xenon-core` counterpart). Only
-/// [`Self::Circle`] ever reaches [`radial_gradient_shader`] with a real
-/// shader; a [`PathGradient`] carrying `Rect`/`Shape` paints nothing
-/// (`xenon-core` itself never constructs one today -- see that crate's
-/// own `shape_path_grad_fill` doc comment -- but the variants stay named
-/// here too, not collapsed to a bool, for the same future-extensibility
-/// reason).
+/// type in this module vs. its `xenon-core` counterpart). Each variant
+/// selects its own device-space geometry at paint time: [`Self::Circle`]
+/// goes to [`radial_gradient_shader`] (concentric device circles),
+/// [`Self::Rect`] and [`Self::Shape`] to [`rect_path_gradient_tile`]
+/// (concentric rectangles, one arm for both because a rectangular
+/// outline makes the two contours identical -- see that function's own
+/// doc comment for the measurement and for the scope note).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GradientPathKind {
     /// `a:path path="circle"`.
@@ -1288,11 +1288,12 @@ pub trait RasterBackend {
     /// as [`Self::fill_quad_gradient`].
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient);
     /// Fill a quadrilateral with a **path** gradient — `a:gradFill`/
-    /// `a:path`, [`Self::fill_quad_gradient`]'s `a:path` sibling. v1:
-    /// only [`GradientPathKind::Circle`] paints anything (a `PathGradient`
-    /// with `Rect`/`Shape` is a no-op, same "recognized but not yet given
-    /// real geometry" posture [`Self::fill_quad_gradient`]'s own doc
-    /// comment already established for gradients generally). The circle
+    /// `a:path`, [`Self::fill_quad_gradient`]'s `a:path` sibling. Both
+    /// shade geometries paint: [`GradientPathKind::Circle`] through the
+    /// concentric-circle construction described below, `Rect`/`Shape`
+    /// through the concentric-**rectangle** one
+    /// ([`rect_path_gradient_tile`], whose own doc comment carries that
+    /// arm's PowerPoint measurement). The circle
     /// is centered on `a:fillToRect`'s own center (mapped against `quad`'s
     /// device-space **axis-aligned bounding box** — the same narrower-
     /// than-`fill_quad`'s-own-rotation-aware-precedent scope
@@ -1423,7 +1424,8 @@ pub trait RasterBackend {
     /// **The hole survives here for exactly the reason it survives in
     /// [`Self::fill_quad_polygon_multi`]**, and it is worth being explicit
     /// since a gradient makes it tempting to paint per contour:
-    /// [`radial_gradient_shader`] takes **no vertices at all**. It builds
+    /// [`radial_gradient_shader`] (and [`rect_path_gradient_tile`], its
+    /// `Rect`/`Shape` sibling) takes **no vertices at all**. It builds
     /// the shader from `quad` alone, so the gradient's geometry is a
     /// property of the shape, not of any contour, and every contour
     /// samples the same shape-space frame. That means the whole
@@ -1920,6 +1922,71 @@ impl TinySkiaBackend {
         if let Some(pixmap) = self.pixmap.as_mut() {
             fill_glyph_path_blurred(pixmap, path, color, sigma);
         }
+    }
+
+    /// The one place a [`PathGradient`] becomes paint, shared by all four
+    /// `fill_quad*_path_gradient` methods: they differ only in which
+    /// outline they build, never in how the gradient itself is realized,
+    /// and that realization now has two arms rather than one
+    /// ([`radial_gradient_shader`] for `a:path path="circle"`,
+    /// [`rect_path_gradient_tile`] for `path="rect"`/`path="shape"`).
+    /// Keeping the split here means a new outline kind picks both arms up
+    /// for free, and that the two can never drift apart per outline.
+    ///
+    /// The tile arm's `Pixmap` is a local, borrowed by the `Pattern`
+    /// shader only for the single `fill_path` below — which is exactly
+    /// why this is a method taking an already-built path rather than a
+    /// `Shader<'static>`-returning free function like its circle sibling.
+    fn fill_sk_path_with_path_gradient(
+        &mut self,
+        sk_path: &tiny_skia::Path,
+        quad: &QuadPath,
+        gradient: &PathGradient,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        if gradient.path_kind == GradientPathKind::Circle {
+            let Some(shader) = radial_gradient_shader(quad, gradient) else {
+                return;
+            };
+            let mut paint = Paint {
+                shader,
+                ..Paint::default()
+            };
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            return;
+        }
+        let Some((tile, x0, y0)) =
+            rect_path_gradient_tile(quad, gradient, pixmap.width(), pixmap.height())
+        else {
+            return;
+        };
+        let mut paint = Paint {
+            shader: Pattern::new(
+                tile.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Nearest,
+                1.0,
+                Transform::from_translate(x0, y0),
+            ),
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            sk_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     /// Shared fill body for [`RasterBackend::fill_path`]: an axis-aligned
@@ -3267,8 +3334,8 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
 
 /// [`linear_gradient_shader`]'s `a:path path="circle"` sibling. `None`
 /// when `gradient` has fewer than two stops, or its `path_kind` isn't
-/// [`GradientPathKind::Circle`] (`Rect`/`Shape`: no real geometry yet,
-/// see [`PathGradient`]'s own doc comment).
+/// [`GradientPathKind::Circle`] (`Rect`/`Shape` have their own
+/// rectangular-ramp geometry — [`rect_path_gradient_tile`]).
 ///
 /// **Geometry, measured against PowerPoint's own exports**:
 /// `a:fillToRect`'s own `l`/`t`/`r`/`b` edge insets (percent of `quad`'s
@@ -3384,6 +3451,207 @@ fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Sh
         SpreadMode::Pad,
         transform,
     )
+}
+
+/// One sample of an already-densified gradient stop ladder at gradient
+/// parameter `t` (`0..=1`), interpolated the same plain-8-bit-sRGB way
+/// `tiny_skia`'s own gradient shaders interpolate between two adjacent
+/// stops — so a gradient painted through [`rect_path_gradient_tile`]'s
+/// own per-pixel evaluation and one painted through a `tiny_skia`
+/// gradient shader agree to within a rounding step on the same stop
+/// ladder. `t` outside `0..=1` clamps to the end stop's own color
+/// (`SpreadMode::Pad`'s behaviour, stated here rather than relied on
+/// implicitly).
+///
+/// # Panics
+/// If `stops` is empty — every call site is guarded by the same
+/// `stops.len() < 2` check [`radial_gradient_shader`] already applies.
+fn path_gradient_color_at(stops: &[GradientStop], t: f32) -> Rgba8 {
+    let p = t.clamp(0.0, 1.0) * 100_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let hi = stops.partition_point(|s| (s.pos as f32) <= p);
+    if hi == 0 {
+        return stops[0].color;
+    }
+    if hi >= stops.len() {
+        return stops[stops.len() - 1].color;
+    }
+    let (lo_stop, hi_stop) = (&stops[hi - 1], &stops[hi]);
+    #[allow(clippy::cast_precision_loss)]
+    let (lo_pos, hi_pos) = (lo_stop.pos as f32, hi_stop.pos as f32);
+    let span = hi_pos - lo_pos;
+    let f = if span > 0.0 {
+        ((p - lo_pos) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mix = |a: u8, b: u8| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * f + 0.5).clamp(0.0, 255.0) as u8
+    };
+    Rgba8 {
+        r: mix(lo_stop.color.r, hi_stop.color.r),
+        g: mix(lo_stop.color.g, hi_stop.color.g),
+        b: mix(lo_stop.color.b, hi_stop.color.b),
+        a: mix(lo_stop.color.a, hi_stop.color.a),
+    }
+}
+
+/// [`radial_gradient_shader`]'s `a:path path="rect"` / `a:path
+/// path="shape"` sibling: the device-space tile such a gradient is
+/// painted through, paired with the device `(x, y)` its own top-left
+/// texel occupies. `None` when `gradient` has fewer than two stops, when
+/// its `path_kind` is [`GradientPathKind::Circle`]
+/// ([`radial_gradient_shader`]'s own arm), or when the quad's own AABB
+/// does not meet the canvas at all.
+///
+/// A tile rather than a `tiny_skia` gradient shader because `tiny_skia`
+/// has no rectangular-ramp gradient and this ramp is not expressible as
+/// a linear or radial one: it is evaluated per device pixel here and
+/// handed back as a `Pattern` source, which keeps the *clipping* to the
+/// shape's own outline exactly where it already was (the caller still
+/// fills its own `tiny_skia::Path`), costs one canvas-sized temporary,
+/// and — because the tile is cut on integer device pixels and sampled
+/// `Nearest` through a pure integer translate — reproduces the evaluated
+/// value texel-for-texel instead of resampling it.
+///
+/// **Geometry, measured against PowerPoint's own export.** The iso-color
+/// contour at gradient parameter `t` is the **axis-aligned rectangle
+/// whose four edges each interpolate independently** from the focus
+/// rectangle's own edge (`t = 0`) to the bounding box's edge on that same
+/// side (`t = 1`); `a:fillToRect`'s four `ST_Percentage` insets (of the
+/// box's own width/height, the same AABB-not-true-rotated-quad scope
+/// [`radial_gradient_shader`] and `linear_gradient_shader` already use)
+/// locate that focus rectangle. Equivalently `t` at a point is the
+/// largest of the four per-side ratios, `0` inside the focus rectangle
+/// and `1` on the box's own edge. For a rectangular outline — which is
+/// every case this engine resolves one for, the slide background's own
+/// full-canvas quad — `path="shape"`'s "follow the shape's outline" and
+/// `path="rect"`'s "concentric rectangles" are the same contour, so both
+/// kinds share this one arm.
+///
+/// The measurement is `lo_sd_tdf114848.pptx` slide5 (960x720 export, a
+/// three-stop `path="shape"` background with `shadeToTitle="1"`, whose
+/// focus rectangle is therefore the title placeholder's own box, device
+/// `x 48..912`, `y 28.83..148.83`):
+///
+/// * Along the export's row `y = 360` the color is **constant from
+///   `x = 31` through `x = 929`** and ramps only outside that span. A
+///   point focus would ramp across that whole row; the plateau is the
+///   signature of a *rectangular* contour, and its two ends are exactly
+///   where the left/right ratios overtake the vertical one — predicted
+///   `30.3` and `929.7` for that row's own `t = 0.370`.
+/// * The plateau narrows with `t` exactly as the model requires: at
+///   `y = 700` (`t = 0.965`) it runs `x = 2` through `x = 958`, against
+///   `1.7` and `958.3` predicted.
+/// * Reading `t` back from the color at every clean background pixel and
+///   comparing against this model: the whole background agrees to within
+///   **0.31 of one 8-bit level on average**, including the band above
+///   the focus rectangle (`y < 28.83`), which fixes the top edge at the
+///   title box's own top rather than at a reflected copy of the bottom
+///   ramp.
+fn rect_path_gradient_tile(
+    quad: &QuadPath,
+    gradient: &PathGradient,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Option<(Pixmap, f32, f32)> {
+    if gradient.stops.len() < 2 {
+        return None;
+    }
+    if gradient.path_kind == GradientPathKind::Circle {
+        return None;
+    }
+    let (min_x, min_y, max_x, max_y) = quad.corners.iter().fold(
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+        |(min_x, min_y, max_x, max_y), &(x, y)| {
+            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+        },
+    );
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+
+    // The tile only has to cover the part of the box that can actually be
+    // painted, so it is the AABB clipped to the canvas: that bounds the
+    // temporary by the output's own size however far off-slide the quad
+    // reaches, and `SpreadMode::Pad` covers the (never visible) rest.
+    #[allow(clippy::cast_precision_loss)]
+    let (canvas_w_f32, canvas_h_f32) = (canvas_w as f32, canvas_h as f32);
+    let x0 = min_x.floor().max(0.0);
+    let y0 = min_y.floor().max(0.0);
+    let x1 = max_x.ceil().min(canvas_w_f32);
+    let y1 = max_y.ceil().min(canvas_h_f32);
+    if !(x1 > x0) || !(y1 > y0) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (tile_w, tile_h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let mut tile = Pixmap::new(tile_w.max(1), tile_h.max(1))?;
+
+    // Same generous clamp (not a strict `0..=100_000` validation) and the
+    // same reason as `radial_gradient_shader`'s own: real files author
+    // slightly-out-of-range insets, and clamping keeps the focus
+    // rectangle inside a sane multiple of the box.
+    #[allow(clippy::cast_precision_loss)]
+    let frac = |v: i64| (v as f32 / 100_000.0).clamp(-4.0, 4.0);
+    let mut focus_l = min_x + frac(gradient.fill_to_rect.l) * w;
+    let mut focus_r = max_x - frac(gradient.fill_to_rect.r) * w;
+    let mut focus_t = min_y + frac(gradient.fill_to_rect.t) * h;
+    let mut focus_b = max_y - frac(gradient.fill_to_rect.b) * h;
+    // Insets summing past 100% invert the focus rectangle; collapse it to
+    // its own midline rather than producing a negative-width ramp.
+    if focus_l > focus_r {
+        let mid = 0.5 * (focus_l + focus_r);
+        focus_l = mid;
+        focus_r = mid;
+    }
+    if focus_t > focus_b {
+        let mid = 0.5 * (focus_t + focus_b);
+        focus_t = mid;
+        focus_b = mid;
+    }
+    // A zero-width side (the focus edge already sitting on the box's own
+    // edge) imposes no ramp in that direction at all -- that side's
+    // contour edge never moves -- so it contributes 0 rather than an
+    // infinity.
+    let ratio = |v: f32, edge: f32, span: f32| -> f32 {
+        if span > 0.0 {
+            (v - edge) / span
+        } else {
+            0.0
+        }
+    };
+    let (span_l, span_r) = (focus_l - min_x, max_x - focus_r);
+    let (span_t, span_b) = (focus_t - min_y, max_y - focus_b);
+
+    #[allow(clippy::cast_precision_loss)]
+    let t_x: Vec<f32> = (0..tile_w)
+        .map(|i| {
+            let x = x0 + i as f32 + 0.5;
+            ratio(focus_l - x, 0.0, span_l)
+                .max(ratio(x - focus_r, 0.0, span_r))
+                .clamp(0.0, 1.0)
+        })
+        .collect();
+    #[allow(clippy::cast_precision_loss)]
+    let t_y: Vec<f32> = (0..tile_h)
+        .map(|j| {
+            let y = y0 + j as f32 + 0.5;
+            ratio(focus_t - y, 0.0, span_t)
+                .max(ratio(y - focus_b, 0.0, span_b))
+                .clamp(0.0, 1.0)
+        })
+        .collect();
+
+    let pixels = tile.pixels_mut();
+    for (j, ty) in t_y.iter().enumerate() {
+        let row = j * tile_w as usize;
+        for (i, tx) in t_x.iter().enumerate() {
+            let c = path_gradient_color_at(&gradient.stops, ty.max(*tx));
+            pixels[row + i] = ColorU8::from_rgba(c.r, c.g, c.b, c.a).premultiply();
+        }
+    }
+    Some((tile, x0, y0))
 }
 
 impl RasterBackend for TinySkiaBackend {
@@ -3626,48 +3894,14 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
-        let Some(shader) = radial_gradient_shader(quad, gradient) else {
-            return;
-        };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
         if let Some(sk_path) = quad_path(quad) {
-            pixmap.fill_path(
-                &sk_path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            self.fill_sk_path_with_path_gradient(&sk_path, quad, gradient);
         }
     }
 
     fn fill_quad_ellipse_path_gradient(&mut self, quad: &QuadPath, gradient: &PathGradient) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
-        let Some(shader) = radial_gradient_shader(quad, gradient) else {
-            return;
-        };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
         if let Some(sk_path) = quad_ellipse_path(quad) {
-            pixmap.fill_path(
-                &sk_path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            self.fill_sk_path_with_path_gradient(&sk_path, quad, gradient);
         }
     }
 
@@ -3739,25 +3973,8 @@ impl RasterBackend for TinySkiaBackend {
         local_points: &[(f32, f32)],
         gradient: &PathGradient,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
-        let Some(shader) = radial_gradient_shader(quad, gradient) else {
-            return;
-        };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
-            pixmap.fill_path(
-                &sk_path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            self.fill_sk_path_with_path_gradient(&sk_path, quad, gradient);
         }
     }
 
@@ -3834,28 +4051,11 @@ impl RasterBackend for TinySkiaBackend {
         contours: &[Vec<(f32, f32)>],
         gradient: &PathGradient,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
-        let Some(shader) = radial_gradient_shader(quad, gradient) else {
-            return;
-        };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
         // One fill of the whole multi-contour path, not one per contour:
         // see this method's trait doc for why that is what preserves the
         // hole *and* the single shape-space gradient frame.
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
-            pixmap.fill_path(
-                &sk_path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            self.fill_sk_path_with_path_gradient(&sk_path, quad, gradient);
         }
     }
 
@@ -6138,6 +6338,183 @@ mod tests {
         );
         // And neither may be the background: the ring is painted.
         assert_ne!(near, [255, 0, 0, 255], "the ring itself must be filled");
+    }
+
+    /// The three-stop ladder `lo_sd_tdf114848.pptx` slide5 authors, with
+    /// the stops it resolves to (`bg1` = white, `F0EBD5` at `pos=64999`,
+    /// `D1C39F` at the end). Not densified — the two tests below only
+    /// need monotone, distinguishable colours, and reading `t` back off
+    /// the blue channel is simplest against the authored ladder.
+    fn tdf114848_bg_stops() -> Vec<GradientStop> {
+        vec![
+            GradientStop {
+                pos: 0,
+                color: Rgba8::WHITE,
+            },
+            GradientStop {
+                pos: 64_999,
+                color: Rgba8 {
+                    r: 0xF0,
+                    g: 0xEB,
+                    b: 0xD5,
+                    a: 255,
+                },
+            },
+            GradientStop {
+                pos: 100_000,
+                color: Rgba8 {
+                    r: 0xD1,
+                    g: 0xC3,
+                    b: 0x9F,
+                    a: 255,
+                },
+            },
+        ]
+    }
+
+    /// `a:path path="shape"` must paint, and must paint **rectangular**
+    /// contours: on a centred focus point the four corners all reach the
+    /// last stop, the centre sits at the first, and — the part a circle
+    /// cannot produce — a point on the horizontal mid-line at the same
+    /// *radius* as one on the vertical mid-line is a *different* colour,
+    /// because the box is not square.
+    #[test]
+    fn fill_quad_path_gradient_shape_paints_rectangular_contours_not_circular_ones() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)],
+        };
+        let gradient = PathGradient {
+            stops: tdf114848_bg_stops(),
+            path_kind: GradientPathKind::Shape,
+            fill_to_rect: FillToRect {
+                l: 50_000,
+                t: 50_000,
+                r: 50_000,
+                b: 50_000,
+            },
+        };
+        let mut backend = TinySkiaBackend::default();
+        // A background no stop can produce, so "nothing was painted" is
+        // distinguishable from "the ramp happens to be this colour".
+        const RED: Rgba8 = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        backend.begin(80, 40, RED).expect("alloc ok");
+        backend.fill_quad_path_gradient(&quad, &gradient);
+        let got = backend.end().expect("end ok");
+
+        assert_ne!(
+            px(&got, 40, 20)[1],
+            0,
+            "a path=\"shape\" gradient must paint at all -- an unpainted \
+             canvas is still the red background"
+        );
+        let centre = px(&got, 40, 20);
+        assert!(
+            centre[0] >= 253 && centre[1] >= 253 && centre[2] >= 253,
+            "the pixel straddling the focus point is the first stop to \
+             within its own half-pixel offset from it: {centre:?}"
+        );
+        for (x, y) in [(0, 0), (79, 0), (0, 39), (79, 39)] {
+            let c = px(&got, x, y);
+            assert!(
+                c[0].abs_diff(0xD1) <= 2 && c[1].abs_diff(0xC3) <= 2 && c[2].abs_diff(0x9F) <= 2,
+                "every corner of a rectangular contour family reaches the \
+                 last stop (to within its own half-pixel inset), unlike a \
+                 circle's family, which reaches it only where the inscribed \
+                 circle leaves the box: got {c:?} at ({x}, {y})"
+            );
+        }
+        // The top EDGE, not just its corners, is one iso-colour band --
+        // impossible for any circle or ellipse, whose parameter along
+        // that edge would fall off towards the middle.
+        assert_eq!(
+            px(&got, 10, 0),
+            px(&got, 40, 0),
+            "a rectangular contour family makes the box's own top edge one \
+             flat band"
+        );
+        assert_eq!(px(&got, 70, 0), px(&got, 40, 0));
+        // 20px right of centre is t = 0.5 along x; 10px below centre is
+        // t = 0.5 along y. Equal gradient parameter at *unequal* device
+        // radii (20.5 vs 10.5 px) -- the rectangle's signature, and the
+        // one thing no circle can produce: concentric circles here would
+        // put those two 14 whole levels apart. They agree to one level
+        // rather than exactly only because both pixel centres sit half a
+        // pixel off the focus, on different axes.
+        let (wide, tall) = (px(&got, 60, 20), px(&got, 40, 30));
+        for ch in 0..3 {
+            assert!(
+                wide[ch].abs_diff(tall[ch]) <= 1,
+                "equal gradient parameter must give equal colour at \
+                 unequal radius: {wide:?} vs {tall:?}"
+            );
+        }
+    }
+
+    /// The measured plateau from `lo_sd_tdf114848.pptx` slide5's own
+    /// PowerPoint export, reproduced on this engine's own canvas: with
+    /// the focus rectangle at the title placeholder's box (device
+    /// `x 48..912`, `y 28.83..148.83` of 960x720, expressed as the
+    /// Pct1000 insets `p:bgPr@shadeToTitle` resolves to), row `y = 360`
+    /// must be **constant from `x = 31` through `x = 929`** and must ramp
+    /// outside it. The export's own run-lengths are exactly those two
+    /// columns; a point focus, or a circle, would ramp across the whole
+    /// row.
+    #[test]
+    fn fill_quad_path_gradient_shape_reproduces_the_measured_tdf114848_plateau() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (960.0, 0.0), (960.0, 720.0), (0.0, 720.0)],
+        };
+        let gradient = PathGradient {
+            stops: tdf114848_bg_stops(),
+            path_kind: GradientPathKind::Shape,
+            fill_to_rect: FillToRect {
+                l: 5_000,
+                t: 4_005,
+                r: 5_000,
+                b: 79_329,
+            },
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(960, 720, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_path_gradient(&quad, &gradient);
+        let got = backend.end().expect("end ok");
+
+        let plateau = px(&got, 480, 360);
+        for x in 31..=929 {
+            assert_eq!(
+                px(&got, x, 360),
+                plateau,
+                "row 360 must be flat across the plateau at x={x}"
+            );
+        }
+        assert!(
+            px(&got, 20, 360)[2] < plateau[2] && px(&got, 940, 360)[2] < plateau[2],
+            "and must be ramping well outside it on both sides"
+        );
+        // And the export's own colour there: t = (360 - 148.83) / 571.17
+        // = 0.3697 of the ladder, i.e. 0.5688 of the first segment.
+        assert_eq!(plateau, [246, 244, 231, 255]);
+
+        // The plateau **narrows with `t`**, which is what distinguishes
+        // this focus *rectangle* from any focus point or circle: row 700
+        // is deep enough in the vertical ramp that x=5 is still inside
+        // it, while on row 360 the same column is already ramping.
+        assert_eq!(
+            px(&got, 5, 700),
+            px(&got, 480, 700),
+            "row 700's plateau reaches x=5 (PowerPoint's own export runs \
+             it from x=2)"
+        );
+        assert_ne!(
+            px(&got, 5, 360),
+            px(&got, 480, 360),
+            "row 360's does not -- its own plateau starts at x=31"
+        );
     }
 
     /// Contour *order* must not matter — only direction does. Reversing

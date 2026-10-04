@@ -12236,3 +12236,82 @@ fn real_world_autofit_ln_spc_reduction_lifts_the_whole_text_block_not_just_the_g
         "PowerPoint's own export starts this autofit-reduced body at y=207;          leaving the first baseline's ascent unreduced started it at y=213.          got y={first_body_row}"
     );
 }
+
+/// `lo_sd_tdf114848.pptx` slide5 authors a **direct**
+/// `p:bg/p:bgPr/a:gradFill` whose shade geometry is `a:path path="shape"`,
+/// with `p:bgPr@shadeToTitle="1"`. Before this run nothing read either:
+/// `bg_grad_fill` requires an `a:lin`, the per-shape `a:path` reader is
+/// `circle`-only, and the raster backend painted nothing for
+/// `rect`/`shape` -- so the whole canvas came out the terminal white
+/// default against PowerPoint's cream-to-tan ramp, which was this
+/// slide's single largest error by far.
+///
+/// Both halves are asserted here because each is independently wrong on
+/// its own: the **geometry** (the focus rectangle is the title
+/// placeholder's inherited box, not the authored centred `a:fillToRect`)
+/// and the **painting** (the ramp actually reaches the canvas).
+#[test]
+fn real_world_shape_path_background_gradient_shades_to_the_title_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide5 = names
+        .iter()
+        .find(|n| n.ends_with("slide5.xml"))
+        .expect("slide5 present")
+        .clone();
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, &slide5).expect("resolves");
+    let grad = with_fills
+        .background_path_gradient
+        .as_ref()
+        .expect("slide5's own direct p:bgPr/a:gradFill with a:path must resolve");
+    assert_eq!(
+        grad.path_kind,
+        xenon_raster::backend::GradientPathKind::Shape
+    );
+    // `shadeToTitle` replaced the authored `l=t=r=b=50000` (a degenerate
+    // focus *point* at the slide's own centre) with the title
+    // placeholder's box, inherited from the master: `457200, 274638`,
+    // `8229600 x 1143000` EMU against a `9144000 x 6858000` slide, i.e.
+    // insets `5000 / 4005 / 5000 / 79329` in Pct1000.
+    assert_eq!(grad.fill_to_rect.l, 5_000);
+    assert_eq!(grad.fill_to_rect.r, 5_000);
+    assert_eq!(grad.fill_to_rect.t, 4_005);
+    assert_eq!(grad.fill_to_rect.b, 79_329);
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide5, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    // Four points read straight off PowerPoint's own COM export of this
+    // slide (`PPTX_PNG's/lo_sd_tdf114848/slide5.png`), each on clean
+    // background: the mid-canvas plateau, the deep bottom band, the
+    // left-margin ramp, and a point *above* the focus rectangle (which
+    // is what pins the top edge to the title box's own top rather than
+    // to a mirrored copy of the bottom ramp). A tolerance of 2 levels,
+    // not equality: this engine samples the ramp at device pixel
+    // centres, PowerPoint at its own sub-pixel convention.
+    for (x, y, want) in [
+        (480u32, 360u32, [246u8, 244, 231]),
+        (480, 700, [212, 199, 164]),
+        (5, 360, [218, 207, 175]),
+        (20, 20, [242, 237, 217]),
+    ] {
+        let got = px(x, y);
+        for ch in 0..3 {
+            assert!(
+                got[ch].abs_diff(want[ch]) <= 2,
+                "({x}, {y}): PowerPoint exports {want:?}, got {got:?} -- a \
+                 white canvas here is the un-painted background this test \
+                 exists to catch"
+            );
+        }
+    }
+}

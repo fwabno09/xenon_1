@@ -4119,10 +4119,8 @@ fn alpha_mod_fix_amt_in_blip_span(text: &str) -> Option<i32> {
 /// [`shape_grad_fill`]'s own), `p:bgPr` has some other `EG_FillProperties`
 /// choice (`a:solidFill`/`a:blipFill`/`a:pattFill`/`a:noFill`), its
 /// `a:gsLst` has fewer than two parseable stops, or it uses `a:path`
-/// instead of `a:lin` (radial/rectangular/shape-following background
-/// gradients -- the same disclosed v1 scope [`shape_grad_fill`]'s own doc
-/// comment already states for the per-shape case; no real fixture has
-/// motivated it for a background yet).
+/// instead of `a:lin` -- radial/rectangular/shape-following background
+/// gradients are [`bg_path_grad_fill`]'s kind, not this one's.
 #[must_use]
 pub fn bg_grad_fill(tree: &RawTree) -> Option<GradientFill> {
     let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
@@ -4135,6 +4133,115 @@ pub fn bg_grad_fill(tree: &RawTree) -> Option<GradientFill> {
         stops,
         angle_60000ths,
     })
+}
+
+/// [`bg_grad_fill`]'s `EG_ShadeProperties` sibling: the same direct
+/// `p:cSld/p:bg/p:bgPr/a:gradFill`, read when its shade geometry is the
+/// `a:path` choice rather than the `a:lin` one. The two are mutually
+/// exclusive by the schema's own choice, and mechanically so here:
+/// [`bg_grad_fill`] requires an `a:lin` ([`parse_gs_lst_and_lin`]) and
+/// this one requires an `a:path` ([`parse_path_and_fill_to_rect`]), so a
+/// given `p:bgPr` resolves through exactly one of them.
+///
+/// This is [`shape_path_grad_fill`]'s background-level counterpart
+/// exactly as [`bg_grad_fill`] is [`shape_grad_fill`]'s, with one
+/// deliberate difference: **no `path="circle"`-only narrowing**. That
+/// narrowing exists on the per-shape side because `rect`/`shape` had no
+/// device-space geometry anywhere in this engine; for a *background* the
+/// outline is always the slide's own rectangle, which is precisely the
+/// case `xenon_raster`'s own `rect_path_gradient_tile` is measured
+/// against, so all three kinds resolve here.
+///
+/// `None` when there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef`
+/// instead ([`bg_style_slot_grad_fill`]'s own tier), `p:bgPr` has some
+/// other `EG_FillProperties` choice, its `a:gsLst` has fewer than two
+/// parseable stops, or its `a:gradFill` carries no `a:path` at all
+/// ([`bg_grad_fill`]'s own kind).
+#[must_use]
+pub fn bg_path_grad_fill(tree: &RawTree) -> Option<PathGradientFill> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let grad_fill = direct_child_by_local_name(tree, bg_pr, b"gradFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(grad_fill).span)).ok()?;
+    let stops = parse_gs_lst(text)?;
+    let (path_kind, fill_to_rect) = parse_path_and_fill_to_rect(text)?;
+    Some(PathGradientFill {
+        stops,
+        path_kind,
+        fill_to_rect,
+    })
+}
+
+/// `p:cSld/p:bg/p:bgPr@shadeToTitle` on **this one part**
+/// (`CT_BackgroundProperties@shadeToTitle`, `xsd:boolean`, ECMA's own
+/// default `false` when absent): "specifies whether the background of
+/// the slide is shaded to the title".
+///
+/// **What it actually does, measured against PowerPoint's own export**
+/// (`lo_sd_tdf114848.pptx` slide5, the corpus' only occurrence): it
+/// **replaces the gradient's own `a:fillToRect` focus rectangle with the
+/// slide's resolved title placeholder box**. That slide authors
+/// `<a:fillToRect l="50000" t="50000" r="50000" b="50000"/>` — a
+/// degenerate focus *point* at the slide's own centre — yet the export's
+/// `t = 0` contour is not that point: the gradient's lightest band runs
+/// along `y ~= 149` across the full width, and the ramp reaches `t = 1`
+/// at `x = 0`, `x = 960`, `y = 0` and `y = 720`. Reading the title
+/// placeholder's inherited box off the master (`457200, 274638,
+/// 8229600 x 1143000` EMU = device `x 48..912`, `y 28.83..148.83` at this
+/// deck's 960x720 export) and using *that* as the focus rectangle
+/// reproduces the whole background to within 0.31 of one 8-bit level on
+/// average. So it is **not** a no-op for rendering, and it is not a
+/// shading *direction* either — it moves the focus.
+///
+/// Reading the attribute is this function's whole job; which level owns
+/// the background, and what the title box is, belong to
+/// [`resolve_slide_background_shade_to_title`] and to the renderer
+/// respectively — the same "parse one part, resolve the chain elsewhere"
+/// split [`bg_grad_fill`]/[`resolve_slide_background_gradient`] already
+/// keep. `false` for every absence, for a non-`p:bgPr` background
+/// (`p:bgRef` has no such attribute), and for any value other than
+/// `xsd:boolean`'s own `1`/`true`.
+#[must_use]
+pub fn bg_shade_to_title(tree: &RawTree) -> bool {
+    let Some(csld) = find_first_by_local_name(tree, tree.root_index(), b"cSld") else {
+        return false;
+    };
+    let Some(bg) = find_first_by_local_name(tree, csld, b"bg") else {
+        return false;
+    };
+    let Some(bg_pr) = find_first_by_local_name(tree, bg, b"bgPr") else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(tree.bytes(tree.node(bg_pr).span)) else {
+        return false;
+    };
+    let Some(start) = find_tag_start(text, "bgPr") else {
+        return false;
+    };
+    matches!(
+        extract_own_attr(text, start, "shadeToTitle").as_deref(),
+        Some("1" | "true")
+    )
+}
+
+/// [`bg_shade_to_title`] applied to the level that actually **owns** the
+/// slide's background — [`bg_owner_level`]'s own single-owner rule, the
+/// same gate [`resolve_slide_background_gradient`] walks the chain under.
+/// A deeper level's `shadeToTitle` must not reach a background a
+/// shallower level already owns, exactly as a deeper level's gradient
+/// must not; sharing `bg_owner_level` is what keeps the two answers from
+/// ever coming from different parts.
+#[must_use]
+pub fn resolve_slide_background_shade_to_title(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+) -> bool {
+    let levels = [Some(slide_tree), layout_tree, master_tree];
+    bg_owner_level(slide_tree, layout_tree, master_tree)
+        .and_then(|i| levels[i])
+        .is_some_and(bg_shade_to_title)
 }
 
 /// [`bg_blip_fill_tile`]'s own `a:tile`-attribute-extraction body, shared
@@ -4816,6 +4923,39 @@ fn resolve_bg_gradient_full(
     })
 }
 
+/// [`resolve_bg_gradient_full`]'s `a:path` sibling: the identical
+/// per-stop [`resolve_fill_color_ref`] + [`apply_color_transforms`]
+/// resolution and `pos` sort, applied to one level's own direct
+/// `p:bgPr/a:gradFill` when its shade geometry is `a:path`
+/// ([`bg_path_grad_fill`]) instead of `a:lin`. `None` when that level
+/// authors no such gradient, or when any stop's base color fails to
+/// resolve -- same posture as its `a:lin` sibling.
+#[must_use]
+fn resolve_bg_path_gradient_full(
+    tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedPathGradient> {
+    let grad = bg_path_grad_fill(tree)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedPathGradient {
+        stops,
+        path_kind: grad.path_kind,
+        fill_to_rect: grad.fill_to_rect,
+    })
+}
+
 /// One fully resolved slide background gradient, either shade-geometry
 /// kind -- [`resolve_slide_background_gradient`]'s return type.
 ///
@@ -4832,7 +4972,11 @@ fn resolve_bg_gradient_full(
 pub enum ResolvedBgGradient {
     /// `a:lin` -- [`ResolvedGradient`]'s kind, the pre-existing one.
     Linear(ResolvedGradient),
-    /// `a:path path="circle"` -- [`ResolvedPathGradient`]'s kind.
+    /// `a:path` of any shade geometry -- [`ResolvedPathGradient`]'s kind.
+    /// Unlike the per-shape case (see [`shape_path_grad_fill`]), a
+    /// background is not narrowed to `circle`: its outline is always the
+    /// slide's own rectangle, which `rect`/`shape` geometry is measured
+    /// against (`xenon_raster`'s own `rect_path_gradient_tile`).
     Path(ResolvedPathGradient),
 }
 
@@ -4995,6 +5139,14 @@ pub fn resolve_slide_background_gradient(
         }
         if let Some(grad) = resolve_bg_gradient_full(tree, level_map, scheme) {
             return Some(ResolvedBgGradient::Linear(grad));
+        }
+        // `resolve_bg_gradient_full`'s own `a:path` sibling, tried at the
+        // same level and before the `p:bgRef` tier below: the two read
+        // the same direct `p:bgPr/a:gradFill` and are mutually exclusive
+        // by `EG_ShadeProperties`' own choice, so the order between them
+        // is belt-and-braces rather than a precedence rule.
+        if let Some(grad) = resolve_bg_path_gradient_full(tree, level_map, scheme) {
+            return Some(ResolvedBgGradient::Path(grad));
         }
         if let Some(theme_tree) = theme_tree {
             if let Some(grad) =
@@ -12371,6 +12523,156 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The real `lo_sd_tdf114848.pptx` slide5 `p:bg`, verbatim: a direct
+    /// `p:bgPr/a:gradFill` whose shade geometry is `a:path path="shape"`.
+    /// Before this run it resolved to nothing at all -- `bg_grad_fill`
+    /// requires an `a:lin` and nothing else read a background's `a:path`
+    /// -- so the slide painted the terminal white default while
+    /// PowerPoint painted a cream-to-tan ramp over the whole canvas.
+    fn tdf114848_slide5_bg() -> &'static str {
+        concat!(
+            r#"<p:bg><p:bgPr shadeToTitle="1"><a:gradFill flip="none" rotWithShape="1">"#,
+            r#"<a:gsLst><a:gs pos="0"><a:schemeClr val="bg1"/></a:gs>"#,
+            r#"<a:gs pos="64999"><a:srgbClr val="F0EBD5"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="D1C39F"/></a:gs></a:gsLst>"#,
+            r#"<a:path path="shape"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/>"#,
+            r#"</a:path><a:tileRect/></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
+        )
+    }
+
+    #[test]
+    fn bg_path_grad_fill_reads_the_real_tdf114848_shape_path_background() {
+        let tree = parse_bytes(&sld_with_bg(tdf114848_slide5_bg()));
+        let grad = bg_path_grad_fill(&tree).expect("reads the direct a:path gradFill");
+        assert_eq!(grad.path_kind, GradientPathKind::Shape);
+        assert_eq!(
+            grad.fill_to_rect,
+            FillToRect {
+                l: 50_000,
+                t: 50_000,
+                r: 50_000,
+                b: 50_000,
+            }
+        );
+        assert_eq!(grad.stops.len(), 3);
+        assert_eq!(grad.stops[1].pos, 64_999);
+        assert_eq!(
+            bg_grad_fill(&tree),
+            None,
+            "the a:lin reader must stay blind to it -- EG_ShadeProperties \
+             is a choice, so exactly one of the two may claim a p:bgPr"
+        );
+    }
+
+    #[test]
+    fn bg_path_grad_fill_none_for_a_linear_background_or_no_background() {
+        assert_eq!(bg_path_grad_fill(&parse_bytes(&sld_with_bg(""))), None);
+        let lin = sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="00305F"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill></p:bgPr></p:bg>"#,
+        ));
+        assert_eq!(
+            bg_path_grad_fill(&parse_bytes(&lin)),
+            None,
+            "an a:lin background is bg_grad_fill's kind, not this one's"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_background_gradient_resolves_a_direct_path_shape_bgpr() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(tdf114848_slide5_bg()));
+        let Some(ResolvedBgGradient::Path(grad)) =
+            resolve_slide_background_gradient(&slide, None, None, None, &map, &scheme)
+        else {
+            panic!("a direct p:bgPr/a:gradFill with a:path must resolve, and as the Path variant");
+        };
+        assert_eq!(grad.path_kind, GradientPathKind::Shape);
+        assert_eq!(grad.stops.len(), 3);
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (255, 255, 255),
+            "pos 0 is schemeClr bg1, which this clrMap sends to lt1 = white"
+        );
+        assert_eq!(
+            (
+                grad.stops[2].color.r,
+                grad.stops[2].color.g,
+                grad.stops[2].color.b
+            ),
+            (0xD1, 0xC3, 0x9F)
+        );
+    }
+
+    #[test]
+    fn bg_shade_to_title_reads_the_attribute_and_defaults_to_false() {
+        assert!(bg_shade_to_title(&parse_bytes(&sld_with_bg(
+            tdf114848_slide5_bg()
+        ))));
+        assert!(
+            !bg_shade_to_title(&parse_bytes(&sld_with_bg(
+                r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#
+            ))),
+            "absent is ECMA's own false, never a fabricated true"
+        );
+        assert!(!bg_shade_to_title(&parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr shadeToTitle="0"><a:noFill/></p:bgPr></p:bg>"#
+        ))));
+        assert!(
+            !bg_shade_to_title(&parse_bytes(&sld_with_bg(
+                r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#
+            ))),
+            "p:bgRef carries no such attribute"
+        );
+        assert!(!bg_shade_to_title(&parse_bytes(&sld_with_bg(""))));
+    }
+
+    /// `shadeToTitle` must come from the level that *owns* the
+    /// background, under the same single-owner rule the gradient chain
+    /// itself walks: a master's own flag must not reach a background the
+    /// slide already owns.
+    #[test]
+    fn resolve_slide_background_shade_to_title_only_asks_the_owning_level() {
+        let shaded = sld_with_bg(tdf114848_slide5_bg());
+        let plain = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        let no_bg = sld_with_bg("");
+
+        assert!(resolve_slide_background_shade_to_title(
+            &parse_bytes(&shaded),
+            None,
+            None
+        ));
+        assert!(
+            resolve_slide_background_shade_to_title(
+                &parse_bytes(&no_bg),
+                Some(&parse_bytes(&shaded)),
+                None
+            ),
+            "the layout owns the background here, so its flag is the one that counts"
+        );
+        assert!(
+            !resolve_slide_background_shade_to_title(
+                &parse_bytes(&plain),
+                None,
+                Some(&parse_bytes(&shaded))
+            ),
+            "the slide owns the background, so the master's flag must not reach it"
+        );
+        assert!(!resolve_slide_background_shade_to_title(
+            &parse_bytes(&no_bg),
+            None,
+            None
+        ));
     }
 
     #[test]
