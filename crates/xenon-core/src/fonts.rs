@@ -2,24 +2,27 @@
 //! own "engine-only bundled metric-compatible set — Carlito/Caladea-class
 //! plus Noto coverage set"; `docs/decisions/font-intake-001-carlito.md`,
 //! `docs/decisions/font-intake-002-carlito-weights.md`,
-//! `docs/decisions/font-intake-003-croscore-substitutes.md`).
+//! `docs/decisions/font-intake-003-croscore-substitutes.md`,
+//! `docs/decisions/font-intake-004-liberation-sans.md`).
 //!
-//! **Four families bundled, stated plainly**: Carlito (Calibri
+//! **Five families bundled, stated plainly**: Carlito (Calibri
 //! substitute), Tinos (Times New Roman/Times substitute), Cousine
-//! (Courier New/Courier substitute), and Caladea (Cambria substitute) —
-//! FONT-REQ-1's own named Calibri pair plus three more of the same
-//! Google-commissioned "Croscore" metric-compatible set, each with all
-//! four of its own static weights (Regular/Bold/Italic/BoldItalic).
+//! (Courier New/Courier substitute), Caladea (Cambria substitute), and
+//! Liberation Sans (Arial/Helvetica substitute) — FONT-REQ-1's own named
+//! Calibri pair, three more of the same Google-commissioned "Croscore"
+//! metric-compatible set, and the Arial-metric family `font-intake-004`
+//! added once Arimo's own variable-font-only upstream made it
+//! unvendorable; each with all four of its own static weights
+//! (Regular/Bold/Italic/BoldItalic).
 //! [`FontFamily`], [`resolve_face`], and [`family_for_typeface`]
 //! (`font-intake-003`) close the *selection* half of the
 //! substitution-table gap this module doc comment has always named:
 //! given an authored `a:latin`/`a:ea`/`a:cs` typeface name,
-//! [`family_for_typeface`] resolves which of these four bundled families
-//! it substitutes to (five names — Calibri, Times New Roman, Times,
-//! Courier New, Courier, Cambria — mapped across four families; anything
-//! else, including the still-unvendored Arial/Arimo pair, falls back to
-//! Carlito, honestly documented on [`family_for_typeface`] itself, not
-//! silently).
+//! [`family_for_typeface`] resolves which of these five bundled families
+//! it substitutes to (eight names — Calibri, Times New Roman, Times,
+//! Courier New, Courier, Cambria, Arial, Helvetica — mapped across five
+//! families; anything else falls back to Carlito, honestly documented on
+//! [`family_for_typeface`] itself, not silently).
 //!
 //! **Wired into rendering, as of `font-intake-003`'s own follow-up
 //! landing**: `xenon_core::render`'s `run_font_bytes` and
@@ -110,7 +113,7 @@
 //! `include_bytes!` bakes the exact vendored bytes into the compiled
 //! artifact — the same bytes on every build, verifiable against
 //! `specs/assets.lock`'s own `bundled-font-{carlito,tinos,cousine,
-//! caladea}-*` SHA-256 pins.
+//! caladea,liberation-sans}-*` SHA-256 pins.
 
 /// Carlito Regular — SPEC-16 FONT-REQ-1's bundled Calibri substitute.
 /// Real OpenType/TrueType bytes, SIL OFL-1.1 licensed (`assets/fonts/
@@ -216,15 +219,63 @@ pub const CALADEA_ITALIC: &[u8] = include_bytes!("../assets/fonts/caladea/Calade
 pub const CALADEA_BOLD_ITALIC: &[u8] =
     include_bytes!("../assets/fonts/caladea/Caladea-BoldItalic.ttf");
 
-/// The bundled-*family* selection axis — which of the four bundled font
+/// Liberation Sans Regular — the bundled Arial/Helvetica substitute
+/// (`docs/decisions/font-intake-004-liberation-sans.md`). Real
+/// OpenType/TrueType bytes, SIL OFL-1.1 licensed (`assets/fonts/
+/// liberation-sans/OFL.txt`, vendored alongside), suitable for
+/// `xenon_layout::shape::RustybuzzShaper`/`xenon_raster::glyph` calls
+/// exactly like any other font byte slice those seams already accept.
+///
+/// **Why this family and not Arimo**, Arial's own Croscore pairing:
+/// `google/fonts`' own `ofl/arimo/` directory ships only a variable font
+/// (`Arimo[wght].ttf`), and this engine has no variable-font
+/// axis-instancing anywhere — the blocker
+/// `font-intake-003-croscore-substitutes.md` recorded, unchanged.
+/// Liberation Sans is the same Steve Matteson / Ascender Arial-metric
+/// design Arimo itself is derived from, and still ships four separate
+/// static TTFs, so it clears that blocker without needing it solved.
+///
+/// **Metric-identical to Arial, measured, not assumed**: 2048 units per
+/// em and `hhea` ascender 1854 / descender -434 / lineGap 67, the same
+/// four numbers real Arial declares; summing per-character advances over
+/// an all-ASCII-letters-and-digits pangram gives 89 693 design units for
+/// both, against Carlito's 78 428 (12.6% narrow). Both halves are pinned
+/// by this module's own tests
+/// (`the_arial_substitute_carries_arials_own_vertical_metrics`,
+/// `the_arial_substitute_is_advance_identical_to_arial_over_a_pangram`),
+/// so a careless later re-pointing of the Arial arm fails loudly.
+pub const LIBERATION_SANS_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/liberation-sans/LiberationSans-Regular.ttf");
+
+/// Liberation Sans Bold — same family/licence as
+/// [`LIBERATION_SANS_REGULAR`], vendored
+/// `docs/decisions/font-intake-004-liberation-sans.md`.
+pub const LIBERATION_SANS_BOLD: &[u8] =
+    include_bytes!("../assets/fonts/liberation-sans/LiberationSans-Bold.ttf");
+
+/// Liberation Sans Italic — same family/licence as
+/// [`LIBERATION_SANS_REGULAR`], vendored
+/// `docs/decisions/font-intake-004-liberation-sans.md`.
+pub const LIBERATION_SANS_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/liberation-sans/LiberationSans-Italic.ttf");
+
+/// Liberation Sans Bold Italic — same family/licence as
+/// [`LIBERATION_SANS_REGULAR`], vendored
+/// `docs/decisions/font-intake-004-liberation-sans.md`.
+pub const LIBERATION_SANS_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/liberation-sans/LiberationSans-BoldItalic.ttf");
+
+/// The bundled-*family* selection axis — which of the five bundled font
 /// families ([`CARLITO_REGULAR`] et al., plus the three families
-/// `docs/decisions/font-intake-003-croscore-substitutes.md` added) a
+/// `docs/decisions/font-intake-003-croscore-substitutes.md` added and the
+/// one `docs/decisions/font-intake-004-liberation-sans.md` added) a
 /// run's own authored typeface name resolves to. This is a distinct axis
 /// from [`carlito_face`]'s (and [`resolve_face`]'s own) *weight*-
 /// selection axis: picking a family answers "which of Carlito/Tinos/
-/// Cousine/Caladea", picking a weight (bold/italic) answers "which of
-/// that one family's own four static files" — orthogonal questions, both
-/// needed to fully resolve one run's own font bytes.
+/// Cousine/Caladea/Liberation Sans", picking a weight (bold/italic)
+/// answers "which of that one family's own four static files" —
+/// orthogonal questions, both needed to fully resolve one run's own font
+/// bytes.
 /// [`family_for_typeface`] is the function that actually performs
 /// family resolution from an authored name; this enum is just its (and
 /// [`resolve_face`]'s) shared vocabulary.
@@ -239,24 +290,28 @@ pub enum FontFamily {
     Cousine,
     /// Cambria substitute — see [`CALADEA_REGULAR`].
     Caladea,
+    /// Arial/Helvetica substitute — see [`LIBERATION_SANS_REGULAR`].
+    LiberationSans,
 }
 
 /// Select the real bundled face for `family` matching a run's own
 /// resolved `bold`/`italic` (`xenon_core::text::ResolvedRunStyle`,
 /// `a:rPr@b`/`@i`) — the direct generalization of [`carlito_face`]
-/// across all four bundled families (`docs/decisions/
-/// font-intake-003-croscore-substitutes.md`). Always exact, never a
-/// fallback-within-the-match: every one of the four families now has
+/// across all five bundled families (`docs/decisions/
+/// font-intake-003-croscore-substitutes.md`, `docs/decisions/
+/// font-intake-004-liberation-sans.md`). Always exact, never a
+/// fallback-within-the-match: every one of the five families now has
 /// complete four-weight coverage (Carlito since `font-intake-002`,
-/// Tinos/Cousine/Caladea since `font-intake-003`), the same "always
-/// `Some` in effect" posture [`carlito_face`]'s own doc comment already
-/// establishes for its own one family.
+/// Tinos/Cousine/Caladea since `font-intake-003`, Liberation Sans since
+/// `font-intake-004`), the same "always `Some` in effect" posture
+/// [`carlito_face`]'s own doc comment already establishes for its own one
+/// family.
 ///
 /// `FontFamily::Carlito` delegates to [`carlito_face`] itself rather
 /// than duplicating its match arms, so there remains exactly one source
 /// of truth for Carlito's own selection; [`carlito_face`]'s own existing
 /// callers and tests are unaffected by this function's existence. The
-/// other three families are a plain 2x2 match against their own four
+/// other four families are a plain 2x2 match against their own four
 /// constants, mirroring [`carlito_face`]'s own structure exactly.
 #[must_use]
 pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
@@ -280,6 +335,12 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
             (false, true) => CALADEA_ITALIC,
             (true, true) => CALADEA_BOLD_ITALIC,
         },
+        FontFamily::LiberationSans => match (bold, italic) {
+            (false, false) => LIBERATION_SANS_REGULAR,
+            (true, false) => LIBERATION_SANS_BOLD,
+            (false, true) => LIBERATION_SANS_ITALIC,
+            (true, true) => LIBERATION_SANS_BOLD_ITALIC,
+        },
     }
 }
 
@@ -291,40 +352,63 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// case-insensitively (ASCII case-insensitivity suffices — every name in
 /// the match list below is itself plain ASCII) against exactly:
 ///
-/// | Typeface name       | Resolves to              |
-/// |----------------------|---------------------------|
-/// | `Calibri`            | [`FontFamily::Carlito`]  |
-/// | `Times New Roman`    | [`FontFamily::Tinos`]    |
-/// | `Times`              | [`FontFamily::Tinos`]    |
-/// | `Courier New`        | [`FontFamily::Cousine`]  |
-/// | `Courier`            | [`FontFamily::Cousine`]  |
-/// | `Cambria`            | [`FontFamily::Caladea`]  |
+/// | Typeface name       | Resolves to                       |
+/// |----------------------|------------------------------------|
+/// | `Calibri`            | [`FontFamily::Carlito`]           |
+/// | `Times New Roman`    | [`FontFamily::Tinos`]             |
+/// | `Times`              | [`FontFamily::Tinos`]             |
+/// | `Courier New`        | [`FontFamily::Cousine`]           |
+/// | `Courier`            | [`FontFamily::Cousine`]           |
+/// | `Cambria`            | [`FontFamily::Caladea`]           |
+/// | `Arial`              | [`FontFamily::LiberationSans`]    |
+/// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
 ///
-/// Anything else — empty, whitespace-only, `"Arial"`, `"Calibri Light"`,
-/// any other unrecognized name — falls back to [`FontFamily::Carlito`],
-/// this engine's existing default family. This function never panics
-/// and never returns an error: REL-REQ-5's "never fabricate, never
-/// crash on adversarial input" posture applied directly to typeface
-/// lookup.
+/// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
+/// unrecognized name — falls back to [`FontFamily::Carlito`], this
+/// engine's existing default family. This function never panics and
+/// never returns an error: REL-REQ-5's "never fabricate, never crash on
+/// adversarial input" posture applied directly to typeface lookup.
 ///
-/// **`"Arial"` is a deliberate, named fallback, not a gap waiting to be
-/// filled in casually.** Arimo, Arial's own Croscore substitute, ships
-/// upstream only as a variable font (`Arimo[wght].ttf`), with no static
-/// per-weight file to vendor, and this engine's font pipeline has no
-/// variable-font axis-instancing support at all — see
-/// `font-intake-003-croscore-substitutes.md`'s own "Not adopted this
-/// round" section for the full account of that specific blocker. Do not
-/// add an `"Arial" => FontFamily::Arimo`-shaped arm here without first
-/// landing that separate, dedicated variable-font-instancing work.
+/// **`"Arial"` was a deliberate, named *fallback* until
+/// `font-intake-004`, and is now a real mapping.** The blocker that kept
+/// it a fallback was specific and remains true: Arimo, Arial's own
+/// Croscore substitute, ships upstream only as a variable font
+/// (`Arimo[wght].ttf`), with no static per-weight file to vendor, and
+/// this engine has no variable-font axis-instancing support at all.
+/// `font-intake-004` does not solve that — it routes around it, by
+/// bundling Liberation Sans, the same Arial-metric Matteson/Ascender
+/// design Arimo itself derives from, which still publishes four static
+/// TTFs. The variable-font gap is still open; an `Arimo` arm still must
+/// not be added before it is closed.
+///
+/// **`"Helvetica"` maps there too, by this function's own existing
+/// convention rather than as a new kind of guess.** The two arms above
+/// it already pair a Microsoft name with the older name whose metrics it
+/// was built to match — `Times New Roman`/`Times` to one family,
+/// `Courier New`/`Courier` to another — and Arial/Helvetica is exactly
+/// that same relationship: Arial was designed to Helvetica's own advance
+/// widths, which is why PDF's core-14 and PostScript interpreters have
+/// always substituted the two for each other. Mapping only `Arial` and
+/// leaving `Helvetica` on Carlito would make this function inconsistent
+/// with itself. **Worth stating plainly: this arm moves no pixel of the
+/// current corpus** — a scan of every one of the 3 383 ground-truth
+/// measurement points' own slide parts finds `Helvetica` authored zero
+/// times (`Arial`, by contrast, 99 times) — so it is a consistency
+/// choice backed by the table's own precedent, not a measured
+/// improvement, and it is reported as such.
 ///
 /// **This is a flat, exact-name match only** — not fuzzy, not a prefix
 /// match, not a CSS-font-stack-aware fallback chain (`"Arial, Helvetica,
 /// sans-serif"` is not parsed as a list; the whole string either exactly
-/// matches one of the six names above, post-trim and case-fold, or it
-/// falls back whole). A real, honestly-scoped narrower-than-ideal
-/// behavior, the same posture every other narrow-first-slice function in
-/// this codebase already documents about itself; widen it deliberately,
-/// in its own decision doc, not incidentally.
+/// matches one of the eight names above, post-trim and case-fold, or it
+/// falls back whole). `"Helvetica Neue"` and `"Arial Narrow"` therefore
+/// do **not** reach the Liberation Sans arm, and deliberately so: both
+/// are separate designs with their own advance widths, so routing them
+/// to an Arial-metric face would be a different and unmeasured claim.
+/// A real, honestly-scoped narrower-than-ideal behavior, the same
+/// posture every other narrow-first-slice function in this codebase
+/// already documents about itself; widen it deliberately, in its own
+/// decision doc, not incidentally.
 #[must_use]
 pub fn family_for_typeface(typeface: &str) -> FontFamily {
     let trimmed = typeface.trim_ascii();
@@ -339,7 +423,16 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
         FontFamily::Caladea
+    } else if trimmed.eq_ignore_ascii_case("Arial") || trimmed.eq_ignore_ascii_case("Helvetica") {
+        FontFamily::LiberationSans
     } else {
+        // Unknown families stay on Carlito, deliberately and for now:
+        // `font-intake-004` changes the Arial/Helvetica arms only, and
+        // whether this default should itself become Liberation Sans is a
+        // separate question with its own measurement (the generic default
+        // also catches serif and display families, where an Arial-metric
+        // face would be worse than Tinos). Do not fold that change in
+        // here without its own corpus A/B.
         FontFamily::Carlito
     }
 }
@@ -1145,16 +1238,26 @@ pub struct FontResolution {
     pub step: FontResolutionStep,
 }
 
-/// The four bundled Croscore families' engine-bundled candidates, in a
-/// fixed canonical order (Carlito, Tinos, Cousine, Caladea; each family's
-/// own four weights in Regular/Bold/Italic/BoldItalic order) — the
-/// LR-REQ-24 "engine fonts" precedence tier's fixed contents.
+/// The five bundled families' engine-bundled candidates, in a fixed
+/// canonical order (Carlito, Tinos, Cousine, Caladea, Liberation Sans;
+/// each family's own four weights in Regular/Bold/Italic/BoldItalic
+/// order) — the LR-REQ-24 "engine fonts" precedence tier's fixed
+/// contents.
+///
+/// Liberation Sans is **appended**, not inserted: the four Croscore
+/// families keep the exact face indices they had before
+/// `font-intake-004`, so nothing that already resolved to a given index
+/// resolves differently now. The family-name strings are the faces' own
+/// real `name`-table family names (`"Liberation Sans"`, with its space),
+/// because [`FontSet::resolve`]'s step 1 matches a *requested* family
+/// name against them directly.
 fn engine_bundled_candidates() -> Vec<FontCandidate> {
-    const FAMILIES: [(&str, FontFamily); 4] = [
+    const FAMILIES: [(&str, FontFamily); 5] = [
         ("Carlito", FontFamily::Carlito),
         ("Tinos", FontFamily::Tinos),
         ("Cousine", FontFamily::Cousine),
         ("Caladea", FontFamily::Caladea),
+        ("Liberation Sans", FontFamily::LiberationSans),
     ];
     const WEIGHTS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
     let mut out = Vec::with_capacity(FAMILIES.len() * WEIGHTS.len());
@@ -1332,6 +1435,7 @@ impl FontSet {
             FontFamily::Tinos => "Tinos",
             FontFamily::Cousine => "Cousine",
             FontFamily::Caladea => "Caladea",
+            FontFamily::LiberationSans => "Liberation Sans",
         };
         if let Some(index) = self.faces.iter().position(|f| {
             f.family.eq_ignore_ascii_case(mapped_family) && f.bold == bold && f.italic == italic
@@ -1375,12 +1479,23 @@ impl FontSet {
 /// or an iteration order derived from a map.
 ///
 /// Carlito first (the engine's own default substitute), then the other
-/// three in the order `font-intake-003` vendored them.
-const FALLBACK_FAMILIES: [FontFamily; 4] = [
+/// three in the order `font-intake-003` vendored them, then Liberation
+/// Sans last in the order `font-intake-004` vendored it.
+///
+/// **Appended, not inserted, on purpose.** This is the *coverage*
+/// fallback — which face to try when a run's own preferred one shapes
+/// its text entirely to `.notdef` — not the typeface-name substitution
+/// table, and the two must not be conflated. Putting Liberation Sans
+/// anywhere but last would re-decide existing fallbacks that are already
+/// measured and tested (the Hebrew fixture's own Carlito→Tinos hop
+/// below); putting it last adds a fifth family's coverage without
+/// changing a single resolution that already had an answer.
+const FALLBACK_FAMILIES: [FontFamily; 5] = [
     FontFamily::Carlito,
     FontFamily::Tinos,
     FontFamily::Cousine,
     FontFamily::Caladea,
+    FontFamily::LiberationSans,
 ];
 
 /// Whether `font_bytes` can render **every** character of `text` — that
@@ -1665,6 +1780,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_face_selects_the_matching_liberation_sans_weight_for_every_bold_italic_combination()
+    {
+        assert_eq!(
+            resolve_face(FontFamily::LiberationSans, false, false),
+            LIBERATION_SANS_REGULAR
+        );
+        assert_eq!(
+            resolve_face(FontFamily::LiberationSans, true, false),
+            LIBERATION_SANS_BOLD
+        );
+        assert_eq!(
+            resolve_face(FontFamily::LiberationSans, false, true),
+            LIBERATION_SANS_ITALIC
+        );
+        assert_eq!(
+            resolve_face(FontFamily::LiberationSans, true, true),
+            LIBERATION_SANS_BOLD_ITALIC
+        );
+    }
+
     /// Proves the delegation itself, not just a coincidental match: calls
     /// both functions side by side for all four bold/italic combinations
     /// and checks the returned slices are byte-identical, so a future
@@ -1685,13 +1821,15 @@ mod tests {
     // -- family_for_typeface --
 
     #[test]
-    fn family_for_typeface_matches_all_six_mapped_aliases_exactly() {
+    fn family_for_typeface_matches_all_eight_mapped_aliases_exactly() {
         assert_eq!(family_for_typeface("Calibri"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Times New Roman"), FontFamily::Tinos);
         assert_eq!(family_for_typeface("Times"), FontFamily::Tinos);
         assert_eq!(family_for_typeface("Courier New"), FontFamily::Cousine);
         assert_eq!(family_for_typeface("Courier"), FontFamily::Cousine);
         assert_eq!(family_for_typeface("Cambria"), FontFamily::Caladea);
+        assert_eq!(family_for_typeface("Arial"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("Helvetica"), FontFamily::LiberationSans);
     }
 
     #[test]
@@ -1711,15 +1849,53 @@ mod tests {
         assert_eq!(family_for_typeface("Papyrus"), FontFamily::Carlito);
     }
 
-    /// Pinned deliberately, not just folded into the general unrecognized-
-    /// name case above: "Arial" is the one name most likely to silently
-    /// break this fallback if Arimo is ever vendored carelessly later
-    /// without updating this function's own doc comment and match (see
-    /// that doc comment for the real, named reason Arimo isn't bundled
-    /// yet).
+    /// `font-intake-004`: Arial is no longer the generic fallback's most
+    /// prominent casualty — it has its own arm, to its own metric-
+    /// identical family. Pinned on its own rather than folded into the
+    /// table test above, because it is the one mapping whose *absence*
+    /// was itself previously pinned by a test of the opposite sense.
     #[test]
-    fn family_for_typeface_arial_falls_back_to_carlito_not_a_dedicated_substitute() {
-        assert_eq!(family_for_typeface("Arial"), FontFamily::Carlito);
+    fn family_for_typeface_maps_arial_to_its_own_metric_identical_substitute() {
+        assert_eq!(family_for_typeface("Arial"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("ARIAL"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("  arial "), FontFamily::LiberationSans);
+    }
+
+    /// Helvetica rides the same arm, by the same Microsoft-name/older-
+    /// name-it-matches convention `Times New Roman`/`Times` and
+    /// `Courier New`/`Courier` already follow. No corpus slide authors
+    /// it, so this is pinned for the convention's sake, not for a
+    /// measured gain -- see `family_for_typeface`'s own doc comment.
+    #[test]
+    fn family_for_typeface_maps_helvetica_alongside_arial() {
+        assert_eq!(family_for_typeface("Helvetica"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
+    }
+
+    /// The exact-name boundary, pinned as a boundary: the two commonest
+    /// names that merely *start* with a mapped one must keep falling back
+    /// to Carlito rather than silently acquiring Arial's metrics. Both are
+    /// separate designs with their own advance widths.
+    #[test]
+    fn family_for_typeface_does_not_prefix_match_arial_narrow_or_helvetica_neue() {
+        assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::Carlito);
+        assert_eq!(family_for_typeface("Helvetica Neue"), FontFamily::Carlito);
+    }
+
+    /// The default fallback is still Carlito, and `font-intake-004`
+    /// deliberately did not change that -- whether unknown families
+    /// should fall back to Liberation Sans instead is a separate question
+    /// with its own corpus measurement. Pinned so that change cannot
+    /// happen incidentally.
+    #[test]
+    fn family_for_typeface_default_fallback_is_still_carlito_after_the_arial_arm_landed() {
+        for name in ["Papyrus", "Lucida Sans Unicode", "Verdana", "Tahoma"] {
+            assert_eq!(
+                family_for_typeface(name),
+                FontFamily::Carlito,
+                "{name} must still reach the generic Carlito default"
+            );
+        }
     }
 
     #[test]
@@ -1730,6 +1906,97 @@ mod tests {
     #[test]
     fn family_for_typeface_falls_back_to_carlito_for_a_whitespace_only_string() {
         assert_eq!(family_for_typeface("   "), FontFamily::Carlito);
+    }
+
+    // -- the Arial substitution, stated as the metric property it buys --
+
+    /// `(unitsPerEm, hhea.ascender, hhea.descender, hhea.lineGap)` straight
+    /// out of a face's own real tables. The four numbers PowerPoint's own
+    /// line layout is driven by, so "metric-compatible" is checkable here
+    /// rather than merely asserted in a doc comment.
+    fn vertical_metrics(bytes: &'static [u8]) -> (u16, i16, i16, i16) {
+        use skrifa::raw::TableProvider;
+        let font = skrifa::FontRef::new(bytes).expect("bundled face must parse");
+        let head = font.head().expect("head");
+        let hhea = font.hhea().expect("hhea");
+        (
+            head.units_per_em(),
+            hhea.ascender().to_i16(),
+            hhea.descender().to_i16(),
+            hhea.line_gap().to_i16(),
+        )
+    }
+
+    /// Sum of the horizontal advances `bytes` gives `text`, in font design
+    /// units — the one number a too-narrow substitute gets wrong, and the
+    /// reason Arial-in-Carlito is visible at a glance.
+    fn advance_sum(bytes: &'static [u8], text: &str) -> u32 {
+        use skrifa::MetadataProvider;
+        let font = skrifa::FontRef::new(bytes).expect("bundled face must parse");
+        let charmap = font.charmap();
+        let metrics = font.glyph_metrics(
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+        );
+        let mut total = 0.0f64;
+        for ch in text.chars() {
+            let gid = charmap
+                .map(ch)
+                .expect("every char of this pangram must map");
+            total += f64::from(metrics.advance_width(gid).expect("advance"));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            total.round() as u32
+        }
+    }
+
+    /// Arial's own vertical metrics, read off `C:\Windows\Fonts\arial.ttf`
+    /// (Monotype Arial, the exact file PowerPoint rendered the ground-truth
+    /// corpus with on this machine) with a hand-rolled sfnt walk: 2048
+    /// units per em, `hhea` ascender 1854, descender -434, lineGap 67.
+    /// Carlito's own are 2048/1950/-550/0 — a different line box entirely,
+    /// which is why an Arial-authored run laid out in Carlito mis-places
+    /// every baseline as well as mis-measuring every advance.
+    const ARIAL_VERTICAL_METRICS: (u16, i16, i16, i16) = (2048, 1854, -434, 67);
+
+    /// The face an Arial-authored run resolves to must carry Arial's own
+    /// line box, not merely *a* sans-serif one.
+    #[test]
+    fn the_arial_substitute_carries_arials_own_vertical_metrics() {
+        let face = resolve_face(family_for_typeface("Arial"), false, false);
+        assert_eq!(
+            vertical_metrics(face),
+            ARIAL_VERTICAL_METRICS,
+            "(unitsPerEm, ascender, descender, lineGap) must match Arial's own"
+        );
+    }
+
+    /// The advance-width half of the same property, and the one that shows
+    /// up as visible error: summing per-character advances over a pangram
+    /// covering every ASCII letter, both cases, and the digits.
+    ///
+    /// `89_693` design units is not a round number pulled from the air —
+    /// it is what `C:\Windows\Fonts\arial.ttf` itself sums to over this
+    /// exact string, measured directly from its `cmap`/`hmtx` tables.
+    /// Carlito sums to 78_428 over the same string: **12.6% narrow**, the
+    /// error this substitution exists to remove.
+    #[test]
+    fn the_arial_substitute_is_advance_identical_to_arial_over_a_pangram() {
+        const PANGRAM: &str =
+            "The quick brown fox jumps over the lazy dog, 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let face = resolve_face(family_for_typeface("Arial"), false, false);
+        assert_eq!(
+            advance_sum(face, PANGRAM),
+            89_693,
+            "the Arial substitute must be advance-identical to real Arial"
+        );
+        assert_eq!(
+            advance_sum(CARLITO_REGULAR, PANGRAM),
+            78_428,
+            "premise: Carlito really is narrower -- if this ever changes, \
+             the test above stops proving anything"
+        );
     }
 
     // -- known_symbol_font_bullet_glyph_substitute: the one confirmed,
@@ -1974,6 +2241,92 @@ mod tests {
         }
     }
 
+    // -- vendored byte sanity: the four new Liberation Sans files --
+
+    /// `(bytes, exact vendored length, sha256 pin)` for each of the four
+    /// weights `font-intake-004` added, carrying the SHA-256 pin as well
+    /// as the length — the stricter of the two patterns already in this
+    /// module (`every_other_weight_is_real_nonempty_truetype_data_matching_its_own_pin`),
+    /// chosen deliberately for a family vendored from a local file rather
+    /// than fetched from a URL: the pin is the only thing that makes
+    /// "these exact bytes" reproducible for anyone else.
+    fn liberation_sans_weights() -> [(&'static [u8], usize, &'static str); 4] {
+        [
+            (
+                LIBERATION_SANS_REGULAR,
+                410_712,
+                "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8",
+            ),
+            (
+                LIBERATION_SANS_BOLD,
+                414_456,
+                "788abee4c806d660e8aee46689dd8540cd4bb98da03dcc9d171ce3efd99a9173",
+            ),
+            (
+                LIBERATION_SANS_ITALIC,
+                415_816,
+                "e5bae5c4cde31f22142753855f4f8fb86da6ff39955ed3c0a11248b0d16948b0",
+            ),
+            (
+                LIBERATION_SANS_BOLD_ITALIC,
+                408_996,
+                "698da70fc191cc5f33ad4d6d3fe830fe4624b898ea2e3169955928b7c491f1ee",
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_liberation_sans_weight_is_real_truetype_data_matching_its_own_pin() {
+        use sha2::{Digest, Sha256};
+        for (bytes, expected_len, expected_sha256) in liberation_sans_weights() {
+            assert!(!bytes.is_empty(), "vendored font bytes must not be empty");
+            assert_eq!(bytes.len(), expected_len, "exact vendored byte count");
+            assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "TrueType sfnt tag");
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let digest = hasher.finalize();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected_sha256, "specs/assets.lock pin");
+        }
+    }
+
+    /// Four genuinely different files, not one copied four times — the
+    /// same failure mode `all_four_weights_are_pairwise_distinct_byte_sequences`
+    /// guards for Carlito, and a live risk here because all four were
+    /// copied from one directory by a loop over style names.
+    #[test]
+    fn all_four_liberation_sans_weights_are_pairwise_distinct_byte_sequences() {
+        let all = [
+            LIBERATION_SANS_REGULAR,
+            LIBERATION_SANS_BOLD,
+            LIBERATION_SANS_ITALIC,
+            LIBERATION_SANS_BOLD_ITALIC,
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(
+                    all[i], all[j],
+                    "weights {i} and {j} must not be byte-identical"
+                );
+            }
+        }
+    }
+
+    /// All four weights carry Arial's own line box, not just Regular —
+    /// a bold run must not silently change the line height of the
+    /// paragraph it sits in.
+    #[test]
+    fn every_liberation_sans_weight_carries_arials_own_vertical_metrics() {
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let face = resolve_face(FontFamily::LiberationSans, bold, italic);
+            assert_eq!(
+                vertical_metrics(face),
+                ARIAL_VERTICAL_METRICS,
+                "bold={bold} italic={italic}"
+            );
+        }
+    }
+
     // ============ FontSet construction (LR-REQ-24..30) ============
 
     // -- classify_fs_type / LR-REQ-25 / LR-REQ-30 --
@@ -2064,16 +2417,20 @@ mod tests {
     #[test]
     fn read_fs_type_from_font_bytes_reads_the_real_installable_value_from_every_bundled_regular_face(
     ) {
-        // Every bundled Croscore face is a real, open-license,
-        // installable font -- its own genuine, unmodified `OS/2.fsType`
-        // must read back as 0 (no restriction bits set), independently
-        // confirming the bundled assets themselves carry no embedding
-        // restriction, not just asserting it.
+        // Every bundled face is a real, open-license, installable font --
+        // its own genuine, unmodified `OS/2.fsType` must read back as 0
+        // (no restriction bits set), independently confirming the bundled
+        // assets themselves carry no embedding restriction, not just
+        // asserting it. Worth noting for the newest of them: real
+        // Monotype Arial's own fsType is 0x0008 (editable-embedding),
+        // which is exactly the kind of restriction an engine-bundled set
+        // must not inherit -- Liberation Sans carries 0.
         for bytes in [
             CARLITO_REGULAR,
             TINOS_REGULAR,
             COUSINE_REGULAR,
             CALADEA_REGULAR,
+            LIBERATION_SANS_REGULAR,
         ] {
             assert_eq!(read_fs_type_from_font_bytes(bytes), Some(0));
         }
@@ -2183,13 +2540,13 @@ mod tests {
         let set = FontSet::build(&[candidate], false, &[]);
         assert!(set.diagnostics.is_empty());
         // Structural/order check: still first in precedence order
-        // (embedded before the 16 bundled faces), matching the plain
+        // (embedded before the 20 bundled faces), matching the plain
         // fake-candidate precedence test above -- the real-bytes
         // constructor does not change precedence semantics.
         assert_eq!(set.faces[0].family, "RealInstallableEmbedded");
         assert!(!set.faces[0].bitmap_only);
         assert!(!set.faces[0].no_subsetting);
-        assert_eq!(set.faces.len(), 1 + 16);
+        assert_eq!(set.faces.len(), 1 + 20);
     }
 
     // -- FontSet::build: precedence order (LR-REQ-24) --
@@ -2214,17 +2571,24 @@ mod tests {
         let set = FontSet::build(&embedded, true, &host);
 
         // Structural/order check, not just membership: the embedded
-        // face must be first, the 16 bundled faces occupy the middle in
+        // face must be first, the 20 bundled faces occupy the middle in
         // their own fixed family/weight order, and the host face is
         // last.
-        assert_eq!(set.faces.len(), 1 + 16 + 1);
+        assert_eq!(set.faces.len(), 1 + 20 + 1);
         assert_eq!(set.faces[0].family, "MyEmbedded");
         assert_eq!(set.faces[0].source, FontSource::Embedded);
         assert_eq!(set.faces[1].family, "Carlito");
         assert!(!set.faces[1].bold && !set.faces[1].italic);
         assert_eq!(set.faces[1].source, FontSource::EngineBundled);
+        // Caladea BoldItalic keeps index 16 even though `font-intake-004`
+        // added a fifth family -- it was appended, not inserted, so no
+        // pre-existing face index moved.
         assert_eq!(set.faces[16].family, "Caladea");
         assert!(set.faces[16].bold && set.faces[16].italic);
+        assert_eq!(set.faces[17].family, "Liberation Sans");
+        assert!(!set.faces[17].bold && !set.faces[17].italic);
+        assert_eq!(set.faces[20].family, "Liberation Sans");
+        assert!(set.faces[20].bold && set.faces[20].italic);
         assert_eq!(set.faces.last().unwrap().family, "MyHostFont");
         assert_eq!(set.faces.last().unwrap().source, FontSource::Host);
     }
@@ -2233,7 +2597,7 @@ mod tests {
     fn font_set_build_excludes_host_candidates_when_not_allowed() {
         let host = [fake_candidate("MyHostFont", FontSource::Host, None)];
         let set = FontSet::build(&[], false, &host);
-        assert_eq!(set.faces.len(), 16, "host font must not appear at all");
+        assert_eq!(set.faces.len(), 20, "host font must not appear at all");
         assert!(!set.faces.iter().any(|f| f.family == "MyHostFont"));
     }
 
@@ -2245,7 +2609,7 @@ mod tests {
             Some(FS_TYPE_RESTRICTED),
         )];
         let set = FontSet::build(&embedded, false, &[]);
-        assert_eq!(set.faces.len(), 16, "restricted face excluded from faces");
+        assert_eq!(set.faces.len(), 20, "restricted face excluded from faces");
         assert!(!set.faces.iter().any(|f| f.family == "RestrictedFace"));
         assert_eq!(set.diagnostics.len(), 1);
         assert_eq!(set.diagnostics[0].family, "RestrictedFace");
@@ -2447,6 +2811,7 @@ mod tests {
                 ("Tinos", TINOS_REGULAR),
                 ("Cousine", COUSINE_REGULAR),
                 ("Caladea", CALADEA_REGULAR),
+                ("Liberation Sans", LIBERATION_SANS_REGULAR),
             ] {
                 if face == bytes {
                     return name;
