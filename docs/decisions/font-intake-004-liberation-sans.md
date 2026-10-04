@@ -68,11 +68,13 @@ Arial/Helvetica is exactly that relationship (Arial was designed to
 Helvetica's advance widths, which is why PDF's core-14 and every
 PostScript interpreter substitute the two for each other). Mapping only
 `Arial` would leave the function inconsistent with itself. **Stated
-plainly: this arm moves no pixel of the current corpus.** A scan of all
-3,383 measurement points' own slide parts finds `Helvetica` authored zero
-times, against `Arial`'s 99. It is a consistency choice backed by the
-table's own precedent, not a measured improvement, and is reported as
-such.
+plainly: this arm moves no pixel of the current corpus, measured.**
+`Helvetica` is named somewhere on the layout/master/theme chain of 6 of
+the 3,383 measurement points (and in none of their own slide parts,
+against `Arial`'s 99), and **none of those 6 renders changed** in the
+full-corpus A/B below — no run on them actually resolves through that
+name. So the arm is a consistency choice backed by the table's own
+precedent, not a measured improvement, and is reported as such.
 
 ## Not adopted this round, still deferred
 
@@ -206,15 +208,68 @@ metric is `blur_abs` = mean |gaussian_blur(ours, σ=2.0) −
 gaussian_blur(PowerPoint, σ=2.0)| over the full 3,383-point ground-truth
 corpus, A/B'd against this branch's own immediately preceding render.
 
-**NOT YET MEASURED AT THE TIME OF THIS COMMIT.** The assets, the mapping
-and the tests landed first, deliberately: they are verifiable on their own
-terms (licence, pins, metric identity against real Arial's own tables) and
-committing them separately keeps the fidelity measurement honest — the A/B
-is run against the binary built from this exact commit, and its result is
-recorded here in the follow-up commit on this same branch whatever it says.
-The expected direction is an improvement, on the strength of the
-measurements in §4 above; an expectation is not a result, and nothing in
-this section claims one until the numbers are in it.
+**Measured**, on the binary built from the commit that added this file.
+Full corpus, 3,383 of 3,383 points rendered and scored, binary
+health-probed before and after the run:
+
+| | blur sum | mean |
+|---|---|---|
+| before (`all_just`) | 2690.777 | 0.7954 |
+| after  (`all_libsans`) | **2536.986** | **0.7499** |
+| delta | **−153.791** | −0.0455 |
+
+**−153.791 blur, −5.72% of all remaining corpus error, from one font.**
+217 of the 3,383 renders changed; the other 3,166 are byte-identical, so
+they contribute exactly zero to that delta and the changed-set delta *is*
+the corpus delta. Within the changed set the error fell 1066.453 →
+912.662, **−14.42%**. 209 of the 217 improved, 8 moved the wrong way.
+
+The attribution is clean: **all 217 changed renders are slides that can
+reach `Arial`** through their own slide part or their layout/master/theme
+chain — zero changed renders fall outside that set. Of the 560 points that
+can reach Arial, the 99 that name it in the slide part itself account for
+−13.159 of the gain; the remaining −140.632 is on slides that inherit it
+from a theme font scheme, which is where this corpus's big Arial decks
+actually declare it.
+
+Largest single gains: `poi_alterman_security_s19` 19.182 → 12.081
+(−7.101), `_s18` 19.904 → 13.127 (−6.777), `_s16` 18.663 → 12.291
+(−6.372), `poi_aptia_s3` 7.585 → 2.107 (−5.478), `poi_aptia_s8` 10.127 →
+4.662 (−5.465).
+
+**Four regressions above 0.5, and all four are the same effect, named
+rather than written off**: `poi_alterman_security_s12` (+7.149),
+`poi_alterman_security` slide 1 (+6.136), `poi_2411-Performance_Up_s35`
+(+2.805), `poi_aptia` slide 1 (+1.200). None is a wrong glyph or a wrong
+size — in each, a line that PowerPoint fits now wraps one word early
+*because the advances are finally Arial-wide instead of Carlito-narrow*.
+Measured on `poi_alterman_security` slide 12: its 40pt bold-italic title
+line is **844.5 px** of text in an **844.8 px** box, so it fits real Arial
+by 0.3 px and we land on the wrong side of that edge. Measured on
+`poi_2411-Performance_Up_s35` by per-line ink extents against PowerPoint's
+own export: the title matches at **402 px vs 402 px** and two body lines
+at **750 vs 750** and **352 vs 353** — the glyph widths are right to
+within a pixel — while one body line reads 737 against PowerPoint's 731
+and is the one that wraps. So these four slides are evidence of a
+remaining sub-pixel line-breaking discrepancy (plausibly pair kerning this
+engine does not apply where PowerPoint does; the legacy `kern` table is
+not the source — none of the measured strings has a pair in it — so GPOS
+is the place to look), **not** evidence against the substitution. They are
+worth their own ticket and are not fixed here.
+
+The other four wrong-direction movements are negligible:
+`poi_alterman_security_s23` +0.109,
+`poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1_s10` +0.080,
+`lo_sd_tdf106638` +0.004, `poi_aascu.org_hbcu_leadershipsummit_cooper__s14`
++0.001.
+
+The corpus's worst slide,
+`poi_aascu.org_workarea_downloadasset.aspx_id_5864_s34`, is **byte-identical
+before and after** (same SHA-256) and did not move: 23.957 blur / 0.6512
+SSIM, still behind LibreOffice's 18.077 / 0.6778. It inherits Lucida Sans
+Unicode, which reaches the generic fallback this round deliberately did not
+touch — see "Not adopted this round" above. Nothing here improves it, and
+this doc does not claim otherwise.
 
 ## Consequences retired / still open
 

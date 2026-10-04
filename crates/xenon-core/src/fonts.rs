@@ -391,11 +391,13 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// always substituted the two for each other. Mapping only `Arial` and
 /// leaving `Helvetica` on Carlito would make this function inconsistent
 /// with itself. **Worth stating plainly: this arm moves no pixel of the
-/// current corpus** — a scan of every one of the 3 383 ground-truth
-/// measurement points' own slide parts finds `Helvetica` authored zero
-/// times (`Arial`, by contrast, 99 times) — so it is a consistency
-/// choice backed by the table's own precedent, not a measured
-/// improvement, and it is reported as such.
+/// current corpus, measured.** `Helvetica` is named somewhere on the
+/// layout/master/theme chain of 6 of the 3 383 ground-truth measurement
+/// points, in none of their own slide parts (`Arial`, by contrast, is in
+/// 99 slide parts and reachable on 560 points), and none of those 6
+/// renders changed in `font-intake-004`'s own full-corpus A/B. So it is
+/// a consistency choice backed by the table's own precedent, not a
+/// measured improvement, and it is reported as such.
 ///
 /// **This is a flat, exact-name match only** — not fuzzy, not a prefix
 /// match, not a CSS-font-stack-aware fallback chain (`"Arial, Helvetica,

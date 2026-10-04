@@ -4,6 +4,52 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Liberation Sans vendored as the Arial/Helvetica substitute** (branch
+  `fidelity/font-arial`, `docs/decisions/font-intake-004-liberation-sans.md`):
+  Arial was the largest single block of this engine's remaining corpus
+  error and rendered in Carlito, 12.6% too narrow with a different line
+  box. Four static weights of Liberation Sans 2.1.5 (OFL-1.1, fsType 0)
+  vendored at `crates/xenon-core/assets/fonts/liberation-sans/` with a
+  constructed `OFL.txt` (header from the files' own name-table nameID
+  0/13/14 records, body byte-identical to the Tinos copy -- the same route
+  `font-intake-003` took for Tinos), four new `specs/assets.lock` records
+  with SHA-256 pins.
+
+  `xenon_core::fonts` grows `FontFamily::LiberationSans`, four
+  `include_bytes!` constants, a `resolve_face` arm, and two
+  `family_for_typeface` arms (`Arial`, `Helvetica` -- the latter by the
+  table's own `Times New Roman`/`Times` and `Courier New`/`Courier`
+  precedent). Appended, never inserted, in `engine_bundled_candidates`
+  (16 -> 20 faces) and `FALLBACK_FAMILIES`, so no pre-existing face index
+  or coverage fallback moves.
+
+  **Metric identity with real Arial is measured, not assumed**: 2048 upem
+  and hhea 1854/-434/67 in both, identical 89,693-unit advance sum over an
+  82-char pangram (Carlito 78,428). Pinned by
+  `the_arial_substitute_carries_arials_own_vertical_metrics` and
+  `the_arial_substitute_is_advance_identical_to_arial_over_a_pangram`,
+  both written first and observed failing with Carlito's numbers.
+
+  **Full-corpus A/B, 3,383/3,383 points**: blur sum 2690.777 -> 2536.986,
+  **-153.791 (-5.72%)**. 217 renders changed, 3,166 byte-identical; 209
+  improved, 8 worsened. Every changed render is a slide that can reach
+  Arial -- zero unexplained. Four regressions >0.5
+  (`poi_alterman_security_s12` +7.149, `poi_alterman_security` +6.136,
+  `poi_2411-Performance_Up_s35` +2.805, `poi_aptia` +1.200) are all one
+  effect: a line PowerPoint fits now wraps a word early because the
+  advances are finally Arial-wide. Per-line ink extents on
+  `poi_2411-Performance_Up_s35` match PowerPoint to 0-1 px (402 vs 402,
+  750 vs 750, 352 vs 353), so the glyphs are right and the residue is a
+  sub-pixel line-break discrepancy -- **its own open ticket, GPOS kerning
+  the place to look** (the legacy `kern` table is not the source: none of
+  the measured strings has a pair in it).
+
+  **Deliberately not done**: the generic unrecognized-name fallback is
+  still Carlito. The corpus's worst slide
+  (`poi_aascu...id_5864_s34`, 23.957 blur / 0.6512 SSIM vs LibreOffice's
+  18.077 / 0.6778) inherits Lucida Sans Unicode and is **byte-identical**
+  across this change -- it needs that separate, separately-measured
+  fallback question, not this one.
 - **Chart-own picture background fill** (branch
   `fixdrive/worst04-chartpicturebg`, isolated worktree off
   `fidelity-drive/integration` @ `3c37e4c`): closes the exact gap that
