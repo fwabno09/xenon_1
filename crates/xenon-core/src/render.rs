@@ -9873,7 +9873,10 @@ fn build_glyph_runs(
         // when the authored value is the percentage form -- an exact
         // `a:spcPts` is left at its authored measure
         // ([`authored_line_advance_emu`] carries the pixel evidence for
-        // that split). `None` when no `a:lnSpc` is authored anywhere:
+        // that split, and
+        // [`crate::text::exact_line_spacing_line_top_offset_emu`] the
+        // matching evidence for the first baseline). `None` when no
+        // `a:lnSpc` is authored anywhere:
         // the second pass below then advances each of this paragraph's
         // own lines by the default pitch of that line's own size
         // instead (`default_line_pitch_emu` -- the lnSpcReduction still
@@ -9892,6 +9895,22 @@ fn build_glyph_runs(
             PctOrPts::Pct(pct1000) => Some(i64::from(pct1000).max(0)),
             PctOrPts::Pts(_) => None,
         });
+        // The mirror image of `authored_ln_spc_pct1000`: this
+        // paragraph's own authored `a:lnSpc` in its EXACT form only,
+        // as an absolute advance and deliberately WITHOUT
+        // `@lnSpcReduction` (which does not touch an exact measure --
+        // `authored_line_advance_emu`'s own table, and
+        // `crate::text::exact_line_spacing_line_top_offset_emu`'s
+        // `poi_pptx2svg` row, which measures that same split for the
+        // first baseline). The vertical-origin pass below needs the
+        // authored measure itself, not an advance it can no longer tell
+        // the two forms apart from.
+        let authored_exact_ln_spc_emu = spacing
+            .and_then(|s| s.line_spacing)
+            .and_then(|v| match v {
+                PctOrPts::Pts(_) => Some(spacing_to_emu(v, reference_sz)),
+                PctOrPts::Pct(_) => None,
+            });
         para_gaps.push((
             shape_id,
             ParaAdvance {
@@ -9900,6 +9919,7 @@ fn build_glyph_runs(
                 authored_line_height_emu,
                 ln_spc_reduction_pct1000,
                 authored_ln_spc_pct1000,
+                authored_exact_ln_spc_emu,
             },
         ));
         para_first_line.push((shape_id, paragraph_index, next_line_index));
@@ -10360,10 +10380,14 @@ fn build_glyph_runs(
         // which is why slide48 (reduction 20%, no authored `a:lnSpc`:
         // `1.00 - 0.20 = 1.00 x 0.80`) measured the same either way.
         //
-        // An exact `a:spcPts` keeps the pre-existing carve-out: its
-        // authored measure is not a percentage and `@lnSpcReduction` does
-        // not touch it, the same split `authored_line_advance_emu`
-        // documents for the advance between lines.
+        // An exact `a:spcPts` reaches neither term: it is not a
+        // percentage, `@lnSpcReduction` does not touch it, and its own
+        // first baseline is placed by
+        // `crate::text::exact_line_spacing_line_top_offset_emu` from
+        // the authored measure instead of from a scaled ascent -- so
+        // `first_line_spacing_pct1000` is simply unused on that path
+        // (the same split `authored_line_advance_emu` documents for the
+        // advance between lines).
         let first_gap = gaps.first();
         let (first_line_spacing_pct1000, shape_ln_spc_reduction) =
             match first_gap.and_then(|g| g.authored_ln_spc_pct1000) {
@@ -10390,15 +10414,34 @@ fn build_glyph_runs(
         // `crate::text::shape_line_top_offset_emu_with_ln_spc_reduction`
         // for the two fixtures that measured it. A shape with no
         // `a:normAutofit` reduction is unaffected, bit-for-bit.
-        let base_top_offset = crate::text::shape_line_top_offset_emu_with_ln_spc_reduction(
-            TextInsets {
-                line_spacing_pct1000: first_line_spacing_pct1000,
-                ..insets
-            },
-            first.sz_centipt,
-            first.font_bytes,
-            shape_ln_spc_reduction,
-        );
+        //
+        // **An EXACT `a:lnSpc` takes a different rule entirely**, and
+        // this is where the long-standing `a:spcPts` carve-out ends:
+        // PowerPoint places such a shape's own first baseline one
+        // typographic descent above the bottom of a line box exactly
+        // `a:lnSpc` tall, so neither the font's own ascent nor any
+        // percentage enters it at all. See
+        // `crate::text::exact_line_spacing_line_top_offset_emu` for the
+        // eight-shape pixel table that measured it; the ascent model
+        // this replaces for that case sat 1.2px-7.3px low, 7.2px of it
+        // on `poi_customGeo` slides 21-23.
+        let base_top_offset = match first_gap.and_then(|g| g.authored_exact_ln_spc_emu) {
+            Some(exact_advance_emu) => crate::text::exact_line_spacing_line_top_offset_emu(
+                insets,
+                first.sz_centipt,
+                first.font_bytes,
+                exact_advance_emu,
+            ),
+            None => crate::text::shape_line_top_offset_emu_with_ln_spc_reduction(
+                TextInsets {
+                    line_spacing_pct1000: first_line_spacing_pct1000,
+                    ..insets
+                },
+                first.sz_centipt,
+                first.font_bytes,
+                shape_ln_spc_reduction,
+            ),
+        };
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
         let mut current_authored_line_height_emu: Option<i64> = None;
@@ -11034,6 +11077,12 @@ struct ParaAdvance {
     /// exact `a:spcPts` form), when authored; `None` means each of this
     /// paragraph's own lines advances by the default pitch of its own
     /// size instead ([`default_line_pitch_emu`]).
+    ///
+    /// The advance BETWEEN lines only. A shape's own FIRST baseline is
+    /// placed from [`Self::authored_ln_spc_pct1000`] or
+    /// [`Self::authored_exact_ln_spc_emu`] -- which of the two forms was
+    /// authored changes the rule, and this field has already lost that
+    /// distinction.
     authored_line_height_emu: Option<i64>,
     /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
     /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
@@ -11054,6 +11103,21 @@ struct ParaAdvance {
     /// the only form that can scale it — see that pass's own
     /// `first_line_spacing_pct1000` for the two fixtures that pin this.
     authored_ln_spc_pct1000: Option<i64>,
+    /// This paragraph's own authored `a:lnSpc` **in its exact form
+    /// only** (`a:spcPts@val` as an absolute advance in EMU, never
+    /// reduced by `@lnSpcReduction`), `None` for a percentage
+    /// `a:spcPct` and for no authored `a:lnSpc` at all -- the exact
+    /// complement of [`Self::authored_ln_spc_pct1000`].
+    ///
+    /// Carried for the same reason that field is, and for the opposite
+    /// form: a shape's own FIRST baseline is placed from the authored
+    /// EXACT measure rather than from the font's own ascent
+    /// ([`crate::text::exact_line_spacing_line_top_offset_emu`], which
+    /// carries the pixel table), and
+    /// [`Self::authored_line_height_emu`] cannot serve -- by the time
+    /// it is an advance the two authored forms are indistinguishable,
+    /// and only one of them selects that rule.
+    authored_exact_ln_spc_emu: Option<i64>,
 }
 
 /// This shape's own subset of `para_gaps`, filtered and stripped of the
@@ -14602,20 +14666,50 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(bare[0].1.line_top_offset_emu, at(100_000));
     }
 
-    /// The exact `a:spcPts` form carries no percentage, so it leaves the
-    /// first baseline's own ascent exactly where an unauthored paragraph
-    /// puts it — the same two-form split `authored_line_advance_emu`
-    /// documents for the advance BETWEEN lines.
+    /// An **exact** `a:lnSpc` (`a:spcPts`) places the shape's own first
+    /// baseline from the authored measure, not from the font's ascent:
+    /// `tIns + a:lnSpc - typoDescent(font) x size`.
+    ///
+    /// **Measured** on this repo's own ground-truth corpus, every
+    /// `top`-anchored shape whose first paragraph authors an exact
+    /// `a:lnSpc`, at 960x720 (9525 EMU/px), as the sub-pixel vertical
+    /// alignment of that shape's own first text line against the real
+    /// PowerPoint PNG export. `rel` is PowerPoint's own first baseline
+    /// below the text-area top (`off.y + tIns`); `pred` is this rule:
+    ///
+    /// | fixture | size | `a:lnSpc` | PowerPoint `rel` | `pred` | old rule |
+    /// |---|---|---|---|---|---|
+    /// | `poi_customGeo` s19 | 26pt | 27pt | 27.41px | 27.33px | 33.01px |
+    /// | `poi_customGeo` s21 | 32pt | 33pt | 33.41px | 33.33px | 40.63px |
+    /// | `poi_customGeo` s22 | 32pt | 33pt | 33.47px | 33.33px | 40.63px |
+    /// | `poi_customGeo` s23 | 32pt | 33pt | 33.43px | 33.33px | 40.63px |
+    /// | `poi_customGeo` s24 | 28pt | 33pt | 34.35px | 34.67px | 35.55px |
+    /// | `poi_customGeo` s25 | 24pt | 25pt | 25.15px | 25.33px | 30.47px |
+    /// | `poi_customGeo` s27 | 28pt | 31pt | 31.19px | 32.00px | 35.55px |
+    /// | `poi_pptx2svg`      | 17pt | 20pt | 21.10px | 21.00px | 21.58px |
+    ///
+    /// Eight shapes, three sizes, five authored measures: 0.33px rms
+    /// against this rule, where the same instrument's own noise floor on
+    /// 28 `top`-anchored shapes that take the ALREADY-validated default
+    /// pitch is +0.33px mean / 0.43px sd. The old ascent rule is out by
+    /// 1.2px to 7.3px on the same eight.
+    ///
+    /// Two sibling readings were measured and rejected on the same eight:
+    /// `a:lnSpc x typoAscent` (+0.3 to +1.3px) and `a:lnSpc -
+    /// winDescent x size` (0.66px rms, every residual one-sided).
     #[test]
-    fn build_glyph_runs_leaves_the_first_baseline_alone_for_an_exact_a_ln_spc_pts() {
+    fn build_glyph_runs_places_the_first_baseline_from_an_exact_a_ln_spc_pts_measure() {
         let shape_id = ObjectId::from_key("lnspc_first_baseline_pts#1");
-        let sz_centipt = 2700;
+        // `poi_customGeo` slide22's own body: 32pt type on an exact 33pt
+        // line, the primary fixture of the table above.
+        let sz_centipt = 3200;
+        let exact_centipt = 3300;
         let run = run_with_text(shape_id, 0, 0, "short", sz_centipt);
         let scene = scene_with_shape_width(shape_id, 9_144_000);
         let spacing = [ResolvedParagraphSpacing {
             shape_id,
             paragraph_index: 0,
-            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(1_000)),
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(exact_centipt)),
             space_before: None,
             space_after: None,
             empty_line_sz_centipt: None,
@@ -14624,10 +14718,29 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs =
             build_glyph_runs(vec![run.clone()], &[], &[], &[], &spacing, &[], &scene);
         let bare = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
+
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let advance_emu = i64::from(exact_centipt) * 127;
+        let desc_pct1000 = crate::text::typo_descent_ratio_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2");
+        let descent_emu = round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        // `line_top_offset_emu` is the baseline MINUS the raster's own
+        // `(line_index + 1) * own-em` term, which is one em on line 0.
+        let expected = advance_emu - descent_emu - sz_emu;
         assert_eq!(
-            glyph_runs[0].1.line_top_offset_emu, bare[0].1.line_top_offset_emu,
-            "an exact a:spcPts must not move the first baseline"
+            glyph_runs[0].1.line_top_offset_emu, expected,
+            "an exact a:lnSpc must place the first baseline at \
+             `a:lnSpc - typoDescent x size` below the text-area top"
         );
+        assert_ne!(
+            glyph_runs[0].1.line_top_offset_emu, bare[0].1.line_top_offset_emu,
+            "regression: the first baseline fell back to the font's own \
+             ascent, the pre-fix rule that measured 7.2px low on \
+             poi_customGeo slides 21-23"
+        );
+        // Ill-posedness guards: nothing here can coincide by arithmetic.
+        assert_ne!(advance_emu, sz_emu, "exact measure must not equal the em");
+        assert!(descent_emu > 0, "the descent term must be real");
     }
 
     /// `@lnSpcReduction` composes with an authored percentage
