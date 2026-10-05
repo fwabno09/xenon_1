@@ -660,9 +660,12 @@ pub struct SlideSceneWithFills {
     /// [`crate::text::resolve_slide_paragraph_bullets`] — one entry per
     /// paragraph (including a run-less one), same "every paragraph gets an
     /// entry" posture as [`Self::paragraph_aligns`]. [`build_glyph_runs`]
-    /// consumes only the [`xenon_model::tree::BulletKind::Char`] rows (a
-    /// documented, narrower-than-ECMA first slice — see that function's own
-    /// doc comment for exactly why `AutoNum`/`None`/absent stay unpainted).
+    /// consumes the [`xenon_model::tree::BulletKind::Char`] rows and the
+    /// [`xenon_model::tree::BulletKind::AutoNum`] ones whose scheme it can
+    /// format, numbering the latter from its own per-`(shape, level)`
+    /// counter pre-pass; `None`/absent rows paint nothing (see that
+    /// function's own pre-pass for the measured counter rules, and
+    /// [`auto_num_mark_text`] for the schemes that stay unpainted).
     pub paragraph_bullets: Vec<ResolvedParagraphBullet>,
     /// The slide's own resolved background **image**, raw still-encoded
     /// bytes ([`crate::image::resolve_slide_background_image`], SPEC-04's
@@ -9632,16 +9635,18 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// small filled square, this engine previously painted a literal "§" taken
 /// from whichever bundled font `a:buFont`'s own unrecognized "Wingdings"
 /// name fell back to). [`xenon_model::tree::BulletKind::AutoNum`] resolves
-/// at the
-/// `crate::text::resolve_slide_paragraph_bullets` layer but is **not**
-/// painted here — it needs list-level counter state across sibling
-/// paragraphs (which auto-numbered index a given paragraph gets depends on
-/// every earlier sibling at the same outline level), state this function's
-/// own single per-paragraph pass has no way to track; [`xenon_model::tree::
-/// BulletKind::None`]/absent both mean "nothing authored, paint nothing".
-/// Both are documented, narrower-than-ECMA first-slice gaps, not silent
-/// ones — see this function's own bullet-painting pass, right before its
-/// final `out` return, for the exact mechanics.
+/// at the `crate::text::resolve_slide_paragraph_bullets` layer **without**
+/// a number — which auto-numbered index a given paragraph gets depends on
+/// every earlier sibling at the same outline level, and that resolver,
+/// scoped to one paragraph at a time, still has no way to track it. This
+/// function is handed the whole slide's `paragraph_bullets` list at once,
+/// so it runs that counter itself in a pre-pass and then paints the
+/// resulting mark; see that pre-pass, just before this function's own
+/// bullet-painting loop, for the four measured counter rules and for the
+/// `ST_TextAutonumberScheme` values that stay unpainted.
+/// [`xenon_model::tree::BulletKind::None`]/absent both still mean
+/// "nothing authored, paint nothing" — a documented, narrower-than-ECMA
+/// slice, not a silent gap.
 ///
 /// **`a:br` forced line breaks** (ECMA-376 §21.1.2.2.1 `CT_TextLineBreak`,
 /// [`crate::text::ResolvedTextRun::is_line_break`]): before either wrap
@@ -9999,10 +10004,13 @@ fn build_glyph_runs(
         // always had. That question is asked via
         // `paragraph_has_a_bullet_mark` rather than
         // `paragraph_paints_a_bullet` -- an `a:buAutoNum` paragraph is a
-        // bulleted one in PowerPoint even though this engine does not
-        // paint its number yet, and widening its first line because of
-        // this engine's own painting gap wraps real text later than
-        // PowerPoint does. See that function's own doc comment for the
+        // bulleted one in PowerPoint, and widening its first line wraps
+        // real text later than PowerPoint does. The two conditions now
+        // agree for every `a:buAutoNum` whose scheme this engine writes,
+        // so this call is no longer what keeps those paragraphs wrapping
+        // correctly -- but it is still the right question, and still the
+        // only correct answer for an `a:buAutoNum` in a scheme that stays
+        // unpainted. See that function's own doc comment for the
         // two fixtures that measured it.
         //
         // A pathological indent that would leave the first line no room
@@ -10518,12 +10526,119 @@ fn build_glyph_runs(
         }
         k = end;
     }
-    // `a:buChar` bullets (SPEC-01 §16's `a:pPr` "bullet" row) -- **Char
-    // kind only**: `BulletKind::AutoNum` (needs list-level counter state
-    // across sibling paragraphs this per-paragraph pass has no way to
-    // track) and `BulletKind::None`/absent (nothing to paint) are both
-    // left unpainted, a documented, narrower-than-ECMA first slice, not a
-    // silent gap.
+    // ------------------------------------------------------------------
+    // `a:buAutoNum` list counters (ECMA-376 §21.1.2.4.1), resolved ONCE
+    // for the whole slide before any mark is painted.
+    //
+    // **Why here and not in the resolver.** `crate::text::
+    // ResolvedParagraphBullet` is built one paragraph at a time and
+    // genuinely cannot see its siblings -- that constraint, which this
+    // pass's own comment used to cite as the reason `a:buAutoNum` stayed
+    // unpainted, still holds exactly where it was written. It just never
+    // applied *here*: `paragraph_bullets` is the whole slide's list, in
+    // shape order and then paragraph order, so the cross-sibling state a
+    // counter needs is already in hand. Only the painting gap is closed;
+    // the resolver stays per-paragraph.
+    //
+    // **The four rules, each measured against a real PowerPoint export.**
+    //
+    // 1. *Scope is `(text body, outline level)`.* A level-1 numbered list
+    //    nested under a level-0 paragraph runs its own count.
+    //    `Test_Examples/pptx/poi_alterman_security.pptx` slide9: one
+    //    `Rectangle 3` body, a level-0 `a:buChar` paragraph, then two
+    //    level-1 `arabicPeriod` paragraphs, numbered **1.** and **2.** in
+    //    the export.
+    //
+    // 2. *`@startAt` applies once, where the level's counter starts; later
+    //    paragraphs increment and ignore their own repeated `@startAt`.*
+    //    `Test_Examples/pptx/poi_customGeo.pptx` slide22: all five
+    //    paragraphs author the identical `startAt="6"`, and the export
+    //    paints **6. 7. 8. 9. 10.** (the fifth marker's ink band is
+    //    x=85..132 against x=83..111 for the single-digit four, i.e. two
+    //    digits wide). LibreOffice re-applies `startAt` per paragraph on
+    //    this same file and paints 6. 6. 6. 6. 6.; that is the bug this
+    //    rule is written against.
+    //
+    // 3. *A run-less paragraph neither paints a mark nor consumes a
+    //    number.* `Test_Examples/pptx/
+    //    poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22:
+    //    its `TextBox 5` holds fourteen `arabicPeriod` paragraphs, seven
+    //    of them run-less spacers interleaved between the seven that
+    //    carry text, and the export numbers the text-carrying seven
+    //    **1.**..**7.** consecutively -- no number is skipped where a
+    //    spacer sits. Reusing `para_first_line` (which has no entry for a
+    //    run-less paragraph) as the test makes this rule and the
+    //    "nothing real to anchor a mark to" skip below the same single
+    //    decision rather than two that could drift apart.
+    //
+    // 4. *Nothing resets a level's counter within one text body.* No
+    //    corpus deck with a PowerPoint export authors a numbered list
+    //    interrupted by a text-carrying non-numbered paragraph at the
+    //    same level and then resumed, so there is **no pixel evidence
+    //    either way** for a reset rule; "never reset" is what every
+    //    export that does exist is consistent with, and is the narrower
+    //    assumption of the two (it invents no restart the file did not
+    //    ask for). Stated as an unmeasured choice, not a measured one.
+    //
+    // A scheme `auto_num_mark_text` does not format yields no entry at
+    // all, and such a paragraph does not advance the counter either --
+    // advancing a count nothing can render would make the *next*
+    // formattable paragraph in that list number wrongly.
+    let mut auto_num_marks: Vec<(ObjectId, u32, String)> = Vec::new();
+    {
+        // `(shape, level) -> the value most recently handed out`. A
+        // linear scan over a list that is one entry per distinct
+        // `(shape, level)` actually used on this slide -- the same
+        // small-N-clarity-over-a-HashMap posture `resolved_paragraph_
+        // align` and `resolve_run_style` already take.
+        let mut counters: Vec<(ObjectId, u8, i32)> = Vec::new();
+        for pb in paragraph_bullets {
+            let Some(BulletKind::AutoNum {
+                ref scheme,
+                start_at,
+            }) = pb.kind
+            else {
+                continue;
+            };
+            // Rule 3, shared with the painter's own anchor lookup below.
+            if !para_first_line
+                .iter()
+                .any(|&(sid, pi, _)| sid == pb.shape_id && pi == pb.paragraph_index)
+            {
+                continue;
+            }
+            if auto_num_mark_text(scheme, start_at.unwrap_or(1)).is_none() {
+                continue;
+            }
+            let n = match counters
+                .iter_mut()
+                .find(|(sid, lvl, _)| *sid == pb.shape_id && *lvl == pb.level)
+            {
+                // Rule 2, increment half: this level is already counting,
+                // so this paragraph's own `@startAt` is not consulted.
+                Some(entry) => {
+                    entry.2 = entry.2.saturating_add(1);
+                    entry.2
+                }
+                // Rule 1/2, start half: `@startAt` absent is ECMA's own
+                // default of 1, not a fabricated value.
+                None => {
+                    let first = start_at.unwrap_or(1);
+                    counters.push((pb.shape_id, pb.level, first));
+                    first
+                }
+            };
+            if let Some(text) = auto_num_mark_text(scheme, n) {
+                auto_num_marks.push((pb.shape_id, pb.paragraph_index, text));
+            }
+        }
+    }
+    // Bullet marks (SPEC-01 §16's `a:pPr` "bullet" row) -- `a:buChar`'s
+    // own literal glyph, and `a:buAutoNum`'s own number from the pre-pass
+    // just above. `BulletKind::None`/absent (nothing authored, nothing to
+    // paint) and an `a:buAutoNum` in a scheme `auto_num_mark_text` does
+    // not write are both left unpainted, a documented, narrower-than-ECMA
+    // slice, not a silent gap.
     //
     // One extra `GlyphRunPaint` per bulleted paragraph, appended *after*
     // the vertical-origin pass above so this can read each paragraph's own
@@ -10564,12 +10679,30 @@ fn build_glyph_runs(
     // same line as the text it marks even though it never shares that
     // text's own `line_index` value.
     for pb in paragraph_bullets {
-        let Some(BulletKind::Char(ref glyph)) = pb.kind else {
-            continue;
+        // The mark's own text, and whether it came from a literal
+        // `a:buChar`. The legacy-symbol-font repairs further down key off
+        // that second fact: they exist to fix ONE authored character
+        // taken from a symbol font's own private encoding
+        // (`known_symbol_font_bullet_glyph_substitute`'s own doc
+        // comment), and an auto-number is neither authored nor one
+        // character nor symbol-encoded, so running them over "10." could
+        // only corrupt digits that are already correct.
+        let (glyph, is_bu_char) = match pb.kind {
+            Some(BulletKind::Char(ref g)) if !g.is_empty() => (g.clone(), true),
+            Some(BulletKind::AutoNum { .. }) => {
+                let Some((_, _, text)) = auto_num_marks
+                    .iter()
+                    .find(|&&(sid, pi, _)| sid == pb.shape_id && pi == pb.paragraph_index)
+                else {
+                    // Run-less, or a scheme this engine does not write --
+                    // the pre-pass above already decided, and recorded
+                    // that decision by emitting no entry.
+                    continue;
+                };
+                (text.clone(), false)
+            }
+            _ => continue,
         };
-        if glyph.is_empty() {
-            continue;
-        }
         let Some(&(_, _, first_line_index)) = para_first_line
             .iter()
             .find(|&&(sid, pi, _)| sid == pb.shape_id && pi == pb.paragraph_index)
@@ -10662,7 +10795,7 @@ fn build_glyph_runs(
         // `crate::fonts::known_symbol_font_bullet_outline`'s own doc
         // comment carries the measurement, and states plainly that it is
         // a per-glyph table and not a symbol-font codepoint mapping.
-        let bullet_outline = if host_bullet_font_bytes.is_none() {
+        let bullet_outline = if is_bu_char && host_bullet_font_bytes.is_none() {
             pb.font_typeface.as_deref().and_then(|tf| {
                 let mut chars = glyph.chars();
                 // A multi-character `a:buChar` is not one mark, so it is
@@ -10693,7 +10826,7 @@ fn build_glyph_runs(
                 y_offset: 0,
             }]
         } else {
-            let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
+            let bullet_glyph_text = if is_bu_char && host_bullet_font_bytes.is_none() {
                 pb.font_typeface.as_deref().map_or_else(
                     || glyph.clone(),
                     |tf| {
@@ -11024,9 +11157,147 @@ fn resolved_paragraph_margins(
         .map_or((0, 0), |a| (a.margin_l_emu, a.margin_r_emu))
 }
 
+/// One `a:buAutoNum` paragraph's own painted mark text — `@type`
+/// (ECMA-376 §20.1.10.61 `ST_TextAutonumberScheme`) applied to the
+/// already-resolved counter value `n`, or [`None`] when this engine does
+/// not format that scheme.
+///
+/// **`None` is the deliberate degrade for an unformatted scheme**, and it
+/// reproduces exactly what this engine did for *every* `a:buAutoNum`
+/// before the auto-number pre-pass existed: paint no mark at all.
+/// `ST_TextAutonumberScheme` has 41 named values, most of them CJK,
+/// Hebrew, Arabic, Thai or Devanagari numeral systems whose correct
+/// notation this engine has no way to produce; emitting a Latin number
+/// where the deck asked for one of those is a *wrong* mark rather than a
+/// missing one, which is the worse failure of the two.
+///
+/// **Evidence status, stated exactly.** `arabicPeriod` is the only scheme
+/// in the corpus that ever reaches a painted paragraph (102 of the 103
+/// `a:buAutoNum` elements across the slide parts), and it is the one
+/// pixel-verified against real PowerPoint exports — see
+/// [`build_glyph_runs`]'s own auto-number pre-pass for the measurements.
+/// The corpus's single `romanUcPeriod`
+/// (`poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide4) sits on a
+/// **run-less** paragraph, which paints nothing either way, so it carries
+/// no pixel evidence at all. The remaining Latin arms below are included
+/// because their notation is mechanical and unambiguous once the counter
+/// is known, not because any export measured them.
+fn auto_num_mark_text(scheme: &str, n: i32) -> Option<String> {
+    let (body, wrap) = match scheme {
+        "arabicPlain" => (arabic_numeral(n)?, Wrap::Plain),
+        "arabicPeriod" => (arabic_numeral(n)?, Wrap::Period),
+        "arabicParenR" => (arabic_numeral(n)?, Wrap::ParenR),
+        "arabicParenBoth" => (arabic_numeral(n)?, Wrap::ParenBoth),
+        "alphaLcPeriod" => (alpha_numeral(n, false)?, Wrap::Period),
+        "alphaUcPeriod" => (alpha_numeral(n, true)?, Wrap::Period),
+        "alphaLcParenR" => (alpha_numeral(n, false)?, Wrap::ParenR),
+        "alphaUcParenR" => (alpha_numeral(n, true)?, Wrap::ParenR),
+        "alphaLcParenBoth" => (alpha_numeral(n, false)?, Wrap::ParenBoth),
+        "alphaUcParenBoth" => (alpha_numeral(n, true)?, Wrap::ParenBoth),
+        "romanLcPeriod" => (roman_numeral(n, false)?, Wrap::Period),
+        "romanUcPeriod" => (roman_numeral(n, true)?, Wrap::Period),
+        "romanLcParenR" => (roman_numeral(n, false)?, Wrap::ParenR),
+        "romanUcParenR" => (roman_numeral(n, true)?, Wrap::ParenR),
+        "romanLcParenBoth" => (roman_numeral(n, false)?, Wrap::ParenBoth),
+        "romanUcParenBoth" => (roman_numeral(n, true)?, Wrap::ParenBoth),
+        _ => return None,
+    };
+    Some(match wrap {
+        Wrap::Plain => body,
+        Wrap::Period => format!("{body}."),
+        Wrap::ParenR => format!("{body})"),
+        Wrap::ParenBoth => format!("({body})"),
+    })
+}
+
+/// The punctuation half of a `ST_TextAutonumberScheme` name, split out
+/// from the numeral half so [`auto_num_mark_text`]'s own table reads as
+/// the two independent axes the ECMA vocabulary actually is.
+#[derive(Clone, Copy)]
+enum Wrap {
+    Plain,
+    Period,
+    ParenR,
+    ParenBoth,
+}
+
+/// `1`, `2`, `3`, … — [`None`] below 1, which `@startAt`'s own ECMA
+/// range (1..=32767) never reaches and which no numeral system here can
+/// express.
+fn arabic_numeral(n: i32) -> Option<String> {
+    (n >= 1).then(|| n.to_string())
+}
+
+/// `a`, `b`, … `z`, then `aa`, `bb`, `cc` — OOXML's own alphabetic
+/// overflow, which repeats one letter rather than counting in base 26
+/// (`27` is `aa`, not `ab`). [`None`] below 1.
+fn alpha_numeral(n: i32, upper: bool) -> Option<String> {
+    if n < 1 {
+        return None;
+    }
+    let zero_based = n - 1;
+    let letter = u8::try_from(zero_based % 26).ok()? + if upper { b'A' } else { b'a' };
+    let repeat = usize::try_from(zero_based / 26).ok()? + 1;
+    Some(std::iter::repeat_n(char::from(letter), repeat).collect())
+}
+
+/// `I`, `II`, `III`, `IV`, … — ordinary subtractive Roman notation.
+/// [`None`] outside 1..=3999, the range that notation can express without
+/// an overbar convention this engine has no way to draw.
+fn roman_numeral(n: i32, upper: bool) -> Option<String> {
+    if !(1..=3999).contains(&n) {
+        return None;
+    }
+    const TABLE: [(i32, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut rest = n;
+    let mut out = String::new();
+    for (value, sym) in TABLE {
+        while rest >= value {
+            out.push_str(sym);
+            rest -= value;
+        }
+    }
+    Some(if upper { out } else { out.to_lowercase() })
+}
+
 /// Whether this paragraph will actually paint a bullet mark -- the same
-/// condition the bullet pass itself applies (`a:buChar` with a non-empty
-/// glyph; `a:buNone`/`a:buAutoNum`/absent all paint nothing).
+/// condition the bullet pass itself applies: an `a:buChar` with a
+/// non-empty glyph, **or** an `a:buAutoNum` whose scheme
+/// [`auto_num_mark_text`] can format (`a:buNone`/absent paint nothing,
+/// and so does an `a:buAutoNum` in a scheme this engine does not write).
+///
+/// **This used to exclude `a:buAutoNum` outright**, because nothing
+/// painted one. That exclusion was never a statement about the format —
+/// the function's own doc comment called the resulting geometry "a real,
+/// separate, pre-existing gap belonging to the unpainted auto-number
+/// itself" — and it is retired here together with the gap it described,
+/// not quietly contradicted: a numbered paragraph is a bulleted one in
+/// PowerPoint, so its text (first line included) is tabbed to `marL`
+/// while the number alone takes `marL + indent`. Measured on
+/// `Test_Examples/pptx/poi_customGeo.pptx` slide22 (960x720, 9525 EMU/px;
+/// `Content Placeholder 1` `off.x=685800`, bare `<a:bodyPr rtlCol="0">`
+/// so default `lIns=91440`, paragraphs authoring `marL="574675"
+/// indent="-574675"`): the real PowerPoint export puts every marker's own
+/// ink at x=83..85 (`marL + indent = 0`, i.e. 81.6px plus the digit's own
+/// left side bearing) and **every** text line, first and continuation
+/// alike, at x=143..145 (`marL` = 141.9px plus bearing). Before this, an
+/// `a:buAutoNum` paragraph took the unbulleted arm below and started its
+/// own first line at `marL + indent` with continuations at `marL` — the
+/// hanging indent read inverted against the export.
 ///
 /// Needed because ECMA-376 §21.1.2.2.7's `@indent` shifts a paragraph's
 /// **first line**, and which glyph that first line starts with depends on
@@ -11045,30 +11316,44 @@ fn paragraph_paints_a_bullet(
     paragraph_index: u32,
     paragraph_bullets: &[ResolvedParagraphBullet],
 ) -> bool {
-    paragraph_bullets.iter().any(|pb| {
-        pb.shape_id == shape_id
-            && pb.paragraph_index == paragraph_index
-            && matches!(pb.kind, Some(BulletKind::Char(ref g)) if !g.is_empty())
-    })
+    paragraph_bullets
+        .iter()
+        .filter(|pb| pb.shape_id == shape_id && pb.paragraph_index == paragraph_index)
+        .any(|pb| match pb.kind {
+            Some(BulletKind::Char(ref g)) => !g.is_empty(),
+            // The counter value is irrelevant to *whether* a mark is
+            // painted -- only the scheme decides that, and every counter
+            // value an `@startAt` can carry formats or does not format
+            // together with every other. `1` stands in for the real one,
+            // which this pass (unlike the painter) has no list state to
+            // know.
+            Some(BulletKind::AutoNum { ref scheme, .. }) => {
+                auto_num_mark_text(scheme, 1).is_some()
+            }
+            Some(BulletKind::None) | None => false,
+        })
 }
 
 /// Whether this paragraph **has** a bullet mark at all, whether or not
 /// this engine can paint it -- deliberately a *wider* condition than
-/// [`paragraph_paints_a_bullet`]: it also counts
-/// [`xenon_model::tree::BulletKind::AutoNum`], which resolves here but is
-/// not painted (it needs cross-sibling list-counter state -- see
-/// [`build_glyph_runs`]'s own bullet-painting pass).
+/// [`paragraph_paints_a_bullet`]: it counts **every**
+/// [`xenon_model::tree::BulletKind::AutoNum`], including one in a
+/// `ST_TextAutonumberScheme` [`auto_num_mark_text`] does not write and so
+/// leaves unpainted.
 ///
 /// The two conditions answer genuinely different questions and must not
-/// be merged:
+/// be merged. They now agree on the overwhelmingly common case -- an
+/// `arabicPeriod` list, which both call bulleted -- but that agreement is
+/// a consequence of the painting gap closing, not a reason to collapse
+/// them: the remaining `a:buAutoNum` schemes still separate the two, and
+/// the questions themselves were never the same one.
 ///
 /// * *Where does this paragraph's own first line START?* -- that depends
 ///   on what is actually drawn, so it asks
-///   [`paragraph_paints_a_bullet`]. An unpainted `a:buAutoNum` leaves the
-///   hanging space empty, and this engine currently starts that
-///   paragraph's own text at `marL + indent` rather than at `marL`. That
-///   is a real, separate, pre-existing gap belonging to the unpainted
-///   auto-number itself, deliberately untouched here.
+///   [`paragraph_paints_a_bullet`]. A *painted* mark takes `marL +
+///   indent` and tabs the text to `marL`; an `a:buAutoNum` this engine
+///   leaves unpainted has nothing occupying the hanging gutter, so its
+///   own text takes `marL + indent` like any unbulleted paragraph's.
 /// * *How much room does that first line HAVE?* -- that depends on the
 ///   authored paragraph, not on this engine's own painting gaps. An
 ///   `a:buAutoNum` paragraph is a bulleted one in PowerPoint: its text is
@@ -14990,6 +15275,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char(glyph.to_string())),
             size: None,
             font_typeface: None,
+            level: 0,
         }
     }
 
@@ -15070,6 +15356,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: Some(PctOrPts::Pct(50_000)), // 50%
             font_typeface: None,
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15116,6 +15403,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())), // real fixture's own raw byte
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15163,6 +15451,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00D8}".to_string())),
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15217,6 +15506,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())),
             size: None,
             font_typeface: Some("Webdings".to_string()),
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15238,6 +15528,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            level: 0,
         }];
         let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
         let glyph_runs2 =
@@ -15252,14 +15543,153 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// Build `n` `a:buAutoNum` paragraphs in one shape, all at `level`,
+    /// each carrying the same authored `start_at` (the shape real decks
+    /// are authored in — see
+    /// [`build_glyph_runs_numbers_an_autonum_list_from_start_at_once_then_increments`]).
+    fn autonum_bullets(
+        shape_id: ObjectId,
+        n: u32,
+        level: u8,
+        start_at: Option<i32>,
+    ) -> Vec<ResolvedParagraphBullet> {
+        (0..n)
+            .map(|paragraph_index| ResolvedParagraphBullet {
+                shape_id,
+                paragraph_index,
+                kind: Some(BulletKind::AutoNum {
+                    scheme: "arabicPeriod".to_string(),
+                    start_at,
+                }),
+                size: None,
+                font_typeface: None,
+                level,
+            })
+            .collect()
+    }
+
+    /// Every bullet entry this call synthesized, as its painted text.
+    fn painted_marks(
+        glyph_runs: &[(ObjectId, GlyphRunPaint)],
+        real_lines: usize,
+        sz_centipt: i32,
+    ) -> Vec<String> {
+        glyph_runs[real_lines..]
+            .iter()
+            .map(|(_, g)| {
+                // Recover the mark by matching its shaped glyphs against
+                // every candidate this test could have asked for -- the
+                // paint entry carries glyph ids, not text.
+                (1..=12)
+                    .map(|n| format!("{n}."))
+                    .find(|cand| g.glyphs == shape_glyphs_emu(cand, sz_centipt, CARLITO_REGULAR))
+                    .unwrap_or_else(|| format!("<unrecognized {:?}>", g.glyphs))
+            })
+            .collect()
+    }
+
+    /// **`a:buAutoNum@startAt` applies once, at the point the counter for
+    /// that level starts; every later paragraph increments instead.**
+    ///
+    /// Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide22
+    /// against its real PowerPoint export: all five of its `Content
+    /// Placeholder 1` paragraphs author the identical `<a:buAutoNum
+    /// type="arabicPeriod" startAt="6"/>`, and PowerPoint numbers them
+    /// **6. 7. 8. 9. 10.** (marker ink bands measured at y=200/304/408/
+    /// 468/572, the last one visibly wider at x=85..132 for its two
+    /// digits against x=83..111 for the single-digit four). Re-applying
+    /// `startAt` per paragraph instead -- which is what LibreOffice does
+    /// on this same file, painting 6. 6. 6. 6. 6. -- is the failure mode
+    /// this test exists to pin.
     #[test]
-    fn build_glyph_runs_paints_no_bullet_for_an_autonum_paragraph() {
-        // `BulletKind::AutoNum` is resolved (`crate::text::
-        // ResolvedParagraphBullet`) but deliberately not painted here --
-        // it needs list-level counter state across sibling paragraphs this
-        // per-paragraph pass has no way to track, a documented, narrower-
-        // than-ECMA first slice, not a silent gap.
+    fn build_glyph_runs_numbers_an_autonum_list_from_start_at_once_then_increments() {
         let shape_id = ObjectId::from_key("bullet_autonum#1");
+        let sz_centipt = 1800;
+        let runs: Vec<_> = (0..5)
+            .map(|pi| run_with_text(shape_id, pi, 0, "Numbered text", sz_centipt))
+            .collect();
+        let full_width_emu = total_advance(&runs[0].glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = autonum_bullets(shape_id, 5, 0, Some(6));
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 10, "five lines + five marks: {glyph_runs:?}");
+        assert_eq!(
+            painted_marks(&glyph_runs, 5, sz_centipt),
+            vec!["6.", "7.", "8.", "9.", "10."],
+            "startAt=6 on every paragraph must start the counter once and \
+             then increment, not re-apply: {glyph_runs:?}"
+        );
+    }
+
+    /// **An empty paragraph neither paints a mark nor consumes a number.**
+    ///
+    /// Measured on
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+    /// slide22 against its real PowerPoint export: its `TextBox 5` holds
+    /// fourteen `a:buAutoNum` paragraphs of which seven are run-less
+    /// spacers interleaved between the seven that carry text, and the
+    /// export numbers the seven text-carrying ones **1.** through **7.**
+    /// -- consecutively, with no gaps where the spacers sit.
+    #[test]
+    fn build_glyph_runs_skips_a_run_less_autonum_paragraph_without_consuming_its_number() {
+        let shape_id = ObjectId::from_key("bullet_autonum_gap#1");
+        let sz_centipt = 1800;
+        // Paragraphs 0, 2 and 4 carry text; 1 and 3 are run-less.
+        let runs: Vec<_> = [0u32, 2, 4]
+            .iter()
+            .map(|&pi| run_with_text(shape_id, pi, 0, "Numbered text", sz_centipt))
+            .collect();
+        let full_width_emu = total_advance(&runs[0].glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = autonum_bullets(shape_id, 5, 0, None);
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(
+            painted_marks(&glyph_runs, 3, sz_centipt),
+            vec!["1.", "2.", "3."],
+            "the two run-less paragraphs must neither paint nor advance \
+             the counter: {glyph_runs:?}"
+        );
+    }
+
+    /// **The counter is scoped per `(text body, outline level)`.**
+    ///
+    /// Measured on `Test_Examples/pptx/poi_alterman_security.pptx`
+    /// slide9 — see [`crate::text::ResolvedParagraphBullet::level`]'s own
+    /// doc comment for the export this reproduces.
+    #[test]
+    fn build_glyph_runs_counts_each_outline_level_of_an_autonum_list_separately() {
+        let shape_id = ObjectId::from_key("bullet_autonum_lvl#1");
+        let sz_centipt = 1800;
+        let runs: Vec<_> = (0..4)
+            .map(|pi| run_with_text(shape_id, pi, 0, "Numbered text", sz_centipt))
+            .collect();
+        let full_width_emu = total_advance(&runs[0].glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        // lvl0, lvl1, lvl1, lvl0 -- the level-1 pair must read 1. 2.
+        // while the level-0 pair reads 1. 2., each sequence its own.
+        let mut bullets = autonum_bullets(shape_id, 4, 0, None);
+        bullets[1].level = 1;
+        bullets[2].level = 1;
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(
+            painted_marks(&glyph_runs, 4, sz_centipt),
+            vec!["1.", "1.", "2.", "2."],
+            "a nested level must run its own counter, and returning to the \
+             outer level must continue the outer one: {glyph_runs:?}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_paints_no_bullet_for_an_unrecognized_autonum_scheme() {
+        // Only the `ST_TextAutonumberScheme` values `auto_num_mark_text`
+        // actually formats are painted; anything else keeps the
+        // paint-nothing degrade this engine applied to EVERY `a:buAutoNum`
+        // before the auto-number pre-pass existed. Painting a number in
+        // the wrong notation is a worse failure than painting none.
+        let shape_id = ObjectId::from_key("bullet_autonum_unknown#1");
         let sz_centipt = 1800;
         let run = run_with_text(shape_id, 0, 0, "Numbered text", sz_centipt);
         let full_width_emu = total_advance(&run.glyphs_emu);
@@ -15268,18 +15698,20 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             kind: Some(BulletKind::AutoNum {
-                scheme: "arabicPeriod".to_string(),
+                scheme: "ea1ChsPeriod".to_string(),
                 start_at: None,
             }),
             size: None,
             font_typeface: None,
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
         assert_eq!(
             glyph_runs.len(),
             1,
-            "an AutoNum bullet must not synthesize a paint entry: {glyph_runs:?}"
+            "an unformattable AutoNum scheme must not synthesize a paint \
+             entry: {glyph_runs:?}"
         );
     }
 
@@ -15296,6 +15728,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: None,
             size: None,
             font_typeface: None,
+            level: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
         assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");

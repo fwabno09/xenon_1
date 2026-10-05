@@ -2509,11 +2509,18 @@ fn lst_style_lvl_bullet_font(body_bag: &UnknownBag, level: u8) -> Option<String>
 /// does not preserve (a caller that needs to tell them apart still has
 /// [`xenon_model::tree::ParaProps::bullet`] itself, one level up).
 ///
-/// **`BulletKind::AutoNum` is resolved here but not painted** — see
-/// [`crate::render::build_glyph_runs`]'s own doc comment for exactly
-/// where that documented, narrower-scope gap is drawn (auto-numbered
+/// **`BulletKind::AutoNum` carries no number of its own.** The
+/// constraint this type's own doc comment used to record — "auto-numbered
 /// bullets need list-level counter state across sibling paragraphs this
-/// resolver, scoped to one paragraph at a time, has no way to track).
+/// resolver, scoped to one paragraph at a time, has no way to track" — is
+/// still exactly true *here*, and is why [`Self::kind`] still holds only
+/// the authored `@type`/`@startAt` pair and never a resolved index. What
+/// changed is **where** that state is reachable, not whether the
+/// constraint holds: [`crate::render::build_glyph_runs`] is handed the
+/// whole slide-wide `Vec<ResolvedParagraphBullet>` at once, in shape then
+/// paragraph order, so it can run the per-`(shape, level)` counter this
+/// per-paragraph pass cannot — see its own auto-number pre-pass for the
+/// measured counter rules. [`Self::level`] exists to feed that pre-pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedParagraphBullet {
     /// The owning shape's identity — same identity space as
@@ -2538,6 +2545,20 @@ pub struct ResolvedParagraphBullet {
     /// ECMA-inheritance rule [`Self::size`]'s own "100% of the reference
     /// run" default follows.
     pub font_typeface: Option<String>,
+    /// `a:pPr@lvl` (absent = `0`) — the outline level this paragraph sits
+    /// at, carried here because a [`BulletKind::AutoNum`] list counter is
+    /// scoped **per level**, not per text body: a level-1 numbered list
+    /// nested under a level-0 bulleted paragraph starts again at 1 rather
+    /// than continuing the level-0 sequence.
+    ///
+    /// Measured on `Test_Examples/pptx/poi_alterman_security.pptx`
+    /// slide9 against its real PowerPoint export: its one `Rectangle 3`
+    /// body holds a level-0 `a:buChar` paragraph ("The government has TWO
+    /// LOA classifications:") followed by two level-1
+    /// `a:buAutoNum type="arabicPeriod"` paragraphs, and the export
+    /// numbers those two **1.** and **2.** — the level-0 paragraph above
+    /// them neither contributes to nor resets that count.
+    pub level: u8,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr` bullet triple — see
@@ -2580,12 +2601,14 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
             let font_typeface = props
                 .and_then(|p| p.bullet_font.as_ref())
                 .map(|f| f.typeface.clone());
+            let level = props.and_then(|p| p.level).unwrap_or(0);
             Some(ResolvedParagraphBullet {
                 shape_id: shape.id,
                 paragraph_index,
                 kind,
                 size,
                 font_typeface,
+                level,
             })
         })
         .collect()
@@ -2752,6 +2775,7 @@ fn resolve_shape_paragraph_bullets_with_chain(
                 kind,
                 size,
                 font_typeface,
+                level,
             })
         })
         .collect()
