@@ -1384,6 +1384,8 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
+        &clr_map,
+        &scheme,
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
@@ -2183,7 +2185,7 @@ fn resolve_inherited_background_shapes(
     let paragraph_spacing =
         resolve_slide_paragraph_spacing_with_chain(&bg_tree, None, chain_master, None, presentation_raw);
     let paragraph_bullets =
-        resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
+        resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None, clr_map, scheme);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
 
     // The legacy-VML OLE-preview lookup the slide's own assembly
@@ -10938,7 +10940,14 @@ fn build_glyph_runs(
             GlyphRunPaint {
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
-                color: reference_color,
+                // `a:buClr` when any tier authors one, else this
+                // paragraph's own reference run's colour -- the same
+                // "absent means inherit the first run" ECMA rule
+                // `bullet_sz_centipt` and `bullet_font_bytes` above
+                // already follow for `a:buSzPct`/`a:buFont`. See
+                // `ResolvedParagraphBullet::color` for the two exports
+                // that measure both halves of this.
+                color: pb.color.map_or(reference_color, resolved_color_to_rgba8),
                 bold: false,
                 italic: false,
                 font_bytes: Some(bullet_font_bytes),
@@ -15276,6 +15285,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: None,
             level: 0,
+            color: None,
         }
     }
 
@@ -15357,6 +15367,7 @@ mod build_glyph_runs_wrapping_tests {
             size: Some(PctOrPts::Pct(50_000)), // 50%
             font_typeface: None,
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15404,6 +15415,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: Some("Wingdings".to_string()),
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15452,6 +15464,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: Some("Wingdings".to_string()),
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15507,6 +15520,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: Some("Webdings".to_string()),
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15529,6 +15543,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: Some("Wingdings".to_string()),
             level: 0,
+            color: None,
         }];
         let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
         let glyph_runs2 =
@@ -15564,6 +15579,7 @@ mod build_glyph_runs_wrapping_tests {
                 size: None,
                 font_typeface: None,
                 level,
+                color: None,
             })
             .collect()
     }
@@ -15704,6 +15720,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: None,
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -15729,6 +15746,7 @@ mod build_glyph_runs_wrapping_tests {
             size: None,
             font_typeface: None,
             level: 0,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
         assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");
