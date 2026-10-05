@@ -12315,3 +12315,87 @@ fn real_world_shape_path_background_gradient_shades_to_the_title_box() {
         }
     }
 }
+
+/// `lo_sd_tdf114848.pptx` slide5 reaches three presets through its own
+/// `slideLayout4.xml` that fell through to the bounding-box
+/// `PathKind::Rect` fallback: `flowChartMagneticDrum`,
+/// `flowChartPunchedTape` and `wedgeRectCallout`. Each painted a plain
+/// blue rectangle where PowerPoint draws a cylinder, a wavy ribbon and a
+/// callout with a leader tail.
+///
+/// Every probe below is read off PowerPoint's own COM export of this
+/// slide, and every one of them was *wrong in the opposite direction*
+/// before this run — the bounding-box fallback filled in exactly the
+/// corners the real outlines cut away, and drew no tail at all. Checking
+/// shape-vs-background at those pixels is what makes the test fail on a
+/// regression to the bounding box rather than merely drift.
+#[test]
+fn real_world_tdf114848_layout_presets_paint_their_real_outlines() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf114848.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide5 = names
+        .iter()
+        .find(|n| n.ends_with("slide5.xml"))
+        .expect("slide5 present")
+        .clone();
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide5, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    // The shapes are a blue `a:fillRef`; the cream-to-tan background
+    // never is, so "blue here" separates shape from canvas cleanly.
+    let is_shape = |x: u32, y: u32| -> bool {
+        let i = ((y * w + x) * 4) as usize;
+        i32::from(pixels[i + 2]) > i32::from(pixels[i]) + 20 && pixels[i + 2] > 100
+    };
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // --- wedgeRectCallout: the leader tail, absent entirely before.
+    // Its anchor is `adj1=204620`, `adj2=370030` of a `120 x 30` px box
+    // at `(67.5, 435)`, i.e. device `(373, 561)` — far outside the
+    // shape, which is what the family's unpinned guides are for.
+    for (x, y) in [(270u32, 513u32), (350, 552)] {
+        assert!(
+            is_shape(x, y),
+            "the callout's leader tail must be painted at ({x}, {y}) -- \
+             PowerPoint paints it and the bounding-box fallback did not"
+        );
+    }
+
+    // --- flowChartMagneticDrum: the cylinder's caps cut the box's own
+    // corners away, and the near cap's lip is stroked across the body.
+    for (x, y) in [(513u32, 551u32), (664, 634)] {
+        assert!(
+            !is_shape(x, y),
+            "the drum's cap must cut the box corner at ({x}, {y}) away -- \
+             the bounding-box fallback filled it in"
+        );
+    }
+    assert_eq!(
+        px(615, 592),
+        [56, 93, 138],
+        "the drum's near lip is stroked across the body at its own left \
+         extreme (path x=4); without it the shape reads as a rounded \
+         rectangle and this pixel is the plain fill"
+    );
+
+    // --- flowChartPunchedTape: the wave leaves three of the box's four
+    // corners empty, while the crest at path (15,0) reaches the top edge.
+    for (x, y) in [(724u32, 565u32), (896, 564), (726, 643)] {
+        assert!(
+            !is_shape(x, y),
+            "the tape's wave must leave the box corner at ({x}, {y}) \
+             empty -- the bounding-box fallback filled it in"
+        );
+    }
+    assert!(
+        is_shape(855, 566),
+        "and its right crest must reach the box's own top edge"
+    );
+}

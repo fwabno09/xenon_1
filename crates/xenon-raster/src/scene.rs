@@ -1639,6 +1639,86 @@ pub enum PathKind {
     /// is exact at every aspect ratio (unlike [`Self::RightArrow`]/
     /// [`Self::Snip1Rect`], which genuinely need the shape's `w`/`h`).
     FlowChartMagneticDisk,
+    /// `prstGeom prst="flowChartMagneticDrum"` (the "Direct Access
+    /// Storage" flowchart symbol) — [`Self::FlowChartMagneticDisk`]'s own
+    /// quarter-turn sibling: the same cylinder, lying on its side. No
+    /// `avLst` at all, so its geometry is a fixed formula.
+    ///
+    /// Its `<a:pathLst>` has the identical three-sub-path shape the disk's
+    /// own doc comment sets out (filled silhouette, a stroke-only lip,
+    /// then the silhouette again for its stroke), with the roles of the
+    /// two axes exchanged. In the `w="6" h="6"` path box, restated:
+    /// `moveTo (1,0)`; `lnTo (5,0)`; `arcTo wR="1" hR="3" stAng="3cd4"
+    /// swAng="cd2"`; `lnTo (1,6)`; `arcTo wR="1" hR="3" stAng="cd4"
+    /// swAng="cd2"`; `close` — and the lip `moveTo (5,0)`; `arcTo wR="1"
+    /// hR="3" stAng="3cd4" swAng="cd2"`, the *near* (left) half of the
+    /// right-hand cap.
+    ///
+    /// **Measured against PowerPoint's own export** rather than assumed
+    /// from the disk by symmetry (`Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide5's "Flussdiagramm: Datenträger mit
+    /// direktem Zugriff 9", device box `x 510..667.5`, `y 547.5..637.5`):
+    /// the straight top edge of the silhouette runs `x = 536..641`
+    /// against `536.25`/`641.25` predicted by the caps at path `x = 1`
+    /// and `x = 5`; the silhouette reaches `x = 509..669` at mid-height
+    /// against `510`/`667.5` plus the stroke's own half-width; and the
+    /// lip's stroke sits at `x = 614..617` on that same row against
+    /// `615` predicted (path `x = 4`, i.e. the right cap's own left
+    /// extreme).
+    ///
+    /// Same two scope facts as the disk: every coordinate is a fixed
+    /// fraction of `w` or of `h` independently (no `ss = min(w,h)` cross
+    /// term, so no per-shape formula and no aspect-ratio dependence), and
+    /// each half-ellipse is emitted as flattened chords rather than true
+    /// conic arcs — here through the shared [`ellipse_arc_local_at`],
+    /// whose own step rule bounds the deviation.
+    FlowChartMagneticDrum,
+    /// `prstGeom prst="flowChartPunchedTape"` (the "Punched Tape"
+    /// flowchart symbol) — a ribbon whose top and bottom edges carry the
+    /// *same* one-period wave, so the whole band appears to rise from
+    /// left to right. No `avLst`.
+    ///
+    /// One sub-path in a `w="20" h="20"` box: `moveTo (0,2)`; two
+    /// `arcTo wR="5" hR="2"` half-ellipses carrying the top edge
+    /// (bulging **down** through `(5,4)`, then **up** through `(15,0)`);
+    /// `lnTo (20,18)`; then the same pair mirrored on the bottom edge,
+    /// traversed right to left (up through `(15,16)`, then down through
+    /// `(5,20)`); `close` back up the left edge.
+    ///
+    /// **Measured against PowerPoint's own export** (the same slide's
+    /// "Flussdiagramm: Lochstreifen 10", device box `x 720..900`,
+    /// `y 562.5..645`, so `9 px` per path unit across and `4.125 px`
+    /// down). Reading the silhouette's own top and bottom edge off the
+    /// export column by column and converting back to path units, the
+    /// top edge runs `2.79` at `x = 0.44`, `3.76` at `x = 5.1`, `2.30`
+    /// at `x = 9.8`, `-0.12` at `x = 14.4` and `1.33` at `x = 19.8`,
+    /// against `2.82 / 4.00 / 2.59 / 0.01 / 1.41` predicted — every
+    /// column within one device pixel once the stroke's own outward
+    /// half-width is allowed for. The bottom edge matches the same model
+    /// about `y = 18` to the same tolerance, which is what establishes
+    /// that the two edges carry the wave **in phase** (a ribbon) rather
+    /// than mirrored (a lens).
+    ///
+    /// Aspect-ratio independent for the same reason the two flow-chart
+    /// cylinders are: every coordinate is a fixed fraction of `w` or of
+    /// `h` separately, with no `ss = min(w,h)` term.
+    FlowChartPunchedTape,
+    /// `prstGeom prst="wedgeRectCallout"` — [`Self::WedgeRoundRectCallout`]
+    /// with square corners. Identical `<a:gdLst>` (same two unpinned
+    /// `adj`s placing the tail anchor, same `dz` test choosing which edge
+    /// the tail leaves through, same `12`ths-of-the-box base vertices) and
+    /// an identical 16-vertex path, with the four corner arcs replaced by
+    /// the four box corners — so the two share one guide evaluation
+    /// ([`CalloutTail`]) and cannot drift apart.
+    WedgeRectCallout {
+        /// `adj1` (default `-20833`), the tail anchor's x offset from
+        /// centre as a fraction of `w`. Unpinned, exactly as
+        /// [`Self::WedgeRoundRectCallout`]'s is.
+        adj1: i32,
+        /// `adj2` (default `62500`), the anchor's y offset as a fraction
+        /// of `h`. Likewise unpinned.
+        adj2: i32,
+    },
     /// `prstGeom prst="smileyFace"` — round 8's addition, and this
     /// enum's first kind painted from *disjoint* pieces (a face, two
     /// eyes, and a mouth) rather than one outline. One `avLst` guide
@@ -2332,6 +2412,66 @@ fn round_f64_emu(v: f64) -> i64 {
     }
 }
 
+/// The callout family's own `<a:gdLst>`, evaluated once: the four base
+/// vertices that cut the tail's slot into each edge, plus the four
+/// candidate tail tips of which exactly one is the real anchor and the
+/// other three collapse onto their neighbours. Everything in the box's
+/// own `[0,w]x[0,h]` coordinates.
+///
+/// Shared by [`PathKind::WedgeRoundRectCallout`] and
+/// [`PathKind::WedgeRectCallout`], which author the identical guide list
+/// and differ only in their corners — so this exists specifically so the
+/// two cannot drift apart.
+struct CalloutTail {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+    xt: f64,
+    yt: f64,
+    xr: f64,
+    yr: f64,
+    xb: f64,
+    yb: f64,
+    xl: f64,
+    yl: f64,
+}
+
+/// Evaluate [`CalloutTail`] for a box of `wf x hf` and the two unpinned
+/// tail adjustments. Verbatim the guide chain both callout presets
+/// author; see [`PathKind::WedgeRoundRectCallout`] for the variant-level
+/// account.
+fn callout_tail_guides(wf: f64, hf: f64, adj1: i32, adj2: i32) -> CalloutTail {
+    let (hc, vc) = (wf / 2.0, hf / 2.0);
+    let d_x_pos = wf * f64::from(adj1) / 100_000.0;
+    let d_y_pos = hf * f64::from(adj2) / 100_000.0;
+    let (x_pos, y_pos) = (hc + d_x_pos, vc + d_y_pos);
+    // `dz = |dyPos| - |dxPos*h/w|`: is the anchor past the box's own
+    // diagonal (so the tail leaves top/bottom) or not (so it leaves
+    // left/right)?
+    let dz = d_y_pos.abs() - (d_x_pos * hf / wf).abs();
+    // `?: x y z` selects `y` when `x` is strictly positive.
+    let sel = |c: f64, a: f64, b: f64| if c > 0.0 { a } else { b };
+    let (xg1, xg2) = (sel(d_x_pos, 7.0, 2.0), sel(d_x_pos, 10.0, 5.0));
+    let (yg1, yg2) = (sel(d_y_pos, 7.0, 2.0), sel(d_y_pos, 10.0, 5.0));
+    let (x1, x2) = (wf * xg1 / 12.0, wf * xg2 / 12.0);
+    let (y1, y2) = (hf * yg1 / 12.0, hf * yg2 / 12.0);
+    CalloutTail {
+        x1,
+        x2,
+        y1,
+        y2,
+        xt: sel(dz, sel(d_y_pos, x1, x_pos), x1),
+        yt: sel(dz, sel(d_y_pos, 0.0, y_pos), 0.0),
+        xr: sel(dz, wf, sel(d_x_pos, x_pos, wf)),
+        yr: sel(dz, y1, sel(d_x_pos, y_pos, y1)),
+        xb: sel(dz, sel(d_y_pos, x_pos, x1), x1),
+        yb: sel(dz, sel(d_y_pos, y_pos, hf), hf),
+        xl: sel(dz, 0.0, sel(d_x_pos, 0.0, x_pos)),
+        yl: sel(dz, y1, sel(d_x_pos, y1, y_pos)),
+    }
+}
+
 /// [`ellipse_arc_local`] for an arc whose ellipse is **not** centered on
 /// the shape's own box center — `(cx, cy)` is that center in the shared
 /// local frame.
@@ -2513,6 +2653,13 @@ impl PathKind {
             | PathKind::Chevron { .. }
             | PathKind::WedgeRoundRectCallout { .. }
             | PathKind::FlowChartMagneticDisk
+            // Flattened arcs, and in the drum's case three sub-paths —
+            // see [`Self::drum_points`]/[`Self::punched_tape_points`].
+            | PathKind::FlowChartMagneticDrum
+            | PathKind::FlowChartPunchedTape
+            // `adj`-driven tail vertices reaching outside the box — see
+            // [`Self::arc_outline_points`].
+            | PathKind::WedgeRectCallout { .. }
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. }
             | PathKind::ChartLineSegment { .. } => None,
@@ -3830,6 +3977,8 @@ impl PathKind {
             PathKind::Teardrop { .. } => self.teardrop_points(w, h),
             PathKind::BlockArc { .. }
             | PathKind::Plaque { .. }
+            | PathKind::WedgeRectCallout { .. }
+            | PathKind::FlowChartPunchedTape
             | PathKind::WedgeRoundRectCallout { .. } => self.arc_outline_points(w, h),
             PathKind::Parallelogram { .. }
             | PathKind::Corner { .. }
@@ -3844,6 +3993,7 @@ impl PathKind {
             | PathKind::NoSmoking { .. }
             | PathKind::Funnel => self.ring_contours(w, h).and_then(|c| c.into_iter().next()),
             PathKind::FlowChartMagneticDisk => self.disk_points(),
+            PathKind::FlowChartMagneticDrum => self.drum_points(),
             PathKind::CustomPolygon { .. } => self.custom_polygon_local_points(paths),
             // Every remaining kind is a fixed straight-edge polygon --
             // `diamond`, `triangle`, `pentagon`, the flow-chart family.
@@ -3918,30 +4068,20 @@ impl PathKind {
                 Some(pts)
             }
             PathKind::WedgeRoundRectCallout { adj1, adj2, adj3 } => {
-                let (hc, vc) = (wf / 2.0, hf / 2.0);
-                let d_x_pos = wf * f64::from(adj1) / 100_000.0;
-                let d_y_pos = hf * f64::from(adj2) / 100_000.0;
-                let (x_pos, y_pos) = (hc + d_x_pos, vc + d_y_pos);
-                // `dz = |dyPos| - |dxPos*h/w|`: is the anchor past the
-                // box's own diagonal (so the tail leaves top/bottom) or
-                // not (so it leaves left/right)?
-                let dz = d_y_pos.abs() - (d_x_pos * hf / wf).abs();
-                // `?: x y z` selects `y` when `x` is strictly positive.
-                let sel = |c: f64, a: f64, b: f64| if c > 0.0 { a } else { b };
-                let (xg1, xg2) = (sel(d_x_pos, 7.0, 2.0), sel(d_x_pos, 10.0, 5.0));
-                let (yg1, yg2) = (sel(d_y_pos, 7.0, 2.0), sel(d_y_pos, 10.0, 5.0));
-                let (x1, x2) = (wf * xg1 / 12.0, wf * xg2 / 12.0);
-                let (y1, y2) = (hf * yg1 / 12.0, hf * yg2 / 12.0);
-                // The four candidate tail vertices. Three collapse onto
-                // their neighbours; only one grows a real tail.
-                let xl = sel(dz, 0.0, sel(d_x_pos, 0.0, x_pos));
-                let yl = sel(dz, y1, sel(d_x_pos, y1, y_pos));
-                let xt = sel(dz, sel(d_y_pos, x1, x_pos), x1);
-                let yt = sel(dz, sel(d_y_pos, 0.0, y_pos), 0.0);
-                let xr = sel(dz, wf, sel(d_x_pos, x_pos, wf));
-                let yr = sel(dz, y1, sel(d_x_pos, y_pos, y1));
-                let xb = sel(dz, sel(d_y_pos, x_pos, x1), x1);
-                let yb = sel(dz, sel(d_y_pos, y_pos, hf), hf);
+                let CalloutTail {
+                    x1,
+                    x2,
+                    y1,
+                    y2,
+                    xt,
+                    yt,
+                    xr,
+                    yr,
+                    xb,
+                    yb,
+                    xl,
+                    yl,
+                } = callout_tail_guides(wf, hf, adj1, adj2);
                 // Corner radius: circular in EMU, elliptical here.
                 let u1 = ss * f64::from(adj3.clamp(0, 50_000)) / 100_000.0;
                 let (rx, ry) = (2.0 * u1 / wf, 2.0 * u1 / hf);
@@ -3969,6 +4109,70 @@ impl PathKind {
                 pts.push(lf(0.0, y2));
                 pts.push(lf(xl, yl));
                 pts.push(lf(0.0, y1));
+                Some(pts)
+            }
+            PathKind::WedgeRectCallout { adj1, adj2 } => {
+                let CalloutTail {
+                    x1,
+                    x2,
+                    y1,
+                    y2,
+                    xt,
+                    yt,
+                    xr,
+                    yr,
+                    xb,
+                    yb,
+                    xl,
+                    yl,
+                } = callout_tail_guides(wf, hf, adj1, adj2);
+                // The same 16 `lnTo`s as the rounded sibling above, with
+                // the box's own four corners where its corner arcs are.
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x1, 0.0),
+                    lf(xt, yt),
+                    lf(x2, 0.0),
+                    lf(wf, 0.0),
+                    lf(wf, y1),
+                    lf(xr, yr),
+                    lf(wf, y2),
+                    lf(wf, hf),
+                    lf(x2, hf),
+                    lf(xb, yb),
+                    lf(x1, hf),
+                    lf(0.0, hf),
+                    lf(0.0, y2),
+                    lf(xl, yl),
+                    lf(0.0, y1),
+                ])
+            }
+            PathKind::FlowChartPunchedTape => {
+                // `w="20" h="20"` path box -> this module's own centered
+                // frame: `lf20 = n/10 - 1` on both axes. The four arc
+                // ellipses all have path radii `(5, 2)`, i.e. local
+                // `(0.5, 0.2)`, and sit at the four wave extrema's own
+                // centres. See this variant's own doc comment for the
+                // source path and the export measurement.
+                const RX: f64 = 0.5;
+                const RY: f64 = 0.2;
+                let arc = |cx: f32, cy: f32, st: i32, sw: i32| {
+                    ellipse_arc_local_at(5.0, 2.0, RX, RY, cx, cy, st, sw)
+                };
+                // Top edge: down through path `(5,4)`, then up through
+                // `(15,0)`.
+                let mut pts = arc(-0.5, -0.8, HALF_TURN_60K, -HALF_TURN_60K);
+                pts.extend(
+                    arc(0.5, -0.8, HALF_TURN_60K, HALF_TURN_60K)
+                        .into_iter()
+                        .skip(1),
+                );
+                // `lnTo (20,18)` lands exactly on the next arc's own
+                // first vertex, so it needs no entry of its own. Bottom
+                // edge, right to left: up through `(15,16)`, then down
+                // through `(5,20)`; `close` runs the left edge back up.
+                pts.extend(arc(0.5, 0.8, 0, -HALF_TURN_60K));
+                pts.extend(arc(-0.5, 0.8, 0, HALF_TURN_60K).into_iter().skip(1));
                 Some(pts)
             }
             PathKind::Plaque { adj } => {
@@ -4619,6 +4823,74 @@ impl PathKind {
             (-kx, cy + ry),
             (-1.0, cy + ky),
             (-1.0, cy),
+        ])
+    }
+
+    /// [`PathKind::FlowChartMagneticDrum`]'s filled silhouette — the
+    /// geometry of both its filled sub-path 1 and its stroking sub-path 3
+    /// — as a flattened outline in the shared centered `[-1,1]^2` local
+    /// frame. `None` for every other kind.
+    ///
+    /// Takes no `w`/`h` for the same reason [`Self::disk_points`] does
+    /// not: every coordinate is a fixed fraction of one axis.
+    ///
+    /// The `w="6" h="6"` path box maps by `lf = n/3 - 1` on both axes, so
+    /// the two cap ellipses (path centres `(1,3)` and `(5,3)`, path radii
+    /// `(1,3)`) become local centres `(-2/3, 0)` and `(2/3, 0)` with
+    /// local radii `(1/3, 1)`. The outline is the right cap's **right**
+    /// half swept from its top (`3cd4`) through `(6,3)` to its bottom,
+    /// then the left cap's **left** half from its bottom (`cd4`) through
+    /// `(0,3)` to its top; the two straight edges between them are the
+    /// source's own `lnTo (1,6)` and its `close`, and neither needs a
+    /// vertex of its own because each arc already begins exactly where
+    /// the preceding straight edge lands.
+    #[must_use]
+    pub fn drum_points(self) -> Option<Vec<(f32, f32)>> {
+        if self != PathKind::FlowChartMagneticDrum {
+            return None;
+        }
+        let arc = |cx: f32, st: i32| {
+            ellipse_arc_local_at(1.0, 3.0, 1.0 / 3.0, 1.0, cx, 0.0, st, HALF_TURN_60K)
+        };
+        // Right cap, top -> right -> bottom (`3cd4` = 270 degrees).
+        let mut points = arc(2.0 / 3.0, 16_200_000);
+        // Left cap, bottom -> left -> top (`cd4` = 90 degrees).
+        points.extend(arc(-2.0 / 3.0, 5_400_000));
+        Some(points)
+    }
+
+    /// [`PathKind::FlowChartMagneticDrum`]'s own **stroke-only** near lip
+    /// — [`Self::disk_lip_points`]'s quarter-turn sibling, and the line
+    /// that makes the shape read as a drum seen end-on rather than as a
+    /// rounded rectangle. Same cubic-control-point layout that function
+    /// uses (start, then three points per quarter arc), for the same
+    /// `stroke_quad_curve` primitive. `None` for every other kind.
+    ///
+    /// Source sub-path 2, in the `w="6" h="6"` box: `moveTo (5,0)`,
+    /// `arcTo wR="1" hR="3" stAng="3cd4" swAng="cd2"` — the right cap's
+    /// **left** half, from its top `(5,0)` through `(4,3)` to its bottom
+    /// `(5,6)`. In the local frame that is the ellipse centred `(2/3, 0)`
+    /// with radii `(1/3, 1)`, left half; the export puts that arc's own
+    /// leftmost point at device `x = 615.5` against `615` predicted (see
+    /// the variant's doc comment).
+    #[must_use]
+    pub fn drum_lip_points(self) -> Option<Vec<(f32, f32)>> {
+        if self != PathKind::FlowChartMagneticDrum {
+            return None;
+        }
+        // Ellipse center `(cx, 0)`, local radii `(rx, 1)`.
+        let (cx, rx) = (2.0 / 3.0, 1.0 / 3.0);
+        let (kx, ky) = (QUARTER_ARC_KAPPA * rx, QUARTER_ARC_KAPPA);
+        Some(vec![
+            (cx, -1.0),
+            // Top rim -> left of the rim ellipse.
+            (cx - kx, -1.0),
+            (cx - rx, -ky),
+            (cx - rx, 0.0),
+            // Left of the rim ellipse -> bottom rim.
+            (cx - rx, ky),
+            (cx - kx, 1.0),
+            (cx, 1.0),
         ])
     }
 
@@ -7726,6 +7998,289 @@ mod tests {
     fn round8_kinds_are_not_static_polygon_kinds() {
         assert_eq!(PathKind::FlowChartMagneticDisk.polygon_points(), None);
         assert_eq!(PathKind::SmileyFace { adj: 4_653 }.polygon_points(), None);
+    }
+
+    /// `flowChartMagneticDrum`'s silhouette: the disk's own test a
+    /// quarter turn over. The four coordinates its `<a:pathLst>` pins
+    /// exactly, converted from the preset's `w=6,h=6` path box into the
+    /// shared `[-1,1]^2` frame: `(5,0)` -> `(2/3,-1)`, `(6,3)` ->
+    /// `(1,0)`, `(5,6)` -> `(2/3,1)`, `(1,6)` -> `(-2/3,1)`, `(0,3)` ->
+    /// `(-1,0)`, `(1,0)` -> `(-2/3,-1)`.
+    ///
+    /// The last assertion is the actual defect: before this run the
+    /// preset fell through to `PathKind::Rect` and painted its whole
+    /// bounding box, so the four corners the cylinder's caps cut away
+    /// were filled in.
+    #[test]
+    fn drum_points_trace_the_lying_cylinder_not_its_bounding_box() {
+        let got = PathKind::FlowChartMagneticDrum
+            .drum_points()
+            .expect("the magnetic drum has silhouette points");
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+        let two_thirds = 2.0 / 3.0;
+        assert!(
+            got.len() % 2 == 0,
+            "two equal arcs, one per cap: {}",
+            got.len()
+        );
+        let n = got.len() / 2;
+        assert!(
+            close(got[0], (two_thirds, -1.0)),
+            "right cap starts at the box's own top edge, w/6 in from the \
+             right -- the far end of the source's own `lnTo (5,0)`: {:?}",
+            got[0]
+        );
+        assert!(
+            close(got[n / 2], (1.0, 0.0)),
+            "right cap's apex touches the box's own right edge: {:?}",
+            got[n / 2]
+        );
+        assert!(
+            close(got[n - 1], (two_thirds, 1.0)),
+            "right cap ends on the bottom edge: {:?}",
+            got[n - 1]
+        );
+        assert!(
+            close(got[n], (-two_thirds, 1.0)),
+            "left cap starts at the far end of the source's own \
+             `lnTo (1,6)`: {:?}",
+            got[n]
+        );
+        assert!(
+            close(got[n + n / 2], (-1.0, 0.0)),
+            "left cap's apex touches the box's own left edge: {:?}",
+            got[n + n / 2]
+        );
+        assert!(
+            close(got[2 * n - 1], (-two_thirds, -1.0)),
+            "left cap ends on the top edge; the closing edge back to \
+             got[0] is the drum's own top side: {:?}",
+            got[2 * n - 1]
+        );
+        // Corners genuinely cut away -- the bug. At |y| >= 0.9 the true
+        // cap arc is at |x| <= 1 - (1 - sqrt(1-0.81))/3 = 0.813, so no
+        // vertex may come within 0.15 of the box's own left/right edge.
+        for &(x, y) in &got {
+            assert!(
+                (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                "vertex {:?} escapes the shape's own box",
+                (x, y)
+            );
+            if y.abs() >= 0.9 {
+                assert!(
+                    x.abs() <= 0.85,
+                    "near the box's own top/bottom edge the outline must \
+                     stay well clear of its left/right edge -- that empty \
+                     corner is precisely what the Rect fallback filled \
+                     in: {:?}",
+                    (x, y)
+                );
+            }
+        }
+    }
+
+    /// The drum's stroke-only lip: one open, two-segment cubic
+    /// (`1 + 3*2 = 7` points) running from the right cap's top rim,
+    /// through the point directly left of its centre, to its bottom rim
+    /// -- the *near* half of the same ellipse whose far half
+    /// `drum_points` already traced. Without it the shape reads as a
+    /// rounded rectangle.
+    #[test]
+    fn drum_lip_points_are_an_open_two_segment_cubic_across_the_near_cap() {
+        let got = PathKind::FlowChartMagneticDrum
+            .drum_lip_points()
+            .expect("the magnetic drum has a lip arc");
+        assert_eq!(got.len(), 7, "moveTo + two cubic segments");
+        let two_thirds = 2.0 / 3.0;
+        assert!((got[0].0 - two_thirds).abs() < 1e-6 && (got[0].1 + 1.0).abs() < 1e-6);
+        assert!(
+            (got[3].0 - 1.0 / 3.0).abs() < 1e-6 && got[3].1.abs() < 1e-6,
+            "the first segment ends directly left of the cap ellipse's \
+             own centre, at cx - rx = 2/3 - 1/3: {:?}",
+            got[3]
+        );
+        assert!((got[6].0 - two_thirds).abs() < 1e-6 && (got[6].1 - 1.0).abs() < 1e-6);
+        // It bows *into* the body. An arc drawn the other way would
+        // trace the silhouette's own right edge and be invisible.
+        assert!(
+            got[3].0 < got[0].0,
+            "the lip must bow toward the body, not away from it"
+        );
+        // Both endpoints coincide with the silhouette's own right-cap
+        // endpoints, so the lip closes the cap face exactly.
+        let outline = PathKind::FlowChartMagneticDrum
+            .drum_points()
+            .expect("points");
+        let n = outline.len() / 2;
+        assert!((got[0].0 - outline[0].0).abs() < 1e-5 && (got[0].1 - outline[0].1).abs() < 1e-5);
+        assert!(
+            (got[6].0 - outline[n - 1].0).abs() < 1e-5
+                && (got[6].1 - outline[n - 1].1).abs() < 1e-5
+        );
+    }
+
+    /// `flowChartPunchedTape`'s ribbon. The defining fact, and the one a
+    /// bounding box cannot have: **both edges carry the same wave**, so
+    /// at any x the band's own thickness is constant while its centre
+    /// line rises left to right. Checked at the two wave extrema, in the
+    /// preset's own `w=20,h=20` path box converted to `[-1,1]^2`
+    /// (`lf = n/10 - 1`): at path `x = 5` the edges are `y = 4` and
+    /// `y = 20` (local `-0.6` and `1.0`), at path `x = 15` they are
+    /// `y = 0` and `y = 16` (local `-1.0` and `0.6`).
+    #[test]
+    fn punched_tape_points_put_the_same_wave_on_both_edges() {
+        let got = PathKind::FlowChartPunchedTape
+            .arc_outline_points(1_714_512, 785_818)
+            .expect("the punched tape has an outline");
+        // Edge samples: the extreme y at a given x, from each half.
+        let at = |x: f32, top: bool| -> f32 {
+            got.iter()
+                .filter(|&&(px, _)| (px - x).abs() < 0.02)
+                .map(|&(_, py)| py)
+                .fold(if top { f32::MAX } else { f32::MIN }, |m, y| {
+                    if top {
+                        m.min(y)
+                    } else {
+                        m.max(y)
+                    }
+                })
+        };
+        // Path x = 5 -> local -0.5; path x = 15 -> local 0.5.
+        let (left_top, left_bot) = (at(-0.5, true), at(-0.5, false));
+        let (right_top, right_bot) = (at(0.5, true), at(0.5, false));
+        assert!(
+            (left_top - -0.6).abs() < 0.02,
+            "left crest's top edge dips to path y=4: {left_top}"
+        );
+        assert!(
+            (left_bot - 1.0).abs() < 0.02,
+            "and its bottom edge reaches the box's own bottom, path y=20: {left_bot}"
+        );
+        assert!(
+            (right_top - -1.0).abs() < 0.02,
+            "right crest's top edge reaches the box's own top, path y=0: {right_top}"
+        );
+        assert!(
+            (right_bot - 0.6).abs() < 0.02,
+            "and its bottom edge rises to path y=16: {right_bot}"
+        );
+        // In phase, not mirrored: the band's thickness is the same at
+        // both extrema (a lens would pinch or bulge).
+        assert!(
+            ((left_bot - left_top) - (right_bot - right_top)).abs() < 0.02,
+            "the two edges must carry the wave in phase: {} vs {}",
+            left_bot - left_top,
+            right_bot - right_top
+        );
+        // And the corners are cut: at the box's own left edge the
+        // outline spans only path y=2..18, not the full box.
+        for &(x, y) in &got {
+            assert!(
+                (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                "vertex {:?} escapes the shape's own box",
+                (x, y)
+            );
+        }
+        let left_edge: Vec<f32> = got
+            .iter()
+            .filter(|&&(x, _)| x < -0.995)
+            .map(|&(_, y)| y)
+            .collect();
+        assert!(!left_edge.is_empty(), "the outline must reach the left edge");
+        for y in left_edge {
+            assert!(
+                (-0.85..=0.85).contains(&y),
+                "the left edge runs path y=2..18 (local -0.8..0.8), never \
+                 the box's own full height -- filling those corners is \
+                 exactly what the Rect fallback did: {y}"
+            );
+        }
+    }
+
+    /// `wedgeRectCallout`'s tail, at the adjustments
+    /// `lo_sd_tdf114848.pptx`'s own `slideLayout4.xml` authors
+    /// (`adj1=204620`, `adj2=370030` on a `1143008 x 285752` EMU box).
+    /// The anchor is far outside the shape, which is the whole point of
+    /// the family's unpinned guides -- and the leader line it draws is
+    /// what was missing while this preset painted its bounding box.
+    #[test]
+    fn wedge_rect_callout_grows_a_tail_that_reaches_its_unpinned_anchor() {
+        let (w, h) = (1_143_008_i64, 285_752_i64);
+        let got = PathKind::WedgeRectCallout {
+            adj1: 204_620,
+            adj2: 370_030,
+        }
+        .arc_outline_points(w, h)
+        .expect("the callout has an outline");
+        assert_eq!(got.len(), 16, "four corners, four edges, four tail slots");
+        // `xPos = hc + w*adj1/100000` -> local `2*adj1/100000`;
+        // `yPos = vc + h*adj2/100000` -> local `2*adj2/100000`.
+        let (tip_x, tip_y) = (2.0 * 2.046_20_f32, 2.0 * 3.700_30_f32);
+        assert!(
+            got.iter()
+                .any(|&(x, y)| (x - tip_x).abs() < 1e-3 && (y - tip_y).abs() < 1e-3),
+            "the tail tip must land on the authored anchor ({tip_x}, {tip_y}): {got:?}"
+        );
+        // Every other vertex stays on the box itself -- the tail is one
+        // spike, not a distorted body.
+        let off_box = got
+            .iter()
+            .filter(|&&(x, y)| x.abs() > 1.001 || y.abs() > 1.001)
+            .count();
+        assert_eq!(off_box, 1, "exactly one vertex leaves the box: {got:?}");
+        // `dz > 0` here, so the tail leaves through the **bottom** edge,
+        // and `dxPos > 0` puts its base at w*7/12 and w*10/12 -> local
+        // 2*7/12-1 = 1/6 and 2*10/12-1 = 2/3.
+        for want in [1.0 / 6.0_f32, 2.0 / 3.0_f32] {
+            assert!(
+                got.iter()
+                    .any(|&(x, y)| (x - want).abs() < 1e-3 && (y - 1.0).abs() < 1e-3),
+                "the tail's base must cut the bottom edge at x={want}: {got:?}"
+            );
+        }
+        // The square-cornered member really does have square corners --
+        // the one thing that distinguishes it from its rounded sibling.
+        for corner in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            assert!(
+                got.iter()
+                    .any(|&(x, y)| (x - corner.0).abs() < 1e-6 && (y - corner.1).abs() < 1e-6),
+                "box corner {corner:?} must be a vertex: {got:?}"
+            );
+        }
+    }
+
+    /// The shared guide evaluation must give the rounded and the square
+    /// callout the *same* tail for the same adjustments -- the reason
+    /// [`CalloutTail`] exists.
+    #[test]
+    fn both_callouts_place_their_tail_identically() {
+        let (w, h) = (1_143_008_i64, 285_752_i64);
+        let square = PathKind::WedgeRectCallout {
+            adj1: -20_833,
+            adj2: 62_500,
+        }
+        .arc_outline_points(w, h)
+        .expect("outline");
+        let round = PathKind::WedgeRoundRectCallout {
+            adj1: -20_833,
+            adj2: 62_500,
+            adj3: 16_667,
+        }
+        .arc_outline_points(w, h)
+        .expect("outline");
+        let tip = |pts: &[(f32, f32)]| -> (f32, f32) {
+            *pts.iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("non-empty")
+        };
+        let (sx, sy) = tip(&square);
+        let (rx, ry) = tip(&round);
+        assert!(
+            (sx - rx).abs() < 1e-6 && (sy - ry).abs() < 1e-6,
+            "both callouts must anchor their tail at the same point: \
+             ({sx}, {sy}) vs ({rx}, {ry})"
+        );
     }
 
     /// `flowChartMagneticDisk`'s silhouette, checked against the four

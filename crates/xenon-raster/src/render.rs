@@ -1956,7 +1956,18 @@ fn paint_scene(
             // contour of four corner arcs and 15 straight segments. Its
             // tail deliberately reaches outside the box, which the
             // polygon primitives handle without special-casing.
-            | PathKind::WedgeRoundRectCallout { .. } => {
+            | PathKind::WedgeRoundRectCallout { .. }
+            // Corpus sweep (`lo_sd_tdf114848.pptx` slide5, via its own
+            // `slideLayout4.xml`): `wedgeRectCallout` is the rounded
+            // callout above with square corners and shares its guide
+            // evaluation outright, so it shares this arm too -- including
+            // the tail that reaches far outside the box, which the
+            // polygon primitives already handle unclamped. Without it the
+            // leader line from the callout to the cylinder is simply
+            // missing. `flowChartPunchedTape` is one flattened-arc
+            // contour of exactly this arm's kind.
+            | PathKind::WedgeRectCallout { .. }
+            | PathKind::FlowChartPunchedTape => {
                 // Corpus sweep phase 2 batch 5 (`lo_sd_tdf114848.pptx`
                 // slide 6's "Block Arc 17" and "Plaque 13"): both
                 // previously painted their bounding box.
@@ -2150,6 +2161,36 @@ fn paint_scene(
                     // closing `stroke_quad_polygon` above. Without it the
                     // shape reads as a rounded rectangle, not a drum.
                     if let Some(lip) = kind.disk_lip_points() {
+                        backend.stroke_quad_curve(&quad, &lip, stroke, width_px, style);
+                    }
+                }
+            }
+            PathKind::FlowChartMagneticDrum => {
+                // Corpus sweep (`lo_sd_tdf114848.pptx` slide5, via its
+                // own `slideLayout4.xml`): the disk arm above, a quarter
+                // turn over. Same three sub-paths, same several-backend-
+                // calls-from-one-arm technique, same "no `local_ext`
+                // needed" fact -- every coordinate is a fixed fraction of
+                // one axis (`PathKind::FlowChartMagneticDrum`'s own doc
+                // comment records the measurement against PowerPoint's
+                // export, including the lip's own position).
+                let points = kind.drum_points().unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                    // Sub-path 2: the stroke-only near lip of the
+                    // right-hand cap -- an *open* curve, so
+                    // `stroke_quad_curve`, exactly as the disk's is.
+                    // Without it the shape reads as a rounded rectangle.
+                    if let Some(lip) = kind.drum_lip_points() {
                         backend.stroke_quad_curve(&quad, &lip, stroke, width_px, style);
                     }
                 }

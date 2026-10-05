@@ -254,6 +254,18 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
             adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ2),
             adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ3),
         },
+        // Corpus sweep (`lo_sd_tdf114848.pptx` slide5, via its own
+        // `slideLayout4.xml`): the square-cornered member of the same
+        // family, authoring the identical two unpinned anchor guides
+        // (that slide's own `adj1=204620`, `adj2=370030` put the anchor
+        // well outside the shape -- exactly the case the family's
+        // no-clamp rule exists for). It fell through to the bounding-box
+        // `PathKind::Rect` below, which painted the body and dropped the
+        // leader tail entirely.
+        "wedgeRectCallout" => PathKind::WedgeRectCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ2),
+        },
         "blockArc" => PathKind::BlockArc {
             st_ang: extract_named_adj_guide_value(text, "adj1")
                 .unwrap_or(BLOCK_ARC_DEFAULT_ST_ANG),
@@ -511,6 +523,16 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `::SmileyFace` for the full fetched-formula account of both,
         // including the two disclosed approximations.
         "flowChartMagneticDisk" => PathKind::FlowChartMagneticDisk,
+        // Corpus sweep (`lo_sd_tdf114848.pptx` slide5, via its own
+        // `slideLayout4.xml`): two more `avLst`-free flow-chart presets
+        // that fell through to the bounding-box `PathKind::Rect` below --
+        // the magnetic *drum* (the disk a quarter turn over) and the
+        // punched tape (a ribbon with a one-period wave on both edges).
+        // Both geometries are measured against PowerPoint's own export of
+        // that slide; see `xenon_raster::scene::PathKind::
+        // FlowChartMagneticDrum`/`::FlowChartPunchedTape`.
+        "flowChartMagneticDrum" => PathKind::FlowChartMagneticDrum,
+        "flowChartPunchedTape" => PathKind::FlowChartPunchedTape,
         "smileyFace" => PathKind::SmileyFace {
             adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
         },
@@ -3420,6 +3442,50 @@ mod tests {
             prst_geom_kind(&fixture_form),
             Some(PathKind::Rect),
             "pre-fix behaviour, pinned so a regression is loud"
+        );
+    }
+
+    /// Corpus sweep: the three presets `lo_sd_tdf114848.pptx` slide5
+    /// reaches through its own `slideLayout4.xml` and that fell through
+    /// to the silent `PathKind::Rect` bounding-box fallback. Each is
+    /// exercised with the layout's own authored spelling.
+    #[test]
+    fn prst_geom_kind_reads_the_tdf114848_layout_presets_as_their_own_kinds() {
+        let drum = bag_with(br#"<a:prstGeom prst="flowChartMagneticDrum"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&drum),
+            Some(PathKind::FlowChartMagneticDrum),
+            "pre-fix this fell through to the Rect bounding box"
+        );
+        let tape = bag_with(br#"<a:prstGeom prst="flowChartPunchedTape"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&tape),
+            Some(PathKind::FlowChartPunchedTape),
+            "pre-fix this fell through to the Rect bounding box"
+        );
+        // The layout authors both adjustments explicitly, and both put
+        // the tail anchor well outside the shape -- the family's guides
+        // are deliberately unpinned, so they must arrive verbatim.
+        let callout = bag_with(
+            br#"<a:prstGeom prst="wedgeRectCallout"><a:avLst><a:gd name="adj1" fmla="val 204620"/><a:gd name="adj2" fmla="val 370030"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&callout),
+            Some(PathKind::WedgeRectCallout {
+                adj1: 204_620,
+                adj2: 370_030,
+            }),
+            "pre-fix this painted the body and dropped the leader tail"
+        );
+        // Absent guides fall back to the family's own ECMA defaults, the
+        // same two `wedgeRoundRectCallout` already uses.
+        let bare = bag_with(br#"<a:prstGeom prst="wedgeRectCallout"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::WedgeRectCallout {
+                adj1: -20_833,
+                adj2: 62_500,
+            })
         );
     }
 
