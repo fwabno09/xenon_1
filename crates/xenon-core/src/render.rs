@@ -10727,6 +10727,8 @@ fn build_glyph_runs(
         let reference_top_offset_emu = reference.line_top_offset_emu;
         let reference_line_start_offset_emu = reference.line_start_offset_emu;
         let reference_color = reference.color;
+        let reference_bold = reference.bold;
+        let reference_italic = reference.italic;
         let reference_font_bytes = reference.font_bytes.unwrap_or(CARLITO_REGULAR);
         // `a:buSzPct`/`a:buSzPts` against the paragraph's own reference
         // run size -- `Pts` is already an absolute centipoint size (see
@@ -10768,14 +10770,44 @@ fn build_glyph_runs(
         // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
         // the overwhelmingly common default (host fonts disabled) case, so
         // `bullet_font_bytes` still resolves exactly as before then.
+        // **An auto-number inherits its paragraph's own first run's
+        // weight and slant; an `a:buChar` does not.**
+        //
+        // `a:buFont` carries no `@b`/`@i` of its own, so a mark's weight
+        // can only ever be inherited or assumed. For a literal
+        // `a:buChar` this pass has always assumed regular, and that stays
+        // -- a symbol-font mark has no meaningful "bold" and no export
+        // measures otherwise. An auto-number is different in kind: it is
+        // *text PowerPoint generates for the paragraph*, and it is styled
+        // like the paragraph's own opening text. Measured on
+        // `Test_Examples/pptx/
+        // poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // slide22, whose list items each open with a bold-italic run
+        // ("**Caring** about students (…)"): the real PowerPoint export's
+        // "1." is visibly slanted and heavy, matching that run's own
+        // bold-italic "Ca" beside it, where this engine painted an
+        // upright regular "1.".
+        //
+        // `reference` is this paragraph's own first line, so its already-
+        // resolved `bold`/`italic` are exactly the run the mark follows.
+        // These select the FACE (`resolve_face`/`host_face`); the flags
+        // are set on the paint entry to match, where they are inert while
+        // `font_bytes` is `Some` -- `GlyphRunPaint::bold`'s own doc
+        // comment: the faux stroke/shear fires only on the `None`
+        // fallback, so a real bold face is never emboldened twice.
+        let (mark_bold, mark_italic) = if is_bu_char {
+            (false, false)
+        } else {
+            (reference_bold, reference_italic)
+        };
         let host_bullet_font_bytes = pb
             .font_typeface
             .as_deref()
-            .and_then(|tf| host_face(tf, false, false));
+            .and_then(|tf| host_face(tf, mark_bold, mark_italic));
         let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
             pb.font_typeface
                 .as_deref()
-                .map(|tf| resolve_face(family_for_typeface(tf), false, false))
+                .map(|tf| resolve_face(family_for_typeface(tf), mark_bold, mark_italic))
                 .unwrap_or(reference_font_bytes)
         });
         // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
@@ -10948,8 +10980,8 @@ fn build_glyph_runs(
                 // `ResolvedParagraphBullet::color` for the two exports
                 // that measure both halves of this.
                 color: pb.color.map_or(reference_color, resolved_color_to_rgba8),
-                bold: false,
-                italic: false,
+                bold: mark_bold,
+                italic: mark_italic,
                 font_bytes: Some(bullet_font_bytes),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
@@ -15695,6 +15727,62 @@ mod build_glyph_runs_wrapping_tests {
             vec!["1.", "1.", "2.", "2."],
             "a nested level must run its own counter, and returning to the \
              outer level must continue the outer one: {glyph_runs:?}"
+        );
+    }
+
+    /// **An auto-number mark takes its paragraph's own first run's weight
+    /// and slant; a literal `a:buChar` mark stays regular.**
+    ///
+    /// Measured on `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22,
+    /// whose list items each open with a bold-italic run ("**Caring**
+    /// about students (…)"): the real PowerPoint export's "1." is slanted
+    /// and heavy, matching that opening run's own bold-italic letters
+    /// beside it. A symbol `a:buChar` has no such inheritance measured
+    /// anywhere, and keeps the regular weight this pass always assumed.
+    #[test]
+    fn build_glyph_runs_gives_an_autonum_mark_its_reference_runs_weight_and_slant() {
+        let shape_id = ObjectId::from_key("bullet_autonum_bi#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Numbered text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let styles = [ResolvedRunStyle {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            bold: true,
+            italic: true,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            typeface: None,
+            family: FontFamily::Carlito,
+        }];
+
+        let auto = autonum_bullets(shape_id, 1, 0, None);
+        let glyph_runs =
+            build_glyph_runs(vec![run.clone()], &styles, &[], &[], &[], &auto, &scene);
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let mark = &glyph_runs[1].1;
+        assert!(
+            mark.bold && mark.italic,
+            "an auto-number must follow its own first run's bold/italic: {mark:?}"
+        );
+        assert_eq!(
+            mark.font_bytes,
+            glyph_runs[0].1.font_bytes,
+            "and must therefore have selected the same real face that run did"
+        );
+
+        let ch = [char_bullet_for(shape_id, 0, "\u{2022}")];
+        let char_runs = build_glyph_runs(vec![run], &styles, &[], &[], &[], &ch, &scene);
+        assert_eq!(char_runs.len(), 2, "{char_runs:?}");
+        let char_mark = &char_runs[1].1;
+        assert!(
+            !char_mark.bold && !char_mark.italic,
+            "an a:buChar mark must keep the regular weight this pass has \
+             always assumed: {char_mark:?}"
         );
     }
 
