@@ -955,6 +955,111 @@ impl TextInsets {
 /// [`TextInsets::line_spacing_pct1000`]).
 pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 
+/// The line-spacing factor a shape's own [`TextInsets::
+/// line_spacing_pct1000`] carries — **resolved** from the deck, not
+/// hardcoded per placeholder kind.
+///
+/// Order, closest-wins:
+/// 1. the matching master `p:txStyles` entry's own `a:lvlNpPr/a:lnSpc/
+///    a:spcPct` ([`master_tx_style_spacing`]), when the deck's master
+///    authors such an entry at all;
+/// 2. `100_000` when it authors the entry but no `a:lnSpc` **percentage**
+///    — ECMA's own default, not a carried-over built-in. An exact
+///    `a:spcPts` lands here too: an absolute line height is not a
+///    percentage of the font's own ascent, and it is honoured on its own
+///    path instead ([`exact_line_spacing_line_top_offset_emu`] for the
+///    first baseline, `crate::render`'s `authored_line_advance_emu` for
+///    the advance between lines);
+/// 3. only when the master authors **no** `p:txStyles` entry for this
+///    placeholder kind (or there is no master to read): PowerPoint's own
+///    built-in style, which for a title/`ctrTitle` is
+///    [`TITLE_LINE_SPACING_PCT1000`] (85%) and 100% otherwise.
+///
+/// A shape that is not a placeholder never consults the tier and stays
+/// at `100_000`, exactly as before.
+///
+/// **Why this replaced an unconditional 85% for every title.** That
+/// constant's own doc comment already stated the condition — PowerPoint's
+/// built-in `titleStyle` carries `a:lnSpc/a:spcPct val="85000"` *when a
+/// deck's master authors no `p:txStyles` of its own* — but the code
+/// applied it to every title regardless, and almost every real deck
+/// authors `p:txStyles`.
+///
+/// Measured on real PowerPoint exports at 96 DPI, dark-row band profiles
+/// of each title's own resolved box, pitch expressed as a multiple of the
+/// run's own em:
+///
+/// * `Test_Examples/pptx/poi_alterman_security.pptx` — master authors
+///   `p:titleStyle/a:lvl1pPr` with **no** `a:lnSpc`. Across the 13 of its
+///   slides whose title wraps to two measurable lines (28/32/36/40/44pt),
+///   PowerPoint's own pitch is **1.2000, 1.2000, 1.2000, 1.2000, 1.2000,
+///   1.2000, 1.2000, 1.2000, 1.2054, 1.1812, 1.1932, 1.2188** em — i.e.
+///   exactly [`default_line_pitch_emu`] with **no** 85% applied. This
+///   engine rendered 1.0125–1.0568 em (that pitch × 0.85). On slide 1,
+///   x 60..900: PowerPoint's two title bands are y 251..299 and
+///   y 315..363 (pitch 64px); this engine's were y 254..302 and
+///   y 309..357 (pitch 55px). 40pt = 53.33px em, so 64px is 1.2000em and
+///   55px is 1.0312em.
+/// * `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+///   slide11 — a **different** deck, same shape of master, 36pt title:
+///   PowerPoint 1.2083em against this engine's 1.0208em.
+/// * The same deck's slides 5, 8 and 9 author `a:lnSpc/a:spcPct
+///   val="90000"` on the title paragraph itself and measure 1.0833,
+///   1.0982, 1.0833em = 0.90 × 1.2em — which this engine already
+///   matched, because an authored `a:lnSpc` replaces this factor outright
+///   rather than composing with it (`crate::render::build_glyph_runs`'s
+///   own `first_line_spacing_pct1000`). Those rows are what make the
+///   defect specifically the *unauthored* case.
+/// * `Test_Examples/pptx/lo_sd_tdf160591.pptx` slide1's top-anchored
+///   `title` has a master `p:titleStyle` with no `a:lnSpc`, and its ink
+///   sits a measured 8px below the 85% prediction. Its theme font is
+///   Century Gothic, whose installed `OS/2 usWinAscent` is 1989/2048 =
+///   0.9712 against Carlito's 0.9502, so the font substitution accounts
+///   for at most ~1.2px of that — the rest was the 85%.
+/// * `Test_Examples/pptx/lo_sd_slide-sections.pptx` slide1's master
+///   `p:titleStyle` authors `<a:lnSpc><a:spcPct val="90000"/></a:lnSpc>`,
+///   and its title ink centre sits exactly midway between the 85% and
+///   100% predictions (47.0 and 49.0 device px against PowerPoint's
+///   50.5) — which is what rule 1's 90% resolves to.
+///
+/// The fixture the unconditional 85% was originally justified against,
+/// `poi_bug58144-headers-footers-2007.pptx` slide1, is unaffected either
+/// way: its title is `anchor="ctr"`, and `crate::render::
+/// build_glyph_runs`' own anchor pass deliberately re-anchors such a
+/// block off **unscaled** metrics (that pass's own doc comment says so,
+/// and names that very fixture), so that fixture never exercised this
+/// factor at all.
+///
+/// **`a:bodyPr@compatLnSpc` is deliberately NOT consulted here**, having
+/// been measured and found inert. The 143 corpus measurement points whose
+/// title placeholder resolves `compatLnSpc="1"` and the 171 that resolve
+/// no `compatLnSpc` at all show the *same* PowerPoint pitch for an
+/// unauthored `a:lnSpc` (median 1.2000em over 21 single-paragraph wrapped
+/// boxes against 1.2083em over 9), and where `compatLnSpc="1"` coexists
+/// with an authored `a:lnSpc` percentage the authored value still wins
+/// (the three `..._cooper_` slides above, 0.90 × 1.2em). So on this
+/// corpus `compatLnSpc="1"` selects the point-size-derived 1.2em pitch
+/// this engine already uses unconditionally — it changes nothing, and
+/// implementing it would be a no-op dressed as a fix.
+fn first_baseline_line_spacing_pct1000(shape: &Shape, master_tx_styles: Option<&RawTree>) -> i64 {
+    if let (Some(ph), Some(master)) = (shape.ph.as_ref(), master_tx_styles) {
+        let ph_type = ph.ph_type.as_deref();
+        if master_tx_style_lvl_node(master, ph_type, 0).is_some() {
+            return match master_tx_style_spacing(master, ph_type, 0, b"lnSpc") {
+                Some(PctOrPts::Pct(pct1000)) => i64::from(pct1000),
+                // Rule 2: the entry exists, so the built-in never
+                // applies -- an exact `a:spcPts` included.
+                Some(PctOrPts::Pts(_)) | None => 100_000,
+            };
+        }
+    }
+    if is_title_placeholder(shape) {
+        TITLE_LINE_SPACING_PCT1000
+    } else {
+        100_000
+    }
+}
+
 /// A shape's own resolved vertical text offset, in EMU — added to a
 /// shape's first line's own baseline (`crate::render::build_glyph_runs`'s
 /// own vertical-origin pass; [`xenon_raster::backend::GlyphRunPaint::
@@ -1289,8 +1394,41 @@ pub fn resolve_slide_text_insets_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
 ) -> Vec<(ObjectId, TextInsets)> {
+    resolve_slide_text_insets_with_chain_and_master_tx_styles(
+        tree,
+        layout_tree,
+        master_shape_tree,
+        None,
+    )
+}
+
+/// [`resolve_slide_text_insets_with_chain`], extended with the master
+/// part's own **`p:txStyles` line-spacing tier** for
+/// [`TextInsets::line_spacing_pct1000`] — the factor the first baseline's
+/// own ascent ([`shape_line_top_offset_emu`]) and the default per-line
+/// pitch (`crate::render`'s `scaled_default_line_pitch_emu`) are both
+/// scaled by.
+///
+/// See [`first_baseline_line_spacing_pct1000`]'s own doc comment for the
+/// resolution order and the real-export measurements behind it.
+/// `master_tx_styles: None` degrades to exactly the previous behavior
+/// (PowerPoint's built-in 85% for a title placeholder, 100% for
+/// everything else), so the three-argument wrapper above is unchanged.
+#[must_use]
+pub fn resolve_slide_text_insets_with_chain_and_master_tx_styles(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tx_styles: Option<&RawTree>,
+) -> Vec<(ObjectId, TextInsets)> {
     let mut out = Vec::new();
-    collect_text_insets(&tree.shapes, layout_tree, master_shape_tree, &mut out);
+    collect_text_insets(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tx_styles,
+        &mut out,
+    );
     out
 }
 
@@ -1298,6 +1436,7 @@ fn collect_text_insets(
     nodes: &[ShapeNode],
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
+    master_tx_styles: Option<&RawTree>,
     out: &mut Vec<(ObjectId, TextInsets)>,
 ) {
     for node in nodes {
@@ -1306,11 +1445,7 @@ fn collect_text_insets(
                 let Some(body) = s.body.as_ref() else {
                     continue;
                 };
-                let line_spacing_pct1000 = if is_title_placeholder(s) {
-                    TITLE_LINE_SPACING_PCT1000
-                } else {
-                    100_000
-                };
+                let line_spacing_pct1000 = first_baseline_line_spacing_pct1000(s, master_tx_styles);
                 let d = TextInsets::default();
                 let mut insets = body.body_pr.as_ref().map_or(d, |bp| TextInsets {
                     l: bp.inset_l.unwrap_or(d.l),
@@ -1348,7 +1483,13 @@ fn collect_text_insets(
                 out.push((s.id, insets));
             }
             ShapeNode::Group(g) => {
-                collect_text_insets(&g.children, layout_tree, master_shape_tree, out);
+                collect_text_insets(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tx_styles,
+                    out,
+                );
             }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
@@ -9831,6 +9972,89 @@ mod tests {
         let insets = resolve_slide_text_insets(&tree);
         assert_eq!(insets[0].1.line_spacing_pct1000, TITLE_LINE_SPACING_PCT1000);
         assert_eq!(insets[1].1.line_spacing_pct1000, 100_000);
+    }
+
+    /// [`first_baseline_line_spacing_pct1000`]'s three rules, against the
+    /// three master shapes that distinguish them -- the real
+    /// `poi_alterman_security.pptx` defect in miniature (its master
+    /// authors a `p:titleStyle/a:lvl1pPr` carrying no `a:lnSpc`, and
+    /// PowerPoint's own export steps that title's two lines by a measured
+    /// 1.2000em, not the 85% model's 1.02em).
+    #[test]
+    fn text_insets_title_line_spacing_resolves_from_the_master_tx_styles_tier() {
+        let title = || {
+            shape_tree_of(vec![shape_with_body_and_ph_type(
+                "a#1",
+                "title",
+                Some(text_body(vec![para_with_runs(vec![run_with("T", None)])])),
+            )])
+        };
+        let of = |master: Option<&RawTree>| {
+            resolve_slide_text_insets_with_chain_and_master_tx_styles(
+                &title(),
+                None,
+                None,
+                master,
+            )[0]
+                .1
+                .line_spacing_pct1000
+        };
+
+        // Rule 3 -- no master `p:txStyles` to read at all: PowerPoint's
+        // own built-in title style, unchanged.
+        assert_eq!(of(None), TITLE_LINE_SPACING_PCT1000, "no master at all");
+        let bare = master_tree_with_tx_styles("<p:txStyles><p:bodyStyle/></p:txStyles>");
+        assert_eq!(
+            of(Some(&bare)),
+            TITLE_LINE_SPACING_PCT1000,
+            "a master authoring no p:titleStyle entry keeps the built-in"
+        );
+
+        // Rule 2 -- the master authors the entry but no `a:lnSpc`: ECMA's
+        // own 100%, NOT a carried-over built-in 85%.
+        let silent = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:spcBef><a:spcPct val="0"/></a:spcBef></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        assert_eq!(
+            of(Some(&silent)),
+            100_000,
+            "an authored p:titleStyle with no a:lnSpc must resolve ECMA's 100%"
+        );
+
+        // Rule 1 -- the master authors the entry WITH an `a:lnSpc`
+        // percentage: that percentage.
+        let ninety = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="90000"/></a:lnSpc></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        assert_eq!(of(Some(&ninety)), 90_000, "an authored a:lnSpc percentage");
+
+        // An exact `a:spcPts` is not a percentage of the font's own
+        // ascent, so it does not become this factor -- the entry still
+        // exists, so rule 2's 100% applies and the exact measure is
+        // honoured on its own path instead
+        // ([`exact_line_spacing_line_top_offset_emu`]).
+        let exact = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:lnSpc><a:spcPts val="3000"/></a:lnSpc></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        assert_eq!(of(Some(&exact)), 100_000, "an exact a:spcPts is not a factor");
+
+        // A non-placeholder shape never consults the tier.
+        let plain = shape_tree_of(vec![shape_with_body(
+            "a#2",
+            Some(text_body(vec![para_with_runs(vec![run_with("B", None)])])),
+        )]);
+        assert_eq!(
+            resolve_slide_text_insets_with_chain_and_master_tx_styles(
+                &plain,
+                None,
+                None,
+                Some(&ninety),
+            )[0]
+                .1
+                .line_spacing_pct1000,
+            100_000,
+            "a non-placeholder shape must stay at 100%"
+        );
     }
 
     #[test]

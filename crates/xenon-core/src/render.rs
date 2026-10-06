@@ -74,7 +74,8 @@ use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
-    resolve_slide_text_insets_with_chain, resolve_slide_text_runs_with_chain,
+    resolve_slide_text_insets_with_chain, resolve_slide_text_insets_with_chain_and_master_tx_styles,
+    resolve_slide_text_runs_with_chain,
     shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
     ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
     ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
@@ -1367,10 +1368,20 @@ pub fn resolve_slide_scene_with_theme(
         master_raw,
         presentation_raw,
     );
-    let mut text_insets = resolve_slide_text_insets_with_chain(
+    // `master_raw` reaches `text_insets` for the same reason it already
+    // reaches `run_styles`/`paragraph_aligns`/`paragraph_spacing`/
+    // `paragraph_bullets` above: the master `p:txStyles` entry for a
+    // placeholder's own kind is a real inheritance tier, and `TextInsets::
+    // line_spacing_pct1000` is resolved from it rather than hardcoded per
+    // placeholder kind -- see `crate::text::
+    // first_baseline_line_spacing_pct1000`'s own doc comment for the rule
+    // and the real-export pitch measurements behind it. No new part
+    // lookup or lift.
+    let mut text_insets = resolve_slide_text_insets_with_chain_and_master_tx_styles(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
+        master_raw,
     );
     let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
         &lifted.tree,
