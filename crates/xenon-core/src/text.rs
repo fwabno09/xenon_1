@@ -819,6 +819,172 @@ pub fn win_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64, i64)
     ))
 }
 
+/// `-OS/2.sTypoDescender / unitsPerEm` as Pct1000 (100_000 = 1.0em) --
+/// the typographic descent [`exact_line_spacing_line_top_offset_emu`]
+/// subtracts from an authored **exact** line height.
+///
+/// **Why the typographic descender and not `usWinDescent`.** The two
+/// differ by 0.019em on Carlito (`sTypoDescender` is exactly
+/// `-512/2048` = 0.25em; `usWinDescent` is `550/2048` = 0.2686em),
+/// which is 0.79px at this corpus's largest exact-`a:lnSpc` size
+/// (32pt at 96 DPI). That margin was resolved by sub-pixel measurement
+/// of PowerPoint's own first-line ink against the same eight shapes
+/// [`exact_line_spacing_line_top_offset_emu`] tabulates: 0.33px rms
+/// for the typographic descent against 0.66px one-sided rms for
+/// `usWinDescent`. **A caveat recorded rather than hidden:** every
+/// exact-`a:lnSpc` fixture in this corpus resolves to Calibri (so to
+/// the metric-compatible bundled Carlito), and Carlito's
+/// `sTypoAscender + sTypoDescender` happens to equal its `unitsPerEm`
+/// exactly -- so "the typographic descent" and "one em minus the
+/// typographic ascent" are the same number on every pixel measured
+/// here, and the corpus cannot separate those two readings. The
+/// descender is taken as the more direct reading of a baseline
+/// measured up from a line box's bottom.
+///
+/// Falls back to `usWinDescent` for a font whose `sTypoDescender` is
+/// `0` (schema-valid, and real in some older fonts, but not a descent
+/// any text layout could use), and `None` for bytes that fail to
+/// parse, carry no `OS/2`/`head` table, or report no usable descent at
+/// all -- the caller then degrades to [`shape_line_top_offset_emu`]'s
+/// ascent model, never a panic and never a fabricated zero
+/// (REL-REQ-5).
+pub(crate) fn typo_descent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    use skrifa::raw::TableProvider;
+    let font = skrifa::FontRef::new(font_bytes).ok()?;
+    let upem = i64::from(font.head().ok()?.units_per_em());
+    if upem <= 0 {
+        return None;
+    }
+    let os2 = font.os2().ok()?;
+    let descent = match i64::from(os2.s_typo_descender()) {
+        0 => i64::from(os2.us_win_descent()),
+        d => -d,
+    };
+    if descent <= 0 {
+        return None;
+    }
+    Some(round_emu(i128::from(descent) * 100_000, i128::from(upem)))
+}
+
+/// [`shape_line_top_offset_emu`]'s counterpart for a shape whose own
+/// first paragraph authors an **exact** `a:lnSpc`
+/// (`<a:lnSpc><a:spcPts val="N"/></a:lnSpc>` -- PowerPoint's
+/// "Exactly N pt" line spacing): the first baseline is placed from the
+/// authored measure, not from the font's own ascent.
+///
+/// `= insets.t + max(0, exact_advance - typoDescent(font) x size) -
+/// 1em`, in the same "baseline minus the raster layer's own
+/// `(line_index + 1) x em` term" currency
+/// [`shape_line_top_offset_emu`] returns (see
+/// [`xenon_raster::backend::GlyphRunPaint::line_top_offset_emu`]).
+/// Reading it forwards: PowerPoint lays the first line out in a box
+/// exactly `a:lnSpc` tall and seats the baseline one typographic
+/// descent above that box's bottom edge, so neither the font's own
+/// ascent nor any percentage enters it at all.
+///
+/// **Measured, not assumed.** Rendered at 960x720 (9525 EMU/px, 1pt =
+/// 4/3px) against the real PowerPoint PNG exports, for every
+/// `top`-anchored shape in this repo's corpus that authors an exact
+/// `a:lnSpc` on its own first paragraph and carries its own `a:xfrm`
+/// on the slide. The reading is the FIRST line's ink-band top delta
+/// (xenon minus PowerPoint) taken inside that shape's own box: both
+/// sides rasterise the same face at the same size, so the ink's own
+/// offset below its baseline is common to both and cancels, leaving
+/// the baseline delta itself. In device px:
+///
+/// | fixture | size | `a:lnSpc` | ascent model | this rule |
+/// |---|---|---|---|---|
+/// | `poi_customGeo` s19 `Content Placeholder 2` | 26pt | 27pt | +6 | 0 |
+/// | `poi_customGeo` s21 `Content Placeholder 1` | 32pt | 33pt | +8 | 0 |
+/// | `poi_customGeo` s22 `Content Placeholder 1` | 32pt | 33pt | +8 | 0 |
+/// | `poi_customGeo` s24 `Content Placeholder 2` | 28pt | 33pt | +1 | 0 |
+/// | `poi_customGeo` s25 `Rectangle 1` | 24pt | 25pt | +4 | -1 |
+/// | `poi_customGeo` s27 `TextBox 2` | 28pt | 31pt | +4 | 0 |
+///
+/// Six shapes, five sizes, five authored measures: every first line
+/// lands within 1px, where the ascent model was out by up to 8px.
+///
+/// **The amount each row MOVES is its own check on the arithmetic.**
+/// This rule minus the old one is `(winAscent + typoDescent) x size -
+/// a:lnSpc`, which on Carlito (`winAscent` 0.95215em, `typoDescent`
+/// 0.25em) is `1.20215 x size - a:lnSpc`: 5.67, 7.29, 7.29, 0.88,
+/// 5.14 and 3.55px for the six rows in order, against the 6, 8, 8, 1,
+/// 5 and 4px actually measured, each inside this build's own
+/// whole-pixel baseline quantum. So the table is not six free
+/// parameters fitted to six observations -- it is one closed-form
+/// displacement checked six times.
+///
+/// **The 0.019em gap to `usWinDescent` is settled by the same six
+/// rows.** Every residual in the right-hand column is already at or
+/// below zero, and the larger `usWinDescent` would seat each baseline
+/// a further 0.6-0.8px high at these sizes -- away from PowerPoint,
+/// not toward it. `typo_descent_ratio_pct1000` carries the rest of
+/// that reading.
+///
+/// **Ten of the corpus's eighteen exact-`a:lnSpc` shapes are
+/// unaffected by construction**: they resolve `anchor="ctr"` (eight
+/// author it on the slide, and the two `p:ph type="title"` shapes that
+/// do not inherit it from `slideMaster1.xml`'s own title `a:bodyPr`),
+/// and the anchor pass re-seats the whole block afterwards, so a
+/// change to the first baseline cancels out of them. The two further
+/// `top`-anchored shapes this table cannot carry do move, and are
+/// measured by blur distance instead: `poi_customGeo` slide23's own
+/// body (its box is authored, but a filled shape inside the window
+/// saturates the ink profile) and `poi_pptx2svg` slide1's (its box is
+/// inherited from a layout placeholder).
+///
+/// **`@lnSpcReduction` does not enter**, and that is deliberate here
+/// even though this module's `authored_line_height_emu` does reduce an
+/// exact measure for the advance BETWEEN lines: the rule above is
+/// evaluated on the *un-reduced* authored measure at the
+/// *`fontScale`-resolved* size. `poi_pptx2svg` slide1 is the one
+/// fixture that can tell the two apart -- its body authors
+/// `<a:normAutofit fontScale="85000" lnSpcReduction="10000"/>` against
+/// an exact 20pt measure at a resolved 17pt size -- and it lands on
+/// the un-reduced reading (the reduced one predicts a first baseline
+/// 2.8px higher). Whether the BETWEEN-lines advance should stop
+/// reducing an exact measure too is a separate question with its own
+/// separate evidence, and is left exactly as it was.
+///
+/// **Two things the corpus could not settle, recorded as open rather
+/// than guessed.** (1) Every fixture in the table above *compresses*:
+/// the authored measure is at most 1.18em where this font's own
+/// natural line height is 1.22em, so nothing here distinguishes this
+/// rule from the same rule capped at the font's natural ascent. It is
+/// applied uncapped, for consistency with the advance BETWEEN lines,
+/// which this engine already takes from the authored measure in both
+/// directions. (2) Every such first paragraph in the corpus authors
+/// `a:spcBef` of exactly `0`, so the corpus carries no evidence about
+/// how an exact `a:lnSpc` composes with a first paragraph's own
+/// `a:spcBef`; the caller's own pre-existing rule (a shape's first
+/// paragraph receives no `a:spcBef`) is unchanged here.
+///
+/// Clamped at `0` the same way [`spacing_to_emu`] clamps (REL-REQ-5):
+/// `a:spcPts@val` is preserved-as-authored at lift, and a measure
+/// smaller than the font's own descent must collapse the first
+/// baseline onto the top inset, never lift it above the text box.
+#[must_use]
+pub fn exact_line_spacing_line_top_offset_emu(
+    insets: TextInsets,
+    sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+    exact_advance_emu: i64,
+) -> i64 {
+    let sz_emu = i64::from(sz_centipt) * 127;
+    match font_bytes.and_then(typo_descent_ratio_pct1000) {
+        Some(desc_pct1000) => {
+            let descent_emu = round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+            insets
+                .t
+                .saturating_add(exact_advance_emu.saturating_sub(descent_emu).max(0))
+                .saturating_sub(sz_emu)
+        }
+        // No usable descent metric: keep the historical ascent model
+        // rather than a half-computed measure (REL-REQ-5).
+        None => shape_line_top_offset_emu(insets, sz_centipt, font_bytes),
+    }
+}
+
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
 /// `tree` — same traversal, group descent, and `Picture`/`GraphicFrame`
 /// skipping as [`resolve_slide_run_styles`]. A shape with a `p:txBody` but
