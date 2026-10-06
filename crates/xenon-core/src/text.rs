@@ -953,11 +953,19 @@ pub(crate) fn typo_descent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
 /// rule from the same rule capped at the font's natural ascent. It is
 /// applied uncapped, for consistency with the advance BETWEEN lines,
 /// which this engine already takes from the authored measure in both
-/// directions. (2) Every such first paragraph in the corpus authors
-/// `a:spcBef` of exactly `0`, so the corpus carries no evidence about
-/// how an exact `a:lnSpc` composes with a first paragraph's own
-/// `a:spcBef`; the caller's own pre-existing rule (a shape's first
-/// paragraph receives no `a:spcBef`) is unchanged here.
+/// directions. (2) Exactly one shape in the corpus authors both an
+/// exact `a:lnSpc` and a NON-ZERO `a:spcBef` on its own first
+/// paragraph -- `poi_pptx2svg` slide1's `Content Placeholder 4`, a
+/// 20pt measure against an 18pt `a:spcBef` -- so the evidence about
+/// how the two compose is one fixture wide. It keeps the caller's
+/// own pre-existing rule that a shape's first paragraph receives no
+/// `a:spcBef`: feeding that 18pt in would drive its first baseline
+/// 24px down, where the whole measured effect of this change on
+/// that fixture is a fraction of a pixel in either direction.
+/// Every other exact-`a:lnSpc` first paragraph either authors
+/// `a:spcBef` of exactly `0` (the six tabulated shapes, and
+/// `poi_customGeo` slide23) or authors none at all (the ten
+/// `anchor="ctr"` shapes).
 ///
 /// Clamped at `0` the same way [`spacing_to_emu`] clamps (REL-REQ-5):
 /// `a:spcPts@val` is preserved-as-authored at lift, and a measure
