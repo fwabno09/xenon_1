@@ -3386,25 +3386,29 @@ const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
 /// fixture, and it is **not** font substitution: these cells inherit the
 /// theme's Calibri, and Carlito's advances match Calibri's exactly.
 ///
-/// Each token therefore carries two widths: `tokens[i].advance_emu`
-/// accumulates the line (its spaces are real between words), while
-/// `visible[i]` -- the same token measured without its trailing
-/// whitespace -- is what the fit test uses. Otherwise this is
+/// Each token therefore carries two widths:
+/// [`xenon_layout::fill::MeasuredToken::advance_emu`] accumulates the line
+/// (its spaces are real between words), while that advance minus
+/// [`xenon_layout::fill::MeasuredToken::trailing_emu`] -- the same token
+/// measured without its trailing whitespace -- is what the fit test uses.
+/// Otherwise this is
 /// [`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines)'s own first-fit rule, including its
 /// "unbreakable over-wide token overflows rather than being split"
 /// behaviour.
 ///
-/// Deliberately local to the table path rather than pushed down into
-/// `xenon_layout::fill`: that function is shared with ordinary shape
-/// text, whose own wrapping is actively being worked on elsewhere, and
-/// widening `MeasuredToken` to a second advance is a change to make once,
-/// on purpose, not as a side effect of a table fix. The same defect does
-/// apply there -- see this function's own doc comment when it moves.
+/// **The same correction now lives in `xenon_layout::fill` itself**
+/// ([`xenon_layout::fill::MeasuredToken::trailing_emu`]), where ordinary
+/// shape text picks it up too; this helper stays only because the table
+/// path's own loop differs in a second way that has nothing to do with
+/// trailing space -- it closes a line at `i - 1` unconditionally rather
+/// than retreating to the last break-bearing token, since a table cell's
+/// own token list is built without glued `break_after: None` tokens.
+/// Collapsing the two is a separate change with its own measurement, not
+/// a side effect of this one.
 ///
 /// Returns each line as a `(start, end)` byte range into the paragraph.
 fn fill_lines_hanging_trailing_space(
     tokens: &[xenon_layout::fill::MeasuredToken],
-    visible: &[i64],
     max_width_emu: i64,
 ) -> Vec<(usize, usize)> {
     use xenon_layout::linebreak::BreakOpportunity;
@@ -3415,7 +3419,8 @@ fn fill_lines_hanging_trailing_space(
         // What this line would measure if it ended at token `i`: every
         // earlier token in full, plus this one without its own trailing
         // space.
-        let candidate = running.saturating_add(*visible.get(i).unwrap_or(&0));
+        let candidate =
+            running.saturating_add(tokens[i].advance_emu - tokens[i].trailing_emu);
         if i > line_start && candidate > max_width_emu {
             lines.push((tokens[line_start].range.start, tokens[i - 1].range.end));
             line_start = i;
@@ -3601,24 +3606,29 @@ fn layout_table_cell(
             total
         };
 
-        // Each token is measured **twice**: `full` includes its own
-        // trailing whitespace, `visible` stops at the last non-space.
-        // A UAX #14 break falls *after* a space, so every token but the
-        // last ends with one -- and a line's final space hangs past the
-        // edge rather than counting against the width, which is what
-        // every real layout engine does and what PowerPoint does here.
+        // Each token is measured **twice**: its own full advance, and
+        // again `trim_end`-trimmed, the difference being the trailing
+        // whitespace that hangs past a line edge rather than counting
+        // against the width (`MeasuredToken::trailing_emu`). A UAX #14
+        // break falls *after* a space, so every token but the last ends
+        // with one, and charging it is what every real layout engine --
+        // and PowerPoint here -- declines to do.
         let segmentation = segment_text(&para_text, None);
         let mut tokens = Vec::new();
-        let mut visible = Vec::new();
-        let mut push = |range: std::ops::Range<usize>,
+        let push = |range: std::ops::Range<usize>,
                         kind: Option<xenon_layout::linebreak::BreakOpportunity>,
                         run: &xenon_layout::runs::TextRun,
-                        tokens: &mut Vec<xenon_layout::fill::MeasuredToken>,
-                        visible: &mut Vec<i64>| {
+                        tokens: &mut Vec<xenon_layout::fill::MeasuredToken>| {
             let trimmed = para_text[range.clone()].trim_end();
-            visible.push(measure(range.start..range.start + trimmed.len()));
+            let advance_emu = measure(range.clone());
+            let trailing_emu = if trimmed.len() == range.end - range.start {
+                0
+            } else {
+                advance_emu - measure(range.start..range.start + trimmed.len())
+            };
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure(range.clone()),
+                advance_emu,
+                trailing_emu,
                 range,
                 script: run.script,
                 level: run.level,
@@ -3628,13 +3638,7 @@ fn layout_table_cell(
         for run_breaks in &segmentation.runs {
             let mut start = run_breaks.run.range.start;
             for b in &run_breaks.breaks {
-                push(
-                    start..b.offset,
-                    Some(b.kind),
-                    &run_breaks.run,
-                    &mut tokens,
-                    &mut visible,
-                );
+                push(start..b.offset, Some(b.kind), &run_breaks.run, &mut tokens);
                 start = b.offset;
             }
             if start < run_breaks.run.range.end {
@@ -3643,7 +3647,6 @@ fn layout_table_cell(
                     None,
                     &run_breaks.run,
                     &mut tokens,
-                    &mut visible,
                 );
             }
         }
@@ -3653,7 +3656,7 @@ fn layout_table_cell(
         let filled = if tokens.is_empty() || text_width_emu <= 0 {
             vec![(0usize, para_text.len())]
         } else {
-            fill_lines_hanging_trailing_space(&tokens, &visible, text_width_emu)
+            fill_lines_hanging_trailing_space(&tokens, text_width_emu)
         };
         let mut first_line_of_para = true;
 
@@ -12242,13 +12245,30 @@ fn measure_paragraph_tokens(
         total
     };
 
+    // One token's own `(full advance, trailing-whitespace advance)` --
+    // `measure_segmentation`'s own `widths` closure, over absolute ranges
+    // instead of substrings. See
+    // [`xenon_layout::fill::MeasuredToken::trailing_emu`] for why a line's
+    // own trailing space must not be charged against its width.
+    let widths = |range: std::ops::Range<usize>| -> (i64, i64) {
+        let full = measure(range.clone());
+        let trimmed = para_text[range.clone()].trim_end();
+        if trimmed.len() == range.end - range.start {
+            (full, 0)
+        } else {
+            (full, full - measure(range.start..range.start + trimmed.len()))
+        }
+    };
+
     let mut tokens = Vec::new();
     for run_breaks in &segmentation.runs {
         let mut start = run_breaks.run.range.start;
         for b in &run_breaks.breaks {
             let range = start..b.offset;
+            let (advance_emu, trailing_emu) = widths(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure(range.clone()),
+                advance_emu,
+                trailing_emu,
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
@@ -12258,8 +12278,10 @@ fn measure_paragraph_tokens(
         }
         if start < run_breaks.run.range.end {
             let range = start..run_breaks.run.range.end;
+            let (advance_emu, trailing_emu) = widths(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure(range.clone()),
+                advance_emu,
+                trailing_emu,
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,

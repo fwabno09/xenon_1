@@ -93,6 +93,27 @@ pub struct MeasuredToken {
     /// This token's own already-computed EMU advance (LR-A3 step 3's own
     /// output unit — see `crate::shape::advance_to_emu`).
     pub advance_emu: i64,
+    /// How much of `advance_emu` is this token's own **trailing
+    /// whitespace** — the part a line that *ends* here does not have to
+    /// pay for.
+    ///
+    /// A UAX #14 break falls *after* the space (or run of spaces) that
+    /// offered it, so every token but a paragraph's last ordinarily ends
+    /// with one. That space is never painted at a line edge and no real
+    /// layout engine charges it against the line's own width; charging it
+    /// rejects lines that genuinely fit and breaks a word early.
+    /// [`greedy_fill_lines`] therefore fits a candidate line on
+    /// `advance_emu - trailing_emu` for its own last token while still
+    /// *accumulating* `advance_emu` across the line (a space between two
+    /// words on the same line is real width).
+    ///
+    /// [`measure_segmentation`] fills this in by measuring the token's own
+    /// [`str::trim_end`]-trimmed text with the same closure and
+    /// subtracting. `0` — the value every hand-built token in a test
+    /// carries unless it says otherwise — restores the exact
+    /// trailing-space-inclusive fit this module shipped before the field
+    /// existed.
+    pub trailing_emu: i64,
     /// The token's own script, carried through from
     /// [`crate::runs::TextRun::script`] unchanged — not consumed by
     /// [`greedy_fill_lines`] itself (still kept only for a caller's own
@@ -139,15 +160,30 @@ pub fn measure_segmentation(
     segmentation: &TextSegmentation,
     measure: impl Fn(&str) -> i64,
 ) -> Vec<MeasuredToken> {
+    // One token's own `(full advance, trailing-whitespace advance)`: the
+    // same closure called twice, on the token's own text and on its
+    // `trim_end`-trimmed prefix. A token that ends in a visible glyph
+    // trims to itself and costs one extra call; the difference is the
+    // width [`MeasuredToken::trailing_emu`] documents.
+    let widths = |s: &str| -> (i64, i64) {
+        let full = measure(s);
+        let trimmed = s.trim_end();
+        if trimmed.len() == s.len() {
+            (full, 0)
+        } else {
+            (full, full - measure(trimmed))
+        }
+    };
     let mut tokens = Vec::new();
     for run_breaks in &segmentation.runs {
         let mut start = run_breaks.run.range.start;
         for b in &run_breaks.breaks {
             let range = start..b.offset;
-            let advance_emu = measure(&text[range.clone()]);
+            let (advance_emu, trailing_emu) = widths(&text[range.clone()]);
             tokens.push(MeasuredToken {
                 range,
                 advance_emu,
+                trailing_emu,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
                 break_after: Some(b.kind),
@@ -156,10 +192,11 @@ pub fn measure_segmentation(
         }
         if start < run_breaks.run.range.end {
             let range = start..run_breaks.run.range.end;
-            let advance_emu = measure(&text[range.clone()]);
+            let (advance_emu, trailing_emu) = widths(&text[range.clone()]);
             tokens.push(MeasuredToken {
                 range,
                 advance_emu,
+                trailing_emu,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
                 break_after: None,
@@ -269,8 +306,17 @@ pub fn greedy_fill_lines_hanging(
             max_width_emu
         };
         let next_running = running + tokens[i].advance_emu;
+        // What this line would MEASURE if it ended at token `i`: every
+        // earlier token's full advance, plus this one's own *visible*
+        // width. A line's own trailing whitespace hangs past the edge
+        // rather than counting against it (`MeasuredToken::trailing_emu`),
+        // so the fit test and the overflow flag both read `candidate`,
+        // while `running`/`FilledLine::advance_emu` keep accumulating the
+        // full advance -- a space BETWEEN two words on one line is real
+        // width, only the one at the edge is not.
+        let candidate = next_running - tokens[i].trailing_emu;
 
-        if next_running > max_width_emu && i > line_start {
+        if candidate > max_width_emu && i > line_start {
             if let Some((break_idx, break_running)) = last_fit_break {
                 lines.push(FilledLine {
                     first: line_start,
@@ -290,7 +336,7 @@ pub fn greedy_fill_lines_hanging(
 
         running = next_running;
         if let Some(kind) = tokens[i].break_after {
-            let overflow = running > max_width_emu;
+            let overflow = candidate > max_width_emu;
             last_fit_break = if overflow { None } else { Some((i, running)) };
             let mandatory = matches!(kind, BreakOpportunity::Mandatory);
             if overflow || mandatory {
@@ -320,11 +366,12 @@ pub fn greedy_fill_lines_hanging(
         } else {
             max_width_emu
         };
+        let trailing_emu = tokens[tokens.len() - 1].trailing_emu;
         lines.push(FilledLine {
             first: line_start,
             last: tokens.len() - 1,
             advance_emu,
-            overflow: advance_emu > budget,
+            overflow: advance_emu - trailing_emu > budget,
         });
     }
 
@@ -559,6 +606,11 @@ mod tests {
         MeasuredToken {
             range: 0..0,
             advance_emu,
+            // A hand-built token is pure width with no text behind it:
+            // nothing to trim, so nothing hangs. Every assertion in this
+            // module that predates `trailing_emu` therefore still pins
+            // exactly the behaviour it always did.
+            trailing_emu: 0,
             script: Script::Latin,
             level: 0,
             break_after,
@@ -586,6 +638,9 @@ mod tests {
                 MeasuredToken {
                     range: 0..6,
                     advance_emu: 6,
+                    // "Hello " under this test's own byte-count measure:
+                    // six bytes in all, one of them the trailing space.
+                    trailing_emu: 1,
                     script: Script::Latin,
                     level: 0,
                     break_after: Some(BreakOpportunity::Allowed),
@@ -593,6 +648,7 @@ mod tests {
                 MeasuredToken {
                     range: 6..12,
                     advance_emu: 6,
+                    trailing_emu: 0,
                     script: Script::Latin,
                     level: 0,
                     break_after: Some(BreakOpportunity::Mandatory),
@@ -945,6 +1001,97 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_line_whose_break_bearing_trailing_space_is_what_overflows_still_holds_that_word() {
+        // Ahem, 18pt: every glyph exactly one em, so "Hello world again"
+        // tokenises to "Hello " (6 em), "world " (6 em), "again" (5 em).
+        //
+        // Give the line a box of exactly 11 em -- the width of the
+        // *visible* text "Hello world", with no room at all for the
+        // break-bearing space that follows it. A line's trailing
+        // whitespace is never painted and must not be charged against the
+        // width (the same rule `xenon_core::render`'s own table path
+        // already measured against PowerPoint), so "world" belongs on
+        // line 1 and only "again" wraps.
+        //
+        // This is the real `poi_alterman_security` slide 1 defect in
+        // miniature: that title's first line measures 794.245 px of
+        // visible text in a 796.80 px box, 809.062 px with the space, and
+        // PowerPoint keeps it whole.
+        let text = "Hello world again";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, measure_with_ahem);
+        let em = measure_with_ahem("H");
+        let lines = greedy_fill_lines(&tokens, em * 11);
+        let line_text = |l: &FilledLine| -> String {
+            tokens[l.first..=l.last]
+                .iter()
+                .map(|t| &text[t.range.clone()])
+                .collect()
+        };
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(line_text(&lines[0]), "Hello world ");
+        assert_eq!(line_text(&lines[1]), "again");
+        assert!(!lines[0].overflow && !lines[1].overflow, "{lines:?}");
+    }
+
+    #[test]
+    fn a_whole_run_of_trailing_spaces_hangs_not_just_the_last_one() {
+        // A double-spaced source ("sentence.  Next"): UAX #14 puts the
+        // break after the *run* of spaces, so the whole run lands in one
+        // token and ALL of it hangs, not just its last space.
+        //
+        // The box is exactly 5 em -- "Hello" and not one space more. If
+        // only the final space hung, the first token would measure 6 em
+        // against it and close an OVERFLOWING line; with the whole run
+        // hanging it fits exactly.
+        let text = "Hello  again";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, measure_with_ahem);
+        let em = measure_with_ahem("H");
+        assert_eq!(
+            tokens[0].trailing_emu,
+            em * 2,
+            "both spaces are trailing: {tokens:?}"
+        );
+        let lines = greedy_fill_lines(&tokens, em * 5);
+        let line_text = |l: &FilledLine| -> String {
+            tokens[l.first..=l.last]
+                .iter()
+                .map(|t| &text[t.range.clone()])
+                .collect()
+        };
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(line_text(&lines[0]), "Hello  ");
+        assert_eq!(line_text(&lines[1]), "again");
+        assert!(
+            !lines[0].overflow,
+            "a 5 em box holds 'Hello' plus two hanging spaces: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_paragraphs_own_last_line_also_hangs_its_trailing_space() {
+        // "Hello world " -- the final token carries the paragraph's own
+        // end-of-text Mandatory break AND a trailing space. 11 em of
+        // visible text in an 11 em box is one line, not two.
+        let text = "Hello world ";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, measure_with_ahem);
+        let em = measure_with_ahem("H");
+        let lines = greedy_fill_lines(&tokens, em * 11);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].overflow, "{lines:?}");
+    }
+
+    #[test]
+    fn trailing_emu_is_zero_for_a_token_that_ends_in_a_visible_glyph() {
+        let text = "Hello world";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, measure_with_ahem);
+        assert_eq!(tokens.last().unwrap().trailing_emu, 0, "{tokens:?}");
+    }
+
     // ---- justify_deltas ----------------------------------------------------
 
     #[test]
@@ -1188,6 +1335,7 @@ mod tests {
             .map(|&level| MeasuredToken {
                 range: 0..0,
                 advance_emu: 0,
+                trailing_emu: 0,
                 script: Script::Latin,
                 level,
                 break_after: Some(BreakOpportunity::Allowed),
@@ -1279,6 +1427,7 @@ mod tests {
                 .map(|&level| MeasuredToken {
                     range: 0..0,
                     advance_emu: 0,
+                    trailing_emu: 0,
                     script: Script::Latin,
                     level,
                     break_after: Some(BreakOpportunity::Allowed),

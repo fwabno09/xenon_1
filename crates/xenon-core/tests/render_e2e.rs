@@ -515,13 +515,30 @@ fn wrap_multi_run_paragraph_for_test(
         }
         total
     };
+    // Mirrors production's own `measure_paragraph_tokens`: a token's own
+    // trailing whitespace is measured separately so the fill can hang it
+    // past the line edge rather than charge it against the width.
+    let widths = |range: std::ops::Range<usize>| -> (i64, i64) {
+        let full = measure_range(range.clone());
+        let trimmed = para_text[range.clone()].trim_end();
+        if trimmed.len() == range.end - range.start {
+            (full, 0)
+        } else {
+            (
+                full,
+                full - measure_range(range.start..range.start + trimmed.len()),
+            )
+        }
+    };
     let mut tokens = Vec::new();
     for run_breaks in &segmentation.runs {
         let mut start = run_breaks.run.range.start;
         for b in &run_breaks.breaks {
             let range = start..b.offset;
+            let (advance_emu, trailing_emu) = widths(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure_range(range.clone()),
+                advance_emu,
+                trailing_emu,
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
@@ -531,8 +548,10 @@ fn wrap_multi_run_paragraph_for_test(
         }
         if start < run_breaks.run.range.end {
             let range = start..run_breaks.run.range.end;
+            let (advance_emu, trailing_emu) = widths(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure_range(range.clone()),
+                advance_emu,
+                trailing_emu,
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
