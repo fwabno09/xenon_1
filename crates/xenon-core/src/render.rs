@@ -10137,6 +10137,7 @@ fn build_glyph_runs(
                                 align,
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
+                                idx != last_idx,
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
@@ -10169,6 +10170,9 @@ fn build_glyph_runs(
                             align,
                             shape_width_emu,
                             is_para_last_segment,
+                            // This segment's only line: nothing wrapped,
+                            // so no space was eaten by a break.
+                            false,
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
@@ -10209,6 +10213,7 @@ fn build_glyph_runs(
                                 align,
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
+                                idx != last_idx,
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
@@ -10229,6 +10234,9 @@ fn build_glyph_runs(
                             align,
                             shape_width_emu,
                             is_para_last_segment,
+                            // This segment's only line: nothing wrapped,
+                            // so no space was eaten by a break.
+                            false,
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
@@ -11558,6 +11566,7 @@ fn apply_paragraph_alignment(
     align: AlignKind,
     shape_width_emu: Option<i64>,
     is_last_line: bool,
+    ends_at_a_soft_wrap: bool,
     insets: TextInsets,
     margin_l_emu: i64,
     margin_r_emu: i64,
@@ -11603,15 +11612,55 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
+    // **A SOFT-WRAPPED line's trailing whitespace is excluded from the
+    // width `Center`/`Right` measure; a line that ends because its own
+    // paragraph (or `a:br` segment) ended keeps it.** The distinction is
+    // PowerPoint's, measured both ways:
+    //
+    //  * `Test_Examples/pptx/poi_alterman_security.pptx` slide1 -- the
+    //    `ctrTitle` is `algn="ctr"` in a 7772400 EMU box with the
+    //    master's 91440 EMU insets, so 7589520 EMU = 796.8px of content
+    //    centered on the slide's own midline at x=480px. Its first line
+    //    is a WRAPPED "Government-University Identity " -- 794.245px of
+    //    visible text plus the 14.818px space the wrap itself consumed.
+    //    The export's own ink for that line runs x=86..875, centered on
+    //    480.5, i.e. the visible text centered; centering the 809.062px
+    //    space-inclusive advance puts that text's center at 472.6px, a
+    //    7.4px leftward error.
+    //  * `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+    //    slide5 -- a `wrap="none"` title whose three lines come from
+    //    `a:br`, each authored WITH a trailing space ("Low-income
+    //    children are less ", ...). Nothing wrapped, so no space was
+    //    consumed by a break, and the export centers all three on 575.0
+    //    including their spaces. Dropping them moves every line 6px
+    //    right, which is exactly 36pt Calibri Bold's own half-space.
+    //
+    // So the rule is about which space the LINE BREAK ate, not about
+    // whitespace in general: `ends_at_a_soft_wrap` is true only for a
+    // line the filler closed early, never for one its segment's own end
+    // closed.
+    //
+    // `trailing_space_advance_emu` is deliberately the same helper the
+    // `Justify` arm below already uses, so the alignments can never
+    // disagree about where a line's visible text ends. It returns `0` for
+    // a line ending in a visible glyph (the overwhelmingly common case,
+    // bit-for-bit unchanged) and `0` for an entirely-blank line (nothing
+    // visible to center).
+    let hanging_emu = if ends_at_a_soft_wrap {
+        trailing_space_advance_emu(entries)
+    } else {
+        0
+    };
+    let visible_width_emu = line_width_emu - hanging_emu;
     match align {
         AlignKind::Center => {
-            let offset = left_emu + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = left_emu + round_emu(i128::from(content_width_emu - visible_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = left_emu + content_width_emu - line_width_emu;
+            let offset = left_emu + content_width_emu - visible_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -11641,8 +11690,16 @@ fn apply_paragraph_alignment(
                 // `build_glyph_runs_justifies_against_the_content_box_not_the_raw_shape_width`'s
                 // own doc comment. Trailing spaces hang past the margin
                 // instead (`trailing_space_advance_emu`).
-                let visible_width_emu = line_width_emu - trailing_space_advance_emu(entries);
-                justify_line(entries, content_width_emu - visible_width_emu);
+                //
+                // Unconditional here, unlike `Center`/`Right` above: a
+                // justified line only ever reaches this arm when it is
+                // NOT its paragraph's last, so it is a wrapped line by
+                // construction and its trailing space is always the one
+                // the break ate.
+                justify_line(
+                    entries,
+                    content_width_emu - (line_width_emu - trailing_space_advance_emu(entries)),
+                );
             }
         }
     }
@@ -14074,8 +14131,28 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
 
-        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
+        // Each line's own VISIBLE width -- line 0 ends in the
+        // break-bearing space that closed it, and that space is never
+        // painted, so it is not what the line is centered on. This
+        // assertion used to read each line's total advance, which pinned
+        // the trailing space *inside* the centered width and pushed line
+        // 0 half a space-width left of where PowerPoint puts it (see
+        // `apply_paragraph_alignment`'s own `visible_width_emu` and the
+        // `poi_alterman_security.pptx` slide 1 measurement in its doc
+        // comment). Line 1 ends in a visible glyph, so its own expected
+        // offset is numerically unchanged.
+        let line0_trailing_emu = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(
+            line0_trailing_emu > 0,
+            "sanity: line 0 must end in the trailing space this measures"
+        );
+        let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs) - line0_trailing_emu;
         let line1_width_emu = total_advance(&glyph_runs[1].1.glyphs);
+        assert_eq!(
+            trailing_space_advance_emu(&glyph_runs[1..2]),
+            0,
+            "sanity: line 1 ends in a visible glyph"
+        );
         assert!(
             line0_width_emu != line1_width_emu,
             "sanity: the two wrapped lines must have genuinely different \
@@ -14094,6 +14171,129 @@ mod build_glyph_runs_wrapping_tests {
             glyph_runs[0].1.line_start_offset_emu, glyph_runs[1].1.line_start_offset_emu,
             "two differently-wide lines of the same centered paragraph must \
              resolve two different offsets, not one shared value"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_centers_a_line_on_its_visible_text_not_its_trailing_space() {
+        // The `poi_alterman_security.pptx` slide 1 defect in miniature:
+        // a centered paragraph whose wrapped first line keeps the
+        // break-bearing space that closed it. PowerPoint centers the
+        // VISIBLE text; centering the space-inclusive advance instead
+        // shifts that text left by half a space.
+        //
+        // Pinned as the arithmetic a reader can check by hand rather than
+        // against a recomputed expression: the two offsets must differ by
+        // exactly half the trailing space's own advance.
+        let shape_id = ObjectId::from_key("align_center_hangs_space#1");
+        let sz_centipt = 1800;
+        let text = "Supercalifragilisticexpialidocious short";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 2);
+
+        let total_emu = total_advance(&glyph_runs[0].1.glyphs);
+        let trailing_emu = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(trailing_emu > 0, "sanity: line 0 ends in a space");
+        let centered_on_advance = round_emu(i128::from(shape_width_emu - total_emu), 2);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu - centered_on_advance,
+            round_emu(i128::from(trailing_emu), 2),
+            "a centered line must sit half its own trailing space to the \
+             RIGHT of where the space-inclusive width would put it"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_keeps_an_authored_trailing_space_in_a_centered_lines_width() {
+        // The other half of the rule: a line that ends because its own
+        // paragraph ended -- nothing wrapped, so no break ate a space --
+        // is centered on its FULL advance, trailing space included.
+        //
+        // Real fixture
+        // (`Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+        // slide5): a `wrap="none"` title whose three `a:br`-separated
+        // lines are each authored with a trailing space, and whose
+        // PowerPoint export centers all three on x=575.0 including those
+        // spaces -- 6px (36pt Calibri Bold's own half-space) right of
+        // where dropping them would put each line. See
+        // `apply_paragraph_alignment`'s own doc comment.
+        let shape_id = ObjectId::from_key("align_center_authored_space#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello ", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert!(
+            trailing_space_advance_emu(&glyph_runs[..1]) > 0,
+            "sanity: this line really does end in a space"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+            "an unwrapped line keeps its authored trailing space in the \
+             width it is centered on"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_right_aligns_a_line_on_its_visible_text_not_its_trailing_space() {
+        // The `Right` sibling of the test above: a right-aligned line's
+        // last VISIBLE glyph lands on the right margin, and its trailing
+        // space hangs past it -- so the offset is the whole trailing
+        // advance to the right of the space-inclusive reading.
+        let shape_id = ObjectId::from_key("align_right_hangs_space#1");
+        let sz_centipt = 1800;
+        let text = "Supercalifragilisticexpialidocious short";
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Right,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 2);
+
+        let total_emu = total_advance(&glyph_runs[0].1.glyphs);
+        let trailing_emu = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(trailing_emu > 0, "sanity: line 0 ends in a space");
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            shape_width_emu - (total_emu - trailing_emu)
         );
     }
 
