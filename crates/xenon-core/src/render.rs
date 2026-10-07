@@ -9282,6 +9282,16 @@ fn diagram_shape_glyph_runs(
     // line of the shape has taken its index -- see the emit site
     // below the loop for why it cannot be pushed in place.
     let mut deferred_bullets: Vec<(Vec<_>, i64, u32, i32)> = Vec::new();
+    // The previous paragraph's own `a:spcAft`, carried forward to
+    // combine with the next paragraph's `a:spcBef`: both apply between
+    // the same two paragraphs and PowerPoint sums them. A shape's own
+    // FIRST paragraph takes no `spcBef` (it would otherwise shift the
+    // whole block down past its own resolved `tIns`), and the LAST
+    // paragraph's `spcAft` is never added, since there is no following
+    // paragraph for it to separate -- the identical convention
+    // `build_glyph_runs` already applies to ordinary shape text.
+    let mut prev_space_after_emu: i64 = 0;
+    let mut is_first_para = true;
     for paragraph in &dsp.paragraphs {
         // A run-less paragraph produces no line and consumes no vertical
         // advance -- the same "never visited" posture `build_glyph_runs`
@@ -9294,6 +9304,25 @@ fn diagram_shape_glyph_runs(
         // the `shaped[0]` size the pre-wrap model read off the shaped
         // vector.
         let lead_sz_centipt = paragraph.runs[0].sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+        // The inter-paragraph gap, resolved against this paragraph's
+        // own lead size through the shared `spacing_to_emu` (whose
+        // percentage base -- 1.2em of the size, not 1.0em -- was
+        // calibrated against real PowerPoint exports for the ordinary
+        // text path and is not re-derived here). Applied before this
+        // paragraph's first line takes its own advance, so it widens
+        // the stack exactly once per boundary.
+        if !is_first_para {
+            let space_before_emu = paragraph
+                .space_before
+                .map_or(0, |v| spacing_to_emu(v, lead_sz_centipt));
+            block_bottom_emu = block_bottom_emu
+                .saturating_add(prev_space_after_emu)
+                .saturating_add(space_before_emu);
+        }
+        is_first_para = false;
+        prev_space_after_emu = paragraph
+            .space_after
+            .map_or(0, |v| spacing_to_emu(v, lead_sz_centipt));
         // The bullet mark, shaped up front because **the text's own
         // start depends on how wide the mark turned out to be**.
         //
@@ -17690,6 +17719,8 @@ mod diagram_bullet_tests {
         let para = |text: &str| crate::diagram::DiagramParagraph {
             align: AlignKind::Left,
             line_spacing_pct1000: 90_000,
+            space_before: Some(xenon_model::tree::PctOrPts::Pct(0)),
+            space_after: Some(xenon_model::tree::PctOrPts::Pct(15_000)),
             runs: vec![crate::diagram::DiagramRun {
                 text: text.to_string(),
                 sz_centipt: Some(1700),

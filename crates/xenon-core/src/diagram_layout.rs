@@ -665,6 +665,14 @@ pub(crate) fn synthesize_diagram_shapes(
             .map(|para| DiagramParagraph {
                 align: para.align,
                 line_spacing_pct1000: para.line_spacing_pct1000,
+                // Carried through from the SAME reader the drawing-part
+                // path uses. Every data part in this corpus authors its
+                // `a:spcAft` as an exact zero and no `a:spcBef` at all,
+                // so this path is measurably unchanged -- but a data
+                // part that did author a gap would get it, rather than
+                // having it silently dropped on one of the two paths.
+                space_before: para.space_before,
+                space_after: para.space_after,
                 bullet,
                 runs: para
                     .runs

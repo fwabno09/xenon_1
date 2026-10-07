@@ -101,7 +101,7 @@ use xenon_layout::affine::normalize_rot_60k;
 use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::{AlignKind, AnchorKind, ShapeNode, ShapeTree};
+use xenon_model::tree::{AlignKind, AnchorKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_raster::scene::PathKind;
 use xenon_xml::emit::{Anchor, UnknownBag};
 use xenon_xml::guard::XmlLimits;
@@ -335,6 +335,28 @@ pub struct DiagramParagraph {
     pub line_spacing_pct1000: i64,
     /// This paragraph's own `a:r*` runs, document order.
     pub runs: Vec<DiagramRun>,
+    /// `a:pPr/a:spcBef` and `a:pPr/a:spcAft` — the gap *between*
+    /// paragraphs, distinct from [`Self::line_spacing_pct1000`]'s
+    /// within-paragraph pitch. `None` when the paragraph authors none,
+    /// never fabricated.
+    ///
+    /// PowerPoint's diagram engine authors both on every `dsp:sp`
+    /// paragraph it generates, and the `spcAft` is almost never zero:
+    /// across this corpus's drawing parts it is `35%` 228 times and
+    /// `15%` 35 times, against `spcBef` `0%` on all 290. Dropping them
+    /// packed every multi-paragraph body panel tight — `poi_customGeo.
+    /// pptx` slide 47's longest column ran a measured 13px short of
+    /// PowerPoint's own export by its last line, and its middle column
+    /// 16px.
+    ///
+    /// Both are summed between one paragraph and the next, and a
+    /// shape's first paragraph takes no `spcBef` — the identical
+    /// convention (and the identical [`crate::text::spacing_to_emu`]
+    /// 1.2em percentage base) [`crate::render::build_glyph_runs`]
+    /// already applies to ordinary shape text, not a second model.
+    pub space_before: Option<PctOrPts>,
+    /// See [`Self::space_before`].
+    pub space_after: Option<PctOrPts>,
     /// The bullet mark this paragraph carries, and the hanging indent
     /// that makes room for it. `None` for an unbulleted paragraph.
     ///
@@ -1034,6 +1056,30 @@ fn read_body_pr_insets(tree: &RawTree, body_pr: usize) -> TextInsets {
     }
 }
 
+/// One `a:pPr`'s own `a:spcBef`/`a:spcAft` wrapper -> its
+/// `a:spcPct`/`a:spcPts` value.
+///
+/// Direct children both hops, never a descendant search: `a:pPr` can
+/// also carry `a:lnSpc`, whose own `a:spcPct` is a line *height* and not
+/// an inter-paragraph gap at all, and the two must never be confused.
+/// `a:spcPct` is checked first because `CT_TextSpacing` is a choice
+/// group -- at most one is ever present -- and a percentage is by far
+/// the common authoring; the identical ordering (and the identical
+/// `None`-when-unparseable posture) [`crate::text`]'s own two readers
+/// for this same grammar already use.
+fn ppr_spacing(tree: &RawTree, p_pr: usize, tag: &[u8]) -> Option<PctOrPts> {
+    let wrapper = direct_child_by_local(tree, p_pr, tag)?;
+    if let Some(pct) = direct_child_by_local(tree, wrapper, b"spcPct") {
+        return element_attr_i64(tree, pct, b"val")
+            .and_then(|v| i32::try_from(v).ok())
+            .map(PctOrPts::Pct);
+    }
+    let pts = direct_child_by_local(tree, wrapper, b"spcPts")?;
+    element_attr_i64(tree, pts, b"val")
+        .and_then(|v| i32::try_from(v).ok())
+        .map(PctOrPts::Pts)
+}
+
 /// `@anchor`'s ECMA `ST_TextAnchoringType` lexical space (5 values) --
 /// this module's own copy of the identical mapping `xenon_model::lift`
 /// applies to an ordinary `p:sp`'s `a:bodyPr@anchor`, kept local for the
@@ -1202,6 +1248,8 @@ pub(crate) fn read_txbody_paragraphs(
             align,
             line_spacing_pct1000,
             runs,
+            space_before: p_pr.and_then(|ppr| ppr_spacing(tree, ppr, b"spcBef")),
+            space_after: p_pr.and_then(|ppr| ppr_spacing(tree, ppr, b"spcAft")),
             bullet,
         });
     }
@@ -1837,6 +1885,47 @@ mod tests {
             }),
             "the drawing part's own mark and hanging indent"
         );
+    }
+
+    /// `a:pPr/a:spcBef` and `a:pPr/a:spcAft` are read, and `a:lnSpc`'s
+    /// own nested `a:spcPct` is NOT mistaken for either.
+    ///
+    /// All three wrappers hold the same `CT_TextSpacing` child, and a
+    /// `dsp:txBody` paragraph authors all three at once, so a reader
+    /// that searched descendants rather than direct children would read
+    /// the line height as a paragraph gap. The values are
+    /// `poi_customGeo.pptx`'s `drawing10.xml` verbatim.
+    #[test]
+    fn dsp_txbody_paragraph_reads_spc_bef_and_spc_aft_not_ln_spc() {
+        let xml = br#"<dsp:txBody xmlns:dsp="urn:dsp" xmlns:a="urn:a"><a:bodyPr/><a:lstStyle/><a:p><a:pPr marL="171450" algn="l"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:spcAft><a:spcPct val="15000"/></a:spcAft></a:pPr><a:r><a:t>x</a:t></a:r></a:p><a:p><a:pPr><a:spcAft><a:spcPts val="600"/></a:spcAft></a:pPr><a:r><a:t>y</a:t></a:r></a:p><a:p><a:pPr/><a:r><a:t>z</a:t></a:r></a:p></dsp:txBody>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let tx = find_first_by_local_name(&tree, tree.root_index(), b"txBody").expect("txBody");
+        let paras = read_txbody_paragraphs(
+            &tree,
+            tx,
+            AlignKind::Left,
+            100_000,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0].space_before, Some(PctOrPts::Pct(0)));
+        assert_eq!(
+            paras[0].space_after,
+            Some(PctOrPts::Pct(15_000)),
+            "the 15% gap, not the 90% a:lnSpc sitting beside it"
+        );
+        assert_eq!(
+            paras[0].line_spacing_pct1000, 90_000,
+            "and a:lnSpc still reads as the line height it is"
+        );
+        assert_eq!(
+            paras[1].space_after,
+            Some(PctOrPts::Pts(600)),
+            "the a:spcPts arm of the same choice group"
+        );
+        assert_eq!(paras[1].space_before, None, "absent, never fabricated");
+        assert_eq!((paras[2].space_before, paras[2].space_after), (None, None));
     }
 
     /// An unbulleted `dsp:txBody` paragraph stays unbulleted. Every
