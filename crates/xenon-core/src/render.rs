@@ -4740,25 +4740,45 @@ fn diagram_paint_additions(
             // exact when the text box and the shape box share a centre,
             // which is every `vert270` body in this corpus -- all 88 of
             // them author no `a:xfrm@rot` at all.
-            let text_id = if dsp.text_vert.is_rotated() {
-                let text_id = frame_id.child_key(&format!(":dsp{i}:vert"));
+            let text_id = if dsp.paints_text_in_its_own_frame() {
+                let text_id = frame_id.child_key(&format!(":dsp{i}:txt"));
                 let (tb_off, tb_ext) = dsp
                     .text_box_emu
                     .unwrap_or((dsp.off_emu, dsp.ext_emu));
-                let (w, h) = tb_ext;
-                let off_x = origin_x.saturating_add(tb_off.0) + (w - h) / 2;
-                let off_y = origin_y.saturating_add(tb_off.1) + (h - w) / 2;
-                let quarter = if dsp.text_vert == crate::table::CellTextDirection::Vert {
-                    QUARTER_TURN_60KDEG
-                } else {
-                    -QUARTER_TURN_60KDEG
+                // The text's own turn, in the diagram's frame: the
+                // shape's `a:xfrm@rot` plus the text rectangle's own
+                // `dsp:txXfrm@rot` (which normally cancels it), plus a
+                // quarter for an `a:bodyPr@vert` body.
+                let quarter = match dsp.text_vert {
+                    crate::table::CellTextDirection::Horz => 0,
+                    crate::table::CellTextDirection::Vert => QUARTER_TURN_60KDEG,
+                    crate::table::CellTextDirection::Vert270 => -QUARTER_TURN_60KDEG,
                 };
-                let rot = quarter.saturating_add(i32::try_from(dsp.rot_60kdeg).unwrap_or(0));
+                let rot = i32::try_from(xenon_layout::affine::normalize_rot_60k(
+                    i32::try_from(dsp.rot_60kdeg).unwrap_or(0)
+                ))
+                .unwrap_or(0)
+                .saturating_add(
+                    i32::try_from(dsp.text_box_rot_60kdeg.unwrap_or(0)).unwrap_or(0),
+                )
+                .saturating_add(quarter);
+                let rot = i32::try_from(xenon_layout::affine::normalize_rot_60k(rot)).unwrap_or(0);
+                // A turned BODY also swaps the box's axes and re-centres
+                // it, so the turned frame covers the ground the upright
+                // rectangle did. A plain counter-rotation does not: its
+                // rectangle is already the one PowerPoint laid out.
+                let (bw, bh) = if dsp.text_vert.is_rotated() {
+                    (tb_ext.1, tb_ext.0)
+                } else {
+                    tb_ext
+                };
+                let off_x = origin_x.saturating_add(tb_off.0) + (tb_ext.0 - bw) / 2;
+                let off_y = origin_y.saturating_add(tb_off.1) + (tb_ext.1 - bh) / 2;
                 shapes.push(ResolvedShape {
                     id: text_id,
-                    transform: shape_local_transform(off_x, off_y, h, w, rot, false, false),
+                    transform: shape_local_transform(off_x, off_y, bw, bh, rot, false, false),
                     local_off: (off_x, off_y),
-                    local_ext: (h, w),
+                    local_ext: (bw, bh),
                     rot_60kdeg: i64::from(rot),
                     flip_h: false,
                     flip_v: false,
@@ -9298,14 +9318,18 @@ fn diagram_shape_glyph_runs(
     // carry, because the frame IS the text box. ECMA defines
     // `@lIns`/`@tIns`/... against the body's own text frame, which
     // turns with it, so the four insets apply unswapped.
-    let turned = dsp.text_vert.is_rotated();
-    let tx_ext = if turned { (tx_ext.1, tx_ext.0) } else { tx_ext };
-    let tx_dx = if turned {
+    let own_frame = dsp.paints_text_in_its_own_frame();
+    let tx_ext = if dsp.text_vert.is_rotated() {
+        (tx_ext.1, tx_ext.0)
+    } else {
+        tx_ext
+    };
+    let tx_dx = if own_frame {
         0
     } else {
         tx_off.0.saturating_sub(dsp.off_emu.0)
     };
-    let tx_dy = if turned {
+    let tx_dy = if own_frame {
         0
     } else {
         tx_off.1.saturating_sub(dsp.off_emu.1)
@@ -17810,6 +17834,7 @@ mod diagram_text_tests {
             shadow: None,
             text_color: None,
             text_box_emu: None,
+            text_box_rot_60kdeg: None,
             text_insets: crate::text::TextInsets::default(),
             text_vert: crate::table::CellTextDirection::Horz,
             paragraphs: vec![
@@ -17885,6 +17910,7 @@ mod diagram_text_tests {
                 shadow: None,
                 text_color: None,
                 text_box_emu: Some(((13_278, 9_170), (294_757, 1_493_679))),
+            text_box_rot_60kdeg: None,
                 text_insets: crate::text::TextInsets {
                     l: 41_910,
                     t: 41_910,

@@ -743,6 +743,10 @@ pub(crate) fn synthesize_diagram_shapes(
                 anchor: AnchorKind::Center,
                 ..insets
             },
+            // A layout-definition node synthesizes no text rectangle of
+            // its own, so there is no `dsp:txXfrm@rot` to read and the
+            // text rides the shape, as it always has here.
+            text_box_rot_60kdeg: None,
             // A layout-definition node declares its text direction in
             // `dgm:alg`'s own parameters, which this path does not read;
             // no fixture it serves turns its text, so the upright

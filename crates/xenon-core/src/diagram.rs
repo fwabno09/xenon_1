@@ -301,6 +301,28 @@ pub struct ResolvedDiagramShape {
     /// [`TextInsets::line_spacing_pct1000`] is left at 100%: a
     /// `dsp:txBody`'s own `a:pPr/a:lnSpc` is not read in this slice.
     pub text_insets: TextInsets,
+    /// `dsp:txXfrm@rot` when authored, `None` when not -- and the two
+    /// cases mean different things, which is why this is an `Option`
+    /// and not a `0`.
+    ///
+    /// A `dsp:txXfrm` names the text rectangle in the DIAGRAM's own
+    /// frame, axis-aligned, and its `@rot` is the turn applied on top
+    /// of the shape's own `a:xfrm@rot` -- a counter-rotation, in all 20
+    /// cases this corpus carries. `poi_60810.pptx`'s `drawing3.xml` is
+    /// what pins the frame as the diagram's and not the shape's: its
+    /// `dsp:sp` is a tall 785812 x 5899451 box turned 90 degrees, and
+    /// the `dsp:txXfrm` beside it is 5861091 x 709092 at the x of that
+    /// TURNED box's own left edge -- already expressed in the turned
+    /// result, with `rot="-5400000"` cancelling the shape's own turn so
+    /// the label reads across it.
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` is the same
+    /// story at 180 + 180 degrees: PowerPoint's own export sets those
+    /// four labels upright, and this engine set them upside down.
+    ///
+    /// Absent means the text simply rides the shape's own transform,
+    /// which is the pre-existing behaviour and what an unturned
+    /// `dsp:sp` -- the overwhelming majority -- wants.
+    pub text_box_rot_60kdeg: Option<i64>,
     /// `dsp:txBody/a:bodyPr@vert` -- the quarter turn this shape's own
     /// text takes inside its box, `Horz` when absent.
     ///
@@ -327,6 +349,24 @@ pub struct ResolvedDiagramShape {
 /// `a:pPr@algn` per paragraph (`poi_smartart-simple` carries `ctr`, `l`
 /// and `r` on three sibling ellipses of one diagram), so alignment
 /// cannot live on the shape.
+impl ResolvedDiagramShape {
+    /// Does this shape's text need a frame of its own, rather than
+    /// riding the shape's?
+    ///
+    /// True exactly when the text's own turn differs from the shape's:
+    /// an authored [`Self::text_box_rot_60kdeg`] (which composes with
+    /// the shape's own `a:xfrm@rot`, usually cancelling it), or a
+    /// turned [`Self::text_vert`]. A run's pen-space frame is its
+    /// shape's own box, so neither can be expressed as an offset inside
+    /// the shape -- see [`crate::render::diagram_paint_additions`],
+    /// which builds that frame, and the diagram glyph-run pass beside
+    /// it, which lays out inside it.
+    #[must_use]
+    pub fn paints_text_in_its_own_frame(&self) -> bool {
+        self.text_box_rot_60kdeg.is_some() || self.text_vert.is_rotated()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagramParagraph {
     /// `a:pPr@algn`, or the producer's own default for an absent one —
@@ -600,6 +640,7 @@ pub fn resolve_slide_diagrams(
                     // `read_dsp_sp` and carried through, same plain field
                     // carry as `fill_image_bytes` above.
                     text_box_emu: s.text_box_emu,
+                    text_box_rot_60kdeg: s.text_box_rot_60kdeg,
                     text_insets: s.text_insets,
                     text_vert: s.text_vert,
                     paragraphs: s.paragraphs,
@@ -753,6 +794,7 @@ struct RawDspShape {
     /// fill_span`] is.
     font_span: Option<Vec<u8>>,
     text_box_emu: Option<((i64, i64), (i64, i64))>,
+    text_box_rot_60kdeg: Option<i64>,
     text_insets: TextInsets,
     text_vert: CellTextDirection,
     paragraphs: Vec<DiagramParagraph>,
@@ -973,6 +1015,11 @@ fn read_dsp_sp(
             ),
         ))
     });
+    // `dsp:txXfrm@rot` -- read whether or not the off/ext pair above
+    // parsed, since a turn with no readable rectangle has to degrade the
+    // same way the rectangle itself does.
+    let text_box_rot_60kdeg = direct_child_by_local(tree, sp, b"txXfrm")
+        .and_then(|tx| element_attr_i64(tree, tx, b"rot"));
     let body_pr = tx_body.and_then(|tx| direct_child_by_local(tree, tx, b"bodyPr"));
     let text_insets =
         body_pr.map_or_else(TextInsets::default, |bp| read_body_pr_insets(tree, bp));
@@ -1003,6 +1050,7 @@ fn read_dsp_sp(
         effect_lst,
         font_span,
         text_box_emu,
+        text_box_rot_60kdeg,
         text_insets,
         text_vert,
         paragraphs,
@@ -1914,6 +1962,54 @@ mod tests {
             }),
             "the drawing part's own mark and hanging indent"
         );
+    }
+
+    /// `dsp:txXfrm@rot` is read, and an absent one stays `None` rather
+    /// than becoming a zero.
+    ///
+    /// The distinction is the whole point: `None` means the text rides
+    /// the shape's own transform (today's behaviour, and what an
+    /// unturned `dsp:sp` wants), while `Some(0)` would be an authored
+    /// instruction to cancel the shape's own turn. The values here are
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`'s first
+    /// `dsp:sp`, whose shape and text rectangle are both turned
+    /// 10800000 -- and whose label PowerPoint sets upright.
+    #[test]
+    fn dsp_shapes_read_the_text_rectangles_own_rotation() {
+        let drawing = |tx_xfrm: &str| {
+            format!(
+                r#"<dsp:drawing xmlns:dsp="urn:dsp" xmlns:a="urn:a"><dsp:spTree><dsp:sp modelId="{{X}}"><dsp:spPr><a:xfrm rot="10800000"><a:off x="1566730" y="1165"/><a:ext cx="5602582" cy="918921"/></a:xfrm><a:prstGeom prst="homePlate"><a:avLst/></a:prstGeom></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>1- A line</a:t></a:r></a:p></dsp:txBody>{tx_xfrm}</dsp:sp></dsp:spTree></dsp:drawing>"#
+            )
+        };
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let read = |tx_xfrm: &str| {
+            let xml = drawing(tx_xfrm);
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            let s = dsp_shapes_in_drawing(
+                &tree,
+                &package,
+                drawing_part_name,
+                &ClrMap::default(),
+                &ColorScheme::default(),
+            )
+            .remove(0);
+            (s.text_box_rot_60kdeg, s.rot_60kdeg)
+        };
+        assert_eq!(
+            read(
+                r#"<dsp:txXfrm rot="10800000"><a:off x="1566730" y="1165"/><a:ext cx="5602582" cy="918921"/></dsp:txXfrm>"#
+            ),
+            (Some(10_800_000), 10_800_000),
+            "the text rectangle's own turn, beside the shape's"
+        );
+        assert_eq!(
+            read(
+                r#"<dsp:txXfrm><a:off x="1566730" y="1165"/><a:ext cx="5602582" cy="918921"/></dsp:txXfrm>"#
+            ),
+            (None, 10_800_000),
+            "an unturned text rectangle authors no @rot and gets no zero"
+        );
+        assert_eq!(read(""), (None, 10_800_000), "no dsp:txXfrm at all");
     }
 
     /// `a:bodyPr@vert` is read off a `dsp:txBody`, and only for the two
