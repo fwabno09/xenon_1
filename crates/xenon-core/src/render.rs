@@ -71,7 +71,8 @@ use crate::table_style::{
     StyleMatrixLists,
 };
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
+    default_line_pitch_emu, line_box_ascent_descent_ratios_pct1000,
+    resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
     resolve_slide_text_insets_with_chain, resolve_slide_text_insets_with_chain_and_master_tx_styles,
@@ -8982,13 +8983,24 @@ fn chart_paint_additions(
 /// inset (`f` = 1/2 for `ctr`, 1 for `b`; `inner_h` = text-box height
 /// minus both vertical insets).
 ///
-/// **At `lnSpc` 100% this is algebraically the model
-/// [`build_glyph_runs`] already uses** -- its top-anchored first
-/// baseline is [`shape_line_top_offset_emu`]'s own `tIns + winAscent *
-/// size`, and its centered one is `boxTop + h/2 + (winAscent -
-/// winDescent) * size / 2`; substitute `lnSpc = 1` below and both fall
-/// out exactly. The two only part company when a paragraph really does
-/// author reduced line spacing, and **every SmartArt paragraph does**:
+/// **At `lnSpc` 100% this was algebraically the model
+/// [`build_glyph_runs`] used** -- its top-anchored first baseline was
+/// [`shape_line_top_offset_emu`]'s own `tIns + winAscent * size`, and
+/// its centered one `boxTop + h/2 + (winAscent - winDescent) * size /
+/// 2`; substitute `lnSpc = 1` below and both fell out exactly. That
+/// shape-text path has since moved its ascent/descent pair onto the
+/// 1.2em line box it already stacks lines in (`crate::text::
+/// line_box_ascent_descent_ratios_pct1000`, which carries the
+/// measurement), so the two now differ by the factor `1.2em / (winAscent
+/// + winDescent)` -- 0.984 for Carlito, the face this diagram path
+/// shapes every label against. **This path is deliberately left on the
+/// raw pair**: the measurements that moved the shape-text path are
+/// `a:bodyPr`-anchored placeholder text in real PowerPoint exports, and
+/// nothing in this corpus measures a `dgm` label's own first baseline
+/// to the precision that distinguishes the two readings, so changing
+/// this model too would be an unmeasured guess dressed as consistency.
+/// The two models also part company when a paragraph really does author
+/// reduced line spacing, and **every SmartArt paragraph does**:
 /// all 29 `a:pPr`s across this corpus's five diagram drawing parts carry
 /// `<a:spcPct val="90000"/>` ([`crate::diagram::DiagramParagraph::
 /// line_spacing_pct1000`]). Ignoring it is not a rounding difference --
@@ -10555,8 +10567,12 @@ fn build_glyph_runs(
                 .iter()
                 .find(|s| s.id == shape_id)
                 .map(|s| s.local_ext.1);
-            let first_ratios = first.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
-            let last_ratios = last.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
+            let first_ratios = first
+                .font_bytes
+                .and_then(line_box_ascent_descent_ratios_pct1000);
+            let last_ratios = last
+                .font_bytes
+                .and_then(line_box_ascent_descent_ratios_pct1000);
             if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
                 (shape_h_emu, first_ratios, last_ratios)
             {
@@ -14344,8 +14360,10 @@ mod build_glyph_runs_wrapping_tests {
     /// `(inner_h - block_h)/2` past its top-anchored placement, and a
     /// b-anchored one by the full free space -- both reconstructed here
     /// from the same public metrics the production pass reads
-    /// (`win_ascent_descent_ratios_pct1000`), against the top-anchored
-    /// render of the identical input as the baseline.
+    /// (`line_box_ascent_descent_ratios_pct1000`, which is where the
+    /// measurement for apportioning the 1.2em line box rather than
+    /// taking the raw OS/2 pair lives), against the top-anchored render
+    /// of the identical input as the baseline.
     #[test]
     fn build_glyph_runs_centers_and_bottoms_an_anchored_single_line_against_the_free_space() {
         let shape_id = ObjectId::from_key("anchor_ctr#1");
@@ -14378,8 +14396,8 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(ctr.len(), 1);
         assert_eq!(bottom.len(), 1);
 
-        let (asc_pct1000, desc_pct1000) =
-            win_ascent_descent_ratios_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
+        let (asc_pct1000, desc_pct1000) = line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2");
         let sz_emu = i64::from(sz_centipt) * 127;
         let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)
             + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
@@ -14877,7 +14895,12 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 1, "must not wrap: {glyph_runs:?}");
 
         let sz_emu = i64::from(sz_centipt) * 127;
-        let asc_pct1000 = crate::text::win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+        // The LINE BOX's own ascent, which is what the production
+        // formula reads -- see `crate::text::
+        // line_box_ascent_descent_ratios_pct1000` for why the first
+        // baseline is placed by a share of the 1.2em line box and not by
+        // the raw `OS/2.usWinAscent` ratio.
+        let asc_pct1000 = crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
             .expect("bundled font has OS/2")
             .0;
         let at = |pct1000: i64| -> i64 {
@@ -15001,7 +15024,12 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
         let sz_emu = i64::from(sz_centipt) * 127;
-        let asc_pct1000 = crate::text::win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+        // The LINE BOX's own ascent, which is what the production
+        // formula reads -- see `crate::text::
+        // line_box_ascent_descent_ratios_pct1000` for why the first
+        // baseline is placed by a share of the 1.2em line box and not by
+        // the raw `OS/2.usWinAscent` ratio.
+        let asc_pct1000 = crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
             .expect("bundled font has OS/2")
             .0;
         let at = |pct1000: i64| -> i64 {

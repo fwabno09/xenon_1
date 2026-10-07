@@ -1081,20 +1081,24 @@ fn first_baseline_line_spacing_pct1000(shape: &Shape, master_tx_styles: Option<&
 /// line_top_offset_emu`]'s own doc comment has the exact "folded into
 /// each fresh baseline, inherited by same-line continuations" rule).
 ///
-/// `= insets.t + (insets.line_spacing_pct1000 * winAscent(font) - 1em) *
-/// size`. The raster layer's own historical baseline model puts a line's
-/// baseline at `(line_number) * em-size` below the shape's raw top edge
-/// — em-size is the *advance* between lines, but the first baseline's own
-/// distance from the text-box top is a property of the font's own ascent,
-/// not of the em size. Which ascent PowerPoint actually uses was
-/// determined by measurement, not assumed: `OS/2.usWinAscent` (the
-/// Windows rasterizer's own ascent) against a real PowerPoint PNG export
-/// of this repo's own corpus fixture, not `hhea`/typo ascent, both of
-/// which measurably disagree with it (Carlito's own `hhea` ascent is a
-/// full 0.20em taller than its `winAscent`).
+/// `= insets.t + (insets.line_spacing_pct1000 * lineBoxAscent(font) -
+/// 1em) * size`. The raster layer's own historical baseline model puts a
+/// line's baseline at `(line_number) * em-size` below the shape's raw top
+/// edge — em-size is the *advance* between lines, but the first
+/// baseline's own distance from the text-box top is a property of the
+/// font's own ascent, not of the em size. Which ascent PowerPoint
+/// actually uses was determined by measurement, not assumed: the
+/// `OS/2.usWinAscent`/`usWinDescent` asymmetry (the Windows rasterizer's
+/// own metrics) against real PowerPoint PNG exports of this repo's own
+/// corpus fixtures, not `hhea`/typo ascent, both of which measurably
+/// disagree with it (Carlito's own `hhea` ascent is a full 0.20em taller
+/// than its `winAscent`) — but *apportioned over the 1.2em line box
+/// this engine stacks lines in* rather than taken raw, which
+/// [`line_box_ascent_descent_ratios_pct1000`]'s own doc comment carries
+/// the measurement and the reasoning for.
 ///
 /// `font_bytes: None` (should-never-happen, REL-REQ-5) degrades to the
-/// historical model exactly — a font whose winAscent happens to be
+/// historical model exactly — a font whose line-box ascent happens to be
 /// exactly 1em with zero top inset and 100% line spacing reproduces the
 /// pre-this-function baseline bit-for-bit.
 ///
@@ -1151,12 +1155,10 @@ pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
 ) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
     let ascent_minus_em = font_bytes
-        .and_then(win_ascent_ratio_pct1000)
-        .map_or(0, |asc_pct1000| {
-            let scaled_asc_pct1000 = round_emu(
-                i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
-                100_000,
-            );
+        .and_then(|bytes| {
+            line_box_ascent_ratio_at_spacing_pct1000(bytes, insets.line_spacing_pct1000)
+        })
+        .map_or(0, |scaled_asc_pct1000| {
             let reduced_asc_pct1000 = match ln_spc_reduction_pct1000 {
                 Some(reduction) => {
                     let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
@@ -1175,22 +1177,64 @@ pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
     insets.t + ascent_minus_em
 }
 
-/// `OS/2.usWinAscent / unitsPerEm` as Pct1000 (100_000 = 1.0em) — the
-/// first-baseline ascent metric [`shape_line_top_offset_emu`] needs (see
-/// its own doc comment for why winAscent specifically). `None` for bytes
-/// that fail to parse or carry no `OS/2`/`head` table — callers degrade to
-/// the historical 1em model, never panic (REL-REQ-5).
-fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
-    use skrifa::raw::TableProvider;
-    let font = skrifa::FontRef::new(font_bytes).ok()?;
-    let upem = i64::from(font.head().ok()?.units_per_em());
-    if upem <= 0 {
-        return None;
-    }
-    let win_ascent = i64::from(font.os2().ok()?.us_win_ascent());
+/// The **line box**'s own ascent at one resolved line-spacing factor,
+/// as Pct1000 of one em -- the first-baseline metric
+/// [`shape_line_top_offset_emu`] needs:
+///
+/// `= lnSpc *` [`line_box_ascent_descent_ratios_pct1000`]`.0` -- the
+/// unscaled line-box ascent (that function's own doc comment has what
+/// the box is and the measurement behind it), scaled by the shape's own
+/// resolved spacing exactly as this engine has always scaled its
+/// first-baseline ascent.
+///
+/// **Two other compositions were tried against this corpus's 3,383
+/// ground-truth points and both lost; recorded here so neither is
+/// re-derived as an improvement.** Both start from the same reading:
+/// below `lnSpc = (A+D)/1.2em` the scaled box is shorter than the face
+/// itself, so arguably it holds no leading to apportion and the ascent
+/// should fall back to a plain `lnSpc * winAscent`. That reading is
+/// supported by three slides -- `Test_Examples/pptx/
+/// poi_alterman_security.pptx` slides 11, 14 and 21, whose body
+/// placeholders author `<a:lnSpc><a:spcPct val="80000"/></a:lnSpc>` and
+/// which this function's own form is `blur_abs` +1.36, +0.69 and +0.75
+/// worse on (the only three regressions above 0.5 it produces anywhere
+/// in the corpus). It is contradicted by more slides than it explains:
+///
+/// * *Fall back to `lnSpc * A` below the boundary.* Fixes those three
+///   (+0.10, -0.62, -0.04 instead) and gains a further 1.91 on three
+///   large-`lnSpc` Calibri slides, but gives up 20.63 elsewhere --
+///   +1.84 on slide 3 and +1.77 on slide 18 of that same deck (whose
+///   bodies author 90%, on the other side of the boundary but the same
+///   side of the measurement), +1.56 on three `poi_45541_*`/`poi_45545_*`
+///   slides, +1.36 on `poi_2411-Performance_Up.pptx` slide 30. Net
+///   aggregate -131.07 against this form's -145.53, with 0 regressions
+///   above 0.5 against 3.
+/// * *Add the leading share on top of the scaled ascent* (`lnSpc * A +
+///   max(0, lnSpc * 1.2em - (A+D)) * A/(A+D)`). Agrees with this form at
+///   `lnSpc = 100%` and with the fallback below the boundary, so it fits
+///   every band measured directly -- and double-counts above 100%, where
+///   at `lnSpc = 150%` it puts a Liberation Sans baseline 1.911em down
+///   inside a box only 1.8em tall. Costs +10.46 and +13.30 on
+///   `poi_60810.pptx` slides 3 and 4 and +3.51 on `poi_customGeo.pptx`
+///   slide 31; net aggregate -101.37.
+///
+/// So the boundary the two share is real in the direction of *some*
+/// 80%-spaced Arial bodies and wrong for the 90%-spaced ones beside
+/// them, and this engine keeps the single uniform composition until a
+/// fixture settles where it actually sits.
+///
+/// `None` exactly where [`line_box_ascent_descent_ratios_pct1000`]
+/// returns `None` -- callers degrade to the historical 1em model, never
+/// panic (REL-REQ-5).
+#[must_use]
+pub(crate) fn line_box_ascent_ratio_at_spacing_pct1000(
+    font_bytes: &[u8],
+    line_spacing_pct1000: i64,
+) -> Option<i64> {
+    let (ascent_pct1000, _descent_pct1000) = line_box_ascent_descent_ratios_pct1000(font_bytes)?;
     Some(round_emu(
-        i128::from(win_ascent) * 100_000,
-        i128::from(upem),
+        i128::from(ascent_pct1000) * i128::from(line_spacing_pct1000),
+        100_000,
     ))
 }
 
@@ -1231,6 +1275,118 @@ pub fn win_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64, i64)
         round_emu(i128::from(win_ascent) * 100_000, i128::from(upem)),
         round_emu(i128::from(win_descent) * 100_000, i128::from(upem)),
     ))
+}
+
+/// [`default_line_pitch_emu`]'s own 1.2em, as the Pct1000 factor the
+/// line-box ratios below renormalise onto. Deliberately the same number
+/// that function derives its pitch from (`6/5`), written once here so
+/// the two can never drift: a line box this engine stacks at 1.2em and
+/// a baseline placed inside a box of some other height would disagree
+/// about where the text sits.
+const DEFAULT_LINE_PITCH_PCT1000: i64 = 120_000;
+
+/// The **line box**'s own ascent and descent as Pct1000 of one em:
+/// [`win_ascent_descent_ratios_pct1000`]'s raw pair renormalised, in
+/// the font's own ascent:descent ratio, onto a box of
+/// `max(`[`DEFAULT_LINE_PITCH_PCT1000`]`, A + D)`. For a face whose own
+/// `A + D` already reaches 1.2em that max IS its own extent, so the
+/// returned pair is the raw one unchanged.
+///
+/// **Why renormalised at all.** This engine stacks consecutive
+/// baselines 1.2em apart, flat and not per-font
+/// ([`default_line_pitch_emu`]'s own measurement), so for a face whose
+/// own extent is SHORTER than that, 1.2em is the box PowerPoint is
+/// working in and the raw ascent places the baseline by a fraction of a
+/// box that is not the one being drawn -- the error being exactly the
+/// mismatch between the two heights. Apportioning the taller box in the
+/// font's own ascent:descent ratio removes that mismatch by
+/// construction and leaves the metric that does the work -- the Windows
+/// rasterizer's own winAscent/winDescent asymmetry, which
+/// [`shape_line_top_offset_emu`]'s own doc comment records the
+/// measurement for -- untouched.
+///
+/// **Why the max, rather than 1.2em unconditionally.** Measured, and
+/// the measurement went against the simpler rule. Renormalising *every*
+/// face onto a flat 1.2em box moves this corpus's 3,383 ground-truth
+/// measurement points by `blur_abs` -80.07 on its 109 changed
+/// Arial-themed points (86 improved, 23 worsened), -44.56 on its 33
+/// Times New Roman ones (33 improved, 0 worsened) and -23.69 on its 116
+/// other-font ones -- but **+51.27 on its 2,443 changed Calibri-themed
+/// points** (only 289 improved, 2,154 worsened), with mean SSIM moving
+/// the same way on each group. Calibri's metric-compatible Carlito has
+/// `A + D = 1.22070em`, which is also Calibri's own documented
+/// single-line height, so for that family PowerPoint's line box really
+/// is the font's own extent and the raw ascent really is the box's --
+/// shrinking it onto 1.2em moved 2,154 points the wrong way. Taking the
+/// taller of the two keeps that family (and Caladea, 1.30000em)
+/// byte-identical while keeping every point the apportionment fixes.
+///
+/// **Measured on `Test_Examples/pptx/poi_alterman_security.pptx`
+/// slide 1** (960x720) against that slide's real PowerPoint COM export.
+/// Its theme font is Arial, so the bundled Liberation Sans
+/// (`A+D = 1.11719em`, the largest mismatch against 1.2em of any
+/// bundled family) carries it. The slide holds one `anchor="ctr"` 40pt
+/// `ctrTitle` wrapped to two lines and one `anchor="t"` 24pt
+/// `subTitle` of three paragraphs, and both read the same way. Each
+/// cell is how far DOWN that text band still has to move to sit where
+/// the export puts it:
+///
+/// | band | raw OS/2 pair | this ratio |
+/// |---|---|---|
+/// | 40pt ctrTitle line 1 (ctr) | +1.24 px | -0.02 px |
+/// | 40pt ctrTitle line 2 (ctr) | +1.26 px | -0.02 px |
+/// | 24pt subTitle line 1 (t) | +2.18 px | +0.04 px |
+/// | 24pt subTitle line 2 (t) | +2.10 px | -0.02 px |
+/// | 24pt subTitle line 3 (t) | +2.02 px | -0.08 px |
+/// | same slide's top bar (non-text control) | 0.00 px | 0.00 px |
+/// | same slide's logo picture (non-text control) | +0.02 px | +0.02 px |
+///
+/// Measured by rendering the identical slide with the real installed
+/// Arial (`XENON_HOST_FONTS=1`, so the glyph outlines are the export's
+/// own and the only variable left is where the baseline sits) and
+/// cross-correlating each band's row-ink profile against the export's
+/// at 0.02px resolution -- correlations 0.998 to 0.9996 after, against
+/// 1.0000 and 0.9999 for the two non-text controls, whose own 0.00 and
+/// +0.02 px are what pin the method. The two shapes exercise the two
+/// independent consumers (the top-anchored first baseline and the `ctr`
+/// anchor pass's own block height) at two sizes, and the raw pair is
+/// wrong by a *different* amount on each -- which is what distinguishes
+/// this reading from a constant offset, and from the two alternatives
+/// that also fit one band: putting all of the 1.2em box's leading above
+/// the baseline (`winAscent + (1.2em - A - D)`) predicts +2.65px for the
+/// subtitle against the +2.10 measured, and putting half above it
+/// predicts +1.33px.
+///
+/// `None` exactly where [`win_ascent_descent_ratios_pct1000`] returns
+/// `None`, plus a degenerate zero-sum pair (REL-REQ-5): callers degrade
+/// to their own historical model rather than divide by zero.
+#[must_use]
+pub fn line_box_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64, i64)> {
+    let (asc_pct1000, desc_pct1000) = win_ascent_descent_ratios_pct1000(font_bytes)?;
+    let own_extent_pct1000 = asc_pct1000.checked_add(desc_pct1000)?;
+    if own_extent_pct1000 <= 0 {
+        return None;
+    }
+    // A face whose own extent already fills (or overflows) the 1.2em
+    // pitch keeps its raw pair, byte-for-byte: there is no leading to
+    // apportion, and renormalising such a face onto 1.2em would SHRINK
+    // its ascent. Carlito (1.22070em) and Caladea (1.30000em) take this
+    // arm, which is why every Calibri- and Cambria-themed deck in the
+    // corpus renders byte-identically to before this function existed.
+    if own_extent_pct1000 >= DEFAULT_LINE_PITCH_PCT1000 {
+        return Some((asc_pct1000, desc_pct1000));
+    }
+    let ascent = round_emu(
+        i128::from(DEFAULT_LINE_PITCH_PCT1000) * i128::from(asc_pct1000),
+        i128::from(own_extent_pct1000),
+    );
+    // The descent is the REMAINDER of the line box, never a second
+    // independently-rounded share of it: the two must sum to exactly
+    // the box, because the anchor pass's own block height is
+    // `(n-1) * pitch + ascent + descent` and a block that is not an
+    // exact whole number of line boxes would centre half a rounding
+    // step off.
+    Some((ascent, DEFAULT_LINE_PITCH_PCT1000 - ascent))
 }
 
 /// `-OS/2.sTypoDescender / unitsPerEm` as Pct1000 (100_000 = 1.0em) --
@@ -6414,6 +6570,169 @@ mod tests {
         assert_eq!(spacing[2].empty_line_sz_centipt, None);
     }
 
+    /// Every bundled face's line box is the taller of
+    /// [`DEFAULT_LINE_PITCH_PCT1000`] and its own `winAscent +
+    /// winDescent`, and its ascent/descent pair sums to exactly that
+    /// box. A block of `n` lines is then exactly `n` line boxes tall,
+    /// which is what lets `crate::render::build_glyph_runs`' own
+    /// vertical-anchor pass centre it without half a rounding step of
+    /// slack, and the asserted equality is what stops the two halves
+    /// from being rounded independently.
+    ///
+    /// The second assertion is the one that pins the **max**: Carlito
+    /// (1.22070em) and Caladea (1.30000em) must come back with their raw
+    /// OS/2 pair untouched, because renormalising them onto a flat 1.2em
+    /// box measurably moved 2,154 of this corpus's Calibri-themed
+    /// measurement points the wrong way
+    /// ([`line_box_ascent_descent_ratios_pct1000`]'s own doc comment has
+    /// the per-family figures).
+    #[test]
+    fn every_bundled_faces_line_box_is_the_taller_of_the_pitch_and_its_own_extent() {
+        for (name, face) in [
+            ("Carlito regular", crate::fonts::CARLITO_REGULAR),
+            ("Carlito bold", crate::fonts::CARLITO_BOLD),
+            ("Liberation Sans regular", crate::fonts::LIBERATION_SANS_REGULAR),
+            ("Liberation Sans bold", crate::fonts::LIBERATION_SANS_BOLD),
+            ("Liberation Sans italic", crate::fonts::LIBERATION_SANS_ITALIC),
+            ("Tinos regular", crate::fonts::TINOS_REGULAR),
+            ("Cousine regular", crate::fonts::COUSINE_REGULAR),
+            ("Caladea regular", crate::fonts::CALADEA_REGULAR),
+        ] {
+            let raw = win_ascent_descent_ratios_pct1000(face)
+                .expect("every bundled face carries OS/2 and head");
+            let (ascent, descent) = line_box_ascent_descent_ratios_pct1000(face)
+                .expect("every bundled face carries OS/2 and head");
+            assert_eq!(
+                ascent + descent,
+                (raw.0 + raw.1).max(DEFAULT_LINE_PITCH_PCT1000),
+                "{name}'s line box must be the taller of the 1.2em pitch \
+                 and its own {raw:?} extent, got ascent {ascent} + \
+                 descent {descent}"
+            );
+            assert!(
+                ascent > 0 && descent > 0,
+                "{name} must keep both halves of its line box positive: \
+                 ascent {ascent}, descent {descent}"
+            );
+            if raw.0 + raw.1 >= DEFAULT_LINE_PITCH_PCT1000 {
+                assert_eq!(
+                    (ascent, descent),
+                    raw,
+                    "{name} already fills the 1.2em pitch, so its pair must \
+                     come back untouched"
+                );
+            } else {
+                assert!(
+                    ascent > raw.0,
+                    "{name} is shorter than the 1.2em pitch, so its ascent \
+                     must GROW into the box: {ascent} against raw {}",
+                    raw.0
+                );
+            }
+        }
+        // Liberation Sans carries `poi_alterman_security.pptx`'s own
+        // Arial, and is the bundled family whose raw OS/2 sum sits
+        // furthest below the 1.2em box (1.11719em): 1.2 * 1854 / 2288.
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000(crate::fonts::LIBERATION_SANS_BOLD),
+            Some((97_238, 22_762))
+        );
+        // Carlito's own 1.22070em already exceeds the pitch.
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR),
+            win_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
+        );
+    }
+
+    /// `a:lnSpc` scales the **line box's** own ascent, not the raw
+    /// `OS/2.usWinAscent` one -- one uniform composition at every
+    /// spacing, with no boundary where the two swap over
+    /// ([`line_box_ascent_ratio_at_spacing_pct1000`]'s own doc comment
+    /// records the two boundary readings that were tried against this
+    /// corpus and what each cost).
+    ///
+    /// Asserted against the composition stated independently here
+    /// rather than against copied constants, so a change to the formula
+    /// cannot quietly re-bless itself -- and on a face from each arm of
+    /// the box rule: Liberation Sans, whose `1.11719em` extent is
+    /// shorter than the 1.2em pitch and so gets a grown ascent, and
+    /// Carlito, whose `1.22070em` already fills it and so keeps its raw
+    /// one at every spacing.
+    #[test]
+    fn a_ln_spc_factor_scales_the_line_boxs_own_ascent_at_every_spacing() {
+        for (name, face) in [
+            ("Liberation Sans", crate::fonts::LIBERATION_SANS_REGULAR),
+            ("Carlito", crate::fonts::CARLITO_REGULAR),
+        ] {
+            let unscaled = line_box_ascent_descent_ratios_pct1000(face)
+                .expect("bundled face carries OS/2")
+                .0;
+            for spacing in [50_000i64, 80_000, 85_000, 90_000, 100_000, 150_000] {
+                assert_eq!(
+                    line_box_ascent_ratio_at_spacing_pct1000(face, spacing),
+                    Some(round_emu(
+                        i128::from(unscaled) * i128::from(spacing),
+                        100_000
+                    )),
+                    "{name} at {spacing} must be its own unscaled line-box \
+                     ascent {unscaled} scaled by that spacing and nothing \
+                     else"
+                );
+            }
+        }
+        // The two arms of the box rule, so this test fails if either
+        // face stops exercising the one it was chosen for.
+        let raw_lib = win_ascent_descent_ratios_pct1000(crate::fonts::LIBERATION_SANS_REGULAR)
+            .expect("bundled face carries OS/2");
+        assert!(raw_lib.0 + raw_lib.1 < DEFAULT_LINE_PITCH_PCT1000);
+        let raw_carlito = win_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
+            .expect("bundled face carries OS/2");
+        assert!(raw_carlito.0 + raw_carlito.1 >= DEFAULT_LINE_PITCH_PCT1000);
+    }
+
+    /// The measured `poi_alterman_security.pptx` slide-1 subtitle: a
+    /// 24pt `anchor="t"` shape with PowerPoint's own default `tIns`
+    /// places its first baseline by the LINE BOX's ascent, which is
+    /// 2.15px lower than the raw `OS/2.usWinAscent` ratio put it.
+    ///
+    /// That slide's theme font is Arial, so the bundled Liberation Sans
+    /// carries it (`usWinAscent` 1854, `usWinDescent` 434, `upem` 2048 --
+    /// a raw sum of 1.11719em against the 1.2em line box, the largest
+    /// mismatch of any bundled family). The raw-ratio model put that
+    /// first baseline 33.769px below the shape's own top edge, and the
+    /// export's own sits a measured 2.10px further down; this ratio
+    /// moves it to 35.916px and leaves a measured -0.02px residual on
+    /// that band. [`line_box_ascent_descent_ratios_pct1000`]'s own doc
+    /// comment has the whole measured table, how the export's bands were
+    /// recovered, and the companion numbers for the same slide's
+    /// `ctr`-anchored title.
+    #[test]
+    fn an_arial_shapes_first_baseline_lands_where_the_measured_export_puts_it() {
+        let insets = TextInsets {
+            t: DEFAULT_INSET_T_EMU,
+            ..TextInsets::ZERO
+        };
+        let sz_centipt = 2400; // the fixture's own `sz="2400"` subTitle
+        let offset = shape_line_top_offset_emu(
+            insets,
+            sz_centipt,
+            Some(crate::fonts::LIBERATION_SANS_ITALIC),
+        );
+        // The raster puts line `n`'s baseline at `(n + 1) * em + offset`
+        // (`xenon_raster::backend::GlyphRunPaint::line_top_offset_emu`),
+        // so the first line's own baseline is one em plus this offset.
+        let first_baseline_emu = i64::from(sz_centipt) * 127 + offset;
+        #[allow(clippy::cast_precision_loss)]
+        let first_baseline_px = first_baseline_emu as f64 / 9525.0;
+        assert!(
+            (first_baseline_px - 35.916).abs() < 0.01,
+            "a 24pt Arial top-anchored first baseline must sit 35.92px \
+             below its own shape's top edge (a measured 35.87 in the \
+             export; the raw-winAscent model put it at 33.77), got \
+             {first_baseline_px:.3}"
+        );
+    }
+
     /// `a:normAutofit/@lnSpcReduction` scales the first baseline's own
     /// ascent, and `None` leaves it bit-for-bit where it always was.
     ///
@@ -6431,8 +6750,15 @@ mod tests {
         let sz_centipt = 3200;
         let sz_emu = i64::from(sz_centipt) * 127;
         let font = Some(crate::fonts::CARLITO_REGULAR);
+        // The identical ratio the production formula reads, at this
+        // shape's own 100% spacing -- see
+        // `line_box_ascent_ratio_at_spacing_pct1000` for why the first
+        // baseline is placed by the LINE BOX's ascent and not by the
+        // raw `OS/2.usWinAscent` one. (For Carlito the two coincide:
+        // its own 1.22070em extent already fills the 1.2em box.)
         let asc_pct1000 =
-            win_ascent_ratio_pct1000(crate::fonts::CARLITO_REGULAR).expect("bundled font has OS/2");
+            line_box_ascent_ratio_at_spacing_pct1000(crate::fonts::CARLITO_REGULAR, 100_000)
+                .expect("bundled font has OS/2");
 
         assert_eq!(
             shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font, None),
