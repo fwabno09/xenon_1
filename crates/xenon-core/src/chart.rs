@@ -822,6 +822,20 @@ pub struct RawChart {
     pub value_axis_min: Option<i64>,
     /// [`Self::value_axis_min`]'s upper sibling.
     pub value_axis_max: Option<i64>,
+    /// `c:valAx/c:majorUnit@val` — the gridline spacing the file states,
+    /// in [`VALUE_MICROS_SCALE`] units. `None` when it is left to
+    /// PowerPoint, which is every chart in this corpus but one.
+    ///
+    /// ECMA-376 §21.2.2.108: a stated major unit is the spacing, not a
+    /// hint, so it replaces the computed step outright the same way an
+    /// authored bound replaces a computed bound. The one file that
+    /// states it — `poi_aascu.org_workarea_downloadasset.aspx_
+    /// id=5864.pptx` slide 11, `majorUnit val="10"` beside its
+    /// `max val="70"` — already happens to get 10 out of the
+    /// computation, so reading it moves nothing in this corpus; what it
+    /// buys is that the computation underneath can now be corrected
+    /// without putting that slide's seven gridlines at risk.
+    pub value_axis_major_unit: Option<i64>,
     /// `c:barChart/c:gapWidth@val` — the empty space between two
     /// adjacent category clusters, as a percentage of one bar's own
     /// width (`ST_GapAmount`, ECMA's own documented default `150` when
@@ -1243,7 +1257,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let chart_space_bg = sp_pr_bg_fill(tree, tree.root_index());
     let plot_area_bg = sp_pr_bg_fill(tree, plot_area);
 
-    let (value_axis_min, value_axis_max) = value_axis_bounds(tree, plot_area);
+    let (value_axis_min, value_axis_max, value_axis_major_unit) =
+        value_axis_bounds(tree, plot_area);
     let plot_area_inner = plot_area_inner_layout(tree, plot_area);
     let three_d = is_3d_chart_type(element_local_tag(tree, type_node))
         .then(|| chart_3d_of(tree, chart, plot_area, type_node));
@@ -1267,6 +1282,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         plot_area_inner,
         value_axis_min,
         value_axis_max,
+        value_axis_major_unit,
         bar_gap_width_pct,
         bar_overlap_pct,
         bar_grouping,
@@ -2229,18 +2245,17 @@ fn manual_layout_box(tree: &RawTree, manual: usize) -> Option<[i64; 4]> {
 /// [`has_major_gridlines`]'s own single-value-axis assumption — a chart
 /// with two value axes is a secondary-axis chart, which this module does
 /// not model at all.
-fn value_axis_bounds(tree: &RawTree, plot_area: usize) -> (Option<i64>, Option<i64>) {
+fn value_axis_bounds(
+    tree: &RawTree,
+    plot_area: usize,
+) -> (Option<i64>, Option<i64>, Option<i64>) {
     let Some(axis) = direct_children_by_local(tree, plot_area, b"valAx")
         .into_iter()
         .next()
     else {
-        return (None, None);
+        return (None, None, None);
     };
-    let Some(scaling) = direct_child_by_local(tree, axis, b"scaling") else {
-        return (None, None);
-    };
-    let bound = |tag: &[u8]| -> Option<i64> {
-        let node = direct_child_by_local(tree, scaling, tag)?;
+    let micros = |node: usize| -> Option<i64> {
         let raw = element_attr_utf8(tree, node, b"val")?;
         raw.trim()
             .parse::<f64>()
@@ -2248,7 +2263,18 @@ fn value_axis_bounds(tree: &RawTree, plot_area: usize) -> (Option<i64>, Option<i
             .filter(|f| f.is_finite())
             .map(|f| (f * VALUE_MICROS_SCALE as f64).round() as i64)
     };
-    (bound(b"min"), bound(b"max"))
+    // `c:majorUnit` is a direct child of `c:valAx`; the two bounds are
+    // one level further in, under `c:scaling`.
+    let major_unit = direct_child_by_local(tree, axis, b"majorUnit")
+        .and_then(micros)
+        .filter(|v| *v > 0);
+    let Some(scaling) = direct_child_by_local(tree, axis, b"scaling") else {
+        return (None, None, major_unit);
+    };
+    let bound = |tag: &[u8]| -> Option<i64> {
+        direct_child_by_local(tree, scaling, tag).and_then(micros)
+    };
+    (bound(b"min"), bound(b"max"), major_unit)
 }
 
 fn has_major_gridlines(tree: &RawTree, plot_area: usize, axis_tag: &[u8]) -> bool {

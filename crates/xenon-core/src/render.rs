@@ -5544,23 +5544,57 @@ fn chart_value_axis_authored(
     target_intervals: i64,
     authored_min: Option<i64>,
     authored_max: Option<i64>,
+    authored_step: Option<i64>,
 ) -> (i64, i64, i64) {
     let auto = chart_value_axis(values, target_intervals);
-    if authored_min.is_none() && authored_max.is_none() {
+    if authored_min.is_none() && authored_max.is_none() && authored_step.is_none() {
         return auto;
     }
     let (auto_min, auto_max, _) = auto;
     let min = authored_min.unwrap_or(auto_min);
-    let max = authored_max.unwrap_or(auto_max);
+    let mut max = authored_max.unwrap_or(auto_max);
     // A degenerate authored range (max <= min -- a corrupt part, or a
     // min authored above the auto max) falls back whole rather than
     // dividing by a non-positive span downstream (REL-REQ-5).
     if max <= min {
         return auto;
     }
-    let step = nice_ceil((max - min) / target_intervals.max(1)).max(1);
+    let step = match authored_step {
+        // `c:majorUnit` is the spacing, not a hint (ECMA-376
+        // 21.2.2.108) -- the same standing an authored bound has.
+        Some(s) if s > 0 => s,
+        _ => nice_ceil((max - min) / CHART_AUTHORED_RANGE_INTERVALS).max(1),
+    };
+    // A stated step over an auto maximum would leave the top gridline
+    // short of the axis; round the axis up to a whole number of steps.
+    // No chart in this corpus states one without also stating its
+    // maximum, so nothing here exercises it.
+    if authored_max.is_none() {
+        max = min + ((max - min + step - 1) / step) * step;
+    }
     (min, max, step)
 }
+
+/// How many gridline intervals PowerPoint divides an AUTHORED value
+/// range into — about ten.
+///
+/// **Measured on the three charts of
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 16**,
+/// which author `max="1"` (one of them `min="0"` as well) and no
+/// `c:majorUnit`: PowerPoint's own export draws eleven gridlines on
+/// each, `0` to `1` in steps of `0.1`. Dividing by
+/// [`chart_value_axis`]'s own auto target of 9 and rounding up to a
+/// nice number gives `0.2` and six gridlines, which is what this
+/// renderer drew.
+///
+/// It is deliberately NOT applied to the auto path beside it: that
+/// target is fitted to four exports whose ranges PowerPoint chose
+/// itself (see [`chart_value_axis_authored`]'s own table), and a range
+/// the file states is a different question from a range PowerPoint
+/// picked. The one corpus chart that authors a range and would still
+/// disagree -- slide 11, `max="70"` -- states its own `c:majorUnit` and
+/// so never reaches this number at all.
+const CHART_AUTHORED_RANGE_INTERVALS: i64 = 10;
 
 fn chart_value_axis(values: impl Iterator<Item = i64>, target_intervals: i64) -> (i64, i64, i64) {
     let mut data_min = 0i64;
@@ -6812,6 +6846,7 @@ fn paint_bar_col(
         if horizontal { 5 } else { 9 },
         chart.value_axis_min,
         chart.value_axis_max,
+        chart.value_axis_major_unit,
     );
     let value_range = axis_max - axis_min;
     if value_range <= 0 {
@@ -6962,6 +6997,7 @@ fn bar_stacked_axis(chart: &RawChart, target_intervals: i64) -> (i64, i64, i64) 
         target_intervals,
         chart.value_axis_min,
         chart.value_axis_max,
+        chart.value_axis_major_unit,
     )
 }
 
@@ -7214,6 +7250,7 @@ fn paint_line(
         9,
         chart.value_axis_min,
         chart.value_axis_max,
+        chart.value_axis_major_unit,
     );
     let range = axis_max - axis_min;
     if range <= 0 {
@@ -7328,6 +7365,7 @@ fn paint_combo_overlays(
         9,
         chart.value_axis_min,
         chart.value_axis_max,
+        chart.value_axis_major_unit,
     );
     let range = axis_max - axis_min;
     if range <= 0 {
@@ -7819,6 +7857,7 @@ fn chart_value_axis_3d(
     target_intervals: i64,
     authored_min: Option<i64>,
     authored_max: Option<i64>,
+    authored_step: Option<i64>,
 ) -> (i64, i64, i64) {
     let mut data_min = 0i64;
     let mut data_max = 0i64;
@@ -7835,15 +7874,29 @@ fn chart_value_axis_3d(
         let n = (span + step - 1) / step;
         (auto_min + n * step, step)
     };
-    if authored_min.is_none() && authored_max.is_none() {
+    if authored_min.is_none() && authored_max.is_none() && authored_step.is_none() {
         return (auto_min, auto_max, auto_step);
     }
     let min = authored_min.unwrap_or(auto_min);
-    let max = authored_max.unwrap_or(auto_max);
+    let mut max = authored_max.unwrap_or(auto_max);
     if max <= min {
         return (auto_min, auto_max, auto_step);
     }
-    (min, max, nice_ceil((max - min) / target_intervals.max(1)).max(1))
+    // Same two rules as [`chart_value_axis_authored`]: a stated
+    // `c:majorUnit` IS the spacing, and a stated spacing over an auto
+    // maximum rounds that maximum up to a whole number of steps. The
+    // one 3-D chart in this corpus that states a major unit --
+    // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11,
+    // `10` beside its `max="70"` -- is also the one whose computed step
+    // already came out at 10, so this changes nothing it draws.
+    let step = match authored_step {
+        Some(v) if v > 0 => v,
+        _ => nice_ceil((max - min) / CHART_AUTHORED_RANGE_INTERVALS).max(1),
+    };
+    if authored_max.is_none() {
+        max = min + ((max - min + step - 1) / step) * step;
+    }
+    (min, max, step)
 }
 
 /// One filled straight-edged polygon given in absolute EMU — the box
@@ -8033,6 +8086,7 @@ fn paint_bar3d(
         if horizontal { 7 } else { 9 },
         chart.value_axis_min,
         chart.value_axis_max,
+        chart.value_axis_major_unit,
     );
     let range = axis_max - axis_min;
     if range <= 0 {
@@ -17913,12 +17967,12 @@ mod chart_bar_geometry_tests {
             (15 * m, 7, 15 * m),
             (85_201_726, 9, 90 * m),
         ] {
-            let (lo, hi, _) = chart_value_axis_3d([data_max].into_iter(), target, None, None);
+            let (lo, hi, _) = chart_value_axis_3d([data_max].into_iter(), target, None, None, None);
             assert_eq!((lo, hi), (0, want), "data max {data_max}");
         }
         // An authored bound still wins outright.
         assert_eq!(
-            chart_value_axis_3d([6 * m].into_iter(), 7, None, Some(10 * m)).1,
+            chart_value_axis_3d([6 * m].into_iter(), 7, None, Some(10 * m), None).1,
             10 * m
         );
     }
@@ -18412,6 +18466,53 @@ mod chart_text_style_tests {
         assert_eq!(
             chart_wrap_lines("Explores  purposefully", 1000, slot),
             vec!["Explores".to_string(), "purposefully".to_string()],
+        );
+    }
+
+    /// An authored `0..1` range gets ten intervals, not the auto path's
+    /// nine-and-round-up. All three charts of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide
+    /// 16 author `max="1"` and PowerPoint draws eleven gridlines on
+    /// each, `0` to `1` by `0.1`.
+    /// REQ: CHT-REQ-7 (value axis range)
+    #[test]
+    fn an_authored_range_is_divided_the_way_powerpoint_divides_it() {
+        let m = VALUE_MICROS_SCALE;
+        let (lo, hi, step) = chart_value_axis_authored(
+            [m, m, m].into_iter(),
+            9,
+            Some(0),
+            Some(m),
+            None,
+        );
+        assert_eq!((lo, hi), (0, m));
+        assert_eq!(
+            step,
+            m / 10,
+            "PowerPoint's own export steps that axis by 0.1, giving eleven gridlines"
+        );
+    }
+
+    /// `c:majorUnit` is the spacing, not a hint. Slide 11 of that deck
+    /// authors `majorUnit val="10"` beside `max val="70"`, and that is
+    /// what its seven gridlines are.
+    /// REQ: CHT-REQ-7 (value axis range)
+    #[test]
+    fn an_authored_major_unit_is_the_step() {
+        let m = VALUE_MICROS_SCALE;
+        let (_, hi, step) = chart_value_axis_authored(
+            [59 * m].into_iter(),
+            9,
+            None,
+            Some(70 * m),
+            Some(10 * m),
+        );
+        assert_eq!((hi, step), (70 * m, 10 * m));
+        // The same axis is what the 3-D painter sees, and it has to
+        // agree: slide 11 is a 3-D bar chart.
+        assert_eq!(
+            chart_value_axis_3d([59 * m].into_iter(), 9, None, Some(70 * m), Some(10 * m)),
+            (0, 70 * m, 10 * m),
         );
     }
 
