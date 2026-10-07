@@ -45,8 +45,8 @@ use xenon_layout::color::{
 };
 
 use crate::chart::{
-    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, ChartTitlePara,
-    LegendPos, MarkerSymbol, RawChart, VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, ChartTextStyle,
+    ChartTitlePara, LegendPos, MarkerSymbol, RawChart, VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
 use crate::fonts::{
@@ -5744,6 +5744,18 @@ const CHART_TEXT_LINE_PITCH_PCT: i64 = 125;
 /// line) while the 928px frame would need 210px of margin.
 const CHART_TITLE_WRAP_PCT: i64 = 76;
 
+/// One painted line of a chart title: the text itself plus the three
+/// things a `c:rich` paragraph can say about how it looks, already
+/// resolved against the chart's own fallbacks. Built once per chart
+/// (the band below the title is reserved from the line count, before
+/// any painting happens) and consumed twice.
+struct ChartTitleLine {
+    text: String,
+    sz_centipt: i32,
+    bold: bool,
+    color: Rgba8,
+}
+
 /// Greedy line-breaking for one piece of chart text — `text` broken at
 /// UAX #14 opportunities into lines no wider than `max_width_emu`,
 /// measured with [`chart_text_width_emu`] at `sz_centipt`.
@@ -6616,6 +6628,52 @@ fn chart_axis_values(chart: &RawChart) -> impl Iterator<Item = i64> + '_ {
         .flat_map(|s| s.values.iter().copied())
 }
 
+/// How PowerPoint lays a flat category label out when it does not fit
+/// its own slot: it wraps it, at the slot's own width, and only turns
+/// the whole axis 45 degrees when a single **word** is wider than the
+/// slot and wrapping therefore cannot help.
+///
+/// **Measured on all three charts of
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 16,
+/// which share a deck, a label size (10pt) and a label style and
+/// differ only in their slot widths and their words:**
+///
+/// | chart | slot | widest label | widest word | PowerPoint |
+/// |-------|------|--------------|-------------|------------|
+/// | left   | 88.7px | 119.7px | `purposefully` 67.7px | wraps |
+/// | middle | 74.0px | 136.7px | `comprehension` 84.3px | turns 45° |
+/// | right  | 71.9px | 230.4px | `vocabulary` 59.1px | wraps |
+///
+/// The widest-*label* reading, which the 3-D path uses, predicts all
+/// three turn; the widest-*word* reading predicts exactly what the
+/// export shows. The right-hand chart is the decisive one: its widest
+/// label is 3.2x its slot — far the worst of the three — and PowerPoint
+/// still wraps it, onto five lines for
+/// `Expessive vocabulary (telling stories score)`.
+///
+/// Returns `true` when the axis has to turn. An empty category list
+/// never turns.
+fn cat_labels_outgrow_their_slot(labels: &[String], slot_w: i64, sz_centipt: i32) -> bool {
+    labels.iter().any(|label| {
+        chart_wrap_lines(label, sz_centipt, slot_w)
+            .iter()
+            .any(|line| chart_text_width_emu(line, sz_centipt) > slot_w)
+    })
+}
+
+/// How many lines the tallest of `labels` wraps onto at `slot_w` — what
+/// [`chart_paint_additions`] reserves the band below the plot from. `1`
+/// for an axis that turns ([`cat_labels_outgrow_their_slot`]) or has an
+/// authored rotation, since neither stacks.
+fn cat_label_line_count(labels: &[String], slot_w: i64, sz_centipt: i32) -> i64 {
+    labels
+        .iter()
+        .map(|label| chart_wrap_lines(label, sz_centipt, slot_w).len() as i64)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// One category label under a column chart's own slot, laid out flat or
 /// on its side per the category axis' own
 /// `c:txPr/a:bodyPr@rot` ([`crate::chart::RawChart::
@@ -6627,12 +6685,19 @@ fn chart_axis_values(chart: &RawChart) -> impl Iterator<Item = i64> + '_ {
 /// own PowerPoint export, where all 28 labels start at the same y (554)
 /// just under the axis and the longer names simply reach further down
 /// (`New Zealand` to y 624, `Iceland` only to 589).
+///
+/// `slot_w` is the category's own width along the axis, which is the
+/// width a flat label wraps against, and `auto_rot45` is
+/// [`cat_labels_outgrow_their_slot`] resolved once for the whole axis
+/// (one over-wide word turns every label, not just its own).
 fn paint_category_label(
     ctx: &mut ChartPaintCtx,
     cx: i64,
     plot_bottom: i64,
     label: &str,
     rot_60kdeg: Option<i32>,
+    slot_w: i64,
+    auto_rot45: bool,
 ) {
     let rot_top =
         || plot_bottom + chart_text_line_emu(ctx.label_sz) * CHART_ROT_LABEL_GAP_PCT / 100;
@@ -6645,21 +6710,44 @@ fn paint_category_label(
             let y = rot_top();
             ctx.text_rotated(cx, y, label, ctx.label_sz, ctx.label_color, false);
         }
-        // Any other authored angle stays flat: this renderer lays out one
-        // unwrapped line per label and only the two right angles have a
-        // placement it can express exactly. A 45-degree `c:catAx` does
-        // exist in this corpus (`chart2.xml` of that same deck) and keeps
-        // the horizontal layout it already had rather than gaining a
-        // half-right approximation.
-        _ => {
-            let tw = chart_text_width_emu(label, ctx.label_sz);
-            ctx.text(
-                cx - tw / 2,
-                plot_bottom + chart_text_gap_emu(ctx.label_sz),
+        // No authored angle, and at least one category carries a word
+        // too wide for its slot: PowerPoint turns the whole axis 45
+        // degrees and hangs each label from its own category. The
+        // placement model is the 3-D path's own, measured on aascu
+        // slide 5 ([`CHART_3D_ROT45_LABEL_DROP_PCT`]); it transfers
+        // unchanged to this 2-D path, where slide 16's middle chart
+        // puts all four of its turned labels' ends within 1.3px of
+        // where that model lands them.
+        None if auto_rot45 => {
+            let drop = chart_text_line_emu(ctx.label_sz) * CHART_3D_ROT45_LABEL_DROP_PCT / 100;
+            ctx.text_rotated_45(
+                cx,
+                plot_bottom + drop,
                 label,
                 ctx.label_sz,
                 ctx.label_color,
+                false,
             );
+        }
+        // Flat, and wrapped at the slot's own width, every line centred
+        // on the category. Any authored angle other than the two right
+        // ones also lands here: only those two have a placement this
+        // renderer can express exactly, and a 45-degree `c:catAx` does
+        // exist in this corpus (`chart2.xml` of that same deck).
+        //
+        // **The wrap width is the slot, not a fraction of it.** Slide
+        // 16's left-hand chart is the measurement that pins it: its
+        // 88.7px slot takes `Explores objects` (87.9px here) whole on
+        // one line in PowerPoint's own export, while its 119.7px
+        // `Explores  purposefully` breaks — a 1px margin either way.
+        _ => {
+            let em = chart_text_line_emu(ctx.label_sz);
+            let mut top = plot_bottom + chart_text_gap_emu(ctx.label_sz);
+            for line in chart_wrap_lines(label, ctx.label_sz, slot_w) {
+                let tw = chart_text_width_emu(&line, ctx.label_sz);
+                ctx.text(cx - tw / 2, top, &line, ctx.label_sz, ctx.label_color);
+                top += em * CHART_TEXT_LINE_PITCH_PCT / 100;
+            }
         }
     }
 }
@@ -6735,6 +6823,10 @@ fn paint_bar_col(
     if !horizontal {
         paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
         let slot_w = (px1 - px0) / n64;
+        // Resolved once for the axis, not per label: one word too wide
+        // for its slot turns all of them.
+        let cat_rot45 = chart.cat_label_rot_60kdeg.is_none()
+            && cat_labels_outgrow_their_slot(&chart.categories, slot_w, ctx.label_sz);
         for i in 0..n {
             let slot_x0 = px0 + (i as i64) * slot_w;
             for j in 0..s {
@@ -6758,6 +6850,8 @@ fn paint_bar_col(
                 py1,
                 &chart.categories[i],
                 chart.cat_label_rot_60kdeg,
+                slot_w,
+                cat_rot45,
             );
         }
     } else {
@@ -6947,6 +7041,12 @@ fn paint_bar_stacked(
         (px1 - px0) / n64
     };
     let (d0, d1) = bar_slot_span(slot, chart.bar_gap_width_pct, 0, 1, 0);
+    // Only the vertical layout lays its categories out along the
+    // horizontal slot; the horizontal one hangs them off the left edge
+    // and never reaches the flat-wrapping branch.
+    let cat_rot45 = !horizontal
+        && chart.cat_label_rot_60kdeg.is_none()
+        && cat_labels_outgrow_their_slot(&chart.categories, slot, ctx.label_sz);
     // An axis value -> its device coordinate along the value axis.
     let coord = |av: i64| -> i64 {
         let c = av.clamp(axis_min, axis_max);
@@ -7038,6 +7138,8 @@ fn paint_bar_stacked(
                 py1,
                 label,
                 chart.cat_label_rot_60kdeg,
+                slot,
+                cat_rot45,
             );
         }
     }
@@ -7138,6 +7240,16 @@ fn paint_line(
         }
     }
 
+    // A line/scatter chart's categories sit ON their tick, not in the
+    // middle of a slot, so the width each one has to itself is the
+    // tick-to-tick spacing.
+    let tick_slot = if n > 1 {
+        (px1 - px0) / (n as i64 - 1)
+    } else {
+        px1 - px0
+    };
+    let cat_rot45 = chart.cat_label_rot_60kdeg.is_none()
+        && cat_labels_outgrow_their_slot(&chart.categories, tick_slot, ctx.label_sz);
     for (i, label) in chart.categories.iter().enumerate() {
         paint_category_label(
             ctx,
@@ -7145,6 +7257,8 @@ fn paint_line(
             py1,
             label,
             chart.cat_label_rot_60kdeg,
+            tick_slot,
+            cat_rot45,
         );
     }
     paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
@@ -8060,7 +8174,10 @@ fn paint_bar3d(
                     .unwrap_or(0);
                 match chart.cat_label_rot_60kdeg {
                     Some(rot) => {
-                        paint_category_label(ctx, cx, y0, label, Some(rot));
+                        // An authored angle takes neither the slot nor
+                        // the auto-turn decision -- see
+                        // `paint_category_label`'s own match.
+                        paint_category_label(ctx, cx, y0, label, Some(rot), slot, false);
                     }
                     None if widest > slot => {
                         let drop = chart_text_line_emu(label_sz) * CHART_3D_ROT45_LABEL_DROP_PCT / 100;
@@ -8877,7 +8994,7 @@ fn chart_paint_additions(
         // `Chart Title` fallback above) has no authored paragraphs, so
         // it becomes one paragraph at the chart's own resolved
         // `title_sz` and wraps on exactly the same rule.
-        let title_lines: Vec<(String, i32)> = title_text
+        let title_lines: Vec<ChartTitleLine> = title_text
             .as_ref()
             .map(|t| {
                 let wrap_emu = ((frame.2 - frame.0) * CHART_TITLE_WRAP_PCT / 100).max(1);
@@ -8886,7 +9003,7 @@ fn chart_paint_additions(
                 let paras: &[ChartTitlePara] = if authored.is_empty() {
                     fallback = [ChartTitlePara {
                         text: t.clone(),
-                        sz_centipt: None,
+                        style: ChartTextStyle::default(),
                     }];
                     &fallback
                 } else {
@@ -8895,16 +9012,29 @@ fn chart_paint_additions(
                 paras
                     .iter()
                     .flat_map(|para| {
-                        // A paragraph that authors its own size paints
-                        // at it. `title_sz` -- `c:title/c:txPr`, else
-                        // 120% of the labels -- is only the fallback
-                        // for a paragraph that authors none, which is
-                        // every auto-generated title and no real
-                        // `c:rich` one in this corpus.
-                        let sz = para.sz_centipt.unwrap_or(title_sz);
+                        // A paragraph that authors its own size, weight
+                        // or colour paints in it. `title_sz`/
+                        // `title_bold`/`title_color` -- resolved from
+                        // `c:title/c:txPr`, else from the chart's own
+                        // label style -- are the fallback for a
+                        // paragraph that authors none, which is every
+                        // auto-generated title.
+                        let sz = para.style.sz_centipt.unwrap_or(title_sz);
+                        let bold = para.style.bold.unwrap_or(title_bold);
+                        let color = para
+                            .style
+                            .color
+                            .as_ref()
+                            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+                            .unwrap_or(title_color);
                         chart_wrap_lines(&para.text, sz, wrap_emu)
                             .into_iter()
-                            .map(move |line| (line, sz))
+                            .map(move |text| ChartTitleLine {
+                                text,
+                                sz_centipt: sz,
+                                bold,
+                                color,
+                            })
                     })
                     .collect()
             })
@@ -8985,9 +9115,9 @@ fn chart_paint_additions(
             let stacked: i64 = title_lines
                 .iter()
                 .skip(1)
-                .map(|(_, sz)| chart_text_line_emu(*sz) * CHART_TEXT_LINE_PITCH_PCT / 100)
+                .map(|l| chart_text_line_emu(l.sz_centipt) * CHART_TEXT_LINE_PITCH_PCT / 100)
                 .sum();
-            let last_sz = title_lines.last().map_or(title_sz, |(_, sz)| *sz);
+            let last_sz = title_lines.last().map_or(title_sz, |l| l.sz_centipt);
             CHART_PLOT_MARGIN_EMU
                 + stacked
                 + chart_text_line_emu(last_sz) * CHART_TITLE_BAND_PCT / 100
@@ -9014,14 +9144,28 @@ fn chart_paint_additions(
         } else {
             None
         };
-        let bottom_reserve = has_axis.then(|| {
-            let legend_band = if matches!(legend_pos, Some(LegendPos::Bottom)) {
-                label_line_emu * CHART_LEGEND_BOTTOM_BAND_PCT / 100
-            } else {
-                0
-            };
-            label_gap_emu + label_line_emu + legend_band + CHART_BOTTOM_PAD_EMU
-        });
+        // The band below the plot, for a category row of `cat_lines`
+        // lines. **Measured on slide 8 of
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`**,
+        // whose 20pt categories (`Some College or Associates Degree`,
+        // `Bachelors Degree or More`) wrap onto two lines and whose
+        // plot bottom sits 91px above its frame bottom: this reads
+        // 22.7 gap + 26.7 line + 33.3 second line + 8 pad = 90.7px.
+        // `cat_lines == 1` is byte-for-byte the expression this
+        // replaces.
+        let bottom_reserve_of = |cat_lines: i64| -> Option<i64> {
+            has_axis.then(|| {
+                let legend_band = if matches!(legend_pos, Some(LegendPos::Bottom)) {
+                    label_line_emu * CHART_LEGEND_BOTTOM_BAND_PCT / 100
+                } else {
+                    0
+                };
+                let stacked = (cat_lines - 1).max(0) * label_line_emu
+                    * CHART_TEXT_LINE_PITCH_PCT
+                    / 100;
+                label_gap_emu + label_line_emu + stacked + legend_band + CHART_BOTTOM_PAD_EMU
+            })
+        };
         // A right-hand legend's own band, measured the same way the
         // left one is: the widest item this code will actually draw,
         // plus the frame margin beyond it and the gap before it
@@ -9053,30 +9197,67 @@ fn chart_paint_additions(
         // outright (`xenon_core::chart::plot_area_inner_layout`): when
         // the deck states the box, `chart_plot_rect`'s proportional
         // margins have nothing left to approximate.
-        let plot = match chart.plot_area_inner {
-            Some([x, y, w, h]) => {
-                let (fx0, fy0, fx1, fy1) = frame;
-                let (fw, fh) = (fx1 - fx0, fy1 - fy0);
-                let scale = |span: i64, frac: i64| -> i64 {
-                    round_emu(i128::from(span) * i128::from(frac), 1_000_000)
-                };
-                let px0 = fx0 + scale(fw, x);
-                let py0 = fy0 + scale(fh, y);
-                (px0, py0, px0 + scale(fw, w), py0 + scale(fh, h))
+        let plot_of = |bottom_reserve: Option<i64>| -> (i64, i64, i64, i64) {
+            match chart.plot_area_inner {
+                Some([x, y, w, h]) => {
+                    let (fx0, fy0, fx1, fy1) = frame;
+                    let (fw, fh) = (fx1 - fx0, fy1 - fy0);
+                    let scale = |span: i64, frac: i64| -> i64 {
+                        round_emu(i128::from(span) * i128::from(frac), 1_000_000)
+                    };
+                    let px0 = fx0 + scale(fw, x);
+                    let py0 = fy0 + scale(fh, y);
+                    (px0, py0, px0 + scale(fw, w), py0 + scale(fh, h))
+                }
+                None if chart.three_d.is_some() && matches!(chart.kind, ChartKind::Pie) => {
+                    pie3d_plot_rect(frame, title_text.is_some(), legend_pos)
+                }
+                None => chart_plot_rect(
+                    frame,
+                    has_axis,
+                    legend_pos,
+                    title_text.is_some(),
+                    left_reserve,
+                    top_reserve,
+                    bottom_reserve,
+                    right_reserve,
+                ),
             }
-            None if chart.three_d.is_some() && matches!(chart.kind, ChartKind::Pie) => {
-                pie3d_plot_rect(frame, title_text.is_some(), legend_pos)
+        };
+        // Two passes, and exactly two: how many lines the category row
+        // wraps onto depends on the slot, the slot on the plot's WIDTH,
+        // and the band this feeds back into only moves its BOTTOM. So
+        // the second pass cannot change the answer the first one gave,
+        // and no third is needed. A chart whose plot rectangle is
+        // authored outright takes neither pass's band at all.
+        let plot = {
+            let first = plot_of(bottom_reserve_of(1));
+            let stacks = chart.plot_area_inner.is_none()
+                && has_axis
+                && chart.cat_label_rot_60kdeg.is_none()
+                && !matches!(chart.kind, ChartKind::BarCol { horizontal: true })
+                && !chart.categories.is_empty();
+            let n = chart.categories.len() as i64;
+            // A bar chart's categories own a slot each; a line or
+            // scatter chart's sit on their tick, so theirs is the
+            // tick-to-tick spacing.
+            let slot = if !stacks {
+                0
+            } else if matches!(chart.kind, ChartKind::BarCol { .. }) {
+                (first.2 - first.0) / n
+            } else if n > 1 {
+                (first.2 - first.0) / (n - 1)
+            } else {
+                first.2 - first.0
+            };
+            if slot <= 0 || cat_labels_outgrow_their_slot(&chart.categories, slot, label_sz) {
+                first
+            } else {
+                match cat_label_line_count(&chart.categories, slot, label_sz) {
+                    1 => first,
+                    lines => plot_of(bottom_reserve_of(lines)),
+                }
             }
-            None => chart_plot_rect(
-                frame,
-                has_axis,
-                legend_pos,
-                title_text.is_some(),
-                left_reserve,
-                top_reserve,
-                bottom_reserve,
-                right_reserve,
-            ),
         };
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
@@ -9300,19 +9481,20 @@ fn chart_paint_additions(
             // read).
             let mut baseline = frame.1
                 + CHART_PLOT_MARGIN_EMU
-                + chart_text_line_emu(title_lines[0].1) * 86 / 100;
-            for (i, (line, sz)) in title_lines.iter().enumerate() {
+                + chart_text_line_emu(title_lines[0].sz_centipt) * 86 / 100;
+            for (i, line) in title_lines.iter().enumerate() {
+                let em = chart_text_line_emu(line.sz_centipt);
                 if i > 0 {
-                    baseline += chart_text_line_emu(*sz) * CHART_TEXT_LINE_PITCH_PCT / 100;
+                    baseline += em * CHART_TEXT_LINE_PITCH_PCT / 100;
                 }
-                let tw = chart_text_width_emu(line, *sz);
+                let tw = chart_text_width_emu(&line.text, line.sz_centipt);
                 ctx.text_styled(
                     cx - tw / 2,
-                    baseline - chart_text_line_emu(*sz),
-                    line,
-                    *sz,
-                    title_color,
-                    title_bold,
+                    baseline - em,
+                    &line.text,
+                    line.sz_centipt,
+                    line.color,
+                    line.bold,
                 );
             }
         }
@@ -18059,6 +18241,120 @@ mod chart_text_style_tests {
                 "{sz} centipoints should stack at {want_px}px, got {px:.1}px"
             );
         }
+    }
+
+    /// The three charts of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 16
+    /// share a deck, a 10pt label size and a label style, and differ
+    /// only in their slots and their words. PowerPoint wraps the outer
+    /// two and turns the middle one 45 degrees, and the rule that
+    /// predicts all three is "a single WORD wider than the slot" — see
+    /// [`cat_labels_outgrow_their_slot`]'s own table.
+    /// REQ: CHT-REQ-9 (category axis layout)
+    #[test]
+    fn a_category_axis_turns_only_when_one_word_cannot_fit_its_slot() {
+        let left = [
+            "Explores objects".to_string(),
+            "Explores  purposefully".to_string(),
+            "Jabbers expressively".to_string(),
+        ];
+        let middle = [
+            "Receptive vocabulary".to_string(),
+            "Expressive vocabulary".to_string(),
+            "Listening comprehension".to_string(),
+            "Matching/ discrimination".to_string(),
+        ];
+        let right = [
+            "Average early reading scale score".to_string(),
+            "Expessive vocabulary (telling stories score)".to_string(),
+            "Average math scale score".to_string(),
+            "Color knowledge".to_string(),
+        ];
+        // The three measured slot widths, in EMU.
+        let (sl, sm, sr) = (844_815, 704_850, 684_478);
+        assert!(
+            !cat_labels_outgrow_their_slot(&left, sl, 1000),
+            "PowerPoint wraps the left chart's labels"
+        );
+        assert!(
+            cat_labels_outgrow_their_slot(&middle, sm, 1000),
+            "PowerPoint turns the middle chart's labels: `comprehension` alone is wider \
+             than the slot"
+        );
+        assert!(
+            !cat_labels_outgrow_their_slot(&right, sr, 1000),
+            "PowerPoint wraps the right chart's labels although its widest label is 3.2x \
+             its slot -- no single word of it is"
+        );
+    }
+
+    /// The same three axes' line counts, which is what the band below
+    /// the plot is reserved from. The right-hand chart's
+    /// `Expessive vocabulary (telling stories score)` is the five-line
+    /// one in PowerPoint's own export.
+    /// REQ: CHT-REQ-9 (category axis layout)
+    #[test]
+    fn a_wrapped_category_rows_line_count_matches_powerpoints_own() {
+        assert_eq!(
+            cat_label_line_count(
+                &[
+                    "Explores objects".to_string(),
+                    "Explores  purposefully".to_string(),
+                    "Jabbers expressively".to_string(),
+                ],
+                844_815,
+                1000,
+            ),
+            2,
+        );
+        assert_eq!(
+            cat_label_line_count(
+                &[
+                    "Average early reading scale score".to_string(),
+                    "Expessive vocabulary (telling stories score)".to_string(),
+                    "Average math scale score".to_string(),
+                    "Color knowledge".to_string(),
+                ],
+                684_478,
+                1000,
+            ),
+            5,
+        );
+    }
+
+    /// `Explores objects` is 87.9px against an 88.7px slot — the
+    /// razor-thin case that shows the wrap width is the slot itself and
+    /// not some fraction of it, since PowerPoint's own export keeps it
+    /// whole on one line while breaking its 119.7px neighbour.
+    /// REQ: CHT-REQ-9 (category axis layout)
+    #[test]
+    fn a_category_label_wraps_against_its_whole_slot() {
+        let slot = 844_815;
+        assert_eq!(
+            chart_wrap_lines("Explores objects", 1000, slot),
+            vec!["Explores objects".to_string()],
+        );
+        assert_eq!(
+            chart_wrap_lines("Explores  purposefully", 1000, slot),
+            vec!["Explores".to_string(), "purposefully".to_string()],
+        );
+    }
+
+    /// Slide 8 of the same deck wraps its 20pt categories onto two
+    /// lines and starts its plot 91px above its own frame bottom.
+    /// REQ: CHT-REQ-9 (category axis layout)
+    #[test]
+    fn a_two_line_category_rows_band_matches_powerpoints_own_plot_bottom() {
+        let em = chart_text_line_emu(2000);
+        let band = chart_text_gap_emu(2000)
+            + em
+            + em * CHART_TEXT_LINE_PITCH_PCT / 100
+            + CHART_BOTTOM_PAD_EMU;
+        let px = band as f64 / PX as f64;
+        assert!(
+            (px - 91.0).abs() < 1.0,
+            "a two-line 20pt category row should reserve PowerPoint's own 91px, got {px:.1}px"
+        );
     }
 }
 

@@ -421,10 +421,18 @@ pub struct ChartTitlePara {
     /// one continuous string; `"Average scores around age"` + `" 1"`
     /// is `"Average scores around age 1"`, not a doubled space).
     pub text: String,
-    /// The largest `a:r/a:rPr@sz` this paragraph authors, hundredths of
-    /// a point; `None` when no run in it authors one, in which case the
-    /// painter falls back to the chart's own resolved title size.
-    pub sz_centipt: Option<i32>,
+    /// What this paragraph's own runs ask to be painted in, over its own
+    /// `a:pPr/a:defRPr` — size, weight and colour, each left `None` when
+    /// nothing in the paragraph authors it so the painter falls back to
+    /// the chart's own resolved title style.
+    ///
+    /// Reading it is not optional detail. Every `c:title` in
+    /// `poi_LIBRE_OFFICE-100610-0.pptx` styles itself here and nowhere
+    /// else — `sz="1862" b="0"` in `595959` grey, in both the `a:pPr/
+    /// a:defRPr` and the run's own `a:rPr` — and none of them authors a
+    /// `c:title/c:txPr` at all, which is the only place
+    /// [`RawChart::title_style`] looks.
+    pub style: ChartTextStyle,
 }
 
 /// A chart element's own outline (`c:spPr/a:ln`) -- the colour it is
@@ -1566,7 +1574,7 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, Vec<ChartTitlePara
                     continue;
                 }
                 let mut line = String::new();
-                let mut sz: Option<i32> = None;
+                let mut style = ChartTextStyle::default();
                 for &r in p_children {
                     let RawKind::Element { name, .. } = &tree.node(r).kind else {
                         continue;
@@ -1579,27 +1587,34 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, Vec<ChartTitlePara
                     {
                         line.push_str(&t);
                     }
-                    // One paragraph paints at one size here, so a
-                    // paragraph whose runs disagree takes the largest of
-                    // them — the line box PowerPoint itself would give
-                    // that paragraph. Every multi-run title paragraph in
+                    // One paragraph paints in one style here, so the
+                    // first run that authors a field wins it — except
+                    // the size, where a paragraph whose runs disagree
+                    // takes the largest, the line box PowerPoint itself
+                    // would give it. Every multi-run title paragraph in
                     // this corpus authors one size across all its runs,
-                    // so the reduction is not currently exercised by a
-                    // real file; it only keeps a mixed one from silently
-                    // picking whichever run happened to come last.
-                    if let Some(v) = direct_child_by_local(tree, r, b"rPr")
-                        .and_then(|n| element_attr_utf8(tree, n, b"sz"))
-                        .and_then(|v| v.trim().parse::<i32>().ok())
-                        .filter(|v| *v > 0)
-                    {
-                        sz = Some(sz.map_or(v, |cur: i32| cur.max(v)));
+                    // so neither reduction is currently exercised by a
+                    // real file; both only keep a mixed paragraph from
+                    // silently picking whichever run came last.
+                    if let Some(rpr) = direct_child_by_local(tree, r, b"rPr") {
+                        let run = run_props_style(tree, rpr);
+                        let sz = match (style.sz_centipt, run.sz_centipt) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        style = style.or(&run);
+                        style.sz_centipt = sz;
                     }
                 }
+                // `a:pPr/a:defRPr` is the paragraph's own fallback for
+                // whatever its runs left unsaid.
+                if let Some(def) = direct_child_by_local(tree, p, b"pPr")
+                    .and_then(|ppr| direct_child_by_local(tree, ppr, b"defRPr"))
+                {
+                    style = style.or(&run_props_style(tree, def));
+                }
                 if !line.is_empty() {
-                    parts.push(ChartTitlePara {
-                        text: line,
-                        sz_centipt: sz,
-                    });
+                    parts.push(ChartTitlePara { text: line, style });
                 }
             }
             (!parts.is_empty()).then_some(parts)
@@ -2046,26 +2061,32 @@ fn sp_pr_line(tree: &RawTree, node: usize) -> Option<ChartLine> {
     Some(ChartLine { color, width_emu })
 }
 
+/// One `a:defRPr`/`a:rPr` element -> [`ChartTextStyle`]. The two carry
+/// the same three attributes this slice reads, so they share one reader:
+/// `c:txPr` reaches it through [`tx_pr_style`], a `c:rich` title's own
+/// runs through [`title_of`].
+fn run_props_style(tree: &RawTree, rpr: usize) -> ChartTextStyle {
+    ChartTextStyle {
+        sz_centipt: element_attr_utf8(tree, rpr, b"sz")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|v| (100..=40_000).contains(v)),
+        bold: element_attr_utf8(tree, rpr, b"b")
+            .map(|v| matches!(v.trim(), "1" | "true")),
+        color: direct_child_by_local(tree, rpr, b"solidFill")
+            .and_then(|sf| solid_fill_ref_in(tree, sf)),
+    }
+}
+
 /// `owner`'s own `c:txPr/a:p/a:pPr/a:defRPr` -> [`ChartTextStyle`]; an
 /// all-`None` style when `owner` has no `c:txPr`, or one that carries no
 /// `a:defRPr` (a bare `<c:txPr><a:bodyPr/><a:lstStyle/></c:txPr>`).
 fn tx_pr_style(tree: &RawTree, owner: usize) -> ChartTextStyle {
-    let Some(def) = direct_child_by_local(tree, owner, b"txPr")
+    direct_child_by_local(tree, owner, b"txPr")
         .and_then(|tx| direct_child_by_local(tree, tx, b"p"))
         .and_then(|p| direct_child_by_local(tree, p, b"pPr"))
         .and_then(|ppr| direct_child_by_local(tree, ppr, b"defRPr"))
-    else {
-        return ChartTextStyle::default();
-    };
-    ChartTextStyle {
-        sz_centipt: element_attr_utf8(tree, def, b"sz")
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .filter(|v| (100..=40_000).contains(v)),
-        bold: element_attr_utf8(tree, def, b"b")
-            .map(|v| matches!(v.trim(), "1" | "true")),
-        color: direct_child_by_local(tree, def, b"solidFill")
-            .and_then(|sf| solid_fill_ref_in(tree, sf)),
-    }
+        .map(|def| run_props_style(tree, def))
+        .unwrap_or_default()
 }
 
 /// The first `c:majorGridlines/c:spPr/a:ln/a:solidFill` any `c:valAx` or
@@ -2606,16 +2627,18 @@ mod tests {
         let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
         let chart = parse_chart_space(&tree).expect("parses");
         assert_eq!(
-            chart.title_paras,
+            chart
+                .title_paras
+                .iter()
+                .map(|p| (p.text.as_str(), p.style.sz_centipt, p.style.bold))
+                .collect::<Vec<_>>(),
             vec![
-                ChartTitlePara {
-                    text: "Average scores around age 1".to_string(),
-                    sz_centipt: Some(1400),
-                },
-                ChartTitlePara {
-                    text: "(relative to those with grad-school parents)".to_string(),
-                    sz_centipt: Some(1200),
-                },
+                ("Average scores around age 1", Some(1400), None),
+                (
+                    "(relative to those with grad-school parents)",
+                    Some(1200),
+                    None,
+                ),
             ],
         );
         assert_eq!(
@@ -2637,8 +2660,42 @@ mod tests {
             chart.title_paras,
             vec![ChartTitlePara {
                 text: "Quarterly Sales".to_string(),
-                sz_centipt: None,
+                style: ChartTextStyle::default(),
             }],
+        );
+    }
+
+    /// `poi_LIBRE_OFFICE-100610-0.pptx` styles all ten of its chart
+    /// titles inside the `c:rich` body — `sz="1862" b="0"` in `595959`
+    /// grey, on both the paragraph's `a:defRPr` and its run's own
+    /// `a:rPr` — and authors no `c:title/c:txPr` whatever, so
+    /// [`RawChart::title_style`] stays empty and the paragraph is the
+    /// only place that style exists.
+    /// REQ: CHT-REQ-9 (c:title/c:tx/c:rich text)
+    #[test]
+    fn a_rich_titles_own_run_carries_its_size_weight_and_colour() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr rot="0"/><a:lstStyle/><a:p><a:pPr><a:defRPr b="0" sz="1862" spc="-1" strike="noStrike"><a:solidFill><a:srgbClr val="595959"/></a:solidFill></a:defRPr></a:pPr><a:r><a:rPr b="0" sz="1862" spc="-1" strike="noStrike"><a:solidFill><a:srgbClr val="595959"/></a:solidFill></a:rPr><a:t>Gr&#225;fico de Setores ou Pizza</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.title_style,
+            ChartTextStyle::default(),
+            "no c:title/c:txPr exists, so the element-level style must stay empty"
+        );
+        use crate::theme::Rgb;
+        let para = chart.title_paras.first().expect("one paragraph");
+        assert_eq!(para.style.sz_centipt, Some(1862));
+        assert_eq!(para.style.bold, Some(false));
+        assert_eq!(
+            para.style.color,
+            Some(FillRef {
+                base: FillColorRef::Srgb(Rgb {
+                    r: 0x59,
+                    g: 0x59,
+                    b: 0x59,
+                }),
+                transforms: Vec::new(),
+            }),
         );
     }
 
