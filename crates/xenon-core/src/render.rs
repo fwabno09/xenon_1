@@ -429,6 +429,18 @@ pub fn render_slide_png_with_chain(
 pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
+    /// This slide's own theme font scheme (`+mj-lt`/`+mn-lt`), resolved
+    /// along the real slide -> layout -> master -> theme chain the rest
+    /// of this struct's fields already walk.
+    ///
+    /// Already consumed by ordinary shape text one layer up; carried
+    /// out here because a chart's own text inherits from exactly the
+    /// same slot and `chart_paint_additions` -- which runs in a
+    /// different function from where the theme is read -- had no way to
+    /// see it. A deck with several masters gives genuinely different
+    /// answers per slide, so the chain has to be the slide's own, not
+    /// the presentation's first theme.
+    pub font_scheme: FontScheme,
     /// `(shape id, resolved fill color)` for every shape whose own
     /// `a:solidFill`/style-ref resolved to a concrete color, **or**, absent
     /// that, whose matching layout/master placeholder's own fill did
@@ -1716,6 +1728,7 @@ pub fn resolve_slide_scene_with_theme(
 
     Ok(SlideSceneWithFills {
         scene,
+        font_scheme,
         fills,
         kinds,
         custom_paths,
@@ -2503,6 +2516,7 @@ fn resolve_slide_render_inputs(
 ) -> Result<SlideRenderInputs, RenderSlideError> {
     let SlideSceneWithFills {
         mut scene,
+        font_scheme,
         fills,
         kinds,
         // `mut`: the chart synthetic shapes appended below
@@ -2753,7 +2767,7 @@ fn resolve_slide_render_inputs(
         chart_styles,
         chart_glyph_runs,
         chart_widths,
-    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
+    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme, &font_scheme);
     // **Spliced in at the frame's own z position, not appended.** A chart
     // frame is an ordinary slide shape with slide shapes both before and
     // after it, and everything this renderer synthesizes for that chart
@@ -5722,15 +5736,74 @@ fn pie_wedge_points(start_60k: i32, sweep_60k: i32) -> Vec<(i32, i32)> {
     pts
 }
 
-/// Shaped text width in EMU at `sz_centipt` — used only to horizontally
-/// center a category/legend label against its own anchor point (a bar's
-/// own slot center, a data point's own x position, a legend row's own
-/// left edge); re-shapes rather than reusing a cached width (chart text
-/// is always short and painted at most a few dozen times per chart, so
-/// the duplicate shaping this costs is not worth threading a measurement
-/// result through every caller for).
-fn chart_text_width_emu(text: &str, sz_centipt: i32) -> i64 {
-    reshape_glyphs(text, sz_centipt, CARLITO_REGULAR)
+/// The bundled family one piece of chart text is painted in, resolved
+/// the way PowerPoint resolves it:
+///
+/// 1. the `a:latin` **this text element itself authors**, inside its own
+///    `c:txPr/a:p/a:pPr/a:defRPr` (or, for a `c:rich` title paragraph,
+///    its own runs) — [`crate::chart::ChartTextStyle::latin`], already
+///    inherited down the `c:catAx` -> `c:valAx` -> `c:legend` ->
+///    `c:chartSpace` chain by the reader;
+/// 2. else the `+mn-lt` slot of the **chart part's own** `themeOverride`
+///    ([`crate::chart::RawChart::theme_override_minor_latin`]);
+/// 3. else the `+mn-lt` slot of the theme the slide actually inherits
+///    (slide -> layout -> master -> theme), which is what a chart with
+///    no `c:txPr` anywhere paints in;
+/// 4. else this engine's own default family.
+///
+/// **The minor slot, never the major one.** Chart text is body text in
+/// PowerPoint's own model: `+mj-lt` is the title-placeholder slot, and a
+/// chart title is not a title placeholder.
+///
+/// **This was hardcoded, and the cost was measurable.** Every chart
+/// label in this engine shaped against one fixed face regardless of what
+/// the file asked for. Slide 16 of
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` resolves
+/// through `slideLayout25` -> `slideMaster3` -> `theme3` ("Office",
+/// `+mn-lt` = Calibri) and its chart labels really are Calibri: its
+/// `Explores objects` category label measures 87px of ink in
+/// PowerPoint's own 96-DPI export against 86.2px for Calibri at 10pt.
+/// Slide 6 of `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+/// resolves through `slideLayout29` -> `slideMaster3` -> `theme3`
+/// ("Aspect", `+mn-lt` = **Verdana**) and measures 102px for
+/// `Asian American` against 102.2px for Verdana at 10pt (Calibri at that
+/// size is 82.8px — 19% narrow). Neither deck authors a single `c:txPr`
+/// on the charts in question; the theme chain is the whole answer, and
+/// the two chains give different answers in the same corpus.
+///
+/// Substitution itself is **not** this function's business: it hands the
+/// resolved name to [`family_for_typeface`], the same flat mapping
+/// ordinary shape text already goes through, so a chart and a text box
+/// naming the same face cannot disagree about what they get. A face this
+/// engine bundles no substitute for therefore lands on the documented
+/// default, visibly narrower than the real thing — an honest
+/// substitution gap, not a chart defect.
+fn chart_text_family(
+    authored: Option<&str>,
+    theme_override_minor: Option<&str>,
+    font_scheme: &FontScheme,
+) -> FontFamily {
+    authored
+        .or(theme_override_minor)
+        .or(font_scheme.minor_latin.as_deref())
+        .map_or(FontFamily::Carlito, family_for_typeface)
+}
+
+/// Shaped text width in EMU at `sz_centipt` in `face` — used only to
+/// horizontally center a category/legend label against its own anchor
+/// point (a bar's own slot center, a data point's own x position, a
+/// legend row's own left edge); re-shapes rather than reusing a cached
+/// width (chart text is always short and painted at most a few dozen
+/// times per chart, so the duplicate shaping this costs is not worth
+/// threading a measurement result through every caller for).
+///
+/// **`face` is not optional detail.** This is the same measurement the
+/// label is then painted at, so measuring in one face and painting in
+/// another mis-centres every label by the difference between the two —
+/// which is 19% of the string for a Verdana chart measured in Carlito.
+/// Callers pass the face [`chart_text_family`] resolved for that text.
+fn chart_text_width_emu(text: &str, sz_centipt: i32, face: &'static [u8]) -> i64 {
+    reshape_glyphs(text, sz_centipt, face)
         .map(|glyphs| glyphs.iter().map(|g| g.x_advance).sum())
         .unwrap_or(0)
 }
@@ -5801,6 +5874,12 @@ struct ChartTitleLine {
     sz_centipt: i32,
     bold: bool,
     color: Rgba8,
+    /// The already-resolved face this line is both measured and painted
+    /// with ([`chart_text_family`] at this line's own weight). Carried
+    /// per line rather than per chart because a `c:rich` title's own
+    /// paragraphs may each author their own `a:latin` and weight, the
+    /// same way they already each carry their own size and colour.
+    face: &'static [u8],
 }
 
 /// Greedy line-breaking for one piece of chart text — `text` broken at
@@ -5823,10 +5902,15 @@ struct ChartTitleLine {
 /// one overflowing line rather than being broken mid-word (PowerPoint
 /// does not break inside a word here either — it rotates the whole
 /// label instead; see [`cat_labels_need_rotating`]).
-fn chart_wrap_lines(text: &str, sz_centipt: i32, max_width_emu: i64) -> Vec<String> {
+fn chart_wrap_lines(
+    text: &str,
+    sz_centipt: i32,
+    max_width_emu: i64,
+    face: &'static [u8],
+) -> Vec<String> {
     let segmentation = segment_text(text, None);
     let tokens = measure_segmentation(text, &segmentation, |s| {
-        chart_text_width_emu(s, sz_centipt)
+        chart_text_width_emu(s, sz_centipt, face)
     });
     if tokens.is_empty() {
         return Vec::new();
@@ -5860,6 +5944,13 @@ struct ChartPaintCtx<'a> {
     label_sz: i32,
     /// See [`Self::label_sz`].
     label_color: Rgba8,
+    /// The bundled family every non-title label on this chart is shaped
+    /// and painted in — [`chart_text_family`]'s own answer for this
+    /// chart's label style, resolved once per chart in
+    /// [`chart_paint_additions`] and carried here for exactly the reason
+    /// [`Self::label_sz`] is: so the per-plot-type paint functions cannot
+    /// each pick their own.
+    label_family: FontFamily,
     /// This chart's own resolved gridline/spoke colour
     /// ([`crate::chart::RawChart::gridline_color`], else
     /// [`CHART_GRIDLINE_DEFAULT_COLOR`]).
@@ -5883,6 +5974,22 @@ struct ChartPaintCtx<'a> {
 }
 
 impl ChartPaintCtx<'_> {
+    /// The regular-weight face of this chart's own label family — what
+    /// every non-title label is both measured ([`chart_text_width_emu`])
+    /// and shaped with.
+    fn label_face(&self) -> &'static [u8] {
+        resolve_face(self.label_family, false, false)
+    }
+
+    /// [`Self::label_face`] at a caller-chosen weight — a data label or
+    /// legend entry whose own style asks for bold selects the real bold
+    /// file of the same family, exactly as ordinary shape text does
+    /// (`text_run_to_glyph_run`), rather than taking a faux-bold stroke
+    /// over the regular one.
+    fn label_face_weighted(&self, bold: bool) -> &'static [u8] {
+        resolve_face(self.label_family, bold, false)
+    }
+
     /// A fresh synthetic id for this frame — `frame_id.child_key(":ch{N}")`,
     /// a monotonic per-frame counter (the same `SPEC-01 §5.1
     /// parent-relative scheme` `table_cell_paint_additions`'s own
@@ -6092,7 +6199,8 @@ impl ChartPaintCtx<'_> {
     /// label's own measured width, a gridline's own tick position, …), so
     /// no further inset belongs here.
     fn text(&mut self, x: i64, y: i64, s: &str, sz_centipt: i32, color: Rgba8) -> ObjectId {
-        self.text_styled(x, y, s, sz_centipt, color, false)
+        let face = self.label_face();
+        self.text_styled(x, y, s, sz_centipt, color, false, face)
     }
 
     /// One line of plain text turned on its side — a category label on an
@@ -6143,7 +6251,8 @@ impl ChartPaintCtx<'_> {
         ccw: bool,
     ) -> ObjectId {
         let id = self.next_id();
-        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        let face = self.label_face();
+        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
         let em = chart_text_line_emu(sz_centipt);
         let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
         let h = em * 2;
@@ -6178,7 +6287,7 @@ impl ChartPaintCtx<'_> {
                 color,
                 bold: false,
                 italic: false,
-                font_bytes: None,
+                font_bytes: Some(face),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
                 baseline_shift_pct1000: 0,
@@ -6219,7 +6328,8 @@ impl ChartPaintCtx<'_> {
     ) -> ObjectId {
         const ROT_60K: i32 = -2_700_000;
         let id = self.next_id();
-        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        let face = self.label_face_weighted(bold);
+        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
         let em = chart_text_line_emu(sz_centipt);
         let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
         let h = em * 2;
@@ -6253,7 +6363,7 @@ impl ChartPaintCtx<'_> {
                 color,
                 bold,
                 italic: false,
-                font_bytes: None,
+                font_bytes: Some(face),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
                 baseline_shift_pct1000: 0,
@@ -6323,14 +6433,20 @@ impl ChartPaintCtx<'_> {
         }
     }
 
-    /// [`Self::text`]'s own bold-capable sibling — the chart title
-    /// (`chart_paint_additions`'s own auto-title fallback) is the one
-    /// caller that needs it; every axis/category/legend label stays
-    /// plain via [`Self::text`]. `bold: true` reaches real PowerPoint's
-    /// own faux-bold stroke-widening path (`xenon_raster::render::
-    /// paint_glyph_run`'s own `bold_stroke_width_px`) since no bold
-    /// Carlito weight is selected here (`font_bytes: None` stays the
-    /// engine default, matching every other synthetic chart text run).
+    /// [`Self::text`]'s own face- and weight-explicit sibling — the
+    /// chart title, a legend entry and a data label all reach it; an
+    /// axis/category label goes through [`Self::text`], which fills
+    /// `face` in from [`Self::label_face`].
+    ///
+    /// **`face` carries the weight, and `font_bytes` carries `face`.**
+    /// A bold run selects its family's real bold file here
+    /// ([`Self::label_face_weighted`], or the title line's own resolved
+    /// face) and hands it to the painter — the same real-weight
+    /// selection ordinary shape text already gets
+    /// (`text_run_to_glyph_run`). `xenon_raster::render::
+    /// paint_glyph_run` applies its faux-bold stroke only when
+    /// `font_bytes` is `None`, so passing the real file is also what
+    /// keeps a bold chart title from being double-weighted.
     fn text_styled(
         &mut self,
         x: i64,
@@ -6339,9 +6455,10 @@ impl ChartPaintCtx<'_> {
         sz_centipt: i32,
         color: Rgba8,
         bold: bool,
+        face: &'static [u8],
     ) -> ObjectId {
         let id = self.next_id();
-        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
         // The carrier shape's own box must be a real, non-degenerate size:
         // `xenon_raster::backend::glyph_frame_transform` derives its own
         // rotation-aware pen-space basis from *this shape's own device-
@@ -6379,7 +6496,7 @@ impl ChartPaintCtx<'_> {
                 color,
                 bold,
                 italic: false,
-                font_bytes: None,
+                font_bytes: Some(face),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
                 baseline_shift_pct1000: 0,
@@ -6549,7 +6666,7 @@ fn paint_value_gridlines(
         if horizontal_lines {
             let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
             ctx.axis_line(px0, y, px1, y, ctx.gridline_color);
-            let tw = chart_text_width_emu(&label, ctx.label_sz);
+            let tw = chart_text_width_emu(&label, ctx.label_sz, ctx.label_face());
             ctx.text(
                 px0 - chart_text_gap_emu(ctx.label_sz) - tw,
                 y - chart_text_half_h_emu(ctx.label_sz),
@@ -6560,7 +6677,7 @@ fn paint_value_gridlines(
         } else {
             let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
             ctx.axis_line(x, py0, x, py1, ctx.gridline_color);
-            let tw = chart_text_width_emu(&label, ctx.label_sz);
+            let tw = chart_text_width_emu(&label, ctx.label_sz, ctx.label_face());
             ctx.text(
                 x - tw / 2,
                 py1 + chart_text_gap_emu(ctx.label_sz),
@@ -6599,7 +6716,7 @@ fn paint_value_axis_labels_bottom(
         guard += 1;
         let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
         let label = format_value_micros(v);
-        let tw = chart_text_width_emu(&label, ctx.label_sz);
+        let tw = chart_text_width_emu(&label, ctx.label_sz, ctx.label_face());
         ctx.text(
             x - tw / 2,
             py1 + chart_text_gap_emu(ctx.label_sz),
@@ -6700,11 +6817,16 @@ fn chart_axis_values(chart: &RawChart) -> impl Iterator<Item = i64> + '_ {
 ///
 /// Returns `true` when the axis has to turn. An empty category list
 /// never turns.
-fn cat_labels_outgrow_their_slot(labels: &[String], slot_w: i64, sz_centipt: i32) -> bool {
+fn cat_labels_outgrow_their_slot(
+    labels: &[String],
+    slot_w: i64,
+    sz_centipt: i32,
+    face: &'static [u8],
+) -> bool {
     labels.iter().any(|label| {
-        chart_wrap_lines(label, sz_centipt, slot_w)
+        chart_wrap_lines(label, sz_centipt, slot_w, face)
             .iter()
-            .any(|line| chart_text_width_emu(line, sz_centipt) > slot_w)
+            .any(|line| chart_text_width_emu(line, sz_centipt, face) > slot_w)
     })
 }
 
@@ -6712,10 +6834,15 @@ fn cat_labels_outgrow_their_slot(labels: &[String], slot_w: i64, sz_centipt: i32
 /// [`chart_paint_additions`] reserves the band below the plot from. `1`
 /// for an axis that turns ([`cat_labels_outgrow_their_slot`]) or has an
 /// authored rotation, since neither stacks.
-fn cat_label_line_count(labels: &[String], slot_w: i64, sz_centipt: i32) -> i64 {
+fn cat_label_line_count(
+    labels: &[String],
+    slot_w: i64,
+    sz_centipt: i32,
+    face: &'static [u8],
+) -> i64 {
     labels
         .iter()
-        .map(|label| chart_wrap_lines(label, sz_centipt, slot_w).len() as i64)
+        .map(|label| chart_wrap_lines(label, sz_centipt, slot_w, face).len() as i64)
         .max()
         .unwrap_or(1)
         .max(1)
@@ -6790,8 +6917,8 @@ fn paint_category_label(
         _ => {
             let em = chart_text_line_emu(ctx.label_sz);
             let mut top = plot_bottom + chart_text_gap_emu(ctx.label_sz);
-            for line in chart_wrap_lines(label, ctx.label_sz, slot_w) {
-                let tw = chart_text_width_emu(&line, ctx.label_sz);
+            for line in chart_wrap_lines(label, ctx.label_sz, slot_w, ctx.label_face()) {
+                let tw = chart_text_width_emu(&line, ctx.label_sz, ctx.label_face());
                 ctx.text(cx - tw / 2, top, &line, ctx.label_sz, ctx.label_color);
                 top += em * CHART_TEXT_LINE_PITCH_PCT / 100;
             }
@@ -6874,7 +7001,12 @@ fn paint_bar_col(
         // Resolved once for the axis, not per label: one word too wide
         // for its slot turns all of them.
         let cat_rot45 = chart.cat_label_rot_60kdeg.is_none()
-            && cat_labels_outgrow_their_slot(&chart.categories, slot_w, ctx.label_sz);
+            && cat_labels_outgrow_their_slot(
+                &chart.categories,
+                slot_w,
+                ctx.label_sz,
+                ctx.label_face(),
+            );
         for i in 0..n {
             let slot_x0 = px0 + (i as i64) * slot_w;
             for j in 0..s {
@@ -6924,7 +7056,7 @@ fn paint_bar_col(
                 ctx.fill_rect(x_base.min(x_end), by0, x_base.max(x_end), by1, series_colors[j]);
             }
             let label = &chart.categories[i];
-            let tw = chart_text_width_emu(label, ctx.label_sz);
+            let tw = chart_text_width_emu(label, ctx.label_sz, ctx.label_face());
             let cy = slot_y0 + slot_h / 2;
             ctx.text(
                 px0 - chart_text_gap_emu(ctx.label_sz) - tw,
@@ -7095,7 +7227,7 @@ fn paint_bar_stacked(
     // and never reaches the flat-wrapping branch.
     let cat_rot45 = !horizontal
         && chart.cat_label_rot_60kdeg.is_none()
-        && cat_labels_outgrow_their_slot(&chart.categories, slot, ctx.label_sz);
+        && cat_labels_outgrow_their_slot(&chart.categories, slot, ctx.label_sz, ctx.label_face());
     // An axis value -> its device coordinate along the value axis.
     let coord = |av: i64| -> i64 {
         let c = av.clamp(axis_min, axis_max);
@@ -7172,7 +7304,7 @@ fn paint_bar_stacked(
 
         let label = &chart.categories[i];
         if horizontal {
-            let tw = chart_text_width_emu(label, ctx.label_sz);
+            let tw = chart_text_width_emu(label, ctx.label_sz, ctx.label_face());
             ctx.text(
                 px0 - chart_text_gap_emu(ctx.label_sz) - tw,
                 (b0 + b1) / 2 - chart_text_half_h_emu(ctx.label_sz),
@@ -7211,7 +7343,8 @@ fn paint_bar_stacked(
             } else {
                 format_value_micros(v)
             };
-            let tw = chart_text_width_emu(&text, sz);
+            let face = ctx.label_face_weighted(bold);
+            let tw = chart_text_width_emu(&text, sz, face);
             ctx.text_styled(
                 (x0 + x1) / 2 - tw / 2,
                 (y0 + y1) / 2 - chart_text_half_h_emu(sz),
@@ -7219,6 +7352,7 @@ fn paint_bar_stacked(
                 sz,
                 color,
                 bold,
+                face,
             );
         }
     }
@@ -7299,7 +7433,12 @@ fn paint_line(
         px1 - px0
     };
     let cat_rot45 = chart.cat_label_rot_60kdeg.is_none()
-        && cat_labels_outgrow_their_slot(&chart.categories, tick_slot, ctx.label_sz);
+        && cat_labels_outgrow_their_slot(
+            &chart.categories,
+            tick_slot,
+            ctx.label_sz,
+            ctx.label_face(),
+        );
     for (i, label) in chart.categories.iter().enumerate() {
         paint_category_label(
             ctx,
@@ -7666,7 +7805,7 @@ fn paint_radar(
             let (fx, fy) = chart_circle_point_frac(0, ring_frac(v));
             let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
             let label = format_value_micros(v);
-            let tw = chart_text_width_emu(&label, ctx.label_sz);
+            let tw = chart_text_width_emu(&label, ctx.label_sz, ctx.label_face());
             ctx.text(
                 lx - tw - chart_text_gap_emu(ctx.label_sz),
                 ly - chart_text_half_h_emu(ctx.label_sz),
@@ -7691,7 +7830,7 @@ fn paint_radar(
         let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
         let (fx, fy) = chart_circle_point_frac(angle, CHART_BOX_HALF_FRAC + LABEL_PAD_FRAC);
         let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
-        let tw = chart_text_width_emu(label, ctx.label_sz);
+        let tw = chart_text_width_emu(label, ctx.label_sz, ctx.label_face());
         ctx.text(
             lx - tw / 2,
             ly - chart_text_half_h_emu(ctx.label_sz),
@@ -8222,7 +8361,8 @@ fn paint_bar3d(
         for (i, label) in chart.categories.iter().enumerate() {
             if horizontal {
                 let cy = y0 - (i as i64) * slot - slot / 2;
-                let tw = chart_text_width_emu(label, label_sz);
+                let face = ctx.label_face_weighted(label_bold);
+                let tw = chart_text_width_emu(label, label_sz, face);
                 ctx.text_styled(
                     x0 - CHART_3D_TICK_EMU - chart_text_gap_emu(label_sz) - tw,
                     cy - chart_text_half_h_emu(label_sz),
@@ -8230,13 +8370,14 @@ fn paint_bar3d(
                     label_sz,
                     label_color,
                     label_bold,
+                    face,
                 );
             } else {
                 let cx = x0 + (i as i64) * slot + slot / 2;
                 let widest = chart
                     .categories
                     .iter()
-                    .map(|c| chart_text_width_emu(c, label_sz))
+                    .map(|c| chart_text_width_emu(c, label_sz, ctx.label_face()))
                     .max()
                     .unwrap_or(0);
                 match chart.cat_label_rot_60kdeg {
@@ -8251,7 +8392,8 @@ fn paint_bar3d(
                         ctx.text_rotated_45(cx, y0 + drop, label, label_sz, label_color, label_bold);
                     }
                     None => {
-                        let tw = chart_text_width_emu(label, label_sz);
+                        let face = ctx.label_face_weighted(label_bold);
+                        let tw = chart_text_width_emu(label, label_sz, face);
                         ctx.text_styled(
                             cx - tw / 2,
                             y0 + chart_text_gap_emu(label_sz),
@@ -8259,6 +8401,7 @@ fn paint_bar3d(
                             label_sz,
                             label_color,
                             label_bold,
+                            face,
                         );
                     }
                 }
@@ -8276,7 +8419,7 @@ fn paint_bar3d(
         while v <= axis_max && guard < 64 {
             guard += 1;
             let label = format_value_micros(v);
-            let tw = chart_text_width_emu(&label, label_sz);
+            let tw = chart_text_width_emu(&label, label_sz, ctx.label_face());
             let p = vpx(v);
             if horizontal {
                 ctx.text(x0 + p - tw / 2, y0 + chart_text_gap_emu(label_sz), &label, label_sz, label_color);
@@ -8314,7 +8457,8 @@ fn paint_bar3d(
             } else {
                 format_value_micros(v)
             };
-            let tw = chart_text_width_emu(&text, sz);
+            let face = ctx.label_face_weighted(bold);
+            let tw = chart_text_width_emu(&text, sz, face);
             if horizontal {
                 let x_end = if v < 0 { bx0 } else { bx1 };
                 ctx.text_styled(
@@ -8324,10 +8468,19 @@ fn paint_bar3d(
                     sz,
                     color,
                     bold,
+                    face,
                 );
             } else {
                 let baseline = by0 - bdy - em * CHART_3D_COL_LABEL_RISE_PCT / 100;
-                ctx.text_styled((bx0 + bx1) / 2 - tw / 2, baseline - em, &text, sz, color, bold);
+                ctx.text_styled(
+                    (bx0 + bx1) / 2 - tw / 2,
+                    baseline - em,
+                    &text,
+                    sz,
+                    color,
+                    bold,
+                    face,
+                );
             }
         }
     }
@@ -8710,8 +8863,17 @@ fn paint_pie3d(
                 format_value_micros(v)
             };
             let (lx, ly) = proj.at(angle((a0 + a1) / 2), PIE3D_LABEL_RADIUS_PERMILLE, 0);
-            let tw = chart_text_width_emu(&text, sz);
-            ctx.text_styled(lx - tw / 2, ly - chart_text_half_h_emu(sz), &text, sz, lcolor, bold);
+            let face = ctx.label_face_weighted(bold);
+            let tw = chart_text_width_emu(&text, sz, face);
+            ctx.text_styled(
+                lx - tw / 2,
+                ly - chart_text_half_h_emu(sz),
+                &text,
+                sz,
+                lcolor,
+                bold,
+                face,
+            );
         }
     }
 }
@@ -8821,7 +8983,7 @@ fn paint_legend(
     if horizontal {
         let item_widths: Vec<i64> = items
             .iter()
-            .map(|it| key + key_gap + chart_text_width_emu(&it.label, sz))
+            .map(|it| key + key_gap + chart_text_width_emu(&it.label, sz, ctx.label_face()))
             .collect();
         let avail_w = (rx1 - rx0).max(0);
         let n = items.len() as i64;
@@ -8837,7 +8999,8 @@ fn paint_legend(
         for (i, item) in items.iter().enumerate() {
             let key_y0 = y + (item_h - key) / 2;
             paint_key(ctx, x, key_y0, item);
-            ctx.text_styled(x + key + key_gap, y, &item.label, sz, label_color, bold);
+            let face = ctx.label_face_weighted(bold);
+            ctx.text_styled(x + key + key_gap, y, &item.label, sz, label_color, bold, face);
             x += item_widths[i] + gap;
         }
     } else if distribute {
@@ -8868,7 +9031,8 @@ fn paint_legend(
             let mid = ry0 + slice * i as i64 + slice / 2;
             let y = mid - item_h * CHART_ROT_LABEL_CAP_MID_PCT / 100;
             paint_key(ctx, rx0, mid - key / 2, item);
-            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold);
+            let face = ctx.label_face_weighted(bold);
+            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold, face);
         }
     } else {
         let total_h = item_h * items.len() as i64;
@@ -8878,7 +9042,8 @@ fn paint_legend(
             let y = start_y + item_h * i as i64;
             let key_y0 = y + (item_h - key) / 2;
             paint_key(ctx, rx0, key_y0, item);
-            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold);
+            let face = ctx.label_face_weighted(bold);
+            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold, face);
         }
     }
 }
@@ -8900,6 +9065,7 @@ fn chart_paint_additions(
     scene: &ResolvedScene,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    font_scheme: &FontScheme,
 ) -> (
     Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
@@ -9052,6 +9218,22 @@ fn chart_paint_additions(
         } else {
             CHART_TEXT_SZ_CENTIPT
         });
+        // What this chart's text is painted IN, resolved per element
+        // down the same chain its size already is -- see
+        // [`chart_text_family`]. Both families are needed before `ctx`
+        // exists because the plot rectangle itself is reserved from
+        // measured label extents a dozen lines below.
+        let label_family = chart_text_family(
+            chart.label_style.latin.as_deref(),
+            chart.theme_override_minor_latin.as_deref(),
+            font_scheme,
+        );
+        let title_family = chart_text_family(
+            chart.title_style.latin.as_deref(),
+            chart.theme_override_minor_latin.as_deref(),
+            font_scheme,
+        );
+        let label_face = resolve_face(label_family, false, false);
         let label_color = chart
             .label_style
             .color
@@ -9124,13 +9306,27 @@ fn chart_paint_additions(
                             .as_ref()
                             .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
                             .unwrap_or(title_color);
-                        chart_wrap_lines(&para.text, sz, wrap_emu)
+                        // A `c:rich` paragraph may name its own face,
+                        // the same way it already names its own size and
+                        // weight; `title_family` -- resolved from
+                        // `c:title/c:txPr`, else the chart's own theme
+                        // chain -- is the fallback for one that does not,
+                        // which is every auto-generated title.
+                        let face = resolve_face(
+                            para.style.latin.as_deref().map_or(title_family, |tf| {
+                                family_for_typeface(tf)
+                            }),
+                            bold,
+                            false,
+                        );
+                        chart_wrap_lines(&para.text, sz, wrap_emu, face)
                             .into_iter()
                             .map(move |text| ChartTitleLine {
                                 text,
                                 sz_centipt: sz,
                                 bold,
                                 color,
+                                face,
                             })
                     })
                     .collect()
@@ -9187,7 +9383,7 @@ fn chart_paint_additions(
             // under its `3.5`).
             labels
                 .iter()
-                .map(|s| chart_text_width_emu(s, label_sz))
+                .map(|s| chart_text_width_emu(s, label_sz, label_face))
                 .max()
                 .unwrap_or(0)
                 + CHART_AXIS_LABEL_PAD_EMU
@@ -9283,7 +9479,7 @@ fn chart_paint_additions(
         .then(|| {
             let widest = legend_items
                 .iter()
-                .map(|it| chart_text_width_emu(&it.label, label_sz))
+                .map(|it| chart_text_width_emu(&it.label, label_sz, label_face))
                 .max()
                 .unwrap_or(0);
             CHART_PLOT_MARGIN_EMU
@@ -9351,10 +9547,12 @@ fn chart_paint_additions(
             } else {
                 first.2 - first.0
             };
-            if slot <= 0 || cat_labels_outgrow_their_slot(&chart.categories, slot, label_sz) {
+            if slot <= 0
+                || cat_labels_outgrow_their_slot(&chart.categories, slot, label_sz, label_face)
+            {
                 first
             } else {
-                match cat_label_line_count(&chart.categories, slot, label_sz) {
+                match cat_label_line_count(&chart.categories, slot, label_sz, label_face) {
                     1 => first,
                     lines => plot_of(bottom_reserve_of(lines)),
                 }
@@ -9370,6 +9568,7 @@ fn chart_paint_additions(
             counter: 0,
             label_sz,
             label_color,
+            label_family,
             gridline_color,
             shapes: &mut shapes,
             fills: &mut fills,
@@ -9496,7 +9695,7 @@ fn chart_paint_additions(
                         .map(|it| {
                             legend_line * (CHART_LEGEND_SWATCH_PCT + CHART_LEGEND_SWATCH_GAP_PCT)
                                 / 100
-                                + chart_text_width_emu(&it.label, legend_sz)
+                                + chart_text_width_emu(&it.label, legend_sz, label_face)
                         })
                         .sum();
                     let box_w = region.2 - region.0;
@@ -9616,7 +9815,7 @@ fn chart_paint_additions(
                 if i > 0 {
                     baseline += em * CHART_TEXT_LINE_PITCH_PCT / 100;
                 }
-                let tw = chart_text_width_emu(&line.text, line.sz_centipt);
+                let tw = chart_text_width_emu(&line.text, line.sz_centipt, line.face);
                 ctx.text_styled(
                     cx - tw / 2,
                     baseline - em,
@@ -9624,6 +9823,7 @@ fn chart_paint_additions(
                     line.sz_centipt,
                     line.color,
                     line.bold,
+                    line.face,
                 );
             }
         }
@@ -18283,7 +18483,12 @@ mod chart_text_style_tests {
         let frame_w = 320 * PX;
         let wrap = frame_w * CHART_TITLE_WRAP_PCT / 100;
         assert_eq!(
-            chart_wrap_lines("(relative to those with grad-school parents)", 1200, wrap),
+            chart_wrap_lines(
+                "(relative to those with grad-school parents)",
+                1200,
+                wrap,
+                CARLITO_REGULAR,
+            ),
             vec![
                 "(relative to those with grad-school".to_string(),
                 "parents)".to_string(),
@@ -18292,7 +18497,7 @@ mod chart_text_style_tests {
         // Its 14pt sibling paragraph fits the same width whole, which is
         // why that export shows three title lines and not four.
         assert_eq!(
-            chart_wrap_lines("Average scores around age 1", 1400, wrap),
+            chart_wrap_lines("Average scores around age 1", 1400, wrap, CARLITO_REGULAR),
             vec!["Average scores around age 1".to_string()],
         );
     }
@@ -18308,7 +18513,8 @@ mod chart_text_style_tests {
             chart_wrap_lines(
                 "(relative to those with grad-school parents)",
                 1200,
-                frame_w
+                frame_w,
+                CARLITO_REGULAR
             )
             .len(),
             1,
@@ -18326,7 +18532,7 @@ mod chart_text_style_tests {
         let title = "Employment of workers with a Bachelor\u{2019}s degree or better grew \
                      at a 2 percent to 3 percent rate over the past two decades.";
         assert_eq!(
-            chart_wrap_lines(title, 2000, wrap),
+            chart_wrap_lines(title, 2000, wrap, CARLITO_REGULAR),
             vec![
                 "Employment of workers with a Bachelor\u{2019}s degree or better grew".to_string(),
                 "at a 2 percent to 3 percent rate over the past two decades.".to_string(),
@@ -18372,6 +18578,39 @@ mod chart_text_style_tests {
         }
     }
 
+    /// What a chart's text is painted IN, resolved the way PowerPoint
+    /// resolves it: the element's own authored `a:latin` first, then the
+    /// chart part's own `themeOverride`, then the theme the slide
+    /// actually inherits, and only then this engine's own default.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn chart_text_family_prefers_the_authored_face_then_the_override_then_the_theme() {
+        let theme = FontScheme {
+            major_latin: Some("Cambria".to_string()),
+            minor_latin: Some("Times New Roman".to_string()),
+        };
+        assert_eq!(
+            chart_text_family(Some("Arial"), Some("Calibri"), &theme),
+            FontFamily::LiberationSans,
+            "an authored a:latin outranks every theme"
+        );
+        assert_eq!(
+            chart_text_family(None, Some("Calibri"), &theme),
+            FontFamily::Carlito,
+            "the chart part's own themeOverride outranks the slide's theme"
+        );
+        assert_eq!(
+            chart_text_family(None, None, &theme),
+            FontFamily::Tinos,
+            "the slide's theme MINOR slot (+mn-lt), never the major one"
+        );
+        assert_eq!(
+            chart_text_family(None, None, &FontScheme::default()),
+            FontFamily::Carlito,
+            "nothing anywhere stays on this engine's own default family"
+        );
+    }
+
     /// The three charts of
     /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 16
     /// share a deck, a 10pt label size and a label style, and differ
@@ -18402,16 +18641,16 @@ mod chart_text_style_tests {
         // The three measured slot widths, in EMU.
         let (sl, sm, sr) = (844_815, 704_850, 684_478);
         assert!(
-            !cat_labels_outgrow_their_slot(&left, sl, 1000),
+            !cat_labels_outgrow_their_slot(&left, sl, 1000, CARLITO_REGULAR),
             "PowerPoint wraps the left chart's labels"
         );
         assert!(
-            cat_labels_outgrow_their_slot(&middle, sm, 1000),
+            cat_labels_outgrow_their_slot(&middle, sm, 1000, CARLITO_REGULAR),
             "PowerPoint turns the middle chart's labels: `comprehension` alone is wider \
              than the slot"
         );
         assert!(
-            !cat_labels_outgrow_their_slot(&right, sr, 1000),
+            !cat_labels_outgrow_their_slot(&right, sr, 1000, CARLITO_REGULAR),
             "PowerPoint wraps the right chart's labels although its widest label is 3.2x \
              its slot -- no single word of it is"
         );
@@ -18433,6 +18672,7 @@ mod chart_text_style_tests {
                 ],
                 844_815,
                 1000,
+                CARLITO_REGULAR,
             ),
             2,
         );
@@ -18446,6 +18686,7 @@ mod chart_text_style_tests {
                 ],
                 684_478,
                 1000,
+                CARLITO_REGULAR,
             ),
             5,
         );
@@ -18460,11 +18701,11 @@ mod chart_text_style_tests {
     fn a_category_label_wraps_against_its_whole_slot() {
         let slot = 844_815;
         assert_eq!(
-            chart_wrap_lines("Explores objects", 1000, slot),
+            chart_wrap_lines("Explores objects", 1000, slot, CARLITO_REGULAR),
             vec!["Explores objects".to_string()],
         );
         assert_eq!(
-            chart_wrap_lines("Explores  purposefully", 1000, slot),
+            chart_wrap_lines("Explores  purposefully", 1000, slot, CARLITO_REGULAR),
             vec!["Explores".to_string(), "purposefully".to_string()],
         );
     }

@@ -127,7 +127,8 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, BgTileInfo, FillColorRef, FillRef,
+    color_transform_ops_from_children, parse_hex_rgb, read_font_scheme, BgTileInfo, FillColorRef,
+    FillRef,
 };
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
@@ -390,6 +391,25 @@ pub struct ChartTextStyle {
     /// `a:lumOff val="35000"`, which is the `595959` grey those labels
     /// actually render in, not black.
     pub color: Option<FillRef>,
+    /// `a:defRPr/a:latin@typeface` — the face this element's text is
+    /// authored in, verbatim and un-substituted (the engine's own
+    /// `crate::fonts::family_for_typeface` does the substituting, at the
+    /// paint site, exactly as it already does for ordinary shape text).
+    ///
+    /// **Read for the same reason the size beside it is.** A chart part
+    /// names its face right here, and a renderer that reads only the
+    /// size paints every label in whatever default face it happens to
+    /// have — correct size, wrong metrics. `None` means nothing is
+    /// authored at this element, which is not the same as "the default
+    /// face": the render side resolves an unauthored face from the
+    /// chart's own theme (`crate::render::chart_paint_additions`), the
+    /// way PowerPoint does.
+    ///
+    /// An empty `typeface=""` is `None`, not `Some("")` — PowerPoint
+    /// writes the empty form for a genuinely unset slot, the identical
+    /// rule [`crate::theme::read_font_scheme`] already applies to the
+    /// theme's own latin slots.
+    pub latin: Option<String>,
 }
 
 impl ChartTextStyle {
@@ -402,6 +422,7 @@ impl ChartTextStyle {
             sz_centipt: self.sz_centipt.or(outer.sz_centipt),
             bold: self.bold.or(outer.bold),
             color: self.color.or_else(|| outer.color.clone()),
+            latin: self.latin.or_else(|| outer.latin.clone()),
         }
     }
 }
@@ -900,6 +921,30 @@ pub struct RawChart {
     /// The chart title's own style — `c:title`'s own `c:txPr` over
     /// `c:chartSpace`'s.
     pub title_style: ChartTextStyle,
+    /// The `+mn-lt` latin slot of this chart part's **own**
+    /// `themeOverride` part, when it declares one — `ppt/charts/
+    /// _rels/chartN.xml.rels` carrying a
+    /// `.../relationships/themeOverride` edge to a `a:themeOverride`
+    /// document with its own `a:fontScheme`.
+    ///
+    /// **A chart may not live under the slide's theme.** A chart part
+    /// that carries a theme override resolves its unauthored text
+    /// against *that* theme's font scheme, not the one its slide
+    /// inherits — `chart3.xml` of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` is such
+    /// a chart, and the deck holds nine different themes whose minor
+    /// latin slots disagree (Calibri, Arial and Lucida Sans Unicode all
+    /// appear), so taking the slide's answer for a chart that overrode
+    /// it is a real, visible mistake and not a theoretical one.
+    ///
+    /// `None` when the chart declares no override, has an unresolvable
+    /// one, or its override authors no `a:fontScheme/a:minorFont/
+    /// a:latin` — the render side then falls through to the slide's own
+    /// theme, the same graceful degrade every other chart field has.
+    /// Set by [`load_chart`] (which can see the package's rel graph);
+    /// [`parse_chart_space`], which sees only one part's tree, always
+    /// leaves it `None`.
+    pub theme_override_minor_latin: Option<String>,
     /// `c:chartSpace/c:spPr/a:ln` -- the outline around the whole chart
     /// frame. `None` for the `<a:ln><a:noFill/></a:ln>` every other
     /// chart in this corpus authors.
@@ -1110,7 +1155,43 @@ pub fn load_chart(
         .edge(slide_part_name, chart_rid)?
         .navigable_target()?;
     let chart_tree = package.part(chart_part_name)?.xml(xml_limits).ok()?;
-    parse_chart_space(chart_tree)
+    let mut chart = parse_chart_space(chart_tree)?;
+    chart.theme_override_minor_latin =
+        chart_theme_override_minor_latin(package, chart_part_name, xml_limits);
+    Some(chart)
+}
+
+/// This chart part's own `themeOverride` part's `+mn-lt` latin slot —
+/// [`RawChart::theme_override_minor_latin`]'s own resolver.
+///
+/// One more hop along the identical `rel_graph().edges_from(...)` ->
+/// `navigable_target()` -> `package.part(...)` chain [`load_chart`]
+/// itself just took, keyed by the **chart part's** rels
+/// (`ppt/charts/_rels/chartN.xml.rels`) rather than the slide's — that
+/// is where a chart's own theme override is declared, exactly as
+/// [`crate::render::resolve_slide_chart_background_images`] already
+/// documents for a chart's own `r:embed`.
+///
+/// The relationship type is matched on its last segment
+/// (`.../officeDocument/2006/relationships/themeOverride`) so a
+/// transitional/strict namespace difference in the prefix cannot make
+/// the edge invisible. A dangling, external or self-looping edge, a
+/// missing part, unparseable XML, or an override with no font scheme
+/// all resolve `None` — never a fabricated face.
+fn chart_theme_override_minor_latin(
+    package: &Package,
+    chart_part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<String> {
+    let target = package
+        .rel_graph()
+        .edges_from(chart_part_name)
+        .into_iter()
+        .find(|e| e.type_uri.rsplit('/').next() == Some("themeOverride"))
+        .and_then(|e| e.navigable_target())
+        .map(str::to_string)?;
+    let tree = package.part(&target)?.xml(xml_limits).ok()?;
+    read_font_scheme(tree).minor_latin
 }
 
 /// `c:chartSpace/c:chart` -> [`RawChart`] (see the module's own doc
@@ -1290,6 +1371,9 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         bar_data_labels_integer,
         label_style,
         title_style,
+        // Only `load_chart` can see the chart part's own rel graph; a
+        // lone tree never carries a theme override.
+        theme_override_minor_latin: None,
         chart_space_border,
         gridline_color,
         value_axis_gridlines,
@@ -2117,6 +2201,10 @@ fn run_props_style(tree: &RawTree, rpr: usize) -> ChartTextStyle {
             .map(|v| matches!(v.trim(), "1" | "true")),
         color: direct_child_by_local(tree, rpr, b"solidFill")
             .and_then(|sf| solid_fill_ref_in(tree, sf)),
+        latin: direct_child_by_local(tree, rpr, b"latin")
+            .and_then(|l| element_attr_utf8(tree, l, b"typeface"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -2623,6 +2711,68 @@ mod tests {
             chart.gridline_color, None,
             "bare c:majorGridlines authors no colour -- absent, not black"
         );
+    }
+
+    /// `a:defRPr/a:latin@typeface` is read alongside the size on every
+    /// `c:txPr` this module already walks, and inherits down the same
+    /// `c:catAx` -> `c:valAx` -> `c:legend` -> `c:chartSpace` chain.
+    ///
+    /// **This is the half the renderer was missing.** A chart part names
+    /// the face its labels paint in exactly where it names their size,
+    /// and reading only the size left every chart label in the engine's
+    /// own default substitute face regardless.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn parse_chart_space_reads_the_authored_latin_typeface() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1862"><a:latin typeface="Cambria"/></a:defRPr></a:pPr></a:p></c:txPr></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1000"><a:latin typeface="Verdana"/></a:defRPr></a:pPr></a:p></c:txPr></c:catAx><c:valAx><c:axId val="2"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style.latin.as_deref(), Some("Verdana"));
+        assert_eq!(chart.title_style.latin.as_deref(), Some("Cambria"));
+    }
+
+    /// An element that authors no `a:latin` of its own takes the next
+    /// one up the chain, and a chart that authors none anywhere leaves
+    /// the field `None` so the render side reaches the theme.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn authored_latin_typeface_inherits_and_stays_unset_when_absent() {
+        let with_space = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/></c:catAx></c:plotArea></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"><a:latin typeface="Arial"/></a:defRPr></a:pPr></a:p></c:txPr></c:chartSpace>"#;
+        let tree = RawTree::parse(with_space, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.label_style.latin.as_deref(),
+            Some("Arial"),
+            "an unstyled axis inherits the document-level face"
+        );
+        assert_eq!(chart.title_style.latin.as_deref(), Some("Arial"));
+
+        let bare = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/></c:catAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(bare, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.label_style.latin, None,
+            "nothing authored is absent, never a fabricated face name"
+        );
+        assert_eq!(
+            chart.theme_override_minor_latin, None,
+            "a tree alone carries no theme override -- only `load_chart` can"
+        );
+    }
+
+    /// An empty `typeface=""` -- what PowerPoint writes for a genuinely
+    /// unset slot -- degrades to "nothing authored", never to a literal
+    /// empty-string lookup. Same rule
+    /// [`crate::theme::read_font_scheme`] already applies to the theme's
+    /// own slots.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn an_empty_latin_typeface_is_not_an_authored_face() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1000"><a:latin typeface=""/></a:defRPr></a:pPr></a:p></c:txPr></c:catAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style.sz_centipt, Some(1000));
+        assert_eq!(chart.label_style.latin, None);
     }
 
     /// The chart-space-level `c:txPr` is the fallback for elements that

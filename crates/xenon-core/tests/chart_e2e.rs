@@ -337,3 +337,57 @@ fn real_chart_style_12_paints_the_accent2_monochrome_ramp() {
         assert!(black < 6_000, "slide {slide} leftover black series: {black} px");
     }
 }
+
+/// A chart part may carry its **own** theme, and the font slot the
+/// renderer must read is that one, not the slide's.
+///
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` is the real
+/// case: nine themes, whose `+mn-lt` slots are Calibri, Arial *and*
+/// Lucida Sans Unicode depending which master a slide hangs off, plus a
+/// `themeOverride1.xml` that `ppt/charts/chart3.xml` relates to directly.
+/// Reading the slide's answer for a chart that overrode it would pick a
+/// different face, so this pins the two apart: `chart3.xml` resolves
+/// `Calibri` from its own override, and every other chart part in the
+/// deck -- which declares no override -- resolves `None` here and falls
+/// through to the slide's own theme at paint time.
+/// REQ: CHT-REQ-9 (chart text style)
+#[test]
+fn a_charts_own_theme_override_supplies_its_minor_latin_slot() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx")
+    else {
+        return;
+    };
+    let limits = XmlLimits::default();
+    let package = Package::open(&bytes, &OpcLimits::default(), &limits).expect("opens");
+    let mut with_override = 0;
+    let mut without_override = 0;
+    for part in slide_part_names(&package) {
+        let tree = package.part(&part).expect("slide part").xml(&limits).expect("parses");
+        let mut diags = Vec::new();
+        let Some(lifted) = xenon_model::lift::lift_part(tree, &part, &mut diags).expect("lifts")
+        else {
+            continue;
+        };
+        for (_id, rid) in xenon_core::shape_kind::slide_chart_frames(&lifted.tree) {
+            let Some(chart) = xenon_core::chart::load_chart(&package, &part, &rid, &limits) else {
+                continue;
+            };
+            match chart.theme_override_minor_latin.as_deref() {
+                Some(face) => {
+                    assert_eq!(face, "Calibri", "themeOverride1.xml's own +mn-lt slot");
+                    with_override += 1;
+                }
+                None => without_override += 1,
+            }
+        }
+    }
+    assert_eq!(
+        with_override, 1,
+        "exactly one chart part of this deck relates to a themeOverride"
+    );
+    assert!(
+        without_override >= 6,
+        "the deck's other chart frames declare no override at all, got {without_override}"
+    );
+}
