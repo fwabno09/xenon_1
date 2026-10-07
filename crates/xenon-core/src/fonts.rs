@@ -19,8 +19,8 @@
 //! substitution-table gap this module doc comment has always named:
 //! given an authored `a:latin`/`a:ea`/`a:cs` typeface name,
 //! [`family_for_typeface`] resolves which of these five bundled families
-//! it substitutes to (eight names — Calibri, Times New Roman, Times,
-//! Courier New, Courier, Cambria, Arial, Helvetica — mapped across five
+//! it substitutes to (nine names — Calibri, Times New Roman, Times,
+//! Courier New, Courier, Cambria, Arial, Helvetica, Verdana — mapped across five
 //! families; anything else falls back to Carlito, honestly documented on
 //! [`family_for_typeface`] itself, not silently).
 //!
@@ -362,6 +362,7 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// | `Cambria`            | [`FontFamily::Caladea`]           |
 /// | `Arial`              | [`FontFamily::LiberationSans`]    |
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
+/// | `Verdana`            | [`FontFamily::LiberationSans`]    |
 ///
 /// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
 /// unrecognized name — falls back to [`FontFamily::Carlito`], this
@@ -380,6 +381,24 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// design Arimo itself derives from, which still publishes four static
 /// TTFs. The variable-font gap is still open; an `Arimo` arm still must
 /// not be added before it is closed.
+///
+/// **`"Verdana"` maps there as the nearest bundled face, and unlike the
+/// two arms above it this one IS a measured improvement, not a metric
+/// identity.** Liberation Sans is not a Verdana clone and this arm does
+/// not claim it is: Verdana is wider still. It is simply the closest of
+/// the five families this engine bundles, on every axis that shows up in
+/// a render. In PowerPoint's own 96-DPI export of
+/// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide 6 -- whose
+/// theme (`theme3`, "Aspect") names Verdana and whose chart authors no
+/// face of its own -- `Asian American` is 102px of ink against Verdana's
+/// own 102.2px at 10pt; Liberation Sans sets it 92.3px (10% narrow) and
+/// Carlito 83.1px (19% narrow). Cap height says the same: Verdana
+/// 0.727em, Liberation Sans 0.716em, Carlito 0.644em. **Measured over
+/// all 3 383 ground-truth points**: 7 changed, 6 improved, aggregate
+/// blur -2.357, largest single move `cooper__s6` 9.431 -> 7.655, largest
+/// regression +0.098. Verdana is named on the chain of few points in
+/// this corpus, so the arm is narrow in reach and decisive where it
+/// reaches.
 ///
 /// **`"Helvetica"` maps there too, by this function's own existing
 /// convention rather than as a new kind of guess.** The two arms above
@@ -425,7 +444,10 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
         FontFamily::Caladea
-    } else if trimmed.eq_ignore_ascii_case("Arial") || trimmed.eq_ignore_ascii_case("Helvetica") {
+    } else if trimmed.eq_ignore_ascii_case("Arial")
+        || trimmed.eq_ignore_ascii_case("Helvetica")
+        || trimmed.eq_ignore_ascii_case("Verdana")
+    {
         FontFamily::LiberationSans
     } else {
         // Unknown families stay on Carlito, deliberately and for now:
@@ -1874,6 +1896,28 @@ mod tests {
         assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
     }
 
+    /// Verdana is mapped, and mapped to the Arial-metric face rather
+    /// than left on the narrow default. **Measured**: in PowerPoint's own
+    /// 96-DPI export of `poi_aascu.org_hbcu_leadershipsummit_cooper_`
+    /// slide 6 -- whose theme names Verdana and whose chart authors no
+    /// face of its own -- `Asian American` is 102px of ink, against
+    /// Verdana's own 102.2px at 10pt. Carlito sets the same string
+    /// 83.1px (19% narrow) and Liberation Sans 92.3px (10% narrow), and
+    /// Liberation Sans is nearer on every other axis too: cap height
+    /// 0.716em against Verdana's 0.727em where Carlito has 0.644em.
+    /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+    #[test]
+    fn verdana_resolves_to_the_arial_metric_face_not_the_narrow_default() {
+        assert_eq!(family_for_typeface("Verdana"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("VERDANA"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("  verdana "), FontFamily::LiberationSans);
+        assert_eq!(
+            family_for_typeface("Verdana Pro"),
+            FontFamily::Carlito,
+            "exact-name match only, the same narrowing every other arm has"
+        );
+    }
+
     /// The exact-name boundary, pinned as a boundary: the two commonest
     /// names that merely *start* with a mapped one must keep falling back
     /// to Carlito rather than silently acquiring Arial's metrics. Both are
@@ -1891,7 +1935,12 @@ mod tests {
     /// happen incidentally.
     #[test]
     fn family_for_typeface_default_fallback_is_still_carlito_after_the_arial_arm_landed() {
-        for name in ["Papyrus", "Lucida Sans Unicode", "Verdana", "Tahoma"] {
+        // `Verdana` used to stand in this list and now has a named arm
+        // of its own ([`family_for_typeface`]'s own table). The pin is
+        // unchanged in intent: it guards the generic DEFAULT, not any
+        // particular name's absence from the table, so the three names
+        // left are three that remain genuinely unmapped.
+        for name in ["Papyrus", "Lucida Sans Unicode", "Tahoma"] {
             assert_eq!(
                 family_for_typeface(name),
                 FontFamily::Carlito,
