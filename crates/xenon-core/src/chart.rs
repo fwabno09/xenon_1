@@ -986,6 +986,24 @@ pub struct RawChart {
     /// Empty whenever `explicit_title` is `None`, and never empty when
     /// it is `Some` (the two are built from the same walk).
     pub title_paras: Vec<ChartTitlePara>,
+    /// `c:title/c:layout/c:manualLayout/c:y@val`, in millionths of the
+    /// chart frame's own height — where the file puts the top of the
+    /// title block, when it says.
+    ///
+    /// Read on its own rather than through [`manual_layout_box`]
+    /// because a title's layout routinely authors **only** `c:x` and
+    /// `c:y`, no `c:w`/`c:h`, which that function rejects outright. Two
+    /// of the three charts on
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide
+    /// 16 do exactly that, and both sit 11px above where the automatic
+    /// placement puts them.
+    ///
+    /// `c:x` is deliberately not carried: the same two charts' titles
+    /// are measurably *not* left-aligned on it (their ink centres land
+    /// 8.5px right and 2px left of their frame centres, in opposite
+    /// directions), so no placement this slice can express fits it
+    /// better than centring already does.
+    pub title_manual_y: Option<i64>,
     /// `c:autoTitleDeleted@val` — `true` only for an explicit `"1"`;
     /// absent or any other value is ECMA's own documented default
     /// (`false`, a title is shown). When `true`, no title paints at all,
@@ -1210,6 +1228,14 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let has_title_element = direct_child_by_local(tree, chart, b"title").is_some();
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
     let (explicit_title, title_paras, auto_title_deleted) = title_of(tree, chart);
+    let title_manual_y = direct_child_by_local(tree, chart, b"title")
+        .and_then(|t| direct_child_by_local(tree, t, b"layout"))
+        .and_then(|l| direct_child_by_local(tree, l, b"manualLayout"))
+        .and_then(|m| direct_child_by_local(tree, m, b"y"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| (v.clamp(0.0, 1.0) * 1_000_000.0).round() as i64);
     // `c:chartSpace/c:spPr` is a direct sibling of `c:chart` at the
     // document root (this function's own test fixtures below, and every
     // real chart part this crate has seen, both confirm `c:chartSpace` IS
@@ -1256,6 +1282,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         radar_filled,
         explicit_title,
         title_paras,
+        title_manual_y,
         auto_title_deleted,
         chart_space_bg,
         plot_area_bg,
@@ -2645,6 +2672,22 @@ mod tests {
             chart.explicit_title.as_deref(),
             Some("Average scores around age 1 (relative to those with grad-school parents)"),
         );
+        assert_eq!(
+            chart.title_manual_y, None,
+            "that chart's own title authors a bare <c:layout/>"
+        );
+    }
+
+    /// Its two neighbours on the same slide author `c:x` and `c:y` and
+    /// no `c:w`/`c:h`, which [`manual_layout_box`] rejects — hence the
+    /// separate reader.
+    /// REQ: CHT-REQ-9 (c:title placement)
+    #[test]
+    fn a_title_layout_with_only_x_and_y_still_yields_its_y() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>T</a:t></a:r></a:p></c:rich></c:tx><c:layout><c:manualLayout><c:xMode val="edge"/><c:yMode val="edge"/><c:x val="0.18404413111151827"/><c:y val="4.6613491495381431E-4"/></c:manualLayout></c:layout></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.title_manual_y, Some(466));
     }
 
     /// A title paragraph whose runs author no `sz` at all leaves the

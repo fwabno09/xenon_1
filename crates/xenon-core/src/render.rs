@@ -5744,6 +5744,19 @@ const CHART_TEXT_LINE_PITCH_PCT: i64 = 125;
 /// line) while the 928px frame would need 210px of margin.
 const CHART_TITLE_WRAP_PCT: i64 = 76;
 
+/// Where a title whose own `c:layout` states a `c:y` puts its first
+/// baseline below that point, as a percentage of one em — 107%.
+///
+/// **Measured on the two charts of
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 16
+/// that author one**, at the same 14pt: 19.8px (1.06 em) on the middle
+/// chart and 20.1px (1.08 em) on the right-hand one. It is not the same
+/// number the automatic placement a few lines below uses (0.86 em past
+/// [`CHART_PLOT_MARGIN_EMU`]), and it should not be: that one measures
+/// from a margin this renderer picks, this one from a point the file
+/// states.
+const CHART_TITLE_MANUAL_BASELINE_PCT: i64 = 107;
+
 /// One painted line of a chart title: the text itself plus the three
 /// things a `c:rich` paragraph can say about how it looks, already
 /// resolved against the chart's own fallbacks. Built once per chart
@@ -8773,6 +8786,36 @@ fn paint_legend(
             ctx.text_styled(x + key + key_gap, y, &item.label, sz, label_color, bold);
             x += item_widths[i] + gap;
         }
+    } else if distribute {
+        // A column inside a box the FILE drew: PowerPoint gives each
+        // entry an equal horizontal slice of that box and centres it
+        // there, rather than stacking them tight and centring the
+        // stack.
+        //
+        // **Measured on `poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide 16**, whose middle chart authors
+        // `c:legend/c:layout/c:manualLayout` `y=0.72782 h=0.27218` on a
+        // 616px frame -- a 167.7px box -- for five 16pt entries.
+        // PowerPoint's own export stacks them 33.5px apart (ink tops at
+        // y 561, 594, 627, 662, 695), which is 167.7/5 to within 0.1px
+        // and 1.57 ems, nothing like the flat em the tight stack below
+        // uses.
+        //
+        // What is centred in the slice is the text's own CAP BAND, not
+        // its carrier box: the carrier puts the baseline a full em
+        // below its top while the capitals' middle sits at
+        // `CHART_ROT_LABEL_CAP_MID_PCT`, so centring the box drops every
+        // entry 0.18em. Against that export this lands the first
+        // entry's baseline 1.2px from PowerPoint's own; centring the box
+        // would be 5.1px out.
+        let n = items.len() as i64;
+        let slice = (ry1 - ry0).max(0) / n.max(1);
+        for (i, item) in items.iter().enumerate() {
+            let mid = ry0 + slice * i as i64 + slice / 2;
+            let y = mid - item_h * CHART_ROT_LABEL_CAP_MID_PCT / 100;
+            paint_key(ctx, rx0, mid - key / 2, item);
+            ctx.text_styled(rx0 + key + key_gap, y, &item.label, sz, label_color, bold);
+        }
     } else {
         let total_h = item_h * items.len() as i64;
         let avail_h = (ry1 - ry0).max(0);
@@ -9112,15 +9155,19 @@ fn chart_paint_additions(
         // below the frame top; this reads 15 + 33.3 + 47.2 = 95.5px.
         // A one-line title reduces to exactly the previous expression.
         let title_band = (!title_lines.is_empty()).then(|| {
+            // An authored `c:y` replaces the frame margin the automatic
+            // placement would have left above the title.
+            let top = match chart.title_manual_y {
+                Some(y) => round_emu(i128::from(frame.3 - frame.1) * i128::from(y), 1_000_000),
+                None => CHART_PLOT_MARGIN_EMU,
+            };
             let stacked: i64 = title_lines
                 .iter()
                 .skip(1)
                 .map(|l| chart_text_line_emu(l.sz_centipt) * CHART_TEXT_LINE_PITCH_PCT / 100)
                 .sum();
             let last_sz = title_lines.last().map_or(title_sz, |l| l.sz_centipt);
-            CHART_PLOT_MARGIN_EMU
-                + stacked
-                + chart_text_line_emu(last_sz) * CHART_TITLE_BAND_PCT / 100
+            top + stacked + chart_text_line_emu(last_sz) * CHART_TITLE_BAND_PCT / 100
         });
         let top_reserve = if has_axis {
             Some(title_band.unwrap_or(CHART_PLOT_MARGIN_EMU))
@@ -9402,12 +9449,16 @@ fn chart_paint_additions(
                     let box_h = region.3 - region.1;
                     let horizontal = box_h < legend_line * legend_items.len() as i64
                         || (box_w >= packed_w && box_w > box_h);
+                    // An authored box is distributed across either
+                    // way: a row spreads its entries along it, a column
+                    // down it. Only a legend whose box this slice
+                    // guessed for itself stacks tight.
                     paint_legend(
                         &mut ctx,
                         &legend_items,
                         region,
                         horizontal,
-                        horizontal,
+                        true,
                         legend_sz,
                         legend_bold,
                     );
@@ -9479,9 +9530,33 @@ fn chart_paint_additions(
             // the two manual-layout titles sit a few px off centre, a
             // `c:title/c:layout` offset this slice still does not
             // read).
-            let mut baseline = frame.1
-                + CHART_PLOT_MARGIN_EMU
-                + chart_text_line_emu(title_lines[0].sz_centipt) * 86 / 100;
+            // A title whose own `c:layout` states a `c:y` starts
+            // there instead, with its first baseline
+            // `CHART_TITLE_MANUAL_BASELINE_PCT` below that point.
+            //
+            // **Measured on both charts of
+            // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+            // slide 16 that author one**: the middle chart's `y` is
+            // 4.66e-4 of a 616px frame starting at y 104, so its box
+            // top is y 104.3 and PowerPoint's own first baseline is y
+            // 124.1 -- 19.8px, 1.06 em at 14pt. The right-hand chart's
+            // `y` is 0 on a frame starting at y 101.0 and its baseline
+            // is y 121.1 -- 20.1px, 1.08 em. Automatic placement puts
+            // both 11px lower.
+            let mut baseline = match chart.title_manual_y {
+                Some(y) => {
+                    frame.1
+                        + round_emu(i128::from(frame.3 - frame.1) * i128::from(y), 1_000_000)
+                        + chart_text_line_emu(title_lines[0].sz_centipt)
+                            * CHART_TITLE_MANUAL_BASELINE_PCT
+                            / 100
+                }
+                None => {
+                    frame.1
+                        + CHART_PLOT_MARGIN_EMU
+                        + chart_text_line_emu(title_lines[0].sz_centipt) * 86 / 100
+                }
+            };
             for (i, line) in title_lines.iter().enumerate() {
                 let em = chart_text_line_emu(line.sz_centipt);
                 if i > 0 {
@@ -18337,6 +18412,78 @@ mod chart_text_style_tests {
         assert_eq!(
             chart_wrap_lines("Explores  purposefully", 1000, slot),
             vec!["Explores".to_string(), "purposefully".to_string()],
+        );
+    }
+
+    /// A legend inside a box the file drew spreads its entries down
+    /// that box. Slide 16's middle chart authors `y=0.72782
+    /// h=0.27218` on a 616px frame -- a 167.7px box -- for five 16pt
+    /// entries, and PowerPoint's own export stacks them 33.5px apart,
+    /// not the 21.3px a flat em would give.
+    /// REQ: CHT-REQ-9 (legend placement)
+    #[test]
+    fn a_legend_in_an_authored_box_spreads_down_it() {
+        let box_h = (0.27218_f64 * 616.0 * PX as f64) as i64;
+        let slice = box_h / 5;
+        let px = slice as f64 / PX as f64;
+        assert!(
+            (px - 33.5).abs() < 0.5,
+            "five entries in that box should sit 33.5px apart, got {px:.1}px"
+        );
+        assert!(
+            slice > chart_text_line_emu(1600),
+            "and that is well clear of one 16pt em, which is what the tight stack uses"
+        );
+    }
+
+    /// Where the first of those entries lands: PowerPoint's own export
+    /// puts its baseline at y 574.7 in a box whose top is y 552.3, so
+    /// the entry's cap band -- not its carrier box -- is what sits in
+    /// the middle of its slice.
+    /// REQ: CHT-REQ-9 (legend placement)
+    #[test]
+    fn a_distributed_legend_entry_centres_its_cap_band_in_its_slice() {
+        let em = chart_text_line_emu(1600);
+        let slice = (0.27218_f64 * 616.0 * PX as f64) as i64 / 5;
+        let mid = (552.3 * PX as f64) as i64 + slice / 2;
+        let baseline = mid - em * CHART_ROT_LABEL_CAP_MID_PCT / 100 + em;
+        let px = baseline as f64 / PX as f64;
+        assert!(
+            (px - 574.7).abs() < 2.0,
+            "first entry baseline should be PowerPoint's own y 574.7, got {px:.1}"
+        );
+        // Centring the carrier box instead drops it past 5px.
+        let box_centred = (mid - em / 2 + em) as f64 / PX as f64;
+        assert!(
+            (box_centred - 574.7).abs() > 4.0,
+            "the box-centred placement this replaces should be measurably worse"
+        );
+    }
+
+    /// A title that states its own `c:y` starts there. Slide 16's
+    /// middle chart states `4.66e-4` of a 616px frame beginning at y
+    /// 104, and PowerPoint's own first title baseline is y 124.1.
+    /// REQ: CHT-REQ-9 (c:title placement)
+    #[test]
+    fn an_authored_title_y_puts_the_first_baseline_where_powerpoint_does() {
+        let frame_top = (104.0 * PX as f64) as i64;
+        let frame_h = (616.0 * PX as f64) as i64;
+        let baseline = frame_top
+            + round_emu(i128::from(frame_h) * 466, 1_000_000)
+            + chart_text_line_emu(1400) * CHART_TITLE_MANUAL_BASELINE_PCT / 100;
+        let px = baseline as f64 / PX as f64;
+        assert!(
+            (px - 124.1).abs() < 1.0,
+            "authored-y title baseline should be y 124.1, got {px:.1}"
+        );
+        // The automatic placement, which this replaces, is 11px lower.
+        let auto = (frame_top + CHART_PLOT_MARGIN_EMU + chart_text_line_emu(1400) * 86 / 100)
+            as f64
+            / PX as f64;
+        assert!(
+            auto - px > 9.0,
+            "the automatic placement should be the ~11px-low one, got {:.1}px of difference",
+            auto - px
         );
     }
 
