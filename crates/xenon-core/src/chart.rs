@@ -406,6 +406,27 @@ impl ChartTextStyle {
     }
 }
 
+/// One authored paragraph of a chart title's own `c:title/c:tx/c:rich`
+/// — its concatenated `a:r/a:t` text and the size its runs ask for.
+///
+/// Separate from [`ChartTextStyle`] on purpose: that type carries one
+/// *element's* `c:txPr/a:defRPr` style, which a title's rich text does
+/// not go through at all. A `c:rich` title sizes itself per run, inside
+/// `a:p/a:r/a:rPr@sz`, and the two paragraphs of a real title routinely
+/// disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChartTitlePara {
+    /// Every `a:r/a:t` in this `a:p`, concatenated in document order,
+    /// with nothing inserted between runs (the runs of one paragraph are
+    /// one continuous string; `"Average scores around age"` + `" 1"`
+    /// is `"Average scores around age 1"`, not a doubled space).
+    pub text: String,
+    /// The largest `a:r/a:rPr@sz` this paragraph authors, hundredths of
+    /// a point; `None` when no run in it authors one, in which case the
+    /// painter falls back to the chart's own resolved title size.
+    pub sz_centipt: Option<i32>,
+}
+
 /// A chart element's own outline (`c:spPr/a:ln`) -- the colour it is
 /// drawn in, plus its width in EMU.
 ///
@@ -943,6 +964,20 @@ pub struct RawChart {
     /// series list this module's own parse does too but is where every
     /// other "what actually gets painted" decision already lives.
     pub explicit_title: Option<String>,
+    /// `c:title/c:tx/c:rich`'s own authored paragraphs, in order, each
+    /// with the size its own runs ask for — [`RawChart::explicit_title`]
+    /// *before* it was flattened into one space-joined line.
+    ///
+    /// A real multi-paragraph title is not decoration: slide 16 of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` carries
+    /// three of them, each a 14pt heading paragraph over a 12pt
+    /// parenthetical, and PowerPoint's own export breaks between the two
+    /// and paints them at their two different sizes. Flattening lost
+    /// both the break and the size.
+    ///
+    /// Empty whenever `explicit_title` is `None`, and never empty when
+    /// it is `Some` (the two are built from the same walk).
+    pub title_paras: Vec<ChartTitlePara>,
     /// `c:autoTitleDeleted@val` — `true` only for an explicit `"1"`;
     /// absent or any other value is ECMA's own documented default
     /// (`false`, a title is shown). When `true`, no title paints at all,
@@ -1166,7 +1201,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         });
     let has_title_element = direct_child_by_local(tree, chart, b"title").is_some();
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
-    let (explicit_title, auto_title_deleted) = title_of(tree, chart);
+    let (explicit_title, title_paras, auto_title_deleted) = title_of(tree, chart);
     // `c:chartSpace/c:spPr` is a direct sibling of `c:chart` at the
     // document root (this function's own test fixtures below, and every
     // real chart part this crate has seen, both confirm `c:chartSpace` IS
@@ -1212,6 +1247,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         legend,
         radar_filled,
         explicit_title,
+        title_paras,
         auto_title_deleted,
         chart_space_bg,
         plot_area_bg,
@@ -1495,60 +1531,87 @@ fn sp_pr_bg_fill(tree: &RawTree, node: usize) -> Option<ChartBgFill> {
     })
 }
 
-/// `c:chart/c:title/c:tx/c:rich`'s own concatenated `a:p/a:r/a:t` run
-/// text (every paragraph joined by a space; ECMA allows a multi-
-/// paragraph title, this slice flattens it to one line) and `c:chart/
-/// c:autoTitleDeleted@val`. `(None, false)` when `c:title` itself is
-/// absent (no explicit text, title not deleted — the caller's own
-/// single-series auto-title fallback still applies) or has no `c:tx` at
-/// all (the common real-file case — module doc comment item on
-/// [`RawChart::explicit_title`]).
-fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, bool) {
+/// `c:chart/c:title/c:tx/c:rich`'s own authored paragraphs — one
+/// [`ChartTitlePara`] per `a:p` that carries any run text — the same
+/// text flattened to one space-joined string (what
+/// [`RawChart::explicit_title`] has always been), and
+/// `c:chart/c:autoTitleDeleted@val`. `(None, vec![], false)` when
+/// `c:title` itself is absent (no explicit text, title not deleted —
+/// the caller's own single-series auto-title fallback still applies) or
+/// has no `c:tx` at all (the common real-file case — module doc comment
+/// item on [`RawChart::explicit_title`]).
+fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, Vec<ChartTitlePara>, bool) {
     let auto_title_deleted = direct_child_by_local(tree, chart, b"autoTitleDeleted")
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .as_deref()
         == Some("1");
-    let explicit_title = direct_child_by_local(tree, chart, b"title").and_then(|title| {
-        let tx = direct_child_by_local(tree, title, b"tx")?;
-        let rich = direct_child_by_local(tree, tx, b"rich")?;
-        let RawKind::Element { children, .. } = &tree.node(rich).kind else {
-            return None;
-        };
-        let mut parts: Vec<String> = Vec::new();
-        for &p in children {
-            let RawKind::Element {
-                name,
-                children: p_children,
-                ..
-            } = &tree.node(p).kind
-            else {
-                continue;
+    let paras = direct_child_by_local(tree, chart, b"title")
+        .and_then(|title| {
+            let tx = direct_child_by_local(tree, title, b"tx")?;
+            let rich = direct_child_by_local(tree, tx, b"rich")?;
+            let RawKind::Element { children, .. } = &tree.node(rich).kind else {
+                return None;
             };
-            if local_tag(name) != b"p" {
-                continue;
-            }
-            let mut line = String::new();
-            for &r in p_children {
-                let RawKind::Element { name, .. } = &tree.node(r).kind else {
+            let mut parts: Vec<ChartTitlePara> = Vec::new();
+            for &p in children {
+                let RawKind::Element {
+                    name,
+                    children: p_children,
+                    ..
+                } = &tree.node(p).kind
+                else {
                     continue;
                 };
-                if local_tag(name) != b"r" {
+                if local_tag(name) != b"p" {
                     continue;
                 }
-                if let Some(t) = direct_child_by_local(tree, r, b"t")
-                    .and_then(|n| xenon_xml::text::element_text(tree, n).ok())
-                {
-                    line.push_str(&t);
+                let mut line = String::new();
+                let mut sz: Option<i32> = None;
+                for &r in p_children {
+                    let RawKind::Element { name, .. } = &tree.node(r).kind else {
+                        continue;
+                    };
+                    if local_tag(name) != b"r" {
+                        continue;
+                    }
+                    if let Some(t) = direct_child_by_local(tree, r, b"t")
+                        .and_then(|n| xenon_xml::text::element_text(tree, n).ok())
+                    {
+                        line.push_str(&t);
+                    }
+                    // One paragraph paints at one size here, so a
+                    // paragraph whose runs disagree takes the largest of
+                    // them — the line box PowerPoint itself would give
+                    // that paragraph. Every multi-run title paragraph in
+                    // this corpus authors one size across all its runs,
+                    // so the reduction is not currently exercised by a
+                    // real file; it only keeps a mixed one from silently
+                    // picking whichever run happened to come last.
+                    if let Some(v) = direct_child_by_local(tree, r, b"rPr")
+                        .and_then(|n| element_attr_utf8(tree, n, b"sz"))
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        .filter(|v| *v > 0)
+                    {
+                        sz = Some(sz.map_or(v, |cur: i32| cur.max(v)));
+                    }
+                }
+                if !line.is_empty() {
+                    parts.push(ChartTitlePara {
+                        text: line,
+                        sz_centipt: sz,
+                    });
                 }
             }
-            if !line.is_empty() {
-                parts.push(line);
-            }
-        }
-        let joined = parts.join(" ");
-        (!joined.is_empty()).then_some(joined)
-    });
-    (explicit_title, auto_title_deleted)
+            (!parts.is_empty()).then_some(parts)
+        })
+        .unwrap_or_default();
+    let joined = paras
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let explicit_title = (!joined.is_empty()).then_some(joined);
+    (explicit_title, paras, auto_title_deleted)
 }
 
 /// The first recognized chart-type direct child of `c:plotArea` (module
@@ -2528,6 +2591,55 @@ mod tests {
         let chart = parse_chart_space(&tree).expect("parses");
         assert_eq!(chart.explicit_title.as_deref(), Some("Quarterly Sales"));
         assert!(!chart.auto_title_deleted);
+    }
+
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`'s own
+    /// `ppt/charts/chart6.xml` (slide 16, the left-hand chart of three):
+    /// a 14pt heading paragraph over a 12pt parenthetical, which
+    /// PowerPoint's own export paints on separate lines at those two
+    /// separate sizes. The flattened `explicit_title` keeps its old
+    /// space-joined shape beside them.
+    /// REQ: CHT-REQ-9 (c:title/c:tx/c:rich text)
+    #[test]
+    fn parse_chart_space_keeps_a_two_paragraph_title_as_two_sized_paragraphs() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:rPr lang="en-US" sz="1400" dirty="0"/><a:t>Average scores around age</a:t></a:r><a:r><a:rPr lang="en-US" sz="1400" baseline="0" dirty="0"/><a:t> 1</a:t></a:r></a:p><a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:rPr lang="en-US" sz="1200" baseline="0" dirty="0"/><a:t>(relative to those with grad-school parents)</a:t></a:r><a:endParaRPr lang="en-US" sz="1200" dirty="0"/></a:p></c:rich></c:tx><c:layout/></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.title_paras,
+            vec![
+                ChartTitlePara {
+                    text: "Average scores around age 1".to_string(),
+                    sz_centipt: Some(1400),
+                },
+                ChartTitlePara {
+                    text: "(relative to those with grad-school parents)".to_string(),
+                    sz_centipt: Some(1200),
+                },
+            ],
+        );
+        assert_eq!(
+            chart.explicit_title.as_deref(),
+            Some("Average scores around age 1 (relative to those with grad-school parents)"),
+        );
+    }
+
+    /// A title paragraph whose runs author no `sz` at all leaves the
+    /// size unresolved, so the painter's own chart-level title size
+    /// still applies.
+    /// REQ: CHT-REQ-9 (c:title/c:tx/c:rich text)
+    #[test]
+    fn a_title_paragraph_with_no_authored_run_size_leaves_it_none() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>Quarterly </a:t></a:r><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.title_paras,
+            vec![ChartTitlePara {
+                text: "Quarterly Sales".to_string(),
+                sz_centipt: None,
+            }],
+        );
     }
 
     /// REQ: CHT-REQ-9 (c:autoTitleDeleted suppresses the auto title)

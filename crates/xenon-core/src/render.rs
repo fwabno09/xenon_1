@@ -12,7 +12,8 @@ use xenon_layout::affine::{
     shape_local_transform, sincos_60kdeg, Affine2Fx, FX_ONE,
 };
 use xenon_layout::fill::{
-    greedy_fill_lines_hanging, justify_deltas, measure_segmentation, visual_line_token_runs,
+    greedy_fill_lines, greedy_fill_lines_hanging, justify_deltas, measure_segmentation,
+    visual_line_token_runs,
 };
 use xenon_layout::math::round_emu;
 use xenon_layout::scene::{resolve_scene_with_chain, ObjectId, ResolvedScene, ResolvedShape};
@@ -44,8 +45,8 @@ use xenon_layout::color::{
 };
 
 use crate::chart::{
-    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, LegendPos, MarkerSymbol,
-    RawChart, VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, ChartTitlePara,
+    LegendPos, MarkerSymbol, RawChart, VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
 use crate::fonts::{
@@ -5700,6 +5701,88 @@ fn chart_text_width_emu(text: &str, sz_centipt: i32) -> i64 {
         .unwrap_or(0)
 }
 
+/// Baseline-to-baseline distance for one line of chart text, as a
+/// percentage of one em of that line's own size — 125%.
+///
+/// **Measured on two PowerPoint exports of this corpus whose title
+/// sizes differ by 67%.** `poi_aascu.org_workarea_downloadasset.aspx_
+/// id=5864.pptx` slide 16 wraps a 12pt title paragraph onto two lines
+/// whose baselines sit 20.0px apart (one 12pt em is 16px: 125%); slide
+/// 8 of the same deck wraps a 20pt title onto two lines 33.3px apart
+/// (one 20pt em is 26.67px: 125%). Unlike [`chart_text_line_emu`],
+/// which is the carrier-box height one single-line label is given, this
+/// is the *step* between stacked lines and is deliberately a separate
+/// number — stacking at a flat em overlaps descenders into the next
+/// line's capitals.
+const CHART_TEXT_LINE_PITCH_PCT: i64 = 125;
+
+/// The width a chart title wraps against, as a percentage of its own
+/// chart frame's width — 76%.
+///
+/// **Bracketed against four PowerPoint exports whose frames differ by
+/// 2.9x and whose title sizes differ by 67%**, all in
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`. Each
+/// export's own chosen break point is the evidence, and the bracket is
+/// this renderer's own [`chart_text_width_emu`] of the text either side
+/// of it — so the number is calibrated in the units it is applied in,
+/// not in PowerPoint's:
+///
+/// * slide 8, a 928px frame with a 20pt single-paragraph title, breaks
+///   after `grew`. The text up to there shapes to 691.7px here and
+///   including the next word to 719.2px, so its wrap width is in
+///   `[691.7, 719.2)` — `[74.5%, 77.5%)` of the frame.
+/// * slide 16, three charts 320px, 344px and 320px wide, all break
+///   `(relative to those with grad-school parents)` (12pt) after
+///   `grad-school`: 222.5px broken against 280.2px unbroken, so
+///   `[69.5%, 87.6%)` of 320 and `[64.7%, 81.5%)` of 344.
+///
+/// The one range consistent with all four is `[74.5%, 77.5%)`, and 76%
+/// sits in its middle with 1.5 points of clearance either side. It is
+/// deliberately *not* the frame width less [`CHART_PLOT_MARGIN_EMU`] on
+/// each side: that reading is a flat 30px, which the 320px frames
+/// falsify (it would leave their parenthetical unbroken on one 280px
+/// line) while the 928px frame would need 210px of margin.
+const CHART_TITLE_WRAP_PCT: i64 = 76;
+
+/// Greedy line-breaking for one piece of chart text — `text` broken at
+/// UAX #14 opportunities into lines no wider than `max_width_emu`,
+/// measured with [`chart_text_width_emu`] at `sz_centipt`.
+///
+/// This is the shared text pipeline's own machinery
+/// ([`segment_text`] -> [`measure_segmentation`] ->
+/// [`greedy_fill_lines`]), called read-only from the chart slice with a
+/// chart measure closure, exactly the way
+/// [`wrap_single_run_paragraph`] already calls it for ordinary shape
+/// text. Nothing in `xenon_layout` changes to serve this caller, so a
+/// defect here cannot reach ordinary shape text.
+///
+/// Returns owned, `trim_end`-ed line strings — chart text is short and
+/// each line is reshaped once when it is painted anyway, so the extra
+/// allocation is not worth threading byte ranges through the painters
+/// for. An empty or all-whitespace `text` yields an empty `Vec`, and a
+/// single unbreakable token wider than `max_width_emu` comes back as
+/// one overflowing line rather than being broken mid-word (PowerPoint
+/// does not break inside a word here either — it rotates the whole
+/// label instead; see [`cat_labels_need_rotating`]).
+fn chart_wrap_lines(text: &str, sz_centipt: i32, max_width_emu: i64) -> Vec<String> {
+    let segmentation = segment_text(text, None);
+    let tokens = measure_segmentation(text, &segmentation, |s| {
+        chart_text_width_emu(s, sz_centipt)
+    });
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    greedy_fill_lines(&tokens, max_width_emu)
+        .iter()
+        .filter_map(|line| {
+            let start = tokens[line.first].range.start;
+            let end = tokens[line.last].range.end;
+            let s = text[start..end].trim_end();
+            (!s.is_empty()).then(|| s.to_string())
+        })
+        .collect()
+}
+
 /// This slice's own accumulator for one chart frame's synthetic paint
 /// parameters — the exact `table_cell_paint_additions`/`diagram_paint_
 /// additions` "parallel output vectors, one synthetic id per element"
@@ -8777,6 +8860,55 @@ fn chart_paint_additions(
             .as_ref()
             .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
             .unwrap_or(Rgba8::BLACK);
+        // The title as PowerPoint actually stacks it: one entry per
+        // painted line, carrying the size that line paints at.
+        //
+        // Two things were lost before this existed. A `c:rich` title is
+        // a real text body with real paragraphs, and this slice joined
+        // them with a space into one string at one size -- slide 16 of
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // authors three such titles, each a 14pt heading over a 12pt
+        // parenthetical, and all three painted as a single 14.4pt line.
+        // And nothing wrapped: each of those lines ran ~460px wide
+        // across a 320px frame, so the three of them overlapped into
+        // one another across the top of the slide.
+        //
+        // An *auto*-generated title (the single-series-name or
+        // `Chart Title` fallback above) has no authored paragraphs, so
+        // it becomes one paragraph at the chart's own resolved
+        // `title_sz` and wraps on exactly the same rule.
+        let title_lines: Vec<(String, i32)> = title_text
+            .as_ref()
+            .map(|t| {
+                let wrap_emu = ((frame.2 - frame.0) * CHART_TITLE_WRAP_PCT / 100).max(1);
+                let authored = &chart.title_paras;
+                let fallback;
+                let paras: &[ChartTitlePara] = if authored.is_empty() {
+                    fallback = [ChartTitlePara {
+                        text: t.clone(),
+                        sz_centipt: None,
+                    }];
+                    &fallback
+                } else {
+                    authored
+                };
+                paras
+                    .iter()
+                    .flat_map(|para| {
+                        // A paragraph that authors its own size paints
+                        // at it. `title_sz` -- `c:title/c:txPr`, else
+                        // 120% of the labels -- is only the fallback
+                        // for a paragraph that authors none, which is
+                        // every auto-generated title and no real
+                        // `c:rich` one in this corpus.
+                        let sz = para.sz_centipt.unwrap_or(title_sz);
+                        chart_wrap_lines(&para.text, sz, wrap_emu)
+                            .into_iter()
+                            .map(move |line| (line, sz))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let label_gap_emu = chart_text_gap_emu(label_sz);
         let label_line_emu = chart_text_line_emu(label_sz);
         // Whatever text actually sits to the LEFT of the plot:
@@ -8840,8 +8972,25 @@ fn chart_paint_additions(
         // PCT` for the exports each number was measured on. Only for
         // axis charts: pie and radar keep the percentage path they are
         // already well-served by.
-        let title_band = title_text.as_ref().map(|_| {
-            CHART_PLOT_MARGIN_EMU + chart_text_line_emu(title_sz) * CHART_TITLE_BAND_PCT / 100
+        // One frame margin, then every line after the first at its own
+        // pitch, then the same `CHART_TITLE_BAND_PCT` tail the
+        // single-line band has always ended on. **Measured on the one
+        // corpus export that both wraps a title and lets PowerPoint
+        // place its own plot area:** slide 8 of
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // breaks its 20pt title onto two lines and starts its plot 96px
+        // below the frame top; this reads 15 + 33.3 + 47.2 = 95.5px.
+        // A one-line title reduces to exactly the previous expression.
+        let title_band = (!title_lines.is_empty()).then(|| {
+            let stacked: i64 = title_lines
+                .iter()
+                .skip(1)
+                .map(|(_, sz)| chart_text_line_emu(*sz) * CHART_TEXT_LINE_PITCH_PCT / 100)
+                .sum();
+            let last_sz = title_lines.last().map_or(title_sz, |(_, sz)| *sz);
+            CHART_PLOT_MARGIN_EMU
+                + stacked
+                + chart_text_line_emu(last_sz) * CHART_TITLE_BAND_PCT / 100
         });
         let top_reserve = if has_axis {
             Some(title_band.unwrap_or(CHART_PLOT_MARGIN_EMU))
@@ -9120,9 +9269,8 @@ fn chart_paint_additions(
             }
         }
 
-        if let Some(title) = &title_text {
-            let tw = chart_text_width_emu(title, title_sz);
-            let tx = frame.0 + ((frame.2 - frame.0) - tw) / 2;
+        if !title_lines.is_empty() {
+            let cx = (frame.0 + frame.2) / 2;
             // One frame margin down, matching the 15.2/15.3/15.5px
             // measured above the title in the three exports
             // `CHART_PLOT_MARGIN_EMU` cites, less 0.14em: this crate's
@@ -9131,10 +9279,42 @@ fn chart_paint_additions(
             // puts it ~0.75em down, so an unadjusted box lands the
             // title 3.3px low at 18.62pt (`poi_chart-slide-bg`) and
             // 4.0px low at 21.6pt (`poi_line-chart`) -- 0.13em and
-            // 0.14em, the same fraction at both sizes.
-            let ty = frame.1 + CHART_PLOT_MARGIN_EMU
-                - chart_text_line_emu(title_sz) * 14 / 100;
-            ctx.text_styled(tx, ty, title, title_sz, title_color, title_bold);
+            // 0.14em, the same fraction at both sizes. That is the
+            // 0.86em below the frame margin this walks the FIRST
+            // baseline to.
+            //
+            // The stack is walked on BASELINES, not on box tops: the
+            // carrier puts each line's baseline one em of *its own*
+            // size below the box it is handed, so stepping the box top
+            // by the pitch would pull a smaller line up against a
+            // larger one above it (a 12pt line under a 14pt one loses
+            // 3.5px that way). Measured against PowerPoint's own slide
+            // 16 export, whose three title baselines sit 20.8px and
+            // 20.0px apart: this walks them 20.0px and 20.0px apart.
+            //
+            // Every line is centred on the frame, which is where that
+            // export puts all three of slide 16's (measured centres
+            // 159.5/476.5/798.0 against frame centres 160/468/800 --
+            // the two manual-layout titles sit a few px off centre, a
+            // `c:title/c:layout` offset this slice still does not
+            // read).
+            let mut baseline = frame.1
+                + CHART_PLOT_MARGIN_EMU
+                + chart_text_line_emu(title_lines[0].1) * 86 / 100;
+            for (i, (line, sz)) in title_lines.iter().enumerate() {
+                if i > 0 {
+                    baseline += chart_text_line_emu(*sz) * CHART_TEXT_LINE_PITCH_PCT / 100;
+                }
+                let tw = chart_text_width_emu(line, *sz);
+                ctx.text_styled(
+                    cx - tw / 2,
+                    baseline - chart_text_line_emu(*sz),
+                    line,
+                    *sz,
+                    title_color,
+                    title_bold,
+                );
+            }
         }
     }
 
@@ -17776,6 +17956,109 @@ mod chart_text_style_tests {
             CHART_TEXT_SZ_CENTIPT * CHART_TITLE_AUTO_SCALE_PCT / 100,
             1440
         );
+    }
+
+    /// One EMU per device pixel at the 96dpi these exports are measured
+    /// at -- `914_400 / 96`.
+    const PX: i64 = 9_525;
+
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide
+    /// 16, left-hand chart: a 3_048_000 EMU (320px) frame, and
+    /// PowerPoint's own export breaks the 12pt second title paragraph
+    /// after `grad-school`, painting `parents)` on a line of its own.
+    /// REQ: CHT-REQ-9 (chart title layout)
+    #[test]
+    fn a_chart_title_paragraph_wraps_where_powerpoints_own_export_breaks_it() {
+        let frame_w = 320 * PX;
+        let wrap = frame_w * CHART_TITLE_WRAP_PCT / 100;
+        assert_eq!(
+            chart_wrap_lines("(relative to those with grad-school parents)", 1200, wrap),
+            vec![
+                "(relative to those with grad-school".to_string(),
+                "parents)".to_string(),
+            ],
+        );
+        // Its 14pt sibling paragraph fits the same width whole, which is
+        // why that export shows three title lines and not four.
+        assert_eq!(
+            chart_wrap_lines("Average scores around age 1", 1400, wrap),
+            vec!["Average scores around age 1".to_string()],
+        );
+    }
+
+    /// The same string against the FULL frame width stays on one line,
+    /// which is what makes [`CHART_TITLE_WRAP_PCT`] load-bearing rather
+    /// than a rounding detail: 280px of text in a 320px frame.
+    /// REQ: CHT-REQ-9 (chart title layout)
+    #[test]
+    fn the_title_wrap_fraction_is_what_breaks_that_paragraph_not_the_frame() {
+        let frame_w = 320 * PX;
+        assert_eq!(
+            chart_wrap_lines(
+                "(relative to those with grad-school parents)",
+                1200,
+                frame_w
+            )
+            .len(),
+            1,
+            "the paragraph fits the whole frame -- only the 76% box breaks it"
+        );
+    }
+
+    /// Slide 8 of the same deck: a 8_839_200 EMU (928px) frame and a
+    /// 20pt single-paragraph title, which PowerPoint breaks after
+    /// `grew`.
+    /// REQ: CHT-REQ-9 (chart title layout)
+    #[test]
+    fn the_same_wrap_fraction_breaks_a_2_9x_wider_frames_title_where_powerpoint_does() {
+        let wrap = 928 * PX * CHART_TITLE_WRAP_PCT / 100;
+        let title = "Employment of workers with a Bachelor\u{2019}s degree or better grew \
+                     at a 2 percent to 3 percent rate over the past two decades.";
+        assert_eq!(
+            chart_wrap_lines(title, 2000, wrap),
+            vec![
+                "Employment of workers with a Bachelor\u{2019}s degree or better grew".to_string(),
+                "at a 2 percent to 3 percent rate over the past two decades.".to_string(),
+            ],
+        );
+    }
+
+    /// The band a wrapped title takes out of its frame, measured on that
+    /// same slide-8 export: its plot starts 96px below the frame top.
+    /// REQ: CHT-REQ-9 (chart title layout)
+    #[test]
+    fn a_two_line_titles_band_matches_powerpoints_own_plot_top() {
+        let em = chart_text_line_emu(2000);
+        let band = CHART_PLOT_MARGIN_EMU
+            + em * CHART_TEXT_LINE_PITCH_PCT / 100
+            + em * CHART_TITLE_BAND_PCT / 100;
+        let px = band as f64 / PX as f64;
+        assert!(
+            (px - 96.0).abs() < 1.0,
+            "two 20pt title lines should reserve PowerPoint's own 96px, got {px:.1}px"
+        );
+        // One line reduces to exactly the band this slice always had.
+        assert_eq!(
+            CHART_PLOT_MARGIN_EMU + em * CHART_TITLE_BAND_PCT / 100,
+            CHART_PLOT_MARGIN_EMU + chart_text_line_emu(2000) * CHART_TITLE_BAND_PCT / 100
+        );
+    }
+
+
+    /// Chart text stacks at 125% of its own em, not at a flat em: the
+    /// two 12pt title lines of slide 16 sit 20.0px apart and the two
+    /// 20pt lines of slide 8 sit 33.3px apart.
+    /// REQ: CHT-REQ-9 (chart title layout)
+    #[test]
+    fn stacked_chart_text_lines_sit_at_powerpoints_own_pitch() {
+        for (sz, want_px) in [(1200_i32, 20.0_f64), (2000, 33.3)] {
+            let pitch = chart_text_line_emu(sz) * CHART_TEXT_LINE_PITCH_PCT / 100;
+            let px = pitch as f64 / PX as f64;
+            assert!(
+                (px - want_px).abs() < 0.5,
+                "{sz} centipoints should stack at {want_px}px, got {px:.1}px"
+            );
+        }
     }
 }
 
