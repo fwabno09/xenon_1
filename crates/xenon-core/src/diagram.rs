@@ -1770,4 +1770,34 @@ mod tests {
             Some("rId6")
         );
     }
+
+    /// A `dsp:sp` fill's `a:hueOff`/`a:satOff` reach the resolver, in
+    /// document order and in their own units.
+    ///
+    /// PowerPoint's SmartArt colour rules recolour one base scheme slot
+    /// per node with a `hueOff`/`satOff`/`lumOff` triple rather than
+    /// naming a different slot, so a reader that skips two of the three
+    /// paints **every node of a diagram the same colour**. That is
+    /// exactly what `Test_Examples/pptx/poi_customGeo.pptx` slide 47
+    /// showed: four body panels, four different authored triples, one
+    /// resolved colour.
+    ///
+    /// The triple here is that deck's fourth node's, verbatim, and the
+    /// base is written as a literal `a:srgbClr` of the deck's own
+    /// `accent5` so this stays a test of the *reader* with no theme to
+    /// build. It lands on that deck's own `accent6` -- see
+    /// `xenon_layout::color`'s own
+    /// `hue_off_and_sat_off_walk_powerpoints_own_accent_cycle` for why
+    /// that is a unit pin rather than a snapshot.
+    #[test]
+    fn dsp_fill_hue_off_and_sat_off_reach_the_resolver() {
+        let span = br#"<a:solidFill><a:srgbClr val="4BACC6"><a:hueOff val="-9933876"/><a:satOff val="39811"/><a:lumOff val="8628"/><a:alphaOff val="0"/></a:srgbClr></a:solidFill>"#;
+        let got = resolve_diagram_color_span(span, &ClrMap::default(), &ColorScheme::default())
+            .expect("an srgb base needs no theme");
+        assert_eq!(
+            (got.r, got.g, got.b, got.a),
+            (0xF7, 0x96, 0x46, 255),
+            "accent5 offset onto accent6 by the authored triple"
+        );
+    }
 }

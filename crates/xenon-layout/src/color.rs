@@ -409,6 +409,20 @@ pub enum ColorTransformOp {
     SatMod(i64),
     /// `a:hueMod@val` -- multiply HSL hue over gamma RGB (mod 360deg).
     HueMod(i64),
+    /// `a:hueOff@val` -- **add** to HSL hue over gamma RGB, wrapping at
+    /// 360deg.
+    ///
+    /// The one op in this enum whose `val` is **not** a `ST_Percentage`:
+    /// ECMA-376 20.1.2.3.18 types it `ST_Angle`, i.e. 60000ths of a
+    /// degree, so it is converted to this module's milli-degree hue unit
+    /// (`val / 60`) rather than fed through [`pct_to_fx`] like its
+    /// `satOff`/`lumOff` siblings. Getting that wrong is not subtle: the
+    /// values a real SmartArt drawing part carries run to -10.7 million.
+    HueOff(i64),
+    /// `a:satOff@val` -- add to HSL saturation over gamma RGB (clamped),
+    /// the exact `satMod`:`lumMod` :: `satOff`:`lumOff` analogue of
+    /// [`ColorTransformOp::LumOff`], and `ST_Percentage` like it.
+    SatOff(i64),
 }
 
 /// A fully resolved color: 8-bit sRGB + 8-bit alpha (straight, not
@@ -538,6 +552,21 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 let (h, s, l) = rgb_to_hsl(r, g, b);
                 let h2 = round_emu(i128::from(h) * i128::from(v), 100_000).rem_euclid(DEG360_MILLI);
                 (r, g, b) = hsl_to_rgb(h2, s, l);
+            }
+            ColorTransformOp::HueOff(v) => {
+                // `ST_Angle` (60000ths of a degree) -> milli-degrees, the
+                // unit `rgb_to_hsl` reports hue in. `hsl_to_rgb` already
+                // wraps its own argument, but the wrap is done here too so
+                // the running value never leaves the documented
+                // `[0, 360_000)` domain.
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let h2 = (h + round_emu(i128::from(v) * 1_000, 60_000)).rem_euclid(DEG360_MILLI);
+                (r, g, b) = hsl_to_rgb(h2, s, l);
+            }
+            ColorTransformOp::SatOff(v) => {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let s2 = clamp_fx(s + pct_to_fx(v));
+                (r, g, b) = hsl_to_rgb(h, s2, l);
             }
         }
     }
@@ -1137,6 +1166,70 @@ mod tests {
         let c = apply_color_transforms((0, 255, 0), &[ColorTransformOp::HueMod(50_000)]);
         // H=60deg, S=100%, L=50% is the standard "pure yellow" HSL point.
         assert_eq!(hex(c), "FFFF00");
+    }
+
+    /// `hueOff`/`satOff`/`lumOff` reproduce PowerPoint's own accent
+    /// cycle **exactly**, which is what pins all three units at once.
+    ///
+    /// `Test_Examples/pptx/poi_customGeo.pptx`'s `ppt/diagrams/
+    /// drawing10.xml` is PowerPoint's own re-materialisation of a
+    /// four-node SmartArt whose colour rule walks the theme's accent
+    /// ramp. Every node's colour is authored as the SAME base --
+    /// `<a:schemeClr val="accent5">` -- offset by a per-node
+    /// `hueOff`/`satOff`/`lumOff` triple. That deck's theme is stock
+    /// Office: `accent5 = 4BACC6`, `accent6 = F79646`.
+    ///
+    /// The fourth node's triple is `hueOff="-9933876" satOff="39811"
+    /// lumOff="8628"`, and under the ECMA units (`hueOff` is `ST_Angle`,
+    /// 60000ths of a degree; `satOff`/`lumOff` are `ST_Percentage`,
+    /// 1000ths of a percent) it lands on `accent6` to the byte:
+    /// `4BACC6` is H=192.678deg S=45.9% L=53.5%, and
+    /// `-9933876 / 60000 = -165.5646deg`, `+39.811%`, `+8.628%` give
+    /// H=27.11deg S=85.7% L=62.2% = `F79646`. Nothing but the right unit
+    /// on all three ops reaches a theme colour on the nose, so this is a
+    /// three-way unit pin, not a regression snapshot.
+    #[test]
+    fn hue_off_and_sat_off_walk_powerpoints_own_accent_cycle() {
+        let accent5 = (0x4B, 0xAC, 0xC6);
+        let c = apply_color_transforms(
+            accent5,
+            &[
+                ColorTransformOp::HueOff(-9_933_876),
+                ColorTransformOp::SatOff(39_811),
+                ColorTransformOp::LumOff(8_628),
+                ColorTransformOp::AlphaOff(0),
+            ],
+        );
+        assert_eq!(hex(c), "F79646", "accent5 offset onto accent6");
+        assert_eq!(c.a, 255, "a zero alphaOff leaves coverage alone");
+    }
+
+    /// A zero offset is the identity, on both new ops -- which is what
+    /// makes adding them safe for the 175 `val="0"` pairs PowerPoint
+    /// writes into drawing parts it has not actually recoloured.
+    #[test]
+    fn zero_hue_off_and_sat_off_are_the_identity() {
+        for &base in &[(0x4Bu8, 0xACu8, 0xC6u8), (0, 0, 0), (255, 255, 255)] {
+            let c = apply_color_transforms(
+                base,
+                &[ColorTransformOp::HueOff(0), ColorTransformOp::SatOff(0)],
+            );
+            assert_eq!((c.r, c.g, c.b), base, "zero offsets move no channel");
+        }
+    }
+
+    /// `satOff` clamps rather than wrapping (a fully saturated colour
+    /// cannot get more saturated), while `hueOff` wraps -- hue is
+    /// circular, saturation is not.
+    #[test]
+    fn sat_off_clamps_and_hue_off_wraps() {
+        let full = apply_color_transforms((255, 0, 0), &[ColorTransformOp::SatOff(50_000)]);
+        assert_eq!(hex(full), "FF0000", "already at S=100%, clamped there");
+        let wrapped =
+            apply_color_transforms((255, 0, 0), &[ColorTransformOp::HueOff(360 * 60_000)]);
+        assert_eq!(hex(wrapped), "FF0000", "a full turn is the identity");
+        let third = apply_color_transforms((255, 0, 0), &[ColorTransformOp::HueOff(120 * 60_000)]);
+        assert_eq!(hex(third), "00FF00", "+120deg from red is green");
     }
 
     #[test]
