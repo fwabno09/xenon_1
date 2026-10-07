@@ -991,15 +991,21 @@ pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 ///
 /// * `Test_Examples/pptx/poi_alterman_security.pptx` — master authors
 ///   `p:titleStyle/a:lvl1pPr` with **no** `a:lnSpc`. Across the 13 of its
-///   slides whose title wraps to two measurable lines (28/32/36/40/44pt),
-///   PowerPoint's own pitch is **1.2000, 1.2000, 1.2000, 1.2000, 1.2000,
-///   1.2000, 1.2000, 1.2000, 1.2054, 1.1812, 1.1932, 1.2188** em — i.e.
-///   exactly [`default_line_pitch_emu`] with **no** 85% applied. This
-///   engine rendered 1.0125–1.0568 em (that pitch × 0.85). On slide 1,
-///   x 60..900: PowerPoint's two title bands are y 251..299 and
-///   y 315..363 (pitch 64px); this engine's were y 254..302 and
-///   y 309..357 (pitch 55px). 40pt = 53.33px em, so 64px is 1.2000em and
-///   55px is 1.0312em.
+///   slides whose title wraps to two measurable lines (28, 32, 40pt ×9,
+///   44pt), PowerPoint's own pitch is **1.1812, 1.1932, 1.2000 ×9,
+///   1.2054, 1.2188** em — i.e. exactly [`default_line_pitch_emu`] with
+///   **no** 85% applied. This engine rendered 1.0125–1.0568 em (that
+///   pitch × 0.85). On slide 1, x 60..900: PowerPoint's two title bands
+///   are y 251..299 and y 315..363 (pitch 64px); this engine's were
+///   y 254..302 and y 309..357 (pitch 55px). 40pt = 53.33px em, so 64px
+///   is 1.2000em and 55px is 1.0312em.
+///
+///   Its slide 10 and `poi_2411-Performance_Up.pptx` slide 13 are
+///   deliberately excluded from that set and from the two
+///   `compatLnSpc` populations below: both titles are **single-line**
+///   (band-profiled to confirm it), so their apparent 1.3333 and 0.9375
+///   "pitches" are unrelated body ink inside the title's own resolved
+///   box, not a line advance. A sub-1.0 "pitch" cannot be one.
 /// * `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
 ///   slide11 — a **different** deck, same shape of master, 36pt title:
 ///   PowerPoint 1.2083em against this engine's 1.0208em.
@@ -1031,16 +1037,22 @@ pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 /// factor at all.
 ///
 /// **`a:bodyPr@compatLnSpc` is deliberately NOT consulted here**, having
-/// been measured and found inert. The 143 corpus measurement points whose
-/// title placeholder resolves `compatLnSpc="1"` and the 171 that resolve
-/// no `compatLnSpc` at all show the *same* PowerPoint pitch for an
-/// unauthored `a:lnSpc` (median 1.2000em over 21 single-paragraph wrapped
-/// boxes against 1.2083em over 9), and where `compatLnSpc="1"` coexists
-/// with an authored `a:lnSpc` percentage the authored value still wins
+/// been measured and found inert. Of this corpus's 314 title
+/// placeholders, 143 resolve `compatLnSpc="1"` (every one of them from
+/// the master tier) and 171 resolve no `compatLnSpc` at all; the two
+/// populations show the *same* PowerPoint pitch wherever no `a:lnSpc` is
+/// authored — 14 single-paragraph wrapped boxes with the attribute
+/// measure 1.1812–1.2188em (median 1.2000) against 5 without it at
+/// 1.1953–1.2188em (median 1.2083). And where `compatLnSpc="1"` coexists
+/// with an authored `a:lnSpc` percentage, the authored value still wins
 /// (the three `..._cooper_` slides above, 0.90 × 1.2em). So on this
 /// corpus `compatLnSpc="1"` selects the point-size-derived 1.2em pitch
 /// this engine already uses unconditionally — it changes nothing, and
-/// implementing it would be a no-op dressed as a fix.
+/// implementing it would be a no-op dressed as a fix. The one
+/// combination this corpus cannot settle is `compatLnSpc="1"` against an
+/// **exact** `a:lnSpc/a:spcPts`: `poi_customGeo.pptx` slide19's title is
+/// the only place the two coexist, and that title is single-line, so it
+/// yields no pitch to measure.
 fn first_baseline_line_spacing_pct1000(shape: &Shape, master_tx_styles: Option<&RawTree>) -> i64 {
     if let (Some(ph), Some(master)) = (shape.ph.as_ref(), master_tx_styles) {
         let ph_type = ph.ph_type.as_deref();
