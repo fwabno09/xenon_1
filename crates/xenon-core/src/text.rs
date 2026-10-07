@@ -1000,12 +1000,14 @@ pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 ///   y 254..302 and y 309..357 (pitch 55px). 40pt = 53.33px em, so 64px
 ///   is 1.2000em and 55px is 1.0312em.
 ///
-///   Its slide 10 and `poi_2411-Performance_Up.pptx` slide 13 are
-///   deliberately excluded from that set and from the two
-///   `compatLnSpc` populations below: both titles are **single-line**
-///   (band-profiled to confirm it), so their apparent 1.3333 and 0.9375
-///   "pitches" are unrelated body ink inside the title's own resolved
-///   box, not a line advance. A sub-1.0 "pitch" cannot be one.
+///   Three rows are deliberately excluded from that set and from the two
+///   `compatLnSpc` populations below — its own slide 10 (apparent
+///   1.3333em), `poi_2411-Performance_Up.pptx` slide 13 (0.9375em) and
+///   `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+///   slide 21 (1.0057em). All three titles are **single-line**
+///   (band-profiled to confirm it), so what an automated box profile
+///   read as a second line is unrelated ink inside the title's own
+///   resolved box, not a line advance. A sub-1.0 "pitch" cannot be one.
 /// * `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
 ///   slide11 — a **different** deck, same shape of master, 36pt title:
 ///   PowerPoint 1.2083em against this engine's 1.0208em.
@@ -1041,9 +1043,10 @@ pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 /// placeholders, 143 resolve `compatLnSpc="1"` (every one of them from
 /// the master tier) and 171 resolve no `compatLnSpc` at all; the two
 /// populations show the *same* PowerPoint pitch wherever no `a:lnSpc` is
-/// authored — 14 single-paragraph wrapped boxes with the attribute
-/// measure 1.1812–1.2188em (median 1.2000) against 5 without it at
-/// 1.1953–1.2188em (median 1.2083). And where `compatLnSpc="1"` coexists
+/// authored — 14 single-paragraph wrapped boxes with the attribute yield
+/// 14 pitch samples spanning 1.1812–1.2188em (median 1.2000), and 4
+/// boxes without it yield 5 samples spanning 1.1953–1.2188em (median
+/// 1.2083). And where `compatLnSpc="1"` coexists
 /// with an authored `a:lnSpc` percentage, the authored value still wins
 /// (the three `..._cooper_` slides above, 0.90 × 1.2em). So on this
 /// corpus `compatLnSpc="1"` selects the point-size-derived 1.2em pitch
