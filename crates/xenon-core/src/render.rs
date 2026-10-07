@@ -5048,10 +5048,46 @@ const CHART_GRIDLINE_DEFAULT_COLOR: Rgba8 = Rgba8 {
     a: 255,
 };
 
-/// Axis/category/legend label text size (12pt), used only when the file
-/// authors none — [`crate::chart::RawChart::label_style`] supplies the
-/// real one for every chart in this corpus that says anything.
-const CHART_TEXT_SZ_CENTIPT: i32 = 1_200;
+/// Axis/category/legend/data-label text size when the file authors none
+/// anywhere — **10pt**. [`crate::chart::RawChart::label_style`] supplies
+/// the real one for every chart that says anything.
+///
+/// **This is PowerPoint's own default, measured in three exports under
+/// three different theme fonts**, and it was 12pt here, which is not a
+/// size PowerPoint ever defaults to. Every width below is ink measured
+/// in a 96-DPI PowerPoint export against the named face's own advance at
+/// 10pt:
+///
+/// | export | chart text | measured | 10pt | 12pt |
+/// |--------|------------|----------|------|------|
+/// | `poi_aascu.org_workarea_downloadasset.aspx_id=5864` s16 (theme3, `+mn-lt` Calibri) | `Explores objects` | 87px | 86.2px | 103.8px |
+/// | `poi_aascu.org_hbcu_leadershipsummit_cooper_` s6 (theme3, `+mn-lt` Verdana) | `Asian American` | 102px | 102.2px | 122.8px |
+/// | `poi_LIBRE_OFFICE-100610-0` s8 (theme2, `+mn-lt` Arial) | `Vermelho` | 56px | 56.3px | 67.6px |
+///
+/// None of those three elements authors a `c:txPr` of its own, so each
+/// one *is* the default, and the three agree to within a pixel at 10pt
+/// while 12pt overshoots every one of them by 17-21%.
+///
+/// **What the corpus itself writes agrees.** Every `c:txPr` in
+/// `poi_LIBRE_OFFICE-100610-0.pptx` authors `sz="1000"` (ten chart parts,
+/// both axes each), and `chart5.xml` of the aascu deck authors `sz="1000"`
+/// on both of its axes too.
+///
+/// **And the 3-D path had already found it independently.** See
+/// [`CHART_3D_TEXT_SZ_CENTIPT`], measured at 10pt on aascu slide 5's own
+/// Lucida Sans Unicode labels and deliberately left as a separate
+/// constant because the 2-D fallback disagreed. The two now agree
+/// because both are the same measured default; they are kept as two
+/// constants only so a future measurement can separate them again.
+///
+/// **Why the wrong value survived.** Carlito -- this engine's Calibri
+/// substitute, and where every unmapped typeface also lands -- is about
+/// 19% narrower than Verdana and 10% narrower than Arial at the same
+/// size, so painting 12pt Carlito reproduced 10pt Verdana's advances to
+/// within 2% by accident. That made a chart in a Verdana theme look
+/// right for the wrong reason, and every chart in a Calibri theme (where
+/// the substitution is metric-compatible) wrong by a sixth.
+const CHART_TEXT_SZ_CENTIPT: i32 = 1_000;
 
 /// How much larger than the labels an *auto*-styled chart title is —
 /// 120%, applied to the resolved label size when `c:title` itself
@@ -18462,10 +18498,12 @@ mod chart_text_style_tests {
             1862
         );
         // With nothing authored anywhere the fallback label size gives
-        // 14.4pt, within 3% of the flat 14pt this replaced.
+        // 12pt -- the measured 120% ratio above applied to the measured
+        // 10pt default ([`CHART_TEXT_SZ_CENTIPT`]), not a number of its
+        // own. It was 14.4pt only because that default was 12pt.
         assert_eq!(
             CHART_TEXT_SZ_CENTIPT * CHART_TITLE_AUTO_SCALE_PCT / 100,
-            1440
+            1200
         );
     }
 
@@ -18641,16 +18679,16 @@ mod chart_text_style_tests {
         // The three measured slot widths, in EMU.
         let (sl, sm, sr) = (844_815, 704_850, 684_478);
         assert!(
-            !cat_labels_outgrow_their_slot(&left, sl, 1000, CARLITO_REGULAR),
+            !cat_labels_outgrow_their_slot(&left, sl, CHART_TEXT_SZ_CENTIPT, CARLITO_REGULAR),
             "PowerPoint wraps the left chart's labels"
         );
         assert!(
-            cat_labels_outgrow_their_slot(&middle, sm, 1000, CARLITO_REGULAR),
+            cat_labels_outgrow_their_slot(&middle, sm, CHART_TEXT_SZ_CENTIPT, CARLITO_REGULAR),
             "PowerPoint turns the middle chart's labels: `comprehension` alone is wider \
              than the slot"
         );
         assert!(
-            !cat_labels_outgrow_their_slot(&right, sr, 1000, CARLITO_REGULAR),
+            !cat_labels_outgrow_their_slot(&right, sr, CHART_TEXT_SZ_CENTIPT, CARLITO_REGULAR),
             "PowerPoint wraps the right chart's labels although its widest label is 3.2x \
              its slot -- no single word of it is"
         );
@@ -18671,7 +18709,7 @@ mod chart_text_style_tests {
                     "Jabbers expressively".to_string(),
                 ],
                 844_815,
-                1000,
+                CHART_TEXT_SZ_CENTIPT,
                 CARLITO_REGULAR,
             ),
             2,
@@ -18685,7 +18723,7 @@ mod chart_text_style_tests {
                     "Color knowledge".to_string(),
                 ],
                 684_478,
-                1000,
+                CHART_TEXT_SZ_CENTIPT,
                 CARLITO_REGULAR,
             ),
             5,
@@ -18701,11 +18739,16 @@ mod chart_text_style_tests {
     fn a_category_label_wraps_against_its_whole_slot() {
         let slot = 844_815;
         assert_eq!(
-            chart_wrap_lines("Explores objects", 1000, slot, CARLITO_REGULAR),
+            chart_wrap_lines("Explores objects", CHART_TEXT_SZ_CENTIPT, slot, CARLITO_REGULAR),
             vec!["Explores objects".to_string()],
         );
         assert_eq!(
-            chart_wrap_lines("Explores  purposefully", 1000, slot, CARLITO_REGULAR),
+            chart_wrap_lines(
+                "Explores  purposefully",
+                CHART_TEXT_SZ_CENTIPT,
+                slot,
+                CARLITO_REGULAR,
+            ),
             vec!["Explores".to_string(), "purposefully".to_string()],
         );
     }
