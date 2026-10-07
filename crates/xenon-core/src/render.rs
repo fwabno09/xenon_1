@@ -9278,6 +9278,10 @@ fn diagram_shape_glyph_runs(
     // every paragraph still fits on one line the two are identical, so
     // nothing that did not wrap moves by an EMU.
     let mut line_no: u32 = 0;
+    // Each bulleted paragraph's mark, held back until every real
+    // line of the shape has taken its index -- see the emit site
+    // below the loop for why it cannot be pushed in place.
+    let mut deferred_bullets: Vec<(Vec<_>, i64, u32, i32)> = Vec::new();
     for paragraph in &dsp.paragraphs {
         // A run-less paragraph produces no line and consumes no vertical
         // advance -- the same "never visited" posture `build_glyph_runs`
@@ -9448,67 +9452,81 @@ fn diagram_shape_glyph_runs(
         }
 
         // The bullet mark: one extra run on this paragraph's own
-        // baseline, at `lIns` (see `mar_l_emu` above).
+        // baseline, at `lIns` (see `mar_l_emu` above) -- **held back
+        // until the paragraph loop is over**, not pushed here.
         //
-        // It gets a `line_index` one past every entry pushed for this
-        // shape so far, never this paragraph's own. Sharing an index
-        // would chain the mark onto the end of the text run instead of
-        // placing it independently -- the same reason
-        // `build_glyph_runs`'s own bullet pass allocates a fresh index.
-        // One past, rather than an arbitrary large index, is deliberate:
-        // `paint_glyph_run` reconstructs a baseline from `line_index`
-        // against a whole-pixel ppem while this solves it in exact EMU,
-        // so the two disagree by `line_index * (round(ppem) - ppem)` --
-        // 0.33px at this fixture's 65pt with an index of 1, and
-        // proportionally worse for any larger index.
+        // A mark needs a `line_index` no real line of this shape
+        // shares: an index in common chains it onto that line's pen
+        // flow instead of placing it independently. The only free
+        // index while the loop is still running is one past every
+        // entry so far -- and that is exactly the index the NEXT
+        // paragraph's own opening line is about to take. With one
+        // bulleted paragraph per shape (every shape the
+        // layout-definition path produces) the two never met; with
+        // four, which is what a real `dsp:txBody` body panel has,
+        // every paragraph after the first painted its opening line
+        // on top of the previous paragraph's mark.
         if let (Some((_, glyphs)), Some((baseline_emu, line_index))) = (bullet_shaped, first_line)
         {
-            let sz_centipt = lead_sz_centipt;
-            {
-                let bullet_line_index = out
-                    .iter()
-                    .map(|(_, g)| g.line_index)
-                    .max()
-                    .map_or(0, |m| m.saturating_add(1));
-                out.push((
-                    id,
-                    GlyphRunPaint {
-                        line_index: bullet_line_index,
-                        sz_centipt,
-                        color: text_color,
-                        bold: false,
-                        italic: false,
-                        font_bytes: None,
-                        underline: xenon_raster::backend::TextDecoration::None,
-                        strike: xenon_raster::backend::TextDecoration::None,
-                        baseline_shift_pct1000: 0,
-                        line_start_offset_emu: tx_dx.saturating_add(insets.l),
-                        line_top_offset_emu: tx_dy
-                            .saturating_add(baseline_emu)
-                            .saturating_sub(
-                                (i64::from(bullet_line_index) + 1)
-                                    * (i64::from(sz_centipt) * 127),
-                            ),
-                        glyphs,
-                        shadow: None,
-                        highlight: None,
-                        symbol_bullet: None,
-                        warp: None,
-                        text_image: None,
-                        // The mark sits on the text line's OWN painted baseline.
-                        // Its `line_index` is synthetic (one past every real line,
-                        // so the shared-index pen-flow rule can never join it to
-                        // the text), and solving the painter's baseline formula
-                        // backwards for that index costs
-                        // `(index - first) * (round(ppem) - ppem)` -- 0.33px at
-                        // this fixture's 65pt. This override is exactly the
-                        // mechanism `fix/bullet-baseline-ppem-rounding` added for
-                        // it, so the diagram bullet uses it too.
-                        baseline_from_line_index: Some(line_index),
-                    },
-                ));
-            }
+            deferred_bullets.push((glyphs, baseline_emu, line_index, lead_sz_centipt));
         }
+    }
+
+    // The held-back marks, emitted now that every real line has its
+    // index: each takes one past the shape's own highest, recomputed
+    // per mark so a second bullet cannot collide with the first.
+    //
+    // Running the numbering out here rather than inside the loop also
+    // leaves every text line's index exactly where it was, which is
+    // load-bearing: `paint_glyph_run` reconstructs a baseline from
+    // `line_index` against a whole-pixel ppem while this pass solves
+    // it in exact EMU, so the two drift apart by `line_index *
+    // (round(ppem) - ppem)`, and interleaving marks into the line
+    // numbering would have spent one more of those on every line below
+    // a bullet. The marks themselves are immune -- each names its own
+    // reference line (`baseline_from_line_index` below).
+    for (glyphs, baseline_emu, line_index, sz_centipt) in deferred_bullets {
+        let bullet_line_index = out
+            .iter()
+            .map(|(_, g)| g.line_index)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        out.push((
+            id,
+            GlyphRunPaint {
+                line_index: bullet_line_index,
+                sz_centipt,
+                color: text_color,
+                bold: false,
+                italic: false,
+                font_bytes: None,
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: tx_dx.saturating_add(insets.l),
+                line_top_offset_emu: tx_dy
+                    .saturating_add(baseline_emu)
+                    .saturating_sub(
+                        (i64::from(bullet_line_index) + 1) * (i64::from(sz_centipt) * 127),
+                    ),
+                glyphs,
+                shadow: None,
+                highlight: None,
+                symbol_bullet: None,
+                warp: None,
+                text_image: None,
+                // The mark sits on the text line's OWN painted baseline.
+                // Its `line_index` is synthetic (past every real line, so
+                // the shared-index pen-flow rule can never join it to the
+                // text), and solving the painter's baseline formula
+                // backwards for that index costs
+                // `(index - first) * (round(ppem) - ppem)` -- 0.33px at
+                // this fixture's 65pt. This override is exactly the
+                // mechanism `fix/bullet-baseline-ppem-rounding` added for
+                // it, so the diagram bullet uses it too.
+                baseline_from_line_index: Some(line_index),
+            },
+        ));
     }
 
     // **Vertical anchor** (`a:bodyPr@anchor`): one uniform delta over the
@@ -17645,5 +17663,103 @@ mod chart_text_style_tests {
             CHART_TEXT_SZ_CENTIPT * CHART_TITLE_AUTO_SCALE_PCT / 100,
             1440
         );
+    }
+}
+
+/// A diagram shape's bullet marks, as glyph-run entries.
+#[cfg(test)]
+mod diagram_bullet_tests {
+    use super::*;
+
+
+    /// Every glyph-run entry a bulleted diagram shape emits gets its
+    /// own `line_index` -- no mark may land on an index a real text
+    /// line also uses.
+    ///
+    /// `paint_glyph_run` treats a shared `(shape, line_index)` as one
+    /// continuing pen flow, so an index in common does not merely
+    /// misplace the mark: it drags the colliding text line onto the
+    /// mark's baseline. With a single bulleted paragraph per shape --
+    /// everything the layout-definition path produces -- nothing ever
+    /// collided. `Test_Examples/pptx/poi_customGeo.pptx` slide 47's
+    /// body panels are four bulleted paragraphs in ONE shape, and
+    /// there every paragraph after the first stacked its opening line
+    /// on top of the previous paragraph's mark.
+    #[test]
+    fn diagram_bullet_marks_never_share_a_line_index_with_a_text_line() {
+        let para = |text: &str| crate::diagram::DiagramParagraph {
+            align: AlignKind::Left,
+            line_spacing_pct1000: 90_000,
+            runs: vec![crate::diagram::DiagramRun {
+                text: text.to_string(),
+                sz_centipt: Some(1700),
+                color: None,
+                bold: false,
+                italic: false,
+            }],
+            bullet: Some(crate::diagram::DiagramBullet {
+                ch: '\u{2022}',
+                mar_l_emu: 171_450,
+            }),
+        };
+        let dsp = crate::diagram::ResolvedDiagramShape {
+            off_emu: (0, 0),
+            ext_emu: (1_757_139, 4_421_326),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+            kind: xenon_raster::scene::PathKind::Rect,
+            custom_path: None,
+            fill: None,
+            fill_image_bytes: None,
+            fill_image_grayscale: false,
+            gradient: None,
+            line: None,
+            line_width_emu: None,
+            shadow: None,
+            text_color: None,
+            text_box_emu: None,
+            text_insets: crate::text::TextInsets::default(),
+            paragraphs: vec![
+                para("Introduce new standards"),
+                para("Participate in creating model curricula"),
+                para("Conduct crosswalk activities"),
+            ],
+        };
+        let runs = diagram_shape_glyph_runs(ObjectId::from_key("dsp#1"), &dsp);
+        assert!(
+            runs.len() >= 6,
+            "three bulleted paragraphs: wrapped text lines plus three marks, got {}",
+            runs.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for (_, g) in &runs {
+            assert!(
+                seen.insert(g.line_index),
+                "line_index {} is used twice -- the second entry would be \
+                 chained onto the first's pen flow",
+                g.line_index
+            );
+        }
+        // ... and each mark really is a mark, seated on a line that
+        // exists (its own paragraph's first).
+        let marks = runs
+            .iter()
+            .filter(|(_, g)| g.baseline_from_line_index.is_some())
+            .count();
+        assert_eq!(marks, 3, "one mark per bulleted paragraph");
+        let text_lines: std::collections::HashSet<u32> = runs
+            .iter()
+            .filter(|(_, g)| g.baseline_from_line_index.is_none())
+            .map(|(_, g)| g.line_index)
+            .collect();
+        for (_, g) in &runs {
+            if let Some(reference) = g.baseline_from_line_index {
+                assert!(
+                    text_lines.contains(&reference),
+                    "a mark names line {reference}, which no text line owns"
+                );
+            }
+        }
     }
 }

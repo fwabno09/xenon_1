@@ -338,12 +338,14 @@ pub struct DiagramParagraph {
     /// The bullet mark this paragraph carries, and the hanging indent
     /// that makes room for it. `None` for an unbulleted paragraph.
     ///
-    /// **Always `None` for a paragraph read out of a drawing part**: a
-    /// real `dsp:txBody`'s own `a:buChar`/`marL`/`indent` stay unread in
-    /// this slice, deliberately unchanged so that painting bullets on
-    /// the layout-definition path below moves no pixel on any deck that
-    /// ships real geometry. [`crate::diagram_layout`] is the only
-    /// producer.
+    /// Two producers, and they do not overlap. On the **drawing-part**
+    /// path this is `a:pPr/a:buChar@char` plus `a:pPr@marL`, read
+    /// directly ([`read_txbody_paragraphs`]) because PowerPoint writes
+    /// both onto every bulleted `dsp:sp` paragraph it generates. On the
+    /// **layout-definition** path there is no `dsp:txBody` to read, so
+    /// [`crate::diagram_layout`] derives the pair from the layout's own
+    /// `dgm:param type="stBulletLvl"` instead and overwrites whatever
+    /// came back from the shared paragraph reader.
     pub bullet: Option<DiagramBullet>,
 }
 
@@ -1166,13 +1168,41 @@ pub(crate) fn read_txbody_paragraphs(
             .and_then(|ln| direct_child_by_local(tree, ln, b"spcPct"))
             .and_then(|pct| element_attr_i64(tree, pct, b"val"))
             .unwrap_or(default_line_spacing_pct1000);
+        // The paragraph's own bullet mark and hanging indent.
+        //
+        // `a:buChar` is one arm of ECMA's `EG_TextBulletChoice`, so it
+        // cannot co-occur with `a:buNone`/`a:buAutoNum`/`a:buBlip`:
+        // finding it is enough, and NOT finding it leaves the paragraph
+        // unbulleted rather than inheriting a mark from anywhere. The
+        // other three arms are out of scope here and resolve to no
+        // bullet -- absent, never fabricated, same posture as every
+        // other read in this module.
+        //
+        // `@char` is typed `xsd:string` but is a single character in
+        // ECMA's own prose, and real parts lean on that: 23 of this
+        // corpus's 35 bulleted `dsp:txBody` paragraphs author U+2022
+        // TWICE, and PowerPoint's own export of them paints exactly one
+        // mark. Hence `chars().next()`.
+        //
+        // `@marL` is the hanging indent the mark lives in. PowerPoint
+        // writes `indent = -marL` on every one of those 35 paragraphs
+        // (checked, all 35), which is the invariant
+        // [`DiagramBullet::mar_l_emu`] already documents and the paint
+        // side already assumes, so `@indent` itself is not read.
+        let bullet = p_pr.and_then(|ppr| {
+            let ch = direct_child_by_local(tree, ppr, b"buChar")
+                .and_then(|bu| element_attr_utf8(tree, bu, b"char"))
+                .and_then(|s| s.chars().next())?;
+            Some(DiagramBullet {
+                ch,
+                mar_l_emu: element_attr_i64(tree, ppr, b"marL").unwrap_or(0).max(0),
+            })
+        });
         paragraphs.push(DiagramParagraph {
             align,
             line_spacing_pct1000,
             runs,
-            // The drawing part's own `a:buChar`/`marL`/`indent` stay
-            // unread here -- see `DiagramParagraph::bullet`.
-            bullet: None,
+            bullet,
         });
     }
     paragraphs
@@ -1769,6 +1799,67 @@ mod tests {
             element_attr_utf8(&tree, node, b"relId").as_deref(),
             Some("rId6")
         );
+    }
+
+    /// A real `dsp:txBody` bullet is read off the drawing part: the mark
+    /// from `a:pPr/a:buChar@char`, the hanging indent from `a:pPr@marL`.
+    ///
+    /// The body shown here is `Test_Examples/pptx/poi_customGeo.pptx`'s
+    /// `ppt/diagrams/drawing10.xml` second `dsp:sp`, trimmed to the two
+    /// paragraph properties that matter. Note `char="**"` -- the real
+    /// part authors U+2022 **twice**, and PowerPoint's own export paints
+    /// one mark, so the first character is the mark (`@char` is a single
+    /// character in ECMA's own prose even though its type is a string).
+    /// 23 of this corpus's 35 bulleted diagram paragraphs are authored
+    /// that way, so it is the common case, not an anomaly.
+    #[test]
+    fn dsp_txbody_paragraph_reads_its_bu_char_and_mar_l() {
+        let xml = br#"<dsp:txBody xmlns:dsp="urn:dsp" xmlns:a="urn:a"><a:bodyPr lIns="90678" anchor="t"/><a:lstStyle/><a:p><a:pPr marL="171450" lvl="1" indent="-171450" algn="l"><a:buChar char="\u{2022}\u{2022}"/></a:pPr><a:r><a:rPr lang="en-US" sz="1700"/><a:t>Introduce new standards</a:t></a:r></a:p></dsp:txBody>"#;
+        let xml = String::from_utf8(xml.to_vec())
+            .expect("ascii")
+            .replace("\\u{2022}", "\u{2022}");
+        let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+        let tx = find_first_by_local_name(&tree, tree.root_index(), b"txBody").expect("txBody");
+        let paras = read_txbody_paragraphs(
+            &tree,
+            tx,
+            AlignKind::Left,
+            100_000,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(paras.len(), 1);
+        assert_eq!(
+            paras[0].bullet,
+            Some(DiagramBullet {
+                ch: '\u{2022}',
+                mar_l_emu: 171_450,
+            }),
+            "the drawing part's own mark and hanging indent"
+        );
+    }
+
+    /// An unbulleted `dsp:txBody` paragraph stays unbulleted. Every
+    /// diagram header box in this corpus is one (46 of them author an
+    /// explicit `a:buNone`, the rest nothing at all), so a reader that
+    /// fabricated a mark would put one in front of every SmartArt label
+    /// in the corpus.
+    #[test]
+    fn dsp_txbody_paragraph_without_bu_char_has_no_bullet() {
+        let xml = br#"<dsp:txBody xmlns:dsp="urn:dsp" xmlns:a="urn:a"><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr lvl="0" algn="ctr"><a:buNone/></a:pPr><a:r><a:rPr sz="1700" b="1"/><a:t>2010-2011</a:t></a:r></a:p><a:p><a:pPr algn="ctr"/><a:r><a:t>no pPr bullet at all</a:t></a:r></a:p></dsp:txBody>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let tx = find_first_by_local_name(&tree, tree.root_index(), b"txBody").expect("txBody");
+        let paras = read_txbody_paragraphs(
+            &tree,
+            tx,
+            AlignKind::Left,
+            100_000,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].bullet, None, "an explicit a:buNone");
+        assert_eq!(paras[1].bullet, None, "no bullet element at all");
     }
 
     /// A `dsp:sp` fill's `a:hueOff`/`a:satOff` reach the resolver, in
