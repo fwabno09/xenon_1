@@ -743,6 +743,12 @@ pub(crate) fn synthesize_diagram_shapes(
                 anchor: AnchorKind::Center,
                 ..insets
             },
+            // A layout-definition node declares its text direction in
+            // `dgm:alg`'s own parameters, which this path does not read;
+            // no fixture it serves turns its text, so the upright
+            // direction here is the pre-existing behaviour unchanged,
+            // not a default standing in for an unread one.
+            text_vert: crate::table::CellTextDirection::Horz,
             paragraphs,
         });
     }

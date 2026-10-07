@@ -4725,7 +4725,49 @@ fn diagram_paint_additions(
                 kinds.push((id, dsp.kind));
             }
 
-            glyph_runs.extend(diagram_shape_glyph_runs(id, dsp));
+            // A turned text body gets its own text-only shape, exactly
+            // as a `a:tcPr@vert` table cell already does: the shape's
+            // own fill, stroke and geometry stay upright on `id` above,
+            // and only the text turns. The box is the TEXT box
+            // (`dsp:txXfrm`, which a real drawing part insets from the
+            // shape box by the bevel) with its axes swapped and
+            // re-centred, so the turned frame covers exactly the ground
+            // the upright one did. A run's pen-space frame is its
+            // shape's own box, which is why this cannot be expressed as
+            // an offset on the upright shape.
+            //
+            // The shape's own `a:xfrm@rot` composes by addition. That is
+            // exact when the text box and the shape box share a centre,
+            // which is every `vert270` body in this corpus -- all 88 of
+            // them author no `a:xfrm@rot` at all.
+            let text_id = if dsp.text_vert.is_rotated() {
+                let text_id = frame_id.child_key(&format!(":dsp{i}:vert"));
+                let (tb_off, tb_ext) = dsp
+                    .text_box_emu
+                    .unwrap_or((dsp.off_emu, dsp.ext_emu));
+                let (w, h) = tb_ext;
+                let off_x = origin_x.saturating_add(tb_off.0) + (w - h) / 2;
+                let off_y = origin_y.saturating_add(tb_off.1) + (h - w) / 2;
+                let quarter = if dsp.text_vert == crate::table::CellTextDirection::Vert {
+                    QUARTER_TURN_60KDEG
+                } else {
+                    -QUARTER_TURN_60KDEG
+                };
+                let rot = quarter.saturating_add(i32::try_from(dsp.rot_60kdeg).unwrap_or(0));
+                shapes.push(ResolvedShape {
+                    id: text_id,
+                    transform: shape_local_transform(off_x, off_y, h, w, rot, false, false),
+                    local_off: (off_x, off_y),
+                    local_ext: (h, w),
+                    rot_60kdeg: i64::from(rot),
+                    flip_h: false,
+                    flip_v: false,
+                });
+                text_id
+            } else {
+                id
+            };
+            glyph_runs.extend(diagram_shape_glyph_runs(text_id, dsp));
         }
     }
 
@@ -9248,8 +9290,26 @@ fn diagram_shape_glyph_runs(
     dsp: &ResolvedDiagramShape,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
     let (tx_off, tx_ext) = dsp.text_box_emu.unwrap_or((dsp.off_emu, dsp.ext_emu));
-    let tx_dx = tx_off.0.saturating_sub(dsp.off_emu.0);
-    let tx_dy = tx_off.1.saturating_sub(dsp.off_emu.1);
+    // A turned text body (`a:bodyPr@vert`) is painted into a shape of
+    // its own -- the text box with its two axes swapped, spun about
+    // that box's own centre (`diagram_paint_additions`). The runs are
+    // then laid out in THAT frame: the column they wrap against is the
+    // text box's height, and there is no offset from the shape box to
+    // carry, because the frame IS the text box. ECMA defines
+    // `@lIns`/`@tIns`/... against the body's own text frame, which
+    // turns with it, so the four insets apply unswapped.
+    let turned = dsp.text_vert.is_rotated();
+    let tx_ext = if turned { (tx_ext.1, tx_ext.0) } else { tx_ext };
+    let tx_dx = if turned {
+        0
+    } else {
+        tx_off.0.saturating_sub(dsp.off_emu.0)
+    };
+    let tx_dy = if turned {
+        0
+    } else {
+        tx_off.1.saturating_sub(dsp.off_emu.1)
+    };
     let insets = dsp.text_insets;
     let content_w_emu = tx_ext.0 - insets.l - insets.r;
     let text_color = dsp
@@ -17695,9 +17755,9 @@ mod chart_text_style_tests {
     }
 }
 
-/// A diagram shape's bullet marks, as glyph-run entries.
+/// A diagram shape's own text: its bullet marks and its turned bodies.
 #[cfg(test)]
-mod diagram_bullet_tests {
+mod diagram_text_tests {
     use super::*;
 
 
@@ -17751,6 +17811,7 @@ mod diagram_bullet_tests {
             text_color: None,
             text_box_emu: None,
             text_insets: crate::text::TextInsets::default(),
+            text_vert: crate::table::CellTextDirection::Horz,
             paragraphs: vec![
                 para("Introduce new standards"),
                 para("Participate in creating model curricula"),
@@ -17792,5 +17853,75 @@ mod diagram_bullet_tests {
                 );
             }
         }
+    }
+
+    /// A turned text body wraps against the text box's HEIGHT, not its
+    /// width -- the frame the runs are laid out in has its two axes
+    /// swapped.
+    ///
+    /// The shape here is `Test_Examples/pptx/poi_customGeo.pptx`'s
+    /// `ppt/diagrams/drawing3.xml` second `vert270` spine label,
+    /// verbatim: 294757 x 1493679 EMU of text box, 0.32 inch wide and
+    /// 1.63 inches tall. Its label fits on one line along the tall axis
+    /// and cannot fit on any number of lines along the short one, so the
+    /// line count alone separates the two readings.
+    #[test]
+    fn turned_diagram_text_body_wraps_against_the_boxs_long_axis() {
+        let shape = |vert: crate::table::CellTextDirection| {
+            crate::diagram::ResolvedDiagramShape {
+                off_emu: (0, 0),
+                ext_emu: (313_097, 1_512_019),
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+                kind: xenon_raster::scene::PathKind::Rect,
+                custom_path: None,
+                fill: None,
+                fill_image_bytes: None,
+                fill_image_grayscale: false,
+                gradient: None,
+                line: None,
+                line_width_emu: None,
+                shadow: None,
+                text_color: None,
+                text_box_emu: Some(((13_278, 9_170), (294_757, 1_493_679))),
+                text_insets: crate::text::TextInsets {
+                    l: 41_910,
+                    t: 41_910,
+                    r: 41_910,
+                    b: 41_910,
+                    ..crate::text::TextInsets::default()
+                },
+                text_vert: vert,
+                paragraphs: vec![crate::diagram::DiagramParagraph {
+                    align: AlignKind::Center,
+                    line_spacing_pct1000: 90_000,
+                    space_before: None,
+                    space_after: None,
+                    bullet: None,
+                    runs: vec![crate::diagram::DiagramRun {
+                        text: "Standard Statement  1".to_string(),
+                        sz_centipt: Some(1000),
+                        color: None,
+                        bold: false,
+                        italic: false,
+                    }],
+                }],
+            }
+        };
+        let lines = |v| {
+            diagram_shape_glyph_runs(ObjectId::from_key("dsp#1"), &shape(v)).len()
+        };
+        assert_eq!(
+            lines(crate::table::CellTextDirection::Vert270),
+            1,
+            "one line along the 1.63-inch axis"
+        );
+        assert!(
+            lines(crate::table::CellTextDirection::Horz) >= 3,
+            "and the same label shredded across the 0.32-inch axis -- one \
+             line per word, since not one of them fits -- which is what \
+             the upright reading did to all 88 of these"
+        );
     }
 }

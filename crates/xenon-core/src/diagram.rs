@@ -109,6 +109,7 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::image::resolve_embed_bytes;
 use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
+use crate::table::CellTextDirection;
 use crate::text::{
     TextInsets, DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU,
 };
@@ -300,6 +301,20 @@ pub struct ResolvedDiagramShape {
     /// [`TextInsets::line_spacing_pct1000`] is left at 100%: a
     /// `dsp:txBody`'s own `a:pPr/a:lnSpc` is not read in this slice.
     pub text_insets: TextInsets,
+    /// `dsp:txBody/a:bodyPr@vert` -- the quarter turn this shape's own
+    /// text takes inside its box, `Horz` when absent.
+    ///
+    /// 88 `dsp:sp` text bodies in this corpus author `vert="vert270"`
+    /// (against 157 explicit `horz`), and they are the narrow spine
+    /// labels a SmartArt hierarchy turns on their side -- read
+    /// horizontally they overflow their own box and overprint the
+    /// neighbouring one. The turn is applied the way [`crate::table`]'s
+    /// own `a:tcPr@vert` cells already apply it (one extra text-only
+    /// shape, axes swapped and spun about the text box's own centre --
+    /// see [`crate::render::diagram_paint_additions`]), which is why
+    /// this reuses that module's own direction type rather than
+    /// declaring a second one.
+    pub text_vert: CellTextDirection,
     /// `dsp:txBody/a:p*`, each paragraph its own alignment plus its own
     /// `a:r*` runs, document order — same shape as
     /// [`crate::table::RawTableCell::paragraphs`].
@@ -586,6 +601,7 @@ pub fn resolve_slide_diagrams(
                     // carry as `fill_image_bytes` above.
                     text_box_emu: s.text_box_emu,
                     text_insets: s.text_insets,
+                    text_vert: s.text_vert,
                     paragraphs: s.paragraphs,
                     // See the field's own doc comment: a drawing part's
                     // `a:ln@w` stays unread, so this path is unchanged.
@@ -738,6 +754,7 @@ struct RawDspShape {
     font_span: Option<Vec<u8>>,
     text_box_emu: Option<((i64, i64), (i64, i64))>,
     text_insets: TextInsets,
+    text_vert: CellTextDirection,
     paragraphs: Vec<DiagramParagraph>,
 }
 
@@ -956,9 +973,20 @@ fn read_dsp_sp(
             ),
         ))
     });
-    let text_insets = tx_body
-        .and_then(|tx| direct_child_by_local(tree, tx, b"bodyPr"))
-        .map_or_else(TextInsets::default, |bp| read_body_pr_insets(tree, bp));
+    let body_pr = tx_body.and_then(|tx| direct_child_by_local(tree, tx, b"bodyPr"));
+    let text_insets =
+        body_pr.map_or_else(TextInsets::default, |bp| read_body_pr_insets(tree, bp));
+    // `a:bodyPr@vert` -- ECMA's `ST_TextVerticalType`. Only the two
+    // quarter turns are modelled; `wordArtVert`/`eaVert`/`mongolianVert`
+    // and an unrecognised value all stay `Horz`, i.e. exactly the
+    // pre-existing behaviour, never a guessed turn.
+    let text_vert = body_pr
+        .and_then(|bp| element_attr_utf8(tree, bp, b"vert"))
+        .map_or(CellTextDirection::Horz, |v| match v.as_str() {
+            "vert" => CellTextDirection::Vert,
+            "vert270" => CellTextDirection::Vert270,
+            _ => CellTextDirection::Horz,
+        });
 
     Some(RawDspShape {
         off_emu,
@@ -976,6 +1004,7 @@ fn read_dsp_sp(
         font_span,
         text_box_emu,
         text_insets,
+        text_vert,
         paragraphs,
     })
 }
@@ -1884,6 +1913,44 @@ mod tests {
                 mar_l_emu: 171_450,
             }),
             "the drawing part's own mark and hanging indent"
+        );
+    }
+
+    /// `a:bodyPr@vert` is read off a `dsp:txBody`, and only for the two
+    /// quarter turns.
+    ///
+    /// A SmartArt hierarchy turns its narrow spine labels on their side
+    /// with `vert="vert270"` -- 88 `dsp:sp` bodies in this corpus do --
+    /// and painted upright they overrun their own box into the next
+    /// one's.
+    #[test]
+    fn dsp_shapes_read_body_pr_vert() {
+        let body = |vert: &str| {
+            format!(
+                r#"<dsp:drawing xmlns:dsp="urn:dsp" xmlns:a="urn:a"><dsp:spTree><dsp:sp modelId="{{X}}"><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="300" cy="900"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></dsp:spPr><dsp:txBody><a:bodyPr {vert} anchor="ctr"/><a:lstStyle/><a:p><a:r><a:t>A</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#
+            )
+        };
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let read = |vert: &str| {
+            let xml = body(vert);
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            dsp_shapes_in_drawing(
+                &tree,
+                &package,
+                drawing_part_name,
+                &ClrMap::default(),
+                &ColorScheme::default(),
+            )[0]
+                .text_vert
+        };
+        assert_eq!(read(r#"vert="vert270""#), CellTextDirection::Vert270);
+        assert_eq!(read(r#"vert="vert""#), CellTextDirection::Vert);
+        assert_eq!(read(""), CellTextDirection::Horz, "absent");
+        assert_eq!(
+            read(r#"vert="eaVert""#),
+            CellTextDirection::Horz,
+            "an unmodelled ST_TextVerticalType value stays upright rather \
+             than guessing a turn"
         );
     }
 
