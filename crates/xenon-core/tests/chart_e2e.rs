@@ -286,3 +286,54 @@ fn real_pie3d_chart_paints_its_slices_and_shaded_band() {
     assert!(band > 3_000, "orange band, darkest shade: {band} px");
     assert!(grey_plot > 20_000, "plot area fill: {grey_plot} px");
 }
+
+/// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides 6 and 7:
+/// two four-series `c:barChart`s that author no series fill at all (every
+/// `c:ser` has no `c:spPr`) and carry `<c:style val="12"/>`. Style 12 is
+/// column 4 of PowerPoint's own chart-style gallery -- the `accent2`
+/// monochromatic family -- so PowerPoint paints four steps of one accent
+/// instead of cycling `accent1..accent4`. This deck's `theme3` has
+/// `accent3` = `FFFFFF` and `accent4` = `000000`, so the accent cycle
+/// paints series 3 invisible and series 4 black; the measured colours
+/// below are read straight out of PowerPoint's own COM exports of both
+/// slides (identical palette on each, and matched to a series by the
+/// painted area each one covers):
+///
+/// | series | fill      | transform of `accent2` `9F2936` |
+/// |--------|-----------|---------------------------------|
+/// | 0      | `7C1E28`  | `a:shade` 58000                 |
+/// | 1      | `942632`  | `a:shade` 86000                 |
+/// | 2      | `B16F73`  | `a:tint`  86000                 |
+/// | 3      | `CFB0B1`  | `a:tint`  58000                 |
+///
+/// PowerPoint's own slide-6 export covers 23,658 / 28,336 / 49,783 /
+/// 11,792 px with those four, and slide 7's 32,122 / 31,319 / 36,886 /
+/// 5,831.
+/// REQ: CHT-REQ-6 (automatic series colour from `c:style`)
+#[test]
+fn real_chart_style_12_paints_the_accent2_monochrome_ramp() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx")
+    else {
+        return;
+    };
+    // The `p:graphicFrame`s: slide 6 x 272..888 y 144..624, slide 7
+    // x 272..912 y 176..608.
+    for (slide, frame, floor) in [(6u32, (272, 144, 888, 624), 5_000u32), (7, (272, 176, 912, 608), 3_000)] {
+        let (width, _h, pixels) = render_slide_n(&bytes, slide);
+        for (label, rgb) in [
+            ("series 0, shade 58%", (0x7C, 0x1E, 0x28)),
+            ("series 1, shade 86%", (0x94, 0x26, 0x32)),
+            ("series 2, tint 86%", (0xB1, 0x6F, 0x73)),
+            ("series 3, tint 58%", (0xCF, 0xB0, 0xB1)),
+        ] {
+            let n = colour_count(width, &pixels, frame, rgb, 0);
+            assert!(n > floor, "slide {slide} {label}: {n} px of exactly {rgb:02X?}");
+        }
+        // The accent cycle's own `accent4` = `000000` series covered
+        // 14,093 px of slide 6's frame and 6,592 of slide 7's before this
+        // fix; afterwards the only black left is axis/label ink.
+        let black = colour_count(width, &pixels, frame, (0x00, 0x00, 0x00), 0);
+        assert!(black < 6_000, "slide {slide} leftover black series: {black} px");
+    }
+}

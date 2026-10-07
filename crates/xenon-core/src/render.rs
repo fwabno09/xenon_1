@@ -39,7 +39,9 @@ use xenon_raster::scene::{
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
-use xenon_layout::color::{apply_color_transforms, densify_gradient_stops, ResolvedColor};
+use xenon_layout::color::{
+    apply_color_transforms, densify_gradient_stops, ColorTransformOp, ResolvedColor,
+};
 
 use crate::chart::{
     format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, LegendPos, MarkerSymbol,
@@ -5216,6 +5218,116 @@ const CHART_DEFAULT_PALETTE: [Rgba8; 6] = [
 /// fixed built-in palette so the chart still paints deterministically.
 /// Non-solid series fills (`a:gradFill`/`a:blipFill`/`a:pattFill`) fall
 /// through to the cycle by design — a CHT-REQ-2 deferral row.
+/// A chart's own automatic-series-colour context: its
+/// `c:chartSpace/c:style@val` plus how many colours that style's own
+/// ramp has to span.
+///
+/// `count` is a *plotted* count, not a capacity: every series of the
+/// chart including its combo overlays' ([`ChartPalette::series_of`]),
+/// or every point of a pie's one ring ([`ChartPalette::points_of`]).
+/// It is what decides the size of each shade/tint step, so passing the
+/// wrong one moves colours rather than failing loudly -- hence the two
+/// named constructors instead of a bare struct literal at call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChartPalette {
+    /// [`crate::chart::RawChart::style`].
+    style: u32,
+    /// How many colours the style's own ramp spans.
+    count: usize,
+}
+
+impl ChartPalette {
+    /// The palette for a call site that always hands
+    /// [`resolve_chart_color`] an authored colour, where its own
+    /// automatic-colour fallback is unreachable by construction (a
+    /// marker fill, a 3-D wall, a chart-space background). Passing
+    /// this is a statement that `direct` is `Some`, not a choice of
+    /// palette: it names the gallery default style over one colour,
+    /// which is exactly the plain `accent1` this engine resolved at
+    /// those sites before `c:style` was read at all.
+    const AUTHORED_ONLY: Self = Self {
+        style: crate::chart::DEFAULT_CHART_STYLE,
+        count: 1,
+    };
+
+    /// Every plotted series of one chart, the combo overlays'
+    /// included -- the same one combined list the series colour cycle
+    /// itself already runs over (`paint_line`'s own overlay loop
+    /// continues `colour_index` past the primary's series, and the
+    /// legend enumerates the same chain), so the ramp spans exactly
+    /// the set of colours that actually gets painted.
+    fn series_of(chart: &RawChart) -> Self {
+        Self {
+            style: chart.style,
+            count: chart.series.len()
+                + chart
+                    .overlays
+                    .iter()
+                    .map(|o| o.series.len())
+                    .sum::<usize>(),
+        }
+    }
+
+    /// A pie's own `n` points, which cycle colours per *point* rather
+    /// than per series (`c:varyColors`). No pie in this corpus plots
+    /// more than 6 points, so this count has never yet selected a
+    /// non-zero shade/tint step -- it is passed for the same reason
+    /// `series_of` is, not because a fixture pins it.
+    fn points_of(chart: &RawChart, n: usize) -> Self {
+        Self {
+            style: chart.style,
+            count: n,
+        }
+    }
+}
+
+/// The automatic series/point colour `palette` assigns to index
+/// `cycle_index`: the theme accent [`crate::chart::auto_series_colour`]
+/// picks, carried through [`apply_color_transforms`]'s own
+/// `a:shade`/`a:tint` -- the identical code path an authored
+/// `<a:schemeClr val="accent2"><a:shade val="58000"/></a:schemeClr>`
+/// series fill already takes, so a styled chart and a hand-authored one
+/// that names the same transform paint the same bytes.
+///
+/// `None` only when the accent slot itself fails to resolve against
+/// this slide's own colour map and scheme -- a should-never-happen case
+/// for a real deck, which the caller answers with
+/// [`CHART_DEFAULT_PALETTE`].
+fn auto_chart_series_color(
+    cycle_index: usize,
+    palette: ChartPalette,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgba8> {
+    let auto = crate::chart::auto_series_colour(palette.style, cycle_index, palette.count);
+    let base = resolve_scheme_color_name(
+        &format!("accent{}", auto.accent_slot),
+        clr_map,
+        scheme,
+    )?;
+    // A zero step is the overwhelmingly common case (every chart on the
+    // plain accent cycle with no more than six series). It deliberately
+    // builds no transform chain at all, so that path cannot differ from
+    // a plain accent lookup by even a rounding step.
+    let ops: &[ColorTransformOp] = match auto.fade_permille {
+        0 => &[],
+        f if f < 0 => &[ColorTransformOp::Shade(100_000 + f)],
+        f => &[ColorTransformOp::Tint(100_000 - f)],
+    };
+    if ops.is_empty() {
+        return Some(Rgba8 {
+            r: base.r,
+            g: base.g,
+            b: base.b,
+            a: 255,
+        });
+    }
+    Some(resolved_color_to_rgba8(apply_color_transforms(
+        (base.r, base.g, base.b),
+        ops,
+    )))
+}
+
 /// A [`FillRef`] (base colour plus its authored transform chain) ->
 /// a paint colour, through the same theme resolution and the same
 /// [`apply_color_transforms`] every shape fill already goes through.
@@ -5245,6 +5357,7 @@ fn resolve_chart_fill_ref(
 fn resolve_chart_color(
     direct: Option<&FillColorRef>,
     cycle_index: usize,
+    palette: ChartPalette,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Rgba8 {
@@ -5262,14 +5375,8 @@ fn resolve_chart_color(
             };
         }
     }
-    let accent = format!("accent{}", (cycle_index % 6) + 1);
-    if let Some(rgb) = resolve_scheme_color_name(&accent, clr_map, scheme) {
-        return Rgba8 {
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-            a: 255,
-        };
+    if let Some(rgba) = auto_chart_series_color(cycle_index, palette, clr_map, scheme) {
+        return rgba;
     }
     CHART_DEFAULT_PALETTE[cycle_index % CHART_DEFAULT_PALETTE.len()]
 }
@@ -6470,11 +6577,14 @@ fn paint_bar_col(
     let s64 = s as i64;
     let t0 = (0 - axis_min).clamp(0, value_range);
 
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
 
     if !horizontal {
@@ -6663,11 +6773,14 @@ fn paint_bar_stacked(
         return;
     }
     let n64 = n as i64;
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
 
     // Gridlines first, so every bar sits on top of them -- the same
@@ -6846,11 +6959,14 @@ fn paint_line(
     if range <= 0 {
         return;
     }
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
 
     let x_at = |i: usize| -> i64 {
@@ -6970,7 +7086,9 @@ fn paint_combo_overlays(
 
     // The series-colour cycle continues past the primary's own series, so
     // an overlay series with no authored fill does not repeat the
-    // primary's first colour.
+    // primary's first colour. `series_of` spans the same combined list,
+    // so a styled chart's ramp covers the overlay series too.
+    let palette = ChartPalette::series_of(chart);
     let mut colour_index = chart.series.len();
     for overlay in &chart.overlays {
         if !matches!(overlay.kind, ChartKind::Line) {
@@ -6978,7 +7096,8 @@ fn paint_combo_overlays(
             continue;
         }
         for ser in &overlay.series {
-            let color = resolve_chart_color(ser.color.as_ref(), colour_index, clr_map, scheme);
+            let color =
+                resolve_chart_color(ser.color.as_ref(), colour_index, palette, clr_map, scheme);
             colour_index += 1;
             let plotted = |i: usize| -> bool {
                 // An empty presence mask means the file cached no
@@ -7010,11 +7129,11 @@ fn paint_combo_overlays(
             let fill = marker
                 .fill
                 .as_ref()
-                .map_or(color, |f| resolve_chart_color(Some(f), 0, clr_map, scheme));
+                .map_or(color, |f| resolve_chart_color(Some(f), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme));
             let outline = marker
                 .outline
                 .as_ref()
-                .map(|f| resolve_chart_color(Some(f), 0, clr_map, scheme));
+                .map(|f| resolve_chart_color(Some(f), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme));
             for i in 0..n {
                 if !plotted(i) || ser.marker_off_points.contains(&i) {
                     continue;
@@ -7071,11 +7190,14 @@ fn paint_scatter(
         return;
     }
 
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
 
     for (j, ser) in chart.series.iter().enumerate() {
@@ -7128,6 +7250,7 @@ fn paint_pie(
     }
     let box_x0 = px0 + ((px1 - px0) - side) / 2;
     let box_y0 = py0 + ((py1 - py0) - side) / 2;
+    let palette = ChartPalette::points_of(chart, n);
 
     let mut angle: i32 = 0;
     for i in 0..n {
@@ -7137,7 +7260,7 @@ fn paint_pie(
             i128::from(total),
         ))
         .unwrap_or(0);
-        let color = resolve_chart_color(None, i, clr_map, scheme);
+        let color = resolve_chart_color(None, i, palette, clr_map, scheme);
         let pts = pie_wedge_points(angle, sweep);
         ctx.custom_polygon((box_x0, box_y0), (side, side), &pts, Some(color), None);
         angle += sweep;
@@ -7268,11 +7391,14 @@ fn paint_radar(
         );
     }
 
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
     for (j, ser) in chart.series.iter().enumerate() {
         let color = series_colors[j];
@@ -7650,7 +7776,7 @@ fn paint_bar3d(
 
     // Walls and floor fills (only when authored).
     if let Some(c) = &three_d.floor.fill {
-        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        let rgba = resolve_chart_color(Some(c), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme);
         chart_fill_poly(
             ctx,
             &[(x0, y0), (x0 + w, y0), (x0 + w + fdx, y0 - fdy), (x0 + fdx, y0 - fdy)],
@@ -7658,7 +7784,7 @@ fn paint_bar3d(
         );
     }
     if let Some(c) = &three_d.side_wall.fill {
-        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        let rgba = resolve_chart_color(Some(c), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme);
         chart_fill_poly(
             ctx,
             &[(x0, y0), (x0 + fdx, y0 - fdy), (x0 + fdx, y0 - fdy - h), (x0, y0 - h)],
@@ -7666,7 +7792,7 @@ fn paint_bar3d(
         );
     }
     if let Some(c) = &three_d.back_wall.fill {
-        let rgba = resolve_chart_color(Some(c), 0, clr_map, scheme);
+        let rgba = resolve_chart_color(Some(c), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme);
         ctx.fill_rect(x0 + fdx, y0 - fdy - h, x0 + fdx + w, y0 - fdy, rgba);
     }
 
@@ -7725,11 +7851,14 @@ fn paint_bar3d(
         }
     }
 
+    let palette = ChartPalette::series_of(chart);
     let series_colors: Vec<Rgba8> = chart
         .series
         .iter()
         .enumerate()
-        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .map(|(j, ser)| {
+            resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme)
+        })
         .collect();
     let t0 = vpx(0);
     let slot = (if horizontal { h } else { w }) / n64;
@@ -7988,6 +8117,7 @@ fn pie3d_plot_rect(
 fn pie3d_slice_color(
     three_d: &crate::chart::Chart3D,
     i: usize,
+    palette: ChartPalette,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Rgba8 {
@@ -7996,7 +8126,7 @@ fn pie3d_slice_color(
         .iter()
         .find(|(idx, _)| *idx == i)
         .map(|(_, c)| c);
-    resolve_chart_color(direct, i, clr_map, scheme)
+    resolve_chart_color(direct, i, palette, clr_map, scheme)
 }
 
 /// The perspective map from the pie's unit disk to the slide, fitted to a
@@ -8134,6 +8264,7 @@ fn paint_pie3d(
     if n == 0 || total <= 0 {
         return;
     }
+    let palette = ChartPalette::points_of(chart, n);
     let tilt = three_d.rot_x_deg.unwrap_or(CHART_3D_DEFAULT_ROT_X_DEG).clamp(1, 90);
     let rect = (
         plot.0 + PIE3D_INSET_X_EMU,
@@ -8154,7 +8285,7 @@ fn paint_pie3d(
         let a0 = start + round_emu(i128::from(acc) * i128::from(full), i128::from(total));
         acc += v;
         let a1 = start + round_emu(i128::from(acc) * i128::from(full), i128::from(total));
-        slices.push((a0, a1, pie3d_slice_color(three_d, i, clr_map, scheme)));
+        slices.push((a0, a1, pie3d_slice_color(three_d, i, palette, clr_map, scheme)));
     }
     let white = Rgba8 {
         r: 255,
@@ -8443,6 +8574,8 @@ fn chart_paint_additions(
             continue;
         }
 
+        let palette = ChartPalette::series_of(chart);
+        let point_palette = ChartPalette::points_of(chart, chart.categories.len());
         let legend_items: Vec<LegendItem> = match chart.kind {
             ChartKind::Pie => chart
                 .categories
@@ -8451,8 +8584,12 @@ fn chart_paint_additions(
                 .map(|(i, name)| LegendItem {
                     label: name.clone(),
                     color: match &chart.three_d {
-                        Some(t) => pie3d_slice_color(t, i, clr_map, scheme),
-                        None => resolve_chart_color(None, i, clr_map, scheme),
+                        Some(t) => {
+                            pie3d_slice_color(t, i, point_palette, clr_map, scheme)
+                        }
+                        None => {
+                            resolve_chart_color(None, i, point_palette, clr_map, scheme)
+                        }
                     },
                     marker: None,
                 })
@@ -8471,7 +8608,8 @@ fn chart_paint_additions(
                 .chain(chart.overlays.iter().flat_map(|o| o.series.iter()))
                 .enumerate()
                 .map(|(j, ser)| {
-                    let color = resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme);
+                    let color =
+                        resolve_chart_color(ser.color.as_ref(), j, palette, clr_map, scheme);
                     LegendItem {
                         label: ser.name.clone().unwrap_or_else(|| format!("Series {}", j + 1)),
                         color: ser
@@ -8479,7 +8617,7 @@ fn chart_paint_additions(
                             .as_ref()
                             .and_then(|m| m.fill.as_ref())
                             .map_or(color, |f| {
-                                resolve_chart_color(Some(f), j, clr_map, scheme)
+                                resolve_chart_color(Some(f), j, ChartPalette::AUTHORED_ONLY, clr_map, scheme)
                             }),
                         marker: ser
                             .marker
@@ -8489,7 +8627,7 @@ fn chart_paint_additions(
                                 (
                                     m.symbol,
                                     m.outline.as_ref().map(|f| {
-                                        resolve_chart_color(Some(f), j, clr_map, scheme)
+                                        resolve_chart_color(Some(f), j, ChartPalette::AUTHORED_ONLY, clr_map, scheme)
                                     }),
                                 )
                             }),
@@ -8769,7 +8907,8 @@ fn chart_paint_additions(
         if let Some(bg) = &chart.chart_space_bg {
             match bg {
                 ChartBgFill::Solid(color) => {
-                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    let rgba =
+                        resolve_chart_color(Some(color), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme);
                     ctx.fill_rect(frame.0, frame.1, frame.2, frame.3, rgba);
                 }
                 ChartBgFill::Picture { .. } => {
@@ -8791,7 +8930,8 @@ fn chart_paint_additions(
         if let Some(bg) = &chart.plot_area_bg {
             match bg {
                 ChartBgFill::Solid(color) => {
-                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    let rgba =
+                        resolve_chart_color(Some(color), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme);
                     ctx.fill_rect(plot.0, plot.1, plot.2, plot.3, rgba);
                 }
                 ChartBgFill::Picture { .. } => {

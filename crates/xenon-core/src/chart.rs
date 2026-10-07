@@ -160,6 +160,152 @@ pub const VALUE_MICROS_SCALE: i64 = 1_000_000;
 /// authors neither.
 const DEFAULT_BAR_GAP_WIDTH_PCT: i64 = 150;
 
+/// `c:chartSpace/c:style@val`'s own fallback — what a chart with no
+/// `c:style` element at all behaves as.
+///
+/// `2` is not an invented default: it is the gallery column whose
+/// automatic series colour is the plain `accent1..accent6` cycle, i.e.
+/// exactly what this engine painted for every chart before `c:style` was
+/// read at all, so a file with no `c:style` keeps its previous colours
+/// byte for byte. 15 of this corpus' own 33 chart parts omit the element.
+pub(crate) const DEFAULT_CHART_STYLE: u32 = 2;
+
+/// How many theme accents one turn of the accent-cycle family's own
+/// colour pattern covers before PowerPoint starts shading the next turn.
+const ACCENT_SLOTS: usize = 6;
+
+/// `c:style@val`'s own range (`ST_Style`, ECMA-376 21.2.2.196) — one of
+/// the 48 cells of PowerPoint's own 6-row-by-8-column chart style
+/// gallery. A value outside it falls back to [`DEFAULT_CHART_STYLE`].
+const CHART_STYLE_RANGE: std::ops::RangeInclusive<u32> = 1..=48;
+
+/// Which automatic series-colour family a `c:style@val` selects — the
+/// *column* of PowerPoint's own 48-cell chart style gallery, the row
+/// (`c:style` div 8) choosing only effects this engine does not paint.
+///
+/// **Measured, for two of the eight columns.** Column 4 is pinned by
+/// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` (`c:style val="12"`,
+/// four series, no authored `c:spPr` anywhere): PowerPoint's own COM
+/// exports of its slides 6 and 7 paint `7C1E28`/`942632`/`B16F73`/
+/// `CFB0B1`, which is `accent2` (`9F2936`) under `a:shade` 58000 /
+/// `a:shade` 86000 / `a:tint` 86000 / `a:tint` 58000 and is reproduced by
+/// no other slot of that deck's own `theme3` (`accent6`, `902430`, is the
+/// near miss and does not fit any of the four). Column 2 is pinned by
+/// `poi_pie-chart.pptx` (`c:style val="2"`, one series, `c:varyColors
+/// val="1"`, four points, no `c:dPt`): its export paints `4F81BD`/
+/// `C0504D`/`9BBB59`/`8064A2`, i.e. `accent1..accent4` with no transform
+/// at all, and the four single-series style-2 charts in this corpus each
+/// paint plain `accent1`.
+///
+/// Columns 3 and 5..8 are **interpolated**, not measured: no fixture in
+/// this corpus authors a style in them. Column 1 (styles 1, 9, 17, 25,
+/// 33, 41) is a greyscale pattern of `dk1` tints rather than an accent
+/// family at all; with no export to measure it against, it is mapped onto
+/// [`ChartStyleColours::AccentCycle`] here rather than guessed, and that
+/// is a disclosed gap, not a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChartStyleColours {
+    /// Gallery column 2 (styles 2, 10, 18, 26, 34, 42), and the
+    /// stand-in for the unimplemented column 1: the plain
+    /// `accent1..accent6` cycle.
+    AccentCycle,
+    /// Gallery columns 3..8 (styles 3..8, 11..16, 19..24, ...): one
+    /// accent, stepped dark-to-light across the plotted series. Carries
+    /// the 1-based accent slot, `1..=6`.
+    Monochrome(u32),
+}
+
+/// One automatic series colour: which theme accent to start from and how
+/// far to shade or tint it.
+///
+/// `fade_permille` is in percent-1000ths, the same unit `a:shade@val`
+/// and `a:tint@val` carry: negative means `a:shade` of `100000 + fade`,
+/// positive means `a:tint` of `100000 - fade`, and zero means the accent
+/// itself with no transform in the chain at all (so the overwhelmingly
+/// common accent-cycle case stays bit-identical to a plain accent lookup
+/// rather than round-tripping through a no-op transform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoSeriesColour {
+    /// 1-based theme accent slot, `1..=6`.
+    pub(crate) accent_slot: u32,
+    /// Shade (negative) / tint (positive) step, percent-1000ths.
+    pub(crate) fade_permille: i64,
+}
+
+/// [`ChartStyleColours`] for a `c:style@val`, by gallery column.
+///
+/// The gallery is laid out in rows of 8, so the column is
+/// `(style - 1) % 8` 0-based; the row contributes nothing here.
+pub(crate) fn chart_style_colours(style: u32) -> ChartStyleColours {
+    let style = if CHART_STYLE_RANGE.contains(&style) {
+        style
+    } else {
+        DEFAULT_CHART_STYLE
+    };
+    match (style - 1) % 8 {
+        // Column 1 (the `dk1`-tint greyscale pattern) is not
+        // implemented — see [`ChartStyleColours`]' own doc comment.
+        0 | 1 => ChartStyleColours::AccentCycle,
+        col => ChartStyleColours::Monochrome(col - 1),
+    }
+}
+
+/// The automatic colour `c:style@val` assigns to the `index`-th of
+/// `count` plotted series (or, for a pie's `c:varyColors`, the `index`-th
+/// of `count` points).
+///
+/// One turn of the family's own colour pattern covers
+/// [`ACCENT_SLOTS`] series for [`ChartStyleColours::AccentCycle`] and a
+/// single series for [`ChartStyleColours::Monochrome`]; the shade/tint
+/// step is applied per *turn*, not per series, which is why a
+/// four-series accent-cycle chart gets four plain accents and a
+/// four-series monochrome chart gets four steps of one.
+///
+/// The step itself spans an **exclusive** -70%..+70%: with `turns` turns
+/// plotted the `t`-th takes `(t + 1) / (turns + 1) * 140% - 70%`, so
+/// neither endpoint is ever used and an odd turn count puts one turn on
+/// the untransformed accent. Derived from PowerPoint's own exports of
+/// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides 6 and 7,
+/// whose four monochrome series measure as shade 58000 / shade 86000 /
+/// tint 86000 / tint 58000 — i.e. steps of -42%, -14%, +14%, +42%, which
+/// is `(t + 1) / 5 * 140% - 70%` exactly, on both slides independently.
+/// A single measured series count cannot by itself distinguish that
+/// formula from other ramps agreeing at four, and no fixture in this
+/// corpus plots a monochrome style at any other count; the exclusive
+/// -70%..+70% reading is the one the measurement supports and is
+/// disclosed as fitted at `count == 4` only.
+pub(crate) fn auto_series_colour(style: u32, index: usize, count: usize) -> AutoSeriesColour {
+    let colours = chart_style_colours(style);
+    let turn_len = match colours {
+        ChartStyleColours::AccentCycle => ACCENT_SLOTS,
+        ChartStyleColours::Monochrome(_) => 1,
+    };
+    let accent_slot = match colours {
+        ChartStyleColours::AccentCycle => u32::try_from(index % ACCENT_SLOTS).unwrap_or(0) + 1,
+        ChartStyleColours::Monochrome(slot) => slot,
+    };
+    // `count` is a plotted-series count, so it is >= 1 whenever this is
+    // reached at all; `saturating_sub` only guards a caller that passes 0.
+    let turn = index / turn_len;
+    let turns = count.saturating_sub(1) / turn_len;
+    AutoSeriesColour {
+        accent_slot,
+        fade_permille: fade_permille(turn, turns),
+    }
+}
+
+/// `(turn + 1) / (turns + 2) * 140000 - 70000`, rounded half-away-from-
+/// zero, in percent-1000ths — [`auto_series_colour`]'s own step, split
+/// out so it can be read and tested as the arithmetic it is. `turns` is
+/// the *largest* turn index, so `turns + 2` is the exclusive-endpoint
+/// divisor.
+fn fade_permille(turn: usize, turns: usize) -> i64 {
+    let num = i128::from(i64::try_from(turn).unwrap_or(i64::MAX).saturating_add(1)) * 140_000;
+    let den = i128::from(i64::try_from(turns).unwrap_or(i64::MAX).saturating_add(2));
+    let scaled = (num + den / 2) / den;
+    i64::try_from(scaled).unwrap_or(0) - 70_000
+}
+
 /// `c:barChart/c:grouping@val` (`ST_BarGrouping`) — how a bar chart's
 /// several series share one category slot.
 ///
@@ -816,6 +962,19 @@ pub struct RawChart {
     /// The 3-D half of a `c:bar3DChart`/`c:pie3DChart` — see [`Chart3D`].
     /// `None` for every 2-D chart.
     pub three_d: Option<Chart3D>,
+    /// `c:chartSpace/c:style@val` (`ST_Style`, 1..=48) — which cell of
+    /// PowerPoint's own built-in chart style gallery this chart uses.
+    /// [`DEFAULT_CHART_STYLE`] when the element is absent or carries a
+    /// value outside the range.
+    ///
+    /// The only thing read off it is the *automatic* series colour
+    /// family — see [`chart_style_colours`] / [`auto_series_colour`] and
+    /// [`crate::render`]'s own `resolve_chart_color`. The gallery row's
+    /// effects (bevels, shadows, gradient series fills, dark-background
+    /// variants) are not implemented and this field is deliberately not
+    /// consulted for them. A series with an authored `c:spPr` fill is
+    /// unaffected either way.
+    pub style: u32,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -1019,6 +1178,13 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let plot_area_inner = plot_area_inner_layout(tree, plot_area);
     let three_d = is_3d_chart_type(element_local_tag(tree, type_node))
         .then(|| chart_3d_of(tree, chart, plot_area, type_node));
+    // `c:style` is a direct child of `c:chartSpace`, a sibling of
+    // `c:chart` — not of `c:chart` itself.
+    let style = direct_child_by_local(tree, tree.root_index(), b"style")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| CHART_STYLE_RANGE.contains(v))
+        .unwrap_or(DEFAULT_CHART_STYLE);
 
     Some(RawChart {
         kind,
@@ -1050,6 +1216,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         chart_space_bg,
         plot_area_bg,
         three_d,
+        style,
     })
 }
 
@@ -2831,6 +2998,186 @@ mod tests {
             ]
         );
         assert!(t.data_labels.is_some());
+    }
+
+    /// `c:chartSpace/c:style@val` is read off the chart space, and an
+    /// absent element leaves the gallery default -- the value whose
+    /// automatic colour is the plain accent cycle, i.e. this engine's own
+    /// pre-`c:style` behaviour.
+    #[test]
+    fn chart_style_reads_off_the_chart_space_and_defaults_to_the_accent_cycle() {
+        let with_style = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:style val="12"/><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(with_style, &XmlLimits::default()).expect("parses");
+        assert_eq!(parse_chart_space(&tree).expect("chart").style, 12);
+
+        let no_style = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(no_style, &XmlLimits::default()).expect("parses");
+        assert_eq!(
+            parse_chart_space(&tree).expect("chart").style,
+            DEFAULT_CHART_STYLE
+        );
+
+        // Out of `ST_Style`'s own 1..=48, and non-numeric, both fall back.
+        for bad in [
+            br#"<c:style val="0"/>"#.as_slice(),
+            br#"<c:style val="49"/>"#.as_slice(),
+            br#"<c:style val="plain"/>"#.as_slice(),
+            br#"<c:style/>"#.as_slice(),
+        ] {
+            let mut xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#.to_vec();
+            xml.extend_from_slice(bad);
+            xml.extend_from_slice(br#"<c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#);
+            let tree = RawTree::parse(&xml, &XmlLimits::default()).expect("parses");
+            assert_eq!(
+                parse_chart_space(&tree).expect("chart").style,
+                DEFAULT_CHART_STYLE,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// The gallery column each `c:style` lands in: columns 1 and 2 are the
+    /// accent cycle (column 1's own `dk1` greyscale pattern is a disclosed
+    /// gap mapped onto the cycle), columns 3..8 are `accent1..accent6`
+    /// monochromatic, and the pattern repeats every 8 for all six rows.
+    #[test]
+    fn chart_style_columns_map_to_the_accent_cycle_and_the_six_monochrome_families() {
+        for row_base in [1u32, 9, 17, 25, 33, 41] {
+            assert_eq!(
+                chart_style_colours(row_base),
+                ChartStyleColours::AccentCycle,
+                "style {row_base}"
+            );
+            assert_eq!(
+                chart_style_colours(row_base + 1),
+                ChartStyleColours::AccentCycle,
+                "style {}",
+                row_base + 1
+            );
+            for slot in 1..=6u32 {
+                assert_eq!(
+                    chart_style_colours(row_base + 1 + slot),
+                    ChartStyleColours::Monochrome(slot),
+                    "style {}",
+                    row_base + 1 + slot
+                );
+            }
+        }
+        // The two styles this corpus actually authors, spelled out.
+        assert_eq!(chart_style_colours(2), ChartStyleColours::AccentCycle);
+        assert_eq!(chart_style_colours(18), ChartStyleColours::AccentCycle);
+        assert_eq!(chart_style_colours(12), ChartStyleColours::Monochrome(2));
+        // Out of range -> the default's own column.
+        assert_eq!(chart_style_colours(0), ChartStyleColours::AccentCycle);
+        assert_eq!(chart_style_colours(49), ChartStyleColours::AccentCycle);
+    }
+
+    /// Style 2's own accent cycle, at every series count this corpus
+    /// plots (1..=5): plain `accent1..accentN`, no shade and no tint, so
+    /// the five style-2 chart slides keep the colours they already had.
+    #[test]
+    fn the_accent_cycle_family_applies_no_fade_within_one_turn() {
+        for count in 1..=6usize {
+            for index in 0..count {
+                let auto = auto_series_colour(2, index, count);
+                assert_eq!(
+                    auto,
+                    AutoSeriesColour {
+                        accent_slot: u32::try_from(index).expect("small") + 1,
+                        fade_permille: 0,
+                    },
+                    "count {count} index {index}"
+                );
+            }
+        }
+    }
+
+    /// Style 12's own `accent2` ramp at four series -- the measurement
+    /// this whole path was derived from. PowerPoint's own exports of
+    /// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides 6 and 7
+    /// paint `7C1E28`/`942632`/`B16F73`/`CFB0B1` over that deck's
+    /// `accent2` = `9F2936`; the steps below are shade 58000, shade
+    /// 86000, tint 86000, tint 58000, and the final assertion carries
+    /// each one through the real transform to the measured bytes.
+    #[test]
+    fn chart_style_12_ramps_accent2_from_shade_58_to_tint_58_at_four_series() {
+        let steps: Vec<AutoSeriesColour> =
+            (0..4).map(|i| auto_series_colour(12, i, 4)).collect();
+        assert_eq!(
+            steps,
+            vec![
+                AutoSeriesColour {
+                    accent_slot: 2,
+                    fade_permille: -42_000
+                },
+                AutoSeriesColour {
+                    accent_slot: 2,
+                    fade_permille: -14_000
+                },
+                AutoSeriesColour {
+                    accent_slot: 2,
+                    fade_permille: 14_000
+                },
+                AutoSeriesColour {
+                    accent_slot: 2,
+                    fade_permille: 42_000
+                },
+            ]
+        );
+
+        let accent2 = (0x9F, 0x29, 0x36);
+        let measured = [
+            (0x7Cu8, 0x1Eu8, 0x28u8),
+            (0x94, 0x26, 0x32),
+            (0xB1, 0x6F, 0x73),
+            (0xCF, 0xB0, 0xB1),
+        ];
+        for (step, want) in steps.iter().zip(measured) {
+            let op = if step.fade_permille < 0 {
+                xenon_layout::color::ColorTransformOp::Shade(100_000 + step.fade_permille)
+            } else {
+                xenon_layout::color::ColorTransformOp::Tint(100_000 - step.fade_permille)
+            };
+            let got = xenon_layout::color::apply_color_transforms(accent2, &[op]);
+            assert_eq!(
+                (got.r, got.g, got.b),
+                want,
+                "{:?} over accent2",
+                step.fade_permille
+            );
+        }
+    }
+
+    /// The step ramp is exclusive at both ends and symmetric about zero,
+    /// at every count: nothing ever reaches shade 30000 or tint 30000,
+    /// an odd count leaves its middle series on the bare accent, and the
+    /// single-series case -- every monochrome chart in this corpus bar
+    /// the two cooper slides -- is that bare accent too.
+    #[test]
+    fn the_monochrome_ramp_is_exclusive_and_symmetric_at_every_count() {
+        assert_eq!(auto_series_colour(12, 0, 1).fade_permille, 0);
+        for count in 1..=12usize {
+            let fades: Vec<i64> = (0..count)
+                .map(|i| auto_series_colour(12, i, count).fade_permille)
+                .collect();
+            for (i, f) in fades.iter().enumerate() {
+                assert!(
+                    f.abs() < 70_000,
+                    "count {count} index {i} step {f} reached the endpoint"
+                );
+            }
+            for (lo, hi) in fades.iter().zip(fades.iter().rev()) {
+                assert_eq!(*lo, -*hi, "count {count} is not symmetric: {fades:?}");
+            }
+            assert!(
+                fades.windows(2).all(|w| w[0] < w[1]),
+                "count {count} does not run dark to light: {fades:?}"
+            );
+        }
+        // Every series of a monochrome style stays on its one accent.
+        assert!((0..9)
+            .all(|i| auto_series_colour(12, i, 9).accent_slot == 2));
     }
 
     /// A plot type this module does not paint still resolves `None` -- the
