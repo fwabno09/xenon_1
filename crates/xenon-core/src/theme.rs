@@ -7847,7 +7847,6 @@ mod tests {
     /// distinct color, not level 1's -- proof `lvl_ppr_tag_name` picks the
     /// exact requested level, not just "the first level found".
     #[test]
-    #[test]
     fn resolve_def_rpr_color_in_reads_a_paragraphs_own_ppr_def_rpr() {
         let (scheme, map) = scheme_and_map();
         // The exact `a:pPr/a:defRPr` span `Test_Examples/pptx/
