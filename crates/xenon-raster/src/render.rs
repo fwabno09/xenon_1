@@ -4602,12 +4602,16 @@ fn paint_glyph_run(
     // below do: the box marks THESE glyphs, so it has to follow them off
     // the line's shared baseline.
     if let Some(highlight) = run.highlight {
-        #[allow(clippy::cast_precision_loss)]
-        let advance_px: f32 = run
+        // Summed in EMU and converted ONCE, for the same reason the pen
+        // itself is (`pen_advance_emu` below): converting each advance
+        // to whole device px first and adding the results accumulates
+        // one rounding error per glyph, so a long run's box would end
+        // several px past its own last glyph.
+        let advance_emu: i64 = run
             .glyphs
             .iter()
-            .map(|g| emu_to_px_scaled(g.x_advance, scale_fx) as f32)
-            .sum();
+            .fold(0i64, |acc, g| acc.saturating_add(g.x_advance));
+        let advance_px: f32 = advance_subpx_to_px(advance_emu, scale_fx);
         if let Some((ascent, descent)) = crate::glyph::vertical_metrics(resolved_font_bytes, ppem) {
             paint_run_highlight(
                 backend,
@@ -4662,6 +4666,7 @@ fn paint_glyph_run(
             .map(|(ascent, descent)| (band, glyph_baseline_y - ascent, ascent + descent))
     });
     let mut pen_x = run_start_x;
+    let mut pen_advance_emu: i64 = 0;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
         let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
@@ -4738,9 +4743,12 @@ fn paint_glyph_run(
                 }
             }
         }
-        #[allow(clippy::cast_precision_loss)]
-        let x_advance_px = emu_to_px_scaled(glyph.x_advance, scale_fx) as f32;
-        pen_x += x_advance_px;
+        // The pen walks in **exact EMU** and is converted to device px
+        // once per glyph from that running exact total -- never by
+        // adding up already-rounded per-glyph px advances. See
+        // [`advance_subpx_to_px`] for the measurement.
+        pen_advance_emu = pen_advance_emu.saturating_add(glyph.x_advance);
+        pen_x = run_start_x + advance_subpx_to_px(pen_advance_emu, scale_fx);
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
         if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
@@ -4769,6 +4777,48 @@ fn paint_glyph_run(
         }
     }
     (pen_x, baseline_y)
+}
+
+/// One glyph-pen position in device px, taken from its **exact EMU**
+/// distance from the run's own start: `emu_to_subpx_scaled(emu) / 256`.
+///
+/// **Why the pen may not be walked in whole device pixels.** A glyph
+/// advance reaches this layer in EMU (`xenon_layout::shape::
+/// advance_to_emu`), and [`emu_to_px_scaled`] rounds it to a whole
+/// pixel. Rounding each advance and then *summing the rounded values*
+/// biases the pen by the mean rounding error once per glyph, and that
+/// bias accumulates along the line -- the horizontal twin of the
+/// accumulating baseline drift [`paint_glyph_run`]'s own `ppem_step`
+/// was introduced to remove (that value's own doc comment has the
+/// vertical measurement).
+///
+/// Measured on `Test_Examples/pptx/poi_alterman_security.pptx` slide 1
+/// (960x720) against that slide's real PowerPoint COM export. The 40pt
+/// bold `ctrTitle` wraps to two lines; their advances total 7,706,320
+/// and 6,576,220 EMU = 809.06 and 690.42 device px exactly, while the
+/// per-glyph-rounded sums are **817** and **696** -- 7.94px and 5.58px
+/// long over 30 and 24 glyphs. The export's own glyph-core ink spans
+/// 790 and 683px where this engine painted 798 and 689, and **all of
+/// the excess is on the right edge**: the left edge matches the export
+/// to the pixel, because the centring that places the line start is
+/// solved in exact EMU upstream (`xenon_core::render::
+/// apply_paragraph_alignment`) and only the pen drifted. The 24pt
+/// italic subtitle of the same slide drifts +1.8 to +3.0px over its
+/// 21-44 glyph lines, i.e. the same ~0.26px per glyph.
+///
+/// The 1/256-px quantum is [`emu_to_subpx_scaled`]'s, and that
+/// function's own doc comment carries the determinism argument (one
+/// rounding decision, made in exact i128 at the single rounding site,
+/// with a power-of-two divisor that is exact in binary32). Taking the
+/// quantum from the running exact total rather than from each advance
+/// separately bounds the error at 1/512 px **per position** instead of
+/// letting it grow with the glyph count.
+fn advance_subpx_to_px(advance_emu: i64, scale_fx: i64) -> f32 {
+    #[allow(clippy::cast_precision_loss)] // 256 is exact in f32
+    let unit = SUBPX_UNITS_PER_PX as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let subpx = emu_to_subpx_scaled(advance_emu, scale_fx) as f32;
+    subpx / unit
 }
 
 /// Minimum decoration stroke thickness, device px — guards against a
@@ -7652,6 +7702,119 @@ mod tests {
              corner even immediately after two runs continued a prior line's \
              own pen far to the right: got {combined_left}, expected \
              {line2_left_alone}"
+        );
+    }
+
+    /// A run's pen walks its glyphs' **exact** EMU advances; it is never
+    /// the sum of per-glyph whole-pixel roundings ([`advance_subpx_to_px`],
+    /// whose own doc comment carries the `poi_alterman_security.pptx`
+    /// slide-1 measurement this test is the unit-level proof of).
+    ///
+    /// Exaggerated on purpose so the two possible outcomes cannot be
+    /// confused: twenty AHEM glyphs at 11pt. An AHEM glyph's advance is
+    /// its whole em, so each advance is `1100 * 127 = 139_700` EMU =
+    /// 14.6667 device px, which [`emu_to_px_scaled`] rounds UP to 15.
+    /// Twenty exact advances reach 293.33px; twenty rounded ones reach
+    /// 300px -- 6.67px too far right, in the same direction as the real
+    /// file's own drift.
+    #[test]
+    fn a_runs_pen_sums_exact_emu_advances_not_per_glyph_rounded_pixels() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 3_429_000, // 360px -- room for either outcome
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (3_429_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 1100i32; // 11pt: one em is 14.6667 device px
+        let advance_emu =
+            xenon_layout::shape::advance_to_emu(i64::from(upem), i64::from(sz_centipt), upem);
+        assert_eq!(
+            advance_emu, 139_700,
+            "an AHEM em at 11pt is 1100 * 127 EMU -- the premise of the \
+             arithmetic in this test's own doc comment"
+        );
+        let run_of = |n: usize| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs: (0..n)
+                .map(|_| xenon_layout::shape::ShapedGlyphEmu {
+                    glyph_id: 0,
+                    x_advance: advance_emu,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                })
+                .collect(),
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: None,
+            text_image: None,
+        };
+        let rightmost_ink_column = |n: usize| -> u32 {
+            let png = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_of(n))],
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png.as_slice()));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            let (width, height) = (info.width, info.height);
+            (0..width)
+                .rev()
+                .find(|&x| {
+                    (0..height).any(|y| {
+                        let i = ((y * width + x) * 4) as usize;
+                        buf[i] < 200
+                    })
+                })
+                .expect("an AHEM box must paint something")
+        };
+        // Measured as a DIFFERENCE between the same glyph's own right
+        // edge painted once and painted last of twenty, so the assertion
+        // is about the pen alone and carries no assumption about where
+        // inside its own advance an AHEM box draws.
+        let drift = f64::from(rightmost_ink_column(20)) - f64::from(rightmost_ink_column(1));
+        #[allow(clippy::cast_precision_loss)]
+        let exact = (advance_emu * 19) as f64 / EMU_PER_PX_AT_SCALE_1 as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let per_glyph_rounded = (emu_to_px_scaled(advance_emu, SCALE_FX_ONE) * 19) as f64;
+        assert!(
+            drift < per_glyph_rounded - 3.0,
+            "the pen must not accumulate one whole-pixel rounding per \
+             glyph: nineteen advances moved the ink {drift} px, the \
+             per-glyph-rounded prediction being {per_glyph_rounded} and \
+             the exact one {exact:.2}"
+        );
+        assert!(
+            (drift - exact).abs() <= 1.0,
+            "the pen must land where the exact EMU total puts it: \
+             nineteen advances moved the ink {drift} px against exact \
+             {exact:.2} (per-glyph-rounded would be {per_glyph_rounded})"
         );
     }
 
