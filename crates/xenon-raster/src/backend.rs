@@ -2762,13 +2762,121 @@ impl TextWarpBand {
     }
 }
 
+/// One glyph outline's own true vertical ink extent, `(top, bottom)`, in
+/// whatever frame its points are already expressed in — or `None` for an
+/// outline that paints nothing at all (a space, or a codepoint the face
+/// carries no contours for).
+///
+/// **Exact, not the control polygon's bounds.** A `QuadTo`/`CurveTo`
+/// control point sits *outside* the curve it steers: for a quadratic
+/// whose endpoints share a `y`, the apex is only halfway to the control,
+/// so reading control points as extremes overstates a round letter's
+/// bowl by half its own sagitta — several device px on a glyph painted
+/// 300px tall, which is exactly the size WordArt paints at. Each
+/// segment's stationary points are therefore solved for directly (one
+/// for a quadratic, up to two for a cubic) and evaluated on the curve.
+///
+/// Exists for [`warp_glyph_path`]'s own caller, which needs the **ink**
+/// box of a warped line and not that line's font-metrics box. Measured
+/// against PowerPoint's own export of `Test_Examples/pptx/
+/// lo_oox_tdf139618_WordArtBitmapFill.pptx`: scanned column by column,
+/// the two lines' ink reaches all four of their bands' own edges to
+/// within 0.6px (band 0's ink top against the rect top, -0.6; its bottom
+/// against the dividing curve, +0.4; band 1's ink top against that same
+/// curve, -0.4; its bottom against the rect bottom, -0.1). A face's
+/// `hhea` ascent sits well above its own tallest ink, so mapping the
+/// metrics box instead leaves part of every band unpainted — measured on
+/// this engine's own render of that fixture, band 0's ink started 27.4px
+/// below its band top and band 1's 50.5px below its own, a quarter to a
+/// third of each band's height.
+#[must_use]
+pub(crate) fn glyph_path_vertical_ink(path: &GlyphPath) -> Option<(f32, f32)> {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    // The segment start `y`. A `QuadTo`/`CurveTo` does not carry its own
+    // first point — it continues from wherever the pen already is — so
+    // the stationary-point solve needs this tracked rather than read off
+    // the command.
+    let mut from_y = 0.0_f32;
+    let mut any = false;
+    for cmd in &path.commands {
+        match *cmd {
+            GlyphPathCommand::MoveTo(_, y) | GlyphPathCommand::LineTo(_, y) => {
+                lo = lo.min(y);
+                hi = hi.max(y);
+                from_y = y;
+                any = true;
+            }
+            GlyphPathCommand::QuadTo(_, cy, _, y) => {
+                lo = lo.min(y);
+                hi = hi.max(y);
+                // y(t) = (1-t)^2 p0 + 2t(1-t) c + t^2 p1, so y'(t) = 0 at
+                // t = (p0 - c) / (p0 - 2c + p1). A zero denominator is a
+                // segment with no stationary point (y is linear in t),
+                // whose extremes are already its two endpoints.
+                let denom = from_y - 2.0 * cy + y;
+                if denom.abs() > 0.0 {
+                    let t = (from_y - cy) / denom;
+                    if t > 0.0 && t < 1.0 {
+                        let u = 1.0 - t;
+                        let at = u * u * from_y + 2.0 * t * u * cy + t * t * y;
+                        lo = lo.min(at);
+                        hi = hi.max(at);
+                    }
+                }
+                from_y = y;
+                any = true;
+            }
+            GlyphPathCommand::CurveTo(_, cy0, _, cy1, _, y) => {
+                lo = lo.min(y);
+                hi = hi.max(y);
+                // y'(t)/3 = a t^2 + b t + c for a cubic's own four `y`s.
+                let a = y - 3.0 * cy1 + 3.0 * cy0 - from_y;
+                let b = 2.0 * (cy1 - 2.0 * cy0 + from_y);
+                let c = cy0 - from_y;
+                let mut roots = [f32::NAN, f32::NAN];
+                if a.abs() > 0.0 {
+                    let disc = b * b - 4.0 * a * c;
+                    if disc >= 0.0 {
+                        let s = disc.sqrt();
+                        roots[0] = (-b + s) / (2.0 * a);
+                        roots[1] = (-b - s) / (2.0 * a);
+                    }
+                } else if b.abs() > 0.0 {
+                    roots[0] = -c / b;
+                }
+                for t in roots {
+                    // A NaN root (no real stationary point) fails both
+                    // comparisons, which is the intended skip.
+                    if t > 0.0 && t < 1.0 {
+                        let u = 1.0 - t;
+                        let at = u * u * u * from_y
+                            + 3.0 * t * u * u * cy0
+                            + 3.0 * t * t * u * cy1
+                            + t * t * t * y;
+                        lo = lo.min(at);
+                        hi = hi.max(at);
+                    }
+                }
+                from_y = y;
+                any = true;
+            }
+            GlyphPathCommand::Close => {}
+        }
+    }
+    (any && lo <= hi).then_some((lo, hi))
+}
+
 /// Map one glyph outline's own local-pen-space points through a
 /// [`TextWarpBand`], **before** [`transform_glyph_path_into_quad`] takes
 /// it into device space.
 ///
 /// `box_top`/`box_height` are the run's own line box in that same local
-/// frame (baseline minus ascent, and ascent plus descent — [`crate::
-/// glyph::vertical_metrics`]). A point's height within that box is what
+/// frame — its **ink** box, the extent
+/// [`glyph_path_vertical_ink`] measures across every glyph of the line
+/// (that function's own doc comment has the ground truth and the 27-50px
+/// error a font-metrics box costs instead). A point's height within that
+/// box is what
 /// carries over: a glyph point `f` of the way down the line box lands `f`
 /// of the way down the band, so the whole line stretches or squeezes into
 /// whatever vertical room the envelope leaves it at that `x`.

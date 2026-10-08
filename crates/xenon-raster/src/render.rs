@@ -4656,14 +4656,52 @@ fn paint_glyph_run(
         ((trx - tlx).hypot(try_ - tly), (blx - tlx).hypot(bly - tly))
     };
     // The run's own line box, which is what the warp stretches into its
-    // band: baseline minus ascent down to baseline plus descent, the same
-    // band `run.highlight` already paints behind the glyphs. A face whose
-    // metrics cannot be read leaves `warp` inert rather than guessing a
-    // box -- an inert warp paints the ordinary straight baseline, which is
-    // exactly what this function did before warps existed.
+    // band: the **ink** extent of its own glyphs, measured by outlining
+    // them once up front rather than read off the face's metrics.
+    // PowerPoint fits the ink to the band -- scanned column by column, its
+    // own export of `lo_oox_tdf139618_WordArtBitmapFill.pptx` puts both
+    // lines' ink on all four of their bands' edges to within 0.6px, while
+    // a metrics box leaves 27.4px of band 0 and 50.5px of band 1
+    // unpainted at the top and 7.6/22.1px at the bottom (`crate::backend::
+    // glyph_path_vertical_ink`'s own doc comment has the full measurement).
+    //
+    // Only `y` is read, so the probe does not walk the pen: a glyph
+    // outline's own vertical extent does not depend on where along the
+    // line it sits (faux italic skews `x` by `y`, never the reverse), and
+    // the band map needs nothing else from this pass.
+    //
+    // A run with no ink at all -- a line of spaces, or glyph ids the face
+    // carries no contours for -- leaves `warp` inert rather than dividing
+    // by a zero-height box. An inert warp paints the ordinary straight
+    // baseline, which is exactly what this function did before warps
+    // existed, and for a run that paints no ink it is also invisible.
     let warp = run.warp.and_then(|band| {
-        crate::glyph::vertical_metrics(resolved_font_bytes, ppem)
-            .map(|(ascent, descent)| (band, glyph_baseline_y - ascent, ascent + descent))
+        let mut ink: Option<(f32, f32)> = None;
+        for glyph in &run.glyphs {
+            let Ok(glyph_id) = u16::try_from(glyph.glyph_id) else {
+                continue;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let origin_y = glyph_baseline_y - emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
+            let Some(path) = crate::glyph::glyph_path_at(
+                resolved_font_bytes,
+                glyph_id,
+                ppem,
+                0.0,
+                origin_y,
+                apply_faux_italic,
+            ) else {
+                continue;
+            };
+            if let Some((top, bottom)) = crate::backend::glyph_path_vertical_ink(&path) {
+                ink = Some(match ink {
+                    Some((t, b)) => (t.min(top), b.max(bottom)),
+                    None => (top, bottom),
+                });
+            }
+        }
+        ink.filter(|&(top, bottom)| bottom > top)
+            .map(|(top, bottom)| (band, top, bottom - top))
     });
     let mut pen_x = run_start_x;
     let mut pen_advance_emu: i64 = 0;
