@@ -10582,4 +10582,104 @@ mod tests {
     fn word_art_band_count_pairs_the_presets_paths() {
         assert_eq!(word_art_band_count(TextWarpPreset::DeflateInflate), 2);
     }
+
+    /// One `ResolvedTextRun` pointing at paragraph 0 / run 0 of a shape,
+    /// carrying **no** shaped glyphs of its own -- which is what lets the
+    /// tests below tell a re-shape apart from a fallback to the stored
+    /// total.
+    fn resolved_run_at(text: &str, sz_centipt: i32) -> ResolvedTextRun {
+        ResolvedTextRun {
+            shape_id: ObjectId::from_key("a#1"),
+            paragraph_index: 0,
+            run_index: 0,
+            text: text.to_string(),
+            is_line_break: false,
+            sz_centipt,
+            color: ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            glyphs_emu: vec![],
+            shadow: None,
+            highlight: None,
+        }
+    }
+
+    fn word_art_shape(typeface: &str, text: &str) -> Shape {
+        let ShapeNode::Shape(shape) = shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                text,
+                Some(r_pr_with_latin(typeface)),
+            )])])),
+        ) else {
+            panic!("shape_with_body builds a ShapeNode::Shape");
+        };
+        shape
+    }
+
+    /// `a:latin typeface="Arial Black"` with no `a:rPr@b` of its own is
+    /// *painted* in the bundled family's BOLD -- a heavy weight named in
+    /// the family name is a weight, not decoration -- so the WordArt fit
+    /// has to measure it there too. Carlito Bold is 3.18% wider than
+    /// Carlito Regular across `lo_oox_tdf139618_WordArtBitmapFill`'s own
+    /// "Birthday" (7268 font units against 7044), and fitting on the
+    /// regular is what used to push that fixture's painted line past its
+    /// own shape box.
+    #[test]
+    fn word_art_run_face_takes_the_bold_cut_a_heavy_family_name_implies() {
+        let shape = word_art_shape("Arial Black", "Birthday");
+        let face = word_art_run_face(&shape, &resolved_run_at("Birthday", 1_400));
+        // Compared by value, not by pointer: `resolve_face` is a `const
+        // fn`, so the `include_bytes!` blob it hands back is free to be a
+        // separately-materialized copy of the same bytes.
+        assert!(
+            face.is_some_and(|f| f == crate::fonts::CARLITO_BOLD),
+            "Arial Black must measure against the bold cut it paints with"
+        );
+        assert!(
+            face.is_some_and(|f| f != CARLITO_REGULAR),
+            "and specifically not the regular this module shaped it with"
+        );
+    }
+
+    /// And the advance actually comes from re-shaping against that face:
+    /// the run here carries no `glyphs_emu` at all, so a fallback to the
+    /// stored total would be visible as a zero.
+    #[test]
+    fn word_art_run_advance_emu_reshapes_rather_than_summing_the_stored_glyphs() {
+        let shape = word_art_shape("Arial Black", "Birthday");
+        let run = resolved_run_at("Birthday", 1_400);
+        assert_eq!(
+            run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
+            0,
+            "premise: this run has no stored advance to fall back to"
+        );
+        assert!(word_art_run_advance_emu(&shape, &run) > 0);
+    }
+
+    /// A run with no direct `a:latin` of its own is a tier this function
+    /// cannot resolve without a `FontScheme`, so it declines -- and its
+    /// caller then measures exactly what it measured before, rather than
+    /// a guess.
+    #[test]
+    fn word_art_run_face_declines_a_run_with_no_direct_latin_typeface() {
+        let ShapeNode::Shape(shape) = shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Birthday", None,
+            )])])),
+        ) else {
+            panic!("shape_with_body builds a ShapeNode::Shape");
+        };
+        let run = resolved_run_at("Birthday", 1_400);
+        assert_eq!(word_art_run_face(&shape, &run), None);
+        assert_eq!(
+            word_art_run_advance_emu(&shape, &run),
+            0,
+            "declining means the stored total, which here is zero"
+        );
+    }
 }

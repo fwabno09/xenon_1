@@ -7489,4 +7489,54 @@ mod tests {
         let warped = warp_glyph_path(&path, band, 20.0, 0.0, 100.0, 100.0);
         assert_eq!(warped.commands, path.commands);
     }
+
+    /// The ink extent a warp band is handed is the curve's own extreme,
+    /// not its control polygon's.
+    ///
+    /// A quadratic whose two endpoints share `y = 0` and whose control
+    /// sits at `y = -100` reaches only `-50`: the apex of such a curve is
+    /// exactly halfway to the control. Reading the control point instead
+    /// would claim twice the ink, and since this number is what the band
+    /// map divides by, a line would then paint at half the height its
+    /// band leaves it. The cubic arm is checked the same way -- two
+    /// controls at `-100` pull the curve to `-75`, three quarters of the
+    /// way, not all of it.
+    #[test]
+    fn glyph_path_vertical_ink_solves_a_curve_rather_than_reading_its_controls() {
+        let quad = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 0.0),
+                GlyphPathCommand::QuadTo(50.0, -100.0, 100.0, 0.0),
+            ],
+        };
+        let (top, bottom) = glyph_path_vertical_ink(&quad).expect("a drawn curve has ink");
+        assert!((top - -50.0).abs() < 1e-3, "quad apex: {top}");
+        assert!((bottom - 0.0).abs() < 1e-3, "quad base: {bottom}");
+
+        let cubic = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 0.0),
+                GlyphPathCommand::CurveTo(30.0, -100.0, 70.0, -100.0, 100.0, 0.0),
+            ],
+        };
+        let (top, _) = glyph_path_vertical_ink(&cubic).expect("a drawn curve has ink");
+        assert!((top - -75.0).abs() < 1e-3, "cubic apex: {top}");
+    }
+
+    /// An outline with no drawn segment at all -- what a space, or a
+    /// codepoint the face carries no contours for, produces -- reports no
+    /// ink rather than a zero-height box at the origin. Its caller treats
+    /// that as "leave this run unwarped", which for a run that paints
+    /// nothing is also invisible; a `Some((0.0, 0.0))` would instead be a
+    /// box to divide by.
+    #[test]
+    fn glyph_path_vertical_ink_is_none_for_an_outline_that_draws_nothing() {
+        assert_eq!(glyph_path_vertical_ink(&GlyphPath::default()), None);
+        assert_eq!(
+            glyph_path_vertical_ink(&GlyphPath {
+                commands: vec![GlyphPathCommand::Close],
+            }),
+            None
+        );
+    }
 }
