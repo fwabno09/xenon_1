@@ -4132,7 +4132,7 @@ fn word_art_fit_pct1000(shape: &Shape, runs: &[ResolvedTextRun]) -> Option<i32> 
     if paragraphs != word_art_band_count(preset) {
         return None;
     }
-    let widest = widest_paragraph_advance_emu(runs);
+    let widest = widest_paragraph_advance_emu(shape, runs);
     if widest <= 0 || ext.cx <= 0 {
         return None;
     }
@@ -4150,7 +4150,22 @@ fn word_art_fit_pct1000(shape: &Shape, runs: &[ResolvedTextRun]) -> Option<i32> 
 /// This is the unwrapped, single-line width of each paragraph, which is
 /// exactly right for WordArt: a warped shape's paragraphs each occupy one
 /// envelope band, so they never wrap.
-fn widest_paragraph_advance_emu(runs: &[ResolvedTextRun]) -> i64 {
+///
+/// **Measured against the face that will paint the run, not the one it
+/// was shaped with.** This module shapes every [`ResolvedTextRun::
+/// glyphs_emu`] against [`CARLITO_REGULAR`] whatever the run's own
+/// `a:latin` says (see this module's own doc comment: the re-shaping
+/// half of that gap belongs to `crate::render`), which for ordinary text
+/// only perturbs a wrap decision — but a WordArt fit *is* the sizing
+/// decision, so the same mismatch lands whole on the painted width.
+/// `lo_oox_tdf139618_WordArtBitmapFill` is exactly that case: it authors
+/// `typeface="Arial Black"` with no `a:rPr@b`, which
+/// `crate::render::run_font_bytes` paints in Carlito **Bold** (a heavy
+/// weight named in the family name is a weight), 3.18% wider across
+/// "Birthday" than the Carlito Regular this module measured. Fitted on
+/// the regular, the painted line overshot its own 831.5px shape box to
+/// x=842 against PowerPoint's 819; re-shaped here it lands at 830.
+fn widest_paragraph_advance_emu(shape: &Shape, runs: &[ResolvedTextRun]) -> i64 {
     let mut widest = 0i64;
     let mut current = (0u32, 0i64);
     for run in runs {
@@ -4158,11 +4173,81 @@ fn widest_paragraph_advance_emu(runs: &[ResolvedTextRun]) -> i64 {
             widest = widest.max(current.1);
             current = (run.paragraph_index, 0);
         }
-        current.1 = current
-            .1
-            .saturating_add(run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>());
+        current.1 = current.1.saturating_add(word_art_run_advance_emu(shape, run));
     }
     widest.max(current.1)
+}
+
+/// One run's own advance width, EMU, re-shaped against its painted face
+/// — or, when that face cannot be identified or read, the already-shaped
+/// [`ResolvedTextRun::glyphs_emu`] total this function replaces.
+///
+/// Every fallback is the previous behaviour exactly, so a shape this
+/// cannot improve on is never made worse than it was.
+fn word_art_run_advance_emu(shape: &Shape, run: &ResolvedTextRun) -> i64 {
+    let shaped_total = || run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>();
+    let Some(face) = word_art_run_face(shape, run) else {
+        return shaped_total();
+    };
+    let Some((upem, _glyph_count)) = font_summary(face) else {
+        return shaped_total();
+    };
+    let Some(shaped) = RustybuzzShaper.shape(face, &shapeable_text(&run.text)) else {
+        return shaped_total();
+    };
+    shaped
+        .glyphs
+        .iter()
+        .map(|g| g.to_emu(i64::from(run.sz_centipt), upem).x_advance)
+        .sum()
+}
+
+/// The bundled face `crate::render::run_font_bytes` will choose for this
+/// run, or `None` when this function cannot say so on its own.
+///
+/// **Deliberately only the tiers that need no inputs this module has.**
+/// The run's own direct `a:rPr/a:latin`, its own `@b`/`@i` and its
+/// paragraph's `a:defRPr@b`/`@i` are all readable from `shape` alone, and
+/// between them they decide the face for every WordArt body in the
+/// corpus. Three tiers the painter also consults are not reachable
+/// without a `FontScheme` or a `RunStyleChain` and are therefore
+/// declined rather than guessed at: a typeface inherited from the
+/// theme's own `+mj-lt`/`+mn-lt` slot, a weight inherited down the
+/// placeholder chain, and `crate::fonts::face_covering_text`'s
+/// missing-glyph swap (which short-circuits for ASCII anyway). `None`
+/// from any of them leaves the fit measuring what it measured before —
+/// no better, and no worse.
+fn word_art_run_face(shape: &Shape, run: &ResolvedTextRun) -> Option<&'static [u8]> {
+    let para = shape
+        .body
+        .as_ref()?
+        .paragraphs
+        .get(usize::try_from(run.paragraph_index).ok()?)?;
+    let authored = para.runs.get(usize::try_from(run.run_index).ok()?)?;
+    let r_pr = authored.r_pr.as_ref();
+    // An authored-but-empty typeface is treated as absent, the same rule
+    // `resolve_shape_run_styles` applies to the identical attribute.
+    let typeface = r_pr
+        .and_then(|p| p.latin.as_ref())
+        .map(|f| f.typeface.as_str())
+        .filter(|t| !t.is_empty())?;
+    // The same two tiers `resolve_shape_run_styles` resolves `@b`/`@i`
+    // through, minus its third (the placeholder chain), plus the heavy-
+    // family-name rule `run_font_bytes` applies on top of both.
+    let bold = r_pr
+        .and_then(|p| p.bold)
+        .or_else(|| para_def_rpr_bool(para, "b"))
+        .unwrap_or(false)
+        || crate::fonts::typeface_is_heavy(typeface);
+    let italic = r_pr
+        .and_then(|p| p.italic)
+        .or_else(|| para_def_rpr_bool(para, "i"))
+        .unwrap_or(false);
+    Some(crate::fonts::resolve_face(
+        family_for_typeface(typeface),
+        bold,
+        italic,
+    ))
 }
 
 /// Two Pct1000 font scales composed into one — the shape's own cached
