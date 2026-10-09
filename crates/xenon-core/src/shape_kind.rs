@@ -558,6 +558,188 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
     }
 }
 
+/// One preset's own **text rectangle** — the `<a:rect>` child of that
+/// preset's shape-guide list (ECMA-376 20.1.9.22 `CT_GeomRect`,
+/// `a:custGeom`/`a:prstGeom`'s `@l`/`@t`/`@r`/`@b` guide references).
+/// It is the box a shape's `p:txBody` lays out in, and for a
+/// **non-rectangular** preset it is deliberately *not* the shape's own
+/// bounding box: ECMA gives `ellipse` the rectangle inscribed in the
+/// ellipse, not the square it is inscribed in.
+///
+/// **The real, measured gap this closes.** `Test_Examples/pptx/
+/// poi_customGeo.pptx` slide41's body is a `prstGeom prst="ellipse"`
+/// holding four paragraphs of 28pt text (`off (762000, 1828800)`,
+/// `ext (7924800, 4191000)` — at 960x720 / 9525 EMU-per-px, a box
+/// spanning x 80..912 and y 192..632). This engine wrapped that text to
+/// the full 832px box; the real PowerPoint export wraps it to a 588.3px
+/// one, takes six lines where this engine took five, and starts its ink
+/// 64px lower. A colour-masked ink-band profile of the export (the body
+/// run's own resolved `accent2 lumMod 75%` = `rgb(149, 55, 53)`,
+/// isolating it from the title and the ellipse fill) reads the body's
+/// six bands at rows 267..550 spanning columns 237..755, against this
+/// engine's five bands at rows 203..453 spanning 140..852. Both centre
+/// on column 496, so alignment was never the defect — the *frame* was.
+/// `832 / sqrt(2) = 588.3` and the band columns sit inside
+/// `201.84..790.16`, which is exactly [`Self::InscribedEllipse`] below.
+///
+/// **Scope.** Only the presets whose own `a:rect` this module has
+/// actually derived from ECMA's guide formulas *and* verified against a
+/// real export carry a variant here; every other preset — rectangular
+/// or not — resolves to [`Self::BoundingBox`], the same honest
+/// under-approximation [`preset_name_kind`] already gives an unmodeled
+/// `@prst` for. A guessed rect would move text on a slide nobody
+/// measured, so "not yet measured" stays on the bounding box rather than
+/// becoming a fabricated inset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresetTextRect {
+    /// `<a:rect l="l" t="t" r="r" b="b"/>` — the shape's whole bounding
+    /// box, which is what every rectangular preset really declares and
+    /// what this engine has always used for every shape. The default,
+    /// and byte-identical to every render before this type existed.
+    #[default]
+    BoundingBox,
+    /// `ellipse`'s own `<a:rect l="il" t="it" r="ir" b="ib"/>`, whose
+    /// four guides are the ellipse's own 45-degree parametric point
+    /// (`idx = cos(wd2, 2700000)`, `idy = sin(hd2, 2700000)` —
+    /// `2700000` is ECMA's 60000ths of a degree, i.e. 45 degrees — then
+    /// `il = hc - idx`, `ir = hc + idx`, `it = vc - idy`,
+    /// `ib = vc + idy`). Since `cos(45 deg) = sin(45 deg) = 1/sqrt(2)`,
+    /// that is the rectangle `w/sqrt(2)` by `h/sqrt(2)` centred in the
+    /// box — the maximal-area axis-aligned rectangle inscribed in the
+    /// ellipse, which is the geometric reason the guides are written
+    /// that way.
+    ///
+    /// Shared, exactly, by the three `@prst` names [`preset_name_kind`]
+    /// already aliases onto [`PathKind::Ellipse`]
+    /// (`flowChartConnector`/`flowChartOr`/`flowChartSummingJunction`):
+    /// each of those presets' own guide list declares the identical
+    /// `idx`/`idy`/`il`/`ir`/`it`/`ib` pair of formulas, for the same
+    /// reason their fill sub-path is the identical arc geometry.
+    InscribedEllipse,
+}
+
+/// `1/sqrt(2)` as an exact rational, to sixteen significant decimal
+/// digits — the factor [`PresetTextRect::InscribedEllipse`]'s own
+/// `cos`/`sin` guides evaluate to at ECMA's 45-degree angle.
+///
+/// Sixteen digits rather than a wider rational because that is already
+/// finer than the quantity being computed can observe: one EMU is
+/// 1/9525 of a rendered pixel, the widest shape box in this repo's
+/// 262-fixture corpus is under `10^8` EMU, and `10^8 * 10^-16` is
+/// `10^-8` EMU. The product stays inside `i128` by a wide margin
+/// (`10^8 * 3 * 10^15` is about `3 * 10^23`, against `i128::MAX`'s
+/// `1.7 * 10^38`), so [`round_emu`] never has to clamp.
+const INV_SQRT2_NUM: i128 = 7_071_067_811_865_476;
+/// See [`INV_SQRT2_NUM`].
+const INV_SQRT2_DEN: i128 = 10_000_000_000_000_000;
+
+/// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:prstGeom` child and
+/// map its `@prst` to that preset's own [`PresetTextRect`] — the
+/// text-rectangle sibling of [`prst_geom_kind`], scanning the same
+/// already-captured bag entry by the same technique (this module's own
+/// doc comment has why `a:prstGeom` is read out of the bag rather than
+/// re-parsed).
+///
+/// [`PresetTextRect::BoundingBox`] for a shape with no `a:prstGeom` at
+/// all, for an `a:custGeom` (whose `a:rect`, when it authors one, is a
+/// per-shape guide expression this function deliberately does not
+/// attempt — a custom geometry gets the bounding box, unchanged), and
+/// for every preset whose own rect is not yet measured. Infallible by
+/// construction, unlike [`prst_geom_kind`]'s `Option`: "no preset" and
+/// "a preset whose rect is the whole box" are the same answer here.
+#[must_use]
+pub fn prst_geom_text_rect(sp_pr_bag: &UnknownBag) -> PresetTextRect {
+    let Some(prst_geom_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"prstGeom".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return PresetTextRect::BoundingBox;
+    };
+    let Ok(text) = std::str::from_utf8(prst_geom_bytes) else {
+        return PresetTextRect::BoundingBox;
+    };
+    let Some(prst) = extract_own_attr(text, 0, "prst") else {
+        return PresetTextRect::BoundingBox;
+    };
+    preset_name_text_rect(&prst)
+}
+
+/// The `@prst` name -> [`PresetTextRect`] mapping itself, factored out of
+/// [`prst_geom_text_rect`] for the same reason [`preset_name_kind`] is
+/// factored out of [`prst_geom_kind`]: a caller holding a parsed tree
+/// rather than a raw bag span can reuse the one table instead of
+/// duplicating its arms.
+///
+/// Takes no `avLst` span, unlike [`preset_name_kind`]: neither of the
+/// presets mapped here has an `adj` guide reaching its own `a:rect` (the
+/// inscribed-ellipse guides are `cos`/`sin` of fixed angles over
+/// `wd2`/`hd2` and nothing else). A preset whose rect *does* depend on
+/// its own adjust values — `triangle`'s `a:rect l="x1" t="vc" r="x3"
+/// b="b"` resolves through `pin 0 adj maxAdj`, for instance — would need
+/// that span, and adding one here is the right move at the point such a
+/// preset is measured, not before.
+#[must_use]
+pub fn preset_name_text_rect(prst: &str) -> PresetTextRect {
+    match prst {
+        "ellipse" | "flowChartConnector" | "flowChartOr" | "flowChartSummingJunction" => {
+            PresetTextRect::InscribedEllipse
+        }
+        _ => PresetTextRect::BoundingBox,
+    }
+}
+
+/// A [`PresetTextRect`]'s four **edge insets** in EMU — how far the text
+/// rectangle's own left/top/right/bottom edge sits inside the
+/// corresponding edge of a `w_emu` by `h_emu` shape box.
+///
+/// Edge insets rather than absolute edges deliberately: they compose
+/// *additively* with `a:bodyPr@lIns`/`@tIns`/`@rIns`/`@bIns`, which ECMA
+/// defines against the text rectangle rather than against the shape box
+/// (21.1.2.1.1 — the insets are the text body's own internal margins).
+/// The `poi_customGeo.pptx` slide41 export measures that composition
+/// rather than assuming it: that body's `tIns="45720"` is 4.8px, its
+/// text rectangle's own top edge is 64.44px below the box top, and the
+/// export's first body ink row is 267 against a box top of 192 — i.e.
+/// `192 + 64.44 + 4.8` plus the same 6.2px ascent-to-ink gap this engine
+/// already paints at `192 + 4.8` (its own first ink row, 203). Predicted
+/// 267.4 against 267 measured. Had the rect *replaced* the inset instead
+/// of nesting it, the prediction would be 262.6 — 4.4px high, and the
+/// four-tenths-of-a-pixel agreement above is what rules that reading out.
+///
+/// `(0, 0, 0, 0)` for [`PresetTextRect::BoundingBox`] and for a
+/// non-positive box on either axis (a placeholder that inherits its
+/// extent authors no `a:ext` of its own, and [`sp_pr_ext_emu`] reports
+/// `(0, 0)` for it): no frame, no inset, rather than an inset derived
+/// from a box that is not there.
+#[must_use]
+pub fn preset_text_rect_insets_emu(
+    rect: PresetTextRect,
+    w_emu: i64,
+    h_emu: i64,
+) -> (i64, i64, i64, i64) {
+    if w_emu <= 0 || h_emu <= 0 {
+        return (0, 0, 0, 0);
+    }
+    match rect {
+        PresetTextRect::BoundingBox => (0, 0, 0, 0),
+        PresetTextRect::InscribedEllipse => {
+            // `(w - w/sqrt(2)) / 2` per side, in one rounded rational so
+            // the two sides are identical and the rect stays centred.
+            let half_margin = |extent_emu: i64| {
+                round_emu(
+                    i128::from(extent_emu) * (INV_SQRT2_DEN - INV_SQRT2_NUM),
+                    2 * INV_SQRT2_DEN,
+                )
+            };
+            let dx = half_margin(w_emu);
+            let dy = half_margin(h_emu);
+            (dx, dy, dx, dy)
+        }
+    }
+}
+
 /// ECMA-376's own documented default `adj` guide value for `smileyFace`
 /// (`<a:avLst><a:gd name="adj" fmla="val 4653"/></a:avLst>` in the
 /// preset's own real fetched `presetShapeDefinitions.xml` entry) — the
@@ -5144,6 +5326,76 @@ mod tests {
             &pts[..3],
             &[(0, 0), (100_000, 0), (50_000, 100_000)],
             "vertices land as x100_000 fractions of the declared path box"
+        );
+    }
+
+    #[test]
+    fn ellipse_resolves_the_inscribed_rectangle_as_its_text_rect() {
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#)),
+            PresetTextRect::InscribedEllipse,
+        );
+        for alias in [
+            "flowChartConnector",
+            "flowChartOr",
+            "flowChartSummingJunction",
+        ] {
+            assert_eq!(
+                preset_name_text_rect(alias),
+                PresetTextRect::InscribedEllipse,
+                "{alias} declares the identical inscribed-ellipse a:rect guides"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rectangular_or_unmodeled_preset_keeps_the_whole_bounding_box() {
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="rect"/>"#)),
+            PresetTextRect::BoundingBox,
+        );
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="roundRect"/>"#)),
+            PresetTextRect::BoundingBox,
+        );
+        assert_eq!(
+            prst_geom_text_rect(&UnknownBag::new()),
+            PresetTextRect::BoundingBox,
+            "a shape with no a:prstGeom at all lays text out in its own box"
+        );
+        assert_eq!(
+            preset_text_rect_insets_emu(PresetTextRect::BoundingBox, 7_924_800, 4_191_000),
+            (0, 0, 0, 0),
+        );
+    }
+
+    #[test]
+    fn the_inscribed_ellipse_rect_matches_the_measured_poi_custom_geo_slide41_export() {
+        // `Test_Examples/pptx/poi_customGeo.pptx` slide41's own body
+        // ellipse: `off (762000, 1828800)`, `ext (7924800, 4191000)`.
+        // The real PowerPoint export's body ink spans columns 237..755
+        // inside a text rectangle this predicts at 201.84..790.16 px
+        // (9525 EMU per px) -- see `PresetTextRect`'s own doc comment
+        // for the full colour-masked band profile.
+        let (l, t, r, b) =
+            preset_text_rect_insets_emu(PresetTextRect::InscribedEllipse, 7_924_800, 4_191_000);
+        assert_eq!((l, r), (1_160_560, 1_160_560), "121.84px per side");
+        assert_eq!((t, b), (613_758, 613_758), "64.44px per side");
+        // The surviving frame is the box over sqrt(2), to the EMU.
+        assert_eq!(7_924_800 - l - r, 5_603_680);
+        assert_eq!(4_191_000 - t - b, 2_963_484);
+    }
+
+    #[test]
+    fn a_box_with_no_authored_extent_takes_no_text_rect_inset() {
+        assert_eq!(
+            preset_text_rect_insets_emu(PresetTextRect::InscribedEllipse, 0, 0),
+            (0, 0, 0, 0),
+            "a placeholder inheriting its extent has no coordinate space              for the rect to resolve against"
+        );
+        assert_eq!(
+            preset_text_rect_insets_emu(PresetTextRect::InscribedEllipse, 7_924_800, -1),
+            (0, 0, 0, 0),
         );
     }
 }

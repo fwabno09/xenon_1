@@ -10713,6 +10713,78 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// comment on that pass for the measured block-height model and the real
 /// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
 #[allow(clippy::too_many_arguments)]
+/// One shape's own resolved `a:bodyPr` insets with its `a:prstGeom`
+/// **text rectangle** folded in — the single place the two compose.
+///
+/// `a:bodyPr@lIns`/`@tIns`/`@rIns`/`@bIns` are the text body's own
+/// internal margins measured against the preset's text rectangle
+/// (ECMA-376 21.1.2.1.1), not against the shape's bounding box, so the
+/// composition is a plain sum: the returned `l`/`t`/`r`/`b` are each
+/// "distance from this edge of the shape box to the same edge of the
+/// text content box". Every downstream consumer in this function —
+/// `wrap_width_emu`, `para_content_width_emu`,
+/// [`apply_paragraph_alignment`], `crate::text::
+/// shape_line_top_offset_emu_with_ln_spc_reduction`, the `ctr`/`b`
+/// anchoring pass — already measures against exactly that, which is why
+/// the rect is folded in here, once per shape, rather than threaded
+/// through all five.
+///
+/// See [`crate::shape_kind::PresetTextRect`] for the measured
+/// `poi_customGeo.pptx` slide41 export this exists for, and
+/// [`crate::shape_kind::preset_text_rect_insets_emu`] for the evidence
+/// that the two really are additive rather than one replacing the other.
+///
+/// **Two ways this degrades to the shape's own box, both deliberate.**
+/// A shape that is not in `scene.shapes` at all (no `a:xfrm` anywhere up
+/// its chain — `xenon_layout::scene::LayoutNote::MissingTransform`) has
+/// no extent to resolve a rect against, and the surrounding wrapping
+/// code already degrades to "do not wrap" for exactly that case. And a
+/// box so small that the rect plus the authored insets would leave the
+/// content box non-positive on an axis drops the rect's contribution on
+/// that axis rather than handing the line filler a negative budget
+/// (REL-REQ-5): the historical bounding-box frame is the honest
+/// fallback, not a degenerate one. Both are reachable only for shapes
+/// whose text PowerPoint itself overflows.
+fn text_frame_insets(
+    insets: TextInsets,
+    shape_id: ObjectId,
+    scene: &ResolvedScene,
+) -> TextInsets {
+    if insets.preset_rect == crate::shape_kind::PresetTextRect::BoundingBox {
+        return insets;
+    }
+    let Some((w_emu, h_emu)) = scene
+        .shapes
+        .iter()
+        .find(|s| s.id == shape_id)
+        .map(|s| s.local_ext)
+    else {
+        return insets;
+    };
+    let (dl, dt, dr, db) =
+        crate::shape_kind::preset_text_rect_insets_emu(insets.preset_rect, w_emu, h_emu);
+    let fits = |extent_emu: i64, near: i64, far: i64, d_near: i64, d_far: i64| {
+        extent_emu - near - far - d_near - d_far > 0
+    };
+    let (dl, dr) = if fits(w_emu, insets.l, insets.r, dl, dr) {
+        (dl, dr)
+    } else {
+        (0, 0)
+    };
+    let (dt, db) = if fits(h_emu, insets.t, insets.b, dt, db) {
+        (dt, db)
+    } else {
+        (0, 0)
+    };
+    TextInsets {
+        l: insets.l.saturating_add(dl),
+        t: insets.t.saturating_add(dt),
+        r: insets.r.saturating_add(dr),
+        b: insets.b.saturating_add(db),
+        ..insets
+    }
+}
+
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
@@ -10812,6 +10884,9 @@ fn build_glyph_runs(
             .iter()
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
+        // The shape's own preset TEXT RECTANGLE, folded into those four
+        // sides before anything reads them -- see `text_frame_insets`.
+        let insets = text_frame_insets(insets, shape_id, scene);
 
         // Every run-less paragraph skipped over between the previously
         // emitted paragraph and this one folds its own full blank-line
@@ -11310,6 +11385,9 @@ fn build_glyph_runs(
             .iter()
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
+        // The shape's own preset TEXT RECTANGLE, folded into those four
+        // sides before anything reads them -- see `text_frame_insets`.
+        let insets = text_frame_insets(insets, shape_id, scene);
         let first = &out[k].1;
         // This shape's own `para_gaps` entries, in ascending `line_index`
         // order (built that way above — paragraphs are only ever appended
@@ -14283,6 +14361,106 @@ mod build_glyph_runs_wrapping_tests {
         glyphs.iter().map(|g| g.x_advance).sum()
     }
 
+    /// The `poi_customGeo.pptx` slide41 defect, at this function's own
+    /// level: one paragraph that fits a shape's full box but NOT the
+    /// rectangle inscribed in that box's ellipse. A shape whose
+    /// `TextInsets` carries `PresetTextRect::InscribedEllipse` must wrap
+    /// it; the identical shape on `BoundingBox` must not.
+    #[test]
+    fn build_glyph_runs_wraps_an_ellipses_text_to_its_inscribed_rect_not_its_box() {
+        let shape_id = ObjectId::from_key("ell#1");
+        let run = run_with_text(shape_id, 0, 0, "Ohio had been a participating member", 2800);
+        let text_w_emu = total_advance(&run.glyphs_emu);
+        // A box the paragraph fits with room to spare, whose inscribed
+        // rectangle (`w / sqrt(2)`) it does not fit at all.
+        let box_w_emu = text_w_emu + 400_000;
+        let scene = scene_with_shape_width(shape_id, box_w_emu);
+        let insets = |preset_rect| {
+            [(
+                shape_id,
+                TextInsets {
+                    preset_rect,
+                    ..TextInsets::ZERO
+                },
+            )]
+        };
+        let on_box = build_glyph_runs(
+            vec![run.clone()],
+            &[],
+            &[],
+            &insets(crate::shape_kind::PresetTextRect::BoundingBox),
+            &[],
+            &[],
+            &scene,
+        );
+        assert_eq!(
+            on_box.len(),
+            1,
+            "the paragraph fits the full box -- nothing to wrap: {on_box:?}"
+        );
+        let on_rect = build_glyph_runs(
+            vec![run],
+            &[],
+            &[],
+            &insets(crate::shape_kind::PresetTextRect::InscribedEllipse),
+            &[],
+            &[],
+            &scene,
+        );
+        let lines = on_rect
+            .iter()
+            .map(|(_, g)| g.line_index)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            lines.len() > 1,
+            "the same paragraph must wrap inside the inscribed rect              ({} EMU against a {box_w_emu} EMU box): {on_rect:?}",
+            text_w_emu
+        );
+    }
+
+    /// The vertical half of the same defect: the rect's own top edge
+    /// moves the first line down, and composes ADDITIVELY with `tIns`
+    /// rather than replacing it (see
+    /// `shape_kind::preset_text_rect_insets_emu`'s own doc comment for
+    /// the export measurement that rules the replacing reading out).
+    #[test]
+    fn an_ellipses_text_rect_moves_its_first_line_down_by_the_rects_own_top_edge() {
+        let shape_id = ObjectId::from_key("ell#2");
+        let run = run_with_text(shape_id, 0, 0, "Ohio", 2800);
+        let scene = scene_with_shape_width(shape_id, 7_924_800);
+        let top_of = |preset_rect| {
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    t: 45_720,
+                    preset_rect,
+                    ..TextInsets::ZERO
+                },
+            )];
+            let out = build_glyph_runs(
+                vec![run.clone()],
+                &[],
+                &[],
+                &insets,
+                &[],
+                &[],
+                &scene,
+            );
+            assert_eq!(out.len(), 1, "{out:?}");
+            out[0].1.line_top_offset_emu
+        };
+        let on_box = top_of(crate::shape_kind::PresetTextRect::BoundingBox);
+        let on_rect = top_of(crate::shape_kind::PresetTextRect::InscribedEllipse);
+        // `scene_with_shape_width`'s own box is 914_400 EMU tall, so the
+        // inscribed rect's top edge sits `(914_400 - 914_400/sqrt(2))/2`
+        // = 133_911 EMU below the box top.
+        assert_eq!(
+            on_rect - on_box,
+            133_911,
+            "the rect's own top edge, on top of the authored tIns"
+        );
+    }
+
     #[test]
     fn build_glyph_runs_leaves_a_fitting_single_run_paragraph_as_one_unwrapped_entry() {
         let shape_id = ObjectId::from_key("fits#1");
@@ -15522,6 +15700,7 @@ mod build_glyph_runs_wrapping_tests {
                     line_spacing_pct1000: 100_000,
                     anchor,
                     wrap_none: false,
+                    ..TextInsets::ZERO
                 },
             )]
         };
@@ -16844,6 +17023,7 @@ mod build_glyph_runs_wrapping_tests {
                 // it was written to measure: justification inside a
                 // content box that DOES wrap.
                 wrap_none: false,
+                ..TextInsets::ZERO
             },
         )];
         let aligns = [ResolvedParagraphAlign {

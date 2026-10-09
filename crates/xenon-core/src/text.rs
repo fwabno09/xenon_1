@@ -146,6 +146,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
+use crate::shape_kind::PresetTextRect;
 use crate::theme::{
     color_transform_ops_from_children, default_text_style_color, element_local_name,
     lst_style_level_outer_shadow,
@@ -910,6 +911,40 @@ pub struct TextInsets {
     /// box PowerPoint keeps it inside. `anchor` has no such coupling,
     /// which is why it resolves through the chain and this does not.
     pub wrap_none: bool,
+    /// The shape's own `a:prstGeom@prst` **text rectangle**
+    /// ([`crate::shape_kind::PresetTextRect`], which carries the full
+    /// account and the measured `poi_customGeo.pptx` slide41 export
+    /// behind it) — the box ECMA lays a non-rectangular preset's text
+    /// out in, which for `prst="ellipse"` is the rectangle inscribed in
+    /// the ellipse rather than the ellipse's own bounding box.
+    ///
+    /// Rides in this struct for the reason [`Self::anchor`] and
+    /// [`Self::wrap_none`] do, and more strongly than either: it is
+    /// *exactly* the same quantity the four inset sides are — "the
+    /// margin between a shape's own geometric box and the box its text
+    /// actually lays out in", this type's own opening sentence — just
+    /// sourced from `p:spPr/a:prstGeom` rather than from
+    /// `p:txBody/a:bodyPr`, and [`crate::render::build_glyph_runs`]
+    /// composes the two by adding this rect's own edge insets onto
+    /// `l`/`t`/`r`/`b` the moment it looks a shape's insets up, so every
+    /// downstream consumer (wrapping, alignment, justification, the
+    /// first-baseline offset, vertical anchoring) sees one text frame
+    /// and needs to know nothing about where its edges came from.
+    ///
+    /// **A rect, not four EMU values**, because the inset depends on the
+    /// shape's own extent and this resolver is not the layer that owns
+    /// it: a shape inside a group, or a placeholder inheriting its box,
+    /// gets its resolved extent from
+    /// [`xenon_layout::scene::ResolvedShape::local_ext`], which the
+    /// renderer has in hand and this function does not. Evaluating the
+    /// rect there ([`crate::shape_kind::preset_text_rect_insets_emu`])
+    /// keeps the one extent that wrapping already measures against as
+    /// the one extent the frame is derived from.
+    ///
+    /// Direct authoring only, like [`Self::wrap_none`]: `a:prstGeom` is
+    /// a property of this shape's own geometry, and a placeholder's
+    /// geometry is not inherited through `p:ph` by this engine at all.
+    pub preset_rect: PresetTextRect,
 }
 
 impl Default for TextInsets {
@@ -922,6 +957,7 @@ impl Default for TextInsets {
             line_spacing_pct1000: 100_000,
             anchor: AnchorKind::Top,
             wrap_none: false,
+            preset_rect: PresetTextRect::BoundingBox,
         }
     }
 }
@@ -948,6 +984,10 @@ impl TextInsets {
         // render before this field existed did, so a shape that never
         // reached the resolver keeps wrapping exactly as it used to.
         wrap_none: false,
+        // Same reason: the bounding box is both ECMA's own rect for a
+        // rectangular preset and what every shape's text frame was
+        // before this field existed.
+        preset_rect: PresetTextRect::BoundingBox,
     };
 }
 
@@ -1629,8 +1669,24 @@ fn collect_text_insets(
                     // comment for why this one does NOT walk the
                     // placeholder chain the way `anchor` below does.
                     wrap_none: bp.wrap == Some(WrapKind::None),
+                    // Overwritten unconditionally just below, like
+                    // `line_spacing_pct1000`: it comes from `p:spPr`,
+                    // not from `a:bodyPr`, so it has no business being
+                    // decided inside this `a:bodyPr` closure (which a
+                    // body with no `a:bodyPr` at all never even runs).
+                    preset_rect: PresetTextRect::BoundingBox,
                 });
                 insets.line_spacing_pct1000 = line_spacing_pct1000;
+                // The shape's own `a:prstGeom` text rectangle
+                // (`TextInsets::preset_rect`'s own doc comment has the
+                // account): read straight off `p:spPr`'s own bag, with
+                // no chain walk -- a shape's geometry is its own.
+                insets.preset_rect = s
+                    .sp_pr
+                    .as_ref()
+                    .map_or(PresetTextRect::BoundingBox, |sp_pr| {
+                        crate::shape_kind::prst_geom_text_rect(&sp_pr.unknown)
+                    });
                 // Own direct `@anchor` first (direct always wins), then
                 // the placeholder chain, then ECMA's own `t` terminal
                 // default -- see `resolve_slide_text_insets_with_chain`'s
@@ -10681,5 +10737,88 @@ mod tests {
             0,
             "declining means the stored total, which here is zero"
         );
+    }
+
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide41's own body shape,
+    /// minimally: a `p:sp` whose `p:spPr` authors
+    /// `<a:prstGeom prst="ellipse">` and whose `a:bodyPr` authors the
+    /// deck's own four explicit insets. The rect must reach
+    /// `TextInsets` so the renderer can compose the two.
+    #[test]
+    fn resolve_slide_text_insets_carries_an_ellipses_own_inscribed_text_rect() {
+        let mut body_pr = body_pr_with_autofit(None);
+        body_pr.inset_l = Some(91_440);
+        body_pr.inset_t = Some(45_720);
+        body_pr.inset_r = Some(91_440);
+        body_pr.inset_b = Some(45_720);
+        let tree = shape_tree_of(vec![shape_with_prst_geom(
+            "e#1",
+            Some(br#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#),
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("Ohio had been", None)])],
+                Some(body_pr),
+            )),
+        )]);
+        let insets = resolve_slide_text_insets(&tree);
+        assert_eq!(insets.len(), 1);
+        assert_eq!(
+            insets[0].1.preset_rect,
+            PresetTextRect::InscribedEllipse,
+            "the preset's own a:rect must reach the renderer"
+        );
+        assert_eq!(
+            (insets[0].1.l, insets[0].1.t),
+            (91_440, 45_720),
+            "the four authored a:bodyPr insets stay exactly as authored --              the rect composes with them, it does not replace them"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_text_insets_leaves_a_rectangular_preset_on_its_bounding_box() {
+        for geom in [
+            Some(br#"<a:prstGeom prst="rect"/>"#.as_slice()),
+            Some(br#"<a:prstGeom prst="roundRect"/>"#.as_slice()),
+            None,
+        ] {
+            let tree = shape_tree_of(vec![shape_with_prst_geom(
+                "r#1",
+                geom,
+                Some(text_body(vec![para_with_runs(vec![run_with("x", None)])])),
+            )]);
+            let insets = resolve_slide_text_insets(&tree);
+            assert_eq!(insets.len(), 1);
+            assert_eq!(
+                insets[0].1.preset_rect,
+                PresetTextRect::BoundingBox,
+                "{geom:?} lays its text out in its own bounding box"
+            );
+        }
+    }
+
+    fn shape_with_prst_geom(
+        id_key: &str,
+        prst_geom: Option<&[u8]>,
+        body: Option<TextBody>,
+    ) -> ShapeNode {
+        let mut bag = UnknownBag::new();
+        if let Some(xml) = prst_geom {
+            bag.push(Anchor::AtStart, xml.to_vec());
+        }
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown: bag,
+                at: at(),
+            }),
+            body,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
     }
 }
