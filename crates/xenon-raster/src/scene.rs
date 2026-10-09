@@ -1564,6 +1564,34 @@ pub enum PathKind {
         /// [`Self::Snip1Rect`]/[`Self::RoundRect`] already use.
         adj: i32,
     },
+    /// `prstGeom prst="rightBrace"` (PowerPoint's "Right Brace", a `}`)
+    /// — a **stroke-only, never-filled** open path, the same
+    /// `<a:path fill="none">` contract [`Self::BentConnector3`] and
+    /// [`Self::Line`] already carry, so it rides the identical
+    /// `stroke_quad_curve` paint arm instead of needing one of its own.
+    ///
+    /// The confirmed bug it closes: `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22
+    /// places two of these as the braces grouping its numbered items, and
+    /// `xenon_core::shape_kind` had no arm for the name at all — so both
+    /// fell through to the `_ => PathKind::Rect` bounding-box fallback and
+    /// painted plain blue **rectangles** where PowerPoint draws braces.
+    ///
+    /// See [`right_brace_local_points`] for the guide reconstruction, the
+    /// path itself, and the three real PowerPoint-exported braces it was
+    /// verified against.
+    RightBrace {
+        /// The shape's own resolved `adj1` guide (default `8333`), raw —
+        /// [`right_brace_local_points`] applies the `maxAdj` bound, the
+        /// same "raw here, clamped at evaluation" split
+        /// [`Self::Chevron`]/[`Self::Snip1Rect`] already use. It sets the
+        /// corner radius as a fraction of `ss = min(w, h)`.
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`), the
+        /// point's own height as a fraction of `h`; clamped
+        /// `pin 0 adj2 100000` at evaluation.
+        adj2: i32,
+    },
     /// `prstGeom prst="snip2SameRect"` — round 7's addition, the actual
     /// preset App K B.9's confirmed bug names:
     /// `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
@@ -2313,6 +2341,123 @@ fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i3
 /// angle's own offset. Returns the sweep's vertices **excluding** the
 /// start point (the caller already recorded it), so an `arcTo` extends a
 /// contour exactly the way an `a:lnTo` run does.
+/// How many straight chords each of `rightBrace`'s four quarter arcs is
+/// flattened into. A chorded quarter arc of radius `r` over `n` segments
+/// is within `r * (1 - cos(pi / (4 * n)))` of the true arc; at `n = 12`
+/// that is `r / 2300`, i.e. under a hundredth of a pixel for the widest
+/// brace in this corpus (`hc = 24px`). Flattening at all is what lets the
+/// brace ride [`PathKind::curve_points`]' own polyline-of-exact-cubics
+/// encoding, the same encoding `bentConnector*` already uses, rather than
+/// needing a second open-path entry point in the backend.
+const RIGHT_BRACE_ARC_STEPS: usize = 12;
+
+/// `prstGeom prst="rightBrace"`'s own path, in the preset's own
+/// `[0,w] x [0,h]` local box, as an open polyline ready for
+/// [`PathKind::curve_points`]' `poly` encoder.
+///
+/// **Provenance.** This preset's `<a:gdLst>` was *not* fetched; unlike the
+/// `flowChart*`/`snip*`/`chevron` families above, it is reconstructed from
+/// ECMA-376's own guide vocabulary and then verified point by point
+/// against three real PowerPoint-exported braces. Writing `hc = w/2` and
+/// `ss = min(w, h)`:
+///
+/// ```text
+/// a2 = pin 0 adj2 100000          y3 = h * a2 / 100000     (the point)
+/// q3 = min(a2, 100000 - a2) / 2   maxAdj = q3 * h / ss
+/// a1 = pin 0 adj1 maxAdj          y1 = ss * a1 / 100000    (corner radius)
+/// y2 = y3 - y1                    y4 = h - y1
+/// ```
+///
+/// and the path is four quarter-ellipse arcs of radii `(hc, y1)` joined by
+/// two straight spine runs at `x = hc`:
+///
+/// ```text
+/// (l,t) --arc(c=(l ,y1   ))--> (hc,y1)     --line--> (hc,y2)
+///       --arc(c=(r ,y2   ))--> (r ,y3)                        <- the point
+///       --arc(c=(r ,y3+y1))--> (hc,y3+y1) --line--> (hc,y4)
+///       --arc(c=(l ,y4   ))--> (l ,b)
+/// ```
+///
+/// Each arc's centre sits at the *corner* it turns around, which is what
+/// makes all four meet the spine with a vertical tangent. The two middle
+/// arcs meet each other at `(r, y3)` with **opposed** horizontal tangents:
+/// that reversal is the brace's own sharp point, not an artifact, and it
+/// is exactly what the export shows (a flat, one-stroke-width horizontal
+/// spike out to `r`, not a rounded tip).
+///
+/// **The measurements** (PowerPoint exports at 960x720, 9525 EMU/px, all
+/// three braces stroked `w="38100"` = 4px):
+///
+/// | fixture | box px | `adj1` | predicted `y1` | measured |
+/// |---|---|---|---|---|
+/// | `…id_5864` s22 "Right Brace 2" | 824..872 x 160..448 | 8333 | 4.00 | spine-only from y=164, point at y=304 |
+/// | `…id_5864` s22 "Right Brace 4" | 792..816 x 528..640 | 8333 | 2.00 | spine-only from y=530, point at y=584 |
+/// | `poi_at.ecodesign…` s21 "AutoShape 11" | 525.0..547.7 x 450.0..540.8 | 33395 | 7.57 | spine-only from y=457, point at y=495 |
+///
+/// In all three the spine's own painted centre sits at `hc` (848, 804,
+/// 536.3) and the point reaches `r` exactly. The third is the one that
+/// pins the `ss` basis *and* a non-default `adj1`: its box is 22.67 x
+/// 90.83 px, so an `h`-based radius would be 30.3px and an `ss`-based one
+/// 7.57px, and the export measures 7.5.
+///
+/// A degenerate box (`w <= 0 || h <= 0`) never reaches here —
+/// [`PathKind::curve_points`] rejects it first, the same guard every other
+/// kind in that method shares.
+fn right_brace_local_points(adj1: i32, adj2: i32, w: f64, h: f64) -> Vec<(f64, f64)> {
+    let ss = w.min(h);
+    let a2 = f64::from(adj2).clamp(0.0, 100_000.0);
+    let q3 = a2.min(100_000.0 - a2) / 2.0;
+    // `ss > 0` is guaranteed by `curve_points`' own degenerate-box guard,
+    // but a division is cheap to make unconditionally safe (REL-REQ-5).
+    let max_adj = if ss > 0.0 { q3 * h / ss } else { 0.0 };
+    let a1 = f64::from(adj1).clamp(0.0, max_adj.max(0.0));
+    let y1 = ss * a1 / 100_000.0;
+    let y3 = h * a2 / 100_000.0;
+    let y2 = y3 - y1;
+    let y4 = h - y1;
+    let hc = w / 2.0;
+
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(4 * RIGHT_BRACE_ARC_STEPS + 6);
+    // One quarter-ellipse arc from `start_deg` to `end_deg` about
+    // `(cx, cy)` with per-axis radii `(hc, y1)`, in ECMA's own
+    // screen-space angle convention (0 = +x, growing clockwise because y
+    // grows downward). The arc's own first point is dropped when it would
+    // repeat the previous one, so the polyline never carries a
+    // zero-length segment (which `poly` would encode as a degenerate
+    // cubic).
+    let arc = |cx: f64, cy: f64, start_deg: f64, end_deg: f64, out: &mut Vec<(f64, f64)>| {
+        for i in 0..=RIGHT_BRACE_ARC_STEPS {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / RIGHT_BRACE_ARC_STEPS as f64;
+            let th = (start_deg + (end_deg - start_deg) * t).to_radians();
+            let p = (cx + hc * th.cos(), cy + y1 * th.sin());
+            let repeats_previous = match out.last() {
+                Some(&(px, py)) => {
+                    (px - p.0).abs() <= f64::EPSILON && (py - p.1).abs() <= f64::EPSILON
+                }
+                None => false,
+            };
+            if !repeats_previous {
+                out.push(p);
+            }
+        }
+    };
+
+    arc(0.0, y1, 270.0, 360.0, &mut pts); // (l,t) -> (hc, y1)
+    pts.push((hc, y2));
+    arc(w, y2, 180.0, 90.0, &mut pts); // (hc,y2) -> (r, y3), the point
+    arc(w, y3 + y1, 270.0, 180.0, &mut pts); // (r,y3) -> (hc, y3+y1)
+    pts.push((hc, y4));
+    arc(0.0, y4, 0.0, 90.0, &mut pts); // (hc,y4) -> (l, b)
+
+    // A degenerate `y1 = 0` collapses every arc onto its own chord, which
+    // can leave two identical consecutive points where a spine run meets
+    // one; `arc` already skips those, and this keeps the two hand-pushed
+    // spine points honest too.
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() <= f64::EPSILON && (a.1 - b.1).abs() <= f64::EPSILON);
+    pts
+}
+
 #[must_use]
 pub fn arc_to_points_emu(
     wr: i64,
@@ -2592,6 +2737,7 @@ impl PathKind {
             | PathKind::CurvedConnector5 { .. }
             // Open, stroke-only polylines — same contract as the
             // `curvedConnector*` family above; see [`Self::curve_points`].
+            | PathKind::RightBrace { .. }
             | PathKind::BentConnector3 { .. }
             | PathKind::BentConnector5 { .. }
             | PathKind::Line
@@ -3003,6 +3149,13 @@ impl PathKind {
                     (x3, h),
                     (w, h),
                 ]))
+            }
+            // `rightBrace`: four quarter-ellipse arcs joined by two
+            // straight spine runs — see [`right_brace_local_points`] for
+            // the guide reconstruction and the export measurements that
+            // verified it.
+            PathKind::RightBrace { adj1, adj2 } => {
+                Some(poly(&right_brace_local_points(adj1, adj2, w, h)))
             }
             // `line`/`straightConnector1`: one straight segment corner
             // to corner. Both endpoints are corners of the local frame
@@ -6683,6 +6836,162 @@ mod tests {
     }
 
     /// Both are open, stroke-only paths: no closed-polygon vertex list.
+    /// Every key vertex of `rightBrace`'s own reconstructed path, at the
+    /// two boxes `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22
+    /// really authors, against what the PowerPoint export really paints
+    /// (`right_brace_local_points`'s own measurement table). Before this
+    /// kind existed the preset had no arm at all in
+    /// `xenon_core::shape_kind` and painted its bounding rectangle.
+    #[test]
+    fn right_brace_vertices_match_the_measured_powerpoint_export() {
+        // "Right Brace 2": 457200 x 2743200 EMU = 48 x 288 device px.
+        let pts = right_brace_local_points(8_333, 50_000, 48.0, 288.0);
+        let first = pts[0];
+        let last = pts[pts.len() - 1];
+        assert!(
+            first.0.abs() < 1e-9 && first.1.abs() < 1e-9,
+            "the brace starts at the box's own top-left corner, got {first:?}"
+        );
+        assert!(
+            last.0.abs() < 1e-9 && (last.1 - 288.0).abs() < 1e-9,
+            "and ends at its bottom-left corner, got {last:?}"
+        );
+        // ss = min(48, 288) = 48, so y1 = 48 * 8333/100000 = 3.99984 --
+        // the export's own top arc stops and the spine starts at y = 164
+        // in a box whose top edge is y = 160.
+        let y1: f64 = 48.0 * 8_333.0 / 100_000.0;
+        assert!((y1 - 4.0).abs() < 0.01, "corner radius {y1} should measure 4px");
+        // The spine: a single straight run from (hc, y1) to (hc, y2),
+        // i.e. two consecutive vertices both at hc = 24 -- which is where
+        // the export paints its own 4px-wide spine (columns 846..849 in a
+        // box starting at x = 824). All four of the brace's own vertical
+        // tangent points must land there.
+        let on_spine: Vec<(f64, f64)> = pts
+            .iter()
+            .copied()
+            .filter(|p| (p.0 - 24.0).abs() < 1e-9)
+            .collect();
+        assert_eq!(
+            on_spine.len(),
+            4,
+            "four spine endpoints (two runs), got {on_spine:?}"
+        );
+        let ys: Vec<f64> = on_spine.iter().map(|p| p.1).collect();
+        for (got, want) in ys.iter().zip([y1, 144.0 - y1, 144.0 + y1, 288.0 - y1]) {
+            assert!((got - want).abs() < 1e-6, "spine y {got} should be {want}");
+        }
+        // The point: exactly (r, y3) with y3 = h/2 at the default adj2 --
+        // the export's own spike reaches column 872..873 at row 303..304
+        // in a box spanning x 824..872, y 160..448.
+        let tip = pts
+            .iter()
+            .copied()
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .unwrap();
+        assert!(
+            (tip.0 - 48.0).abs() < 1e-9 && (tip.1 - 144.0).abs() < 1e-9,
+            "the brace points at (r, h/2), got {tip:?}"
+        );
+
+        // "Right Brace 4": 228600 x 1066800 EMU = 24 x 112 device px --
+        // half the width, so an `ss`-scaled radius halves with it, and
+        // the export's own arc really does stop at y = 530 in a box
+        // whose top edge is 528.
+        let small = right_brace_local_points(8_333, 50_000, 24.0, 112.0);
+        let y1_small: f64 = 24.0 * 8_333.0 / 100_000.0;
+        assert!((y1_small - 2.0).abs() < 0.01, "got {y1_small}");
+        let tip_small = small
+            .iter()
+            .copied()
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .unwrap();
+        assert!(
+            (tip_small.0 - 24.0).abs() < 1e-9 && (tip_small.1 - 56.0).abs() < 1e-9,
+            "got {tip_small:?}"
+        );
+    }
+
+    /// The corner radius scales with `ss = min(w, h)`, **not** with `h`.
+    /// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+    /// slide21's brace is the fixture that settles it: 215900 x 865188
+    /// EMU = 22.67 x 90.83 device px with an authored `adj1="33395"`, so
+    /// an `h`-based radius would be 30.3px and an `ss`-based one 7.57px,
+    /// and the export's own spine starts 7.5px below the box's top edge.
+    #[test]
+    fn right_brace_corner_radius_scales_with_the_short_side_not_the_height() {
+        let (w, h) = (215_900.0 / 9525.0, 865_188.0 / 9525.0);
+        let pts = right_brace_local_points(33_395, 50_000, w, h);
+        // The first point at which the path reaches the spine is the top
+        // arc's own end, at y = y1.
+        let arc_end = pts
+            .iter()
+            .find(|p| (p.0 - w / 2.0).abs() < 1e-9)
+            .copied()
+            .expect("the top arc must reach the spine");
+        let ss_based = w * 33_395.0 / 100_000.0;
+        let h_based = h * 33_395.0 / 100_000.0;
+        assert!(
+            (arc_end.1 - ss_based).abs() < 1e-6,
+            "y1 = {} should be the ss-based {ss_based}, not the h-based {h_based}",
+            arc_end.1
+        );
+        assert!((ss_based - 7.57).abs() < 0.01, "{ss_based}");
+    }
+
+    /// `a1` is pinned to `maxAdj = q3 * h / ss` (`q3 = min(a2, 100000-a2)
+    /// / 2`), which at the default `adj2` caps the corner radius at a
+    /// quarter of the height -- without it an authored over-large `adj1`
+    /// would push the top arc past the point and fold the brace over
+    /// itself. No corpus fixture reaches the bound (both authored values,
+    /// 8333 and 33395, sit well under it), so this is the guide
+    /// constraint under test, not a measured appearance.
+    #[test]
+    fn right_brace_clamps_adj1_to_its_max_adj_bound() {
+        let (w, h) = (48.0, 288.0);
+        let pts = right_brace_local_points(900_000, 50_000, w, h);
+        let arc_end = pts
+            .iter()
+            .find(|p| (p.0 - w / 2.0).abs() < 1e-9)
+            .copied()
+            .unwrap();
+        assert!(
+            (arc_end.1 - h / 4.0).abs() < 1e-6,
+            "clamped y1 = {} should be h/4 = {}",
+            arc_end.1,
+            h / 4.0
+        );
+        // A negative adjustment pins to zero rather than inverting the
+        // arc (REL-REQ-5).
+        let flat = right_brace_local_points(-5_000, 50_000, w, h);
+        assert!(
+            flat.iter().all(|p| p.1 >= -1e-9 && p.1 <= h + 1e-9),
+            "a pinned-to-zero radius keeps every vertex inside the box"
+        );
+    }
+
+    /// The painted path really is the open polyline-of-cubics encoding
+    /// this kind shares with `bentConnector*`, not a polygon: 1 + 3n
+    /// points, no `polygon_points` list, and a `None` for a degenerate
+    /// box like every other curve kind.
+    #[test]
+    fn right_brace_rides_the_open_cubic_encoding_and_has_no_polygon_points() {
+        let kind = PathKind::RightBrace {
+            adj1: 8_333,
+            adj2: 50_000,
+        };
+        let pts = kind.curve_points(457_200, 2_743_200).unwrap();
+        assert!(pts.len() >= 4 && (pts.len() - 1) % 3 == 0, "{}", pts.len());
+        assert_eq!(kind.polygon_points(), None);
+        assert_eq!(kind.curve_points(0, 2_743_200), None);
+        assert_eq!(kind.curve_points(457_200, 0), None);
+        // Every vertex stays inside the shape's own box: the brace never
+        // reaches outside it, unlike the callout kinds' tails.
+        for (x, y) in pts {
+            assert!((-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y), "{x},{y}");
+        }
+    }
+
     #[test]
     fn bent_connectors_have_no_polygon_points() {
         assert_eq!(PathKind::BentConnector3 { adj1: 50_000 }.polygon_points(), None);

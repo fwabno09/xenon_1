@@ -1489,6 +1489,20 @@ fn paint_scene(
             // backend entry point.
             | PathKind::BentConnector3 { .. }
             | PathKind::BentConnector5 { .. }
+            // `rightBrace` joins this arm on exactly the same terms as
+            // the connectors above, and for the same two reasons: its own
+            // real `<a:path fill="none">` makes it never-filled no matter
+            // how the shape's fill resolved, and `PathKind::curve_points`
+            // hands it over in the identical polyline-of-exact-cubics
+            // encoding. What it *stops* doing is what the confirmed bug
+            // was: routed through `PathKind::Rect` below it stroked the
+            // brace's bounding box, painting a rectangle for a brace
+            // (`PathKind::RightBrace`'s own doc comment names the
+            // fixture). It is not a connector, so it never appears in
+            // `line_ends` and the arrowhead block below is simply not
+            // entered for it — the same way a `bentConnector*` with no
+            // authored `a:headEnd`/`a:tailEnd` already skips it.
+            | PathKind::RightBrace { .. }
             // Round 11: `line`/`straightConnector1` join this arm
             // on the same terms. Their path is the degenerate case
             // of `bentConnector*`'s polyline -- one straight

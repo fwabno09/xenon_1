@@ -554,6 +554,26 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "chevron" => PathKind::Chevron {
             adj: extract_adj_guide_value(text).unwrap_or(CHEVRON_DEFAULT_ADJ),
         },
+        // PowerPoint's "Right Brace" (`}`). `grep -c rightBrace` over
+        // this file returned 0 before this arm existed, so both braces on
+        // `Test_Examples/pptx/
+        // poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // slide22 — and the one on `poi_at.ecodesign.www_downloads_
+        // Vertiefungsvortrag_elektronik.pptx` slide21 — fell through to
+        // the `_ => PathKind::Rect` bounding box below and painted as
+        // plain stroked rectangles. Two adjustments, both stored raw and
+        // clamped at evaluation (`xenon_raster::scene::
+        // right_brace_local_points`, which also carries this preset's own
+        // guide reconstruction and the export measurements verifying it).
+        //
+        // This is the whole corpus's brace/bracket census: `rightBrace`
+        // is the only member of the family (`leftBrace`, `leftBracket`,
+        // `rightBracket`, `bracePair`, `bracketPair`) that any fixture
+        // authors at all, so no sibling is mapped here on speculation.
+        "rightBrace" => PathKind::RightBrace {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(RIGHT_BRACE_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(RIGHT_BRACE_DEFAULT_ADJ2),
+        },
         _ => PathKind::Rect,
     }
 }
@@ -917,6 +937,24 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// confirming it. See `xenon_raster::scene::PathKind::Chevron`'s own doc
 /// comment for the full two-stage account.
 const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
+
+/// `rightBrace`'s own `<a:avLst>` default `adj1` — the corner radius as a
+/// fraction of `ss = min(w, h)`. Both corpus decks author
+/// `<a:prstGeom prst="rightBrace"><a:avLst/>` or an explicit
+/// `adj2="50000"`, and the resulting corner radii measured off the
+/// PowerPoint exports (4.0px in a 48x288px box, 2.0px in a 24x112px one)
+/// are `8333/100000` of `ss` to within the exports' own half-pixel
+/// rasterisation offset. See `xenon_raster::scene::
+/// right_brace_local_points` for the full measurement table.
+const RIGHT_BRACE_DEFAULT_ADJ1: i32 = 8_333;
+
+/// `rightBrace`'s own `<a:avLst>` default `adj2` — the point's own height
+/// as a fraction of `h`, i.e. a brace that points at its own vertical
+/// centre. Confirmed directly: the one corpus brace that writes the guide
+/// out explicitly (`poi_at.ecodesign.www_downloads_Vertiefungsvortrag_
+/// elektronik.pptx` slide21) writes exactly `50000`, and both braces that
+/// leave `<a:avLst/>` empty point at their own centre in the export.
+const RIGHT_BRACE_DEFAULT_ADJ2: i32 = 50_000;
 
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by
 /// `snip1Rect`'s own single `adj` and `snip2SameRect`'s own `adj1`
@@ -2958,6 +2996,42 @@ fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// `grep -c rightBrace crates/xenon-core/src/shape_kind.rs` returned
+    /// `0` before this arm existed, so every `prstGeom prst="rightBrace"`
+    /// in the corpus took the `_ => PathKind::Rect` fallback and painted
+    /// its bounding rectangle. Both authored forms are covered: an empty
+    /// `<a:avLst/>` (both braces on `poi_aascu.org_workarea_downloadasset
+    /// .aspx_id=5864.pptx` slide22) and explicit guides (`poi_at.
+    /// ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+    /// slide21's `adj1="33395" adj2="50000"`).
+    #[test]
+    fn right_brace_maps_to_its_own_kind_with_both_adjustments_resolved() {
+        assert_eq!(
+            preset_name_kind("rightBrace", "<a:avLst/>"),
+            PathKind::RightBrace {
+                adj1: 8_333,
+                adj2: 50_000
+            },
+            "an empty avLst takes the preset's own defaults, not Rect"
+        );
+        assert_eq!(
+            preset_name_kind(
+                "rightBrace",
+                r#"<a:avLst><a:gd name="adj1" fmla="val 33395"/><a:gd name="adj2" fmla="val 50000"/></a:avLst>"#
+            ),
+            PathKind::RightBrace {
+                adj1: 33_395,
+                adj2: 50_000
+            }
+        );
+        // Not speculatively extended to the rest of the brace/bracket
+        // family: no corpus fixture authors one, so they keep the honest
+        // bounding-box fallback.
+        for prst in ["leftBrace", "bracePair", "leftBracket", "rightBracket", "bracketPair"] {
+            assert_eq!(preset_name_kind(prst, "<a:avLst/>"), PathKind::Rect, "{prst}");
+        }
+    }
     use xenon_model::tree::{ChildRef, Picture, Shape, SpPr, SrcRect};
     use xenon_xml::emit::Anchor;
 
