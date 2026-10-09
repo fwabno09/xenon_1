@@ -251,6 +251,10 @@ fn match_placeholder_shape<'a>(
 /// This is a narrowing of where rule 1 applies, not a reversal of it:
 /// `idx` still wins outright, type ignored, on the link the table is
 /// about ([`tests::layout_level_still_ignores_type_once_idx_matches_picture_with_caption`]).
+/// `specs/spec04.tex` now states the second hop's rule in its own right,
+/// as the "Scope: the second hop inverts rules 1 and 3" paragraph under
+/// that table, so the narrowing is recorded where the table is read and
+/// not only here.
 const fn idx_is_the_primary_key_at(level: PlaceholderLevel) -> bool {
     matches!(level, PlaceholderLevel::Layout)
 }
