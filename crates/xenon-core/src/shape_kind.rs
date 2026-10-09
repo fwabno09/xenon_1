@@ -616,6 +616,64 @@ pub enum PresetTextRect {
     /// `idx`/`idy`/`il`/`ir`/`it`/`ib` pair of formulas, for the same
     /// reason their fill sub-path is the identical arc geometry.
     InscribedEllipse,
+    /// `diamond`'s own `<a:rect l="wd4" t="hd4" r="ir" b="ib"/>` with
+    /// `ir = 3w/4` and `ib = 3h/4` -- the box inset one quarter on every
+    /// side, i.e. `w/2` by `h/2` centred, which is the maximal-area
+    /// axis-aligned rectangle inscribed in the rhombus for the same
+    /// reason [`Self::InscribedEllipse`]'s is for the ellipse.
+    ///
+    /// Shared, exactly, by the two `@prst` names [`preset_name_kind`]
+    /// already aliases onto [`PathKind::Diamond`]
+    /// (`flowChartDecision`/`flowChartSort`): both declare the identical
+    /// `ir`/`ib` guides and the identical rect.
+    ///
+    /// Measured on `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3's
+    /// own `prst="diamond"` ("Raute 7", `ext (2071702, 1071570)` =
+    /// 217.5 by 112.5px): the real PowerPoint export breaks "With
+    /// Action (Sound)" over **three** centred lines, which needs a
+    /// content box no wider than `217.5/2 - 2 * 9.6 = 89.6px`; this
+    /// engine, measuring against the full box, took two.
+    InscribedDiamond,
+    /// `flowChartMerge`'s own `<a:rect l="wd4" t="t" r="x2" b="vc"/>`
+    /// with `x2 = 3w/4` -- the upper half of the box, middle half
+    /// horizontally. The preset is a downward-pointing triangle, so
+    /// unlike every variant above this rect is **not centred in the
+    /// box**: it sits in the half the shape is actually wide in.
+    ///
+    /// Shared by `flowChartOfflineStorage`, which [`preset_name_kind`]
+    /// already aliases onto the same [`PathKind::FlowChartMerge`]
+    /// geometry and whose own rect is the identical
+    /// `l="wd4" t="t" r="3w/4" b="vc"`.
+    FlowChartMerge,
+    /// `triangle`'s own `<a:rect l="x1" t="vc" r="x3" b="b"/>` with
+    /// `a = pin 0 adj 100000`, `x1 = w*a/200000` and `x3 = x1 + wd2` --
+    /// the lower half of the box, in a `w/2`-wide column whose left edge
+    /// tracks the apex: at the default `adj = 50000` that column is
+    /// centred (`w/4 .. 3w/4`), and an off-centre apex slides it without
+    /// changing its width.
+    ///
+    /// `flowChartExtract` shares this at exactly `adj = 50000` -- its
+    /// own rect is literally `l="wd4" t="vc" r="3w/4" b="b"` and it
+    /// declares no `avLst` -- the same pinning [`preset_name_kind`]
+    /// already gives its path.
+    ///
+    /// Measured on `Test_Examples/pptx/poi_aascu.org_workarea_
+    /// downloadasset.aspx_id=5864.pptx` slide21's own `prst="triangle"`
+    /// ("Isosceles Triangle 9", `off (3733800, 4953000)`,
+    /// `ext (2743200, 1447800)` = a box at x 392..680, y 520..672): the
+    /// real PowerPoint export breaks "The Tripod" over two lines centred
+    /// on column 535, against this rect's own predicted centre of 536,
+    /// where this engine paints one 133px-wide line -- the `w/2 = 144px`
+    /// column minus its two 9.6px insets is 124.8px, which "The Tripod"
+    /// does not fit.
+    LowerTriangle {
+        /// ECMA's own `adj` in raw Pct1000 units (default
+        /// [`TRIANGLE_DEFAULT_ADJ`]), the apex's horizontal position as
+        /// a fraction of `w` -- the same guide
+        /// [`PathKind::Triangle`]'s own `adj` carries, clamped the same
+        /// `pin 0 adj 100000` way at evaluation time.
+        adj: i32,
+    },
 }
 
 /// `1/sqrt(2)` as an exact rational, to sixteen significant decimal
@@ -663,7 +721,7 @@ pub fn prst_geom_text_rect(sp_pr_bag: &UnknownBag) -> PresetTextRect {
     let Some(prst) = extract_own_attr(text, 0, "prst") else {
         return PresetTextRect::BoundingBox;
     };
-    preset_name_text_rect(&prst)
+    preset_name_text_rect(&prst, text)
 }
 
 /// The `@prst` name -> [`PresetTextRect`] mapping itself, factored out of
@@ -672,20 +730,27 @@ pub fn prst_geom_text_rect(sp_pr_bag: &UnknownBag) -> PresetTextRect {
 /// rather than a raw bag span can reuse the one table instead of
 /// duplicating its arms.
 ///
-/// Takes no `avLst` span, unlike [`preset_name_kind`]: neither of the
-/// presets mapped here has an `adj` guide reaching its own `a:rect` (the
-/// inscribed-ellipse guides are `cos`/`sin` of fixed angles over
-/// `wd2`/`hd2` and nothing else). A preset whose rect *does* depend on
-/// its own adjust values — `triangle`'s `a:rect l="x1" t="vc" r="x3"
-/// b="b"` resolves through `pin 0 adj maxAdj`, for instance — would need
-/// that span, and adding one here is the right move at the point such a
-/// preset is measured, not before.
+/// `av_lst_text` is the span the `adj` extractor scans, exactly as
+/// [`preset_name_kind`]'s own argument of that name is. Only
+/// [`PresetTextRect::LowerTriangle`] reads it (its rect's left edge
+/// tracks the apex); every other preset mapped here resolves its rect
+/// from `w`/`h` alone. A caller with no raw span to offer passes `""`
+/// and gets ECMA's own documented default, the same disclosed narrowing
+/// [`preset_name_kind`] already records for that case.
 #[must_use]
-pub fn preset_name_text_rect(prst: &str) -> PresetTextRect {
+pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
     match prst {
         "ellipse" | "flowChartConnector" | "flowChartOr" | "flowChartSummingJunction" => {
             PresetTextRect::InscribedEllipse
         }
+        "diamond" | "flowChartDecision" | "flowChartSort" => PresetTextRect::InscribedDiamond,
+        "flowChartMerge" | "flowChartOfflineStorage" => PresetTextRect::FlowChartMerge,
+        "triangle" => PresetTextRect::LowerTriangle {
+            adj: extract_adj_guide_value(av_lst_text).unwrap_or(TRIANGLE_DEFAULT_ADJ),
+        },
+        "flowChartExtract" => PresetTextRect::LowerTriangle {
+            adj: TRIANGLE_DEFAULT_ADJ,
+        },
         _ => PresetTextRect::BoundingBox,
     }
 }
@@ -736,6 +801,32 @@ pub fn preset_text_rect_insets_emu(
             let dx = half_margin(w_emu);
             let dy = half_margin(h_emu);
             (dx, dy, dx, dy)
+        }
+        // `l = wd4`, `r = 3w/4`, `t = hd4`, `b = 3h/4` -- one quarter in
+        // from every edge.
+        PresetTextRect::InscribedDiamond => {
+            let dx = round_emu(i128::from(w_emu), 4);
+            let dy = round_emu(i128::from(h_emu), 4);
+            (dx, dy, dx, dy)
+        }
+        // `l = wd4`, `r = 3w/4`, `t = t`, `b = vc` -- the upper half.
+        PresetTextRect::FlowChartMerge => {
+            let dx = round_emu(i128::from(w_emu), 4);
+            (dx, 0, dx, h_emu - round_emu(i128::from(h_emu), 2))
+        }
+        // `l = x1 = w*a/200000`, `r = x3 = x1 + wd2` (so the right INSET
+        // is `w/2 - x1`), `t = vc`, `b = b` -- the lower half, in a
+        // `w/2`-wide column starting at the apex-tracking `x1`.
+        PresetTextRect::LowerTriangle { adj } => {
+            let pinned = i128::from(adj.clamp(0, 100_000));
+            let x1 = round_emu(i128::from(w_emu) * pinned, 200_000);
+            let half_w = round_emu(i128::from(w_emu), 2);
+            (
+                x1,
+                round_emu(i128::from(h_emu), 2),
+                (half_w - x1).max(0),
+                0,
+            )
         }
     }
 }
@@ -5341,7 +5432,7 @@ mod tests {
             "flowChartSummingJunction",
         ] {
             assert_eq!(
-                preset_name_text_rect(alias),
+                preset_name_text_rect(alias, ""),
                 PresetTextRect::InscribedEllipse,
                 "{alias} declares the identical inscribed-ellipse a:rect guides"
             );
@@ -5396,6 +5487,102 @@ mod tests {
         assert_eq!(
             preset_text_rect_insets_emu(PresetTextRect::InscribedEllipse, 7_924_800, -1),
             (0, 0, 0, 0),
+        );
+    }
+
+    #[test]
+    fn diamond_merge_and_triangle_each_resolve_their_own_ecma_text_rect() {
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="diamond"><a:avLst/></a:prstGeom>"#)),
+            PresetTextRect::InscribedDiamond,
+        );
+        for alias in ["flowChartDecision", "flowChartSort"] {
+            assert_eq!(preset_name_text_rect(alias, ""), PresetTextRect::InscribedDiamond);
+        }
+        for alias in ["flowChartMerge", "flowChartOfflineStorage"] {
+            assert_eq!(preset_name_text_rect(alias, ""), PresetTextRect::FlowChartMerge);
+        }
+        assert_eq!(
+            preset_name_text_rect("triangle", ""),
+            PresetTextRect::LowerTriangle {
+                adj: TRIANGLE_DEFAULT_ADJ
+            },
+            "no authored avLst rests at ECMA's own documented default"
+        );
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="triangle"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>"#
+            )),
+            PresetTextRect::LowerTriangle { adj: 20_000 },
+            "the rect's own left edge tracks an authored apex"
+        );
+        assert_eq!(
+            preset_name_text_rect("flowChartExtract", ""),
+            PresetTextRect::LowerTriangle {
+                adj: TRIANGLE_DEFAULT_ADJ
+            },
+            "flowChartExtract declares no avLst and is pinned to the default"
+        );
+    }
+
+    #[test]
+    fn the_diamonds_text_rect_is_the_box_inset_one_quarter_on_every_side() {
+        // `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3's own
+        // `prst="diamond"` ("Raute 7"): a 217.5 by 112.5px box whose
+        // real PowerPoint export takes three lines where this engine
+        // took two -- see `PresetTextRect::InscribedDiamond`.
+        let (l, t, r, b) =
+            preset_text_rect_insets_emu(PresetTextRect::InscribedDiamond, 2_071_702, 1_071_570);
+        assert_eq!((l, r), (517_926, 517_926), "54.37px per side");
+        assert_eq!((t, b), (267_893, 267_893), "28.12px per side");
+        assert_eq!(2_071_702 - l - r, 1_035_850, "half the box, centred");
+    }
+
+    #[test]
+    fn the_flow_chart_merges_text_rect_is_the_upper_half_of_its_box() {
+        // `..._id=5864.pptx` slide33's own five text-bearing
+        // `prst="flowChartMerge"` shapes are each 1143000 by 1066800 EMU
+        // (120 by 112px).
+        let (l, t, r, b) =
+            preset_text_rect_insets_emu(PresetTextRect::FlowChartMerge, 1_143_000, 1_066_800);
+        assert_eq!((l, r), (285_750, 285_750), "w/4 per side");
+        assert_eq!(t, 0, "the rect reaches the box's own top edge");
+        assert_eq!(b, 533_400, "and stops at vc -- the half the shape is wide in");
+    }
+
+    #[test]
+    fn the_triangles_text_rect_is_a_half_width_column_tracking_its_apex() {
+        // `..._id=5864.pptx` slide21's own `prst="triangle"`: a 288 by
+        // 152px box. At the default apex the column is centred.
+        let (l, t, r, b) = preset_text_rect_insets_emu(
+            PresetTextRect::LowerTriangle {
+                adj: TRIANGLE_DEFAULT_ADJ,
+            },
+            2_743_200,
+            1_447_800,
+        );
+        assert_eq!((l, r), (685_800, 685_800), "w/4 per side -- 72px, centred");
+        assert_eq!((t, b), (723_900, 0), "the lower half of the box");
+        // An apex driven all the way left takes the column with it: the
+        // rect starts at the box's own left edge and is still w/2 wide.
+        let (l0, _, r0, _) = preset_text_rect_insets_emu(
+            PresetTextRect::LowerTriangle { adj: 0 },
+            2_743_200,
+            1_447_800,
+        );
+        assert_eq!((l0, r0), (0, 1_371_600));
+        // And ECMA's own `pin 0 adj 100000` clamp holds at both ends.
+        assert_eq!(
+            preset_text_rect_insets_emu(
+                PresetTextRect::LowerTriangle { adj: 400_000 },
+                2_743_200,
+                1_447_800,
+            ),
+            preset_text_rect_insets_emu(
+                PresetTextRect::LowerTriangle { adj: 100_000 },
+                2_743_200,
+                1_447_800,
+            ),
         );
     }
 }
