@@ -14666,6 +14666,157 @@ mod build_glyph_runs_wrapping_tests {
         glyphs.iter().map(|g| g.x_advance).sum()
     }
 
+    /// `Test_Examples/pptx/poi_alterman_security.pptx` slide10's own
+    /// "Group 3", transcribed with one of its four child rectangles. The
+    /// group declares `off(609600,1295400) ext(3048000x3962400)` against
+    /// `chOff(288,864) chExt(1920x2496)` -- a **1587.5x** child-space
+    /// remap on both axes -- and the child declares `off(288,864)
+    /// ext(1920x624)` *in that child space*, i.e. a 3048000x990600 EMU
+    /// box on the slide itself. Returns the resolved scene and the
+    /// child's own identity.
+    ///
+    /// Lifted from real XML rather than hand-built so the group walk
+    /// that produces the remap is the production one, not a transcribed
+    /// approximation of it.
+    fn alterman_scaled_group_scene() -> (ResolvedScene, ObjectId) {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:grpSp><p:nvGrpSpPr><p:cNvPr id="43011" name="Group 3"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="609600" y="1295400"/><a:ext cx="3048000" cy="3962400"/><a:chOff x="288" y="864"/><a:chExt cx="1920" cy="2496"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="43012" name="Rectangle 4"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="288" y="864"/><a:ext cx="1920" cy="624"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="none" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" b="1"/><a:t>E-Auth Level 1</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+        let raw = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = xenon_model::lift::lift_part(&raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts without an internal-invariant error")
+            .expect("shape-bearing part");
+        let scene = xenon_layout::scene::resolve_scene(&lifted.tree, 9_144_000, 6_858_000);
+        assert_eq!(
+            scene.shapes.len(),
+            1,
+            "the group contributes exactly its one child to the flattened \
+             scene (a `p:grpSp` is not itself a resolved shape): {scene:?}"
+        );
+        let id = scene.shapes[0].id;
+        (scene, id)
+    }
+
+    /// The `poi_alterman_security_s10` defect, horizontal half: a shape
+    /// inside a group whose child space is remapped 1587.5x must lay its
+    /// text out against its **device** box, not against the raw
+    /// child-space `local_ext` that
+    /// [`xenon_layout::scene::ResolvedShape::transform`] consumes as its
+    /// *input*.
+    ///
+    /// The child rectangles of that slide already resolve pixel-exact
+    /// device boxes (the control arm below pins that); it is only the
+    /// text that reads the unmapped extent. Against the raw 1920-EMU
+    /// child-space width, `apply_paragraph_alignment` centers a
+    /// 14-character line by `(1920 - lIns - rIns - line_width) / 2` --
+    /// roughly -705000 EMU, about 74px -- and paints "E-Auth Level 1"
+    /// clean outside the group, off the left edge of the slide. The real
+    /// PowerPoint export paints zero ink left of the group's own left
+    /// edge; this engine painted 1331 pixels of it.
+    #[test]
+    fn a_centered_line_in_a_scaled_group_is_centered_in_its_device_box() {
+        let (scene, shape_id) = alterman_scaled_group_scene();
+        let (min_x, _, max_x, _) = scene.shapes[0].device_aabb();
+        let device_w_emu = max_x - min_x;
+        assert_eq!(
+            device_w_emu, 3_048_000,
+            "control arm: the child rectangle's own resolved DEVICE box is \
+             already correct (1920 child-space EMU x 1587.5) -- if this \
+             ever fails the defect has moved and this test no longer \
+             measures the text half of it"
+        );
+        assert_eq!(
+            scene.shapes[0].local_ext,
+            (1_920, 624),
+            "control arm: `local_ext` really is the raw child-space extent \
+             -- the value this defect reads as if it were device space"
+        );
+
+        let run = run_with_text(shape_id, 0, 0, "E-Auth Level 1", 1800);
+        let line_w_emu = total_advance(&run.glyphs_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        // `wrap="none"`, exactly as the real fixture authors it.
+        let insets = [(
+            shape_id,
+            TextInsets {
+                wrap_none: true,
+                ..TextInsets::default()
+            },
+        )];
+        let out = build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
+        assert_eq!(out.len(), 1, "one paragraph, one run, one line: {out:?}");
+
+        let start = out[0].1.line_start_offset_emu;
+        assert!(
+            start > 0,
+            "a centered line must start INSIDE its own shape -- measured \
+             against the raw child-space extent it starts at {start} EMU, \
+             which paints the label outside the group entirely"
+        );
+        let expected =
+            (device_w_emu - DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU - line_w_emu)
+                / 2;
+        assert!(
+            (start - expected).abs() <= 1,
+            "the centered start offset must be measured against the DEVICE \
+             content box ({expected} EMU), not the child-space one -- got \
+             {start}"
+        );
+    }
+
+    /// The same defect, vertical half: `a:bodyPr@anchor="ctr"` centers
+    /// the line stack in `shape height - tIns - bIns`, and that height
+    /// came from the same unmapped `local_ext`. 624 child-space EMU is
+    /// less than the default insets alone, so the free space goes sharply
+    /// negative and the single line is dragged *above* the shape's own
+    /// top edge -- which is exactly where slide10's labels painted, on
+    /// the row boundary rather than in the row.
+    ///
+    /// Asserted as "a single centered line's baseline lands in the middle
+    /// half of the box", which is true of any sane centering and false of
+    /// both the old behaviour (baseline at ~8% of the box height) and of
+    /// a fix that forgot the insets.
+    #[test]
+    fn a_ctr_anchored_line_in_a_scaled_group_is_anchored_in_its_device_box() {
+        let (scene, shape_id) = alterman_scaled_group_scene();
+        let (_, min_y, _, max_y) = scene.shapes[0].device_aabb();
+        let device_h_emu = max_y - min_y;
+        assert_eq!(
+            device_h_emu, 990_600,
+            "control arm: 624 child-space EMU x 1587.5 -- the row height \
+             PowerPoint's own export paints"
+        );
+
+        let run = run_with_text(shape_id, 0, 0, "E-Auth Level 1", 1800);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                anchor: AnchorKind::Center,
+                wrap_none: true,
+                ..TextInsets::default()
+            },
+        )];
+        let out = build_glyph_runs(vec![run], &[], &[], &insets, &[], &[], &scene);
+        assert_eq!(out.len(), 1, "one paragraph, one run, one line: {out:?}");
+
+        let g = &out[0].1;
+        let baseline_emu =
+            (i64::from(g.line_index) + 1) * i64::from(g.sz_centipt) * 127 + g.line_top_offset_emu;
+        assert!(
+            baseline_emu >= device_h_emu / 4 && baseline_emu <= 3 * device_h_emu / 4,
+            "a single ctr-anchored line's baseline must land in the middle \
+             half of the shape's own DEVICE box (0..{device_h_emu} EMU) -- \
+             got {baseline_emu}, which against the raw child-space height \
+             sits hard against the shape's own top edge"
+        );
+    }
+
     /// The `poi_customGeo.pptx` slide41 defect, at this function's own
     /// level: one paragraph that fits a shape's full box but NOT the
     /// rectangle inscribed in that box's ellipse. A shape whose
