@@ -79,7 +79,7 @@ use crate::text::{
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
     resolve_slide_text_insets_with_chain, resolve_slide_text_insets_with_chain_and_master_tx_styles,
-    resolve_slide_text_runs_with_chain,
+    resolve_slide_text_runs_with_chain_and_fonts,
     shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
     ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
     ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
@@ -1327,7 +1327,18 @@ pub fn resolve_slide_scene_with_theme(
     // `crate::theme::default_text_style_color`'s own doc comment for the
     // real fixture bug it closes (`lo_sd_tdf123684.pptx` slide1's own
     // non-placeholder "TextBox 3").
-    let mut text_runs = resolve_slide_text_runs_with_chain(
+    // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
+    // same already-parsed `theme_raw` every other theme-backed resolver
+    // above uses. An unresolvable theme degrades to `FontScheme::default`
+    // (both slots `None`), which reproduces the pre-theme-awareness
+    // Carlito fallback exactly, same best-effort posture as `scheme`.
+    //
+    // Resolved BEFORE the text runs, not after: a WordArt shape's own
+    // fit-to-rect solve needs the same `+mn-lt` slot to measure against
+    // the face it will actually paint with (`xenon_core::text::
+    // word_art_run_face`). Nothing else in the resolve moved.
+    let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
+    let mut text_runs = resolve_slide_text_runs_with_chain_and_fonts(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
@@ -1336,13 +1347,8 @@ pub fn resolve_slide_scene_with_theme(
         presentation_raw,
         &clr_map,
         &scheme,
+        &font_scheme,
     );
-    // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
-    // same already-parsed `theme_raw` every other theme-backed resolver
-    // above uses. An unresolvable theme degrades to `FontScheme::default`
-    // (both slots `None`), which reproduces the pre-theme-awareness
-    // Carlito fallback exactly, same best-effort posture as `scheme`.
-    let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     // Same four chain roots `text_runs` above already walks -- bold must
     // not resolve on a shallower chain than the `@cap`/`sz` authored
     // beside it on the very same `a:defRPr` (`poi_60810.pptx` slide1's
@@ -2177,7 +2183,7 @@ fn resolve_inherited_background_shapes(
         resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let unpaintable = slide_unpaintable_ids(&bg_tree);
     let ole_objects = slide_ole_object_ids(&bg_tree);
-    let text_runs = resolve_slide_text_runs_with_chain(
+    let text_runs = resolve_slide_text_runs_with_chain_and_fonts(
         &bg_tree,
         None,
         chain_master,
@@ -2186,6 +2192,7 @@ fn resolve_inherited_background_shapes(
         presentation_raw,
         clr_map,
         scheme,
+        font_scheme,
     );
     let run_styles = resolve_slide_run_styles(&bg_tree, font_scheme);
     // The `_with_chain` variants, with `chain_master` as this tier's own

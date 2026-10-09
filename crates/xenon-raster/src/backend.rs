@@ -517,6 +517,83 @@ pub enum TextWarpPreset {
     /// height is left. See [`TextWarpBand::envelope_at`] for the exact
     /// curves and the PowerPoint measurements they were checked against.
     DeflateInflate,
+    /// `textWave1` — one band of constant height carried bodily up and
+    /// down by **one** full wave period across the rect's width, the
+    /// trough a quarter of the way in. See [`TextWarpBand::envelope_at`].
+    Wave1,
+    /// `textWave2` — [`TextWarpPreset::Wave1`]'s own wave with the sign
+    /// reversed: the crest a quarter of the way in, the trough three
+    /// quarters.
+    Wave2,
+    /// `textDoubleWave1` — [`TextWarpPreset::Wave1`]'s band and wave with
+    /// **two** periods across the rect's width instead of one.
+    DoubleWave1,
+    /// `textWave4` — [`TextWarpPreset::DoubleWave1`] with the sign
+    /// reversed, the same way [`TextWarpPreset::Wave2`] reverses
+    /// [`TextWarpPreset::Wave1`]. (ECMA's own name for PowerPoint's
+    /// "Double Wave 2".)
+    Wave4,
+    /// `textCanUp` — one band of constant height, flush with the rect's
+    /// top at the horizontal centre and sagging towards both edges, so
+    /// the line arches up over the middle of the shape.
+    CanUp,
+    /// `textCanDown` — [`TextWarpPreset::CanUp`] mirrored top to bottom:
+    /// the band is flush with the rect's **bottom** at the centre and
+    /// rises towards both edges, so the line dips in the middle.
+    CanDown,
+}
+
+/// One period of the wave [`TextWarpPreset::Wave1`] and its three
+/// siblings carry their band along, evaluated at `u` periods from the
+/// rect's left edge: `0` at `u = 0`, `-1` (up, towards the rect's top) a
+/// quarter period in, `0` at the half period, `+1` three quarters in.
+///
+/// **Two parabolic half-periods, not a sine.** ECMA's preset warp paths
+/// are Béziers, and a wave half-period written as a cubic whose two
+/// control points are evenly spaced across it reduces exactly to the
+/// parabola `4s(1 - s)` — `x` comes out linear in the Bézier parameter,
+/// so the curve is a parabola in `(x, y)` and not the cubic-in-`x` shape
+/// a reader might expect. The two differ from a true sine by at most 5%
+/// of the amplitude (0.6 px on the fixture below), which is inside this
+/// measurement, but they differ from *each other* by much more: fitted
+/// against the eight columns of the "Text Wave 1" cap bar in
+/// `lo_sd_tdf114848` slide 2, the parabola's implied constant offset
+/// holds to 1.0 px where a cubic-in-`x` wave's drifts over 2.7 px.
+///
+/// Periodic rather than clamped past either rect edge, so a glyph's own
+/// side bearing carrying `x` just outside the rect continues the wave
+/// smoothly — the extension is C1 (both sides approach the wrap with
+/// slope `-8`) and so leaves no kink at the edge, which is the same
+/// posture [`TextWarpPreset::DeflateInflate`] takes by extrapolating.
+fn wave_at(u: f32) -> f32 {
+    let p = u - u.floor();
+    if p < 0.5 {
+        let s = p * 2.0;
+        -4.0 * s * (1.0 - s)
+    } else {
+        let s = p * 2.0 - 1.0;
+        4.0 * s * (1.0 - s)
+    }
+}
+
+/// [`TextWarpPreset::Wave1`] and its three siblings' shared band: a
+/// constant-height band whose own edges sit `y1` inside the rect's top
+/// and bottom, displaced bodily by `±y1` as [`wave_at`] runs through
+/// `periods` periods across the rect's width.
+///
+/// `sign` is `+1` for the two presets whose wave dips first
+/// (`textWave1`, `textDoubleWave1`) and `-1` for the two that rise first
+/// (`textWave2`, `textWave4`).
+fn wave_band(x: f32, frame_w: f32, frame_h: f32, adj: i32, periods: f32, sign: f32) -> (f32, f32) {
+    let h = frame_h;
+    // `y1 >= h/2` would invert the band; `pin` to a half keeps the
+    // envelope a band and not a crossed pair of curves, the same
+    // degrade-don't-fabricate clamp `DeflateInflate` applies to its own
+    // `adj`.
+    let y1 = adj.clamp(0, 50_000) as f32 * h / 100_000.0;
+    let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
+    let d = sign * y1 * wave_at(t * periods);
+    (y1 + d, h - y1 + d)
 }
 
 /// One run's own line-box-to-envelope mapping: which band of which preset
@@ -2724,6 +2801,90 @@ impl TextWarpBand {
     /// | band 1 upper | x = 90       | 316.3 | 316 |
     /// | band 1 lower | anywhere     | 529.1 | 529 |
     ///
+    /// **`textWave1`, `textWave2`, `textDoubleWave1`, `textWave4`.** One
+    /// band of constant height `h - 2*y1`, its own two edges `y1` inside
+    /// the rect's top and bottom, carried bodily up and down by `±y1` as
+    /// [`wave_at`] runs through one period (the two `Wave*1`/`Wave2`
+    /// presets) or two (`textDoubleWave1`/`textWave4`) across the width:
+    ///
+    /// ```text
+    /// y1 = pin(0, adj, 50000) * h / 100000     t = x/w
+    /// d  = sign * y1 * wave(t * periods)
+    /// upper(t) = y1 + d          lower(t) = h - y1 + d
+    /// ```
+    ///
+    /// so at the trough the band's top edge is flush with the rect's top
+    /// and at the crest its bottom edge is flush with the rect's bottom.
+    /// `sign` is `+1` for `textWave1`/`textDoubleWave1` (trough first)
+    /// and `-1` for `textWave2`/`textWave4` (crest first).
+    ///
+    /// **Recovered from real PowerPoint, not assumed.** ECMA's preset
+    /// warp table is not reproduced in this tree, so both the curve and
+    /// each preset's `adj` default came off the ground truth.
+    /// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 2 carries one
+    /// shape per preset, each a single line in a 296.70 x 96.94 px rect
+    /// at 96 DPI with an empty `<a:avLst/>`. Scanning
+    /// `PPTX_PNG's/lo_sd_tdf114848/slide2.png` column by column, the
+    /// line's own ink bottom traces `lower` wherever a glyph sits on it
+    /// (none of these four lines has a descender, so that is the
+    /// baseline), and its extremes land on:
+    ///
+    /// | preset | `lower` crest | `lower` trough | predicted |
+    /// |--------|---------------|----------------|-----------|
+    /// | `textWave1`       | 0.990 h @ t≈0.77 | 0.748 h @ t≈0.23 | h, h - 2*y1 = 0.750 h |
+    /// | `textWave2`       | 0.990 h @ t≈0.22 | 0.753 h @ t≈0.77 | h, 0.750 h |
+    /// | `textDoubleWave1` | 0.990 h @ t≈0.40, 0.90 | 0.862 h @ t≈0.09, 0.64 | h, h - 2*y1 = 0.870 h |
+    /// | `textWave4`       | 0.995 h @ t≈0.13, 0.59 | 0.872 h @ t≈0.37, 0.91 | h, 0.870 h |
+    ///
+    /// which puts `y1` at `0.125 h` for `textWave1`/`textWave2` (`adj`
+    /// 12500) and `0.065 h` for `textDoubleWave1`/`textWave4` (`adj`
+    /// 6500). The `upper` curve checks out independently against the
+    /// full-height glyphs, which are the ones that reach the line's ink
+    /// top: on "Text Wave 1" the `T` bar, the three `W` apexes and the
+    /// `1` apex land at 80, 73, 78, 82 and 86 px against a predicted 79.6,
+    /// 71.4, 76.9, 82.9 and 85.3, and on "Double Wave 1" the `b` and `l`
+    /// ascenders land at 0.072 h and 0.114 h against 0.081 h and 0.130 h
+    /// — every one of them within the ~1.5 px the run's own `a:ln`
+    /// stroke puts outside the band.
+    ///
+    /// **`textCanUp`, `textCanDown`.** One band of constant height whose
+    /// edges are the quadratic Bézier `(l, a) - (hc, -a) - (r, a)`, i.e.
+    /// `a * (2t - 1)^2` — `a` at either rect edge, zero at the centre:
+    ///
+    /// ```text
+    /// a = pin(0, adj, 50000) * h / 100000      band = h - a - 0.042*h
+    /// CanUp:    upper(t) = a*(2t-1)^2          lower(t) = upper + band
+    /// CanDown:  lower(t) = h - a*(2t-1)^2      upper(t) = lower - band
+    /// ```
+    ///
+    /// so `textCanUp`'s band is flush with the rect's top at the centre
+    /// and `textCanDown`'s with its bottom, each sagging `a` away from
+    /// that edge by either side — and the two are exact mirrors of one
+    /// another, which is itself a check that fell out of the
+    /// measurement rather than being imposed on it.
+    ///
+    /// **Measured on the same slide.** "Can Up" and "Can Down" occupy
+    /// rects of the same 296.70 x 96.94 px. "Can Down" has no descender,
+    /// so its ink bottom is its baseline throughout: it reads 0.905 h at
+    /// t = 0.04, 0.954 h at 0.13, 0.985 h at 0.31, 0.995 h at 0.60,
+    /// 0.944 h at 0.86 and 0.913 h at 0.935, against a predicted 0.905,
+    /// 0.935, 0.975, 0.985, 0.938 and 0.914 h. Its two capitals, the `C`
+    /// and the `D`, reach the band's top edge at 0.057 h and 0.139 h
+    /// against a predicted 0.055 h and 0.137 h. "Can Up"'s `p` descender
+    /// gives its `lower` directly at 0.89 h for t≈0.8 (predicted 0.892 h)
+    /// and its `C` and `U` give `upper` at 0.052 h and 0.000 h for
+    /// t≈0.10 and 0.60 (predicted 0.061 h and 0.001 h), which is what
+    /// pins the band height — the same 0.86 h on both shapes.
+    ///
+    /// **`adj` is the preset's own default on every corpus shape.** All
+    /// eight warped shapes on that slide author an empty `<a:avLst/>`, so
+    /// what is measured above is each preset's default geometry.  The
+    /// guide ECMA names for these six is `adj1`, which
+    /// `xenon_core::text` reads; the arithmetic is linear in `y1`/`a`, so
+    /// an authored non-default value scales the same envelope, but no
+    /// corpus deck authors one and that scaling is therefore reasoned
+    /// rather than measured.
+    ///
     /// A band index past the preset's own last band clamps to that last
     /// band rather than returning a degenerate `(0, 0)` — REL-REQ-5's
     /// "degrade, don't fabricate": producers already refuse to emit a warp
@@ -2758,9 +2919,43 @@ impl TextWarpBand {
                     (quad(dh2, y4, dh2), h)
                 }
             }
+            TextWarpPreset::Wave1 => wave_band(x, frame_w, frame_h, self.adj, 1.0, 1.0),
+            TextWarpPreset::Wave2 => wave_band(x, frame_w, frame_h, self.adj, 1.0, -1.0),
+            TextWarpPreset::DoubleWave1 => wave_band(x, frame_w, frame_h, self.adj, 2.0, 1.0),
+            TextWarpPreset::Wave4 => wave_band(x, frame_w, frame_h, self.adj, 2.0, -1.0),
+            TextWarpPreset::CanUp | TextWarpPreset::CanDown => {
+                let h = frame_h;
+                let a = self.adj.clamp(0, 50_000) as f32 * h / 100_000.0;
+                let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
+                // `(2t - 1)^2`: 1 at either rect edge, 0 at the centre —
+                // the quadratic Bézier from `(l, a)` through control
+                // `(hc, -a)` to `(r, a)`, written out. Extrapolated, not
+                // clamped, past the rect edges, for the same reason
+                // `DeflateInflate` extrapolates its own Bézier.
+                let bulge = (2.0 * t - 1.0) * (2.0 * t - 1.0);
+                let band = h - a - CAN_EDGE_INSET * h;
+                if self.preset == TextWarpPreset::CanUp {
+                    let upper = a * bulge;
+                    (upper, upper + band)
+                } else {
+                    let lower = h - a * bulge;
+                    (lower - band, lower)
+                }
+            }
         }
     }
 }
+
+/// How far [`TextWarpPreset::CanDown`]'s band stops short of the rect's
+/// own top at either edge, as a fraction of the rect's height — the one
+/// constant of the two "can" presets that is not `adj`.
+///
+/// Measured, not assumed; see [`TextWarpBand::envelope_at`] for the
+/// `lo_sd_tdf114848` slide 2 columns it is fitted to. `CanUp` is the
+/// same number mirrored, which is what makes the two presets exact
+/// reflections of each other: `CanUp`'s band stops `CAN_EDGE_INSET` short
+/// of the rect's *bottom* at either edge.
+const CAN_EDGE_INSET: f32 = 0.042;
 
 /// One glyph outline's own true vertical ink extent, `(top, bottom)`, in
 /// whatever frame its points are already expressed in — or `None` for an
@@ -7401,6 +7596,190 @@ mod tests {
             "band 1's upper edge near the rect's left edge must land on              PowerPoint's own row 316, got {}",
             RECT_TOP + upper1_left
         );
+    }
+
+    /// Every shape on `lo_sd_tdf114848` slide 2 sits in the same rect
+    /// size, which is what lets one constant serve all six presets'
+    /// checks below.
+    const SLIDE2_W: f32 = 296.70;
+    const SLIDE2_H: f32 = 96.94;
+
+    fn slide2_band(preset: TextWarpPreset, adj: i32, t: f32) -> (f32, f32) {
+        TextWarpBand {
+            preset,
+            adj,
+            band: 0,
+        }
+        .envelope_at(t * SLIDE2_W, SLIDE2_W, SLIDE2_H)
+    }
+
+    /// The four wave presets' envelopes, against the ink PowerPoint
+    /// itself produced for `Test_Examples/pptx/lo_sd_tdf114848.pptx`
+    /// slide 2 — one shape per preset, each a single line in a
+    /// 296.70 x 96.94 px rect at 96 DPI with an empty `<a:avLst/>`.
+    ///
+    /// None of the four lines has a descender, so the line's own ink
+    /// bottom is its baseline and traces the band's `lower` curve
+    /// directly. See [`TextWarpBand::envelope_at`] for the full measured
+    /// table; this pins its four extremes plus the two rect-flush
+    /// identities the geometry turns on.
+    #[test]
+    fn text_warp_wave_envelopes_match_powerpoints_own_ink_extents() {
+        let y1 = 0.125 * SLIDE2_H;
+        // `textWave1`: the trough a quarter of the way across puts the
+        // band's top edge flush with the rect's top (PowerPoint's ink
+        // bottom reads 0.748 h there, predicted h - 2*y1 = 0.750 h), and
+        // the crest three quarters across puts its bottom edge flush
+        // with the rect's bottom (measured 0.990 h).
+        let (upper, lower) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.25);
+        assert!(upper.abs() < 0.01, "wave1 trough upper {upper}");
+        assert!(
+            (lower - (SLIDE2_H - 2.0 * y1)).abs() < 0.01,
+            "wave1 trough lower {lower}"
+        );
+        let (_, lower) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.75);
+        assert!((lower - SLIDE2_H).abs() < 0.01, "wave1 crest lower {lower}");
+        // At either rect edge the wave is through zero, so the band sits
+        // squarely inside the rect: PowerPoint's own "T" bar starts at
+        // 80 px against this 79.6 (the rect's top edge is y = 67.5).
+        let (upper, _) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.0);
+        assert!((67.5 + upper - 79.62).abs() < 0.05, "wave1 left upper");
+        // The "1" apex, the rightmost full-height glyph on that line,
+        // reads 86 in PowerPoint's export.
+        let (upper, _) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.9218);
+        assert!(
+            (67.5 + upper - 86.0).abs() < 1.0,
+            "wave1 '1' apex {}",
+            67.5 + upper
+        );
+
+        // `textWave2` is the same wave with the sign reversed: crest a
+        // quarter across (measured 0.990 h), trough three quarters
+        // (measured 0.753 h).
+        let (_, lower) = slide2_band(TextWarpPreset::Wave2, 12_500, 0.25);
+        assert!((lower - SLIDE2_H).abs() < 0.01, "wave2 crest lower {lower}");
+        let (_, lower) = slide2_band(TextWarpPreset::Wave2, 12_500, 0.75);
+        assert!(
+            (lower - (SLIDE2_H - 2.0 * y1)).abs() < 0.01,
+            "wave2 trough lower {lower}"
+        );
+
+        // The two double waves run the same band through two periods on
+        // a smaller inset: `adj1` 6500, so the trough bottoms out at
+        // h - 2*y1 = 0.870 h (measured 0.862 h on `textDoubleWave1`,
+        // 0.872 h on `textWave4`).
+        let y1d = 0.065 * SLIDE2_H;
+        for (preset, crest, trough) in [
+            (TextWarpPreset::DoubleWave1, 0.375, 0.125),
+            (TextWarpPreset::Wave4, 0.125, 0.375),
+        ] {
+            let (_, lower) = slide2_band(preset, 6_500, crest);
+            assert!(
+                (lower - SLIDE2_H).abs() < 0.01,
+                "{preset:?} crest lower {lower}"
+            );
+            let (upper, lower) = slide2_band(preset, 6_500, trough);
+            assert!(upper.abs() < 0.01, "{preset:?} trough upper {upper}");
+            assert!(
+                (lower - (SLIDE2_H - 2.0 * y1d)).abs() < 0.01,
+                "{preset:?} trough lower {lower}"
+            );
+            // Two periods, not one: the second period repeats the first.
+            let (_, first) = slide2_band(preset, 6_500, crest);
+            let (_, second) = slide2_band(preset, 6_500, crest + 0.5);
+            assert!((first - second).abs() < 0.01, "{preset:?} second period");
+        }
+    }
+
+    /// `textCanUp`/`textCanDown`'s envelopes, against the same slide's
+    /// "Can Up" and "Can Down" shapes.
+    ///
+    /// "Can Down" has no descender, so its ink bottom is its baseline
+    /// and gives `lower` directly; "Can Up"'s `p` does, and gives
+    /// `lower` at its own column. Both shapes' rects are the same
+    /// 296.70 x 96.94 px, at y = 390.0 and y = 382.5 respectively.
+    #[test]
+    fn text_warp_can_envelopes_match_powerpoints_own_ink_extents() {
+        // Flush with the rect's own bottom at the centre, sagging `a`
+        // above it at either edge (PowerPoint: 0.995 h at t = 0.60 and
+        // 0.905 h at t = 0.04).
+        let a = 0.095 * SLIDE2_H;
+        let (_, lower) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.5);
+        assert!((lower - SLIDE2_H).abs() < 0.01, "candown centre {lower}");
+        let (_, lower) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.0);
+        assert!(
+            (lower - (SLIDE2_H - a)).abs() < 0.01,
+            "candown left {lower}"
+        );
+        // Its two capitals reach the band's top edge: the `C` at 388 and
+        // the `D` at 396 in PowerPoint's own export (rect top 382.5).
+        let (upper, _) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.045);
+        assert!(
+            (382.5 + upper - 388.0).abs() < 1.0,
+            "candown 'C' {}",
+            382.5 + upper
+        );
+        let (upper, _) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.44);
+        assert!(
+            (382.5 + upper - 396.0).abs() < 1.0,
+            "candown 'D' {}",
+            382.5 + upper
+        );
+
+        // `textCanUp` is that mirrored: flush with the rect's own top at
+        // the centre (PowerPoint's `U` reads row 390 against a rect top
+        // of 390.0), `a` below it at either edge.
+        let (upper, _) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.5);
+        assert!(upper.abs() < 0.01, "canup centre {upper}");
+        let (upper, _) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.60);
+        assert!(
+            (390.0 + upper - 390.0).abs() < 1.0,
+            "canup 'U' {}",
+            390.0 + upper
+        );
+        // Its `p` descender reaches the band's own bottom edge, measured
+        // at row 476.
+        let (_, lower) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.80);
+        assert!(
+            (390.0 + lower - 476.0).abs() < 1.5,
+            "canup 'p' {}",
+            390.0 + lower
+        );
+        // The two are exact reflections of one another, which is what
+        // the measurement found rather than something imposed on it.
+        for i in 0..=10u8 {
+            let t = f32::from(i) / 10.0;
+            let (up_u, up_l) = slide2_band(TextWarpPreset::CanUp, 9_500, t);
+            let (dn_u, dn_l) = slide2_band(TextWarpPreset::CanDown, 9_500, t);
+            assert!((up_u - (SLIDE2_H - dn_l)).abs() < 0.01, "mirror upper {t}");
+            assert!((up_l - (SLIDE2_H - dn_u)).abs() < 0.01, "mirror lower {t}");
+        }
+    }
+
+    /// Every wave preset's band keeps a constant height across the whole
+    /// rect — the four curves translate the band, they do not squeeze
+    /// it. That is what lets one line keep one size across the shape,
+    /// and it is the property the measured crest/trough pairs imply.
+    #[test]
+    fn text_warp_wave_and_can_bands_keep_a_constant_height() {
+        for (preset, adj, expect) in [
+            (TextWarpPreset::Wave1, 12_500, 0.750 * SLIDE2_H),
+            (TextWarpPreset::Wave2, 12_500, 0.750 * SLIDE2_H),
+            (TextWarpPreset::DoubleWave1, 6_500, 0.870 * SLIDE2_H),
+            (TextWarpPreset::Wave4, 6_500, 0.870 * SLIDE2_H),
+            (TextWarpPreset::CanUp, 9_500, 0.863 * SLIDE2_H),
+            (TextWarpPreset::CanDown, 9_500, 0.863 * SLIDE2_H),
+        ] {
+            for i in 0..=20u8 {
+                let t = f32::from(i) / 20.0;
+                let (upper, lower) = slide2_band(preset, adj, t);
+                assert!(
+                    (lower - upper - expect).abs() < 0.01,
+                    "{preset:?} at t={t}: height {} want {expect}",
+                    lower - upper
+                );
+            }
+        }
     }
 
     /// The deflate/inflate split is the whole point of the preset: at the
