@@ -334,7 +334,19 @@ fn rgb_to_hsl(r: i64, g: i64, b: i64) -> (i64, i64, i64) {
 /// The inverse of [`rgb_to_hsl`].
 fn hsl_to_rgb(h_milli: i64, s: i64, l: i64) -> (i64, i64, i64) {
     let h_milli = h_milli.rem_euclid(DEG360_MILLI);
-    let s = clamp_fx(s);
+    // `s` is floored at 0 but deliberately NOT ceilinged at `FX_ONE`:
+    // `SatMod` legitimately hands this function a saturation past 1.0,
+    // and real PowerPoint resolves that by letting the chroma widen past
+    // the gamut and clipping the overshooting component at the end --
+    // which the per-component `clamp_fx` on this function's own return
+    // already does. Ceilinging `s` here instead threw that chroma away
+    // and left the min component too light; see
+    // `satmod_over_100_percent_overflows_the_channel_instead_of_clamping_saturation`
+    // for the PowerPoint measurement. Every other caller
+    // (`LumMod`/`LumOff`/`HueMod`/`HueOff`/`SatOff`) passes an `s` that
+    // is already inside `[0, FX_ONE]`, so for those this is the same
+    // clamp it always was.
+    let s = s.max(0);
     let l = clamp_fx(l);
     let c = round_emu(
         i128::from(FX_ONE - (2 * l - FX_ONE).abs()) * i128::from(s),
@@ -544,8 +556,18 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 (r, g, b) = hsl_to_rgb(h, s, l2);
             }
             ColorTransformOp::SatMod(v) => {
+                // `v` past `100_000` is the common case in real files
+                // (SmartArt quick styles author 300%/350% routinely) and
+                // the product is NOT ceilinged at `FX_ONE`: PowerPoint
+                // widens the chroma past the gamut and clips the
+                // component that overshoots, which `hsl_to_rgb`'s own
+                // per-component `clamp_fx` does. Pinned against real
+                // PowerPoint COM exports by
+                // `satmod_over_100_percent_overflows_the_channel_instead_of_clamping_saturation`;
+                // the no-overshoot regime is unchanged and pinned by
+                // `satmod_under_the_gamut_ceiling_is_unchanged`.
                 let (h, s, l) = rgb_to_hsl(r, g, b);
-                let s2 = clamp_fx(round_emu(i128::from(s) * i128::from(v), 100_000));
+                let s2 = round_emu(i128::from(s) * i128::from(v), 100_000).max(0);
                 (r, g, b) = hsl_to_rgb(h, s2, l);
             }
             ColorTransformOp::HueMod(v) => {
@@ -1650,4 +1672,86 @@ mod tests {
             "no emitted position escapes the domain: {positions:?}"
         );
     }
+
+    /// **`a:satMod` past 100% must overflow the channel, not clamp the
+    /// saturation.** Measured against real PowerPoint 16.0 COM exports
+    /// (not this engine's own output, and not LibreOffice -- LibreOffice
+    /// renders these same stops within a unit of what this engine did
+    /// *before* this test existed, i.e. it is wrong here too).
+    ///
+    /// The fixture is `Test_Examples/pptx/poi_customGeo.pptx`'s SmartArt
+    /// diagrams, whose shape fills are three-stop `a:gradFill`s of one
+    /// accent carrying both an `a:tint` and an `a:satMod` of 300%/350%.
+    /// Each gradient is `a:lin ang="16200000"` -- a pure bottom-to-top
+    /// ramp over a shape of known EMU extent -- so every row of the
+    /// export is one gradient sample at a computable `pos`, and a
+    /// least-squares line through each of the two `pos` segments
+    /// extrapolates the three stop colors themselves (max residual 0.9
+    /// of a code value, the two segments agreeing at the shared
+    /// `pos=35000` knee to within 0.1):
+    ///
+    /// | deck stop | PowerPoint | tint space + clamped S (what this was) |
+    /// |---|---|---|
+    /// | accent6 `F79646` tint 50000 satMod 300000 | 255, 189.8, 133.7 | 255, 209.7, 188.6 |
+    /// | accent6 `F79646` tint 37000 satMod 300000 | 255, 208.1, 170.0 | 255, 222.5, 208.3 |
+    /// | accent6 `F79646` tint 15000 satMod 350000 | 255, 234.8, 218.8 | 255, 242.4, 237.3 |
+    /// | accent2 `C0504D` tint 50000 satMod 300000 | 255, 162.0, 161.0 | 255, 166.3, 165.0 |
+    ///
+    /// Scaling HSL saturation *without* an upper clamp -- letting the
+    /// chroma widen past the gamut, overshooting the max channel, and
+    /// clipping per component at the end (which [`hsl_to_rgb`] already
+    /// does) -- predicts all four to within 1.4, i.e. inside the
+    /// export's own 8-bit quantisation. Clamping `S` at 1.0 first, as
+    /// this module did, is off by up to 55: the clamp throws away
+    /// exactly the chroma that makes the min channel darker.
+    ///
+    /// Note what this does *not* change: `a:tint` stays linear-light.
+    /// The same measurement run over `accent4` `8064A2`, whose tinted
+    /// saturation never reaches 1/3 and so never overshoots at 300%,
+    /// matches PowerPoint under the existing arithmetic to within 0.8 --
+    /// pinned separately by
+    /// [`satmod_under_the_gamut_ceiling_is_unchanged`].
+    #[test]
+    fn satmod_over_100_percent_overflows_the_channel_instead_of_clamping_saturation() {
+        for (base, tint, sat, want) in [
+            ((0xF7, 0x96, 0x46), 50_000, 300_000, "FFBE86"),
+            ((0xF7, 0x96, 0x46), 37_000, 300_000, "FFD0AA"),
+            ((0xF7, 0x96, 0x46), 15_000, 350_000, "FFEBDB"),
+            ((0xC0, 0x50, 0x4D), 50_000, 300_000, "FFA2A1"),
+        ] {
+            let c = apply_color_transforms(
+                base,
+                &[
+                    ColorTransformOp::Tint(tint),
+                    ColorTransformOp::SatMod(sat),
+                ],
+            );
+            assert_eq!(
+                hex(c),
+                want,
+                "{base:02X?} + tint {tint} + satMod {sat}: PowerPoint's own export"
+            );
+        }
+    }
+
+    /// The control for
+    /// [`satmod_over_100_percent_overflows_the_channel_instead_of_clamping_saturation`]:
+    /// a `satMod` whose product stays inside the gamut must be
+    /// untouched by the removal of the saturation clamp. `accent4`
+    /// `8064A2` tinted to 50% has HSL saturation well under 1/3, so
+    /// 300% of it never reaches 1.0; the same PowerPoint export
+    /// measurement puts this stop at 201.6, 181.1, 232.2 and both the
+    /// clamped and unclamped readings predict it to within 0.8.
+    #[test]
+    fn satmod_under_the_gamut_ceiling_is_unchanged() {
+        let c = apply_color_transforms(
+            (0x80, 0x64, 0xA2),
+            &[
+                ColorTransformOp::Tint(50_000),
+                ColorTransformOp::SatMod(300_000),
+            ],
+        );
+        assert_eq!(hex(c), "C9B5E8");
+    }
+
 }
