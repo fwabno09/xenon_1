@@ -11638,6 +11638,7 @@ fn build_glyph_runs(
                 // same entry whose formula the raster layer actually
                 // evaluates -- a same-line continuation inherits the
                 // shared baseline and never re-evaluates it).
+                //
                 // This line's own DEFAULT line height: the 1.2em pitch
                 // of its own size, scaled by the shape's
                 // `line_spacing_pct1000` and reduced by its
