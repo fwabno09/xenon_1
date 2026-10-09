@@ -11074,25 +11074,6 @@ fn build_glyph_runs(
             }
         });
 
-        // ECMA's text CONTENT box: the shape's own box minus its
-        // `a:bodyPr` left/right insets minus this paragraph's own
-        // `a:pPr@marL`/`@marR`. This -- not the raw shape width -- is what
-        // a line may occupy, so it is what both wrapping and justification
-        // must measure against.
-        //
-        // Measured on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
-        // justified "Content Placeholder 4" (960x720, 9525 EMU/px; master
-        // body placeholder `off.x=457200 ext.cx=8229600`, default
-        // `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`):
-        // the raw-shape-width reading stretches each justified line to
-        // 864px starting at 93.6px, putting its right edge at 957.6px --
-        // exactly where this engine painted it. The content box is
-        // 8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px, putting the
-        // right edge at 902.4px. The real PowerPoint export's own right
-        // edge is 900px.
-        let para_content_width_emu = shape_width_emu
-            .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
-
         // Split this paragraph's own run group into `a:br`-delimited
         // segments -- see this function's own doc comment's "`a:br` forced
         // line breaks" section for the full account. The break run itself
@@ -12632,6 +12613,25 @@ fn apply_paragraph_alignment(
     // corrected, only halved. `marR` narrows the same box from the other
     // side so a centered paragraph centers within its own indented box,
     // matching what an authoring tool shows.
+    //
+    // Measured on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
+    // justified "Content Placeholder 4" (960x720, 9525 EMU/px; master
+    // body placeholder `off.x=457200 ext.cx=8229600`, default
+    // `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`):
+    // the raw-shape-width reading stretches each justified line to
+    // 864px starting at 93.6px, putting its right edge at 957.6px --
+    // exactly where this engine painted it. The content box is
+    // 8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px, putting the
+    // right edge at 902.4px. The real PowerPoint export's own right
+    // edge is 900px.
+    //
+    // That fixture pins the insets-and-margins narrowing only -- it
+    // carries no first-line indent (its measured 93.6px start is
+    // exactly `off.x + lIns + marL`), so it says nothing about the
+    // `first_line_indent_emu` term subtracted below, which has its own
+    // fixture further down. `build_glyph_runs` measures the wrapping
+    // side of the same box as `wrap_width_emu`; this line is what the
+    // `Center`/`Right`/justify arithmetic below measures against.
     //
     // **`first_line_indent_emu` widens (or narrows) that box by exactly
     // as much as it moved `left_emu` above**, because the box a line is
