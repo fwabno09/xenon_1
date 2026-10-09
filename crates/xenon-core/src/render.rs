@@ -12668,10 +12668,14 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
-    // **A SOFT-WRAPPED line's trailing whitespace is excluded from the
-    // width `Center`/`Right` measure; a line that ends because its own
-    // paragraph (or `a:br` segment) ended keeps it.** The distinction is
-    // PowerPoint's, measured both ways:
+    // **A line's trailing whitespace is excluded from the `Center`/
+    // `Right` width measure in a shape that WRAPS -- however the line
+    // was closed -- and kept in one whose `a:bodyPr@wrap` is `none`.**
+    // Hanging whitespace past the measure is something the
+    // line-BREAKING pass does, and `wrap="none"` turns that pass off:
+    // there is no break opportunity for the whitespace to hang past,
+    // so the full authored advance is what gets centered. The split is
+    // PowerPoint's, measured on both sides:
     //
     //  * `Test_Examples/pptx/poi_alterman_security.pptx` slide1 -- the
     //    `ctrTitle` is `algn="ctr"` in a 7772400 EMU box with the
@@ -12683,18 +12687,43 @@ fn apply_paragraph_alignment(
     //    480.5, i.e. the visible text centered; centering the 809.062px
     //    space-inclusive advance puts that text's center at 472.6px, a
     //    7.4px leftward error.
+    //  * `Test_Examples/pptx/poi_45541_Footer.pptx` slide 9 (and its
+    //    byte-identical twins `poi_45541_Header.pptx` /
+    //    `poi_45545_Comment.pptx`) -- three `algn="ctr"` body
+    //    paragraphs in a shape with no `@wrap` anywhere but the
+    //    master's own `square`. Two are authored WITH a trailing space
+    //    and one without, nothing wrapped, and PowerPoint's own export
+    //    centers all three alike on the content box's own 504px
+    //    midline (yellow-ink bands 504.0 / 503.0 / 502.5). Keeping the
+    //    space put the two spaced lines at 496.0 / 495.5. Confirmed
+    //    independently on an `a:br`-closed line, so the rule is about
+    //    `@wrap` and not about which construct closed the line:
+    //    `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+    //    slide 6's `algn="ctr"` title (`a:bodyPr` carrying only
+    //    `a:noAutofit`, box 48..912px, midline 480.0) authors
+    //    "Failing to prepare millions " + `a:br`, and the export's own
+    //    C00000 ink band for that line centers on 480.5 where the
+    //    space-inclusive reading put ours on 476.0.
     //  * `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
-    //    slide5 -- a `wrap="none"` title whose three lines come from
-    //    `a:br`, each authored WITH a trailing space ("Low-income
-    //    children are less ", ...). Nothing wrapped, so no space was
-    //    consumed by a break, and the export centers all three on 575.0
-    //    including their spaces. Dropping them moves every line 6px
-    //    right, which is exactly 36pt Calibri Bold's own half-space.
+    //    slide5 -- the `wrap="none"` side. A title whose three lines
+    //    are each authored WITH a trailing space ("Low-income children
+    //    are less ", ...), two closed by `a:br` and the third by the
+    //    paragraph's own end. The export centers all three alike on
+    //    575 including their spaces (measured C00000 ink bands 575.5 /
+    //    574.5 / 574.5 against the content box's own 580.0 midline);
+    //    dropping them moves every line ~5px right, which is 36pt
+    //    Calibri Bold's own half-space. The same deck's slide8 title
+    //    is the second `wrap="none"` instance, while that slide's own
+    //    `wrap="square"` right-aligned "TextBox 2" (ending ". "
+    //    before an `a:br`) wants the hang -- its band's blur against
+    //    the export falls 4.729 -> 2.281 when it gets it. One slide,
+    //    both answers, decided by `@wrap`.
     //
-    // So the rule is about which space the LINE BREAK ate, not about
-    // whitespace in general: `ends_at_a_soft_wrap` is true only for a
-    // line the filler closed early, never for one its segment's own end
-    // closed.
+    // `ends_at_a_soft_wrap` therefore no longer decides this on its
+    // own; it is kept in the condition because a line the filler
+    // closed early provably had its space eaten by a break, which is
+    // true whatever `@wrap` claims (and `wrap="none"` never soft-wraps
+    // in the first place, so the two can only ever agree).
     //
     // `trailing_space_advance_emu` is deliberately the same helper the
     // `Justify` arm below already uses, so the alignments can never
@@ -12702,7 +12731,7 @@ fn apply_paragraph_alignment(
     // a line ending in a visible glyph (the overwhelmingly common case,
     // bit-for-bit unchanged) and `0` for an entirely-blank line (nothing
     // visible to center).
-    let hanging_emu = if ends_at_a_soft_wrap {
+    let hanging_emu = if ends_at_a_soft_wrap || !insets.wrap_none {
         trailing_space_advance_emu(entries)
     } else {
         0
@@ -15276,20 +15305,98 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
-    fn build_glyph_runs_keeps_an_authored_trailing_space_in_a_centered_lines_width() {
-        // The other half of the rule: a line that ends because its own
-        // paragraph ended -- nothing wrapped, so no break ate a space --
-        // is centered on its FULL advance, trailing space included.
+    fn build_glyph_runs_keeps_an_authored_trailing_space_in_a_wrap_none_centered_lines_width() {
+        // The other half of the rule, and **it is scoped to
+        // `a:bodyPr@wrap="none"`**: hanging a line's trailing
+        // whitespace outside the alignment measure is something the
+        // LINE-BREAKING pass does, and `wrap="none"` turns that pass
+        // off -- there is no break opportunity for whitespace to hang
+        // past, so the line is centered on its full authored advance.
         //
         // Real fixture
         // (`Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
-        // slide5): a `wrap="none"` title whose three `a:br`-separated
-        // lines are each authored with a trailing space, and whose
-        // PowerPoint export centers all three on x=575.0 including those
-        // spaces -- 6px (36pt Calibri Bold's own half-space) right of
-        // where dropping them would put each line. See
-        // `apply_paragraph_alignment`'s own doc comment.
+        // slide5): a `wrap="none"` title whose three lines are each
+        // authored with a trailing space -- two closed by `a:br`, the
+        // third by the paragraph's own end -- and whose PowerPoint
+        // export centers all three alike on x=575 including those
+        // spaces (measured C00000 ink bands: 575.5 / 574.5 / 574.5
+        // against the content box's own 580.0 midline), i.e. ~5px
+        // (36pt Calibri Bold's own half-space) right of where dropping
+        // them would put each line.
+        //
+        // This test previously passed NO insets at all, so it modelled
+        // a wrapping shape while citing a `wrap="none"` fixture; the
+        // wrapping case is now its own test
+        // (`build_glyph_runs_hangs_a_paragraph_final_trailing_space_when_the_shape_wraps`),
+        // and this one supplies the `wrap_none` its own fixture has.
         let shape_id = ObjectId::from_key("align_center_authored_space#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello ", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                l: 0,
+                r: 0,
+                wrap_none: true,
+                ..TextInsets::ZERO
+            },
+        )];
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert!(
+            trailing_space_advance_emu(&glyph_runs[..1]) > 0,
+            "sanity: this line really does end in a space"
+        );
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+            "a wrap=\"none\" line keeps its authored trailing space in \
+             the width it is centered on"
+        );
+    }
+
+    /// The wrapping shape's answer to the test above, and the one the
+    /// `wrap="none"` fixture never covered: a line closed by its own
+    /// paragraph's end, in a shape that WRAPS, hangs its trailing
+    /// whitespace outside the measure exactly as a soft-wrapped line
+    /// does.
+    ///
+    /// Measured on `Test_Examples/pptx/poi_45541_Footer.pptx` slide 9
+    /// (and its byte-identical twins `poi_45541_Header.pptx` /
+    /// `poi_45545_Comment.pptx`): three `algn="ctr"` body paragraphs,
+    /// no `@wrap` anywhere but the master's own `square`, two of them
+    /// authored with a trailing space (`"Sesi\u{f3}n FT3.40, "`,
+    /// `"Domingo 19 marzo, 11:00 am "`) and one without
+    /// (`"Diezmo 4"`). PowerPoint's own export centers all three alike
+    /// on the content box's own 504px midline (measured yellow-ink
+    /// bands 504.0 / 503.0 / 502.5); keeping the trailing space in the
+    /// measure put the two spaced lines ~8px left of that, at 496.0 /
+    /// 495.5, while the unspaced line was already right.
+    ///
+    /// A second, independent confirmation on a `a:br`-closed line, so
+    /// the rule is about `@wrap` and not about which construct closed
+    /// the line: `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 6's
+    /// own `algn="ctr"` title authors `"Failing to prepare millions "`
+    /// followed by `a:br`, in a shape whose `a:bodyPr` carries only
+    /// `a:noAutofit` (so `@wrap` is the master's own default `square`).
+    /// Its box is 48..912px, midline 480.0; PowerPoint's own C00000 ink
+    /// band for that line centers on 480.5, and the space-inclusive
+    /// reading put ours on 476.0.
+    #[test]
+    fn build_glyph_runs_hangs_a_paragraph_final_trailing_space_when_the_shape_wraps() {
+        let shape_id = ObjectId::from_key("align_center_wrapping_space#1");
         let run = run_with_text(shape_id, 0, 0, "Hello ", 1800);
         let line_width_emu = total_advance(&run.glyphs_emu);
         let shape_width_emu = line_width_emu + 1_000_000;
@@ -15302,17 +15409,23 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
         }];
+        // No insets entry at all -- `TextInsets::ZERO`, whose
+        // `wrap_none` is `false`: a wrapping shape.
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
-        assert!(
-            trailing_space_advance_emu(&glyph_runs[..1]) > 0,
-            "sanity: this line really does end in a space"
-        );
+        let trailing_emu = trailing_space_advance_emu(&glyph_runs[..1]);
+        assert!(trailing_emu > 0, "sanity: this line really does end in a space");
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - (line_width_emu - trailing_emu)), 2),
+            "a wrapping shape's paragraph-final line is centered on its \
+             VISIBLE width, its trailing space hanging past the measure"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu,
             round_emu(i128::from(shape_width_emu - line_width_emu), 2),
-            "an unwrapped line keeps its authored trailing space in the \
-             width it is centered on"
+            "and NOT on its space-inclusive advance -- the wrap=\"none\" \
+             answer is the exact wrong one here"
         );
     }
 
