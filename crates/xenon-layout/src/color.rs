@@ -85,14 +85,45 @@
 //! 8.85 over a 605-sample real background ramp) and what it implies for
 //! spec05.tex's own gradient worked example.
 //!
-//! **Known further gap, deliberately not chased here:** whether real
-//! PowerPoint's `satMod` expects its *input* in gamma or linear space when
-//! it follows a `shade`/`tint` op on the same base color (the stock
-//! `<a:shade val="20000"/><a:satMod val="176000"/>` theme boilerplate) is
-//! still not independently isolated. The "Box 1"/"Box 2" measurement above
-//! exercises exactly that chain and fits well under the current gamma-HSL
-//! `satMod`, but that is one fixture, not an isolation of `satMod` itself;
-//! flagged for its own corpus investigation rather than guessed at here.
+//! **`satMod` following a `tint`, now isolated -- and the modulated
+//! saturation must NOT be ceilinged at 1.0 (real-corpus finding):** an
+//! earlier revision of this module flagged as an open gap whether
+//! PowerPoint's `satMod` takes its input in gamma or linear space when it
+//! follows a `shade`/`tint` on the same base color, noting that the
+//! "Box 1"/"Box 2" measurement above exercises that chain but does not
+//! isolate `satMod`. `Test_Examples/pptx/poi_customGeo.pptx` isolates it.
+//! Its SmartArt diagrams (slides 9, 10 and 11) fill shapes with
+//! three-stop `a:gradFill`s of one accent carrying both an `a:tint` and
+//! an `a:satMod` of 300%/350%, every gradient a pure bottom-to-top
+//! `a:lin ang="16200000"` over a shape of known EMU extent -- so each row
+//! of a PowerPoint COM export is one gradient sample at a computable
+//! `pos`, and a least-squares line through each of the two `pos` segments
+//! recovers the stop colors themselves (max residual 0.9 of a code value;
+//! the two segments agree at the shared `pos=35000` knee to within 0.1).
+//! Three base colors, nine stops:
+//!
+//! | deck stop | real PowerPoint | ceilinged `S` | overflowing `S` |
+//! |---|---|---|---|
+//! | `accent6` `F79646` tint 50000 satMod 300000 | 255, 189.8, 133.7 | 255, 209.7, 188.6 | 255, 189.9, 134.1 |
+//! | `accent6` `F79646` tint 37000 satMod 300000 | 255, 208.1, 170.0 | 255, 222.5, 208.3 | 255, 207.7, 170.3 |
+//! | `accent6` `F79646` tint 15000 satMod 350000 | 255, 234.8, 218.8 | 255, 242.4, 237.3 | 255, 234.9, 219.4 |
+//! | `accent2` `C0504D` tint 50000 satMod 300000 | 255, 162.0, 161.0 | 255, 166.3, 165.0 | 255, 162.3, 160.8 |
+//! | `accent4` `8064A2` tint 50000 satMod 300000 | 201.6, 181.1, 232.2 | 200.9, 180.5, 232.5 | *same -- no overshoot* |
+//!
+//! Two things fall out. **The input space is settled as gamma-HSL**, as
+//! the normative text says and as this module already had it: `accent4`
+//! is low-saturation enough that 300% never reaches the gamut ceiling, so
+//! it isolates the arithmetic from the clamp, and it matches PowerPoint to
+//! within 0.8 with `tint` left linear-light. **And the product of
+//! `S * satMod` is not ceilinged at 1.0**: PowerPoint lets the chroma
+//! widen past the gamut and clips the component that overshoots, which is
+//! what the per-component clamp on [`hsl_to_rgb`]'s return already does.
+//! Ceilinged, the four overshooting stops are off by up to 55 -- the
+//! ceiling discards exactly the chroma that darkens the min component, so
+//! every one of them rendered too light and too desaturated. Unceilinged,
+//! all nine land within 1.4, i.e. inside the export's own 8-bit
+//! quantisation. `a:satOff` keeps its own clamp: the same question for an
+//! additive offset is not measured here.
 //!
 //! **All arithmetic is integer/fixed-point** (ARCH-REQ-18/B.2 discipline,
 //! same as geometry): one `Q16.16` fraction type (`FX_ONE = 65536` is
