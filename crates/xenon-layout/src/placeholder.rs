@@ -29,7 +29,15 @@
 //! matching rule precisely:
 //!
 //! 1. Same `idx` present on both: the primary key; **type is ignored
-//!    when idx matches**.
+//!    when idx matches** — but only on the link that table is about,
+//!    slide→layout. The table's own lead-in scopes it ("the
+//!    layout-inheritance link (which layout placeholder a slide
+//!    placeholder inherits from) resolves in this order") and LR-A1 step
+//!    3 never restates rule 1 for the second hop, so across layout→
+//!    master, where `idx` is not a shared key at all, type-equivalence
+//!    is tried first and a bare-idx match survives only as a last
+//!    resort. [`idx_is_the_primary_key_at`] carries the numbering
+//!    evidence and the real fixture it was measured on.
 //! 2. No `idx` on the querying ph: match a candidate placeholder that
 //!    *also* has no `idx`, by type-equivalence class (rule 3).
 //! 3. Type-equivalence classes: `{title, ctrTitle}`; `{body, subTitle}`
@@ -43,8 +51,10 @@
 //!    skip missing level").
 //!
 //! **Read carefully: a rule-1 idx miss falls back to type matching at
-//! the same level.** When the querying ph carries an `idx`, rule 1
-//! (exact idx match) is tried first and wins outright when it lands
+//! the same level.** (This paragraph describes the slide→layout link,
+//! where rule 1 applies; see rule 1's own note above for the master
+//! level's inverted precedence.) When the querying ph carries an `idx`,
+//! rule 1 (exact idx match) is tried first and wins outright when it lands
 //! (type is ignored — [`tests::idx_match_wins_even_when_type_disagrees`]).
 //! When *no* candidate at the level carries that idx, the level is not
 //! abandoned: matching falls back to rule 3's type-equivalence classes,
@@ -125,14 +135,15 @@ pub fn resolve_placeholder_property<'a, T>(
     master_tree: Option<&'a ShapeTree>,
     mut extract: impl FnMut(&'a Shape) -> Option<T>,
 ) -> Option<(T, PlaceholderLevel)> {
-    if let Some(shape) = layout_tree.and_then(|t| match_placeholder_shape(&t.shapes, ph)) {
-        if let Some(value) = extract(shape) {
-            return Some((value, PlaceholderLevel::Layout));
-        }
-    }
-    if let Some(shape) = master_tree.and_then(|t| match_placeholder_shape(&t.shapes, ph)) {
-        if let Some(value) = extract(shape) {
-            return Some((value, PlaceholderLevel::Master));
+    for level in [PlaceholderLevel::Layout, PlaceholderLevel::Master] {
+        let tree = match level {
+            PlaceholderLevel::Layout => layout_tree,
+            PlaceholderLevel::Master => master_tree,
+        };
+        if let Some(shape) = tree.and_then(|t| match_placeholder_shape(&t.shapes, ph, level)) {
+            if let Some(value) = extract(shape) {
+                return Some((value, level));
+            }
         }
     }
     None
@@ -171,19 +182,77 @@ fn placeholder_candidates(shapes: &[ShapeNode]) -> impl Iterator<Item = (&Shape,
 /// candidate's own idx ignored) when the querying ph carries an idx —
 /// LR-A1 step 3's "idx-first, then type-compatible" — and
 /// type-equivalence against idx-less candidates only when it does not.
-fn match_placeholder_shape<'a>(shapes: &'a [ShapeNode], ph: &PhRef) -> Option<&'a Shape> {
+///
+/// `level` selects which of the two links is being matched, because the
+/// two are not the same rule — see [`PlaceholderLevel`]'s own note and
+/// [`idx_is_the_primary_key_at`].
+fn match_placeholder_shape<'a>(
+    shapes: &'a [ShapeNode],
+    ph: &PhRef,
+    level: PlaceholderLevel,
+) -> Option<&'a Shape> {
+    let by_idx = |idx: u32| move |(_, p): &(&Shape, &PhRef)| -> bool { p.idx == Some(idx) };
+    let by_type = |(_, p): &(&Shape, &PhRef)| -> bool { types_equivalent(&ph.ph_type, &p.ph_type) };
     match ph.idx {
+        Some(idx) if idx_is_the_primary_key_at(level) => placeholder_candidates(shapes)
+            .find(by_idx(idx))
+            .or_else(|| placeholder_candidates(shapes).find(by_type))
+            .map(|(s, _)| s),
+        // The layout→master link: `idx` is not a shared key across it, so
+        // type-equivalence is tried first and a bare-idx match survives
+        // only as a last resort (nothing that resolved before becomes an
+        // orphan). An idx match that *also* agrees on type — the ordinary
+        // `body idx="1"` case — is found by the type pass anyway, so it is
+        // not a third branch.
         Some(idx) => placeholder_candidates(shapes)
-            .find(|(_, p)| p.idx == Some(idx))
-            .or_else(|| {
-                placeholder_candidates(shapes)
-                    .find(|(_, p)| types_equivalent(&ph.ph_type, &p.ph_type))
-            })
+            .find(by_type)
+            .or_else(|| placeholder_candidates(shapes).find(by_idx(idx)))
             .map(|(s, _)| s),
         None => placeholder_candidates(shapes)
             .find(|(_, p)| p.idx.is_none() && types_equivalent(&ph.ph_type, &p.ph_type))
             .map(|(s, _)| s),
     }
+}
+
+/// Whether `p:ph@idx` is the primary matching key at `level`.
+///
+/// **True only for the slide→layout link.** The normative
+/// "Placeholder matching" table in `specs/spec04.tex` that rule 1 ("same
+/// `idx` present on both; type ignored when idx matches") comes from
+/// scopes itself in its own lead-in sentence: "The layout-inheritance
+/// link (**which layout placeholder** a slide placeholder inherits from)
+/// resolves in this order". LR-A1 step 3 then says only "then the
+/// matching master placeholder" — it does not restate rule 1 for that
+/// second hop, and the numbering in real PowerPoint output shows why it
+/// must not. A slide master's `p:spTree` holds the five canonical
+/// placeholders with the master's own local numbering (`body idx="1"`,
+/// `dt idx="2"`, `ftr idx="3"`, `sldNum idx="4"` is what PowerPoint
+/// writes), while every layout numbers its own placeholders from 1
+/// independently — so a two-content layout's columns land on `idx="2"`
+/// and `idx="4"`, numerically colliding with the master's date and
+/// slide-number placeholders while meaning nothing of the kind. Matching
+/// a body-typed query on the bare number at the master level therefore
+/// inherits the *footer family's* properties.
+///
+/// Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide 42, whose
+/// layout (`slideLayout5`) has exactly that shape — `<p:ph sz="half"
+/// idx="2"/>` and `<p:ph sz="quarter" idx="4"/>` as its two content
+/// columns, neither authoring `algn`, `anchor` or `spcBef` anywhere in
+/// the slide or the layout. Resolving them on idx alone took all three
+/// from the master's `dt idx="2"` and `sldNum idx="4"`: `algn="r"` (the
+/// right column rendered flush-right where PowerPoint's own 960×720
+/// export left-aligns it with per-bullet indents), `anchor="ctr"` (both
+/// columns vertically centred where the export top-anchors them) and
+/// `spcBef` of 0 points (suppressing `p:bodyStyle`'s 20% inter-paragraph
+/// space). The type pass reaches the master's `body idx="1"` — empty
+/// `a:lstStyle`, `anchor="t"` — which is the level `p:bodyStyle`'s
+/// `algn="l"` is then free to answer for.
+///
+/// This is a narrowing of where rule 1 applies, not a reversal of it:
+/// `idx` still wins outright, type ignored, on the link the table is
+/// about ([`tests::layout_level_still_ignores_type_once_idx_matches_picture_with_caption`]).
+const fn idx_is_the_primary_key_at(level: PlaceholderLevel) -> bool {
+    matches!(level, PlaceholderLevel::Layout)
 }
 
 /// `p:ph@type` absent means a body-typed placeholder by ECMA default
@@ -422,6 +491,130 @@ mod tests {
         )]);
         let ph = query(Some("sldNum"), Some(10));
         assert!(resolve_placeholder_xfrm(&ph, Some(&layout), None).is_none());
+    }
+
+    // ---- master-level matching: type-equivalence outranks a bare idx --
+
+    /// A slide master authored by PowerPoint: title, `body idx="1"`, and
+    /// the three footer-family placeholders numbered `dt idx="2"`,
+    /// `ftr idx="3"`, `sldNum idx="4"`. A layout's own placeholders are
+    /// numbered independently of that, so a two-content layout's right
+    /// column is `idx="4"` — the same number the *master* gave its
+    /// slide-number placeholder. `idx` is therefore not a shared key
+    /// across the layout→master link, and matching a body-typed query on
+    /// it alone lands on `sldNum`, inheriting its `algn="r"`,
+    /// `anchor="ctr"` and `spcBef` of 0 (measured on
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide 42, whose right
+    /// column PowerPoint left-aligns and top-anchors).
+    #[test]
+    fn master_level_type_equivalence_outranks_a_colliding_idx_body_idx4_vs_sldnum_idx4() {
+        let master = tree_of(vec![
+            ph_shape("m#title", Some("title"), None, Some(xfrm((1, 1), (1, 1)))),
+            ph_shape(
+                "m#body",
+                Some("body"),
+                Some(1),
+                Some(xfrm((11, 11), (1, 1))),
+            ),
+            ph_shape("m#dt", Some("dt"), Some(2), Some(xfrm((12, 12), (1, 1)))),
+            ph_shape("m#ftr", Some("ftr"), Some(3), Some(xfrm((13, 13), (1, 1)))),
+            ph_shape(
+                "m#sldnum",
+                Some("sldNum"),
+                Some(4),
+                Some(xfrm((14, 14), (1, 1))),
+            ),
+        ]);
+        // `<p:ph sz="quarter" idx="4"/>` — type absent, so body by ECMA
+        // default; the layout level is silent for the property.
+        let ph = query(None, Some(4));
+        let (x, level) = resolve_placeholder_xfrm(&ph, None, Some(&master)).expect("matches");
+        assert_eq!(
+            (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
+            (11, 11),
+            "a body-typed query must inherit from the master's body \
+             placeholder, not from the sldNum that happens to share idx=4"
+        );
+        assert_eq!(level, PlaceholderLevel::Master);
+    }
+
+    /// The same collision one number down, which is why it stayed hidden:
+    /// the left column of that layout is `idx="2"`, colliding with the
+    /// master's `dt idx="2"`, whose `algn="l"` happens to agree with the
+    /// correct `p:bodyStyle` answer — so only the vertical symptoms
+    /// (`anchor="ctr"`, `spcBef` 0) showed there.
+    #[test]
+    fn master_level_type_equivalence_outranks_a_colliding_idx_body_idx2_vs_dt_idx2() {
+        let master = tree_of(vec![
+            ph_shape(
+                "m#body",
+                Some("body"),
+                Some(1),
+                Some(xfrm((11, 11), (1, 1))),
+            ),
+            ph_shape("m#dt", Some("dt"), Some(2), Some(xfrm((12, 12), (1, 1)))),
+        ]);
+        let ph = query(Some("body"), Some(2));
+        let (x, _) = resolve_placeholder_xfrm(&ph, None, Some(&master)).expect("matches");
+        assert_eq!(
+            (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
+            (11, 11)
+        );
+    }
+
+    /// The master-level preference is *type-equivalence first*, not
+    /// "reject a type-mismatched idx": when the master carries nothing
+    /// type-equivalent at all, the bare-idx match is still taken, so no
+    /// chain that resolved before becomes an orphan.
+    #[test]
+    fn master_level_bare_idx_still_matches_when_nothing_type_equivalent_exists() {
+        let master = tree_of(vec![ph_shape(
+            "m#body",
+            Some("body"),
+            Some(4),
+            Some(xfrm((11, 11), (1, 1))),
+        )]);
+        let ph = query(Some("sldNum"), Some(4)); // exact-only class, no body equivalence
+        let (x, _) = resolve_placeholder_xfrm(&ph, None, Some(&master)).expect("matches");
+        assert_eq!(
+            (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
+            (11, 11)
+        );
+    }
+
+    /// And the *layout* level keeps the normative table's own rule
+    /// verbatim — that table's lead-in scopes it to "which layout
+    /// placeholder a slide placeholder inherits from", and `idx` genuinely
+    /// is the shared key there. A "Picture with Caption" layout is the
+    /// case that depends on it: the slide authors a bare
+    /// `<p:ph idx="1"/>` (body by default) against a layout whose
+    /// `idx="1"` is `type="pic"` and whose body sits at `idx="2"`.
+    #[test]
+    fn layout_level_still_ignores_type_once_idx_matches_picture_with_caption() {
+        let layout = tree_of(vec![
+            ph_shape("l#pic", Some("pic"), Some(1), Some(xfrm((21, 21), (1, 1)))),
+            ph_shape(
+                "l#body",
+                Some("body"),
+                Some(2),
+                Some(xfrm((22, 22), (1, 1))),
+            ),
+        ]);
+        let master = tree_of(vec![ph_shape(
+            "m#body",
+            Some("body"),
+            Some(1),
+            Some(xfrm((11, 11), (1, 1))),
+        )]);
+        let ph = query(None, Some(1));
+        let (x, level) =
+            resolve_placeholder_xfrm(&ph, Some(&layout), Some(&master)).expect("matches");
+        assert_eq!(
+            (x.off.as_ref().unwrap().x, x.off.as_ref().unwrap().y),
+            (21, 21),
+            "the layout's idx=1 must win outright, type ignored"
+        );
+        assert_eq!(level, PlaceholderLevel::Layout);
     }
 
     // ---- rule 2/3: no idx, type-equivalence -------------------------
