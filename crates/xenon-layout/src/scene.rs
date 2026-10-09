@@ -38,7 +38,9 @@
 //! AABB — an honest, explicitly-scoped simplification for this iteration,
 //! not a claim of pixel-exact rotated geometry.
 
-use crate::affine::{child_remap_transform, normalize_rot_60k, shape_local_transform, Affine2Fx};
+use crate::affine::{
+    child_remap_transform, normalize_rot_60k, shape_local_transform, Affine2Fx, FX_ONE,
+};
 use sha2::{Digest, Sha256};
 // Re-exported (not just `use`d): xenon-raster consumes `ResolvedShape` by
 // value and needs to name `ObjectId` (e.g. for `src` field access /
@@ -163,6 +165,74 @@ pub struct ResolvedScene {
     pub shapes: Vec<ResolvedShape>,
     /// Facts recorded while resolving (see [`LayoutNote`]).
     pub notes: Vec<LayoutNote>,
+    /// `(shape id, (sx, sy))` in Q16.16 for every shape whose ancestor
+    /// groups compose a child-space remap other than 1:1 on at least one
+    /// axis — the **pure scale** half of [`ResolvedShape::transform`],
+    /// with every rotation and flip in the chain left out.
+    ///
+    /// [`ResolvedShape::local_ext`] is deliberately the shape's own
+    /// *authored* extent, in the frame `transform` consumes as its
+    /// input; for a shape under a group that declares `chExt != ext`
+    /// that frame is not slide space, so `local_ext` is not a size in
+    /// EMU-on-the-slide at all. Anything that needs the box the shape
+    /// actually occupies — text wrapping, paragraph alignment, vertical
+    /// anchoring — must ask [`ResolvedScene::device_ext`] instead, which
+    /// is what this table exists to answer.
+    ///
+    /// **Entries exist only where the answer differs from `local_ext`.**
+    /// A shape with no ancestor group, or one whose groups all declare a
+    /// 1:1 child space, is absent, and `device_ext` then returns
+    /// `local_ext` verbatim — so no un-scaled shape anywhere can change
+    /// behavior because this table exists.
+    ///
+    /// Rotation and flips are excluded on purpose rather than as a
+    /// simplification: an ancestor group's rotation turns the shape's
+    /// device footprint into a rotated quadrilateral, but the text
+    /// inside rotates *with* it, so the box the text is laid out in
+    /// keeps the dimensions recorded here. Flips negate a direction, not
+    /// a size.
+    ///
+    /// A group whose `chExt` degenerated (LR-A6, [`LayoutNote::
+    /// DegenerateChildExtent`]) contributes **no** scale: its children's
+    /// geometry is already clamped to zero and a zero-sized text box is
+    /// not a more honest answer than the authored one.
+    pub child_space_scales: Vec<(ObjectId, (i64, i64))>,
+}
+
+/// `(scale_fx * v) / FX_ONE`, rounded once (B.46) — one axis of the
+/// child-space scale applied to one authored extent.
+fn fx_scale_1d(scale_fx: i64, v: i64) -> i64 {
+    crate::math::round_emu(
+        i128::from(scale_fx) * i128::from(v),
+        i128::from(crate::affine::FX_ONE),
+    )
+}
+
+impl ResolvedScene {
+    /// The extent `id` actually occupies on the slide, in EMU: its own
+    /// authored [`ResolvedShape::local_ext`] with every ancestor group's
+    /// child-space remap applied ([`Self::child_space_scales`]).
+    ///
+    /// `None` when `id` is not in [`Self::shapes`] at all — the same
+    /// "nothing resolved, degrade rather than fabricate" answer callers
+    /// already get from looking the shape up themselves (REL-REQ-5).
+    ///
+    /// Equal to `local_ext` **exactly**, not approximately, for every
+    /// shape outside a scaled group: the lookup misses and the authored
+    /// value is returned unchanged, with no arithmetic performed on it.
+    #[must_use]
+    pub fn device_ext(&self, id: ObjectId) -> Option<(i64, i64)> {
+        let (cx, cy) = self.shapes.iter().find(|s| s.id == id)?.local_ext;
+        match self
+            .child_space_scales
+            .iter()
+            .find(|(sid, _)| *sid == id)
+            .map(|(_, s)| *s)
+        {
+            Some((sx, sy)) => Some((fx_scale_1d(sx, cx), fx_scale_1d(sy, cy))),
+            None => Some((cx, cy)),
+        }
+    }
 }
 
 /// Resolve one part's shape tree (LR-A7's `layout_slide` driver, geometry
@@ -171,12 +241,21 @@ pub struct ResolvedScene {
 pub fn resolve_scene(tree: &ShapeTree, slide_w_emu: i64, slide_h_emu: i64) -> ResolvedScene {
     let mut shapes = Vec::new();
     let mut notes = Vec::new();
-    walk(&tree.shapes, &Affine2Fx::IDENTITY, &mut shapes, &mut notes);
+    let mut child_space_scales = Vec::new();
+    walk(
+        &tree.shapes,
+        &Affine2Fx::IDENTITY,
+        NO_CHILD_SCALE,
+        &mut shapes,
+        &mut notes,
+        &mut child_space_scales,
+    );
     ResolvedScene {
         slide_w_emu,
         slide_h_emu,
         shapes,
         notes,
+        child_space_scales,
     }
 }
 
@@ -204,19 +283,45 @@ pub fn resolve_scene_with_chain(
 ) -> ResolvedScene {
     let mut shapes = Vec::new();
     let mut notes = Vec::new();
+    let mut child_space_scales = Vec::new();
     walk_with_chain(
         &slide.shapes,
         &Affine2Fx::IDENTITY,
+        NO_CHILD_SCALE,
         layout,
         master,
         &mut shapes,
         &mut notes,
+        &mut child_space_scales,
     );
     ResolvedScene {
         slide_w_emu,
         slide_h_emu,
         shapes,
         notes,
+        child_space_scales,
+    }
+}
+
+/// The child-space scale a top-level shape sees: 1:1 on both axes.
+/// Composing it with anything is exact (`round_emu(FX_ONE * v, FX_ONE)
+/// == v` for every `v`), which is what lets an unscaled group's children
+/// stay byte-identical rather than merely close.
+const NO_CHILD_SCALE: (i64, i64) = (FX_ONE, FX_ONE);
+
+/// One level of child-space scale composed onto the chain above it.
+fn compose_child_scale(outer: (i64, i64), inner: (i64, i64)) -> (i64, i64) {
+    (
+        fx_scale_1d(outer.0, inner.0),
+        fx_scale_1d(outer.1, inner.1),
+    )
+}
+
+/// Record `id`'s child-space scale, unless it is the 1:1 identity — see
+/// [`ResolvedScene::child_space_scales`] for why absence is the point.
+fn record_child_scale(id: ObjectId, scale: (i64, i64), out: &mut Vec<(ObjectId, (i64, i64))>) {
+    if scale != NO_CHILD_SCALE {
+        out.push((id, scale));
     }
 }
 
@@ -294,46 +399,67 @@ pub fn geometry_fingerprint(scene: &ResolvedScene) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_with_chain(
     nodes: &[ShapeNode],
     incoming: &Affine2Fx,
+    child_scale: (i64, i64),
     layout: Option<&ShapeTree>,
     master: Option<&ShapeTree>,
     out: &mut Vec<ResolvedShape>,
     notes: &mut Vec<LayoutNote>,
+    scales: &mut Vec<(ObjectId, (i64, i64))>,
 ) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => match sp_pr_xfrm(&s.sp_pr) {
-                Some(xfrm) => resolve_leaf_xfrm(s.id, xfrm, incoming, out),
+                Some(xfrm) => {
+                    resolve_leaf_xfrm(s.id, xfrm, incoming, out);
+                    record_child_scale(s.id, child_scale, scales);
+                }
                 None => match s
                     .ph
                     .as_ref()
                     .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
                 {
-                    Some((inherited, _level)) => resolve_leaf_xfrm(s.id, inherited, incoming, out),
+                    Some((inherited, _level)) => {
+                        resolve_leaf_xfrm(s.id, inherited, incoming, out);
+                        record_child_scale(s.id, child_scale, scales);
+                    }
                     None => notes.push(LayoutNote::MissingTransform { object_id: s.id }),
                 },
             },
             ShapeNode::Picture(p) => match sp_pr_xfrm(&p.sp_pr) {
-                Some(xfrm) => resolve_leaf_xfrm(p.id, xfrm, incoming, out),
+                Some(xfrm) => {
+                    resolve_leaf_xfrm(p.id, xfrm, incoming, out);
+                    record_child_scale(p.id, child_scale, scales);
+                }
                 None => match p
                     .ph
                     .as_ref()
                     .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
                 {
-                    Some((inherited, _level)) => resolve_leaf_xfrm(p.id, inherited, incoming, out),
+                    Some((inherited, _level)) => {
+                        resolve_leaf_xfrm(p.id, inherited, incoming, out);
+                        record_child_scale(p.id, child_scale, scales);
+                    }
                     None => notes.push(LayoutNote::MissingTransform { object_id: p.id }),
                 },
             },
             ShapeNode::GraphicFrame(gf) => match gf.xfrm.as_ref() {
-                Some(xfrm) => resolve_leaf_xfrm(gf.id, xfrm, incoming, out),
+                Some(xfrm) => {
+                    resolve_leaf_xfrm(gf.id, xfrm, incoming, out);
+                    record_child_scale(gf.id, child_scale, scales);
+                }
                 None => match gf
                     .ph
                     .as_ref()
                     .and_then(|ph| crate::placeholder::resolve_placeholder_xfrm(ph, layout, master))
                 {
-                    Some((inherited, _level)) => resolve_leaf_xfrm(gf.id, inherited, incoming, out),
+                    Some((inherited, _level)) => {
+                        resolve_leaf_xfrm(gf.id, inherited, incoming, out);
+                        record_child_scale(gf.id, child_scale, scales);
+                    }
                     None => notes.push(LayoutNote::MissingTransform { object_id: gf.id }),
                 },
             },
@@ -369,7 +495,23 @@ fn walk_with_chain(
                     });
                 }
                 let children_incoming = group_transform.compose(&remap);
-                walk_with_chain(&g.children, &children_incoming, layout, master, out, notes);
+                // A degenerate `chExt` contributes no scale at all —
+                // see `ResolvedScene::child_space_scales`.
+                let children_scale = if deg.any() {
+                    child_scale
+                } else {
+                    compose_child_scale(child_scale, (remap.a, remap.d))
+                };
+                walk_with_chain(
+                    &g.children,
+                    &children_incoming,
+                    children_scale,
+                    layout,
+                    master,
+                    out,
+                    notes,
+                    scales,
+                );
             }
         }
     }
@@ -410,17 +552,24 @@ fn resolve_leaf_xfrm(
 fn walk(
     nodes: &[ShapeNode],
     incoming: &Affine2Fx,
+    child_scale: (i64, i64),
     out: &mut Vec<ResolvedShape>,
     notes: &mut Vec<LayoutNote>,
+    scales: &mut Vec<(ObjectId, (i64, i64))>,
 ) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                resolve_leaf(s.id, &s.sp_pr, incoming, out, notes)
+                resolve_leaf(s.id, &s.sp_pr, incoming, child_scale, out, notes, scales)
             }
-            ShapeNode::Picture(p) => resolve_leaf(p.id, &p.sp_pr, incoming, out, notes),
+            ShapeNode::Picture(p) => {
+                resolve_leaf(p.id, &p.sp_pr, incoming, child_scale, out, notes, scales)
+            }
             ShapeNode::GraphicFrame(gf) => match gf.xfrm.as_ref() {
-                Some(xfrm) => resolve_leaf_xfrm(gf.id, xfrm, incoming, out),
+                Some(xfrm) => {
+                    resolve_leaf_xfrm(gf.id, xfrm, incoming, out);
+                    record_child_scale(gf.id, child_scale, scales);
+                }
                 None => notes.push(LayoutNote::MissingTransform { object_id: gf.id }),
             },
             ShapeNode::Group(g) => {
@@ -456,7 +605,21 @@ fn walk(
                     });
                 }
                 let children_incoming = group_transform.compose(&remap);
-                walk(&g.children, &children_incoming, out, notes);
+                // A degenerate `chExt` contributes no scale at all —
+                // see `ResolvedScene::child_space_scales`.
+                let children_scale = if deg.any() {
+                    child_scale
+                } else {
+                    compose_child_scale(child_scale, (remap.a, remap.d))
+                };
+                walk(
+                    &g.children,
+                    &children_incoming,
+                    children_scale,
+                    out,
+                    notes,
+                    scales,
+                );
             }
         }
     }
@@ -466,11 +629,16 @@ fn resolve_leaf(
     id: ObjectId,
     sp_pr: &Option<SpPr>,
     incoming: &Affine2Fx,
+    child_scale: (i64, i64),
     out: &mut Vec<ResolvedShape>,
     notes: &mut Vec<LayoutNote>,
+    scales: &mut Vec<(ObjectId, (i64, i64))>,
 ) {
     match sp_pr_xfrm(sp_pr) {
-        Some(xfrm) => resolve_leaf_xfrm(id, xfrm, incoming, out),
+        Some(xfrm) => {
+            resolve_leaf_xfrm(id, xfrm, incoming, out);
+            record_child_scale(id, child_scale, scales);
+        }
         None => notes.push(LayoutNote::MissingTransform { object_id: id }),
     }
 }
@@ -948,6 +1116,311 @@ mod tests {
         );
     }
 
+    // ---- LR-A6: the child-space scale a shape's text box needs -------
+
+    fn group(id_key: &str, grp_xfrm: Xfrm, children: Vec<ShapeNode>) -> ShapeNode {
+        ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: Some(SpPr {
+                xfrm: Some(grp_xfrm),
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }),
+            children,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// A top-level shape is absent from `child_space_scales`, and
+    /// `device_ext` hands back its authored `local_ext` with no
+    /// arithmetic performed on it at all.
+    #[test]
+    fn a_top_level_shape_records_no_child_space_scale() {
+        let tree = tree_of(vec![shape(
+            "top#1",
+            Some(xfrm(
+                Some((100, 200)),
+                Some((300_000, 400_000)),
+                None,
+                None,
+                0,
+                false,
+                false,
+            )),
+        )]);
+        let scene = resolve_scene(&tree, 12_192_000, 6_858_000);
+        assert!(scene.child_space_scales.is_empty());
+        assert_eq!(
+            scene.device_ext(ObjectId::from_key("top#1")),
+            Some((300_000, 400_000))
+        );
+    }
+
+    /// The byte-identity bar the 117 unscaled grouped corpus slides rest
+    /// on: a group whose `chOff`/`chExt` describe exactly its own
+    /// `off`/`ext` — the overwhelmingly common authoring — must leave
+    /// **no** entry behind, so `device_ext` returns `local_ext` by the
+    /// absent-lookup path rather than by multiplying through a scale
+    /// that happens to be 1.
+    #[test]
+    fn a_one_to_one_group_records_no_child_space_scale() {
+        let tree = tree_of(vec![group(
+            "g#1",
+            xfrm(
+                Some((914_400, 914_400)),
+                Some((1_828_800, 914_400)),
+                Some((914_400, 914_400)),
+                Some((1_828_800, 914_400)),
+                0,
+                false,
+                false,
+            ),
+            vec![shape(
+                "g#1#c1",
+                Some(xfrm(
+                    Some((914_400, 914_400)),
+                    Some((457_200, 228_600)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+            )],
+        )]);
+        let scene = resolve_scene(&tree, 12_192_000, 6_858_000);
+        assert!(
+            scene.child_space_scales.is_empty(),
+            "a 1:1 child space is not a scale: {:?}",
+            scene.child_space_scales
+        );
+        assert_eq!(
+            scene.device_ext(ObjectId::from_key("g#1#c1")),
+            Some((457_200, 228_600))
+        );
+    }
+
+    /// `Test_Examples/pptx/poi_alterman_security.pptx` slide10's own
+    /// "Group 3": `ext(3048000x3962400)` over `chExt(1920x2496)` is
+    /// 1587.5x on both axes, and its 1920x624 child really occupies
+    /// 3048000x990600 EMU of the slide.
+    #[test]
+    fn a_scaled_groups_child_reports_the_device_extent_it_occupies() {
+        let tree = tree_of(vec![group(
+            "alterman#g3",
+            xfrm(
+                Some((609_600, 1_295_400)),
+                Some((3_048_000, 3_962_400)),
+                Some((288, 864)),
+                Some((1_920, 2_496)),
+                0,
+                false,
+                false,
+            ),
+            vec![shape(
+                "alterman#r4",
+                Some(xfrm(
+                    Some((288, 864)),
+                    Some((1_920, 624)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+            )],
+        )]);
+        let scene = resolve_scene(&tree, 9_144_000, 6_858_000);
+        let id = ObjectId::from_key("alterman#r4");
+        assert_eq!(
+            scene.shapes[0].local_ext,
+            (1_920, 624),
+            "`local_ext` stays the authored child-space extent"
+        );
+        assert_eq!(
+            scene.device_ext(id),
+            Some((3_048_000, 990_600)),
+            "and the device extent is that extent through the group remap"
+        );
+        // The device box the geometry half already resolves, independently.
+        let (min_x, min_y, max_x, max_y) = scene.shapes[0].device_aabb();
+        assert_eq!((max_x - min_x, max_y - min_y), (3_048_000, 990_600));
+    }
+
+    /// Nested groups multiply: LR-A6's "outermost-last" composition
+    /// applies to the scale half exactly as it does to the full affine.
+    #[test]
+    fn nested_group_child_space_scales_multiply() {
+        let inner = group(
+            "n#inner",
+            xfrm(
+                Some((0, 0)),
+                Some((2_000, 2_000)),
+                Some((0, 0)),
+                Some((1_000, 500)),
+                0,
+                false,
+                false,
+            ),
+            vec![shape(
+                "n#leaf",
+                Some(xfrm(
+                    Some((0, 0)),
+                    Some((100, 100)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+            )],
+        );
+        let tree = tree_of(vec![group(
+            "n#outer",
+            xfrm(
+                Some((0, 0)),
+                Some((6_000, 6_000)),
+                Some((0, 0)),
+                Some((2_000, 2_000)),
+                0,
+                false,
+                false,
+            ),
+            vec![inner],
+        )]);
+        let scene = resolve_scene(&tree, 12_192_000, 6_858_000);
+        // outer 3x, inner 2x on X and 4x on Y.
+        assert_eq!(
+            scene.device_ext(ObjectId::from_key("n#leaf")),
+            Some((600, 1_200))
+        );
+    }
+
+    /// LR-A6's degenerate rule already clamps such a group's child
+    /// geometry to zero; it contributes no text-box scale on top of
+    /// that, so the children keep the authored extent they had before
+    /// this table existed.
+    #[test]
+    fn a_degenerate_child_extent_records_no_child_space_scale() {
+        let tree = tree_of(vec![group(
+            "d#g",
+            xfrm(
+                Some((0, 0)),
+                Some((1_000, 1_000)),
+                Some((0, 0)),
+                Some((0, 0)),
+                0,
+                false,
+                false,
+            ),
+            vec![shape(
+                "d#c",
+                Some(xfrm(
+                    Some((0, 0)),
+                    Some((700, 800)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+            )],
+        )]);
+        let scene = resolve_scene(&tree, 12_192_000, 6_858_000);
+        assert!(scene.child_space_scales.is_empty());
+        assert_eq!(
+            scene.device_ext(ObjectId::from_key("d#c")),
+            Some((700, 800))
+        );
+        assert!(scene
+            .notes
+            .iter()
+            .any(|n| matches!(n, LayoutNote::DegenerateChildExtent { .. })));
+    }
+
+    /// `resolve_scene_with_chain` is the production entry point; it must
+    /// record the same scales `resolve_scene` does, not silently skip
+    /// them.
+    #[test]
+    fn the_chain_aware_walk_records_child_space_scales_too() {
+        let tree = tree_of(vec![group(
+            "c#g",
+            xfrm(
+                Some((0, 0)),
+                Some((4_000, 4_000)),
+                Some((0, 0)),
+                Some((1_000, 1_000)),
+                0,
+                false,
+                false,
+            ),
+            vec![shape(
+                "c#c",
+                Some(xfrm(
+                    Some((0, 0)),
+                    Some((250, 250)),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                )),
+            )],
+        )]);
+        let a = resolve_scene(&tree, 12_192_000, 6_858_000);
+        let b = resolve_scene_with_chain(&tree, None, None, 12_192_000, 6_858_000);
+        assert_eq!(a.child_space_scales, b.child_space_scales);
+        assert_eq!(
+            b.device_ext(ObjectId::from_key("c#c")),
+            Some((1_000, 1_000))
+        );
+    }
+
+    /// An ancestor group's **rotation** is deliberately not folded in:
+    /// the text inside a rotated group rotates with it, so the box it is
+    /// laid out in keeps its own dimensions. Same group, same `chExt`,
+    /// `rot` the only difference — the recorded scale must not move.
+    #[test]
+    fn an_ancestor_groups_rotation_does_not_change_the_recorded_scale() {
+        let build = |rot: i32, flip_h: bool| {
+            tree_of(vec![group(
+                "r#g",
+                xfrm(
+                    Some((0, 0)),
+                    Some((4_000, 8_000)),
+                    Some((0, 0)),
+                    Some((1_000, 1_000)),
+                    rot,
+                    flip_h,
+                    false,
+                ),
+                vec![shape(
+                    "r#c",
+                    Some(xfrm(
+                        Some((0, 0)),
+                        Some((250, 250)),
+                        None,
+                        None,
+                        0,
+                        false,
+                        false,
+                    )),
+                )],
+            )])
+        };
+        let plain = resolve_scene(&build(0, false), 12_192_000, 6_858_000);
+        let turned = resolve_scene(&build(5_400_000, true), 12_192_000, 6_858_000);
+        assert_eq!(plain.child_space_scales, turned.child_space_scales);
+        let id = ObjectId::from_key("r#c");
+        assert_eq!(plain.device_ext(id), Some((1_000, 2_000)));
+        assert_eq!(turned.device_ext(id), plain.device_ext(id));
+    }
+
     // ---- SPEC-10 DET-REQ-3: `geometry_fingerprint` --------------------
 
     fn resolved_shape(id_key: &str, off: (i64, i64), ext: (i64, i64)) -> ResolvedShape {
@@ -972,6 +1445,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes,
             notes: Vec::new(),
+            child_space_scales: Vec::new(),
         }
     }
 
