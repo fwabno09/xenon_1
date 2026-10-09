@@ -5688,6 +5688,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let png_bytes = render_scene_png(&resolved).expect("render succeeds");
         assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
@@ -5716,6 +5717,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let jpeg_bytes = render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
             &resolved,
@@ -5887,6 +5889,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let png_bytes = render_scene_png_with_fills_kinds_strokes_and_scale(
             &resolved,
@@ -5924,6 +5927,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("cxn#1", (952_500, 952_500), (1_905_000, 0))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let strokes = [(ObjectId::from_key("cxn#1"), Rgba8::BLACK)];
         let widths = [(ObjectId::from_key("cxn#1"), 38_100)]; // 4px
@@ -6032,6 +6036,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("cxn#1", (952_500, 952_500), (1_905_000, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let id = ObjectId::from_key("cxn#1");
         let kinds = [(id, PathKind::CurvedConnector3 { adj1: 50_000 })];
@@ -6102,6 +6107,7 @@ mod tests {
                 shape("a#2", (2_000_000, 2_000_000), (500_000, 500_000)),
             ],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let first = render_scene_png(&resolved).expect("render 1");
         let second = render_scene_png(&resolved).expect("render 2");
@@ -6118,6 +6124,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         assert_eq!(
             render_scene_png(&resolved),
@@ -6146,6 +6153,7 @@ mod tests {
             slide_h_emu: 720 * xenon_layout::math::EMU_PER_PX_AT_SCALE_1,    // 720px
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         assert_eq!(render_scene_png(&resolved), Err(RasterError::PixelCap));
     }
@@ -6157,6 +6165,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let navy = Rgba8 {
             r: 0,
@@ -6201,6 +6210,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let round_join = [(
             id,
@@ -6251,6 +6261,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (381_000, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let gradient = LinearGradient {
             stops: vec![
@@ -6516,6 +6527,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fills = [(id, Rgba8::BLACK)];
 
@@ -6585,6 +6597,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
 
         let no_stroke_png = render_scene_png_with_fills_and_kinds(&resolved, &[], &[])
@@ -6645,6 +6658,7 @@ mod tests {
             slide_h_emu: 476_250,                                             // 50px
             shapes: vec![shape("a#1", (95_250, 95_250), (285_750, 285_750))], // 10..40px box
             notes: vec![],
+            child_space_scales: vec![],
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6694,6 +6708,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (95_250, 95_250), (761_400, 761_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let stroke = [(id, Rgba8::BLACK)];
         let count_dark = |png_bytes: &[u8]| -> usize {
@@ -6746,6 +6761,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -6894,6 +6910,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let sz_centipt = 4000i32; // 40pt -> ppem 53.33px
         let glyph = xenon_layout::shape::ShapedGlyphEmu {
@@ -7066,6 +7083,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![rotated_shape],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7189,6 +7207,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7284,6 +7303,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7384,6 +7404,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7499,6 +7520,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7580,6 +7602,7 @@ mod tests {
             slide_h_emu: 952_500,   // 100px
             shapes: vec![shape("a#1", (0, 0), (2_857_500, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7682,6 +7705,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px -- tall enough for three lines
             shapes: vec![shape("a#1", (0, 0), (2_857_500, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7802,6 +7826,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (3_429_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -7915,6 +7940,7 @@ mod tests {
             slide_h_emu: 2_857_500, // 300px -- tall enough to show either outcome
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8089,6 +8115,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (2_857_500, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8297,6 +8324,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8383,6 +8411,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8490,6 +8519,7 @@ mod tests {
             // unwarped pen line to be far apart
             shapes: vec![shape("a#1", (0, 0), (952_500, 2_857_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8612,6 +8642,7 @@ mod tests {
             slide_h_emu: 952_500,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8733,6 +8764,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -8879,6 +8911,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let sz_centipt = 6000i32; // 60pt -- large enough for a real geometry difference
         const GLYPH_ID: u32 = 4; // real, non-empty outline in both AHEM and TINOS_SUBSET
@@ -9008,6 +9041,7 @@ mod tests {
             slide_h_emu: 1_905_000,
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::TINOS_SUBSET).expect("Tinos parses");
@@ -9114,6 +9148,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9193,6 +9228,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9288,6 +9324,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9423,6 +9460,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9519,6 +9557,7 @@ mod tests {
             slide_h_emu: 4_286_250, // 450px -- tall enough for the shifted-down bands
             shapes: vec![shape("a#1", (0, 0), (4_762_500, 4_286_250))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9650,6 +9689,7 @@ mod tests {
             slide_h_emu: 1_905_000, // 200px
             shapes: vec![shape("a#1", (0, 0), (3_810_000, 1_905_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9769,6 +9809,7 @@ mod tests {
             slide_h_emu: 2_857_500, // 300px -- tall enough for either shift direction
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9872,6 +9913,7 @@ mod tests {
             slide_h_emu: 2_857_500, // 300px
             shapes: vec![shape("a#1", (0, 0), (1_905_000, 2_857_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let (upem, _glyph_count) =
             crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
@@ -9992,6 +10034,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         // A real, small, encoded PNG (2x2, solid opaque red) -- built
         // with the same `png::Encoder` this crate's own output path
@@ -10089,6 +10132,7 @@ mod tests {
             slide_h_emu: 381_000,                                                    // 40px
             shapes: vec![shape("shadowed#1", (95_250, 95_250), (190_500, 190_500))], // (10,10) 20x20px
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fill = Rgba8 {
             r: 51,
@@ -10267,6 +10311,7 @@ mod tests {
             slide_h_emu: 571_500, // 60px
             shapes: vec![spun],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fill = Rgba8 {
             r: 51,
@@ -10397,6 +10442,7 @@ mod tests {
             slide_h_emu: 571_500,                                                    // 60px
             shapes: vec![shape("softedge#1", (95_250, 95_250), (381_000, 381_000))], // (10,10) 40x40px
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fill = Rgba8 {
             r: 51,
@@ -10510,6 +10556,7 @@ mod tests {
                 (190_500, 190_500),
             )],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fill = Rgba8 {
             r: 51,
@@ -10598,6 +10645,7 @@ mod tests {
                 (190_500, 190_500),
             )],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let fill = Rgba8 {
             r: 51,
@@ -10683,6 +10731,7 @@ mod tests {
             slide_h_emu: 76_200, // 8px
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
@@ -10900,6 +10949,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         // A real, solid opaque BLUE PNG -- chosen to contrast clearly
         // with the RED stroke below.
@@ -10981,6 +11031,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let mut png_bytes = Vec::new();
         {
@@ -11041,6 +11092,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let mut png_bytes = Vec::new();
         {
@@ -11111,6 +11163,7 @@ mod tests {
             slide_h_emu: 190_500, // 20px
             shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let mut png_bytes = Vec::new();
         {
@@ -11183,6 +11236,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let jpeg_bytes: &[u8] = include_bytes!("../tests/fixtures/lo_sd_greysscale_image1.jpeg");
         assert!(
@@ -11285,6 +11339,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let gif_bytes: &[u8] =
             include_bytes!("../tests/fixtures/python_pptx_test_slides_image1.gif");
@@ -11426,6 +11481,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let emf_bytes = build_minimal_emf();
         assert!(
@@ -11488,6 +11544,7 @@ mod tests {
             slide_h_emu: 381_000,
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
         let with =
@@ -11529,6 +11586,7 @@ mod tests {
             slide_h_emu: 381_000,
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         // A plausible-looking but unrecognized blob: a BMP-style "BM"
         // prefix (still out of MEDIA-REQ-1's decode scope) plus filler --
@@ -11575,6 +11633,7 @@ mod tests {
             slide_h_emu: 381_000,
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let green = Rgba8 {
             r: 0,
@@ -11659,6 +11718,7 @@ mod tests {
             slide_h_emu: 381_000, // 40px
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         // A real, small, encoded PNG (2x2, solid opaque red) -- the same
         // "real encoder round-trip, not a hand-built ImagePaint" posture
@@ -11762,6 +11822,7 @@ mod tests {
             slide_h_emu: 381_000,
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
         // The premise: recognized as a metafile container, decodable by
@@ -11824,6 +11885,7 @@ mod tests {
             slide_h_emu: 381_000,
             shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
         assert!(crate::image::decode_png(&bmp_like).is_none());

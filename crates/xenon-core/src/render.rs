@@ -10810,12 +10810,12 @@ fn text_frame_insets(
     if insets.preset_rect == crate::shape_kind::PresetTextRect::BoundingBox {
         return insets;
     }
-    let Some((w_emu, h_emu)) = scene
-        .shapes
-        .iter()
-        .find(|s| s.id == shape_id)
-        .map(|s| s.local_ext)
-    else {
+    // The box the shape actually occupies on the slide, not the raw
+    // `local_ext` its composed transform consumes as *input*: inside a
+    // group that remaps its child space (`chExt != ext`) those are not
+    // the same number at all. `ResolvedScene::device_ext` returns the
+    // authored extent unchanged for every shape outside such a group.
+    let Some((w_emu, h_emu)) = scene.device_ext(shape_id) else {
         return insets;
     };
     let (dl, dt, dr, db) =
@@ -11116,11 +11116,11 @@ fn build_glyph_runs(
                     resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns);
                 para_mar_l_emu.saturating_add(authored).max(0) - para_mar_l_emu
             };
-        let shape_width_emu = scene
-            .shapes
-            .iter()
-            .find(|s| s.id == shape_id)
-            .map(|s| s.local_ext.0);
+        // `device_ext`, not `local_ext`: see `text_frame_insets`'s own
+        // call for why those differ inside a scaled group, and
+        // `ResolvedScene::child_space_scales` for why they cannot differ
+        // outside one.
+        let shape_width_emu = scene.device_ext(shape_id).map(|(w, _)| w);
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -11733,11 +11733,9 @@ fn build_glyph_runs(
             };
             let first = &out[k].1;
             let last = &out[end - 1].1;
-            let shape_h_emu = scene
-                .shapes
-                .iter()
-                .find(|s| s.id == shape_id)
-                .map(|s| s.local_ext.1);
+            // `device_ext`, not `local_ext` -- the same distinction the
+            // wrapping width above draws.
+            let shape_h_emu = scene.device_ext(shape_id).map(|(_, h)| h);
             let first_ratios = first
                 .font_bytes
                 .and_then(line_box_ascent_descent_ratios_pct1000);
@@ -14659,6 +14657,7 @@ mod build_glyph_runs_wrapping_tests {
                 flip_v: false,
             }],
             notes: vec![],
+            child_space_scales: vec![],
         }
     }
 
@@ -14759,8 +14758,11 @@ mod build_glyph_runs_wrapping_tests {
              against the raw child-space extent it starts at {start} EMU, \
              which paints the label outside the group entirely"
         );
-        let expected =
-            (device_w_emu - DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU - line_w_emu)
+        // `line_start_offset_emu` is measured from the shape's own left
+        // EDGE, so the left inset is part of it: the line starts at
+        // `lIns` plus half the slack left in the content box.
+        let expected = DEFAULT_INSET_L_EMU
+            + (device_w_emu - DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU - line_w_emu)
                 / 2;
         assert!(
             (start - expected).abs() <= 1,
@@ -15430,6 +15432,7 @@ mod build_glyph_runs_wrapping_tests {
             slide_h_emu: 1,
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -15675,6 +15678,7 @@ mod build_glyph_runs_wrapping_tests {
             slide_h_emu: 1,
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -16266,6 +16270,7 @@ mod build_glyph_runs_wrapping_tests {
             slide_h_emu: 1,
             shapes: vec![],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let aligns = [ResolvedParagraphAlign {
             shape_id,

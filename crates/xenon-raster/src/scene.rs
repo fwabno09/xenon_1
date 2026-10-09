@@ -5484,6 +5484,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let scene = build_scene(&resolved);
         let order = paint_order(&scene);
@@ -5501,6 +5502,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (914_400, 914_400), (1_828_800, 914_400))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let scale_1 = build_scene_with_kinds_and_scale(&resolved, &[], SCALE_FX_ONE);
         let scale_1_5 = build_scene_with_kinds_and_scale(&resolved, &[], 98_304); // 1.5
@@ -5526,6 +5528,7 @@ mod tests {
                 shape("a#2", (200, 200), (100, 100)),
             ],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let scene = build_scene(&resolved);
         let order = paint_order(&scene);
@@ -5549,6 +5552,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape("a#1", (0, 0), (100, 100))],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let scene = build_scene(&resolved);
         match &paint_order(&scene)[0] {
@@ -5567,6 +5571,7 @@ mod tests {
                 shape("a#2", (200, 200), (100, 100)),
             ],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let kinds = [(ObjectId::from_key("a#1"), PathKind::Ellipse)];
         let scene = build_scene_with_kinds(&resolved, &kinds);
@@ -5601,6 +5606,7 @@ mod tests {
                 shape("a#4", (600, 600), (100, 100)),
             ],
             notes: vec![],
+            child_space_scales: vec![],
         };
         // Deliberately not in document order, and deliberately omitting
         // "a#3" (which must default to Rect).
@@ -5651,6 +5657,7 @@ mod tests {
                 shape("a#2", (200, 200), (100, 100)),
             ],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let kinds = [
             (
@@ -8280,6 +8287,7 @@ mod tests {
             slide_h_emu: 6_858_000,
             shapes: vec![shape],
             notes: vec![],
+            child_space_scales: vec![],
         };
         let scene = build_scene_with_kinds(&resolved, &[]);
         let order = paint_order(&scene);
