@@ -11615,6 +11615,12 @@ fn build_glyph_runs(
         let mut current_ln_spc_reduction: Option<i32> = None;
         let mut running_baseline_emu = 0i64;
         let mut prev_line_index: Option<u32> = None;
+        // The size of the line directly above the one being placed, over
+        // this shape's own emitted lines -- what
+        // `mixed_size_default_line_pitch_emu` splits the default 1.2em
+        // between. `None` at the shape's own first line, which takes the
+        // legacy one-own-em advance anyway.
+        let mut prev_line_sz_centipt: Option<i32> = None;
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
@@ -11636,8 +11642,20 @@ fn build_glyph_runs(
                 } else {
                     current_authored_line_height_emu.unwrap_or_else(|| {
                         reduce_by_ln_spc_reduction(
-                            scaled_default_line_pitch_emu(
+                            // The default pitch spans the line ABOVE's
+                            // descent plus this line's own ascent, so it
+                            // needs that line's size --
+                            // `prev_line_sz_centipt`, the previous
+                            // emitted line of this shape, which reaches
+                            // across any run-less spacer paragraphs
+                            // between them for the reason
+                            // `mixed_size_default_line_pitch_emu`'s own
+                            // doc comment proves (their per-step
+                            // corrections telescope to exactly this one).
+                            mixed_size_default_line_pitch_emu(
+                                prev_line_sz_centipt,
                                 g.sz_centipt,
+                                g.font_bytes,
                                 insets.line_spacing_pct1000,
                             ),
                             current_ln_spc_reduction,
@@ -11646,6 +11664,7 @@ fn build_glyph_runs(
                 };
                 running_baseline_emu = running_baseline_emu.saturating_add(pitch_emu);
                 prev_line_index = Some(g.line_index);
+                prev_line_sz_centipt = Some(g.sz_centipt);
             }
             // Solved backwards against this ENTRY's own size (not the
             // line-starting entry's), so every entry of a
@@ -12379,6 +12398,133 @@ fn authored_line_advance_emu(
         PctOrPts::Pts(_) => advance_emu,
         PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
     }
+}
+
+/// [`scaled_default_line_pitch_emu`] for a line whose own size differs
+/// from the size of the line directly ABOVE it: the default
+/// baseline-to-baseline advance spans **the line above's descent plus
+/// this line's ascent**, not 1.2em of this line's own size alone.
+///
+/// **The 1.2em itself is a measured value and stays exactly that.**
+/// [`crate::text::default_line_pitch_emu`]'s flat 1.2em is what
+/// PowerPoint steps between two lines of one size, confirmed again by
+/// the fixture below. What was wrong is who pays it: the whole 1.2em was
+/// charged to the lower line's own size, so a step across a font-size
+/// change was sized as though both lines were the smaller one. This
+/// splits that same 1.2em between the two lines the step actually spans,
+/// in the proportions the face's own `OS/2.usWinAscent`/`usWinDescent`
+/// give. For two lines of equal size the split sums back to the
+/// identical 1.2em, and the equal-size path below short-circuits to
+/// [`scaled_default_line_pitch_emu`] verbatim rather than recomputing,
+/// so it cannot drift by even one EMU of rounding.
+///
+/// **Measured** on `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide22's `TextBox 5` against its
+/// real PowerPoint COM export (960x720, 9525 EMU/px, theme font
+/// Calibri). That shape stacks a 32pt line, a 24pt line, then seven
+/// 20pt list items separated by run-less 20pt spacer paragraphs, with no
+/// `a:lnSpc` anywhere and every `a:spcBef`/`a:spcAft` authored at `0` --
+/// so every advance in it is this default pitch and nothing else. Each
+/// band's own vertical error was taken by shifting our render's band
+/// against the export's row-ink profile and minimising squared
+/// difference at 0.02px resolution, which resolves far finer than a
+/// thresholded band edge:
+///
+/// | band | flat 1.2em | this rule |
+/// |------|-----------|-----------|
+/// | 32pt line                | -0.14 px | -0.14 px |
+/// | 24pt line                | -2.47 px | +0.35 px |
+/// | seven 20pt list rows     | -4.49 px (mean; -4.42 to -4.58) | -0.27 px |
+///
+/// The error appeared only at the two font-size CHANGES and was flat
+/// across every same-size step, which is what makes it the per-step
+/// advance and not the first baseline: the export's own 20pt-to-20pt
+/// steps are 32.00px, exactly `1.2 x 20pt`.
+///
+/// **What this rule does NOT claim.** The export's own two steps solve
+/// to slightly different descent shares -- 40.73px for 32pt-to-24pt
+/// wants 0.218em, and 66.02px for 24pt-to-20pt-across-a-spacer wants
+/// 0.272em -- so no single share fits both to better than ~0.5px, and
+/// the residual above is real, not rounding. Carlito's own
+/// `usWinDescent` share of the 1.2em box is `1.2 x 550 / 2500` =
+/// 0.264em, which sits between them; it is used because it is the
+/// face's own measured metric rather than a value fitted to this one
+/// slide, and because it is the share that makes the equal-size case sum
+/// back to the measured 1.2em exactly. Two nearby readings were tried
+/// against these same nine bands and are recorded so neither is
+/// re-derived as an improvement: the raw `usWinDescent` (0.26855em,
+/// i.e. a 1.2em box whose descent is the face's own unnormalised one)
+/// leaves +0.39/-0.19px and is marginally the better fit here, and
+/// `1.2em - usWinAscent` (0.24785em, "the ascent sits at the box top")
+/// leaves +0.17/-0.52px and is the worse one. All three are the same
+/// ~4.2px correction; this slide cannot separate them.
+///
+/// **Scope, stated rather than implied.** Only the DEFAULT pitch moves.
+/// A paragraph with an authored `a:lnSpc` keeps its own value untouched
+/// (an authored line height is an explicit instruction, not a metric to
+/// interpolate), and `line_spacing_pct1000`/`lnSpcReduction` still scale
+/// and reduce the result exactly as before. One face supplies both
+/// ratios -- the lower line's, whose entry is the one being placed --
+/// because the ratio only ever decides how the fixed 1.2em is split, and
+/// the line above may be a run-less spacer paragraph with no resolved
+/// face of its own.
+///
+/// **A run-less spacer paragraph between two emitted lines needs no
+/// special case, and that is a property of the rule rather than a
+/// simplification.** `build_glyph_runs`' first pass folds each skipped
+/// blank paragraph's own advance into `ParaAdvance::cumulative_gap_emu`
+/// at the flat pitch of its own `a:endParaRPr@sz`, before any face is
+/// resolved; the second pass then hands this function the previous
+/// EMITTED line's size, reaching across the blanks. That is not an
+/// approximation of charging each blank step its own span: over a chain
+/// `s0 -> b1 -> ... -> bn -> s1` the per-step corrections
+/// `d x (s0-b1) + d x (b1-b2) + ... + d x (bn-s1)` telescope to exactly
+/// `d x (s0-s1)`, which is what charging the whole change at the emitted
+/// line below gives -- identical totals, for any chain, at one `d`. The
+/// two readings part company only when a blank in the chain authors its
+/// own `a:lnSpc` (whose step is an explicit instruction a span should
+/// arguably not reach across); no fixture in this corpus shows
+/// PowerPoint distinguishing that case, so the simpler reading stands
+/// rather than an unmeasured carve-out.
+fn mixed_size_default_line_pitch_emu(
+    prev_sz_centipt: Option<i32>,
+    sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+    line_spacing_pct1000: i64,
+) -> i64 {
+    let flat = || scaled_default_line_pitch_emu(sz_centipt, line_spacing_pct1000);
+    // No line above at all (a shape's own first line), the same size
+    // above (the overwhelmingly common case), or a face whose OS/2
+    // metrics this engine cannot read: the measured flat model,
+    // bit-for-bit (REL-REQ-5 -- degrade to the historical value, never
+    // to a half-computed one).
+    let Some(prev_sz_centipt) = prev_sz_centipt else {
+        return flat();
+    };
+    if prev_sz_centipt == sz_centipt {
+        return flat();
+    }
+    let Some((asc_pct1000, desc_pct1000)) = font_bytes.and_then(win_ascent_descent_ratios_pct1000)
+    else {
+        return flat();
+    };
+    let total_pct1000 = asc_pct1000.saturating_add(desc_pct1000);
+    if total_pct1000 <= 0 {
+        return flat();
+    }
+    // One unreduced fraction, one `round_emu` site (App K B.46), the same
+    // discipline `spacing_to_emu` documents: the `6/5` is
+    // `default_line_pitch_emu`'s own measured 1.2em, written as the same
+    // fraction that function uses, and dividing by `total_pct1000` is
+    // what keeps the two shares summing back to it.
+    round_emu(
+        (i128::from(desc_pct1000) * i128::from(prev_sz_centipt)
+            + i128::from(asc_pct1000) * i128::from(sz_centipt))
+            * 127
+            * 6
+            * i128::from(line_spacing_pct1000),
+        i128::from(total_pct1000) * 5 * 100_000,
+    )
 }
 
 /// [`default_line_pitch_emu`] scaled by the owning shape's own
@@ -16896,12 +17042,47 @@ mod build_glyph_runs_wrapping_tests {
     /// workarea_downloadasset.aspx_id=5864.pptx` slide1's "TextBox 7"
     /// (shape id=8), the fixture that motivated the running-baseline
     /// model: paragraphs sized 40/34/34/(run-less 28)/24/20pt with no
-    /// `a:lnSpc`/`a:spcBef`/`a:spcAft` authored anywhere. Each emitted
-    /// line advances by the default 1.2em pitch of its own size, and the
-    /// skipped run-less spacer paragraph contributes one full blank-line
-    /// advance of its own `a:endParaRPr@sz` -- the real PowerPoint export
-    /// steps its baselines 54-55px / 44.8px / 38.4px for the 34/28/24pt
-    /// cases, all 1.2 x the line's own em within +-2px.
+    /// `a:lnSpc`/`a:spcBef`/`a:spcAft` authored anywhere. The skipped
+    /// run-less spacer paragraph contributes one full blank-line advance
+    /// of its own `a:endParaRPr@sz`, and every emitted line's own advance
+    /// spans the line above's descent plus its own ascent
+    /// ([`mixed_size_default_line_pitch_emu`]) -- which for the two
+    /// equal-sized 34pt lines is exactly the flat 1.2em of their own
+    /// size, and for the two steps that DO change size is not.
+    ///
+    /// **This test previously asserted the flat 1.2em for all four
+    /// steps**, off an export reading quoted in its own doc comment as
+    /// "54-55px / 44.8px / 38.4px for the 34/28/24pt cases, all 1.2 x
+    /// the line's own em within +-2px". That +-2px tolerance was wide
+    /// enough to cover both models, so the reading never distinguished
+    /// them, and the test pinned the arithmetic rather than the
+    /// measurement. Re-measured against that same export at 0.02px
+    /// resolution (each band shifted against the export's own row-ink
+    /// profile, minimising squared difference), this shape's five bands
+    /// sat at:
+    ///
+    /// | band | flat 1.2em | this rule |
+    /// |------|-----------|-----------|
+    /// | 40pt | -1.46 px | -1.46 px |
+    /// | 34pt | -2.58 px | -0.64 px |
+    /// | 34pt | -2.44 px | -0.50 px |
+    /// | 24pt (below the 28pt spacer) | -5.66 px | -0.66 px |
+    /// | 20pt | -6.60 px | -0.48 px |
+    ///
+    /// Mean |error| 3.75px -> 0.75px; the slide's own `blur_abs` against
+    /// the export 6.3619 -> 4.8410 and SSIM 0.8385 -> 0.8687. The 40pt
+    /// band does not move and keeps its own -1.46px: that residual is
+    /// the FIRST baseline's, which this rule does not touch.
+    ///
+    /// **The real slide resolves Times New Roman (Tinos, `winAscent`/
+    /// `winDescent` 1825/443 per a 2048 em), not the Carlito this
+    /// synthetic fixture gets** -- the two faces split the same 1.2em
+    /// differently (0.2344em against 0.2640em of descent), which is
+    /// exactly why the predicted per-band shifts above were computed from
+    /// Tinos' own pair and agree with the measured ones to within 0.13px.
+    /// The expectations below are therefore written as calls to
+    /// [`mixed_size_default_line_pitch_emu`] with this fixture's own
+    /// face, not as the real slide's pixel figures.
     #[test]
     fn build_glyph_runs_advances_by_each_lines_own_default_pitch_and_keeps_a_skipped_run_less_paragraphs_blank_line_advance(
     ) {
@@ -16935,25 +17116,240 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 5, "five emitted lines: {glyph_runs:?}");
         let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
         let steps: Vec<i64> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        let carlito = Some(CARLITO_REGULAR);
         assert_eq!(
             steps,
             vec![
-                // Title lines 1 and 2: each advances by the default
-                // pitch of its own 34pt size.
+                // 40pt -> 34pt: a size change, so this step spans the
+                // 40pt line's descent and the 34pt line's ascent.
+                mixed_size_default_line_pitch_emu(Some(4000), 3400, carlito, 100_000),
+                // 34pt -> 34pt: equal sizes, so still exactly the flat
+                // 1.2em of that size. Written as `default_line_pitch_emu`
+                // outright rather than as another spanning call, to say
+                // so in the assertion itself.
                 default_line_pitch_emu(3400),
-                default_line_pitch_emu(3400),
-                // The Ferguson line: its own 24pt default pitch PLUS the
-                // skipped 28pt spacer paragraph's full blank-line
-                // advance -- the blank line must not vanish.
-                default_line_pitch_emu(2800) + default_line_pitch_emu(2400),
-                // The Harvard line: its own 20pt default pitch.
-                default_line_pitch_emu(2000),
+                // The Ferguson line: the skipped 28pt spacer paragraph's
+                // own full blank-line advance at the flat pitch (the
+                // blank line must not vanish), then the 24pt line
+                // carrying the whole 34pt-to-24pt size change -- charging
+                // it here and charging each blank step its own span give
+                // identical totals (`mixed_size_default_line_pitch_emu`
+                // has the telescoping argument).
+                default_line_pitch_emu(2800)
+                    + mixed_size_default_line_pitch_emu(Some(3400), 2400, carlito, 100_000),
+                // The Harvard line: 24pt -> 20pt, another size change.
+                mixed_size_default_line_pitch_emu(Some(2400), 2000, carlito, 100_000),
             ],
-            "the five emitted lines' baseline-to-baseline advances must \
-             be each line's own default 1.2em pitch, with the run-less \
-             spacer paragraph's own full blank-line advance folded in \
-             before the 24pt line: {baselines:?}"
+            "each emitted line's advance spans the line above's descent \
+             plus its own ascent, with the run-less spacer paragraph's \
+             own full blank-line advance folded in before the 24pt line: \
+             {baselines:?}"
         );
+        // The equal-size step is the flat pitch and the size-changing
+        // ones are not -- asserted outright so this test cannot silently
+        // degenerate into "whatever the function happens to return".
+        assert_eq!(steps[1], default_line_pitch_emu(3400));
+        assert_ne!(steps[0], default_line_pitch_emu(3400));
+        assert_ne!(steps[3], default_line_pitch_emu(2000));
+    }
+
+    /// The vertical structure of `Test_Examples/pptx/poi_aascu.org_
+    /// workarea_downloadasset.aspx_id=5864.pptx` slide22's own
+    /// `TextBox 5`: a 32pt line, then a 24pt line, then 20pt list items
+    /// separated by run-less 20pt spacer paragraphs. Nothing authors
+    /// `a:lnSpc` anywhere on that slide and every `a:spcBef`/`a:spcAft`
+    /// is authored at `0`, so every advance here is the DEFAULT pitch
+    /// and nothing else.
+    ///
+    /// **Measured** against that slide's real PowerPoint COM export
+    /// (960x720, 9525 EMU/px, theme font Calibri) by shifting each of
+    /// our own text bands against the export's row-ink profile and
+    /// minimising squared difference at 0.02px resolution -- the band's
+    /// own vertical error, finer than a thresholded band edge can
+    /// resolve. Under the flat 1.2em pitch this engine applied before:
+    ///
+    /// | band | flat-1.2em error |
+    /// |------|------------------|
+    /// | 32pt line                | -0.14 px |
+    /// | 24pt line                | -2.47 px |
+    /// | the seven 20pt list rows | -4.42 px to -4.58 px, mean -4.49 px |
+    ///
+    /// The error is not a constant origin shift: it appears at the two
+    /// font-size CHANGES and is flat across every same-size step, which
+    /// is what makes this the per-step advance and not the first
+    /// baseline. Solving the export's own two steps:
+    ///
+    /// * 32pt -> 24pt: PowerPoint advances 40.73px where `1.2 x 24pt` is
+    ///   38.40px.
+    /// * 24pt -> (20pt spacer) -> 20pt: PowerPoint advances 66.02px
+    ///   where two flat 20pt pitches are 64.00px.
+    /// * every 20pt -> 20pt step: 32.00px, exactly `1.2 x 20pt`, which
+    ///   is why the flat pitch is a measured value and stays one.
+    #[test]
+    fn a_default_advance_across_a_font_size_change_spans_the_line_aboves_descent() {
+        let shape_id = ObjectId::from_key("aascu_s22_textbox5#1");
+        // (paragraph_index, sz_centipt) for the run-BEARING paragraphs;
+        // 2 and 4 are the run-less 20pt spacers (`ResolvedTextRun::
+        // paragraph_index`'s own doc comment documents that skip).
+        let paras: [(u32, i32); 4] = [(0, 3200), (1, 2400), (3, 2000), (5, 2000)];
+        let runs: Vec<ResolvedTextRun> = paras
+            .iter()
+            .map(|&(pi, sz)| run_with_text(shape_id, pi, 0, "Line", sz))
+            .collect();
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let spacing: Vec<ResolvedParagraphSpacing> = (0u32..=5)
+            .map(|paragraph_index| ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index,
+                line_spacing: None,
+                space_before: None,
+                space_after: None,
+                empty_line_sz_centipt: matches!(paragraph_index, 2 | 4).then_some(2000),
+                ln_spc_reduction_pct1000: None,
+            })
+            .collect();
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(glyph_runs.len(), 4, "four emitted lines: {glyph_runs:?}");
+        let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
+        let steps: Vec<i64> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(
+            steps,
+            vec![
+                // 32pt -> 24pt. Carlito's OS/2 `usWinAscent`/
+                // `usWinDescent` are 1950/550 per a 2048 em, so the
+                // measured 1.2em splits 95215/26855 per 100000 and the
+                // step is `1.2 x (550 x 3200 + 1950 x 2400) / 2500`
+                // centipoints of EMU = 41.22px, against the 40.73px the
+                // export itself steps and the 38.40px the flat pitch
+                // gave.
+                392_582,
+                // 24pt -> (20pt spacer) -> 20pt. The spacer's own
+                // blank-line advance stays the flat `1.2 x 20pt` =
+                // 304800; the 20pt line below it carries the whole
+                // 24pt-to-20pt size change, because a span charged at
+                // the spacer and a span charged at the line below it
+                // telescope to the identical total (see
+                // `mixed_size_default_line_pitch_emu`). 65.41px against
+                // the export's 66.02px and the flat 64.00px.
+                304_800 + 318_211,
+                // 20pt -> (20pt spacer) -> 20pt: no size change
+                // anywhere, so both halves are the flat pitch
+                // bit-for-bit -- 64.00px, exactly what the export steps.
+                304_800 + 304_800,
+            ],
+            "a default advance spans the line above's descent plus its \
+             own ascent, charged to the lower line, with a run-less \
+             spacer's own flat blank-line advance folded in: {baselines:?}"
+        );
+    }
+
+    #[test]
+    fn an_equal_size_step_keeps_the_flat_measured_pitch_bit_for_bit() {
+        // The overwhelmingly common case, and the one this rule must not
+        // move: two lines of one size still advance by exactly
+        // `default_line_pitch_emu`'s own measured 1.2em. Asserted against
+        // `scaled_default_line_pitch_emu` itself rather than a literal,
+        // so the two can never drift apart.
+        for sz in [1000, 1800, 2000, 2400, 3200, 5400] {
+            for pct in [100_000, 85_000] {
+                assert_eq!(
+                    mixed_size_default_line_pitch_emu(Some(sz), sz, Some(CARLITO_REGULAR), pct),
+                    scaled_default_line_pitch_emu(sz, pct),
+                    "equal sizes must take the flat pitch verbatim (sz={sz}, pct={pct})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_line_above_or_unreadable_face_falls_back_to_the_flat_pitch() {
+        // A shape's own first line has nothing above it, and a face whose
+        // OS/2 metrics cannot be read gives no split to apply: both keep
+        // the historical value rather than a half-computed one
+        // (REL-REQ-5).
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(None, 2400, Some(CARLITO_REGULAR), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, None, 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(&[]), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000),
+            "adversarial non-font bytes degrade, never panic"
+        );
+    }
+
+    #[test]
+    fn a_size_change_spans_the_line_aboves_descent_plus_this_lines_ascent() {
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22's own two steps. Carlito's OS/2
+        // `usWinAscent`/`usWinDescent` are 1950/550 per a 2048 em, so the
+        // measured 1.2em splits 95215/26855 per 100000.
+        assert_eq!(
+            scaled_default_line_pitch_emu(2400, 100_000),
+            365_760,
+            "1.2 x 24pt"
+        );
+        let step_32_24 =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        assert_eq!(step_32_24, 392_582);
+        // 26822 EMU = 2.82px at this deck's 9525 EMU/px, against the
+        // 2.33px that slide's own 24pt band is short by under the flat
+        // pitch.
+        assert_eq!(step_32_24 - 365_760, 26_822);
+        let step_24_20 =
+            mixed_size_default_line_pitch_emu(Some(2400), 2000, Some(CARLITO_REGULAR), 100_000);
+        assert_eq!(step_24_20, 318_211);
+        // 13411 EMU = 1.41px, against the 2.02px that slide's 20pt rows
+        // are short by across their 24pt-to-20pt transition.
+        assert_eq!(step_24_20 - 304_800, 13_411);
+    }
+
+    #[test]
+    fn a_step_down_in_size_advances_less_than_the_same_step_up() {
+        // Direction sanity, and the property that makes this a *span*
+        // rather than a fudge: 32pt -> 24pt must advance less than
+        // 24pt -> 32pt, and each must sit strictly between the two flat
+        // pitches.
+        let down =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        let up =
+            mixed_size_default_line_pitch_emu(Some(2400), 3200, Some(CARLITO_REGULAR), 100_000);
+        let flat_small = scaled_default_line_pitch_emu(2400, 100_000);
+        let flat_large = scaled_default_line_pitch_emu(3200, 100_000);
+        assert!(down < up, "down={down} up={up}");
+        assert!(flat_small < down && down < flat_large, "down={down}");
+        assert!(flat_small < up && up < flat_large, "up={up}");
+    }
+
+    #[test]
+    fn the_two_shares_of_one_step_sum_back_to_the_measured_flat_pitch() {
+        // The invariant the whole rule rests on, over a face whose own
+        // extent EXCEEDS 1.2em (Carlito, 1.22070em) and one whose extent
+        // falls SHORT of it (Liberation Sans, 1.11719em): splitting a
+        // step `a -> b` and the mirrored step `b -> a` must return
+        // exactly the two flat pitches between them, so a stack that
+        // steps away from a size and back again lands where the flat
+        // model would.
+        for face in [CARLITO_REGULAR, crate::fonts::LIBERATION_SANS_REGULAR] {
+            for (a, b) in [(3200, 2400), (2400, 2000), (1200, 5400)] {
+                let there = mixed_size_default_line_pitch_emu(Some(a), b, Some(face), 100_000);
+                let back = mixed_size_default_line_pitch_emu(Some(b), a, Some(face), 100_000);
+                let flat = scaled_default_line_pitch_emu(a, 100_000)
+                    + scaled_default_line_pitch_emu(b, 100_000);
+                // Within the one EMU each of the two `round_emu` sites
+                // can contribute; the shares are exact fractions of the
+                // same 1.2em, not independent estimates of it.
+                assert!(
+                    (there + back - flat).abs() <= 1,
+                    "a={a} b={b} there={there} back={back} flat={flat}"
+                );
+            }
+        }
     }
 
     // -- `a:buChar` bullets (Char kind only; AutoNum/None/absent stay
