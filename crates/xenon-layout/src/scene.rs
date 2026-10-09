@@ -375,6 +375,17 @@ fn record_child_scale(id: ObjectId, scale: (i64, i64), out: &mut Vec<(ObjectId, 
 /// separate hashable artifact class; a future slice that wants notes
 /// covered by the determinism gate too should hash them under that class,
 /// not fold them silently into the geometry comparand here.
+///
+/// **And deliberately excludes [`ResolvedScene::child_space_scales`]**,
+/// for the opposite reason: it is not *additional* geometry but a
+/// decomposition of geometry already hashed. Every scale it records is
+/// the pure-scale half of a [`ResolvedShape::transform`] whose six
+/// components are hashed above, so folding it in would hash the same
+/// fact twice and silently change every fingerprint ever recorded
+/// without any resolved geometry having moved. Two resolutions that
+/// agree on every shape's `transform`/`local_off`/`local_ext` cannot
+/// disagree here — the table is derived from the same group walk, by
+/// the same `round_emu` steps.
 #[must_use]
 pub fn geometry_fingerprint(scene: &ResolvedScene) -> String {
     let mut hasher = Sha256::new();
