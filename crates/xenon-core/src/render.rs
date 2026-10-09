@@ -14992,30 +14992,27 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
-    fn build_glyph_runs_falls_back_to_unwrapped_when_a_multi_run_paragraph_is_one_unbreakable_stretch(
-    ) {
+    fn build_glyph_runs_keeps_a_fitting_multi_run_stretch_on_one_unwrapped_line() {
         // Two runs, each one single unbroken word with no space anywhere
         // in the whole concatenated paragraph -- the only Mandatory break
-        // is at the very end, so `greedy_fill_lines` can only ever produce
-        // one line, however narrow the shape. `wrap_multi_run_paragraph`
-        // must recognize this (`lines.len() <= 1`) and fall back to the
-        // pre-existing unwrapped multi-run path unchanged, never fabricate
-        // a bogus split partway through a genuinely unbreakable stretch.
+        // is at the very end. In a shape wide enough to hold the pair,
+        // `greedy_fill_lines` can only ever produce one line, and
+        // `wrap_multi_run_paragraph` must recognize that (`lines.len() <=
+        // 1`) and fall back to the pre-existing unwrapped multi-run path
+        // unchanged -- one entry per run, both on `line_index` 0, each
+        // carrying its own already-shaped glyphs.
         let shape_id = ObjectId::from_key("multi_unbreakable#1");
         let run0 = run_with_text(shape_id, 0, 0, "Supercalifragilisticexpialidocious", 1800);
         let run1 = run_with_text(shape_id, 0, 1, "Antidisestablishmentarianism", 1800);
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
-        // Deliberately far narrower than either run alone.
-        let narrow_width_emu = combined_width_emu / 8;
 
-        let scene = scene_with_shape_width(shape_id, narrow_width_emu);
+        let scene = scene_with_shape_width(shape_id, combined_width_emu * 2);
         let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
             2,
-            "an unbreakable multi-run stretch must fall back to one entry \
-             per run, never a bogus forced split: {glyph_runs:?}"
+            "a stretch that fits must stay one entry per run: {glyph_runs:?}"
         );
         assert_eq!(glyph_runs[0].1.line_index, 0);
         assert_eq!(
@@ -15025,6 +15022,54 @@ mod build_glyph_runs_wrapping_tests {
         );
         assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
         assert_eq!(glyph_runs[1].1.glyphs, run1.glyphs_emu);
+    }
+
+    /// **This test used to assert the opposite**, and the correction is
+    /// the point of it. It read "an unbreakable multi-run stretch must
+    /// fall back to one entry per run, never a bogus forced split",
+    /// because this engine had no last-resort break at all and an
+    /// over-wide word simply ran out of its shape. PowerPoint does break
+    /// such a word between characters (`xenon_layout::fill::
+    /// split_overlong_tokens`'s own doc comment has the measured
+    /// fixture), so the split is no longer bogus -- it is the behaviour.
+    /// What has to stay true is that the split still respects run
+    /// boundaries: a line that straddles the two runs must still emit one
+    /// entry per run, so each piece paints in its own run's style.
+    #[test]
+    fn build_glyph_runs_breaks_an_overwide_multi_run_stretch_between_characters() {
+        let shape_id = ObjectId::from_key("multi_unbreakable#2");
+        let run0 = run_with_text(shape_id, 0, 0, "Supercalifragilisticexpialidocious", 1800);
+        let run1 = run_with_text(shape_id, 0, 1, "Antidisestablishmentarianism", 1800);
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
+        // Deliberately far narrower than either run alone.
+        let narrow_width_emu = combined_width_emu / 8;
+
+        let scene = scene_with_shape_width(shape_id, narrow_width_emu);
+        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
+
+        let lines: std::collections::BTreeSet<u32> =
+            glyph_runs.iter().map(|(_, g)| g.line_index).collect();
+        assert!(
+            lines.len() > 1,
+            "the stretch must now be broken across several lines: {lines:?}"
+        );
+        // Nothing is lost and nothing is duplicated: the glyphs of every
+        // line, in order, are exactly the paragraph's own glyphs.
+        let painted: usize = glyph_runs.iter().map(|(_, g)| g.glyphs.len()).sum();
+        assert_eq!(
+            painted,
+            run0.glyphs_emu.len() + run1.glyphs_emu.len(),
+            "every glyph of both runs must survive the split exactly once"
+        );
+        // And every line is at most one entry per run, in run order --
+        // the run-boundary split `wrap_multi_run_paragraph` documents.
+        for line in &lines {
+            let n = glyph_runs
+                .iter()
+                .filter(|(_, g)| g.line_index == *line)
+                .count();
+            assert!(n <= 2, "line {line} emitted {n} entries for two runs");
+        }
     }
 
     #[test]
@@ -15903,12 +15948,17 @@ mod build_glyph_runs_wrapping_tests {
         let shape_id = ObjectId::from_key("align_center_overflow#1");
         let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
         let line_width_emu = total_advance(&run.glyphs_emu);
-        // Narrower than even a single word of "Hello world" alone --
-        // whether or not `wrap_single_run_paragraph` manages to split the
-        // paragraph at all, every resulting line is still individually
-        // wider than this shape, so the overflow this test cares about
-        // survives regardless of which path (wrapped or not) is taken.
-        let shape_width_emu = line_width_emu / 4;
+        // Narrower than a single GLYPH of "Hello world", not merely than a
+        // single word. The point of the fixture is that every resulting
+        // line overflows however the paragraph is broken up, and since
+        // `split_overlong_tokens` landed, a word-width box no longer
+        // guarantees that: a word too wide for its line is now cut
+        // between characters and the pieces fit. One fortieth of an
+        // eleven-character line is about a quarter of its narrowest
+        // glyph, so even a one-character line still hangs off both
+        // edges and the negative offset under test is still the right
+        // answer.
+        let shape_width_emu = line_width_emu / 40;
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
         let aligns = [ResolvedParagraphAlign {
             shape_id,
