@@ -674,6 +674,42 @@ pub enum PresetTextRect {
         /// `pin 0 adj 100000` way at evaluation time.
         adj: i32,
     },
+    /// `rightArrow`'s own `<a:rect l="l" t="y1" r="x2" b="y2"/>`, whose
+    /// guides are the arrow's own shaft and head: with
+    /// `a1 = pin 0 adj1 100000` and `a2 = pin 0 adj2 maxAdj2`
+    /// (`maxAdj2 = 100000*w/ss`, `ss = min(w, h)`),
+    /// `dy1 = h*a1/200000` puts `y1`/`y2` symmetrically about `vc` --
+    /// the shaft's own two edges -- while `dx1 = ss*a2/100000` is the
+    /// head's length, `x1 = r - dx1` its base, and
+    /// `x2 = x1 + dx1*(y1/hd2)` the point where the head's upper edge
+    /// crosses the shaft's own top. So the rect is the shaft, extended
+    /// into the head exactly as far as the head is still that tall.
+    ///
+    /// The only rect here that is asymmetric **horizontally**: its left
+    /// edge is the box's own, its right edge is pulled in, so a centred
+    /// line moves left as well as wrapping earlier.
+    ///
+    /// Measured on `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3's
+    /// own `prst="rightArrow"` ("Pfeil nach rechts 4", `off (642910,
+    /// 3929066)`, `ext (1928826, 642942)` = a 202.5 by 67.5px box at
+    /// x 67.5..270): the real PowerPoint export breaks "Arrow +
+    /// Texture" over two lines centred on this rect's own predicted
+    /// centre of x 160.3, where this engine paints one line centred on
+    /// the box's own 168.75.
+    ///
+    /// `leftArrow` is the mirror image and ECMA gives it the mirrored
+    /// rect, but no fixture in this corpus puts text in one, so it
+    /// stays on [`Self::BoundingBox`] rather than being added unmeasured.
+    RightArrow {
+        /// ECMA's `adj1` in raw Pct1000 units (default
+        /// [`ARROW_DEFAULT_ADJ`]) -- the shaft's own thickness as a
+        /// fraction of `h`, the same guide
+        /// [`PathKind::RightArrow`]'s own `adj1` carries.
+        adj1: i32,
+        /// ECMA's `adj2` (default [`ARROW_DEFAULT_ADJ`]) -- the head's
+        /// own length as a fraction of `ss = min(w, h)`.
+        adj2: i32,
+    },
 }
 
 /// `1/sqrt(2)` as an exact rational, to sixteen significant decimal
@@ -730,11 +766,11 @@ pub fn prst_geom_text_rect(sp_pr_bag: &UnknownBag) -> PresetTextRect {
 /// rather than a raw bag span can reuse the one table instead of
 /// duplicating its arms.
 ///
-/// `av_lst_text` is the span the `adj` extractor scans, exactly as
+/// `av_lst_text` is the span the `adj` extractors scan, exactly as
 /// [`preset_name_kind`]'s own argument of that name is. Only
-/// [`PresetTextRect::LowerTriangle`] reads it (its rect's left edge
-/// tracks the apex); every other preset mapped here resolves its rect
-/// from `w`/`h` alone. A caller with no raw span to offer passes `""`
+/// [`PresetTextRect::LowerTriangle`] and [`PresetTextRect::RightArrow`]
+/// read it; every other preset mapped here resolves its rect from
+/// `w`/`h` alone. A caller with no raw span to offer passes `""`
 /// and gets ECMA's own documented default, the same disclosed narrowing
 /// [`preset_name_kind`] already records for that case.
 #[must_use]
@@ -750,6 +786,10 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
         },
         "flowChartExtract" => PresetTextRect::LowerTriangle {
             adj: TRIANGLE_DEFAULT_ADJ,
+        },
+        "rightArrow" => PresetTextRect::RightArrow {
+            adj1: extract_named_adj_guide_value(av_lst_text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(av_lst_text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
         },
         _ => PresetTextRect::BoundingBox,
     }
@@ -827,6 +867,26 @@ pub fn preset_text_rect_insets_emu(
                 (half_w - x1).max(0),
                 0,
             )
+        }
+        // `t = y1 = vc - h*a1/200000`, `b = y2 = vc + that` (so the top
+        // and bottom insets are equal), `l = l`, and the right inset is
+        // `w - x2 = dx1 - dx2` with `dx1 = ss*a2/100000` the head's
+        // length and `dx2 = dx1*y1/hd2` how far into it the shaft's own
+        // top edge reaches.
+        PresetTextRect::RightArrow { adj1, adj2 } => {
+            let ss_emu = w_emu.min(h_emu);
+            // ECMA's own `maxAdj2 = 100000*w/ss` ceiling on `adj2`,
+            // evaluated in the same integer arithmetic rather than
+            // approximated: `a2 <= 100000*w/ss` is `a2*ss <= 100000*w`.
+            let max_adj2 = round_emu(100_000 * i128::from(w_emu), i128::from(ss_emu).max(1));
+            let a1 = i128::from(adj1.clamp(0, 100_000));
+            let a2 = i128::from(i64::from(adj2).clamp(0, max_adj2));
+            let dy1 = round_emu(i128::from(h_emu) * a1, 200_000);
+            let y1 = round_emu(i128::from(h_emu), 2) - dy1;
+            let dx1 = round_emu(i128::from(ss_emu) * a2, 100_000);
+            let hd2 = round_emu(i128::from(h_emu), 2);
+            let dx2 = round_emu(i128::from(y1) * i128::from(dx1), i128::from(hd2).max(1));
+            (0, y1, (dx1 - dx2).max(0), y1)
         }
     }
 }
@@ -5584,5 +5644,35 @@ mod tests {
                 1_447_800,
             ),
         );
+    }
+
+    #[test]
+    fn the_right_arrows_text_rect_is_its_shaft_reaching_into_its_head() {
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>"#
+            )),
+            PresetTextRect::RightArrow {
+                adj1: ARROW_DEFAULT_ADJ,
+                adj2: ARROW_DEFAULT_ADJ
+            },
+        );
+        // `lo_sd_tdf114848.pptx` slide3's "Pfeil nach rechts 4": a
+        // 202.5 by 67.5px box whose export wraps "Arrow + Texture" --
+        // see `PresetTextRect::RightArrow`.
+        let (l, t, r, b) = preset_text_rect_insets_emu(
+            PresetTextRect::RightArrow {
+                adj1: ARROW_DEFAULT_ADJ,
+                adj2: ARROW_DEFAULT_ADJ,
+            },
+            1_928_826,
+            642_942,
+        );
+        assert_eq!(l, 0, "the rect reaches the box's own left edge");
+        assert_eq!((t, b), (160_735, 160_735), "16.875px -- the shaft's own edges");
+        assert_eq!(r, 160_736, "16.875px -- half the head's own length");
+        // The surviving column: 202.5px box -> 185.6px rect, centred on
+        // x 92.8 rather than the box's own 101.25.
+        assert_eq!(1_928_826 - l - r, 1_768_090);
     }
 }
