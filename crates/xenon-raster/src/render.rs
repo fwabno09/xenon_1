@@ -4278,6 +4278,9 @@ fn paint_glyph_shadow(
     italic: bool,
     shadow: &ShadowPaint,
     scale_fx: i64,
+    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    frame_w: f32,
+    frame_h: f32,
 ) {
     if shadow.color.a == 0 {
         return;
@@ -4303,6 +4306,25 @@ fn paint_glyph_shadow(
     ) else {
         return;
     };
+    // The shadow rides its glyph THROUGH the warp rather than around it:
+    // the envelope is where the TEXT sits, and a shadow is an effect on
+    // the text that is actually there. Both paths go through the same
+    // `warped`, so a warped run's shadow keeps sitting exactly `dist`
+    // from the glyph it belongs to. Leaving it out does not merely
+    // misplace the shadow by `dist`: an envelope moves a glyph by up to
+    // the shape's own height, so an unwarped shadow tears away from its
+    // glyph entirely and paints as a second, blurred copy of the line.
+    //
+    // Inert wherever nothing warps -- `warped` returns `None` and the
+    // unwarped path is used unchanged -- which is every shape in the
+    // corpus that authors no modeled `a:prstTxWarp`.
+    //
+    // Warp first, then skew, and that ORDER is reasoned rather than
+    // measured: no corpus deck authors both an `a:prstTxWarp` and an
+    // `a:outerShdw@sy`/`@kx` on one shape. The skew's anchor below is
+    // still the UNWARPED line bottom, which is the first thing to
+    // re-measure should a deck ever pair the two.
+    let local_path = warped(&local_path, warp, frame_w, frame_h).unwrap_or(local_path);
     let local_path = if skewed {
         // `algn="b*"` anchors on the *line's* own bottom, i.e. the baseline
         // plus this face's descent -- not the text box's. Measured, not
@@ -4755,6 +4777,9 @@ fn paint_glyph_run(
                     apply_faux_italic,
                     shadow,
                     scale_fx,
+                    warp,
+                    frame_w,
+                    frame_h,
                 );
             }
             if let Some(local_path) = crate::glyph::glyph_path_at(
@@ -8429,6 +8454,134 @@ mod tests {
             shadowed > plain,
             "GlyphRunPaint::shadow must paint strictly more ink than the identical \
              run with shadow == None: plain={plain} shadowed={shadowed}"
+        );
+    }
+
+    /// A warped run's shadow must ride the SAME envelope its glyph does.
+    ///
+    /// A `TextWarpBand` moves a glyph by up to the shape's own height, so
+    /// a shadow built from the raw pen position tears away from the glyph
+    /// entirely and paints a second, blurred copy of the line at the
+    /// unwarped baseline. Here the band carries the line into the frame's
+    /// own bottom third while the shadow authors no offset at all, so a
+    /// shadow that followed the warp adds ink only where the glyph
+    /// already is: the topmost dark row must stay put. One that did not
+    /// would put its copy roughly a frame-height higher.
+    #[test]
+    fn a_warped_runs_shadow_follows_its_glyph_through_the_envelope() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500,   // 100px at scale 1.0
+            slide_h_emu: 2_857_500, // 300px -- room for the band and the
+            // unwarped pen line to be far apart
+            shapes: vec![shape("a#1", (0, 0), (952_500, 2_857_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 2000i32; // 20pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        // No offset and a tight blur -- PowerPoint's own posture on the
+        // one corpus fixture that pairs a warp with a shadow -- so the
+        // shadow has nowhere of its own to go. Any ink it adds away from
+        // the glyph is the tear this guards against.
+        let shadow = ShadowPaint {
+            color: Rgba8::BLACK,
+            dx_emu: 0,
+            dy_emu: 0,
+            blur_emu: 19_050,
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
+        };
+        // `textDeflateInflate`'s first band is the one envelope in the
+        // table that squeezes its line into a small slice of the rect,
+        // which is what lets the band and the unwarped pen line below
+        // occupy disjoint rows at all -- every other modeled preset's
+        // band spans most of the rect and would simply swallow the
+        // torn copy.
+        let band = crate::backend::TextWarpBand {
+            preset: crate::backend::TextWarpPreset::DeflateInflate,
+            adj: 35_000,
+            band: 0,
+        };
+        let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 2_286_000, // 240px: near the frame's bottom
+            baseline_from_line_index: None,
+            glyphs: vec![glyph],
+            shadow,
+            highlight: None,
+            symbol_bullet: None,
+            warp: Some(band),
+            text_image: None,
+        };
+        let dark_rows = |png_bytes: &[u8]| -> (usize, usize) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let w = usize::try_from(reader.info().width).expect("width fits");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            let rows: Vec<usize> = buf
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(_, p)| p[0] < 200)
+                .map(|(i, _)| i / w)
+                .collect();
+            (
+                rows.first().copied().expect("the run paints ink"),
+                rows.last().copied().expect("the run paints ink"),
+            )
+        };
+        let render_with = |shadow: Option<ShadowPaint>| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(shadow))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let (_, plain_bottom) = dark_rows(&render_with(None));
+        let (_, shadowed_bottom) = dark_rows(&render_with(Some(shadow)));
+        assert!(
+            plain_bottom < 200,
+            "premise: the warped glyph sits in the band's own slice, well \
+             above the unwarped pen line at row 240 -- got {plain_bottom}"
+        );
+        // The blur alone spreads a few rows; a torn shadow would put a
+        // whole second copy of the line down at the pen line.
+        assert!(
+            shadowed_bottom <= plain_bottom + 8,
+            "a warped run's shadow must ride the same envelope its glyph \
+             does: bottom dark row {shadowed_bottom} with the shadow \
+             against {plain_bottom} without it"
         );
     }
 
