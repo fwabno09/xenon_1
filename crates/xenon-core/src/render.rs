@@ -12632,7 +12632,38 @@ fn apply_paragraph_alignment(
     // corrected, only halved. `marR` narrows the same box from the other
     // side so a centered paragraph centers within its own indented box,
     // matching what an authoring tool shows.
-    let content_width_emu = shape_width_emu - insets.l - insets.r - margin_l_emu - margin_r_emu;
+    //
+    // **`first_line_indent_emu` widens (or narrows) that box by exactly
+    // as much as it moved `left_emu` above**, because the box a line is
+    // aligned in is the box it was WRAPPED in -- it runs from
+    // `left_emu` to the shape's own right margin, and the right margin
+    // does not move when a first line is indented. This is the same
+    // first-line box `build_glyph_runs` already measures the line's own
+    // wrap width against (`first_line_wrap_width_emu` =
+    // `wrap_width_emu - para_first_line_indent_emu`, whose own comment
+    // carries the measurement that established it); leaving it out here
+    // made alignment and wrapping disagree about one line's own box.
+    // The arithmetic is deliberately spelled as a subtraction of the
+    // same term `left_emu` added, so the box's right edge
+    // (`left_emu + content_width_emu`) is identically
+    // `shape_width_emu - insets.r - margin_r_emu` whatever the indent --
+    // which is the invariant a right-aligned first line needs and the
+    // one it did not have (it overhung its own right margin by exactly
+    // `indent`).
+    //
+    // Real fixture (`Test_Examples/pptx/poi_45541_Footer.pptx` slide 9
+    // and its two byte-identical twins): a centered, `<a:buNone/>`
+    // body paragraph under the master's own `marL=342900
+    // indent=-342900` body style landed 18px (= 342900/2 EMU) left of
+    // PowerPoint's own export on every line -- see
+    // `build_glyph_runs_aligns_a_first_line_in_the_box_its_own_indent_gives_it`
+    // for the measured ink bands.
+    let content_width_emu = shape_width_emu
+        - insets.l
+        - insets.r
+        - margin_l_emu
+        - margin_r_emu
+        - first_line_indent_emu;
     let line_width_emu: i64 = entries
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
@@ -16541,6 +16572,81 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// **A paragraph's own FIRST line is ALIGNED in the same box it was
+    /// WRAPPED in** -- the box that starts at `marL + indent`, not the
+    /// continuation box that starts at `marL` (ECMA-376 §21.1.2.2.7).
+    /// `build_glyph_runs` already measures the first line's own *wrap*
+    /// width that way (`first_line_wrap_width_emu`, whose own comment
+    /// carries the measurement) and already *starts* the line at
+    /// `marL + indent`; `apply_paragraph_alignment` was still measuring
+    /// its WIDTH as the continuation box's, so a centered first line
+    /// landed `indent / 2` off and a right-aligned one overhung its own
+    /// right margin by exactly `indent`.
+    ///
+    /// Real fixture: `Test_Examples/pptx/poi_45541_Footer.pptx` slide 9
+    /// (and its byte-identical twins `poi_45541_Header.pptx` /
+    /// `poi_45545_Comment.pptx`). Its body placeholder authors its own
+    /// `a:xfrm` -- `off.x=685800 ext.cx=8229600`, i.e. 72..936px at
+    /// 9525 EMU/px -- and the master's `bodyStyle/lvl1pPr` carries
+    /// `marL=342900 indent=-342900`; every body paragraph is
+    /// `algn="ctr"` with `<a:buNone/>`, so each is its own single
+    /// FIRST line. PowerPoint's own export centers all three lines on
+    /// x=504px, which is exactly the midpoint of
+    /// `[off.x + lIns, off.x + cx - rIns]`; the continuation box's own
+    /// midpoint is 486px, and that 18px (= 342900/2 EMU) is precisely
+    /// where this engine painted them (measured yellow-ink band of the
+    /// "Diezmo 4" line: PowerPoint x=378..627, ours x=360..611).
+    #[test]
+    fn build_glyph_runs_aligns_a_first_line_in_the_box_its_own_indent_gives_it() {
+        let shape_id = ObjectId::from_key("hanging_centered#1");
+        let (mar_l, indent) = (342_900i64, -342_900i64);
+        for align in [AlignKind::Center, AlignKind::Right] {
+            let run = run_with_text(shape_id, 0, 0, "Diezmo 4", 4800);
+            let line_width_emu = total_advance(&run.glyphs_emu);
+            let shape_width_emu = 8_229_600;
+            let scene = scene_with_shape_width(shape_id, shape_width_emu);
+            let aligns = [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align,
+                margin_l_emu: mar_l,
+                margin_r_emu: 0,
+                indent_emu: indent,
+            }];
+            let glyph_runs =
+                build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+            assert_eq!(glyph_runs.len(), 1);
+            // The first line's own box: left edge at `marL + indent`
+            // (here 0), right edge still the shape's own right margin.
+            let first_line_box = shape_width_emu - (mar_l + indent);
+            let expected = match align {
+                AlignKind::Center => {
+                    (mar_l + indent) + round_emu(i128::from(first_line_box - line_width_emu), 2)
+                }
+                _ => (mar_l + indent) + first_line_box - line_width_emu,
+            };
+            assert_eq!(
+                glyph_runs[0].1.line_start_offset_emu, expected,
+                "{align:?}: a first line must be aligned in the box its own \
+                 marL+indent gives it, not in the continuation box"
+            );
+            // The continuation box's own answer, which is what this test
+            // pins against: it differs by exactly `indent / 2` for
+            // Center and by `indent` for Right.
+            let cont_box = shape_width_emu - mar_l;
+            let wrong = match align {
+                AlignKind::Center => {
+                    (mar_l + indent) + round_emu(i128::from(cont_box - line_width_emu), 2)
+                }
+                _ => (mar_l + indent) + cont_box - line_width_emu,
+            };
+            assert_ne!(
+                glyph_runs[0].1.line_start_offset_emu, wrong,
+                "{align:?}: the continuation-box answer is the exact wrong \
+                 one this test exists to exclude"
+            );
+        }
+    }
     /// A zero `@indent` must reproduce the previous behaviour exactly --
     /// including the bullet pass's own one-em-to-the-left heuristic, which
     /// still applies precisely when the document authors no indent.
