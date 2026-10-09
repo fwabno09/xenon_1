@@ -378,6 +378,220 @@ pub fn greedy_fill_lines_hanging(
     lines
 }
 
+/// Whether a line may be broken immediately **before** the byte offset
+/// `at` as a last resort — [`split_overlong_tokens`]'s own legality test.
+///
+/// UAX #14 §5.2 permits an implementation to break "at an arbitrary
+/// position" when no tailorable opportunity lets an over-wide word fit,
+/// but "arbitrary" still cannot mean *mid-grapheme*: splitting a base
+/// character from the combining marks that attach to it puts the marks at
+/// the start of the next line, over nothing. This engine has no grapheme
+/// segmenter (and this pass deliberately does not take a dependency on
+/// one for a rule that fires on two paragraphs in the whole corpus), so
+/// the test is the narrower, already-available one: `at` must be a char
+/// boundary whose following character is neither a **non-spacing mark**
+/// (`BidiClass::NSM`, which is exactly Unicode's `Mn` + `Me`, so it covers
+/// every combining accent, every variation selector and every Hebrew/
+/// Arabic point) nor a **boundary-neutral** format character
+/// (`BidiClass::BN` — `ZWJ`, `ZWNJ` and the other invisible joiners, which
+/// exist precisely to glue what surrounds them) — and whose *preceding*
+/// character is not one of those `BN` joiners either, since a `ZWJ` left
+/// at the tail of a line has been separated from what it joins just as
+/// surely as one moved to the head of the next. A preceding **mark** is
+/// fine and is deliberately allowed: an accent belongs to the base
+/// character before it, so a line ending in one ends on a whole
+/// grapheme.
+///
+/// What it does **not** cover, stated rather than hidden: Indic *spacing*
+/// combining marks (`Mc`) carry `BidiClass::L`, so a Devanagari syllable
+/// could still be split at one of those. No corpus fixture has an
+/// over-wide token in any Indic script, and the alternative — hard-coding
+/// a mark table here — would be a worse kind of guess than naming the
+/// gap.
+#[must_use]
+fn may_break_before(text: &str, at: usize) -> bool {
+    if !text.is_char_boundary(at) {
+        return false;
+    }
+    let glues = |c: char| {
+        matches!(
+            unicode_bidi::bidi_class(c),
+            unicode_bidi::BidiClass::NSM | unicode_bidi::BidiClass::BN
+        )
+    };
+    match text[at..].chars().next() {
+        None => false,
+        // A mark or joiner must not START a line ...
+        Some(c) if glues(c) => false,
+        // ... and a *joiner* must not END one either: `ZWJ` exists to
+        // bind what follows it to what precedes it, so breaking on its
+        // far side splits the sequence just as surely as breaking on its
+        // near side would. A trailing **mark** is a different matter and
+        // is deliberately allowed: a combining accent belongs to the base
+        // character before it, so a line ending in one is a complete
+        // grapheme, not a severed half of the next.
+        Some(_) => !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| matches!(unicode_bidi::bidi_class(c), unicode_bidi::BidiClass::BN)),
+    }
+}
+
+/// UAX #14's **last-resort break**: split any token that cannot fit on a
+/// line of its own into character-boundary pieces that can
+/// (UAX #14 §5.2's "if there is no break opportunity that allows the line
+/// to fit, break at an arbitrary position"). Every token that already
+/// fits is returned untouched, byte for byte, so this is a no-op for all
+/// but the pathological case.
+///
+/// **The confirmed bug it closes.** `Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22 has two
+/// ordinary `prst="rect"` text boxes, 381000 EMU wide with ECMA's default
+/// `lIns`/`rIns`, holding the single words "SUPPORT" and "PRESS" at 18pt
+/// bold. That leaves 198120 EMU = 15.6pt of text width, and one capital is
+/// wider than that, so PowerPoint stacks the words one letter per line.
+/// Its own `<a:spAutoFit>` heights record that it did: 2031325 EMU and
+/// 1477328 EMU, which at this engine's own measured PowerPoint line height
+/// (1.2122 x the point size, plus `tIns + bIns`) are exactly 7 and 5
+/// lines — one per letter of "SUPPORT" and of "PRESS". Neither box is
+/// rotated and neither carries `a:bodyPr@vert`; the stacking is pure line
+/// breaking. [`greedy_fill_lines`] had no rule for it and let both words
+/// run horizontally out past the braces beside them and into the body
+/// text.
+///
+/// **The rule, stated exactly.** A token is split only when its own
+/// *visible* width (`advance_emu - trailing_emu`, the same measure
+/// [`greedy_fill_lines`] fits against) exceeds `max_width_emu`. It is then
+/// cut greedily, **as late as possible**: each piece takes as many
+/// characters as still fit, never fewer, and never zero — a single
+/// character wider than the whole box becomes a piece of its own and
+/// overflows, because the alternative is an empty line and an infinite
+/// loop. Only the token's `trim_end`-trimmed extent is cut; its trailing
+/// whitespace stays attached to the final piece, which also inherits the
+/// original token's own `break_after` and `trailing_emu`. Earlier pieces
+/// carry `Some(BreakOpportunity::Allowed)`, so [`greedy_fill_lines`] packs
+/// them back onto a line exactly as it packs ordinary words — which is
+/// what makes "as many characters as fit" come out right per line even
+/// when the first line's own budget differs from its successors'.
+///
+/// **"As late as possible", not "every character"**, is a deliberate
+/// choice and the one claim here the corpus cannot settle: the two
+/// affected boxes are one character wide, so both rules predict the same
+/// seven and five lines, and a census of the whole corpus (real Carlito
+/// advances against every shape's own resolved text width) finds no other
+/// paragraph, no table cell and no grouped shape whose longest token
+/// overflows. Greedy is what UAX #14 §5.2 itself describes, and what
+/// `greedy_fill_lines` already does one level up for whole words, so the
+/// engine stays internally consistent rather than growing a second,
+/// differently-behaved filler.
+///
+/// `max_width_emu <= 0` is a degenerate box and returns `tokens`
+/// unchanged (REL-REQ-5): there is no width to fit characters into, and
+/// splitting against it would cut every token into single characters for
+/// nothing.
+///
+/// `measure` is called on **byte ranges into `text`**, not substrings,
+/// because a token may span several differently-styled runs and only the
+/// caller knows how to price each piece. Each piece is measured from its
+/// own start rather than as a prefix of the whole token, so the work is
+/// linear in the token's length times one line's own character capacity,
+/// not quadratic in the token's length.
+#[must_use]
+pub fn split_overlong_tokens(
+    text: &str,
+    tokens: Vec<MeasuredToken>,
+    max_width_emu: i64,
+    measure: impl Fn(Range<usize>) -> i64,
+) -> Vec<MeasuredToken> {
+    if max_width_emu <= 0 {
+        return tokens;
+    }
+    if !tokens
+        .iter()
+        .any(|t| t.advance_emu - t.trailing_emu > max_width_emu)
+    {
+        // The overwhelmingly common path: nothing overflows, so the
+        // caller's own token list is handed straight back with no
+        // reallocation and no measurement at all.
+        return tokens;
+    }
+
+    let mut out: Vec<MeasuredToken> = Vec::with_capacity(tokens.len() + 1);
+    for token in tokens {
+        if token.advance_emu - token.trailing_emu <= max_width_emu {
+            out.push(token);
+            continue;
+        }
+        let whole = token.range.clone();
+        // Cut only the visible extent; the trailing whitespace run rides
+        // along with whatever piece ends the token.
+        let visible_end = whole.start + text[whole.clone()].trim_end().len();
+        let mut start = whole.start;
+        while start < visible_end {
+            // Everything still ahead already fits: it is the final piece,
+            // handled below, and cutting one more character off it would
+            // be breaking a word that no longer needs breaking.
+            if measure(start..visible_end) <= max_width_emu {
+                break;
+            }
+            // The largest legal boundary `b` in `(start, visible_end]`
+            // whose piece still fits, or -- when not even the first
+            // character fits -- that first boundary anyway.
+            let mut cut = None;
+            let mut first_legal = None;
+            for (offset, _) in text[start..visible_end].char_indices().skip(1) {
+                let b = start + offset;
+                if !may_break_before(text, b) {
+                    continue;
+                }
+                if first_legal.is_none() {
+                    first_legal = Some(b);
+                }
+                if measure(start..b) <= max_width_emu {
+                    cut = Some(b);
+                } else {
+                    break;
+                }
+            }
+            let end = match cut.or(first_legal) {
+                // The remainder is one grapheme (or the rest fits): this
+                // is the token's own last piece, so it keeps the original
+                // token's trailing whitespace, advance and break.
+                None => break,
+                Some(b) => b,
+            };
+            out.push(MeasuredToken {
+                range: start..end,
+                advance_emu: measure(start..end),
+                trailing_emu: 0,
+                script: token.script,
+                level: token.level,
+                break_after: Some(BreakOpportunity::Allowed),
+            });
+            start = end;
+        }
+        // Whatever is left -- the final visible piece plus the token's own
+        // trailing whitespace. `start == whole.start` exactly when the
+        // token could not be cut at all (one grapheme, or no legal
+        // boundary in it), in which case this restores the input token
+        // unchanged rather than re-measuring it.
+        if start == whole.start {
+            out.push(token);
+        } else {
+            let advance_emu = measure(start..whole.end);
+            out.push(MeasuredToken {
+                range: start..whole.end,
+                advance_emu,
+                trailing_emu: token.trailing_emu.min(advance_emu),
+                script: token.script,
+                level: token.level,
+                break_after: token.break_after,
+            });
+        }
+    }
+    out
+}
+
 /// UAX #9 [Rule L2](https://www.unicode.org/reports/tr9/#L2) — quoted
 /// directly: *"From the highest level found in the text to the lowest odd
 /// level on each line, including intermediate levels not actually present
@@ -615,6 +829,179 @@ mod tests {
             level: 0,
             break_after,
         }
+    }
+
+    /// One EMU per byte, so a test can state widths in characters.
+    fn by_byte(r: Range<usize>) -> i64 {
+        (r.end - r.start) as i64
+    }
+
+    // ---- split_overlong_tokens ------------------------------------------
+
+    /// The confirmed bug: a single word wider than its own box is not
+    /// broken at all, so it runs out past the shape.
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide22's
+    /// "SUPPORT" box is 15.6pt of text width holding 18pt bold capitals,
+    /// and PowerPoint's own `<a:spAutoFit>` height records seven lines —
+    /// one per letter. At one unit per character and a one-unit box, the
+    /// same thing has to happen here.
+    #[test]
+    fn a_word_wider_than_the_box_breaks_between_characters() {
+        let text = "SUPPORT";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        assert_eq!(tokens.len(), 1, "one unbreakable token to start with");
+        assert_eq!(
+            greedy_fill_lines(&tokens, 1).len(),
+            1,
+            "and before this rule it stayed one overflowing line"
+        );
+
+        let split = split_overlong_tokens(text, tokens, 1, by_byte);
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["S", "U", "P", "P", "O", "R", "T"]
+        );
+        assert_eq!(greedy_fill_lines(&split, 1).len(), 7, "seven one-letter lines");
+        // Only the last piece may close the paragraph.
+        assert_eq!(
+            split.last().unwrap().break_after,
+            Some(BreakOpportunity::Mandatory)
+        );
+        for t in &split[..split.len() - 1] {
+            assert_eq!(t.break_after, Some(BreakOpportunity::Allowed));
+        }
+    }
+
+    /// Greedy, not one-character-at-a-time: each piece takes as many
+    /// characters as still fit. With a four-unit box, "ABCDEFGHIJ" has to
+    /// come back as three pieces of 4/4/2, not ten of one.
+    #[test]
+    fn an_overlong_word_is_cut_as_late_as_it_fits_not_at_every_character() {
+        let text = "ABCDEFGHIJ";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        let split = split_overlong_tokens(text, tokens, 4, by_byte);
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["ABCD", "EFGH", "IJ"]
+        );
+        let lines = greedy_fill_lines(&split, 4);
+        assert_eq!(lines.len(), 3);
+        assert!(!lines.iter().any(|l| l.overflow), "every line now fits");
+    }
+
+    /// A token that already fits is returned byte for byte, and so is
+    /// every token in a paragraph where nothing overflows — this rule
+    /// must be invisible to the whole rest of the corpus.
+    #[test]
+    fn tokens_that_already_fit_are_returned_untouched() {
+        let text = "Hello world!";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        assert_eq!(
+            split_overlong_tokens(text, tokens.clone(), 6, by_byte),
+            tokens,
+            "both tokens are six units in a six-unit box"
+        );
+        // A degenerate box is not an excuse to cut everything up.
+        assert_eq!(split_overlong_tokens(text, tokens.clone(), 0, by_byte), tokens);
+        assert_eq!(split_overlong_tokens(text, tokens.clone(), -5, by_byte), tokens);
+        // And a paragraph where only ONE token overflows keeps the others
+        // exactly as they were.
+        let text = "hi ABCDEFGH";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.len() as i64);
+        let split = split_overlong_tokens(text, tokens, 3, by_byte);
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["hi ", "ABC", "DEF", "GH"]
+        );
+        assert_eq!(split[0].trailing_emu, 1, "the space still hangs");
+    }
+
+    /// A character wider than the whole box still has to go somewhere: it
+    /// gets a line of its own and overflows it, rather than producing an
+    /// empty line (and an infinite loop).
+    #[test]
+    fn a_character_wider_than_the_box_overflows_on_a_line_of_its_own() {
+        let text = "ABC";
+        let seg = segment_text(text, None);
+        // Three units per character against a two-unit box.
+        let tokens = measure_segmentation(text, &seg, |s| 3 * s.len() as i64);
+        let split = split_overlong_tokens(text, tokens, 2, |r| 3 * by_byte(r));
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["A", "B", "C"]
+        );
+        let lines = greedy_fill_lines(&split, 2);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.overflow), "each one still too wide");
+    }
+
+    /// Never mid-grapheme. "e" + U+0301 COMBINING ACUTE is two chars and
+    /// one grapheme; the only legal cut in "éé" (decomposed) is between
+    /// the two base letters, so an over-wide run of them breaks there and
+    /// nowhere else — the accent never starts a line on its own.
+    #[test]
+    fn a_combining_mark_never_starts_an_emergency_broken_line() {
+        let text = "e\u{301}e\u{301}e\u{301}";
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, |s| s.chars().count() as i64);
+        let split = split_overlong_tokens(text, tokens, 2, |r| {
+            text[r].chars().count() as i64
+        });
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["e\u{301}", "e\u{301}", "e\u{301}"]
+        );
+        for t in &split {
+            assert!(
+                may_break_before(text, t.range.start),
+                "piece starts mid-grapheme at {}",
+                t.range.start
+            );
+        }
+        // A zero-width joiner glues on BOTH sides: offset 1 would put the
+        // joiner at the head of a line, offset 4 would strand it at the
+        // tail of one, so a ZWJ sequence has no legal interior cut at all
+        // and travels as a single unbreakable unit.
+        assert!(!may_break_before("a\u{200d}b", 1), "joiner would start a line");
+        assert!(!may_break_before("a\u{200d}b", 4), "joiner would end a line");
+        assert!(!may_break_before("a\u{200d}b", 2), "not a char boundary");
+    }
+
+    /// Real shaping, not a byte count: Ahem at 18pt makes every glyph
+    /// exactly one em (228600 EMU), so a box of two-and-a-half ems must
+    /// produce pieces of exactly two characters and every one of them
+    /// must genuinely fit. This is the same real-font measurement path
+    /// `real_shaped_text_through_segment_text_and_measure_segmentation_
+    /// wraps_at_a_real_word_boundary` already uses one level up.
+    #[test]
+    fn every_emergency_piece_fits_the_box_under_real_shaped_advances() {
+        let text = "SUPPORT";
+        let em = measure_with_ahem("S");
+        assert_eq!(em, 228_600, "Ahem at 18pt is one em per glyph");
+        let box_emu = em * 5 / 2;
+        let seg = segment_text(text, None);
+        let tokens = measure_segmentation(text, &seg, measure_with_ahem);
+        let split =
+            split_overlong_tokens(text, tokens, box_emu, |r| measure_with_ahem(&text[r]));
+        assert_eq!(
+            split.iter().map(|t| &text[t.range.clone()]).collect::<Vec<_>>(),
+            vec!["SU", "PP", "OR", "T"]
+        );
+        for t in &split {
+            assert!(
+                t.advance_emu - t.trailing_emu <= box_emu,
+                "{:?} measures {} against a {box_emu} box",
+                &text[t.range.clone()],
+                t.advance_emu
+            );
+        }
+        let lines = greedy_fill_lines(&split, box_emu);
+        assert_eq!(lines.len(), 4);
+        assert!(!lines.iter().any(|l| l.overflow));
     }
 
     // ---- measure_segmentation -------------------------------------------

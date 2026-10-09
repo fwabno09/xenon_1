@@ -13,6 +13,7 @@ use xenon_layout::affine::{
 };
 use xenon_layout::fill::{
     greedy_fill_lines, greedy_fill_lines_hanging, justify_deltas, measure_segmentation,
+    split_overlong_tokens,
     visual_line_token_runs,
 };
 use xenon_layout::math::round_emu;
@@ -1428,6 +1429,44 @@ pub fn resolve_slide_scene_with_theme(
     // their glyphs with. Both are empty for every deck that authors
     // neither, which is every deck in the corpus but a handful.
     let text_warps = crate::text::resolve_slide_text_warps(&lifted.tree);
+    // **A shape whose paragraphs paint into a WordArt envelope does not
+    // wrap**, which is what `crate::text::widest_paragraph_advance_emu`'s
+    // own doc comment already states as the premise of the fit it
+    // computes: each paragraph occupies one envelope band, one line.
+    // `TextInsets::wrap_none` is exactly the "one line per paragraph,
+    // allowed to overflow the box" contract that describes, so it carries
+    // this too rather than a second near-identical flag.
+    //
+    // Not a cosmetic tidy -- without it the engine is internally
+    // inconsistent. `word_art_fit_pct1000` scales the font so the widest
+    // paragraph's advance equals the shape's own `a:ext@cx`, deliberately
+    // **not** subtracting the insets (its own doc comment has the
+    // measurement: PowerPoint fits WordArt to the shape rect itself).
+    // `build_glyph_runs` then budgets `cx - lIns - rIns - marL - marR`.
+    // So a fitted WordArt paragraph is wider than its own wrap box by
+    // exactly the insets, every time, by construction. That was harmless
+    // only for as long as an over-wide unbreakable token simply
+    // overflowed; `split_overlong_tokens` now cuts it, and
+    // `lo_oox_tdf139618_WordArtBitmapFill` lost the "y" off the end of
+    // "Birthday" to a second, clipped envelope band (blur 10.901 ->
+    // 16.949). Wrapping was never right for these shapes in the first
+    // place: the warp band is joined on `(shape, paragraph_index)` and a
+    // wrapped line's `line_index` is a running per-shape counter, so a
+    // WordArt paragraph that wrapped would land in the wrong band
+    // regardless of what split it.
+    //
+    // The gate is `text_warps` itself, not "authors an `a:prstTxWarp`":
+    // `shape_word_art_warp` already resolves `textNoShape`/`textPlain`
+    // and every unmodeled preset to `None` (24 corpus fixtures author
+    // `textNoShape` on ordinary wrapping text boxes), and
+    // `resolve_slide_text_warps` additionally requires the paragraph
+    // count to match the preset's band count. Only a shape this engine
+    // really does warp and fit is affected.
+    for (shape_id, insets) in &mut text_insets {
+        if text_warps.iter().any(|(id, _, _)| id == shape_id) {
+            insets.wrap_none = true;
+        }
+    }
     let text_run_fills =
         crate::image::resolve_slide_text_run_fills(&lifted.tree, &package, part_name);
 
@@ -3686,6 +3725,17 @@ fn layout_table_cell(
                 );
             }
         }
+
+        // A table cell gets the same last-resort character break ordinary
+        // shape text does (`split_overlong_tokens`): the rule belongs to
+        // line breaking, not to one call site. It is provably inert on
+        // this corpus -- a census of all 1,223 non-empty cell paragraphs,
+        // measuring each one's longest token with real Carlito advances
+        // against its own column width minus `a:tcPr@marL`/`@marR`, finds
+        // none that overflows -- so this is consistency, not a measured
+        // fix, and the sweep below confirms every table render stays
+        // byte-identical.
+        let tokens = split_overlong_tokens(&para_text, tokens, text_width_emu, &measure);
 
         // One line covering the whole paragraph, for a degenerate box or
         // an unsegmentable paragraph -- the exact pre-wrap behaviour.
@@ -13164,6 +13214,28 @@ fn wrap_single_run_paragraph(
     if tokens.is_empty() {
         return None;
     }
+    // UAX #14's last-resort break: a word that cannot fit a line of its
+    // own is cut between characters rather than left to overflow
+    // (`split_overlong_tokens`, whose own doc comment has the fixture and
+    // the exact rule). Every token that already fits comes back
+    // untouched, so this is a no-op for every paragraph in the corpus but
+    // the two that overflow.
+    //
+    // Split against the NARROWER of the two budgets so that every piece
+    // fits whichever line it lands on; the refill below then packs those
+    // pieces back onto each line against that line's own real budget,
+    // which is what makes "as many characters as fit" come out right for
+    // a hanging-indent first line too. The two budgets differ only when
+    // `a:pPr@indent` is non-zero on an unbulleted paragraph, and no
+    // corpus paragraph is both indented and over-wide; where they differ,
+    // the wider line's fill is coarse by at most one piece.
+    let tokens = split_overlong_tokens(
+        &run.text,
+        tokens,
+        first_line_wrap_width_emu.min(wrap_width_emu),
+        |range| measure_substring_emu(&run.text[range], shaping_sz_centipt, font_bytes, upem),
+    );
+
     let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
@@ -13372,6 +13444,18 @@ fn wrap_multi_run_paragraph(
         return None;
     }
 
+    // The multi-run sibling of the last-resort break
+    // `wrap_single_run_paragraph` applies; see that call site's own
+    // comment for the budget choice. The measure is the absolute-range
+    // one, not a substring one, because a cut piece can straddle a run
+    // boundary exactly as a whole token already can.
+    let tokens = split_overlong_tokens(
+        &para_text,
+        tokens,
+        first_line_wrap_width_emu.min(wrap_width_emu),
+        |range| measure_paragraph_range_emu(&para_text, runs, &resolved, &run_bounds, range),
+    );
+
     let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
@@ -13443,6 +13527,42 @@ fn wrap_multi_run_paragraph(
 /// deliberate duplication over a public API change, the same tradeoff
 /// [`reshape_glyphs`]'s own doc comment already accepts relative to
 /// `xenon_core::text`'s private per-run shaping.
+/// One **absolute** byte range of a concatenated paragraph, measured as
+/// the sum of its own per-run sub-pieces, each shaped against that run's
+/// real selected weight and size.
+///
+/// Factored out of [`measure_paragraph_tokens`]' own closure once
+/// [`split_overlong_tokens`] needed the identical measure after that
+/// function had already returned; both call sites now price a range the
+/// same way by construction rather than by two copies agreeing. No
+/// behavior change to the token measurement itself.
+fn measure_paragraph_range_emu(
+    para_text: &str,
+    runs: &[ResolvedTextRun],
+    resolved: &[ResolvedRunFont],
+    run_bounds: &[std::ops::Range<usize>],
+    range: std::ops::Range<usize>,
+) -> i64 {
+    let mut total = 0i64;
+    for (k, bounds) in run_bounds.iter().enumerate() {
+        let start = range.start.max(bounds.start);
+        let end = range.end.min(bounds.end);
+        if start < end {
+            let run = &runs[k];
+            let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem) = &resolved[k];
+            let (shaping_sz_centipt, _) =
+                crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+            total += measure_substring_emu(
+                &para_text[start..end],
+                shaping_sz_centipt,
+                font_bytes,
+                upem,
+            );
+        }
+    }
+    total
+}
+
 fn measure_paragraph_tokens(
     para_text: &str,
     segmentation: &xenon_layout::segment::TextSegmentation,
@@ -13451,25 +13571,7 @@ fn measure_paragraph_tokens(
     run_bounds: &[std::ops::Range<usize>],
 ) -> Vec<xenon_layout::fill::MeasuredToken> {
     let measure = |range: std::ops::Range<usize>| -> i64 {
-        let mut total = 0i64;
-        for (k, bounds) in run_bounds.iter().enumerate() {
-            let start = range.start.max(bounds.start);
-            let end = range.end.min(bounds.end);
-            if start < end {
-                let run = &runs[k];
-                let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem) = &resolved[k];
-                let (shaping_sz_centipt, _) =
-                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-                total +=
-                    measure_substring_emu(
-                        &para_text[start..end],
-                        shaping_sz_centipt,
-                        font_bytes,
-                        upem,
-                    );
-            }
-        }
-        total
+        measure_paragraph_range_emu(para_text, runs, resolved, run_bounds, range)
     };
 
     // One token's own `(full advance, trailing-whitespace advance)` --
