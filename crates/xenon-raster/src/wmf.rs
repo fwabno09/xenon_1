@@ -234,7 +234,32 @@ use tiny_skia::{
 /// stretched across a typical picture-sized shape, where a 32px hatch tile
 /// does not need to (a repeating pattern hides its own low resolution;
 /// real linework does not).
-pub const MAX_CANVAS_SIDE: u32 = 512;
+///
+/// **Raised from 512 once a fixture needed the whole slide.** "A typical
+/// picture-sized shape" is the case this number was first chosen for, and
+/// it is not the only one: a `p:oleObj` frame can be the entire slide.
+/// `Test_Examples/pptx/poi_45541_Footer.pptx` slide 8 (and its two
+/// byte-identical twins) is exactly that -- one `p:graphicFrame` at
+/// `0,0` by `9144000 x 6858000` EMU whose legacy VML preview,
+/// `ppt/media/image2.wmf`, carries every pixel the slide has. At this
+/// engine's own scale-1 grid that quad is `960 x 720` device px, so a
+/// 512-px canvas resolved barely half of it and every edge in the
+/// metafile -- table rules, label strokes, the symbol marks -- arrived
+/// upsampled 1.875x and soft.
+///
+/// **1024 is the smallest power of two that covers that quad**, and the
+/// oversampling past it was measured rather than assumed: at 2048 the
+/// same three slides score blur `4.040` against 1024's `3.983`, slightly
+/// *worse* on the headline metric for four times the pixels, because the
+/// downsample back onto the quad costs more than the extra samples buy.
+/// **Measured over all 3 383 ground-truth points**: 10 changed, 4
+/// improved, aggregate blur `-7.13`, largest single move
+/// `poi_45541_Footer_s8` `6.382 -> 3.983`, largest regression `+0.050`
+/// (`lo_sd_activex_picture`, a 200x12 control preview that was never
+/// resolution-starved). A 1024x1024 canvas is 4 MiB, a quarter of what
+/// [`crate::emf::MAX_CANVAS_SIDE`]'s own 2048 already allocates for the
+/// sibling format.
+pub const MAX_CANVAS_SIDE: u32 = 1024;
 
 /// Aldus Placeable Metafile header magic (`0x9AC6CDD7` little-endian) --
 /// the same constant [`crate::placeholder::sniff_metafile`] already
@@ -4910,13 +4935,13 @@ mod tests {
     ///
     /// The window is deliberately a thin `200x12` rather than the square
     /// `100x100` the other tests use. [`canvas_dims`] scales the long
-    /// side to [`MAX_CANVAS_SIDE`], so a square window costs a 512x512
-    /// pixmap allocated, cleared and blitted on *every* mutation that
-    /// still decodes -- which in an unoptimized test build dominates the
-    /// run and buys nothing, since what this fuzz exercises is the
-    /// parsing and bounds-checking branches, not rasterizer throughput.
-    /// The thin window keeps every one of those branches reachable at
-    /// ~1/16th the pixel cost.
+    /// side to [`MAX_CANVAS_SIDE`], so a square window costs a full
+    /// [`MAX_CANVAS_SIDE`]-squared pixmap allocated, cleared and blitted
+    /// on *every* mutation that still decodes -- which in an unoptimized
+    /// test build dominates the run and buys nothing, since what this
+    /// fuzz exercises is the parsing and bounds-checking branches, not
+    /// rasterizer throughput. The thin window keeps every one of those
+    /// branches reachable at ~1/16th the pixel cost.
     fn build_stretch_blit_wmf() -> Vec<u8> {
         let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0), (3, 3)]);
         let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 255]);
@@ -5202,6 +5227,25 @@ mod tests {
         assert_eq!(px(&img, x, img.height * 55 / 100)[3], 255, "ink just below Y");
         assert_eq!(px(&img, x, img.height * 68 / 100)[3], 255, "ink down to the descent");
         assert_eq!(px(&img, x, img.height * 72 / 100)[3], 0, "nothing below the cell");
+    }
+
+    #[test]
+    fn the_canvas_resolves_a_full_slide_ole_frame_at_scale_one() {
+        // A `p:oleObj` frame can be the whole slide, and one real fixture
+        // is exactly that: `poi_45541_Footer.pptx` slide 8's frame is the
+        // full `9144000 x 6858000` EMU page, which this engine's own
+        // scale-1 grid puts at 960 x 720 device px. The canvas the
+        // metafile is rasterized into has to be at least that, or every
+        // edge in it arrives upsampled -- which is what 512 did.
+        //
+        // 4:3, the aspect of that fixture's own `META_SETWINDOWEXT`.
+        let (w, h) = canvas_dims((4000, 3000)).expect("a 4:3 window has a canvas");
+        assert!(
+            w >= 960 && h >= 720,
+            "a 4:3 canvas ({w}x{h}) must cover a full-slide frame's own 960x720"
+        );
+        // Aspect preserved, so the stretch onto the quad is uniform.
+        assert_eq!((w, h), (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE * 3 / 4));
     }
 
     /// A `LOGFONT` whose `CharSet` byte is set -- `pack_font_full` leaves
