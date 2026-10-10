@@ -10168,6 +10168,37 @@ type ShapedDiagramRun<'a> = (
 /// wrapping rather than emitting one line per word. Empty text yields one
 /// empty line, so a structurally present run still occupies its own line
 /// exactly as it did before this function existed.
+/// The one face every run of a `dsp:txBody` paragraph shapes against,
+/// when they all agree -- `None` the moment two runs differ.
+///
+/// **Why "all agree" is the useful question.** PowerPoint's own
+/// spell-checker splits a label into several runs at word boundaries
+/// (`a:rPr@err="1"`), and sometimes mid-word, without changing a single
+/// typographic property: `Test_Examples/pptx/lo_sd_tdf125551.pptx`'s
+/// `drawing1` holds `Objetivos` / ` ` / `estrategicos` as three runs and
+/// `Modelo` / ` ` / `econ` / `omico` as four, every one of them
+/// `sz="3200" i="1"`. Those paragraphs are multi-run only in the file,
+/// never on the page, so they can be wrapped as the single column of
+/// text they actually are. A paragraph whose runs genuinely differ in
+/// size or weight keeps the pre-existing unwrapped behavior, because
+/// breaking it correctly needs a cross-face pen this path still has no
+/// equivalent of.
+fn diagram_paragraph_shared_face(runs: &[DiagramRun]) -> Option<(i32, &'static [u8])> {
+    let first = runs.first()?;
+    let sz_centipt = first.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+    if runs.iter().any(|r| {
+        r.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT) != sz_centipt
+            || r.bold != first.bold
+            || r.italic != first.italic
+    }) {
+        return None;
+    }
+    Some((
+        sz_centipt,
+        resolve_face(FontFamily::Carlito, first.bold, first.italic),
+    ))
+}
+
 fn wrap_diagram_paragraph(
     text: &str,
     sz_centipt: i32,
@@ -10374,6 +10405,55 @@ fn diagram_shape_glyph_runs(
             for text in wrap_diagram_paragraph(&run.text, sz_centipt, face, avail_w_emu) {
                 let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
                 lines.push(vec![(run, sz_centipt, face, glyphs)]);
+            }
+        } else if let Some((sz_centipt, face)) =
+            diagram_paragraph_shared_face(&paragraph.runs)
+        {
+            // **Runs that differ only in the file still wrap.** The
+            // wrapper below is the identical greedy fill the single-run
+            // arm uses, measured against the identical face; all that is
+            // added is putting the paragraph's text back together first
+            // and cutting the wrapped lines back onto the runs they came
+            // from, so each piece keeps its own run (and so its own
+            // color) while the column breaks where PowerPoint breaks it.
+            //
+            // `wrap_diagram_paragraph` neither trims nor normalizes --
+            // it splits on `' '` and rejoins each token with exactly the
+            // one separator it was split on -- so the lines it returns
+            // are contiguous slices of `full` separated by exactly one
+            // consumed space, which is what makes this remapping exact
+            // rather than a re-parse.
+            let full: String = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
+            let mut cursor = 0usize;
+            for text in wrap_diagram_paragraph(&full, sz_centipt, face, avail_w_emu) {
+                let (start, end) = (cursor, cursor.saturating_add(text.len()));
+                let mut line: Vec<ShapedDiagramRun<'_>> = Vec::new();
+                let mut off = 0usize;
+                for run in &paragraph.runs {
+                    let (run_start, run_end) = (off, off.saturating_add(run.text.len()));
+                    off = run_end;
+                    let (s, e) = (run_start.max(start), run_end.min(end));
+                    if s >= e {
+                        continue;
+                    }
+                    // `get`, not an index: a slice landing off a char
+                    // boundary would panic, and this path degrades to
+                    // "paint nothing for that piece" instead (REL-REQ-5).
+                    // It cannot happen as long as the wrapper splits on
+                    // ASCII `' '`, which is exactly why it is checked.
+                    let Some(piece) = full.get(s..e) else { continue };
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let glyphs = reshape_glyphs(piece, sz_centipt, face).unwrap_or_default();
+                    line.push((run, sz_centipt, face, glyphs));
+                }
+                if !line.is_empty() {
+                    lines.push(line);
+                }
+                // Past this line's own text and the single space the
+                // wrapper consumed at the break.
+                cursor = end.saturating_add(1);
             }
         } else {
             let mut one: Vec<ShapedDiagramRun<'_>> = Vec::new();
@@ -15995,6 +16075,79 @@ mod build_glyph_runs_wrapping_tests {
     /// line's height in the block a `ctr`/`b` anchor centers -- the
     /// defect `poi_aptia.pptx` slide 1 measured at a uniform 22px (see
     /// [`trailing_blank_paragraph_advance_emu`]).
+    fn diagram_run(text: &str, sz: i32, bold: bool, italic: bool) -> DiagramRun {
+        DiagramRun {
+            text: text.to_string(),
+            sz_centipt: Some(sz),
+            color: None,
+            bold,
+            italic,
+        }
+    }
+
+    /// PowerPoint's spell-checker splits a SmartArt label into several
+    /// runs without changing one typographic property, so those runs
+    /// share a face and the paragraph can wrap as the single column of
+    /// text it really is -- the `lo_sd_tdf125551.pptx` case.
+    #[test]
+    fn diagram_paragraph_shared_face_accepts_runs_that_differ_only_in_the_file() {
+        let runs = [
+            diagram_run("Objetivos", 3200, false, true),
+            diagram_run(" ", 3200, false, true),
+            diagram_run("estrategicos", 3200, false, true),
+        ];
+        let (sz, face) = diagram_paragraph_shared_face(&runs).expect("one shared face");
+        assert_eq!(sz, 3200);
+        assert_eq!(face, resolve_face(FontFamily::Carlito, false, true));
+    }
+
+    /// A paragraph whose runs genuinely differ keeps the pre-existing
+    /// unwrapped behavior rather than being wrapped against one run's
+    /// face and painted in another's -- the narrowing stays disclosed
+    /// and stays narrow.
+    #[test]
+    fn diagram_paragraph_shared_face_rejects_runs_that_really_differ() {
+        for runs in [
+            [
+                diagram_run("big", 3200, false, false),
+                diagram_run("small", 1800, false, false),
+            ],
+            [
+                diagram_run("plain", 3200, false, false),
+                diagram_run("bold", 3200, true, false),
+            ],
+            [
+                diagram_run("plain", 3200, false, false),
+                diagram_run("italic", 3200, false, true),
+            ],
+        ] {
+            assert!(
+                diagram_paragraph_shared_face(&runs).is_none(),
+                "runs differing in size or weight must not share a face"
+            );
+        }
+        assert!(diagram_paragraph_shared_face(&[]).is_none());
+    }
+
+    /// The remapping this wrap depends on: `wrap_diagram_paragraph`
+    /// neither trims nor normalizes, so its lines are contiguous slices
+    /// of the input separated by exactly one consumed space. If that
+    /// ever stopped holding, cutting the lines back onto their runs
+    /// would silently misattribute text, so it is pinned here.
+    #[test]
+    fn wrap_diagram_paragraph_lines_rejoin_into_exactly_the_input() {
+        let face = resolve_face(FontFamily::Carlito, false, true);
+        let text = "Objetivos estrategicos y algo mas";
+        for max_w_emu in [1_i64, 200_000, 400_000, 900_000, 10_000_000] {
+            let lines = wrap_diagram_paragraph(text, 3200, face, max_w_emu);
+            assert_eq!(
+                lines.join(" "),
+                text,
+                "wrapping at {max_w_emu} EMU must preserve the text exactly"
+            );
+        }
+    }
+
     #[test]
     fn trailing_blank_paragraph_advance_counts_one_blank_line() {
         let shape_id = ObjectId::from_key("blank#1");
