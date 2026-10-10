@@ -804,8 +804,9 @@ const SYMBOL_CHARSET: u8 = 2;
 ///
 /// **Where these numbers come from, measured twice.** PowerPoint's own
 /// 96-DPI export of `Test_Examples/pptx/poi_45541_Footer.pptx` slide 8
-/// (`PPTX_PNG's/poi_45541_Footer/slide8.png`) paints this mark 67 times
-/// in its feasibility matrix; the first one's ink occupies a `13 x 13` px
+/// (`PPTX_PNG's/poi_45541_Footer/slide8.png`) paints this mark 67 times —
+/// 65 feasibility dots in the matrix, two more in the legend key; the
+/// first one's ink occupies a `13 x 13` px
 /// box — aspect `1.000` — filling `0.834` of it, against `π/4 = 0.785`
 /// for a true disc inscribed in its own bounding box (an antialiased
 /// 13 px disc thresholded at half coverage reads slightly over π/4, which
@@ -868,10 +869,11 @@ const WEBDINGS_METAFILE_MARKS: &[(u8, xenon_raster::wmf::SymbolMark)] = &[
 /// The engine never decodes that OLE payload (`crate::vml`'s own
 /// "recognize, don't decode" posture); what it paints is the legacy VML
 /// preview the slide's rels chain reaches, `ppt/media/image2.wmf`. That
-/// metafile creates 29 `LOGFONT`s, of which 13 name `Webdings` with
+/// metafile creates 29 `LOGFONT`s, of which 11 name `Webdings` with
 /// `CharSet = 2`, and draws 68 single-byte `META_EXTTEXTOUT` records
-/// through them: 67 of byte `0x6E` (the matrix's feasibility dots) and
-/// one of byte `0x67` (the legend's grey swatch). This engine bundles no
+/// through them: 67 of byte `0x6E` (65 feasibility dots in the matrix
+/// and two more in the legend key) and one of byte `0x67` (the legend's
+/// grey swatch). This engine bundles no
 /// symbol face, so `xenon_core::render`'s own resolver substituted a
 /// bundled text family and `xenon_raster::wmf::paint_ext_text` painted
 /// each byte as the Latin-1 character it numerically equals — a literal
