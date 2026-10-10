@@ -12512,3 +12512,73 @@ fn real_world_tdf114848_layout_presets_paint_their_real_outlines() {
         "and its right crest must reach the box's own top edge"
     );
 }
+
+/// The legacy "symbol font raw byte" convention, end to end on the real
+/// deck it was found in: `Test_Examples/pptx/poi_45541_Footer.pptx`
+/// slide 8 (and its two byte-identical twins, `poi_45541_Header.pptx`
+/// slide 8 and `poi_45545_Comment.pptx` slide 8).
+///
+/// That slide is one `p:graphicFrame` holding a `p:oleObj
+/// progId="PowerPoint.Slide.8"` across the whole page. This engine never
+/// decodes an OLE payload (`xenon_core::vml`'s own "recognize, don't
+/// decode" posture), so every pixel of the feasibility matrix comes from
+/// the legacy VML preview the slide's rels chain reaches,
+/// `ppt/media/image2.wmf`. That metafile draws its 68 marks as
+/// single-byte `META_EXTTEXTOUT` records through `Webdings` `LOGFONT`s
+/// with `CharSet = SYMBOL_CHARSET`: 67 of byte `0x6E` (a filled disc in
+/// Webdings' own glyph table) and one of `0x67` (a filled square). They
+/// used to paint as the Latin-1 letters `n` and `g`.
+///
+/// **Every probe below is PowerPoint's own exported pixel**, read from
+/// `PPTX_PNG's/poi_45541_Footer/slide8.png` — this render now matches
+/// that export exactly, to the byte, at all eight of them, where the
+/// pre-fix render differed at five.
+#[test]
+fn real_world_symbol_charset_metafile_bytes_paint_their_marks_not_their_letters() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_45541_Footer.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide8 = names
+        .iter()
+        .find(|n| n.ends_with("/slide8.xml"))
+        .expect("the deck has a slide 8");
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide8, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    let at = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // The matrix's first feasibility dot. PowerPoint paints a 13x13 disc
+    // of `#333399` centred on (379, 287); these three points run down its
+    // own vertical midline, and the letter `n` this used to paint left
+    // the top and bottom of that line as bare paper (253,253,254 and
+    // 241,241,248 in the pre-fix render) while inking only its own
+    // x-height band in the middle.
+    assert_eq!(at(378, 287), [0x33, 0x33, 0x99], "the disc's own centre");
+    assert_eq!(at(378, 282), [0x33, 0x33, 0x99], "and its top");
+    assert_eq!(at(378, 292), [0x33, 0x33, 0x99], "and its bottom");
+    // Two opposite corners of that same 13x13 box: a disc leaves them
+    // bare, a square would not.
+    assert_eq!(at(372, 281), [0xFF, 0xFF, 0xFF], "the box's top-left corner");
+    assert_eq!(
+        at(384, 293),
+        [0xFF, 0xFF, 0xFF],
+        "and its bottom-right corner"
+    );
+
+    // The legend's "Non-Feasible Structures" swatch -- the deck's one
+    // byte `0x67`. PowerPoint paints a solid `#808080` square; the letter
+    // `g` left all three of these points near-white (252, 230 and 255).
+    for (x, y) in [(71u32, 648u32), (78, 655), (88, 662)] {
+        assert_eq!(
+            at(x, y),
+            [0x80, 0x80, 0x80],
+            "the legend swatch must be solid grey at ({x}, {y})"
+        );
+    }
+}
