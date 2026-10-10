@@ -345,6 +345,78 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
     }
 }
 
+/// What an authored `@typeface` attribute actually *is*.
+///
+/// ECMA-376 lets a run name a font in two different ways through the
+/// same attribute. Most of the time the value is a family name
+/// (`"Arial"`), but it may instead be a **symbolic reference to a theme
+/// slot** -- `"+mn-lt"` for the theme's minor latin font, `"+mj-lt"` for
+/// its major one (DrawingML's `a:fontRef`-style `+<slot>-<script>`
+/// shorthand, which PowerPoint writes freely into `a:rPr/a:latin`). The
+/// two are told apart by the leading `+`, which is not legal in a real
+/// family name.
+///
+/// **This distinction is not cosmetic**: a reference handed to
+/// [`family_for_typeface`] as if it were a name matches nothing and
+/// lands on the generic default, so a deck whose body runs say
+/// `"+mn-lt"` renders in the fallback family while a deck that leaves
+/// `a:latin` out entirely -- meaning exactly the same thing -- renders
+/// in its theme font. Both spellings are common, often in the same
+/// slide. In this corpus `+mn-lt` is authored 4 067 times across 161
+/// decks, 60 of those occurrences in slide parts themselves.
+///
+/// The script half of the token (`-lt`, `-ea`, `-cs`) is read but does
+/// not select: [`crate::theme::FontScheme`] carries the latin slots
+/// only, deliberately, so `+mn-ea` resolves to the same minor face
+/// `+mn-lt` does. That is a narrower answer than PowerPoint's and is
+/// the existing scope of this engine's font scheme, not a new
+/// limitation introduced here.
+///
+/// An unrecognized `+`-prefixed value is reported as
+/// [`TypefaceRef::UnknownReference`] rather than guessed at or passed
+/// through as a name: REL-REQ-5's "never fabricate" applied to a token
+/// whose meaning this engine does not know. Callers inherit instead,
+/// which is what an absent `a:latin` already does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypefaceRef {
+    /// A plain family name -- hand it to [`family_for_typeface`].
+    Name,
+    /// `+mj-*`: the theme's **major** slot (title faces).
+    ThemeMajor,
+    /// `+mn-*`: the theme's **minor** slot (body faces).
+    ThemeMinor,
+    /// Some other `+`-prefixed token. Not a name, and not a slot this
+    /// engine knows; the caller should inherit rather than invent.
+    UnknownReference,
+}
+
+/// Classify an authored `@typeface` value -- see [`TypefaceRef`] for why
+/// this has to happen before [`family_for_typeface`] ever sees it.
+/// Trimmed and ASCII-case-insensitive, matching `family_for_typeface`'s
+/// own input handling so the two agree about what a value is. Never
+/// panics.
+#[must_use]
+pub fn classify_typeface(typeface: &str) -> TypefaceRef {
+    let t = typeface.trim_ascii();
+    if !t.starts_with('+') {
+        return TypefaceRef::Name;
+    }
+    let slot = t.get(1..).unwrap_or("");
+    if slot.eq_ignore_ascii_case("mj-lt")
+        || slot.eq_ignore_ascii_case("mj-ea")
+        || slot.eq_ignore_ascii_case("mj-cs")
+    {
+        TypefaceRef::ThemeMajor
+    } else if slot.eq_ignore_ascii_case("mn-lt")
+        || slot.eq_ignore_ascii_case("mn-ea")
+        || slot.eq_ignore_ascii_case("mn-cs")
+    {
+        TypefaceRef::ThemeMinor
+    } else {
+        TypefaceRef::UnknownReference
+    }
+}
+
 /// Map an authored `a:latin`/`a:ea`/`a:cs` typeface name to the bundled
 /// [`FontFamily`] this engine actually substitutes it with
 /// (`docs/decisions/font-intake-003-croscore-substitutes.md`'s own
@@ -2078,6 +2150,82 @@ mod tests {
     /// names that merely *start* with a mapped one must keep falling back
     /// to Carlito rather than silently acquiring Arial's metrics. Both are
     /// separate designs with their own advance widths.
+    /// A theme REFERENCE is not a family name, and must never be matched
+    /// as one. This is the distinction `classify_typeface` exists to
+    /// draw: `poi_aptia.pptx` slide 7 authors `<a:latin
+    /// typeface="+mn-lt"/>` on some of its body runs and omits `a:latin`
+    /// entirely on others, meaning the same thing both times, and before
+    /// the token was dereferenced the first spelling rendered in the
+    /// Carlito fallback while the second rendered in the theme's Arial --
+    /// visibly different faces inside one bullet list.
+    #[test]
+    fn classify_typeface_tells_a_theme_reference_from_a_family_name() {
+        assert_eq!(classify_typeface("+mn-lt"), TypefaceRef::ThemeMinor);
+        assert_eq!(classify_typeface("+mj-lt"), TypefaceRef::ThemeMajor);
+        assert_eq!(classify_typeface("Arial"), TypefaceRef::Name);
+        assert_eq!(classify_typeface("Lucida Sans Unicode"), TypefaceRef::Name);
+    }
+
+    /// The script half of the token is read but does not select: this
+    /// engine's `FontScheme` carries the latin slots only, so `+mn-ea`
+    /// and `+mn-cs` resolve to the same minor face `+mn-lt` does. Pinned
+    /// so that narrowing is a stated property rather than an accident.
+    #[test]
+    fn classify_typeface_folds_the_ea_and_cs_scripts_onto_their_own_slot() {
+        for name in ["+mn-lt", "+mn-ea", "+mn-cs"] {
+            assert_eq!(
+                classify_typeface(name),
+                TypefaceRef::ThemeMinor,
+                "{name} names the MINOR slot"
+            );
+        }
+        for name in ["+mj-lt", "+mj-ea", "+mj-cs"] {
+            assert_eq!(
+                classify_typeface(name),
+                TypefaceRef::ThemeMajor,
+                "{name} names the MAJOR slot"
+            );
+        }
+    }
+
+    /// Same trimming and ASCII case-insensitivity `family_for_typeface`
+    /// applies to the identical attribute, so the two cannot disagree
+    /// about what a value is.
+    #[test]
+    fn classify_typeface_trims_and_ignores_ascii_case() {
+        assert_eq!(classify_typeface("  +mn-lt  "), TypefaceRef::ThemeMinor);
+        assert_eq!(classify_typeface("+MN-LT"), TypefaceRef::ThemeMinor);
+        assert_eq!(classify_typeface("+Mj-Lt"), TypefaceRef::ThemeMajor);
+    }
+
+    /// An unrecognized `+` token is reported as unknown rather than
+    /// guessed at or passed through as a family name -- REL-REQ-5's
+    /// "never fabricate" applied to a reference whose meaning this engine
+    /// does not know. Callers inherit instead, which is exactly what an
+    /// absent `a:latin` already does, so an unreadable token degrades to
+    /// the same answer as no token at all.
+    #[test]
+    fn classify_typeface_reports_an_unknown_reference_rather_than_guessing() {
+        for name in ["+", "+xx-lt", "+mn", "+mn-zz", "+ mn-lt"] {
+            assert_eq!(
+                classify_typeface(name),
+                TypefaceRef::UnknownReference,
+                "{name} is not a slot this engine knows"
+            );
+        }
+    }
+
+    /// A bare `+` never appears inside a real family name, so nothing
+    /// that is a name is misread as a reference. The empty string is a
+    /// name by this classification and is handled, as it always was, by
+    /// the callers' own "authored-but-empty is absent" filter.
+    #[test]
+    fn classify_typeface_does_not_mistake_a_family_name_for_a_reference() {
+        for name in ["", "Arial", "Calibri Light", "Lucida Sans", "MS PGothic"] {
+            assert_eq!(classify_typeface(name), TypefaceRef::Name, "{name} is a name");
+        }
+    }
+
     /// `Lucida Sans Unicode` is mapped, and mapped to the Arial-metric
     /// face as the nearest of the five this engine bundles rather than as
     /// any claim of metric identity. Measured on the body text of

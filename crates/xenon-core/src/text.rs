@@ -145,7 +145,9 @@ use xenon_raster::glyph::font_summary;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
+use crate::fonts::{
+    classify_typeface, family_for_typeface, FontFamily, TypefaceRef, CARLITO_REGULAR,
+};
 use crate::shape_kind::PresetTextRect;
 use crate::theme::{
     color_transform_ops_from_children, default_text_style_color, element_local_name,
@@ -790,14 +792,26 @@ fn resolve_shape_run_styles(
                     // reference" order). An authored-but-empty typeface
                     // is treated as absent, same rule `FontScheme`'s own
                     // reader applies to an empty `@typeface`.
-                    let typeface = run
+                    // A `+mn-lt`/`+mj-lt` value is a REFERENCE to a
+                    // theme slot, not a family name, and has to be
+                    // dereferenced before anything tries to match it --
+                    // see [`classify_typeface`]. An unknown `+` token
+                    // inherits, exactly as an absent `a:latin` does.
+                    let authored = run
                         .r_pr
                         .as_ref()
                         .and_then(|p| p.latin.as_ref())
                         .map(|f| f.typeface.as_str())
-                        .filter(|t| !t.is_empty())
-                        .or(inherited_typeface)
-                        .map(str::to_string);
+                        .filter(|t| !t.is_empty());
+                    let typeface = match authored.map(classify_typeface) {
+                        Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
+                        Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
+                        Some(TypefaceRef::UnknownReference) => None,
+                        Some(TypefaceRef::Name) => authored,
+                        None => None,
+                    }
+                    .or(inherited_typeface)
+                    .map(str::to_string);
                     let family = typeface
                         .as_deref()
                         .map_or(FontFamily::Carlito, family_for_typeface);
@@ -4417,21 +4431,33 @@ fn word_art_run_face(
     let r_pr = authored.r_pr.as_ref();
     // An authored-but-empty typeface is treated as absent, the same rule
     // `resolve_shape_run_styles` applies to the identical attribute.
-    let typeface = r_pr
+    let authored_typeface = r_pr
         .and_then(|p| p.latin.as_ref())
         .map(|f| f.typeface.as_str())
-        .filter(|t| !t.is_empty())
-        .or_else(|| {
-            // LR-A1 step 6's own `+mj-lt`/`+mn-lt` choice, decided by the
-            // shape's placeholder kind alone — the same rule, and the
-            // same expression, `resolve_shape_run_styles` applies.
-            if is_title_placeholder(shape) {
-                font_scheme.major_latin.as_deref()
-            } else {
-                font_scheme.minor_latin.as_deref()
-            }
-        })
-        .filter(|t| !t.is_empty())?;
+        .filter(|t| !t.is_empty());
+    // A `+mn-lt`/`+mj-lt` value names a theme SLOT rather than a family,
+    // and is dereferenced here for the same reason, and by the same
+    // rule, `resolve_shape_run_styles` dereferences it -- otherwise the
+    // token reaches `family_for_typeface` as a literal and matches
+    // nothing. See [`classify_typeface`].
+    let typeface = match authored_typeface.map(classify_typeface) {
+        Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
+        Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
+        Some(TypefaceRef::UnknownReference) => None,
+        Some(TypefaceRef::Name) => authored_typeface,
+        None => None,
+    }
+    .or_else(|| {
+        // LR-A1 step 6's own `+mj-lt`/`+mn-lt` choice, decided by the
+        // shape's placeholder kind alone — the same rule, and the
+        // same expression, `resolve_shape_run_styles` applies.
+        if is_title_placeholder(shape) {
+            font_scheme.major_latin.as_deref()
+        } else {
+            font_scheme.minor_latin.as_deref()
+        }
+    })
+    .filter(|t| !t.is_empty())?;
     // The same two tiers `resolve_shape_run_styles` resolves `@b`/`@i`
     // through, minus its third (the placeholder chain), plus the heavy-
     // family-name rule `run_font_bytes` applies on top of both.
