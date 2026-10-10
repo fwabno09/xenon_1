@@ -10999,6 +10999,89 @@ fn text_frame_insets(
     }
 }
 
+/// The vertical advance of the run-less paragraphs that **trail** a
+/// shape's last paragraph to actually produce a line.
+///
+/// [`build_glyph_runs`]'s own paragraph walk is driven by `text_runs`, so
+/// it visits a run-less paragraph only when a LATER paragraph produces a
+/// line and folds the blank into that line's `cumulative_gap_emu`. A
+/// trailing blank has no later paragraph to be folded into, so its line
+/// is never accounted for anywhere -- invisible while the text is
+/// top-anchored, because nothing is painted below it, and wrong the
+/// moment the shape is `anchor="ctr"`/`"b"`, because the block the
+/// anchor centers is then one line shorter than PowerPoint's own.
+///
+/// **The fixture**: `Test_Examples/pptx/poi_aptia.pptx` slide 1's
+/// `Rectangle 2` (960x720, `off.y=3212976` = 337.3px, `ext.cy=1224136`
+/// = 128.5px, `anchor="ctr"`, `tIns`/`bIns` 45720 = 4.8px, `sz="4400"`
+/// under `<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>`)
+/// holds two paragraphs, the second empty. PowerPoint's own export puts
+/// its three title rows at y=331/367/403; this engine put them at
+/// 353/388/425, a uniform **22px low**, which is half of the one blank
+/// line it was not counting. LibreOffice, which does count it, lands
+/// within 3px of PowerPoint on the same slide.
+///
+/// Returns `0` when the shape has no trailing blank -- the overwhelming
+/// majority of shapes -- so every one of those renders bit-for-bit as
+/// before. A paragraph missing from `paragraph_spacing` entirely
+/// contributes nothing rather than a fabricated default: unlike the
+/// interior case, no paragraph-index jump proves a trailing paragraph
+/// exists, so absence here really is absence (REL-REQ-5).
+fn trailing_blank_paragraph_advance_emu(
+    shape_id: ObjectId,
+    last_emitted_paragraph_index: u32,
+    last_emitted_sz_centipt: i32,
+    paragraph_spacing: &[ResolvedParagraphSpacing],
+    insets: &TextInsets,
+) -> i64 {
+    let mut blanks: Vec<&ResolvedParagraphSpacing> = paragraph_spacing
+        .iter()
+        .filter(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index > last_emitted_paragraph_index
+                && s.empty_line_sz_centipt.is_some()
+        })
+        .collect();
+    if blanks.is_empty() {
+        return 0;
+    }
+    blanks.sort_by_key(|s| s.paragraph_index);
+
+    // The last EMITTED paragraph's own `a:spcAft` applies between it and
+    // the first blank, summed with that blank's own `a:spcBef` -- the
+    // same "PowerPoint sums them, not `max`" rule the interior walk
+    // applies, resolved against the same reference size.
+    let mut prev_space_after_emu = paragraph_spacing
+        .iter()
+        .find(|s| s.shape_id == shape_id && s.paragraph_index == last_emitted_paragraph_index)
+        .and_then(|s| s.space_after)
+        .map_or(0, |v| spacing_to_emu(v, last_emitted_sz_centipt));
+
+    let mut total = 0i64;
+    for blank in blanks {
+        let blank_sz = blank.empty_line_sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+        let space_before_emu = blank.space_before.map_or(0, |v| spacing_to_emu(v, blank_sz));
+        // Identical authored-else-default pitch rule to the interior
+        // walk's own blank handling; sharing the rule is the point.
+        let reduction = blank.ln_spc_reduction_pct1000;
+        let pitch_emu = blank
+            .line_spacing
+            .map(|v| authored_line_advance_emu(v, blank_sz, reduction))
+            .unwrap_or_else(|| {
+                reduce_by_ln_spc_reduction(
+                    scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
+                    reduction,
+                )
+            });
+        total = total
+            .saturating_add(prev_space_after_emu)
+            .saturating_add(space_before_emu)
+            .saturating_add(pitch_emu);
+        prev_space_after_emu = blank.space_after.map_or(0, |v| spacing_to_emu(v, blank_sz));
+    }
+    total
+}
+
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
@@ -11913,9 +11996,33 @@ fn build_glyph_runs(
                     100_000,
                 );
                 let inner_h_emu = shape_h_emu - insets.t - insets.b;
+                // A trailing run-less paragraph still occupies a line in
+                // PowerPoint, and the block this anchor centers has to
+                // include it -- see
+                // [`trailing_blank_paragraph_advance_emu`] for the
+                // fixture and the 22px it was worth there.
+                // The shape's own last paragraph to produce a line:
+                // `para_first_line` holds exactly those, so the largest
+                // paragraph index recorded for this shape is the one a
+                // trailing blank would have to follow.
+                let last_emitted_pi = para_first_line
+                    .iter()
+                    .filter(|(sid, _, _)| *sid == shape_id)
+                    .map(|(_, pi, _)| *pi)
+                    .max();
+                let trailing_blank_emu = last_emitted_pi.map_or(0, |pi| {
+                    trailing_blank_paragraph_advance_emu(
+                        shape_id,
+                        pi,
+                        last.sz_centipt,
+                        paragraph_spacing,
+                        &insets,
+                    )
+                });
                 let block_h_emu = (b_last - b_first)
                     .saturating_add(ascent_emu)
-                    .saturating_add(descent_emu);
+                    .saturating_add(descent_emu)
+                    .saturating_add(trailing_blank_emu);
                 let free_emu = inner_h_emu.saturating_sub(block_h_emu);
                 let block_top_emu = match insets.anchor {
                     AnchorKind::Center => round_emu(i128::from(free_emu), 2),
@@ -15884,6 +15991,105 @@ mod build_glyph_runs_wrapping_tests {
     /// where the real PowerPoint export's own white glyphs start and
     /// precisely the offset this engine was missing (measured pre-fix:
     /// PowerPoint column 66, ours column 0).
+    /// A shape whose last paragraph is run-less still has that blank
+    /// line's height in the block a `ctr`/`b` anchor centers -- the
+    /// defect `poi_aptia.pptx` slide 1 measured at a uniform 22px (see
+    /// [`trailing_blank_paragraph_advance_emu`]).
+    #[test]
+    fn trailing_blank_paragraph_advance_counts_one_blank_line() {
+        let shape_id = ObjectId::from_key("blank#1");
+        let insets = TextInsets {
+            anchor: AnchorKind::Center,
+            ..TextInsets::default()
+        };
+        let spacing = [
+            ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index: 0,
+                line_spacing: None,
+                space_before: None,
+                space_after: None,
+                empty_line_sz_centipt: None,
+                ln_spc_reduction_pct1000: None,
+            },
+            ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index: 1,
+                line_spacing: None,
+                space_before: None,
+                space_after: None,
+                // Run-less: 2000 centipoints = 20pt.
+                empty_line_sz_centipt: Some(2000),
+                ln_spc_reduction_pct1000: None,
+            },
+        ];
+        let got = trailing_blank_paragraph_advance_emu(shape_id, 0, 2000, &spacing, &insets);
+        let want = scaled_default_line_pitch_emu(2000, 100_000);
+        assert_eq!(
+            got, want,
+            "one trailing blank is worth exactly one default line pitch"
+        );
+        assert!(got > 0, "a trailing blank must not vanish");
+    }
+
+    /// The overwhelming majority of shapes have no trailing blank, and
+    /// every one of them must keep rendering bit-for-bit as before: the
+    /// advance is exactly zero, not a small fabricated default.
+    #[test]
+    fn trailing_blank_paragraph_advance_is_zero_without_a_trailing_blank() {
+        let shape_id = ObjectId::from_key("blank#1");
+        let insets = TextInsets {
+            anchor: AnchorKind::Center,
+            ..TextInsets::default()
+        };
+        // A paragraph that HAS runs (`empty_line_sz_centipt: None`) never
+        // counts, even when it follows the last emitted one.
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 1,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: None,
+        }];
+        assert_eq!(
+            trailing_blank_paragraph_advance_emu(shape_id, 0, 2000, &spacing, &insets),
+            0
+        );
+        // An INTERIOR blank is the existing walk's business, not this
+        // function's: a blank at index 0 when paragraph 1 was emitted is
+        // already folded into that paragraph's own cumulative gap, and
+        // counting it here would double it.
+        let interior = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: Some(2000),
+            ln_spc_reduction_pct1000: None,
+        }];
+        assert_eq!(
+            trailing_blank_paragraph_advance_emu(shape_id, 1, 2000, &interior, &insets),
+            0
+        );
+        // Another shape's trailing blank is not this shape's.
+        let other = [ResolvedParagraphSpacing {
+            shape_id: ObjectId::from_key("blank#2"),
+            paragraph_index: 1,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: Some(2000),
+            ln_spc_reduction_pct1000: None,
+        }];
+        assert_eq!(
+            trailing_blank_paragraph_advance_emu(shape_id, 0, 2000, &other, &insets),
+            0
+        );
+    }
+
     #[test]
     fn build_glyph_runs_applies_a_paragraphs_own_mar_l_to_a_left_aligned_line() {
         let shape_id = ObjectId::from_key("marl_left#1");
