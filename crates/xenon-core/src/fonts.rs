@@ -829,6 +829,60 @@ const WINGDINGS_RIGHT_ARROWHEAD_CONTOURS: &[&[(i32, i32)]] = &[
     &[(1357, 740), (657, 740), (306, 1348)],
 ];
 
+/// `Wingdings 3` raw byte `0x7D`'s own mark, as geometry: the solid
+/// right-pointing triangle PowerPoint paints for it.
+///
+/// **Frame**: `1/`[`xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM`]
+/// of an em, `x` right from the pen origin, `y` up from the baseline —
+/// the same frame [`WINGDINGS_RIGHT_ARROWHEAD_CONTOURS`] uses.
+///
+/// **Where these numbers come from**: PowerPoint's own pixels, read at
+/// two sizes so the em fractions are not one measurement's rounding.
+/// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+/// paints this bullet across its deck. Slide13 authors `sz="3600"` and
+/// slides 5/6 inherit the master's own `lvl1pPr defRPr sz="2700"`, so
+/// the reference ems are `48` px and `36` px at 96 DPI. PowerPoint's
+/// silhouette measures `12 x 23` px and `9 x 17` px respectively:
+///
+/// | em | ink w | ink h | w/em | h/em |
+/// |-----|-------|-------|--------|--------|
+/// | 48 px | 12 px | 23 px | `0.250` | `0.479` |
+/// | 36 px |  9 px | 17 px | `0.250` | `0.472` |
+///
+/// The width agrees **exactly** at both sizes, which is what makes
+/// `512/2048` a measurement rather than one slide's rounding; the two
+/// heights bracket `973/2048` (`0.475` em).
+///
+/// **The em is the REFERENCE RUN's, not the bullet's own.** This deck's
+/// master authors `buSzPct val="68000"`, and scaling the silhouette by
+/// that reduced em was the first estimate here — it rendered the mark
+/// `17 x 33` px against PowerPoint's `12 x 23`, i.e. `1.43x` too large,
+/// which is exactly `1/0.68`. A painted `SymbolBulletOutline` is scaled
+/// by the reference run's own size, so `buSzPct` must not be applied
+/// twice; the fractions above are against that em and the render now
+/// matches.
+///
+/// **The back edge and the baseline seat are calibrated, not fitted.** A
+/// glyph's left sidebearing and where it sits against the baseline are
+/// properties of the pen this engine places, not of the ink PowerPoint
+/// paints, so they were set by rendering this fixture and matching the
+/// painted ink box to PowerPoint's own: the first estimate landed `1` px
+/// right and `6` px low, and `131`/`256` are those corrections applied.
+const WINGDINGS3_RIGHT_TRIANGLE_CONTOURS: &[&[(i32, i32)]] = &[
+    // The silhouette, counter-clockwise in this y-up frame: back-bottom
+    // corner, tip, back-top corner. Three vertices and no notch is what
+    // separates it from the dart above.
+    &[(131, 256), (643, 743), (131, 1230)],
+];
+
+/// [`WINGDINGS3_RIGHT_TRIANGLE_CONTOURS`] as a paintable outline.
+pub static WINGDINGS3_RIGHT_TRIANGLE: SymbolBulletOutline = SymbolBulletOutline {
+    contours: WINGDINGS3_RIGHT_TRIANGLE_CONTOURS,
+    // Ink width plus a matching right sidebearing, same convention and
+    // same inertness as the dart's own.
+    advance: 774,
+};
+
 /// [`WINGDINGS_RIGHT_ARROWHEAD_CONTOURS`] as a paintable outline.
 pub static WINGDINGS_RIGHT_ARROWHEAD: SymbolBulletOutline = SymbolBulletOutline {
     contours: WINGDINGS_RIGHT_ARROWHEAD_CONTOURS,
@@ -884,7 +938,19 @@ pub fn known_symbol_font_bullet_outline(
     typeface: &str,
     ch: char,
 ) -> Option<&'static SymbolBulletOutline> {
-    if !typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") {
+    let typeface = typeface.trim_ascii();
+    if typeface.eq_ignore_ascii_case("Wingdings 3") {
+        // Wingdings 3 raw byte 0x7D (and its PUA twin): the solid
+        // right-pointing triangle. The GeomLec1 deck authors it as the
+        // level-1 bullet in its own master, so it paints on most of
+        // that deck's slides; before this arm existed every one of them
+        // painted a `.notdef` box instead.
+        return match ch {
+            '\u{007D}' | '\u{F07D}' => Some(&WINGDINGS3_RIGHT_TRIANGLE),
+            _ => None,
+        };
+    }
+    if !typeface.eq_ignore_ascii_case("Wingdings") {
         return None;
     }
     match ch {
@@ -2414,6 +2480,76 @@ mod tests {
             known_symbol_font_bullet_outline("Wingdings", '\u{F0D8}'),
             known_symbol_font_bullet_outline("Wingdings", '\u{00D8}')
         );
+    }
+
+    /// Both encodings of Wingdings 3's own `0x7D` reach the triangle --
+    /// a deck may author the raw byte or its PUA-shifted twin, and they
+    /// name one glyph in one font.
+    #[test]
+    fn known_symbol_font_bullet_outline_maps_wingdings_3_right_triangle() {
+        for ch in ['\u{007D}', '\u{F07D}'] {
+            let got = known_symbol_font_bullet_outline("Wingdings 3", ch)
+                .expect("Wingdings 3 0x7D is a measured entry");
+            assert!(
+                std::ptr::eq(got, &WINGDINGS3_RIGHT_TRIANGLE),
+                "both encodings must share one entry"
+            );
+        }
+    }
+
+    /// The table is per (typeface, codepoint) and generalizes to
+    /// neither axis: `Wingdings 3` is not `Wingdings`, and `0x7D` in one
+    /// is not `0x7D` in the other. Knowing a codepoint is PUA-shifted
+    /// says what the ENCODING is and nothing about the SHAPE.
+    #[test]
+    fn known_symbol_font_bullet_outline_does_not_generalize_wingdings_3() {
+        // The triangle's own byte under the plain Wingdings face is a
+        // different glyph entirely, and is not claimed here.
+        assert!(known_symbol_font_bullet_outline("Wingdings", '\u{F07D}').is_none());
+        // The dart's own byte under Wingdings 3 likewise.
+        assert!(known_symbol_font_bullet_outline("Wingdings 3", '\u{F0D8}').is_none());
+        // Neither face claims an unmeasured codepoint.
+        assert!(known_symbol_font_bullet_outline("Wingdings 3", 'A').is_none());
+        // And the two faces that do have entries keep them.
+        assert!(known_symbol_font_bullet_outline("Wingdings", '\u{F0D8}').is_some());
+    }
+
+    /// Case- and whitespace-insensitive like its sibling, so a deck
+    /// authoring `wingdings 3` reaches the same entry.
+    #[test]
+    fn known_symbol_font_bullet_outline_wingdings_3_is_case_and_space_insensitive() {
+        for name in ["Wingdings 3", "wingdings 3", "  WINGDINGS 3  "] {
+            assert!(
+                known_symbol_font_bullet_outline(name, '\u{F07D}').is_some(),
+                "{name} must reach the triangle"
+            );
+        }
+        // Not a prefix match: `Wingdings 2` is a different font.
+        assert!(known_symbol_font_bullet_outline("Wingdings 2", '\u{F07D}').is_none());
+    }
+
+    /// The silhouette's own measured proportions, pinned so a later edit
+    /// cannot quietly reshape it: three vertices, a flat back edge at one
+    /// x, a tip on the horizontal midline, `512/2048` wide and
+    /// `974/2048` tall. PowerPoint's own export measures `0.250` em wide
+    /// at BOTH reference sizes this deck uses, which is what makes the
+    /// width exact rather than one slide's rounding.
+    #[test]
+    fn wingdings_3_right_triangle_keeps_its_measured_proportions() {
+        let [contour] = WINGDINGS3_RIGHT_TRIANGLE.contours else {
+            panic!("the triangle is a single closed contour");
+        };
+        let [(bx0, by0), (tipx, tipy), (bx1, by1)] = contour else {
+            panic!("three vertices, no notch: {contour:?}");
+        };
+        assert_eq!(bx0, bx1, "the back edge is vertical");
+        assert_eq!(
+            tipy,
+            &((by0 + by1) / 2),
+            "the tip sits on the silhouette's own horizontal midline"
+        );
+        assert_eq!(tipx - bx0, 512, "width, measured at 0.250 em");
+        assert_eq!(by1 - by0, 974, "height, measured at ~0.475 em");
     }
 
     #[test]
