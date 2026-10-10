@@ -20,7 +20,8 @@
 //! given an authored `a:latin`/`a:ea`/`a:cs` typeface name,
 //! [`family_for_typeface`] resolves which of these five bundled families
 //! it substitutes to (nine names — Calibri, Times New Roman, Times,
-//! Courier New, Courier, Cambria, Arial, Helvetica, Verdana — mapped across five
+//! Courier New, Courier, Cambria, Arial, Helvetica, Verdana, Lucida Sans
+//! Unicode — mapped across five
 //! families; anything else falls back to Carlito, honestly documented on
 //! [`family_for_typeface`] itself, not silently).
 //!
@@ -363,6 +364,7 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// | `Arial`              | [`FontFamily::LiberationSans`]    |
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
 /// | `Verdana`            | [`FontFamily::LiberationSans`]    |
+/// | `Lucida Sans Unicode`| [`FontFamily::LiberationSans`]    |
 ///
 /// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
 /// unrecognized name — falls back to [`FontFamily::Carlito`], this
@@ -399,6 +401,34 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// regression +0.098. Verdana is named on the chain of few points in
 /// this corpus, so the arm is narrow in reach and decisive where it
 /// reaches.
+///
+/// **`"Lucida Sans Unicode"` maps there on the same footing as
+/// `"Verdana"`: nearest bundled face, measured, with no claim of metric
+/// identity.** Liberation Sans is not a Lucida clone and is narrower;
+/// the arm buys a smaller error, not a correct one. On the body text of
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34 at
+/// 28pt, real Lucida Sans Unicode sets the string in 3668.0px against
+/// Liberation Sans' 3384.9px (7.7% narrow) and Carlito's 3088.0px
+/// (15.8% narrow) -- Caladea and Tinos are narrower still and Cousine,
+/// being monospaced, is 27.9% wide. **Measured over all 3 383
+/// ground-truth points**: 24 changed, 9 improved, aggregate blur
+/// -7.899, largest single move `GeomLec1_s13` 20.231 -> 15.212 (which
+/// is the wrap coming into agreement with PowerPoint's own, line for
+/// line), largest regression `..._5864_s14` +0.729.
+///
+/// **The residual is a width gap this engine cannot close by
+/// substitution**, and that is worth stating rather than leaving for
+/// someone to rediscover: at 7.7% narrow the engine still fits roughly
+/// one extra word per line on long measures, so slides whose error is
+/// dominated by wrap position keep a floor under them. Closing it needs
+/// either a Lucida-metric face (no free one is known) or deliberate
+/// per-family advance compensation -- a separate change with its own
+/// decision and its own corpus A/B, not something to fold in here.
+///
+/// **The match stays exact, not prefix.** `Lucida Sans`, `Lucida
+/// Grande` and `Lucida Console` are different designs -- the last of
+/// them monospaced -- and none is claimed by this arm; they continue to
+/// reach the generic default.
 ///
 /// **`"Helvetica"` maps there too, by this function's own existing
 /// convention rather than as a new kind of guess.** The two arms above
@@ -447,6 +477,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     } else if trimmed.eq_ignore_ascii_case("Arial")
         || trimmed.eq_ignore_ascii_case("Helvetica")
         || trimmed.eq_ignore_ascii_case("Verdana")
+        || trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
     {
         FontFamily::LiberationSans
     } else {
@@ -2047,6 +2078,27 @@ mod tests {
     /// names that merely *start* with a mapped one must keep falling back
     /// to Carlito rather than silently acquiring Arial's metrics. Both are
     /// separate designs with their own advance widths.
+    /// `Lucida Sans Unicode` is mapped, and mapped to the Arial-metric
+    /// face as the nearest of the five this engine bundles rather than as
+    /// any claim of metric identity. Measured on the body text of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34
+    /// at 28pt, real Lucida Sans Unicode sets the string in 3668.0px;
+    /// Liberation Sans sets it 3384.9px (7.7% narrow) where Carlito sets
+    /// it 3088.0px (15.8% narrow). The name reaches this corpus only
+    /// through three decks' themes, so the arm is narrow in reach.
+    #[test]
+    fn family_for_typeface_maps_lucida_sans_unicode_to_the_nearest_bundled_face() {
+        assert_eq!(
+            family_for_typeface("Lucida Sans Unicode"),
+            FontFamily::LiberationSans
+        );
+        // Still an exact match and not a prefix one: the family's other
+        // members are different designs and are not claimed here.
+        assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
+        assert_eq!(family_for_typeface("Lucida Grande"), FontFamily::Carlito);
+        assert_eq!(family_for_typeface("Lucida Console"), FontFamily::Carlito);
+    }
+
     #[test]
     fn family_for_typeface_does_not_prefix_match_arial_narrow_or_helvetica_neue() {
         assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::Carlito);
@@ -2060,12 +2112,13 @@ mod tests {
     /// happen incidentally.
     #[test]
     fn family_for_typeface_default_fallback_is_still_carlito_after_the_arial_arm_landed() {
-        // `Verdana` used to stand in this list and now has a named arm
-        // of its own ([`family_for_typeface`]'s own table). The pin is
-        // unchanged in intent: it guards the generic DEFAULT, not any
-        // particular name's absence from the table, so the three names
-        // left are three that remain genuinely unmapped.
-        for name in ["Papyrus", "Lucida Sans Unicode", "Tahoma"] {
+        // `Verdana`, and now `Lucida Sans Unicode`, used to stand in
+        // this list and each has a named arm of its own
+        // ([`family_for_typeface`]'s own table). The pin is unchanged in
+        // intent: it guards the generic DEFAULT, not any particular
+        // name's absence from the table, so the names left are ones that
+        // remain genuinely unmapped.
+        for name in ["Papyrus", "Tahoma"] {
             assert_eq!(
                 family_for_typeface(name),
                 FontFamily::Carlito,
