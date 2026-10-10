@@ -309,6 +309,69 @@ impl ShapedGlyph {
 mod tests {
     use super::*;
 
+    /// The one stop this engine implements: a hanging indent's own
+    /// `marL`, reached only while the pen is still left of it.
+    #[test]
+    fn tab_advance_reaches_mar_l_and_nothing_else() {
+        assert_eq!(tab_advance_emu(0, 457_200), 457_200);
+        assert_eq!(tab_advance_emu(200_000, 457_200), 257_200);
+        // Pen already at or past `marL`: no stop, no advance. This is
+        // the `poi_customGeo.pptx` slide 46 case, where guessing an
+        // interval instead cost 2.28 blur.
+        assert_eq!(tab_advance_emu(457_200, 457_200), 0);
+        assert_eq!(tab_advance_emu(900_000, 457_200), 0);
+        // A paragraph with no hanging indent reaches nothing at all.
+        assert_eq!(tab_advance_emu(0, 0), 0);
+        // Never negative, whatever a deck authors.
+        assert_eq!(tab_advance_emu(0, -457_200), 0);
+    }
+
+    /// A Tab that reaches `marL` becomes one outline-less glyph carrying
+    /// exactly the advance to that stop -- so the text after it starts
+    /// in the column PowerPoint puts it in.
+    #[test]
+    fn shape_emu_with_tabs_advances_to_the_mar_l_stop() {
+        let upem = 1000u16;
+        let sz = 2400i32;
+        let plain = shape_emu_with_tabs(font_test_data::AHEM, "AB", sz, upem, 0)
+            .expect("Ahem shapes");
+        let tabbed = shape_emu_with_tabs(font_test_data::AHEM, "A	B", sz, upem, 4_000_000)
+            .expect("Ahem shapes");
+        assert_eq!(
+            tabbed.len(),
+            plain.len() + 1,
+            "the Tab contributes exactly one carrier glyph: {tabbed:?}"
+        );
+        let plain_total: i64 = plain.iter().map(|g| g.x_advance).sum();
+        let tabbed_total: i64 = tabbed.iter().map(|g| g.x_advance).sum();
+        assert!(
+            tabbed_total > plain_total,
+            "the Tab must move the pen: {tabbed_total} vs {plain_total}"
+        );
+    }
+
+    /// A Tab reaching no stop contributes no glyph and no advance, so a
+    /// paragraph whose Tabs reach nothing shapes exactly as it did
+    /// before Tabs were handled at all -- the property that keeps every
+    /// untabbed and every unreachable-stop paragraph byte-identical.
+    #[test]
+    fn shape_emu_with_tabs_is_the_old_behaviour_when_no_stop_is_reached() {
+        let upem = 1000u16;
+        let sz = 2400i32;
+        for text in ["A	B", "			", "no tabs here"] {
+            let stripped = RustybuzzShaper
+                .shape(font_test_data::AHEM, &shapeable_text(text))
+                .expect("Ahem shapes")
+                .glyphs
+                .iter()
+                .map(|g| g.to_emu(i64::from(sz), upem))
+                .collect::<Vec<_>>();
+            let got = shape_emu_with_tabs(font_test_data::AHEM, text, sz, upem, 0)
+                .expect("Ahem shapes");
+            assert_eq!(got, stripped, "{text:?} must shape as it always did");
+        }
+    }
+
     #[test]
     fn shapes_a_plain_ascii_run_into_a_nonempty_glyph_list_with_positive_advance() {
         let shaper = RustybuzzShaper;
@@ -511,4 +574,120 @@ mod tests {
             }
         }
     }
+}
+
+
+/// How far a literal Tab advances the pen, in EMU — **the hanging
+/// indent's own `marL` stop, and nothing else**.
+///
+/// `a:pPr@marL` with a negative `@indent` puts a paragraph's first line
+/// at `marL + indent` and every later line at `marL`, and the Tab real
+/// decks write between the two is how that first line's text reaches the
+/// same column as the rest. Measured in PowerPoint's own 96-DPI export
+/// of `Test_Examples/pptx/poi_customGeo.pptx` slide 25, whose
+/// `Q:<Tab>Will the common core...` paragraph authors `marL="457200"
+/// indent="-457200"`: the `Q:`/`A:` labels start at x=83 and the text
+/// after the Tab starts at x=132, i.e. at `83 + 457200/9525 = 131`.
+/// LibreOffice puts it at 132 too.
+///
+/// **A Tab that reaches no stop advances nothing**, which is this
+/// engine's existing behavior, and that is a deliberate refusal to
+/// guess rather than an oversight. The obvious next rule -- "otherwise
+/// the next multiple of the default one-inch interval" -- was
+/// implemented, measured, and **withdrawn**: `poi_customGeo.pptx` slide
+/// 46 authors `Field testing:<Tab>2012-2013` with `marL="342900"`, so
+/// its pen is already past `marL` when the Tab arrives, and PowerPoint
+/// puts the date at 335px from the text origin -- not at any multiple of
+/// 96px. The stop is really the `<a:tabLst><a:tab pos="3200400"/>` that
+/// paragraph authors (3200400 EMU = 336px, the measured column). Guessing
+/// the interval instead moved that slide 3.545 -> 5.825 blur, because the
+/// invented advance also pushed the line past its own wrap width.
+///
+/// **`a:tabLst` is therefore the honest next step, not an interval.**
+/// Exactly 3 paragraphs in this corpus author one, all three on that
+/// slide; until their stops are read, those rows keep running their text
+/// together exactly as they do today, and no other paragraph is touched.
+#[must_use]
+pub fn tab_advance_emu(pen_emu: i64, mar_l_emu: i64) -> i64 {
+    if mar_l_emu > pen_emu {
+        mar_l_emu - pen_emu
+    } else {
+        0
+    }
+}
+
+/// Shape `text` into EMU glyphs **with its Tabs turned into real
+/// advances** wherever one reaches a stop.
+///
+/// [`shapeable_text`] removes a Tab outright so it can never become a
+/// paintable box, which is correct about the mark and wrong about the
+/// space: PowerPoint paints no glyph for a Tab *and* moves the pen to
+/// the next stop. This keeps the first half and adds the second.
+///
+/// **The Tab is carried by the font's own SPACE glyph**, re-advanced to
+/// the stop. A space has no outline, so painting it draws exactly the
+/// nothing a Tab must draw, while staying an ordinary glyph to every
+/// downstream consumer -- no sentinel to special-case, and in particular
+/// not glyph 0, whose `.notdef` box is the very mark [`shapeable_text`]
+/// exists to keep off the page.
+///
+/// A Tab that reaches no stop ([`tab_advance_emu`] returning `0`)
+/// contributes **no glyph at all**, so a paragraph whose Tabs reach
+/// nothing shapes byte-for-byte as it did before this function existed.
+/// A face whose space cannot be shaped (REL-REQ-5; never true of the
+/// bundled families) does the same.
+///
+/// `pen_emu` is measured from the start of `text`, so the stop is exact
+/// whenever `text` begins at its line's own text origin. **That is the
+/// authored shape of every tabbed paragraph in this corpus** -- all 33
+/// put their Tab in the first run of the line -- and it is the stated
+/// narrowing otherwise.
+#[must_use]
+pub fn shape_emu_with_tabs(
+    font_bytes: &[u8],
+    text: &str,
+    sz_centipt: i32,
+    upem: u16,
+    mar_l_emu: i64,
+) -> Option<Vec<ShapedGlyphEmu>> {
+    let shape_segment = |s: &str| -> Option<Vec<ShapedGlyphEmu>> {
+        Some(
+            RustybuzzShaper
+                .shape(font_bytes, &shapeable_text(s))?
+                .glyphs
+                .iter()
+                .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+                .collect(),
+        )
+    };
+    if !text.contains('\t') {
+        return shape_segment(text);
+    }
+    let space = shape_segment(" ")?.into_iter().next();
+    let mut out: Vec<ShapedGlyphEmu> = Vec::new();
+    let mut pen_emu = 0i64;
+    let mut first = true;
+    for segment in text.split('\t') {
+        if !first {
+            let advance = tab_advance_emu(pen_emu, mar_l_emu);
+            if advance > 0 {
+                if let Some(space) = space {
+                    out.push(ShapedGlyphEmu {
+                        x_advance: advance,
+                        y_advance: 0,
+                        x_offset: 0,
+                        y_offset: 0,
+                        ..space
+                    });
+                    pen_emu = pen_emu.saturating_add(advance);
+                }
+            }
+        }
+        first = false;
+        for g in shape_segment(segment)? {
+            pen_emu = pen_emu.saturating_add(g.x_advance);
+            out.push(g);
+        }
+    }
+    Some(out)
 }

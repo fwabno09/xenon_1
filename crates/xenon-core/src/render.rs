@@ -11598,6 +11598,7 @@ fn build_glyph_runs(
                             run_styles,
                             first_line_wrap_width_emu.unwrap_or(w),
                             w,
+                            para_mar_l_emu,
                         )
                     })
                 };
@@ -11668,6 +11669,7 @@ fn build_glyph_runs(
                             run_styles,
                             first_line_wrap_width_emu.unwrap_or(w),
                             w,
+                            para_mar_l_emu,
                         )
                     })
                 };
@@ -13713,11 +13715,66 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// under a hanging indent. The whole-paragraph "does this even need to
 /// wrap?" fast path below measures against the FIRST line's budget,
 /// because a paragraph that never wraps *is* its own first line.
+/// [`reshape_glyphs`], but a literal Tab advances the pen to its stop
+/// instead of being deleted.
+///
+/// `mar_l_emu` is the paragraph's own `a:pPr@marL`, which a hanging
+/// indent makes the only stop this engine implements -- see
+/// [`xenon_layout::shape::tab_advance_emu`] for the rule, the measured
+/// fixture, and the measured reason an interval rule was withdrawn
+/// rather than guessed at. A Tab reaching no stop contributes no
+/// advance and no glyph, exactly as before.
+///
+/// Text with no Tab takes the original path untouched, so every
+/// untabbed paragraph in the corpus shapes bit-for-bit as before.
+fn reshape_glyphs_tabbed(
+    text: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+    mar_l_emu: i64,
+) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
+    if !text.contains('\t') {
+        return reshape_glyphs(text, sz_centipt, font_bytes);
+    }
+    let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+    xenon_layout::shape::shape_emu_with_tabs(
+        font_bytes,
+        text,
+        sz_centipt,
+        upem,
+        mar_l_emu,
+    )
+}
+
+/// [`measure_substring_emu`], counting a Tab's own advance so the line
+/// breaks where a real render breaks it. Same untouched path for
+/// substrings with no Tab, same reason.
+fn measure_substring_tabbed_emu(
+    s: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+    upem: u16,
+    mar_l_emu: i64,
+) -> i64 {
+    if !s.contains('\t') {
+        return measure_substring_emu(s, sz_centipt, font_bytes, upem);
+    }
+    xenon_layout::shape::shape_emu_with_tabs(
+        font_bytes,
+        s,
+        sz_centipt,
+        upem,
+        mar_l_emu,
+    )
+    .map_or(0, |glyphs| glyphs.iter().map(|g| g.x_advance).sum())
+}
+
 fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     first_line_wrap_width_emu: i64,
     wrap_width_emu: i64,
+    mar_l_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
@@ -13740,14 +13797,14 @@ fn wrap_single_run_paragraph(
     let (shaping_sz_centipt, baseline_shift_pct1000) =
         crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
     let unwrapped_width_emu =
-        measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem);
+        measure_substring_tabbed_emu(&run.text, shaping_sz_centipt, font_bytes, upem, mar_l_emu);
     if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
     }
 
     let segmentation = segment_text(&run.text, None);
     let tokens = measure_segmentation(&run.text, &segmentation, |s| {
-        measure_substring_emu(s, shaping_sz_centipt, font_bytes, upem)
+        measure_substring_tabbed_emu(s, shaping_sz_centipt, font_bytes, upem, mar_l_emu)
     });
     if tokens.is_empty() {
         return None;
@@ -13771,7 +13828,15 @@ fn wrap_single_run_paragraph(
         &run.text,
         tokens,
         first_line_wrap_width_emu.min(wrap_width_emu),
-        |range| measure_substring_emu(&run.text[range], shaping_sz_centipt, font_bytes, upem),
+        |range| {
+            measure_substring_tabbed_emu(
+                &run.text[range],
+                shaping_sz_centipt,
+                font_bytes,
+                upem,
+                mar_l_emu,
+            )
+        },
     );
 
     let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
@@ -13786,7 +13851,12 @@ fn wrap_single_run_paragraph(
             let start = tokens[token_range.start].range.start;
             let end = tokens[token_range.end - 1].range.end;
             let glyphs_emu =
-                reshape_glyphs(&run.text[start..end], shaping_sz_centipt, font_bytes)?;
+                reshape_glyphs_tabbed(
+                    &run.text[start..end],
+                    shaping_sz_centipt,
+                    font_bytes,
+                    mar_l_emu,
+                )?;
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
@@ -13946,6 +14016,7 @@ fn wrap_multi_run_paragraph(
     run_styles: &[ResolvedRunStyle],
     first_line_wrap_width_emu: i64,
     wrap_width_emu: i64,
+    mar_l_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     runs.first()?;
 
@@ -13969,7 +14040,7 @@ fn wrap_multi_run_paragraph(
         .map(|(run, &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem))| {
             let (shaping_sz_centipt, _) =
                 crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-            measure_substring_emu(&run.text, shaping_sz_centipt, font_bytes, upem)
+            measure_substring_tabbed_emu(&run.text, shaping_sz_centipt, font_bytes, upem, mar_l_emu)
         })
         .sum();
     if unwrapped_width_emu <= first_line_wrap_width_emu {
@@ -13977,7 +14048,14 @@ fn wrap_multi_run_paragraph(
     }
 
     let segmentation = segment_text(&para_text, None);
-    let tokens = measure_paragraph_tokens(&para_text, &segmentation, runs, &resolved, &run_bounds);
+    let tokens = measure_paragraph_tokens(
+        &para_text,
+        &segmentation,
+        runs,
+        &resolved,
+        &run_bounds,
+        mar_l_emu,
+    );
     if tokens.is_empty() {
         return None;
     }
@@ -13991,7 +14069,9 @@ fn wrap_multi_run_paragraph(
         &para_text,
         tokens,
         first_line_wrap_width_emu.min(wrap_width_emu),
-        |range| measure_paragraph_range_emu(&para_text, runs, &resolved, &run_bounds, range),
+        |range| {
+            measure_paragraph_range_emu(&para_text, runs, &resolved, &run_bounds, range, mar_l_emu)
+        },
     );
 
     let lines = greedy_fill_lines_hanging(&tokens, first_line_wrap_width_emu, wrap_width_emu);
@@ -14022,7 +14102,12 @@ fn wrap_multi_run_paragraph(
                 let (shaping_sz_centipt, baseline_shift_pct1000) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
                 let glyphs_emu =
-                    reshape_glyphs(&para_text[start..end], shaping_sz_centipt, font_bytes)?;
+                    reshape_glyphs_tabbed(
+                        &para_text[start..end],
+                        shaping_sz_centipt,
+                        font_bytes,
+                        mar_l_emu,
+                    )?;
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
@@ -14080,6 +14165,7 @@ fn measure_paragraph_range_emu(
     resolved: &[ResolvedRunFont],
     run_bounds: &[std::ops::Range<usize>],
     range: std::ops::Range<usize>,
+    mar_l_emu: i64,
 ) -> i64 {
     let mut total = 0i64;
     for (k, bounds) in run_bounds.iter().enumerate() {
@@ -14090,11 +14176,12 @@ fn measure_paragraph_range_emu(
             let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem) = &resolved[k];
             let (shaping_sz_centipt, _) =
                 crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-            total += measure_substring_emu(
+            total += measure_substring_tabbed_emu(
                 &para_text[start..end],
                 shaping_sz_centipt,
                 font_bytes,
                 upem,
+                mar_l_emu,
             );
         }
     }
@@ -14107,9 +14194,10 @@ fn measure_paragraph_tokens(
     runs: &[ResolvedTextRun],
     resolved: &[ResolvedRunFont],
     run_bounds: &[std::ops::Range<usize>],
+    mar_l_emu: i64,
 ) -> Vec<xenon_layout::fill::MeasuredToken> {
     let measure = |range: std::ops::Range<usize>| -> i64 {
-        measure_paragraph_range_emu(para_text, runs, resolved, run_bounds, range)
+        measure_paragraph_range_emu(para_text, runs, resolved, run_bounds, range, mar_l_emu)
     };
 
     // One token's own `(full advance, trailing-whitespace advance)` --
