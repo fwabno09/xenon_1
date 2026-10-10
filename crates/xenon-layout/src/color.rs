@@ -65,6 +65,27 @@
 //! unchanged** (mean 10.351% -> 10.303%), with `poi_45541_Footer.pptx`
 //! held byte-identical at 14.229%.
 //!
+//! A **second, independent** bare-`a:shade` measurement on a different
+//! deck agrees, and lands on exact bytes rather than within ~1-2/255:
+//! `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`'s two
+//! `<c:style val="12"/>` charts take their series fills from that chart
+//! style's built-in `a:shade` on `theme3`'s `accent2` (`9F2936`) -- the
+//! shade percentages are PowerPoint's own chart-style internals, not
+//! authored in the chart XML. Real PowerPoint's COM export
+//! (`PPTX_PNG's/poi_aascu.org_hbcu_leadershipsummit_cooper_/slide6.png`
+//! and `slide7.png`) paints those two series as large flat `7C1E28` and
+//! `942632` areas:
+//!
+//! | shade | linear-light pred | gamma-space pred | real PowerPoint |
+//! |---|---|---|---|
+//! | 58000 | `7C1E28` | `5C181F` | `7C1E28` (23658 px / 32122 px) |
+//! | 86000 | `942632` | `89232E` | `942632` (28336 px / 31319 px) |
+//!
+//! Linear-light is exact to the byte on both, through this module's own
+//! fixed-point LUT path and not just a float recomputation; neither
+//! gamma-space prediction occurs anywhere in either reference render
+//! (0 px), nor does the unshaded `9F2936`.
+//!
 //! `tint` was never changed by any of this:
 //! `poi_table-with-different-font-colors.pptx`'s `ppt/tableStyles.xml`
 //! band fills (plain `schemeClr accent1` + `tint` 20000/40000, no wrapper)
@@ -140,15 +161,16 @@
 //!   fixture directly falsifies applying it to this module's `tint` op --
 //!   see the module docs' `tint`/`shade` note above -- so this remains an
 //!   unreconciled spec-table anomaly, not a signal to change the code.)
-//! - `srgbClr 808080 + shade 50000` (now gamma-space, per the module docs'
-//!   note above): this module gets `404040` (`0x80 * 0.5`, the direct
-//!   gamma-space multiply); the spec's table says `5A5A5A`. Neither this
-//!   module's current gamma-space reading nor its prior linear-space one
-//!   (`5C5C5C`) nor any other tested formula (plain gamma multiply at
-//!   other roundings, gamma-2.2 power law) has ever reproduced `5A5A5A`
-//!   for this row -- this module trusts the corpus-verified real-
-//!   PowerPoint pixel evidence over this one already-unreproducible
-//!   spec-table row.
+//! - `srgbClr 808080 + shade 50000` (linear-light, per B.7's literal text
+//!   and the `tint`/`shade` note above): this module gets `5C5C5C`; the
+//!   spec's table says `5A5A5A`, two levels off. Neither this
+//!   linear-light reading, nor the gamma-space one this module briefly
+//!   carried (`404040`, the direct multiply `0x80 * 0.5` -- *further*
+//!   from the table's value, not closer), nor any other tested formula
+//!   (plain gamma multiply at other roundings, gamma-2.2 power law) has
+//!   ever reproduced `5A5A5A` for this row -- this module trusts the
+//!   corpus-verified real-PowerPoint pixel evidence over this one
+//!   already-unreproducible spec-table row.
 //! - `schemeClr accent1 (4472C4) + lumMod 60000` alone: this module gets
 //!   `264478`; the spec says `2A4574`. The *combined*
 //!   `lumMod 40000 + lumOff 60000` vector on the same base color, and the
@@ -161,16 +183,17 @@
 //! Per this project's established precedent of following verified math
 //! (hand-verified formulas, and now corpus-verified real-PowerPoint
 //! pixels) over an appendix transcription (see `math.rs`'s `round_emu`
-//! deviation note), this module implements the gamma-space `shade` /
-//! linear-space `tint` reading and the literal HSL formulas for `lumMod`
-//! et al. as given, and the test suite below pins the **independently
-//! verified** values for the three rows that still don't match, not the
-//! spec table's stated hex. A registry-disciplined spec edit should
-//! reconcile spec04's inline vector table -- the `lumMod` row's likely
-//! transcription slip, and (per the corpus evidence above) the `shade`
-//! row's documented space, currently stated as "linear", should say
-//! gamma-encoded; until then this is flag (j) alongside (a)-(i) in
-//! `docs/PROGRESS.md`.
+//! deviation note), this module implements the linear-light `shade` /
+//! linear-light `tint` reading B.7's normative text states, and the
+//! literal HSL formulas for `lumMod` et al. as given, and the test suite
+//! below pins the **independently verified** values for the three rows
+//! that still don't match, not the spec table's stated hex. A
+//! registry-disciplined spec edit should reconcile spec04's inline vector
+//! table on those three rows' *worked hex* -- the `lumMod` row's likely
+//! transcription slip, and the `tint`/`shade` rows' stated values, which
+//! no formula tested here derives. Their stated *space*, "linear", needs
+//! no edit: it is what the corpus evidence above independently confirms.
+//! Until then this is flag (j) alongside (a)-(i) in `docs/PROGRESS.md`.
 
 use crate::math::round_emu;
 
@@ -424,12 +447,12 @@ pub struct ResolvedColor {
 /// caller has already done `srgbClr`/`schemeClr`/`sysClr`/`prstClr`
 /// lookup) through `ops` **in document order**, per App K B.7:
 /// `alpha`/`alphaMod`/`alphaOff` on coverage (percent-1000ths arithmetic,
-/// no linearization involved); `shade` directly on gamma-encoded RGB (no
-/// linearization -- a real-corpus finding that overrides B.7's literal
-/// linear-sRGB text, see the module docs' `tint`/`shade` note); `tint` in
-/// linear sRGB per B.7's literal text (via [`linearize_fx`]/
-/// [`delinearize_fx`] -- a *separate* real-corpus finding confirms this
-/// one stays as originally implemented, see the same module-docs note);
+/// no linearization involved); `shade` *and* `tint` both in linear sRGB
+/// per B.7's literal text (via [`linearize_fx`]/[`delinearize_fx`] --
+/// real-corpus findings *confirm* that space for each op independently
+/// rather than overriding B.7, and it is `a:gamma`/`a:invGamma` that make
+/// a *wrapped* `a:shade` behave like a gamma-space multiply; see the
+/// module docs' `tint`/`shade` note and [`ColorTransformOp::Gamma`]);
 /// `lumMod`/`lumOff`/`satMod`/`hueMod` in HSL over
 /// gamma-encoded RGB (via [`rgb_to_hsl`]/[`hsl_to_rgb`]). Every op clamps
 /// its own output component(s) before the next op runs (a conservative,
@@ -453,21 +476,21 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
             ColorTransformOp::AlphaOff(v) => a = (a + v).clamp(0, 100_000),
             ColorTransformOp::Tint(v) => {
                 // Linear-light blend toward white, per B.7's literal
-                // reading -- deliberately NOT the same gamma-space
-                // treatment `Shade` gets just below. A second real-corpus
-                // fixture (`poi_table-with-different-font-colors.pptx`'s
+                // reading -- the same space `Shade` gets just below. A
+                // real-corpus fixture
+                // (`poi_table-with-different-font-colors.pptx`'s
                 // table-style band fills, plain `accent1` + `tint`
                 // 20000/40000, no other ops in the chain) pixel-EXACTLY
                 // matches real PowerPoint under this linear-light reading
                 // (both sampled band colors bit-exact against the real
                 // PowerPoint COM-exported reference) and is measurably
-                // wrong under the gamma-space reading (off by 10-43 per
-                // channel) -- see the module docs' "gamma-space, not
-                // linear-light" note for why `Shade` still changed and
-                // this arm did not: the two ops are not required to share
-                // one space just because B.7 documents them adjacently,
-                // and real PowerPoint's own behavior, checked directly,
-                // is the tiebreaker over an a-priori symmetry assumption.
+                // wrong under a gamma-space reading (off by 10-43 per
+                // channel). That measurement is what held this arm
+                // linear-light through the one revision that made `Shade`
+                // gamma-space; `Shade` has since been measured
+                // linear-light too, on a *bare* `a:shade`, so the two ops
+                // agree again -- see the module docs' `tint`/`shade`
+                // note for that adjudication.
                 let apply = |c: i64| -> i64 {
                     let lin = linearize_fx(c);
                     let blended = round_emu(
@@ -482,14 +505,32 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 b = apply(b);
             }
             ColorTransformOp::Shade(v) => {
-                // Gamma-space blend toward black -- *not* linear-light --
-                // per the real-corpus fidelity evidence in the module
-                // docs' "gamma-space, not linear-light" note above: real
-                // PowerPoint's rendered output matches a direct blend of
-                // the already gamma-encoded channel byte, the same space
-                // `alpha`/`alphaMod`/`alphaOff` above already operate in.
-                // (`Tint`, just above, stays linear-light -- see its own
-                // comment for the separate corpus evidence on that op.)
+                // Linear-light blend toward black, per B.7's literal
+                // text -- the same space `Tint` just above uses, and
+                // *not* a gamma-space multiply. Two independent
+                // real-corpus measurements on a **bare** `a:shade` over
+                // large flat areas confirm it (see the module docs'
+                // `tint`/`shade` note): the stock Office theme gradient
+                // on `python-pptx_test_slides.pptx` slide 1, and
+                // `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`'s
+                // two `<c:style val="12"/>` charts, whose series real
+                // PowerPoint's own COM export paints `7C1E28` and
+                // `942632` over that deck's `theme3` `accent2` `9F2936`
+                // -- reproduced here byte-exactly for `shade` 58000 and
+                // 86000, where a gamma-space multiply would instead give
+                // `5C181F`/`89232E`, colors that appear nowhere in those
+                // reference renders.
+                //
+                // A `<a:gamma/><a:shade val="N"/><a:invGamma/>` triple
+                // *does* collapse to a gamma-space multiply, which is
+                // what made bare `shade` look gamma-space for one
+                // revision of this module: `poi_45541_Footer.pptx`'s
+                // fixture family authors every shaded color as exactly
+                // that triple, so its render comes out byte-identical
+                // under either reading and never discriminated between
+                // them. That collapse is `Gamma`/`InvGamma`'s doing,
+                // not this arm's -- see `ColorTransformOp::Gamma`'s own
+                // doc.
                 let apply = |c: i64| -> i64 {
                     let lin = linearize_fx(c);
                     let blended = round_emu(i128::from(lin) * i128::from(v), 100_000);
