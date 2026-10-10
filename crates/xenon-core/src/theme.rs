@@ -6688,79 +6688,64 @@ fn collect_fills_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                // LR-A1 step 4 (LR-REQ-21): once direct and style-ref have
-                // both failed to resolve a color, fall to the theme's own
-                // `a:objectDefaults/a:spDef` default (`resolve_object_
-                // defaults_fill`) before leaving this shape unfilled -- the
-                // same `has_own_direct_fill` guard as the placeholder-chain
-                // step immediately above: an authored-but-unresolved direct
-                // fill kind must not be overridden by a theme-wide default
-                // either. Tried once per shape here, at the end of the whole
-                // chain, never per placeholder-candidate level inside the
-                // closure above -- LR-A1 lists ObjectDefaults as its own
-                // single tier, not part of the placeholder walk itself.
+                // **`a:objectDefaults` is authoring-time formatting, not a
+                // render-time inheritance tier -- so there is deliberately no
+                // LR-A1 "step 4" here at all.** This is where
+                // `resolve_object_defaults_fill_for` used to be consulted, as a
+                // whole-chain-final fallback for a non-placeholder, non-text-box
+                // shape whose own direct and style-ref fills had both resolved
+                // nothing. Four real files, each caught independently, say
+                // PowerPoint does not do that:
                 //
-                // **Placeholder shapes (`s.ph.is_some()`) never reach this
-                // tier at all, even once their own whole slide->layout->
-                // master chain above is exhausted with nothing found.**
-                // Real-file-caught on `Test_Examples/pptx/
-                // lo_sd_tdf89927.pptx` slide1: its one shape is a `p:ph
-                // type="title"` with a totally fill-less `p:spPr` (only
-                // `a:xfrm`, no `a:*Fill` child, no `p:style`), and its
-                // matching placeholder in both the slideLayout
-                // (`slideLayout23.xml`) and slideMaster (`slideMaster1.xml`)
-                // is *equally* fill-less (`a:xfrm`/`a:prstGeom` only) --
-                // real PowerPoint renders that shape with genuinely no fill
-                // at all (transparent), never a color. `a:objectDefaults/
-                // a:spDef` (ECMA `CT_ObjectStyleDefaults`) documents the
-                // default style PowerPoint gives a brand-new *plain*
-                // autoshape drawn from the Ribbon -- it is not part of the
-                // placeholder inheritance mechanism ECMA gives placeholders
-                // (slide -> layout -> master, LR-A1 step 3), which is
-                // already a complete, self-contained chain with no further
-                // theme-wide-default step of its own. Applying it to a
-                // placeholder whose own real chain is empty was fabricating
-                // a plausible-looking accent color (here, the theme's own
-                // `a:objectDefaults/a:spDef/a:style/a:fillRef idx="1"` ->
-                // `accent1`) in violation of REL-REQ-5 ("never fabricate").
-                let with_object_defaults = inherited.or_else(|| {
-                    if has_own_direct_fill || s.ph.is_some() {
-                        return None;
-                    }
-                    // Placeholders never consult objectDefaults -- their
-                    // formatting comes from the layout/master prototype
-                    // chain alone; ECMA's objectDefaults is the default
-                    // for newly-inserted drawing objects. Real-PowerPoint
-                    // verified: lo_sd_tdf106638.pptx slide1's ctrTitle/
-                    // subTitle placeholders (exhausted chains, theme
-                    // spDef solidFill accent1=BBE0E3) export unfilled
-                    // from PowerPoint itself; applying the tier here
-                    // painted two ~BBE0E3 blocks covering most of the
-                    // slide (see resolve_slide_fills_with_chain_
-                    // placeholders_never_fall_to_object_defaults' own
-                    // doc comment for the full account).
-                    if s.ph.is_some() {
-                        return None;
-                    }
-                    // Graceful degrade: no theme means no objectDefaults
-                    // tier either (there is nothing to consult), not a
-                    // lost shape -- the earlier tiers above already had
-                    // their unconditional/best-effort chance.
-                    // ECMA `CT_ObjectStyleDefaults` splits by category: a
-                    // `<p:cNvSpPr txBox="1"/>` shape is a TEXT BOX and
-                    // takes `a:txDef`, everything else takes `a:spDef`
-                    // (see `object_defaults_def_local_for`'s own doc
-                    // comment for the real black-footer fixture).
-                    theme_tree.and_then(|tt| {
-                        resolve_object_defaults_fill_for(
-                            tt,
-                            shape_is_text_box(&s.unknown),
-                            clr_map,
-                            scheme,
-                        )
-                    })
-                });
-                if let Some(rgb) = with_object_defaults {
+                //  * `oxpt_PB001-Input2.pptx` slide1's "Rectangle 43" -- the
+                //    tier's own *designed* case, with no narrowing left to
+                //    apply: an ordinary `p:sp`, no `p:ph`, no `p:style`, no
+                //    `@txBox`, a `p:spPr` of nothing but `a:xfrm` +
+                //    `a:prstGeom`, under a theme whose `a:spDef` authors
+                //    `solidFill schemeClr bg2` (-> that master's `clrMap`
+                //    `bg2="lt2"` -> `00AEEF`). This engine painted a 10204-px
+                //    solid cyan bar behind the slide's heading; the real
+                //    PowerPoint export is 10272 px of pure white there and zero
+                //    px of that cyan. Proved sourced from this tier and nothing
+                //    else by re-rendering a copy of the deck whose `theme1.xml`
+                //    differs only in that one `<a:solidFill>` being absent: the
+                //    bar goes white, blur 7.802 -> 5.702, SSIM 0.8361 -> 0.8466.
+                //  * `lo_sd_tdf89927.pptx` slide1 and `lo_sd_tdf106638.pptx`
+                //    slide1 -- fill-less placeholders with fill-less chains,
+                //    which PowerPoint renders unfilled. These bought the
+                //    `s.ph.is_some()` exclusion this block used to carry.
+                //  * `poi_bug65228.pptx`'s master-side `txBox="1"` footer --
+                //    whose theme authors `a:spDef` black *and* `a:txDef`
+                //    `a:noFill`, a split that only makes sense as per-insert-
+                //    category *insertion* defaults. That bought the
+                //    `a:txDef`/`a:spDef` selection (`object_defaults_def_local_
+                //    for`), and `poi_bug64693.pptx` bought the `a:noFill`-beats-
+                //    inert-`a:fillRef` guard.
+                //
+                // Each of those was read as one more narrowing of a real tier.
+                // Together they are the tier: ECMA's `CT_ObjectStyleDefaults`
+                // records the formatting PowerPoint's *authoring* UI stamps into
+                // a brand-new drawing object's own `p:spPr`/`p:style` at the
+                // moment it is inserted -- after which the shape carries its own
+                // properties and the theme's defaults are never consulted again.
+                // A shape already in a file that authors no fill therefore has
+                // no fill, and resolving one for it fabricates a color the
+                // document does not contain (REL-REQ-5). LibreOffice reads the
+                // same way: `oox` parses `a:spDef`/`a:lnDef`/`a:txDef` into its
+                // `Theme` object and its import path never reads them back
+                // (consulted read-only to form this hypothesis; nothing taken
+                // from it), which is why it too paints no bar on that slide.
+                //
+                // The readers stay (`resolve_object_defaults_fill`,
+                // `resolve_object_defaults_fill_for` and their helpers, with
+                // their own unit tests): they parse `a:objectDefaults`
+                // correctly, and that parse is what an *authoring*-side
+                // consumer -- anything that inserts a shape into a deck -- would
+                // need. They are simply not part of fill resolution. **Do not
+                // re-wire them here without new evidence that some consumer
+                // really does re-apply them at render time**; four fixtures and
+                // one independent implementation currently say none does.
+                if let Some(rgb) = inherited {
                     out.push((s.id, rgb));
                 }
             }
@@ -13477,22 +13462,33 @@ mod tests {
         );
     }
 
-    // ---- resolve_slide_fills_with_chain: LR-A1 step 4 (LR-REQ-21) ------
+    // ---- resolve_slide_fills_with_chain: a:objectDefaults is NOT a
+    // ---- render-time tier (the disproven LR-A1 "step 4", LR-REQ-21) ----
 
+    /// **Flipped from `..._falls_back_to_object_defaults_for_a_non_
+    /// placeholder_shape_with_no_fill`**, which asserted the exact
+    /// opposite: that this plain shape resolves the theme's own
+    /// `a:objectDefaults/a:spDef/a:style/a:fillRef` color. Real PowerPoint
+    /// does not do that -- `oxpt_PB001-Input2.pptx` slide1's "Rectangle 43"
+    /// is this test's literal shape in a real file (no `p:ph`, no
+    /// `p:style`, a `p:spPr` of nothing but `a:xfrm`/`a:prstGeom`, under a
+    /// theme whose `a:spDef` authors a fill) and the COM export leaves it
+    /// completely unfilled. `a:objectDefaults` is the formatting
+    /// PowerPoint's authoring UI stamps into a shape when the shape is
+    /// *inserted*, not an inheritance tier re-applied at render time; see
+    /// `collect_fills_with_chain`'s own doc comment for all four fixtures
+    /// and `real_world_oxpt_pb001_input2_a_plain_rect_never_takes_the_
+    /// themes_object_defaults_fill` in `render_e2e.rs` for the pixels.
     #[test]
-    fn resolve_slide_fills_with_chain_falls_back_to_object_defaults_for_a_non_placeholder_shape_with_no_fill(
-    ) {
+    fn resolve_slide_fills_with_chain_never_falls_to_object_defaults_for_a_plain_shape() {
         let (scheme, map) = scheme_and_map();
-        // Has a real a:objectDefaults/a:spDef/a:style/a:fillRef (idx 4,
-        // accent1+shade30000, composed with the fillStyleLst entry's own
-        // tint50000) -- see the pure-function tests above for the exact
-        // expected math.
+        // A theme with a real a:objectDefaults/a:spDef/a:style/a:fillRef
+        // (idx 4, accent1+shade30000, composed with the fillStyleLst
+        // entry's own tint50000) -- the pure-function tests above still
+        // pin that this tree *reads* as that color.
         let theme = object_defaults_style_ref_theme_tree();
 
-        // A plain shape, no p:ph link at all, no fill of its own -- before
-        // this run, this always resolved to nothing (LR-A1 step 3 does not
-        // apply to a shape without a placeholder link, and there was no
-        // step 4 at all).
+        // A plain shape: no p:ph link at all, no fill of its own.
         let plain_shape = ShapeNode::Shape(Shape {
             id: ObjectId::from_key("slide#plain"),
             cnvpr_id: 1,
@@ -13512,23 +13508,11 @@ mod tests {
         let slide = tree_of_shapes(vec![plain_shape]);
 
         let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
-        assert_eq!(
-            fills.len(),
-            1,
-            "the theme's own objectDefaults must now fill in: {fills:?}"
-        );
-        assert_eq!(fills[0].0, ObjectId::from_key("slide#plain"));
-
-        let expected = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        assert_eq!(
-            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
-            (expected.r, expected.g, expected.b)
+        assert!(
+            fills.is_empty(),
+            "a shape that authors no fill has no fill -- the theme's own \
+             a:objectDefaults must never supply one at render time \
+             (PowerPoint-verified, oxpt_PB001-Input2.pptx slide1): {fills:?}"
         );
     }
 
@@ -13626,15 +13610,39 @@ mod tests {
         );
     }
 
-    /// The counterpart keeping [`resolve_object_defaults_fill`]'s tier
-    /// alive for its real ECMA purpose: a plain, **non-placeholder**
-    /// shape with no fill anywhere still falls to the theme's
-    /// `a:objectDefaults` default — only placeholders are excluded
-    /// (see the flipped sibling test above for the PowerPoint evidence).
+    /// **Repurposed from `..._a_plain_shape_still_falls_to_object_
+    /// defaults`**, which existed only to keep the tier pinned for the
+    /// "surviving real purpose" the placeholder exclusion left it. That
+    /// purpose is now disproven too (see the flipped sibling above), so
+    /// asserting it again would just duplicate that test's negative.
+    /// What is worth pinning instead is that the tier was **unwired, not
+    /// broken**: [`resolve_object_defaults_fill`] still parses and
+    /// resolves `a:objectDefaults` exactly as before -- that reader is
+    /// what an authoring-side consumer would need -- while the fill
+    /// resolution path deliberately never consults it. If someone
+    /// re-wires it, the first half of this test keeps passing and the
+    /// second half fails, which is the right place for the failure.
     #[test]
-    fn resolve_slide_fills_with_chain_a_plain_shape_still_falls_to_object_defaults() {
+    fn resolve_slide_fills_with_chain_never_consults_object_defaults_though_the_reader_resolves_it()
+    {
         let (scheme, map) = scheme_and_map();
         let theme = object_defaults_style_ref_theme_tree();
+
+        // The reader still works: this theme does resolve to a color.
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Shade(30_000),
+                ColorTransformOp::Tint(50_000),
+            ],
+        );
+        let read = resolve_object_defaults_fill(&theme, &map, &scheme)
+            .expect("the a:objectDefaults reader itself is unchanged");
+        assert_eq!(
+            (read.r, read.g, read.b),
+            (expected.r, expected.g, expected.b),
+            "resolve_object_defaults_fill must still resolve this theme's spDef"
+        );
 
         // A genuinely placeholder-less shape: `shape_node_with_ph` always
         // builds a `Some(PhRef)` (even from `None` parts), which is
@@ -13658,23 +13666,12 @@ mod tests {
         });
         let slide = tree_of_shapes(vec![plain]);
 
-        let fills =
-            resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
-        assert_eq!(
-            fills.len(),
-            1,
-            "a non-placeholder shape with nothing anywhere still gets objectDefaults: {fills:?}"
-        );
-        let expected = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        assert_eq!(
-            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
-            (expected.r, expected.g, expected.b)
+        // ...and fill resolution still must not use it.
+        let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
+        assert!(
+            fills.is_empty(),
+            "the reader resolving a color is not a licence to paint it: \
+             a:objectDefaults is authoring-time formatting: {fills:?}"
         );
     }
 

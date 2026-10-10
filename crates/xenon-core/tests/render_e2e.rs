@@ -11226,6 +11226,119 @@ fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
     }
 }
 
+/// The fixture that disproved the whole render-time reading of
+/// `a:objectDefaults`. `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1
+/// holds "Rectangle 43" (`p:cNvPr id="44"`), the bar behind the heading
+/// "Some of our top asset managers include":
+///
+/// ```xml
+/// <p:sp><p:nvSpPr><p:cNvPr id="44" name="Rectangle 43"/>
+///   <p:cNvSpPr/><p:nvPr/></p:nvSpPr>      <!-- no @txBox, no p:ph -->
+///   <p:spPr><a:xfrm><a:off x="5105493" y="1205817"/>
+///                   <a:ext cx="4430712" cy="307777"/></a:xfrm>
+///          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+/// ```
+///
+/// That is the *textbook* LR-A1 step 4 case and the one this engine's
+/// `a:objectDefaults` tier was built for: an ordinary non-placeholder,
+/// non-text-box autoshape whose own `p:spPr` authors no fill element of
+/// any kind and which carries no `p:style` either. Its chain is
+/// `slide1 -> slideLayout20 -> slideMaster1 -> theme1.xml`, and that
+/// theme authors `<a:objectDefaults><a:spDef><a:spPr bwMode="auto">
+/// <a:solidFill><a:schemeClr val="bg2"/></a:solidFill>`, which through
+/// that master's own `<p:clrMap ... bg2="lt2" .../>` lands on
+/// `theme1`'s `<a:lt2><a:srgbClr val="00AEEF"/>` -- cyan.
+///
+/// **Real PowerPoint paints nothing there.** Measured against the COM
+/// export (both 1040x720, the deck's own A4 `p:sldSz`
+/// `cx="9906000" cy="6858000"` at 96 DPI): inside that shape's own rect
+/// the export is 10272 px of `(255,255,255)` and **zero** px of
+/// `(0,174,239)`, while pre-fix this engine painted 10204 px of exactly
+/// `(0,174,239)` there (13308 across the whole slide, against the
+/// export's 77, all of which belong to other content). Removing just
+/// that one `<a:solidFill>` from a copy of the deck's own `theme1.xml`
+/// and re-rendering turned the bar white and dropped the slide's blur
+/// metric from 7.802 to 5.702 and raised SSIM from 0.8361 to 0.8466 --
+/// so the cyan is sourced from this tier and nothing else.
+///
+/// This is the fourth real-file catch in a row pointing the same way
+/// (`lo_sd_tdf89927` and `lo_sd_tdf106638`'s placeholders, and
+/// `poi_bug65228`'s `a:txDef`-vs-`a:spDef` footer), and the first to hit
+/// the tier's own designed case with no narrowing left to apply:
+/// `a:objectDefaults` is **authoring-time** formatting that PowerPoint
+/// bakes into a shape's own `p:spPr`/`p:style` when the shape is
+/// inserted, not an inheritance tier any consumer re-applies at render
+/// time. See `xenon_core::theme::collect_fills_with_chain`'s own doc
+/// comment for the full account.
+#[test]
+fn real_world_oxpt_pb001_input2_a_plain_rect_never_takes_the_themes_object_defaults_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("oxpt_PB001-Input2.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // EMU -> pixel through this render's own canvas, so the assertion
+    // does not hard-code a scale. This deck's `p:sldSz` is A4
+    // (9906000 x 6858000 EMU), which is 1040x720 px at 96 DPI.
+    let at_emu = |ex: i64, ey: i64| -> [u8; 4] {
+        let x = (ex * i64::from(w) / 9_906_000) as u32;
+        let y = (ey * i64::from(h) / 6_858_000) as u32;
+        px(x, y)
+    };
+
+    // theme1's lt2, which `bg2` maps to -- the exact cyan the
+    // objectDefaults tier used to paint here.
+    let cyan = [0x00u8, 0xAEu8, 0xEFu8, 0xFFu8];
+    // Three interior samples inside "Rectangle 43"'s own rect
+    // (off 5105493,1205817 / ext 4430712,307777), each kept clear of the
+    // heading glyphs that start at the box's left inset.
+    for (label, ex, ey) in [
+        ("right-of-text", 9_400_000i64, 1_360_000i64),
+        ("top-right", 9_300_000, 1_250_000),
+        ("bottom-right", 9_450_000, 1_480_000),
+    ] {
+        let got = at_emu(ex, ey);
+        assert_ne!(
+            got, cyan,
+            "{label}: Rectangle 43 is a plain fill-less autoshape; the theme's \
+             own a:objectDefaults/a:spDef must not paint it -- that is the \
+             regression this test pins"
+        );
+        assert_eq!(
+            got, [255u8, 255, 255, 255],
+            "{label}: real PowerPoint's own export is (255,255,255) across \
+             this shape's interior -- it is genuinely unfilled"
+        );
+    }
+
+    // And the bar as a whole: PowerPoint paints 77 exactly-(0,174,239) px
+    // on this slide, none of them inside Rectangle 43; pre-fix this
+    // engine painted 13308. Bound well under that block so a return of
+    // the fill cannot hide, while leaving room for the slide's own
+    // genuinely cyan content.
+    let mut cyan_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            if px(x, y) == cyan {
+                cyan_px += 1;
+            }
+        }
+    }
+    assert!(
+        cyan_px < 1_000,
+        "pre-fix this slide carried a 10204-px solid (0,174,239) objectDefaults \
+         bar (13308 px of that color slide-wide, against the PowerPoint \
+         export's 77) -- got {cyan_px}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // `a:pPr/a:defRPr` -- ECMA-376 §21.1.2.2.5's paragraph-level default run
 // properties, the tier `xenon_core::text`'s own module header long
