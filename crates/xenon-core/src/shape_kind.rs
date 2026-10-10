@@ -554,6 +554,22 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "chevron" => PathKind::Chevron {
             adj: extract_adj_guide_value(text).unwrap_or(CHEVRON_DEFAULT_ADJ),
         },
+        // PowerPoint's "Pentagon" -- `chevron` without the left notch,
+        // and authored right beside it. `poi_45541_Footer.pptx` slide3
+        // builds a four-step arrow sequence whose head is `homePlate`
+        // and whose other three steps are `chevron`: the chevrons drew
+        // correctly and the head fell through to the bounding-box
+        // `PathKind::Rect` below, painting a plain square at the front
+        // of a row of arrows. `poi_45541_Header.pptx` and
+        // `poi_45545_Comment.pptx` slide3 carry the same shape, and
+        // `poi_bug65228.pptx` slide1 one more.
+        //
+        // Geometry hand-authored from the ECMA-376 preset rather than
+        // vendored -- see `xenon_raster::scene::PathKind::HomePlate`,
+        // which carries the guide formulas and the fixture.
+        "homePlate" => PathKind::HomePlate {
+            adj: extract_adj_guide_value(text).unwrap_or(HOME_PLATE_DEFAULT_ADJ),
+        },
         // PowerPoint's "Right Brace" (`}`). `grep -c rightBrace` over
         // this file returned 0 before this arm existed, so both braces on
         // `Test_Examples/pptx/
@@ -937,6 +953,12 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// confirming it. See `xenon_raster::scene::PathKind::Chevron`'s own doc
 /// comment for the full two-stage account.
 const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
+
+/// `homePlate`'s own `<a:avLst>` default, as ECMA-376 states it
+/// (`<a:gd name="adj" fmla="val 16667"/>`). Applied only when a
+/// shape authors no `adj` of its own; `poi_45541_Footer.pptx`
+/// slide3 authors `25000` and so never reaches this.
+const HOME_PLATE_DEFAULT_ADJ: i32 = 16_667;
 
 /// `rightBrace`'s own `<a:avLst>` default `adj1` — the corner radius as a
 /// fraction of `ss = min(w, h)`. Both corpus decks author
@@ -3945,6 +3967,36 @@ mod tests {
     /// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- an empty
     /// guide list, so the preset's own default `adj` applies. Before this
     /// round `chevron` was absent from the match entirely and silently
+    /// `homePlate` is mapped, and defaults to the `16667` ECMA-376
+    /// states -- before this arm existed it fell through to
+    /// `PathKind::Rect` and painted a plain square.
+    #[test]
+    fn prst_geom_kind_maps_home_plate_and_defaults_its_adj() {
+        for xml in [
+            &br#"<a:prstGeom prst="homePlate"><a:avLst/></a:prstGeom>"#[..],
+            &br#"<a:prstGeom prst="homePlate"/>"#[..],
+        ] {
+            assert_eq!(
+                prst_geom_kind(&bag_with(xml)),
+                Some(PathKind::HomePlate { adj: 16_667 }),
+                "absent guide must resolve to this preset's own default"
+            );
+        }
+    }
+
+    /// `poi_45541_Footer.pptx` slide3's own authored value, carried
+    /// through unclamped like every other adjustable preset here.
+    #[test]
+    fn prst_geom_kind_carries_an_authored_home_plate_adj_through_unclamped() {
+        let authored = bag_with(
+            &br#"<a:prstGeom prst="homePlate"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#[..],
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::HomePlate { adj: 25_000 })
+        );
+    }
+
     /// became `PathKind::Rect`.
     #[test]
     fn prst_geom_kind_maps_chevron_and_defaults_its_adj() {

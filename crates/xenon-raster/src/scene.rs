@@ -1564,6 +1564,34 @@ pub enum PathKind {
         /// [`Self::Snip1Rect`]/[`Self::RoundRect`] already use.
         adj: i32,
     },
+    /// `prst="homePlate"` — PowerPoint's "Pentagon": a rectangle whose
+    /// right edge comes to a point. [`Self::Chevron`] without the left
+    /// notch, and authored by the same decks.
+    ///
+    /// **Source** (`presetShapeDefinitions.xml`, `homePlate`), read as
+    /// ECMA-376 states it and hand-authored here rather than vendored:
+    /// `maxAdj = 50000 * w / ss`, `a = pin(0, adj, maxAdj)`,
+    /// `dx = a * ss / 100000`, `x1 = w - dx`, and the path
+    /// `moveTo(0,0) lnTo(x1,0) lnTo(w,vc) lnTo(x1,h) lnTo(0,h) close`
+    /// with `vc = h/2`. Note the `50000` bound, half
+    /// [`Self::Chevron`]'s own — the point may eat at most half the
+    /// box, because unlike a chevron there is no matching notch behind
+    /// it to meet.
+    ///
+    /// **The fixture**: `Test_Examples/pptx/poi_45541_Footer.pptx`
+    /// slide3 authors `prst="homePlate"` with `<a:gd name="adj"
+    /// fmla="val 25000"/>` as the "NEEDS" band at the head of a four-step
+    /// arrow sequence whose other three shapes are `chevron`. Before this
+    /// variant existed it fell through to `PathKind::Rect` and painted a
+    /// plain yellow square against PowerPoint's pointed band — the three
+    /// chevrons beside it already drew correctly, which is what made the
+    /// gap visible.
+    HomePlate {
+        /// The shape's own resolved `adj` guide (default `16667`),
+        /// unclamped — [`Self::home_plate_points`] applies the `maxAdj`
+        /// bound, the same split every adjustable preset here uses.
+        adj: i32,
+    },
     /// `prstGeom prst="rightBrace"` (PowerPoint's "Right Brace", a `}`)
     /// — a **stroke-only, never-filled** open path, the same
     /// `<a:path fill="none">` contract [`Self::BentConnector3`] and
@@ -2797,6 +2825,7 @@ impl PathKind {
             | PathKind::BlockArc { .. }
             | PathKind::Plaque { .. }
             | PathKind::Chevron { .. }
+            | PathKind::HomePlate { .. }
             | PathKind::WedgeRoundRectCallout { .. }
             | PathKind::FlowChartMagneticDisk
             // Flattened arcs, and in the drum's case three sub-paths —
@@ -4125,6 +4154,7 @@ impl PathKind {
             // all -- the one case in this corpus where the box fallback
             // is not merely coarse but actively wrong.
             PathKind::Chevron { .. } => self.chevron_points(w, h),
+            PathKind::HomePlate { .. } => self.home_plate_points(w, h),
             PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
             PathKind::Pie { .. } => self.pie_points(w, h),
             PathKind::Teardrop { .. } => self.teardrop_points(w, h),
@@ -4840,6 +4870,38 @@ impl PathKind {
             lf(x2, hf),
             lf(0.0, hf),
             lf(x1, hf / 2.0),
+        ])
+    }
+
+    /// [`Self::HomePlate`]'s own five-vertex pentagon outline, in the
+    /// same centered `[-1,1]^2` local frame [`Self::chevron_points`]
+    /// shares. `None` for every other kind, and for a degenerate box
+    /// (no well-defined `ss` fraction), which keeps the caller's own
+    /// bounding-box fallback rather than inventing a shape (REL-REQ-5).
+    ///
+    /// **See [`Self::HomePlate`]'s own doc comment for this geometry's
+    /// source and its fixture.**
+    pub fn home_plate_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::HomePlate { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `maxAdj = 50000 * w / ss`, straight from the preset.
+        let max_adj = 50_000.0 * wf / ss;
+        let a = f64::from(adj).clamp(0.0, max_adj);
+        let dx = ss * a / 100_000.0;
+        let x1 = wf - dx;
+        Some(vec![
+            lf(0.0, 0.0),
+            lf(x1, 0.0),
+            lf(wf, hf / 2.0),
+            lf(x1, hf),
+            lf(0.0, hf),
         ])
     }
 
@@ -8123,6 +8185,60 @@ mod tests {
     /// `ss = min(100,50) = 50`, so `x1 = 50*50000/100000 = 25` and
     /// `x2 = 100-25 = 75`. Every expected point recomputed by hand from
     /// this method's own doc-comment formula, not read back from the
+    /// `homePlate` at its own `adj`, against the preset's formulas read
+    /// straight out of ECMA-376: `ss = min(w,h) = 50`,
+    /// `dx = ss * a / 100000 = 12.5`, `x1 = w - dx = 87.5`, which in the
+    /// centered local frame is `2*87.5/100 - 1 = 0.75`.
+    #[test]
+    fn home_plate_points_match_the_preset_formula() {
+        let got = PathKind::HomePlate { adj: 25_000 }
+            .home_plate_points(100, 50)
+            .expect("HomePlate has home plate points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, -1.0),
+                (0.75, -1.0),
+                (1.0, 0.0),
+                (0.75, 1.0),
+                (-1.0, 1.0),
+            ],
+            "(0,0) back-top, (x1,0) shoulder-top, (w,h/2) point, \
+             (x1,h) shoulder-bottom, (0,h) back-bottom -- five vertices, \
+             no notch, which is what distinguishes it from a chevron"
+        );
+    }
+
+    /// `maxAdj = 50000 * w / ss` -- half a chevron's bound, because a
+    /// pentagon has no matching notch for its point to meet. At `w == h`
+    /// that pins the point to at most half the box however deep a deck
+    /// asks for.
+    #[test]
+    fn home_plate_points_clamp_the_adjustment_to_its_own_max() {
+        let clamped = PathKind::HomePlate { adj: 400_000 }
+            .home_plate_points(100, 100)
+            .expect("HomePlate has home plate points");
+        let at_max = PathKind::HomePlate { adj: 50_000 }
+            .home_plate_points(100, 100)
+            .expect("HomePlate has home plate points");
+        assert_eq!(clamped, at_max, "an over-deep adj must pin to maxAdj");
+        assert_eq!(clamped[1].0, 0.0, "the shoulder pins at the midline");
+    }
+
+    /// A degenerate box keeps the caller's bounding-box fallback rather
+    /// than inventing a shape, the same REL-REQ-5 posture every other
+    /// outline here takes.
+    #[test]
+    fn home_plate_points_decline_a_degenerate_box() {
+        assert!(PathKind::HomePlate { adj: 25_000 }
+            .home_plate_points(0, 50)
+            .is_none());
+        assert!(PathKind::HomePlate { adj: 25_000 }
+            .home_plate_points(100, -1)
+            .is_none());
+        assert!(PathKind::Rect.home_plate_points(100, 50).is_none());
+    }
+
     /// implementation under test.
     #[test]
     fn chevron_points_at_the_default_adj_matches_the_measured_formula() {
