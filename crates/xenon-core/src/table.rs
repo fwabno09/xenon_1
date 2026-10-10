@@ -43,8 +43,7 @@
 //! - `a:tcPr@vert`'s two rotated cases aside, nothing of `a:tcPr` beyond
 //!   the four margins ([`tc_pr_margins`]), the four edge lines
 //!   ([`tc_pr_direct_borders`]) and the direct fill ([`tc_pr_direct_fill`]) —
-//!   notably **no vertical anchor (`@anchor`)**, whose would-be call site
-//!   is [`crate::render`]'s own table paint code.
+//!   and the vertical anchor ([`RawTableCell::anchor`]).
 //! - `gridSpan`/`rowSpan`/`hMerge`/`vMerge` — merged cells are read as
 //!   however many plain `a:tc` elements are actually present; no cell
 //!   spans multiple grid positions.
@@ -63,7 +62,7 @@
 //! [`element_text_in`]'s own naive inner-text search; PowerPoint never
 //! authors `a:t` as CDATA in practice).
 
-use xenon_model::tree::AlignKind;
+use xenon_model::tree::{AlignKind, AnchorKind};
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
@@ -159,6 +158,17 @@ pub struct RawTableCell {
     pub v_merge: bool,
     /// `a:tcPr@vert` — which way this cell's own text runs.
     pub vert: CellTextDirection,
+    /// `a:tcPr@anchor` (ECMA `ST_TextAnchoringType`) — where this cell's
+    /// own text block sits in the vertical space its row leaves it.
+    /// [`AnchorKind::Top`] when `a:tcPr` is absent or authors no
+    /// `@anchor`, which is ECMA's own default and is byte-identical to
+    /// how every cell painted before this was read.
+    ///
+    /// `just`/`dist` are recognized and mapped to themselves; the paint
+    /// site treats them as top, the same narrowing
+    /// [`crate::text::TextInsets::anchor`]'s own shape-text consumer
+    /// takes for them.
+    pub anchor: AnchorKind,
     /// This cell's own directly-authored `a:tcPr/a:fill`, if any —
     /// outranks every table-style-derived fill
     /// ([`crate::table_style::resolve_cell_fill`]'s own doc comment has
@@ -572,11 +582,25 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
             Some("vert270") => CellTextDirection::Vert270,
             _ => CellTextDirection::Horz,
         };
+        // `a:tcPr@anchor`, off that element's own opening tag. `t` is
+        // ECMA's default and is also what an unrecognized value degrades
+        // to (REL-REQ-5), never a guessed centring.
+        let anchor = match find_tag_start(tc_text, "tcPr")
+            .and_then(|start| extract_own_attr(tc_text, start, "anchor"))
+            .as_deref()
+        {
+            Some("ctr") => AnchorKind::Center,
+            Some("b") => AnchorKind::Bottom,
+            Some("just") => AnchorKind::Justify,
+            Some("dist") => AnchorKind::Distribute,
+            _ => AnchorKind::Top,
+        };
         cells.push(RawTableCell {
             paragraphs,
             margins,
             direct_borders,
             vert,
+            anchor,
             grid_span: span_attr("gridSpan").unwrap_or(1).max(1),
             row_span: span_attr("rowSpan").unwrap_or(1).max(1),
             h_merge: merge_attr("hMerge"),
@@ -1246,6 +1270,16 @@ mod tests {
     }
 
     // ------------------------------------------------------ direct cell fill
+
+    #[test]
+    fn tc_pr_anchor_reads_the_cells_own_vertical_anchor() {
+        let tc = |a: &str| format!(r#"<a:tr h="1"><a:tc><a:txBody><a:p/></a:txBody><a:tcPr {a}/></a:tc></a:tr>"#);
+        assert_eq!(parse_cells(&tc(r#"anchor="b""#))[0].anchor, AnchorKind::Bottom);
+        assert_eq!(parse_cells(&tc(r#"anchor="ctr""#))[0].anchor, AnchorKind::Center);
+        assert_eq!(parse_cells(&tc(r#"anchor="t""#))[0].anchor, AnchorKind::Top);
+        assert_eq!(parse_cells(&tc(r#"marL="0""#))[0].anchor, AnchorKind::Top);
+        assert_eq!(parse_cells(&tc(r#"anchor="sideways""#))[0].anchor, AnchorKind::Top);
+    }
 
     #[test]
     fn p_pr_align_reads_the_paragraphs_own_attribute() {

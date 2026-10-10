@@ -3624,6 +3624,33 @@ fn table_line_align_shift(
     }
 }
 
+/// `a:tcPr@anchor`'s own vertical shift for one laid-out cell: how far
+/// down its whole line stack moves inside the box its row gives it.
+///
+/// `content_h_emu` is [`TableCellLayout::height_emu`] -- the cell's own
+/// margins plus every line's height, i.e. **the very quantity the
+/// row-sizing pass compares against `a:tr@h`**. Measuring the free space
+/// with the same number the row was sized by is what makes the two
+/// agree: a cell that forced its row to grow has exactly zero free space
+/// and so does not move under any anchor, an invariant a block height
+/// re-derived from win metrics could not hold (Carlito's own 1.2207em
+/// extent exceeds the 1.2em pitch this path stacks lines at, so such a
+/// cell would drift upward by the difference).
+///
+/// `Top`, `Justify` and `Distribute` all shift nothing -- the same
+/// narrowing [`build_glyph_runs`]'s own shape-text anchor pass takes for
+/// the latter two. A **rotated** cell (`a:tcPr@vert`) is the caller's
+/// business and never reaches here: its text box has the cell's two axes
+/// swapped, so "down" is not the axis `@anchor` names.
+fn table_cell_anchor_delta_emu(anchor: AnchorKind, content_h_emu: i64, cell_h_emu: i64) -> i64 {
+    let free_emu = cell_h_emu.saturating_sub(content_h_emu);
+    match anchor {
+        AnchorKind::Center => round_emu(i128::from(free_emu), 2),
+        AnchorKind::Bottom => free_emu,
+        AnchorKind::Top | AnchorKind::Justify | AnchorKind::Distribute => 0,
+    }
+}
+
 /// Lay one table cell's text out against `content_width_emu`, wrapping
 /// each paragraph the same way an ordinary text shape wraps
 /// ([`greedy_fill_lines`](xenon_layout::fill::greedy_fill_lines) over [`segment_text`]'s UAX #14 break
@@ -4136,6 +4163,16 @@ fn table_cell_paint_additions(
                     .and_then(|r| r.get(col_idx))
                     .cloned()
                     .unwrap_or_default();
+                // `a:tcPr@anchor`: one uniform downward shift for the
+                // whole cell, folded into each line's own `line_delta`
+                // below so that a paragraph's bullet MARK -- which
+                // derives its own top offset from the same term --
+                // travels with the line it marks instead of staying put.
+                let anchor_delta_emu = if cell.vert.is_rotated() {
+                    0
+                } else {
+                    table_cell_anchor_delta_emu(cell.anchor, layout.height_emu, y1 - y0)
+                };
                 let mut line_top_emu = 0i64;
                 for (line_no, line) in layout.lines.iter().enumerate() {
                     let line_index = u32::try_from(line_no).unwrap_or(u32::MAX);
@@ -4150,7 +4187,8 @@ fn table_cell_paint_additions(
                     // every single-line cell in the corpus paints
                     // unchanged.
                     let line_delta = line_top_emu
-                        .saturating_sub(line_em.saturating_mul(i64::from(line_index)));
+                        .saturating_sub(line_em.saturating_mul(i64::from(line_index)))
+                        .saturating_add(anchor_delta_emu);
                     line_top_emu = line_top_emu.saturating_add(line.height_emu);
                     for &(para_idx, run_idx, ref byte_range) in &line.pieces {
                         let Some(run) = cell
@@ -18582,6 +18620,7 @@ mod build_glyph_runs_wrapping_tests {
             margins,
             direct_borders: Default::default(),
             vert: crate::table::CellTextDirection::Horz,
+            anchor: AnchorKind::Top,
             grid_span: 1,
             row_span: 1,
             h_merge: false,
@@ -18667,6 +18706,7 @@ mod build_glyph_runs_wrapping_tests {
             margins,
             direct_borders: Default::default(),
             vert: crate::table::CellTextDirection::Horz,
+            anchor: AnchorKind::Top,
             grid_span: 1,
             row_span: 1,
             h_merge: false,
@@ -18841,6 +18881,47 @@ mod build_glyph_runs_wrapping_tests {
         }
     }
 
+    /// `a:tcPr@anchor` measures its free space with the same content
+    /// height the row-sizing pass used, so a cell that forced its own row
+    /// to grow never moves -- under any anchor.
+    #[test]
+    fn table_cell_anchor_does_not_move_a_cell_that_fills_its_own_row() {
+        for anchor in [AnchorKind::Top, AnchorKind::Center, AnchorKind::Bottom] {
+            assert_eq!(table_cell_anchor_delta_emu(anchor, 914_400, 914_400), 0);
+        }
+    }
+
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=
+    /// 5864.pptx` slide 23 authors `anchor="b"` on 249 cells. A data cell
+    /// is `a:tr h="197131"` with `a:tcPr marT="9525" marB="0"` around one
+    /// 12pt line, whose box is 120% of 152400 EMU = 182880; 9525 + 182880
+    /// = 192405 of the row's own 197131, leaving 4726 EMU -- half a pixel
+    /// at this deck's own 960x720 export, which is the scale of the
+    /// residual error its digits still carry.
+    #[test]
+    fn table_cell_anchor_bottoms_a_short_line_in_a_taller_row() {
+        const CONTENT: i64 = 9_525 + 182_880;
+        const ROW: i64 = 197_131;
+        assert_eq!(
+            table_cell_anchor_delta_emu(AnchorKind::Bottom, CONTENT, ROW),
+            4_726
+        );
+        assert_eq!(
+            table_cell_anchor_delta_emu(AnchorKind::Center, CONTENT, ROW),
+            2_363
+        );
+        assert_eq!(table_cell_anchor_delta_emu(AnchorKind::Top, CONTENT, ROW), 0);
+        // `just`/`dist` are recognized and left top-anchored.
+        assert_eq!(
+            table_cell_anchor_delta_emu(AnchorKind::Justify, CONTENT, ROW),
+            0
+        );
+        assert_eq!(
+            table_cell_anchor_delta_emu(AnchorKind::Distribute, CONTENT, ROW),
+            0
+        );
+    }
+
     /// An empty paragraph has no ink to align, whatever it authors.
     #[test]
     fn table_cell_empty_paragraph_is_not_moved_by_its_own_algn() {
@@ -18857,6 +18938,7 @@ mod build_glyph_runs_wrapping_tests {
             margins: crate::table::RawTableCellMargins::default(),
             direct_borders: Default::default(),
             vert: crate::table::CellTextDirection::Horz,
+            anchor: AnchorKind::Top,
             grid_span: 1,
             row_span: 1,
             h_merge: false,
