@@ -12207,6 +12207,100 @@ fn real_world_a_hanging_indent_with_no_left_margin_to_hang_from_is_clamped_at_th
     }
 }
 
+/// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=
+/// 5864.pptx` slide 23 -- the pixel half of `a:pPr@algn` inside a table
+/// cell.
+///
+/// That slide is one 9-column, 29-row colour-coded data table
+/// (`p:graphicFrame` "Table 3", off `(304800,457200)` ext
+/// `(8686802,6016133)`, which at 960x720 is x 32..944, y 48..679.6), and
+/// every one of its 261 cells authors `<a:pPr algn="ctr" fontAlgn="b"/>`.
+/// The table path read no paragraph alignment at all, so every number in
+/// it painted flush against its own cell's left margin.
+///
+/// The last column ("RowMean", `a:gridCol w="1066799"` = x 832..944) is
+/// the cleanest band to measure: black text on an unfilled white cell,
+/// one short numeral per row. PowerPoint's own export centres each of
+/// them on x=888.0/888.5 against that column's own 888.0 midline; ours
+/// put every one at 843.0, a 45px error repeated down 26 rows.
+///
+/// The column's own horizontal grid lines run its full width, so a band
+/// wider than half the column is a rule, not a numeral, and is skipped.
+#[test]
+fn real_world_a_table_cells_own_ctr_alignment_centres_its_text_in_the_cell() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide23 = names
+        .iter()
+        .find(|n| n.ends_with("slide23.xml"))
+        .expect("slide23 exists");
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide23, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+
+    // Inside the column, clear of its own left/right grid lines.
+    const BOX_L: u32 = 834;
+    const BOX_R: u32 = 942;
+    const TOP: u32 = 115;
+    const BOT: u32 = 295;
+    let dark = |x: u32, y: u32| -> bool {
+        let idx = ((y * w + x) * 4) as usize;
+        let lum = (u32::from(pixels[idx]) * 299
+            + u32::from(pixels[idx + 1]) * 587
+            + u32::from(pixels[idx + 2]) * 114)
+            / 1000;
+        lum < 110
+    };
+    let row_extent = |y: u32| -> Option<(u32, u32)> {
+        let cols: Vec<u32> = (BOX_L..BOX_R).filter(|&x| dark(x, y)).collect();
+        cols.first().map(|&lo| (lo, *cols.last().expect("non-empty")))
+    };
+
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    let mut run: Option<u32> = None;
+    for y in TOP..BOT {
+        match (row_extent(y).is_some(), run) {
+            (true, None) => run = Some(y),
+            (false, Some(start)) => {
+                bands.push((start, y - 1));
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run {
+        bands.push((start, BOT - 1));
+    }
+
+    let box_mid = f64::from(BOX_L + BOX_R) / 2.0;
+    let mut numerals = 0;
+    for (top, bot) in bands {
+        let (lo, hi) = (top..=bot)
+            .filter_map(row_extent)
+            .fold((u32::MAX, 0u32), |(a, b), (c, d)| (a.min(c), b.max(d)));
+        // A full-width band is one of the table's own horizontal rules.
+        if hi - lo > (BOX_R - BOX_L) / 2 {
+            continue;
+        }
+        numerals += 1;
+        let mid = f64::from(lo + hi) / 2.0;
+        assert!(
+            (mid - box_mid).abs() <= 3.0,
+            "every RowMean numeral is centred in its own cell (PowerPoint's              own export: 888.0/888.5, column midline 888.0; flush left is              843.0); rows {top}..{bot} span {lo}..{hi}, centre {mid}"
+        );
+    }
+    assert!(
+        numerals >= 7,
+        "rows 2..10 of the School One block each carry one numeral in this          column; found {numerals}"
+    );
+}
+
 /// `Test_Examples/pptx/poi_customGeo.pptx` slide48 -- the pixel half of
 /// `crate`-side `ln_spc_reduction_scales_the_first_baselines_own_ascent`.
 ///
