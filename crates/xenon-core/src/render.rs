@@ -10752,6 +10752,39 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
             "",
         ))
     }
+
+    /// The legacy "symbol font raw byte" convention, as it reaches a
+    /// metafile: a `LOGFONT` naming a symbol face with `CharSet =
+    /// SYMBOL_CHARSET`, whose text bytes index that face's own glyph
+    /// table. [`crate::fonts::known_symbol_font_metafile_marks`] holds
+    /// the table and its own account of what is in it and what is
+    /// deliberately not.
+    ///
+    /// **The host-font tier wins outright.** When
+    /// [`crate::fonts::host_face`] resolved a real file for this exact
+    /// `LOGFONT` — `XENON_HOST_FONTS=1` on a machine that has the named
+    /// symbol font — [`run_font_bytes`] above already handed the decoder
+    /// that face, and `rustybuzz`/`ttf-parser`'s own `(3,0)`
+    /// Windows-Symbol `cmap` retry at `0xF000 | (c & 0xFF)` resolves the
+    /// raw byte against it correctly with no substitution at all (the
+    /// same mechanism [`crate::fonts::known_symbol_font_bullet_glyph_substitute`]
+    /// documents, measured there against a real `wingding.ttf`). A real
+    /// face's own `cmap` is a better answer than any reproduction, so
+    /// this returns `None` and stays out of its way — asked with the
+    /// same `bold`/`italic` [`Self::face`] was, so the two cannot
+    /// disagree about which file is in hand.
+    fn symbol_marks(
+        &self,
+        family: &str,
+        charset: u8,
+        bold: bool,
+        italic: bool,
+    ) -> Option<xenon_raster::wmf::SymbolMarks> {
+        if crate::fonts::host_face(family, bold, italic).is_some() {
+            return None;
+        }
+        crate::fonts::known_symbol_font_metafile_marks(family, charset)
+    }
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in

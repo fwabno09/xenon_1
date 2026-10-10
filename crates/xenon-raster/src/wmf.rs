@@ -483,6 +483,120 @@ pub trait WmfFaces {
     /// [`decode_wmf`] applies no faux-bold stroke or faux-italic shear of
     /// its own on top.
     fn face(&self, family: &str, bold: bool, italic: bool) -> Option<&'static [u8]>;
+
+    /// The raw-byte → [`SymbolMark`] table to paint this `LOGFONT`'s own
+    /// `META_EXTTEXTOUT` bytes as geometry instead of as glyphs, or
+    /// `None` to paint them the ordinary way.
+    ///
+    /// `charset` is the `LOGFONT.CharSet` byte verbatim. GDI's
+    /// `SYMBOL_CHARSET` (2) is the authoring convention's own signal that
+    /// a record's bytes index the *named* face's internal glyph table
+    /// rather than any code page, so a resolver that keys on it is
+    /// reading the record's own declaration, not guessing from the face
+    /// name alone — but the decision, like [`Self::face`]'s, is the
+    /// caller's and is handed in here rather than made down in this
+    /// crate.
+    ///
+    /// **Defaults to `None`**, which is exactly today's behavior: the
+    /// byte is painted as the Latin-1 character it numerically equals, in
+    /// whatever face [`Self::face`] resolved. A resolver that bundles (or
+    /// finds, via its own host-font tier) the real symbol face should
+    /// keep returning `None` for it — that face's own `cmap` is a better
+    /// answer than any reproduction.
+    fn symbol_marks(
+        &self,
+        family: &str,
+        charset: u8,
+        bold: bool,
+        italic: bool,
+    ) -> Option<SymbolMarks> {
+        let _ = (family, charset, bold, italic);
+        None
+    }
+}
+
+/// One mark a symbol-encoded `META_EXTTEXTOUT` byte paints, as
+/// **geometry** rather than as a glyph fetched from a font — the
+/// metafile-text sibling of `crate::backend::SymbolBulletOutline`, which
+/// already establishes this answer for `a:buChar` bullet marks (see
+/// `xenon_core::fonts::known_symbol_font_bullet_outline`'s own doc
+/// comment for why substituting the nearest bundled *codepoint* is a
+/// dead end: no bundled text face contains these shapes at these sizes,
+/// so the ceiling is the search space, not the search).
+///
+/// **Coordinate frame**, identical to a TrueType glyph's own and to
+/// [`crate::backend::SymbolBulletOutline`]'s: `x` runs right from the
+/// record's own pen origin, `y` runs **up** from the text baseline, and
+/// both are in `1/`[`crate::backend::SYMBOL_BULLET_UNITS_PER_EM`] of an
+/// em. That is the same 2048 units/em a TrueType `head.unitsPerEm`
+/// conventionally uses, so a mark measured against a real symbol font's
+/// own outline transfers across without rescaling, and one mark serves
+/// every font size without a second set of numbers.
+///
+/// **Two primitives only, and deliberately so.** These are the two
+/// shapes the corpus's own symbol-encoded metafile text actually draws;
+/// a third shape belongs here only when a real fixture needs it, exactly
+/// as [`crate::backend::SymbolBulletOutline`]'s own "add it when a real
+/// mark needs it" limit says. A primitive is used rather than a polygon
+/// point list precisely because one of the two is a *circle*: the point
+/// list that type carries cannot express one without quantizing it, and
+/// a quantized circle would be a worse reproduction at every size than
+/// the exact one `tiny_skia::PathBuilder::push_oval` already draws.
+///
+/// **This type is a vehicle, not a mapping.** It carries one measured
+/// reproduction of one specific glyph and tells no caller what glyph any
+/// other symbol-font byte denotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolMark {
+    /// The filled rectangle `x0..x1` by `y0..y1`.
+    FilledRect {
+        /// Left edge, em units right of the pen origin.
+        x0: i32,
+        /// Bottom edge, em units above the baseline (negative is below).
+        y0: i32,
+        /// Right edge, em units right of the pen origin.
+        x1: i32,
+        /// Top edge, em units above the baseline.
+        y1: i32,
+    },
+    /// The filled ellipse inscribed in that same box.
+    FilledEllipse {
+        /// Left edge, em units right of the pen origin.
+        x0: i32,
+        /// Bottom edge, em units above the baseline (negative is below).
+        y0: i32,
+        /// Right edge, em units right of the pen origin.
+        x1: i32,
+        /// Top edge, em units above the baseline.
+        y1: i32,
+    },
+}
+
+impl SymbolMark {
+    /// This mark's own em-space box, whatever primitive fills it.
+    #[must_use]
+    fn box_em(self) -> (i32, i32, i32, i32) {
+        match self {
+            Self::FilledRect { x0, y0, x1, y1 } | Self::FilledEllipse { x0, y0, x1, y1 } => {
+                (x0, y0, x1, y1)
+            }
+        }
+    }
+}
+
+/// One symbol face's raw-byte → [`SymbolMark`] table, as
+/// [`WmfFaces::symbol_marks`] hands it in: `(byte, mark)` pairs, scanned
+/// linearly. Deliberately a plain slice rather than a map — a real table
+/// is a handful of *measured* entries (see [`SymbolMark`]), never the
+/// couple of hundred a whole symbol font's glyph table would hold.
+pub type SymbolMarks = &'static [(u8, SymbolMark)];
+
+/// `marks`'s entry for `byte`, or `None` when that byte has none and must
+/// be painted as an ordinary glyph.
+fn symbol_mark_for(marks: SymbolMarks, byte: u8) -> Option<SymbolMark> {
+    marks
+        .iter()
+        .find_map(|&(b, mark)| (b == byte).then_some(mark))
 }
 
 /// A [`WmfFaces`] that resolves nothing -- for callers with no font
@@ -543,6 +657,13 @@ struct FontState {
     /// The face bytes [`WmfFaces`] resolved for this `LOGFONT`, or `None`
     /// if the caller had none. `None` is refused at paint time.
     face: Option<&'static [u8]>,
+    /// The geometry table [`WmfFaces::symbol_marks`] resolved for this
+    /// `LOGFONT`'s own `Facename`/`CharSet` pair, or `None` (the default,
+    /// and every caller's answer for an ordinary text face) — resolved
+    /// here, at `META_CREATEFONTINDIRECT` time, because that is where the
+    /// face name and charset exist; the per-byte lookup happens at paint
+    /// time, where the bytes do.
+    symbol_marks: Option<SymbolMarks>,
 }
 
 /// Bounds-checked, panic-free forward-only byte cursor -- the same
@@ -1653,17 +1774,104 @@ fn paint_ext_text(
     // character's own `Dx` -- never by an advance read out of the
     // substituted face, which is exactly what would misplace every
     // character after the first.
+    //
+    // A byte the caller's own [`WmfFaces::symbol_marks`] table names is
+    // split off here and painted as geometry instead
+    // ([`paint_symbol_marks`]). The split is per BYTE, not per record:
+    // the table is a handful of measured glyphs, never a whole face, so a
+    // record that mixes a marked byte with unmarked ones must paint each
+    // the way that byte asks for. Both halves share this one pen walk, so
+    // a mark lands on exactly the origin the glyph it replaces would
+    // have.
     let mut glyphs = Vec::with_capacity(text.len());
+    let mut marks = Vec::new();
     let mut pen = 0f64;
     for (byte, advance) in text.iter().zip(dx.iter()) {
         let lx = f64::from(start_x) + pen * cos_a;
         let ly = baseline - pen * sin_a;
         let (ox, oy) = map_point_f64(dc, cw, ch, lx, ly);
-        glyphs.push((char::from(*byte), ox, oy));
+        match font.symbol_marks.and_then(|t| symbol_mark_for(t, *byte)) {
+            Some(mark) => marks.push((mark, ox, oy)),
+            None => glyphs.push((char::from(*byte), ox, oy)),
+        }
         pen += f64::from(*advance);
     }
     let angle = if rotated { angle_deg } else { 0.0 };
-    paint_glyph_run(pm, face, ppem, &glyphs, angle, &solid_paint(dc.text_color), clip.as_ref())
+    let paint = solid_paint(dc.text_color);
+    paint_glyph_run(pm, face, ppem, &glyphs, angle, &paint, clip.as_ref())?;
+    paint_symbol_marks(pm, ppem, &marks, angle, &paint, clip.as_ref())
+}
+
+/// Fills a run of [`SymbolMark`]s, each at its own canvas-space baseline
+/// origin -- the geometry half of [`paint_ext_text`], beside
+/// [`paint_glyph_run`]'s glyph half, sharing that function's own pen
+/// walk, paint and clip.
+///
+/// **The em box maps the same way a glyph outline does.** A mark's
+/// coordinates are `1/`[`crate::backend::SYMBOL_BULLET_UNITS_PER_EM`] of
+/// an em with `y` up from the baseline, exactly like the TrueType
+/// outlines `crate::glyph::glyph_path_at` places, so the two scale by the
+/// same `ppem` and land on the same baseline. `ppem` is the *vertical*
+/// factor (see [`paint_ext_text`]'s own note on why); the canvas is
+/// aspect-ratio preserving, so using it on both axes keeps a square mark
+/// square, which is what the shapes this paints actually are.
+///
+/// **Rotation** matches [`paint_glyph_run`]'s exactly: each mark rotates
+/// about its own origin by the negated escapement, so a rotated line's
+/// marks stay anchored to their own baseline points.
+///
+/// A mark whose box collapses to zero width or height at this `ppem` is
+/// skipped rather than declined: it has no ink to paint, and declining
+/// the whole file over a mark that would have been invisible would drop
+/// a page of real content for nothing.
+fn paint_symbol_marks(
+    pm: &mut Pixmap,
+    ppem: f32,
+    marks: &[(SymbolMark, f32, f32)],
+    angle_deg: f64,
+    paint: &Paint<'_>,
+    clip: Option<&Mask>,
+) -> Option<()> {
+    for &(mark, ox, oy) in marks {
+        let (x0, y0, x1, y1) = mark.box_em();
+        let scale = ppem / em_units_f32();
+        let left = (x0 as f32).mul_add(scale, ox);
+        let right = (x1 as f32).mul_add(scale, ox);
+        // The mark's `y` runs up from the baseline; the canvas's runs
+        // down, so the box's own top edge is its larger `y`.
+        let top = (-(y1 as f32)).mul_add(scale, oy);
+        let bottom = (-(y0 as f32)).mul_add(scale, oy);
+        let Some(rect) = Rect::from_ltrb(
+            left.min(right),
+            top.min(bottom),
+            left.max(right),
+            top.max(bottom),
+        ) else {
+            continue;
+        };
+        let mut pb = PathBuilder::new();
+        match mark {
+            SymbolMark::FilledRect { .. } => pb.push_rect(rect),
+            SymbolMark::FilledEllipse { .. } => pb.push_oval(rect),
+        }
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        let transform = if angle_deg != 0.0 {
+            Transform::from_rotate_at(-angle_deg as f32, ox, oy)
+        } else {
+            Transform::identity()
+        };
+        pm.fill_path(&path, paint, FillRule::Winding, transform, clip);
+    }
+    Some(())
+}
+
+/// [`crate::backend::SYMBOL_BULLET_UNITS_PER_EM`] as the `f32` divisor
+/// [`paint_symbol_marks`] scales by -- named rather than cast inline so
+/// the shared em frame is visible at the one place it is relied on.
+fn em_units_f32() -> f32 {
+    crate::backend::SYMBOL_BULLET_UNITS_PER_EM as f32
 }
 
 /// Fills a run of glyphs from `face` at `ppem`, each character at its own
@@ -2675,13 +2883,21 @@ fn decode_wmf_inner(
                 let italic = pc.u8()?;
                 let underline = pc.u8()?;
                 let strike_out = pc.u8()?;
-                // CharSet, OutPrecision, ClipPrecision, Quality and
-                // PitchAndFamily are read for their length only: the
-                // string this module paints is required to be ASCII, on
-                // which every Windows code page agrees, and the other
-                // four are font-mapper hints with no effect on the
-                // glyphs a *named* face resolves to.
-                let _charset = pc.take(5)?;
+                // CharSet is kept; OutPrecision, ClipPrecision, Quality
+                // and PitchAndFamily are read for their length only --
+                // they are font-mapper hints with no effect on the glyphs
+                // a *named* face resolves to.
+                //
+                // CharSet still decides nothing about how a byte is
+                // *decoded* here: the string this module paints is
+                // required to be ASCII, on which every Windows code page
+                // agrees, so no code-page table is needed or consulted.
+                // It is carried because `SYMBOL_CHARSET` is not a code
+                // page at all -- it is GDI's own declaration that the
+                // bytes index the named face's internal glyph table --
+                // and `WmfFaces::symbol_marks` is the caller's chance to
+                // say what that face draws for them.
+                let charset = *pc.take(5)?.first()?;
                 // Facename is variable-length, null-terminated, at most
                 // 32 bytes -- never assumed to be exactly 32, so a
                 // record that declares a shorter one still reads.
@@ -2698,6 +2914,12 @@ fn decode_wmf_inner(
                         orientation,
                         decorated: underline != 0 || strike_out != 0,
                         face: faces.face(family, weight >= FW_BOLD, italic),
+                        symbol_marks: faces.symbol_marks(
+                            family,
+                            charset,
+                            weight >= FW_BOLD,
+                            italic,
+                        ),
                     }),
                 );
             }
@@ -4980,6 +5202,264 @@ mod tests {
         assert_eq!(px(&img, x, img.height * 55 / 100)[3], 255, "ink just below Y");
         assert_eq!(px(&img, x, img.height * 68 / 100)[3], 255, "ink down to the descent");
         assert_eq!(px(&img, x, img.height * 72 / 100)[3], 0, "nothing below the cell");
+    }
+
+    /// A `LOGFONT` whose `CharSet` byte is set -- `pack_font_full` leaves
+    /// it at `0` (`ANSI_CHARSET`), so it cannot build the
+    /// `SYMBOL_CHARSET` records every real symbol-encoded metafile
+    /// writes.
+    fn pack_font_charset(face: &str, height: i16, charset: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        for n in [height, 0i16, 0, 0, 400i16] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        // Italic, Underline, StrikeOut, CharSet, then the four
+        // font-mapper hint bytes.
+        v.extend_from_slice(&[0, 0, 0, charset, 0, 0, 0, 0]);
+        assert_eq!(v.len(), LOGFONT_FACENAME_OFFSET);
+        v.extend_from_slice(face.as_bytes());
+        v.push(0);
+        if v.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+
+    /// This module's own test vocabulary for [`WmfFaces::symbol_marks`].
+    ///
+    /// Bytes `0x67` and `0x6E` carry the two em-square marks
+    /// `poi_45541_Footer`'s own `Webdings` records really draw -- the
+    /// filled square and the filled disc, both spanning `x = 0..2048`
+    /// and `y = -410..1638` of the em, the measurements
+    /// `xenon_core::fonts::known_symbol_font_metafile_marks` carries for
+    /// real.
+    ///
+    /// Byte `0x72` carries a **deliberately off-em** rectangle that no
+    /// glyph could produce: the upper-right quadrant's top half, sitting
+    /// entirely above the baseline. `font_test_data::AHEM`'s glyphs are
+    /// all the same solid full-em box, so a probe cannot tell a painted
+    /// `FilledRect` from a painted Ahem glyph when the two occupy the
+    /// same box -- this row is what makes the rectangle arm's own test
+    /// discriminating rather than merely descriptive.
+    const TEST_SYMBOL_MARKS: SymbolMarks = &[
+        (
+            0x67,
+            SymbolMark::FilledRect {
+                x0: 0,
+                y0: -410,
+                x1: 2048,
+                y1: 1638,
+            },
+        ),
+        (
+            0x6E,
+            SymbolMark::FilledEllipse {
+                x0: 0,
+                y0: -410,
+                x1: 2048,
+                y1: 1638,
+            },
+        ),
+        (
+            0x72,
+            SymbolMark::FilledRect {
+                x0: 1024,
+                y0: 410,
+                x1: 2048,
+                y1: 1229,
+            },
+        ),
+    ];
+
+    /// [`AhemFaces`] plus a symbol-mark table for `Webdings` on
+    /// `SYMBOL_CHARSET` only -- the same two-question shape
+    /// `xenon_core::render::WmfControlFaces` really implements.
+    struct MarkFaces;
+
+    impl WmfFaces for MarkFaces {
+        fn face(&self, _family: &str, _bold: bool, _italic: bool) -> Option<&'static [u8]> {
+            Some(font_test_data::AHEM)
+        }
+
+        fn symbol_marks(
+            &self,
+            family: &str,
+            charset: u8,
+            _bold: bool,
+            _italic: bool,
+        ) -> Option<SymbolMarks> {
+            (charset == 2 && family.eq_ignore_ascii_case("Webdings")).then_some(TEST_SYMBOL_MARKS)
+        }
+    }
+
+    /// One `TA_BASELINE` symbol-font character at logical `(50, 50)` on a
+    /// 100x100 window, em 40 -- so the mark's own em box is logical
+    /// `x = 50..90`, `y = 18.0..58.0`, and its centre is `(70, 38)`.
+    fn symbol_mark_wmf(face: &str, charset: u8, s: &str) -> Vec<u8> {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012E, &TA_BASELINE.to_le_bytes()),
+            record(0x02FB, &pack_font_charset(face, -40, charset)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0209, &0x0000_0000u32.to_le_bytes()),
+            record(0x0A32, &pack_exttextout(50, 50, s, 0, None, Some(40))),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    /// Probe `img` at a point given in the fixture's own 100x100 logical
+    /// window.
+    fn px_logical(img: &ImagePaint, lx: u32, ly: u32) -> [u8; 4] {
+        px(img, img.width * lx / 100, img.height * ly / 100)
+    }
+
+    #[test]
+    fn a_symbol_charset_byte_with_a_mark_paints_that_mark_not_its_latin1_letter() {
+        // `poi_45541_Footer` slide 8's own defect, reduced: `Webdings`
+        // on `SYMBOL_CHARSET`, byte 0x6E. The byte numerically equals
+        // 'n', but it indexes Webdings' own glyph table, where it is a
+        // disc filling the em square.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "n"), &MarkFaces)
+            .expect("a symbol-marked record still decodes");
+        // Centre of the em box: inside the disc.
+        assert_eq!(
+            px_logical(&img, 70, 38)[3],
+            255,
+            "the disc must ink its own centre"
+        );
+        // Top-left of the em box: inside the box, outside the disc. An
+        // Ahem 'n' -- a solid full-em box -- would ink here, and so
+        // would a FilledRect, so this is what proves the ellipse is an
+        // ellipse.
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            0,
+            "the disc must leave its own bounding box's corner blank"
+        );
+        // Just outside the em box: nothing, in any reading.
+        assert_eq!(px_logical(&img, 95, 38)[3], 0, "nothing past the em box");
+    }
+
+    #[test]
+    fn a_filled_rect_mark_inks_exactly_its_own_em_box() {
+        // Byte 0x72's table row is the off-em rectangle `x = 1024..2048`,
+        // `y = 410..1229` of the em -- at em 40 from a pen at (50, 50),
+        // logical `x = 70..90`, `y = 26..42`. An Ahem glyph would ink the
+        // whole `x = 50..90`, `y = 18..58` box instead, so every probe
+        // below tells the two apart.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "r"), &MarkFaces)
+            .expect("a symbol-marked record still decodes");
+        assert_eq!(px_logical(&img, 80, 34)[3], 255, "the rect's own centre");
+        assert_eq!(
+            px_logical(&img, 55, 34)[3],
+            0,
+            "nothing left of the rect's own left edge"
+        );
+        assert_eq!(
+            px_logical(&img, 80, 50)[3],
+            0,
+            "nothing between the rect's bottom edge and the baseline"
+        );
+        assert_eq!(
+            px_logical(&img, 80, 20)[3],
+            0,
+            "nothing above the rect's own top edge"
+        );
+    }
+
+    #[test]
+    fn the_legend_swatch_byte_inks_its_whole_em_box() {
+        // Byte 0x67, the real legend swatch: the full em box, filled --
+        // including the part below the baseline, which is where a mark
+        // measured as `y = -410..1638` differs from one measured as
+        // `0..2048`.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "g"), &MarkFaces)
+            .expect("a symbol-marked record still decodes");
+        assert_eq!(px_logical(&img, 70, 38)[3], 255, "centre inked");
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            255,
+            "a filled rect inks the corner the disc leaves blank"
+        );
+        assert_eq!(
+            px_logical(&img, 52, 56)[3],
+            255,
+            "and the part of the box that sits below the baseline"
+        );
+        assert_eq!(
+            px_logical(&img, 52, 62)[3],
+            0,
+            "but no further below it than the measured -0.2 em"
+        );
+    }
+
+    #[test]
+    fn a_symbol_font_byte_with_no_mark_still_paints_as_a_glyph() {
+        // The table is per-byte, not per-face: an unmapped byte in the
+        // same `Webdings` `LOGFONT` keeps the pre-existing behavior
+        // rather than vanishing. Ahem's 'A' is a solid full-em box, so
+        // the bounding box's corner inks -- which the disc's own test
+        // above proves is not what a mark does.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "A"), &MarkFaces)
+            .expect("an unmapped symbol byte still decodes");
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            255,
+            "an unmapped byte is still painted as its own glyph"
+        );
+    }
+
+    #[test]
+    fn a_symbol_named_face_on_a_text_charset_is_taken_at_its_word() {
+        // Same face name, `ANSI_CHARSET`: the `LOGFONT` is declaring its
+        // bytes to be ordinary characters, and the resolver is asked
+        // with the charset so it can say so. Nothing is overridden from
+        // the face name alone.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 0, "n"), &MarkFaces)
+            .expect("a text-charset record decodes as it always did");
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            255,
+            "an ANSI-charset byte stays a glyph, corner and all"
+        );
+    }
+
+    #[test]
+    fn a_run_mixing_marked_and_unmarked_bytes_paints_both() {
+        // Two characters, 40 logical units apart: a marked disc at
+        // x = 50..90 and an Ahem 'A' box at x = 90..130 (clipped by the
+        // window at 100). Each must be painted in its own way in one
+        // record.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "nA"), &MarkFaces)
+            .expect("a mixed record decodes");
+        assert_eq!(px_logical(&img, 70, 38)[3], 255, "the disc painted");
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            0,
+            "and it is still a disc, not the glyph's box"
+        );
+        assert_eq!(
+            px_logical(&img, 95, 20)[3],
+            255,
+            "the unmarked second character painted as a glyph"
+        );
+    }
+
+    #[test]
+    fn a_resolver_with_no_symbol_marks_is_unchanged() {
+        // `WmfFaces::symbol_marks` defaults to `None`, so every
+        // pre-existing implementor -- including `NoFaces` and this
+        // module's own `AhemFaces` -- keeps painting the Latin-1 letter.
+        let img = decode_wmf(&symbol_mark_wmf("Webdings", 2, "n"), &AhemFaces)
+            .expect("the default resolver decodes as it always did");
+        assert_eq!(
+            px_logical(&img, 52, 20)[3],
+            255,
+            "the default `symbol_marks` changes nothing"
+        );
     }
 
     #[test]

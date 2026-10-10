@@ -794,6 +794,129 @@ pub fn known_symbol_font_bullet_outline(
     }
 }
 
+/// GDI's `SYMBOL_CHARSET` — `LOGFONT.CharSet == 2`, the value that
+/// declares a record's text bytes to be indices into the *named* face's
+/// own internal glyph table rather than characters in any code page.
+const SYMBOL_CHARSET: u8 = 2;
+
+/// `Webdings` raw byte `0x6E`'s own mark: the solid disc that fills the
+/// whole em square.
+///
+/// **Where these numbers come from, measured twice.** PowerPoint's own
+/// 96-DPI export of `Test_Examples/pptx/poi_45541_Footer.pptx` slide 8
+/// (`PPTX_PNG's/poi_45541_Footer/slide8.png`) paints this mark 67 times
+/// in its feasibility matrix; the first one's ink occupies a `13 x 13` px
+/// box — aspect `1.000` — filling `0.834` of it, against `π/4 = 0.785`
+/// for a true disc inscribed in its own bounding box (an antialiased
+/// 13 px disc thresholded at half coverage reads slightly over π/4, which
+/// is what that 0.834 is). A real `webdings.ttf`'s `uniF06E` outline —
+/// read only to confirm that measurement, not to source it — is four
+/// quadratic arcs whose extremes are `x = 0..2048` and `y = -410..1638`
+/// on a 2048-unit em, i.e. a circle of radius `1024` centred on
+/// `(1024, 614)`: exactly the ellipse inscribed in the box below. Two
+/// independent measurements of the same shape agreeing is also the proof
+/// that PowerPoint paints this byte literally, with no remap in between.
+const WEBDINGS_FILLED_CIRCLE: xenon_raster::wmf::SymbolMark =
+    xenon_raster::wmf::SymbolMark::FilledEllipse {
+        x0: 0,
+        y0: -410,
+        x1: 2048,
+        y1: 1638,
+    };
+
+/// `Webdings` raw byte `0x67`'s own mark: the solid square that fills the
+/// whole em square.
+///
+/// **Measured the same two ways** as [`WEBDINGS_FILLED_CIRCLE`]. In
+/// PowerPoint's own export of `poi_45541_Footer.pptx` slide 8 this mark
+/// is the legend's "Non-Feasible Structures" swatch: `24 x 22` px of ink
+/// filling `1.0000` of its own bounding box (the 22 is the legend box's
+/// own rule cropping the bottom two rows, not the glyph). A real
+/// `webdings.ttf`'s `uniF067` is a single four-vertex contour,
+/// `(2048, -410) (0, -410) (0, 1638) (2048, 1638)` — the same box,
+/// exactly.
+const WEBDINGS_FILLED_SQUARE: xenon_raster::wmf::SymbolMark =
+    xenon_raster::wmf::SymbolMark::FilledRect {
+        x0: 0,
+        y0: -410,
+        x1: 2048,
+        y1: 1638,
+    };
+
+/// The two `Webdings` bytes this engine reproduces, in byte order.
+const WEBDINGS_METAFILE_MARKS: &[(u8, xenon_raster::wmf::SymbolMark)] = &[
+    (0x67, WEBDINGS_FILLED_SQUARE),
+    (0x6E, WEBDINGS_FILLED_CIRCLE),
+];
+
+/// Confirmed, root-caused, **deliberately per-glyph** geometry for the
+/// legacy Windows-GDI "symbol font raw byte" convention as it appears
+/// inside a *metafile* — a `META_CREATEFONTINDIRECT` naming a symbol face
+/// with `LOGFONT.CharSet == SYMBOL_CHARSET`, whose `META_EXTTEXTOUT`
+/// bytes then index that face's own glyph table.
+///
+/// This is the metafile sibling of
+/// [`known_symbol_font_bullet_outline`]'s `a:buChar` table, and it is
+/// **not** a Wingdings/Wingdings 2/Wingdings 3/Webdings/Symbol codepoint
+/// map; the limit that function's own doc comment states applies here
+/// verbatim and for the same reason.
+///
+/// **The confirmed bug this closes.** `Test_Examples/pptx/
+/// poi_45541_Footer.pptx` slide 8 — and its two byte-identical twins,
+/// `poi_45541_Header.pptx` slide 8 and `poi_45545_Comment.pptx` slide 8 —
+/// is one `p:graphicFrame` holding a `p:oleObj progId="PowerPoint.Slide.8"`.
+/// The engine never decodes that OLE payload (`crate::vml`'s own
+/// "recognize, don't decode" posture); what it paints is the legacy VML
+/// preview the slide's rels chain reaches, `ppt/media/image2.wmf`. That
+/// metafile creates 29 `LOGFONT`s, of which 13 name `Webdings` with
+/// `CharSet = 2`, and draws 68 single-byte `META_EXTTEXTOUT` records
+/// through them: 67 of byte `0x6E` (the matrix's feasibility dots) and
+/// one of byte `0x67` (the legend's grey swatch). This engine bundles no
+/// symbol face, so `xenon_core::render`'s own resolver substituted a
+/// bundled text family and `xenon_raster::wmf::paint_ext_text` painted
+/// each byte as the Latin-1 character it numerically equals — a literal
+/// letter `n` in every cell of the matrix and a letter `g` in the legend.
+///
+/// **A corpus census decided the scope, not taste.** Every `.wmf` and
+/// `.emf` part of every deck in `Test_Examples` (70 WMF parts, 10 EMF
+/// parts) was decoded and every text record attributed to the `LOGFONT`
+/// selected when it was drawn. Exactly two `(face, charset, byte)` triples
+/// in the whole corpus are symbol-encoded: `Webdings`/`2`/`0x6E` (201
+/// draws) and `Webdings`/`2`/`0x67` (3 draws) — the three twins' 68 marks
+/// each. No other face in any corpus metafile declares `SYMBOL_CHARSET`
+/// at all (the rest are `Arial`, `Times New Roman`, `Segoe UI`,
+/// `Microsoft YaHei UI`, `Calibri`, on charsets 0, 1 and 238). So this
+/// table is complete with respect to what this corpus can verify, and
+/// every further row would be an unverifiable guess.
+///
+/// **Deliberately left unmapped, and why.** Every other `Webdings` byte;
+/// every `Wingdings`, `Wingdings 2`, `Wingdings 3` and `Symbol` byte in a
+/// metafile; and the PUA-shifted (`U+F0NN`) spelling a UTF-16 EMF text
+/// record would use for the same convention. None is drawn anywhere in
+/// this corpus, so none can be measured against a real PowerPoint render,
+/// and a row no fixture exercises is exactly the speculative hardcoding
+/// `CLAUDE.md` rejects. Note also what being PUA tells you: the
+/// *encoding*, and nothing whatever about the *shape*.
+///
+/// `charset` is the record's own `LOGFONT.CharSet` byte. Only
+/// [`SYMBOL_CHARSET`] reaches the table: a `LOGFONT` that names
+/// `Webdings` on a text charset is declaring its bytes to be ordinary
+/// characters, and this engine takes it at its word rather than
+/// overriding it from the face name.
+#[must_use]
+pub fn known_symbol_font_metafile_marks(
+    typeface: &str,
+    charset: u8,
+) -> Option<xenon_raster::wmf::SymbolMarks> {
+    if charset != SYMBOL_CHARSET {
+        return None;
+    }
+    if typeface.trim_ascii().eq_ignore_ascii_case("Webdings") {
+        return Some(WEBDINGS_METAFILE_MARKS);
+    }
+    None
+}
+
 // ===================== Host font tier (LR-REQ-24) =======================
 
 /// Whether the **opt-in host-font tier** is active for this process
@@ -2104,6 +2227,87 @@ mod tests {
     fn known_symbol_font_bullet_outline_is_case_and_whitespace_insensitive_like_its_sibling() {
         assert!(known_symbol_font_bullet_outline("WINGDINGS", '\u{00D8}').is_some());
         assert!(known_symbol_font_bullet_outline("  wingdings  ", '\u{00D8}').is_some());
+    }
+
+    /// Looks `byte` up the same way `xenon_raster::wmf` does.
+    fn metafile_mark(typeface: &str, charset: u8, byte: u8) -> Option<xenon_raster::wmf::SymbolMark> {
+        known_symbol_font_metafile_marks(typeface, charset)
+            .and_then(|t| t.iter().find_map(|&(b, m)| (b == byte).then_some(m)))
+    }
+
+    #[test]
+    fn webdings_symbol_bytes_map_to_the_two_marks_measured_from_powerpoints_own_export() {
+        // The full em square, `y = -410..1638` on a 2048-unit em: an
+        // ellipse for 0x6E (the matrix's feasibility dot) and the same
+        // box filled for 0x67 (the legend's swatch).
+        assert_eq!(
+            metafile_mark("Webdings", 2, 0x6E),
+            Some(xenon_raster::wmf::SymbolMark::FilledEllipse {
+                x0: 0,
+                y0: -410,
+                x1: 2048,
+                y1: 1638,
+            })
+        );
+        assert_eq!(
+            metafile_mark("Webdings", 2, 0x67),
+            Some(xenon_raster::wmf::SymbolMark::FilledRect {
+                x0: 0,
+                y0: -410,
+                x1: 2048,
+                y1: 1638,
+            })
+        );
+    }
+
+    #[test]
+    fn the_metafile_mark_table_is_exactly_the_two_bytes_the_corpus_draws() {
+        // The scope the census fixed, pinned: two rows, and no third.
+        // Every other `Webdings` byte -- including the neighbours of the
+        // two that are mapped -- is deliberately absent, because no
+        // corpus metafile draws one and so none can be measured.
+        let table = known_symbol_font_metafile_marks("Webdings", 2).expect("the table exists");
+        assert_eq!(table.len(), 2, "exactly the two measured rows");
+        for byte in [0x20u8, 0x41, 0x66, 0x68, 0x6D, 0x6F, 0x7E] {
+            assert_eq!(
+                metafile_mark("Webdings", 2, byte),
+                None,
+                "byte {byte:#04X} is deliberately unmapped"
+            );
+        }
+    }
+
+    #[test]
+    fn a_metafile_logfont_on_a_text_charset_is_taken_at_its_word() {
+        // `SYMBOL_CHARSET` (2) is GDI's own declaration that the bytes
+        // index the named face's glyph table. A `LOGFONT` naming the same
+        // face on any other charset is declaring ordinary characters, and
+        // is not second-guessed from the face name.
+        for charset in [0u8, 1, 128, 238, 255] {
+            assert!(
+                known_symbol_font_metafile_marks("Webdings", charset).is_none(),
+                "charset {charset} is not SYMBOL_CHARSET"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metafile_mark_table_names_only_webdings() {
+        // The sibling symbol faces are deliberately absent for the same
+        // reason the unmapped bytes are: no corpus metafile draws one, so
+        // there is nothing to measure a row against.
+        for face in ["Wingdings", "Wingdings 2", "Wingdings 3", "Symbol", "Arial", ""] {
+            assert!(
+                known_symbol_font_metafile_marks(face, 2).is_none(),
+                "{face} has no measured table"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metafile_mark_table_is_case_and_whitespace_insensitive_like_its_siblings() {
+        assert!(known_symbol_font_metafile_marks("WEBDINGS", 2).is_some());
+        assert!(known_symbol_font_metafile_marks("  webdings  ", 2).is_some());
     }
 
     #[test]
