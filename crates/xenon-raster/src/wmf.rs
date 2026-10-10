@@ -5568,11 +5568,29 @@ mod tests {
             record(0x0000, &[]),
         ];
         let img = decode_wmf(&wrap(&recs, 1), &AhemFaces).expect("rotated text must decode");
-        // Ink must reach well above the start point. `> 100` rather than
-        // `== 255`: the rotated glyph edge lands mid-pixel, so even
-        // Ahem's solid box is anti-aliased there.
-        let up = px(&img, img.width * 48 / 100, img.height * 40 / 100);
-        assert!(up[3] > 100, "rotated run must climb the page: got {up:?}");
+        // Ink must reach well above the start point.
+        //
+        // **Asked as "how far up the column does ink reach", not as one
+        // pixel probe.** The record advances 10 logical units per
+        // character but Ahem's box is only 8 tall, so the rotated run is
+        // five 8-unit boxes with 2-unit gaps between them, and a single
+        // probe at a fixed percentage of the canvas can land in a gap --
+        // or exactly on a box edge -- for one canvas size and inside the
+        // ink for another. It did: at `40%` of the height this probe sat
+        // exactly on the topmost box's own bottom edge, which survived
+        // [`MAX_CANVAS_SIDE`] at 512 and 1024 and not at 960. The
+        // property the test is about is unchanged and is what is
+        // asserted now. `> 100` rather than `== 255`: the rotated glyph
+        // edge lands mid-pixel, so even Ahem's solid box is anti-aliased
+        // there.
+        let col = img.width * 47 / 100;
+        let topmost = (0..img.height).find(|&y| px(&img, col, y)[3] > 100);
+        assert!(
+            topmost.is_some_and(|y| y < img.height * 45 / 100),
+            "rotated run must climb the page: topmost ink in the pen's own \
+             column was {topmost:?} of {}",
+            img.height
+        );
         // ...and must NOT run to the right of it, which is where an
         // ignored escapement would have put it.
         let right = px(&img, img.width * 85 / 100, img.height * 79 / 100);
