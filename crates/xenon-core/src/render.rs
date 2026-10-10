@@ -3543,6 +3543,18 @@ struct TableCellLine {
     /// 21.1.2.2.7's hanging indent moves the MARK to `marL + indent`,
     /// not the text.
     start_offset_emu: i64,
+    /// How much further right this line starts to satisfy its own
+    /// paragraph's [`crate::table::RawTableParagraph::align`] — `0` for
+    /// `l` and for a paragraph that authors no `a:pPr@algn` at all, so
+    /// every cell that laid out before this field existed still lays out
+    /// byte-identically.
+    ///
+    /// Added to [`Self::start_offset_emu`] (not folded into it) so the
+    /// two stay separable: `start_offset_emu` is the paragraph's own
+    /// `a:pPr@marL`, which also fixes the box this shift is measured in,
+    /// and the row-height pass must never see an alignment move as an
+    /// indent.
+    align_shift_emu: i64,
     /// The bullet mark this line carries, on the **first** line of a
     /// bulleted paragraph only. `None` on every other line, and on
     /// every paragraph that authors no `a:buChar`.
@@ -3565,6 +3577,51 @@ struct TableCellLayout {
     /// row must be at least, for the content to fit the way PowerPoint
     /// fits it.
     height_emu: i64,
+}
+
+/// One table-cell line's own `a:pPr@algn` shift: how far right its start
+/// moves inside the box it was wrapped in.
+///
+/// `box_width_emu` is that box — the cell's own content width (span width
+/// minus `a:tcPr@marL`/`@marR`) less the paragraph's own `a:pPr@marL`,
+/// i.e. exactly the width the line was filled against, so alignment and
+/// wrapping can never disagree about where the line's right edge is. This
+/// is the table path's counterpart to [`apply_paragraph_alignment`]'s own
+/// `content_width_emu`, and shares its three rules:
+///
+/// * `visible_width_emu` excludes the line's trailing whitespace. A table
+///   cell always wraps (there is no `a:bodyPr@wrap="none"` reachable on
+///   this path — a cell's `a:bodyPr` is not read at all), which is the
+///   case that function's own measured `poi_alterman_security` /
+///   `poi_45541_Footer` evidence puts on the hanging side.
+/// * a line wider than its own box legitimately yields a negative shift
+///   rather than clamping at zero — centred overflow hangs off both
+///   edges, as PowerPoint lays it out.
+/// * `Justify`/`JustifyLow`/`Distribute`/`ThaiDistribute` shift nothing.
+///   The shape path additionally *widens* a non-final justified line's
+///   own spaces ([`justify_line`]); the table path deliberately does not
+///   reach for that here — a cell's lines are assembled per piece at the
+///   paint call site rather than as one `entries` slice, so there is no
+///   line-shaped thing to hand it, and leaving these four at `0` is
+///   exactly the left-aligned render every justified cell already had.
+fn table_line_align_shift(
+    align: Option<AlignKind>,
+    box_width_emu: i64,
+    visible_width_emu: i64,
+) -> i64 {
+    match align {
+        Some(AlignKind::Center) => round_emu(
+            i128::from(box_width_emu.saturating_sub(visible_width_emu)),
+            2,
+        ),
+        Some(AlignKind::Right) => box_width_emu.saturating_sub(visible_width_emu),
+        Some(AlignKind::Left)
+        | Some(AlignKind::Justify)
+        | Some(AlignKind::JustifyLow)
+        | Some(AlignKind::Distribute)
+        | Some(AlignKind::ThaiDistribute)
+        | None => 0,
+    }
 }
 
 /// Lay one table cell's text out against `content_width_emu`, wrapping
@@ -3637,6 +3694,9 @@ fn layout_table_cell(
             out.lines.push(TableCellLine {
                 pieces: Vec::new(),
                 start_offset_emu: mar_l,
+                // An empty line has no visible ink to align, so there is
+                // nothing for `a:pPr@algn` to move.
+                align_shift_emu: 0,
                 // An empty paragraph paints no bullet: PowerPoint marks
                 // text, and there is none.
                 bullet: None,
@@ -3759,9 +3819,24 @@ fn layout_table_cell(
             let sz = pieces
                 .first()
                 .map_or(DEFAULT_SZ_CENTIPT, |&(_, k, _)| faces[k].2);
+            // The width `a:pPr@algn` centres/right-aligns: this line's
+            // own ink, with the trailing space a wrap break ate (or an
+            // author simply typed) left to hang past the measure --
+            // `measure` over the trimmed range is the same decomposition
+            // by run bounds the paint call site re-shapes piece by piece,
+            // so the two agree glyph for glyph.
+            let trimmed_len = para_text
+                .get(line_start..line_end)
+                .map_or(0, |s| s.trim_end().len());
+            let visible_width_emu = measure(line_start..line_start + trimmed_len);
             out.lines.push(TableCellLine {
                 pieces,
                 start_offset_emu: mar_l,
+                align_shift_emu: table_line_align_shift(
+                    para.align,
+                    text_width_emu,
+                    visible_width_emu,
+                ),
                 bullet: if first_line_of_para {
                     bullet.clone()
                 } else {
@@ -4127,7 +4202,11 @@ fn table_cell_paint_additions(
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
-                                line_start_offset_emu: cell.margins.l.saturating_add(line.start_offset_emu),
+                                line_start_offset_emu: cell
+                                    .margins
+                                    .l
+                                    .saturating_add(line.start_offset_emu)
+                                    .saturating_add(line.align_shift_emu),
                                 line_top_offset_emu,
                                 baseline_from_line_index: None,
                                 glyphs,
@@ -4278,10 +4357,17 @@ fn table_cell_paint_additions(
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
+                                // The mark travels with the text it
+                                // marks: the same `a:pPr@algn` shift the
+                                // line's own runs take, so a centred
+                                // bulleted cell paragraph keeps its mark
+                                // against its first glyph instead of
+                                // stranding it at the cell's left margin.
                                 line_start_offset_emu: cell
                                     .margins
                                     .l
-                                    .saturating_add(bullet.mark_offset_emu),
+                                    .saturating_add(bullet.mark_offset_emu)
+                                    .saturating_add(line.align_shift_emu),
                                 line_top_offset_emu: bullet_top_offset_emu,
                                 baseline_from_line_index: Some(line_index),
                                 glyphs,
@@ -18491,6 +18577,7 @@ mod build_glyph_runs_wrapping_tests {
                 mar_l_emu: 0,
                 indent_emu: 0,
                 bullet: None,
+                align: None,
             }],
             margins,
             direct_borders: Default::default(),
@@ -18575,6 +18662,7 @@ mod build_glyph_runs_wrapping_tests {
                 mar_l_emu: 0,
                 indent_emu: 0,
                 bullet: None,
+                align: None,
             }],
             margins,
             direct_borders: Default::default(),
@@ -18611,6 +18699,174 @@ mod build_glyph_runs_wrapping_tests {
              narrow={narrow:?} wide={wide:?}"
         );
         assert_eq!(wide.lines.len(), 1);
+    }
+
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=
+    /// 5864.pptx` slide 23's own "RowMean" column -- the measurement that
+    /// opened this gap.
+    ///
+    /// Every one of that table's 261 cells authors `<a:pPr algn="ctr"
+    /// fontAlgn="b"/>`, and until [`crate::table::RawTableParagraph::
+    /// align`] existed the table path never read `a:pPr@algn` at all:
+    /// `grep -c algn crates/xenon-core/src/table.rs` returned 0. The
+    /// column is `a:gridCol w="1066799"` with `a:tcPr marL="9525"
+    /// marR="9525"`, so its content box is 1047749 EMU = 110px at this
+    /// deck's own 960x720 export, and PowerPoint's own export centres
+    /// each "1.0"/"1.1"/... on x=888.0/888.5 against that column's own
+    /// 888.0 midline. Ours painted every one of them at 843.0, flush
+    /// left -- a 45px error on 26 rows x 9 columns.
+    #[test]
+    fn table_cell_centres_a_ctr_aligned_paragraph_on_its_own_content_box_midline() {
+        const CONTENT_W: i64 = 1_066_799 - 2 * 9_525;
+        let mut cell = table_cell(
+            "1.0",
+            Some(1200),
+            crate::table::RawTableCellMargins {
+                l: 9_525,
+                r: 9_525,
+                t: 9_525,
+                b: 0,
+            },
+            None,
+        );
+        cell.paragraphs[0].align = Some(AlignKind::Center);
+        let laid = layout_table_cell(&cell, &plain_appearance, CONTENT_W);
+        assert_eq!(laid.lines.len(), 1, "{laid:?}");
+        let shift = laid.lines[0].align_shift_emu;
+
+        // The same cell with no `@algn` at all is the pre-fix render and
+        // must stay exactly where it was -- flush left, shift 0. Every
+        // table in the corpus that already matched depends on it.
+        let mut plain = cell.clone();
+        plain.paragraphs[0].align = None;
+        assert_eq!(
+            layout_table_cell(&plain, &plain_appearance, CONTENT_W).lines[0].align_shift_emu,
+            0
+        );
+        // ...and so must an explicitly left-aligned one.
+        let mut left = cell.clone();
+        left.paragraphs[0].align = Some(AlignKind::Left);
+        assert_eq!(
+            layout_table_cell(&left, &plain_appearance, CONTENT_W).lines[0].align_shift_emu,
+            0
+        );
+
+        // Right-aligning the same line ends it exactly at the content
+        // box's own right edge, so that shift IS the line's own slack --
+        // which makes the centred shift provably half of it, with no
+        // separately-recorded glyph width to go stale.
+        let mut right = cell.clone();
+        right.paragraphs[0].align = Some(AlignKind::Right);
+        let slack =
+            layout_table_cell(&right, &plain_appearance, CONTENT_W).lines[0].align_shift_emu;
+        assert!(
+            slack > 0,
+            "a 12pt \"1.0\" is far narrower than a 1047749 EMU column"
+        );
+        assert_eq!(
+            shift,
+            round_emu(i128::from(slack), 2),
+            "centre is half the slack"
+        );
+
+        // ...so the line's own midpoint lands on the content box's
+        // midline, which is the measured 45px (428625 EMU) rightward
+        // move PowerPoint's own export shows.
+        let visible = CONTENT_W - slack;
+        assert!(
+            (2 * shift + visible - CONTENT_W).abs() <= 1,
+            "shift={shift} visible={visible}"
+        );
+        let shift_px = shift / 9_525;
+        assert!(
+            (43..=47).contains(&shift_px),
+            "PowerPoint moves this cell's own text 45px right (843.0 -> \
+             888.0 measured); got {shift_px}px ({shift} EMU)"
+        );
+    }
+
+    /// A line's own trailing whitespace hangs past the centring measure,
+    /// the same split [`apply_paragraph_alignment`] documents (and
+    /// measures) for shape text -- a cell always wraps, which is the side
+    /// of that rule where the space is dropped.
+    #[test]
+    fn table_cell_centres_on_a_lines_visible_ink_not_its_trailing_space() {
+        const CONTENT_W: i64 = 1_800_000;
+        let mut spaced = table_cell(
+            "Care ",
+            Some(1800),
+            crate::table::RawTableCellMargins::default(),
+            None,
+        );
+        spaced.paragraphs[0].align = Some(AlignKind::Center);
+        let mut bare = spaced.clone();
+        bare.paragraphs[0].runs[0].text = "Care".to_string();
+
+        let a = layout_table_cell(&spaced, &plain_appearance, CONTENT_W);
+        let b = layout_table_cell(&bare, &plain_appearance, CONTENT_W);
+        assert_eq!(a.lines.len(), 1, "{a:?}");
+        assert_eq!(b.lines.len(), 1, "{b:?}");
+        assert_eq!(
+            a.lines[0].align_shift_emu, b.lines[0].align_shift_emu,
+            "a trailing space must not drag a centred cell line left by \
+             half a space width"
+        );
+    }
+
+    /// `just`/`justLow`/`dist`/`thaiDist` are read, recognized and
+    /// deliberately left unshifted -- the documented narrowing in
+    /// [`table_line_align_shift`]'s own doc comment, stated as a test so
+    /// the choice is visible rather than inferred from a fall-through
+    /// arm.
+    #[test]
+    fn table_cell_reads_the_justify_alignments_and_leaves_them_flush_left() {
+        for algn in [
+            AlignKind::Justify,
+            AlignKind::JustifyLow,
+            AlignKind::Distribute,
+            AlignKind::ThaiDistribute,
+        ] {
+            let mut cell = table_cell(
+                "Care",
+                Some(1800),
+                crate::table::RawTableCellMargins::default(),
+                None,
+            );
+            cell.paragraphs[0].align = Some(algn);
+            assert_eq!(
+                layout_table_cell(&cell, &plain_appearance, 1_800_000).lines[0].align_shift_emu,
+                0,
+                "{algn:?}"
+            );
+        }
+    }
+
+    /// An empty paragraph has no ink to align, whatever it authors.
+    #[test]
+    fn table_cell_empty_paragraph_is_not_moved_by_its_own_algn() {
+        let cell = crate::table::RawTableCell {
+            paragraphs: vec![crate::table::RawTableParagraph {
+                runs: Vec::new(),
+                line_spacing_pct1000: None,
+                end_para_sz_centipt: Some(1400),
+                mar_l_emu: 0,
+                indent_emu: 0,
+                bullet: None,
+                align: Some(AlignKind::Center),
+            }],
+            margins: crate::table::RawTableCellMargins::default(),
+            direct_borders: Default::default(),
+            vert: crate::table::CellTextDirection::Horz,
+            grid_span: 1,
+            row_span: 1,
+            h_merge: false,
+            v_merge: false,
+            direct_fill: None,
+            has_direct_border: false,
+        };
+        let laid = layout_table_cell(&cell, &plain_appearance, 1_000_000);
+        assert_eq!(laid.lines.len(), 1);
+        assert_eq!(laid.lines[0].align_shift_emu, 0);
     }
 
     #[test]

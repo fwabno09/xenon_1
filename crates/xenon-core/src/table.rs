@@ -40,10 +40,11 @@
 //!
 //! **Still explicitly not read here** (all deliberate, all documented at
 //! their own would-be call site rather than silently absent):
-//! - `a:tcPr` otherwise — no borders-per-side (`a:lnL/R/T/B`), no
-//!   vertical anchor (`@anchor`), no cell margins (`@marL/R/T/B` — a
-//!   plain fixed default is used at the paint call site instead, see
-//!   [`crate::render`]'s own table paint code).
+//! - `a:tcPr@vert`'s two rotated cases aside, nothing of `a:tcPr` beyond
+//!   the four margins ([`tc_pr_margins`]), the four edge lines
+//!   ([`tc_pr_direct_borders`]) and the direct fill ([`tc_pr_direct_fill`]) —
+//!   notably **no vertical anchor (`@anchor`)**, whose would-be call site
+//!   is [`crate::render`]'s own table paint code.
 //! - `gridSpan`/`rowSpan`/`hMerge`/`vMerge` — merged cells are read as
 //!   however many plain `a:tc` elements are actually present; no cell
 //!   spans multiple grid positions.
@@ -62,6 +63,7 @@
 //! [`element_text_in`]'s own naive inner-text search; PowerPoint never
 //! authors `a:t` as CDATA in practice).
 
+use xenon_model::tree::AlignKind;
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
@@ -227,6 +229,27 @@ pub struct RawTableParagraph {
     /// stand-in character — the numbering state it needs is per-list, not
     /// per-paragraph, and this reader sees one paragraph at a time.
     pub bullet: Option<TableBullet>,
+    /// `a:pPr@algn` (ECMA `ST_TextAlignType`), or [`None`] when the
+    /// paragraph authors no `a:pPr` at all, authors one without `@algn`,
+    /// or authors a value outside the type's own lexical space.
+    ///
+    /// **Direct attribute only, no chain.** A table cell's text has no
+    /// placeholder/master/`p:txStyles` tier to inherit from the way shape
+    /// text does ([`crate::text::resolve_slide_paragraph_aligns`] walks
+    /// that chain); ECMA's own fallback for a cell is the table style
+    /// part's `a:tcTxStyle`, which carries no alignment slot, so
+    /// "authored on this paragraph, or the engine's left default" is the
+    /// whole chain there is to read. [`None`] therefore means *left* at
+    /// every call site, and is byte-identical to how every cell laid out
+    /// before this was read.
+    ///
+    /// Read with [`extract_own_attr`] against the `a:pPr` element's own
+    /// opening tag, never by searching the paragraph's span: `a:tcPr`'s
+    /// own four edge lines each carry an unrelated `a:ln@algn`
+    /// (`ST_PenAlignment`, `ctr`/`in` — which side of the cell boundary
+    /// the stroke straddles), and this deck's own slide 23 authors 1,234
+    /// `algn="ctr"` strings of which only part are paragraph alignments.
+    pub align: Option<AlignKind>,
 }
 
 /// A table cell paragraph's own `a:buChar` mark and the `a:buFont` it is
@@ -796,6 +819,7 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
             mar_l_emu,
             indent_emu,
             bullet,
+            align: p_pr_align(p_text),
         });
         rest = &rest[p_end..];
     }
@@ -843,6 +867,37 @@ fn p_pr_indent_and_bullet(p_text: &str) -> (i64, i64, Option<TableBullet>) {
             })
     };
     (mar_l, indent, bullet)
+}
+
+/// `a:p/a:pPr@algn` — this paragraph's own directly-authored horizontal
+/// alignment, mapped onto [`AlignKind`]'s seven `ST_TextAlignType`
+/// values.
+///
+/// Read off the `a:pPr` element's **own opening tag**
+/// ([`extract_own_attr`]), deliberately not by searching the paragraph's
+/// span for the string: a cell's `a:tcPr/a:lnL`…`a:lnB` each carry their
+/// own, unrelated `a:ln@algn` (`ST_PenAlignment`), and so do their nested
+/// `a:prstDash` siblings in some producers' output. Scanning the span
+/// would read a pen alignment as a paragraph alignment on exactly the
+/// decks this is for.
+///
+/// [`None`] for a paragraph with no `a:pPr`, an `a:pPr` with no `@algn`,
+/// or an `@algn` whose value is outside the type (REL-REQ-5: degrade to
+/// "no opinion", which every caller reads as the engine's left default,
+/// never a fabricated centring).
+fn p_pr_align(p_text: &str) -> Option<AlignKind> {
+    let ppr_start = find_tag_start(p_text, "pPr")?;
+    let v = extract_own_attr(p_text, ppr_start, "algn")?;
+    Some(match v.as_str() {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
+    })
 }
 
 /// `a:p/a:pPr/a:lnSpc/a:spcPct@val` — the paragraph's own percentage
@@ -1191,6 +1246,64 @@ mod tests {
     }
 
     // ------------------------------------------------------ direct cell fill
+
+    #[test]
+    fn p_pr_align_reads_the_paragraphs_own_attribute() {
+        assert_eq!(
+            p_pr_align(r#"<a:p><a:pPr algn="ctr" fontAlgn="b"/><a:r><a:t>1</a:t></a:r></a:p>"#),
+            Some(AlignKind::Center)
+        );
+        for (v, want) in [
+            ("l", AlignKind::Left),
+            ("ctr", AlignKind::Center),
+            ("r", AlignKind::Right),
+            ("just", AlignKind::Justify),
+            ("justLow", AlignKind::JustifyLow),
+            ("dist", AlignKind::Distribute),
+            ("thaiDist", AlignKind::ThaiDistribute),
+        ] {
+            let p = format!(r#"<a:p><a:pPr algn="{v}"/></a:p>"#);
+            assert_eq!(p_pr_align(&p), Some(want), "{v}");
+        }
+    }
+
+    #[test]
+    fn p_pr_align_is_none_without_a_ppr_without_the_attribute_and_on_a_bad_value() {
+        assert_eq!(p_pr_align("<a:p><a:r><a:t>x</a:t></a:r></a:p>"), None);
+        assert_eq!(p_pr_align(r#"<a:p><a:pPr marL="100"/></a:p>"#), None);
+        assert_eq!(p_pr_align(r#"<a:p><a:pPr algn="sideways"/></a:p>"#), None);
+    }
+
+    /// The false positive this reader is written against: `a:ln@algn` is
+    /// `ST_PenAlignment` (which side of a boundary a stroke straddles), a
+    /// completely different attribute that happens to share the name and
+    /// the `ctr` token. Slide 23 of
+    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` carries
+    /// 1,234 `algn="ctr"` strings and only some of them are paragraph
+    /// alignments -- a search over the paragraph's own span would centre
+    /// a paragraph because a run underneath it has an outlined glyph.
+    #[test]
+    fn p_pr_align_does_not_read_a_pen_alignment_from_a_run_underneath_it() {
+        let p = r#"<a:p><a:pPr marL="0"/><a:r><a:rPr lang="en-US"><a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></a:rPr><a:t>1</a:t></a:r></a:p>"#;
+        assert_eq!(p_pr_align(p), None);
+    }
+
+    /// End to end through the real cell reader, on the shape of `a:tc`
+    /// that deck authors 261 times: the paragraph is centred, and the
+    /// cell's own `a:lnL ... algn="ctr"` border is not mistaken for it.
+    #[test]
+    fn parse_txbody_paragraphs_carries_the_cells_own_centred_alignment() {
+        let tc = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="ctr" fontAlgn="b"/><a:r><a:rPr lang="en-US" sz="1200"/><a:t>1</a:t></a:r></a:p></a:txBody><a:tcPr marL="6817" marR="6817" marT="6817" marB="0" anchor="b"><a:lnL w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:lnL></a:tcPr></a:tc>"#;
+        let paras = parse_txbody_paragraphs(tc);
+        assert_eq!(paras.len(), 1);
+        assert_eq!(paras[0].align, Some(AlignKind::Center));
+    }
+
+    #[test]
+    fn parse_txbody_paragraphs_leaves_an_unaligned_cell_with_no_opinion() {
+        let tc = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>x</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"#;
+        assert_eq!(parse_txbody_paragraphs(tc)[0].align, None);
+    }
 
     #[test]
     fn tc_pr_direct_fill_reads_a_solid_scheme_color_override() {
