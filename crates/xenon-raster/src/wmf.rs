@@ -247,19 +247,46 @@ use tiny_skia::{
 /// metafile -- table rules, label strokes, the symbol marks -- arrived
 /// upsampled 1.875x and soft.
 ///
-/// **1024 is the smallest power of two that covers that quad**, and the
-/// oversampling past it was measured rather than assumed: at 2048 the
-/// same three slides score blur `4.040` against 1024's `3.983`, slightly
-/// *worse* on the headline metric for four times the pixels, because the
-/// downsample back onto the quad costs more than the extra samples buy.
-/// **Measured over all 3 383 ground-truth points**: 10 changed, 4
-/// improved, aggregate blur `-7.13`, largest single move
-/// `poi_45541_Footer_s8` `6.382 -> 3.983`, largest regression `+0.050`
-/// (`lo_sd_activex_picture`, a 200x12 control preview that was never
-/// resolution-starved). A 1024x1024 canvas is 4 MiB, a quarter of what
+/// **The constant stays "small and fixed" -- it is still not read from
+/// any shape.** What changed is which fixed number: the old one was
+/// picked for a picture-sized shape, this one for the biggest shape
+/// there is.
+///
+/// **960 is that quad, exactly**, and that is the whole of why this
+/// number is what it is: `960 x 720` device px is the entire slide at
+/// this engine's default scale, so it is the *largest* quad any shape's
+/// metafile can be stretched onto at `k = 1`. At exactly that size a
+/// whole-slide frame maps one canvas pixel to one device pixel and is
+/// never resampled at all; anything smaller is upsampled into its own
+/// quad, and anything larger is thrown away again by the downsample.
+///
+/// **Both neighbours were measured, not assumed.** On the three
+/// whole-slide-frame twins, blur/SSIM come out `6.382`/`0.790` at 512,
+/// `3.983`/`0.830` at 1024, `4.040`/`0.831` at 2048 — already *worse* on
+/// the headline metric for four times the pixels — and `3.897`/`0.860`
+/// here at 960. **Measured over all 3 383 ground-truth points** against
+/// 1024: 10 changed, 8 improved or unchanged, aggregate blur `-0.266`,
+/// largest regression `+0.011` (`lo_sd_activex_picture`, a 200x12
+/// control preview that is oversampled either way). Against the original
+/// 512: 10 changed, 4 improved, aggregate blur `-7.40`, largest single
+/// move `poi_45541_Footer_s8` `6.382 -> 3.897`, largest regression
+/// `+0.061`.
+///
+/// **Still a fixed guess, and still wrong above `k = 1`.** The quad this
+/// is sized for grows with the render scale (`k = 1.5` makes a
+/// whole-slide frame `1440 x 1080`), and this constant does not, so a
+/// scaled-up render under-resolves its metafiles exactly the way 512 did
+/// at `k = 1`. Sizing the canvas from the shape's own already-resolved
+/// device quad is the fix that has no such ceiling; it needs that quad
+/// threaded into [`decode_wmf`], and into the *placement* decode beside
+/// it (see [`NoFaces`]'s own "two callers must pass the same resolver"
+/// note — a target size would acquire the same hazard), which is a
+/// larger change than this one and deliberately not attempted here.
+///
+/// A 960-square canvas is 3.5 MiB, under a quarter of what
 /// [`crate::emf::MAX_CANVAS_SIDE`]'s own 2048 already allocates for the
 /// sibling format.
-pub const MAX_CANVAS_SIDE: u32 = 1024;
+pub const MAX_CANVAS_SIDE: u32 = 960;
 
 /// Aldus Placeable Metafile header magic (`0x9AC6CDD7` little-endian) --
 /// the same constant [`crate::placeholder::sniff_metafile`] already
@@ -5244,8 +5271,10 @@ mod tests {
             w >= 960 && h >= 720,
             "a 4:3 canvas ({w}x{h}) must cover a full-slide frame's own 960x720"
         );
-        // Aspect preserved, so the stretch onto the quad is uniform.
+        // Aspect preserved, so the stretch onto the quad is uniform --
+        // and at this constant's own value that stretch is the identity.
         assert_eq!((w, h), (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE * 3 / 4));
+        assert_eq!((w, h), (960, 720), "one canvas pixel per device pixel");
     }
 
     /// A `LOGFONT` whose `CharSet` byte is set -- `pack_font_full` leaves
