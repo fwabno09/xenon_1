@@ -417,6 +417,80 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
     }
 }
 
+/// How much wider the authored font is than the face this engine
+/// substitutes for it, in Pct1000 (`100_000` = same width).
+///
+/// **Why this exists.** A substitute that is metric-identical needs
+/// nothing: Arial/Liberation Sans and Calibri/Carlito both measure
+/// `1.0000` over this corpus, and neither appears below. A substitute
+/// that is merely *nearest* does not have that property, and the
+/// difference is not cosmetic -- it is where lines break. A face 9%
+/// narrow fits roughly one extra word per long line, so every line after
+/// the first lands on different text, which is a whole-paragraph error
+/// rather than a per-glyph one. Scaling the advances puts the line
+/// breaks back where PowerPoint puts them.
+///
+/// **Where the numbers come from.** Each ratio is the authored font's
+/// own total advance over the substitute's, summed over **every
+/// character of slide text in this corpus** (190 447 characters, 154
+/// distinct) weighted by how often each actually occurs, measured at
+/// 64 px so per-glyph rounding is a small share of each advance. The
+/// real fonts were read only to derive these two numbers; nothing is
+/// copied, embedded or shipped, the same "measure once, record the
+/// constant with its provenance" pattern
+/// [`WINGDINGS3_RIGHT_TRIANGLE_CONTOURS`] already uses.
+///
+/// | authored | substitute | ratio |
+/// |------------------------------|-----------------------|----------|
+/// | `Lucida Sans Unicode` | Liberation Sans | `1.0905` |
+/// | `Lucida Sans Unicode` **bold** | Liberation Sans Bold | `1.0155` |
+/// | `Verdana` | Liberation Sans | `1.1409` |
+/// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
+///
+/// **The ratio depends on the WEIGHT, and badly.** Lucida Sans Unicode
+/// ships as a single face on Windows -- there is no bold file -- so
+/// PowerPoint synthesizes its bold, which barely widens the text. This
+/// engine, by contrast, selects a real Liberation Sans Bold, already
+/// nearly as wide as Lucida's regular. Correcting a bold Lucida run by
+/// the *regular* ratio therefore overshoots by about 7.4%, and that is
+/// not a rounding error: measured over the corpus it moved
+/// `GeomLec1_s13` 15.169 -> 21.410 on its own. Verdana runs the other
+/// way (it has a real bold, wider still than Liberation's), which is why
+/// the two families' bold ratios move in opposite directions and why a
+/// single per-family number cannot be right for both.
+///
+/// **What this does not do.** It corrects the *width* of a line, not the
+/// shape of a letter: the glyphs are still Liberation Sans, set at their
+/// own natural widths with the extra space distributed between them.
+/// That is the trade this engine is making deliberately -- a correct
+/// line break with slightly loose tracking, over a wrong line break.
+///
+/// **Not included, deliberately**: `Tahoma`, which this engine
+/// substitutes with Carlito rather than Liberation Sans (it has no arm
+/// in [`family_for_typeface`]), so a ratio measured against Liberation
+/// Sans would be the wrong correction for the face actually selected.
+/// Measuring it against Carlito, and deciding whether Tahoma should have
+/// an arm at all, is its own change with its own corpus A/B.
+#[must_use]
+pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
+    let t = typeface.trim_ascii();
+    if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
+        if bold {
+            101_550
+        } else {
+            109_050
+        }
+    } else if t.eq_ignore_ascii_case("Verdana") {
+        if bold {
+            118_790
+        } else {
+            114_090
+        }
+    } else {
+        100_000
+    }
+}
+
 /// Map an authored `a:latin`/`a:ea`/`a:cs` typeface name to the bundled
 /// [`FontFamily`] this engine actually substitutes it with
 /// (`docs/decisions/font-intake-003-croscore-substitutes.md`'s own
@@ -2300,6 +2374,75 @@ mod tests {
     /// Liberation Sans sets it 3384.9px (7.7% narrow) where Carlito sets
     /// it 3088.0px (15.8% narrow). The name reaches this corpus only
     /// through three decks' themes, so the arm is narrow in reach.
+    /// The measured ratios, pinned. These are not tuning knobs: each is
+    /// the authored font's own advance over the substitute's, summed over
+    /// every character of slide text in this corpus weighted by how often
+    /// it occurs.
+    #[test]
+    fn typeface_width_scale_matches_the_measured_ratios() {
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false), 109_050);
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 101_550);
+        assert_eq!(typeface_width_scale_pct1000("Verdana", false), 114_090);
+        assert_eq!(typeface_width_scale_pct1000("Verdana", true), 118_790);
+    }
+
+    /// **The weight is not a refinement, it is the difference between a
+    /// correction and a regression.** Lucida Sans Unicode ships as a
+    /// single face on Windows, so PowerPoint synthesizes its bold and
+    /// barely widens the text, while this engine selects a real
+    /// Liberation Sans Bold that is already nearly as wide as Lucida's
+    /// regular. Correcting a bold run by the regular ratio overshoots by
+    /// about 7.4%; measured, that one mistake moved `GeomLec1_s13`
+    /// 15.169 -> 21.410 blur on its own. Verdana moves the other way --
+    /// it has a real bold, wider still -- so the two families' bold
+    /// ratios must be free to differ in direction.
+    #[test]
+    fn typeface_width_scale_depends_on_the_weight_and_not_by_a_little() {
+        let lucida_regular = typeface_width_scale_pct1000("Lucida Sans Unicode", false);
+        let lucida_bold = typeface_width_scale_pct1000("Lucida Sans Unicode", true);
+        assert!(
+            lucida_bold < lucida_regular,
+            "Lucida has no real bold, so its bold needs LESS correction"
+        );
+        let verdana_regular = typeface_width_scale_pct1000("Verdana", false);
+        let verdana_bold = typeface_width_scale_pct1000("Verdana", true);
+        assert!(
+            verdana_bold > verdana_regular,
+            "Verdana has a real bold, wider still, so its bold needs MORE"
+        );
+    }
+
+    /// A metric-identical substitution needs no correction at all, and
+    /// must not get one: `Arial`/Liberation Sans and `Calibri`/Carlito
+    /// both measure exactly `1.0000` over this corpus. Anything unmapped
+    /// is left alone too, rather than guessed at.
+    #[test]
+    fn typeface_width_scale_is_neutral_for_everything_it_has_not_measured() {
+        for name in [
+            "Arial", "Helvetica", "Calibri", "Times New Roman", "Courier New",
+            "Cambria", "Tahoma", "Papyrus", "", "   ",
+        ] {
+            for bold in [false, true] {
+                assert_eq!(
+                    typeface_width_scale_pct1000(name, bold),
+                    100_000,
+                    "{name} (bold={bold}) must be left uncorrected"
+                );
+            }
+        }
+    }
+
+    /// Trimmed and ASCII-case-insensitive, like every other typeface
+    /// lookup in this module, so the three agree about what a name is.
+    #[test]
+    fn typeface_width_scale_trims_and_ignores_ascii_case() {
+        assert_eq!(
+            typeface_width_scale_pct1000("  lucida sans UNICODE  ", false),
+            109_050
+        );
+        assert_eq!(typeface_width_scale_pct1000("VERDANA", true), 118_790);
+    }
+
     #[test]
     fn family_for_typeface_maps_lucida_sans_unicode_to_the_nearest_bundled_face() {
         assert_eq!(

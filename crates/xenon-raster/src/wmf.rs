@@ -1955,7 +1955,7 @@ pub(crate) fn paint_glyph_run(
     let mut outlines = Vec::with_capacity(glyphs.len());
     for &(ch, ox, oy) in glyphs {
         let glyph = crate::glyph::glyph_id_for_char(face, ch)?;
-        let outline = crate::glyph::glyph_path_at(face, glyph, ppem, ox, oy, false)?;
+        let outline = crate::glyph::glyph_path_at(face, glyph, ppem, ox, oy, false, 1.0)?;
         outlines.push((crate::backend::glyph_sk_path(&outline), ox, oy));
     }
     for (path, ox, oy) in outlines {

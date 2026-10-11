@@ -183,6 +183,17 @@ pub enum TextDecoration {
 /// `render.rs` itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlyphRunPaint {
+    /// Horizontal stretch applied to each glyph OUTLINE, in Pct1000
+    /// (`100_000` = none, and the overwhelmingly common case).
+    ///
+    /// A substituted face that is merely NEAREST, not metric-identical,
+    /// sets text narrower or wider than the authored font would. Scaling
+    /// the advances alone would only space the same narrow letters
+    /// further apart; this widens the letters themselves, about each
+    /// glyph own origin, so the run occupies the authored width at
+    /// natural tracking. See `xenon_core::fonts::
+    /// typeface_width_scale_pct1000` for where the ratios come from.
+    pub width_scale_pct1000: i32,
     /// This run's own 0-based line position within its owning shape
     /// (`xenon_core::text::ResolvedTextRun::paragraph_index`, carried
     /// through unchanged — this crate has no paragraph concept of its

@@ -213,11 +213,16 @@ struct PathPen {
     origin_x: f32,
     origin_y: f32,
     skew_kx: f32,
+    /// Horizontal stretch of the glyph about its own origin (`1.0` =
+    /// none). Applied to the outline`s own `x` only, never to the faux-
+    /// italic shear term: the shear is a function of `y` and models a
+    /// slant, which a width correction must not also scale.
+    x_scale: f32,
 }
 
 impl PathPen {
     fn sheared_x(&self, x: f32, y: f32) -> f32 {
-        self.origin_x + x + self.skew_kx * y
+        self.origin_x + x * self.x_scale + self.skew_kx * y
     }
 }
 
@@ -289,6 +294,7 @@ pub fn glyph_path_at(
     origin_x: f32,
     origin_y: f32,
     italic: bool,
+    x_scale: f32,
 ) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
@@ -300,6 +306,7 @@ pub fn glyph_path_at(
         origin_x,
         origin_y,
         skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 },
+        x_scale: if x_scale > 0.0 { x_scale } else { 1.0 },
     };
     outline
         .draw(
@@ -406,9 +413,9 @@ mod tests {
 
     #[test]
     fn glyph_path_at_returns_none_for_unparseable_font_bytes() {
-        assert_eq!(glyph_path_at(&[], 0, 16.0, 0.0, 0.0, false), None);
+        assert_eq!(glyph_path_at(&[], 0, 16.0, 0.0, 0.0, false, 1.0), None);
         assert_eq!(
-            glyph_path_at(&font_test_data::AHEM[..8], 0, 16.0, 0.0, 0.0, false),
+            glyph_path_at(&font_test_data::AHEM[..8], 0, 16.0, 0.0, 0.0, false, 1.0),
             None
         );
     }
@@ -417,7 +424,7 @@ mod tests {
     fn glyph_path_at_returns_an_empty_path_for_an_out_of_range_glyph_id_not_an_error() {
         let (_, glyph_count) = font_summary(font_test_data::AHEM).expect("Ahem parses");
         let out_of_range = glyph_count.saturating_add(1000);
-        let path = glyph_path_at(font_test_data::AHEM, out_of_range, 16.0, 0.0, 0.0, false)
+        let path = glyph_path_at(font_test_data::AHEM, out_of_range, 16.0, 0.0, 0.0, false, 1.0)
             .expect("an out-of-range id is a legal empty answer, not None");
         assert!(
             path.commands.is_empty(),
@@ -427,7 +434,7 @@ mod tests {
 
     #[test]
     fn glyph_path_at_extracts_a_real_nonempty_contour_for_notdef() {
-        let path = glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false)
+        let path = glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false, 1.0)
             .expect("Ahem parses and glyph 0 has a real outline");
         assert!(
             !path.commands.is_empty(),
@@ -450,9 +457,9 @@ mod tests {
         let dx = 100.0_f32;
         let dy = 50.0_f32;
         let at_zero =
-            glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 16.0, 0.0, 0.0, false, 1.0).expect("Ahem parses");
         let at_offset =
-            glyph_path_at(font_test_data::AHEM, 0, 16.0, dx, dy, false).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 16.0, dx, dy, false, 1.0).expect("Ahem parses");
         assert_eq!(
             at_zero.commands.len(),
             at_offset.commands.len(),
@@ -521,9 +528,9 @@ mod tests {
         // what the docs say" posture this session's App K worked-example
         // arithmetic bug (found by a concurrent run) was a reminder of.
         let small =
-            glyph_path_at(font_test_data::AHEM, 0, 8.0, 0.0, 0.0, false).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 8.0, 0.0, 0.0, false, 1.0).expect("Ahem parses");
         let large =
-            glyph_path_at(font_test_data::AHEM, 0, 64.0, 0.0, 0.0, false).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 64.0, 0.0, 0.0, false, 1.0).expect("Ahem parses");
         let xs_small = all_x_coords(&small);
         let xs_large = all_x_coords(&large);
         let width_small = xs_small.iter().copied().fold(f32::MIN, f32::max)
@@ -576,9 +583,9 @@ mod tests {
     #[test]
     fn glyph_path_at_with_italic_shears_x_by_kx_times_height_above_baseline_and_never_touches_y() {
         let plain =
-            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, false).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, false, 1.0).expect("Ahem parses");
         let italic =
-            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, true).expect("Ahem parses");
+            glyph_path_at(font_test_data::AHEM, 0, 32.0, 0.0, 0.0, true, 1.0).expect("Ahem parses");
         assert_eq!(
             plain.commands.len(),
             italic.commands.len(),
