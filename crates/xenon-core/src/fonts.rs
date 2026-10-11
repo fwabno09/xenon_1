@@ -417,6 +417,39 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
     }
 }
 
+/// Whether the **authored** font has no real bold face, so a bold run in
+/// it is emboldened synthetically rather than set in a true bold design.
+///
+/// **Why this is about the authored font, not the substitute.** When a
+/// deck asks for bold in a family that ships only one weight, PowerPoint
+/// synthesizes the bold from that single face: the letters thicken
+/// slightly and barely widen. If this engine answers the same request by
+/// selecting a real bold file from its substitute family, it paints a
+/// genuinely bolder, heavier design than the one the export shows --
+/// right by the letter of `a:rPr@b`, wrong against the pixels. Matching
+/// PowerPoint means reproducing the *weight availability* of the font the
+/// deck named, not the weight availability of the face we happen to
+/// bundle.
+///
+/// `Lucida Sans Unicode` is the one family in this corpus that this is
+/// true of: Windows ships it as a single `l_10646.ttf` with no bold
+/// companion. Measured across all 3 383 ground-truth points, keeping the
+/// regular face for its bold runs is worth **-6.609 blur with 16 slides
+/// changed and not one regression** -- `GeomLec1_s12` 16.007 -> 14.699,
+/// `GeomLec1_s8` 11.326 -> 10.109, `GeomLec1_s4` 5.861 -> 5.106.
+///
+/// Deliberately a named single entry rather than a guess: `Verdana`,
+/// `Tahoma` and the Croscore families all ship real bolds, and claiming
+/// otherwise would make their bold runs too light. A family this engine
+/// has not measured is assumed to have a bold, which is the common case
+/// and the safe default.
+#[must_use]
+pub fn authored_face_has_no_bold(typeface: &str) -> bool {
+    typeface
+        .trim_ascii()
+        .eq_ignore_ascii_case("Lucida Sans Unicode")
+}
+
 /// How much wider the authored font is than the face this engine
 /// substitutes for it, in Pct1000 (`100_000` = same width).
 ///
@@ -441,23 +474,19 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
 /// [`WINGDINGS3_RIGHT_TRIANGLE_CONTOURS`] already uses.
 ///
 /// | authored | substitute | ratio |
-/// |------------------------------|-----------------------|----------|
+/// |------------------------|-----------------------|----------|
 /// | `Lucida Sans Unicode` | Liberation Sans | `1.0905` |
-/// | `Lucida Sans Unicode` **bold** | Liberation Sans Bold | `1.0155` |
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 ///
-/// **The ratio depends on the WEIGHT, and badly.** Lucida Sans Unicode
-/// ships as a single face on Windows -- there is no bold file -- so
-/// PowerPoint synthesizes its bold, which barely widens the text. This
-/// engine, by contrast, selects a real Liberation Sans Bold, already
-/// nearly as wide as Lucida's regular. Correcting a bold Lucida run by
-/// the *regular* ratio therefore overshoots by about 7.4%, and that is
-/// not a rounding error: measured over the corpus it moved
-/// `GeomLec1_s13` 15.169 -> 21.410 on its own. Verdana runs the other
-/// way (it has a real bold, wider still than Liberation's), which is why
-/// the two families' bold ratios move in opposite directions and why a
-/// single per-family number cannot be right for both.
+/// **The ratio depends on the WEIGHT whenever the two faces differ in
+/// it.** `Verdana` has a real bold, wider still than Liberation Sans
+/// Bold, so its bold runs need MORE correction than its regular ones --
+/// which is why this is keyed on weight and not on family alone.
+/// `Lucida Sans Unicode` needs only one number because
+/// [`authored_face_has_no_bold`] keeps its bold runs on the regular
+/// substitute face: both weights are therefore measured against
+/// Liberation Sans Regular, and one ratio serves both.
 ///
 /// **What this does not do.** It corrects the *width* of a line, not the
 /// shape of a letter: the glyphs are still Liberation Sans, set at their
@@ -475,11 +504,10 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
 pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
     let t = typeface.trim_ascii();
     if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
-        if bold {
-            101_550
-        } else {
-            109_050
-        }
+        // One number for both weights: `authored_face_has_no_bold` keeps
+        // this family's bold runs on the regular substitute, so both are
+        // measured against the same face.
+        109_050
     } else if t.eq_ignore_ascii_case("Verdana") {
         if bold {
             118_790
@@ -2381,7 +2409,9 @@ mod tests {
     #[test]
     fn typeface_width_scale_matches_the_measured_ratios() {
         assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false), 109_050);
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 101_550);
+        // Same ratio for its bold: its bold runs stay on the regular
+        // substitute face (`authored_face_has_no_bold`).
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 109_050);
         assert_eq!(typeface_width_scale_pct1000("Verdana", false), 114_090);
         assert_eq!(typeface_width_scale_pct1000("Verdana", true), 118_790);
     }
@@ -2397,19 +2427,36 @@ mod tests {
     /// it has a real bold, wider still -- so the two families' bold
     /// ratios must be free to differ in direction.
     #[test]
-    fn typeface_width_scale_depends_on_the_weight_and_not_by_a_little() {
-        let lucida_regular = typeface_width_scale_pct1000("Lucida Sans Unicode", false);
-        let lucida_bold = typeface_width_scale_pct1000("Lucida Sans Unicode", true);
-        assert!(
-            lucida_bold < lucida_regular,
-            "Lucida has no real bold, so its bold needs LESS correction"
-        );
+    fn typeface_width_scale_depends_on_the_weight_where_the_faces_differ() {
+        // Verdana has a real bold, wider still than Liberation Sans
+        // Bold, so its bold runs need MORE correction than its regular.
         let verdana_regular = typeface_width_scale_pct1000("Verdana", false);
         let verdana_bold = typeface_width_scale_pct1000("Verdana", true);
         assert!(
             verdana_bold > verdana_regular,
-            "Verdana has a real bold, wider still, so its bold needs MORE"
+            "a real bold that is wider still needs more correction"
         );
+    }
+
+    /// The two rules agree: a family with no real bold keeps the regular
+    /// substitute, so one ratio covers both of its weights. If that ever
+    /// stopped holding, its bold runs would be corrected against a face
+    /// they are not actually set in.
+    #[test]
+    fn a_family_with_no_real_bold_needs_only_one_ratio() {
+        for name in ["Lucida Sans Unicode", "lucida sans unicode"] {
+            assert!(authored_face_has_no_bold(name), "{name}");
+            assert_eq!(
+                typeface_width_scale_pct1000(name, true),
+                typeface_width_scale_pct1000(name, false),
+                "{name}: both weights are set in the same substitute face"
+            );
+        }
+        // Everything else is assumed to have a real bold, the common
+        // case and the safe default.
+        for name in ["Verdana", "Tahoma", "Arial", "Calibri", "Papyrus", ""] {
+            assert!(!authored_face_has_no_bold(name), "{name}");
+        }
     }
 
     /// A metric-identical substitution needs no correction at all, and

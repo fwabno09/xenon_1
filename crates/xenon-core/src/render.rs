@@ -10796,7 +10796,14 @@ fn run_font_bytes(
     // to the bundled-substitute branch -- `host_face` is matching the real
     // named face, which already has its own correct weight, so telling it
     // "bold" would ask for a bold cut of a face that is already black.
-    let substitute_bold = bold || typeface.is_some_and(crate::fonts::typeface_is_heavy);
+    // A bold run in a family that ships only one weight is emboldened
+    // synthetically by PowerPoint, not swapped for a true bold design,
+    // so selecting a real bold file here would paint a heavier face than
+    // the export shows -- see [`crate::fonts::authored_face_has_no_bold`]
+    // for the rule and the corpus measurement behind it.
+    let authored_has_no_bold = typeface.is_some_and(crate::fonts::authored_face_has_no_bold);
+    let substitute_bold = (bold && !authored_has_no_bold)
+        || typeface.is_some_and(crate::fonts::typeface_is_heavy);
     let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, substitute_bold, italic));
