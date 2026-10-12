@@ -127,8 +127,8 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, read_font_scheme, BgTileInfo, FillColorRef,
-    FillRef,
+    color_transform_ops_from_children, parse_hex_rgb, read_color_scheme, read_font_scheme,
+    BgTileInfo, ColorScheme, FillColorRef, FillRef,
 };
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
@@ -945,6 +945,29 @@ pub struct RawChart {
     /// [`parse_chart_space`], which sees only one part's tree, always
     /// leaves it `None`.
     pub theme_override_minor_latin: Option<String>,
+    /// The **colour scheme** of this chart part's own `themeOverride`
+    /// part, when it declares one -- the sibling of
+    /// [`Self::theme_override_minor_latin`], reached by the same
+    /// `ppt/charts/_rels/chartN.xml.rels` edge.
+    ///
+    /// **A theme override overrides the colours too, and that is what it
+    /// is usually FOR.** The font slot was read from these parts and the
+    /// colour scheme was not, so a chart that recoloured itself by
+    /// overriding the theme still drew its series out of the slide's
+    /// palette. `Test_Examples/pptx/lo_oox_chart-theme-override.pptx` is
+    /// the fixture, and is about nothing else: its
+    /// `ppt/theme/themeOverride1.xml` differs from the deck's
+    /// `theme1.xml` in exactly one slot, `accent1` `4472C4` -> `FF0000`,
+    /// and PowerPoint's own export draws the bars **red** where this
+    /// engine drew them theme blue.
+    ///
+    /// `None` when the chart declares no override, has an unresolvable
+    /// one, or its override carries no `a:clrScheme` -- the render side
+    /// then resolves against the slide's own scheme, the same graceful
+    /// degrade every other field here has. Set by [`load_chart`];
+    /// [`parse_chart_space`], which sees one part's tree and no rel
+    /// graph, always leaves it `None`.
+    pub theme_override_scheme: Option<ColorScheme>,
     /// `c:chartSpace/c:spPr/a:ln` -- the outline around the whole chart
     /// frame. `None` for the `<a:ln><a:noFill/></a:ln>` every other
     /// chart in this corpus authors.
@@ -1158,7 +1181,40 @@ pub fn load_chart(
     let mut chart = parse_chart_space(chart_tree)?;
     chart.theme_override_minor_latin =
         chart_theme_override_minor_latin(package, chart_part_name, xml_limits);
+    chart.theme_override_scheme =
+        chart_theme_override_color_scheme(package, chart_part_name, xml_limits);
     Some(chart)
+}
+
+/// This chart part's own `themeOverride` part's colour scheme --
+/// [`RawChart::theme_override_scheme`]'s own resolver, and
+/// [`chart_theme_override_minor_latin`]'s exact shape: the same
+/// `rel_graph().edges_from(...)` -> `navigable_target()` ->
+/// `package.part(...)` hop keyed by the **chart part's** rels, the same
+/// last-segment match on the relationship type so a transitional/strict
+/// namespace difference cannot make the edge invisible, and the same
+/// `None` for a dangling, external or self-looping edge, a missing part,
+/// unparseable XML, or an override with no `a:clrScheme`.
+///
+/// The two resolvers stay separate rather than sharing one walk: an
+/// override that carries a font scheme and no colour scheme (or the
+/// reverse) must still yield the half it does carry, and each field's
+/// `None` has to mean "this override said nothing about *this*", not
+/// "something about this override failed".
+fn chart_theme_override_color_scheme(
+    package: &Package,
+    chart_part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<ColorScheme> {
+    let target = package
+        .rel_graph()
+        .edges_from(chart_part_name)
+        .into_iter()
+        .find(|e| e.type_uri.rsplit('/').next() == Some("themeOverride"))
+        .and_then(|e| e.navigable_target())
+        .map(str::to_string)?;
+    let tree = package.part(&target)?.xml(xml_limits).ok()?;
+    read_color_scheme(tree)
 }
 
 /// This chart part's own `themeOverride` part's `+mn-lt` latin slot —
@@ -1374,6 +1430,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         // Only `load_chart` can see the chart part's own rel graph; a
         // lone tree never carries a theme override.
         theme_override_minor_latin: None,
+        theme_override_scheme: None,
         chart_space_border,
         gridline_color,
         value_axis_gridlines,

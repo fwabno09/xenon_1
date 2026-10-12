@@ -246,7 +246,7 @@ const SCHEME_SLOTS: [&str; 12] = [
 ];
 
 /// A theme's resolved color scheme.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ColorScheme {
     rgb: [Option<Rgb>; 12],
 }

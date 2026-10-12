@@ -338,6 +338,68 @@ fn real_chart_style_12_paints_the_accent2_monochrome_ramp() {
     }
 }
 
+/// **The same override governs the chart's COLOURS**, and that is what a
+/// theme override is usually written for.
+///
+/// `lo_oox_chart-theme-override.pptx` is about nothing else: its
+/// `ppt/theme/themeOverride1.xml` differs from the deck's own
+/// `theme1.xml` in exactly one slot -- `accent1`, `4472C4` -> `FF0000` --
+/// and PowerPoint's own export draws the bars **red**. Resolving the
+/// series fill against the slide's scheme drew them theme blue.
+///
+/// This pins the override's own slot, the slide theme's own slot, and
+/// the fact that they disagree -- a fixture whose two schemes happened to
+/// agree would pass whichever one the renderer read.
+/// REQ: CHT-REQ-9 (chart text style)
+#[test]
+fn a_charts_own_theme_override_supplies_its_colour_scheme() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_chart-theme-override.pptx") else {
+        return;
+    };
+    let limits = XmlLimits::default();
+    let package = Package::open(&bytes, &OpcLimits::default(), &limits).expect("opens");
+
+    let slide_theme = package
+        .part("ppt/theme/theme1.xml")
+        .expect("the deck's own theme")
+        .xml(&limits)
+        .expect("parses");
+    let slide_scheme = xenon_core::theme::read_color_scheme(slide_theme).expect("has a scheme");
+    let slide_accent1 = slide_scheme.slot("accent1").expect("accent1");
+
+    let mut checked = 0;
+    for part in slide_part_names(&package) {
+        let tree = package.part(&part).expect("slide part").xml(&limits).expect("parses");
+        let mut diags = Vec::new();
+        let Some(lifted) = xenon_model::lift::lift_part(tree, &part, &mut diags).expect("lifts")
+        else {
+            continue;
+        };
+        for (_id, rid) in xenon_core::shape_kind::slide_chart_frames(&lifted.tree) {
+            let Some(chart) = xenon_core::chart::load_chart(&package, &part, &rid, &limits) else {
+                continue;
+            };
+            let scheme = chart
+                .theme_override_scheme
+                .as_ref()
+                .expect("this deck's one chart relates to a themeOverride");
+            let accent1 = scheme.slot("accent1").expect("the override's own accent1");
+            assert_eq!(
+                (accent1.r, accent1.g, accent1.b),
+                (0xFF, 0x00, 0x00),
+                "themeOverride1.xml's own accent1 is FF0000"
+            );
+            assert_ne!(
+                (accent1.r, accent1.g, accent1.b),
+                (slide_accent1.r, slide_accent1.g, slide_accent1.b),
+                "the two schemes must disagree, or this fixture proves nothing"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1, "exactly one chart frame in this deck");
+}
+
 /// A chart part may carry its **own** theme, and the font slot the
 /// renderer must read is that one, not the slide's.
 ///

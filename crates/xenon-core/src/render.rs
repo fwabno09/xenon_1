@@ -9313,6 +9313,16 @@ fn chart_paint_additions(
     let mut widths = Vec::new();
 
     for (frame_id, chart) in charts {
+        // **A chart part that overrides the theme resolves every scheme
+        // colour in it against THAT theme**, not against the one its
+        // slide inherits -- series fills, gridlines, axis and label text
+        // alike. Shadowing the parameter here is deliberately the whole
+        // change: every resolver below this point already takes a
+        // `&ColorScheme`, so one substitution at the top of the chart's
+        // own loop body reaches all of them and leaves no path that
+        // could still read the slide's scheme by accident. See
+        // [`crate::chart::RawChart::theme_override_scheme`].
+        let scheme = chart.theme_override_scheme.as_ref().unwrap_or(scheme);
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
             continue;
         };
