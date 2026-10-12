@@ -1422,6 +1422,22 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
+    // A `vert="eaVert"` body lays out turned a quarter clockwise, which
+    // is both how its glyphs sit and why its lines stack right to left.
+    // Done here, after every text vector exists and before anything
+    // consumes one, so the whole pipeline below sees one consistent set
+    // of shape ids. See `turn_ea_vert_text_frames`.
+    turn_ea_vert_text_frames(
+        &lifted.tree,
+        &mut scene,
+        &mut text_runs,
+        &mut run_styles,
+        &mut paragraph_aligns,
+        &mut paragraph_spacing,
+        &mut paragraph_bullets,
+        &mut text_insets,
+    );
+
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
     // Both resolved off the same lifted tree, next to the shape-level
     // picture fills they are the run-level counterpart of: a paragraph's
@@ -2554,6 +2570,141 @@ struct SlideRenderInputs {
     /// unchanged — connector arrowhead decorations, one more per-shape
     /// paint parameter alongside `fills`/`strokes`/`widths`/`styles`.
     line_ends: Vec<(ObjectId, LineEndArrows)>,
+}
+
+/// Every `p:sp` in `nodes` whose own `a:bodyPr` authors
+/// `vert="eaVert"`, paired with nothing -- the id is all the caller
+/// needs.
+///
+/// Direct authoring only, no placeholder chain: `@vert` is a property of
+/// the body this shape itself carries, and every corpus occurrence
+/// authors it on the shape.
+fn collect_ea_vert_shapes(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                let authored = s
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.body_pr.as_ref())
+                    .and_then(|bp| bp.vert);
+                if authored == Some(xenon_model::tree::VertKind::EaVert) {
+                    out.push(s.id);
+                }
+            }
+            ShapeNode::Group(g) => collect_ea_vert_shapes(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// Give every `vert="eaVert"` shape a **turned text frame** and move its
+/// resolved text onto it.
+///
+/// East-Asian vertical text runs top to bottom with its lines stacking
+/// right to left, and a Latin glyph in it is turned a quarter clockwise.
+/// Rotating the ordinary upright layout by that same quarter produces all
+/// three at once: the top edge becomes the right edge, so the first line
+/// lands rightmost and each later one to its left, and every glyph turns
+/// with it. Verified against PowerPoint's own export of
+/// `Test_Examples/pptx/lo_oox_tdf151008_eaVertAnchor.pptx`, whose six
+/// boxes each hold the same `a b c d e / f g h i j / ...` grid: its
+/// glyphs read upright when the export is turned a quarter
+/// anticlockwise, and the `k l m` column sits right of the `p q r` one.
+///
+/// **A separate shape, not a property of this one.** A run's pen space is
+/// its shape's own box, so the turn has to live in a box -- exactly the
+/// posture `table_cell_paint_additions` already takes for a
+/// `vert`/`vert270` cell, which gives the cell's text its own id, its own
+/// swapped-and-re-centred extents and its own quarter turn while the
+/// cell's fill and border stay on the upright box. Here the fill, the
+/// stroke and the geometry stay on the authored shape and only the text
+/// moves, so a turned body cannot disturb the shape it sits in.
+///
+/// **Only a shape whose transform is its own box.** A shape inside a
+/// group whose child space is remapped has its ancestors' transforms
+/// folded into `transform`, and rebuilding from `local_off`/`local_ext`
+/// would silently drop them. The guard is exact rather than a guess:
+/// rebuild the shape's own transform from its own authored box and
+/// compare. Equal means nothing but this shape's box produced it, so the
+/// turned rebuild is equally exact; unequal means it is inside such a
+/// group and it is left upright, which is what it already did. No corpus
+/// point is in that case.
+fn turn_ea_vert_text_frames(
+    tree: &ShapeTree,
+    scene: &mut xenon_layout::scene::ResolvedScene,
+    text_runs: &mut [ResolvedTextRun],
+    run_styles: &mut [ResolvedRunStyle],
+    paragraph_aligns: &mut [ResolvedParagraphAlign],
+    paragraph_spacing: &mut [ResolvedParagraphSpacing],
+    paragraph_bullets: &mut [ResolvedParagraphBullet],
+    text_insets: &mut [(ObjectId, TextInsets)],
+) {
+    let mut ids = Vec::new();
+    collect_ea_vert_shapes(&tree.shapes, &mut ids);
+    for id in ids {
+        let Some(src) = scene.shapes.iter().find(|s| s.id == id) else {
+            continue;
+        };
+        let Ok(own_rot) = i32::try_from(src.rot_60kdeg) else {
+            continue;
+        };
+        let own = xenon_layout::affine::shape_local_transform(
+            src.local_off.0,
+            src.local_off.1,
+            src.local_ext.0,
+            src.local_ext.1,
+            own_rot,
+            src.flip_h,
+            src.flip_v,
+        );
+        if own != src.transform {
+            continue;
+        }
+        let (w, h) = src.local_ext;
+        // Swap the extents and re-centre, so the turned frame covers the
+        // same ground the upright one did.
+        let off_x = src.local_off.0 + (w - h) / 2;
+        let off_y = src.local_off.1 + (h - w) / 2;
+        let rot = i32::try_from(xenon_layout::affine::normalize_rot_60k(
+            own_rot.saturating_add(QUARTER_TURN_60KDEG),
+        ))
+        .unwrap_or(0);
+        let (flip_h, flip_v) = (src.flip_h, src.flip_v);
+        let text_id = id.child_key(":eavert");
+        scene.shapes.push(xenon_layout::scene::ResolvedShape {
+            id: text_id,
+            transform: xenon_layout::affine::shape_local_transform(
+                off_x, off_y, h, w, rot, flip_h, flip_v,
+            ),
+            local_off: (off_x, off_y),
+            local_ext: (h, w),
+            rot_60kdeg: i64::from(rot),
+            flip_h,
+            flip_v,
+        });
+        // Everything the text pipeline joins on `shape_id` moves with it,
+        // so wrapping, alignment, anchoring and painting all read the
+        // turned box without any of them knowing this happened.
+        for r in text_runs.iter_mut().filter(|r| r.shape_id == id) {
+            r.shape_id = text_id;
+        }
+        for r in run_styles.iter_mut().filter(|r| r.shape_id == id) {
+            r.shape_id = text_id;
+        }
+        for r in paragraph_aligns.iter_mut().filter(|r| r.shape_id == id) {
+            r.shape_id = text_id;
+        }
+        for r in paragraph_spacing.iter_mut().filter(|r| r.shape_id == id) {
+            r.shape_id = text_id;
+        }
+        for r in paragraph_bullets.iter_mut().filter(|r| r.shape_id == id) {
+            r.shape_id = text_id;
+        }
+        for e in text_insets.iter_mut().filter(|e| e.0 == id) {
+            e.0 = text_id;
+        }
+    }
 }
 
 fn resolve_slide_render_inputs(
@@ -15351,6 +15502,169 @@ mod build_glyph_runs_wrapping_tests {
             shadow: None,
             highlight: None,
         }
+    }
+
+    /// One lifted slide holding a single text box whose `a:bodyPr`
+    /// either authors `vert="eaVert"` or is silent about `@vert` --
+    /// lifted from real XML rather than built as model literals, the same
+    /// way this module's other tree-shaped tests get theirs.
+    fn ea_vert_slide(ea_vert: bool) -> ShapeTree {
+        let vert = if ea_vert { r#" vert="eaVert""# } else { "" };
+        let xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+                r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">"#,
+                r#"<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/>"#,
+                r#"<p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr>"#,
+                r#"<p:cNvPr id="2" name="Turned"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>"#,
+                r#"<p:spPr><a:xfrm><a:off x="1000000" y="2000000"/>"#,
+                r#"<a:ext cx="400000" cy="900000"/></a:xfrm></p:spPr>"#,
+                r#"<p:txBody><a:bodyPr{}/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/>"#,
+                r#"<a:t>a b c</a:t></a:r></a:p></p:txBody></p:sp>"#,
+                r#"</p:spTree></p:cSld></p:sld>"#,
+            ),
+            vert
+        );
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let raw = xenon_xml::rawtree::RawTree::parse(xml.as_bytes(), &limits).expect("parses");
+        let mut diags = Vec::new();
+        xenon_model::lift::lift_part(&raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree
+    }
+
+    /// The scene a lifted [`ea_vert_slide`] shape sits in, with `transform`
+    /// built from its own box (`remapped` makes it deliberately NOT that,
+    /// standing in for a group that remaps its child space).
+    fn ea_vert_scene(shape_id: ObjectId, remapped: bool) -> ResolvedScene {
+        let transform = if remapped {
+            // An ancestor group's own rotation, folded in: the shape
+            // still reports `rot_60kdeg: 0` of its own, but its transform
+            // is not the one its own box produces. A merely different
+            // off/ext would NOT do here -- `shape_local_transform` of an
+            // unrotated, unflipped box is the identity whatever the box
+            // is, so the position lives in `local_off` rather than in the
+            // matrix, and two such boxes compare equal.
+            xenon_layout::affine::shape_local_transform(
+                1_000_000, 2_000_000, 400_000, 900_000, 30 * 60_000, false, false,
+            )
+        } else {
+            xenon_layout::affine::shape_local_transform(
+                1_000_000, 2_000_000, 400_000, 900_000, 0, false, false,
+            )
+        };
+        ResolvedScene {
+            slide_w_emu: 9_144_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![ResolvedShape {
+                id: shape_id,
+                transform,
+                local_off: (1_000_000, 2_000_000),
+                local_ext: (400_000, 900_000),
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+            }],
+            notes: vec![],
+            child_space_scales: vec![],
+        }
+    }
+
+    fn first_shape_id(tree: &ShapeTree) -> ObjectId {
+        match &tree.shapes[0] {
+            ShapeNode::Shape(s) => s.id,
+            other => panic!("expected a shape, got {other:?}"),
+        }
+    }
+
+    /// **An `eaVert` body gets its own turned frame and its text moves
+    /// onto it**, with the extents swapped and re-centred so the turned
+    /// box covers the ground the upright one did.
+    ///
+    /// The quarter turn produces all three of East-Asian vertical text's
+    /// visible properties at once -- glyphs turned clockwise, text
+    /// running top to bottom, lines stacking right to left -- because
+    /// rotating the upright layout sends its top edge to the right edge.
+    /// Measured on `Test_Examples/pptx/lo_oox_tdf151008_eaVertAnchor.pptx`
+    /// (whose six boxes each hold the same `a b c d e / f g h i j / ...`
+    /// grid): 4.156 -> 2.612 blur against PowerPoint's own export, and it
+    /// is the only slide in the corpus the change touches.
+    #[test]
+    fn ea_vert_gives_the_body_a_turned_frame_and_moves_its_text_there() {
+        let tree = ea_vert_slide(true);
+        let shape_id = first_shape_id(&tree);
+        let mut scene = ea_vert_scene(shape_id, false);
+        let mut runs = vec![line_break_run(shape_id, 0, 0, 1800)];
+        let mut insets = vec![(shape_id, TextInsets::default())];
+        turn_ea_vert_text_frames(
+            &tree,
+            &mut scene,
+            &mut runs,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut insets,
+        );
+
+        assert_eq!(scene.shapes.len(), 2, "the upright shape is kept");
+        let turned = scene
+            .shapes
+            .iter()
+            .find(|s| s.id != shape_id)
+            .expect("a turned frame was pushed");
+        assert_eq!(turned.local_ext, (900_000, 400_000), "the extents swap");
+        assert_eq!(
+            turned.local_off,
+            (
+                1_000_000 + (400_000 - 900_000) / 2,
+                2_000_000 + (900_000 - 400_000) / 2
+            ),
+            "and re-centre, so the turned box covers the same ground"
+        );
+        assert_eq!(turned.rot_60kdeg, i64::from(QUARTER_TURN_60KDEG));
+        assert_eq!(runs[0].shape_id, turned.id, "the text moved onto it");
+        assert_eq!(
+            insets[0].0, turned.id,
+            "and so did everything else joined on the id"
+        );
+    }
+
+    /// A body silent about `@vert` is untouched -- no extra frame, no id
+    /// rewrite. That is the overwhelmingly common case and must stay
+    /// byte-identical.
+    #[test]
+    fn a_body_without_ea_vert_is_left_entirely_alone() {
+        let tree = ea_vert_slide(false);
+        let shape_id = first_shape_id(&tree);
+        let mut scene = ea_vert_scene(shape_id, false);
+        let mut runs = vec![line_break_run(shape_id, 0, 0, 1800)];
+        turn_ea_vert_text_frames(
+            &tree, &mut scene, &mut runs, &mut [], &mut [], &mut [], &mut [], &mut [],
+        );
+        assert_eq!(scene.shapes.len(), 1);
+        assert_eq!(runs[0].shape_id, shape_id);
+    }
+
+    /// A shape whose `transform` is not the one its own authored box
+    /// produces is inside a group that remaps its child space, and
+    /// rebuilding from `local_off`/`local_ext` would drop the ancestors'
+    /// transforms. It is left upright rather than turned wrong -- the
+    /// guard is exact, not a guess: rebuild from the shape's own box and
+    /// compare.
+    #[test]
+    fn ea_vert_inside_a_remapped_group_is_left_upright() {
+        let tree = ea_vert_slide(true);
+        let shape_id = first_shape_id(&tree);
+        let mut scene = ea_vert_scene(shape_id, true);
+        let mut runs = vec![line_break_run(shape_id, 0, 0, 1800)];
+        turn_ea_vert_text_frames(
+            &tree, &mut scene, &mut runs, &mut [], &mut [], &mut [], &mut [], &mut [],
+        );
+        assert_eq!(scene.shapes.len(), 1, "no turned frame for a remapped child");
+        assert_eq!(runs[0].shape_id, shape_id, "and its text stays put");
     }
 
     /// One shape at `(0, 0)` with `width_emu` width and an arbitrary
