@@ -803,6 +803,30 @@ fn resolve_shape_run_styles(
                         .and_then(|p| p.latin.as_ref())
                         .map(|f| f.typeface.as_str())
                         .filter(|t| !t.is_empty());
+                    // Tier 2: the placeholder chain's own `a:defRPr/
+                    // a:latin` (the layout's `a:lstStyle`, then the
+                    // master's `p:txStyles`), below the run's own
+                    // `a:latin` and above the theme slot -- the same
+                    // position, and the same chain, the `@b`/`@i` half
+                    // of that very `a:defRPr` already resolves through.
+                    // See [`placeholder_chain_typeface`].
+                    // A chain tier names a theme SLOT as freely as a run
+                    // does -- `+mj-lt` is by far the commonest value in
+                    // this corpus's masters -- so it is dereferenced by
+                    // the same rule before it can reach
+                    // `family_for_typeface` as a literal.
+                    let chain_typeface = placeholder_chain_typeface(shape, level, chain).and_then(
+                        |t| match classify_typeface(&t) {
+                            TypefaceRef::ThemeMajor => {
+                                font_scheme.major_latin.as_deref().map(str::to_string)
+                            }
+                            TypefaceRef::ThemeMinor => {
+                                font_scheme.minor_latin.as_deref().map(str::to_string)
+                            }
+                            TypefaceRef::UnknownReference => None,
+                            TypefaceRef::Name => Some(t),
+                        },
+                    );
                     let typeface = match authored.map(classify_typeface) {
                         Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
                         Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
@@ -810,8 +834,9 @@ fn resolve_shape_run_styles(
                         Some(TypefaceRef::Name) => authored,
                         None => None,
                     }
-                    .or(inherited_typeface)
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| chain_typeface.clone())
+                    .or_else(|| inherited_typeface.map(str::to_string));
                     let family = typeface
                         .as_deref()
                         .map_or(FontFamily::Carlito, family_for_typeface);
@@ -2812,6 +2837,95 @@ fn lst_style_lvl_def_rpr_sz(body_bag: &UnknownBag, level: u8) -> Option<i32> {
 /// degrades to "nothing authored at this tier", which is exactly the
 /// absent-vs-unparseable confusion this engine refuses to make — hence a
 /// separate reader rather than a parameter on that one.
+/// One `a:lvlNpPr/a:defRPr/a:latin@typeface` out of a shape's own
+/// `a:lstStyle` -- [`lst_style_lvl_def_rpr_attr`]'s child-element
+/// sibling. The search is bounded to the `a:defRPr`'s own span so a
+/// `a:latin` belonging to some other child of the same level (an
+/// `a:buFont`, say) cannot be mistaken for it.
+fn lst_style_lvl_def_rpr_latin(body_bag: &UnknownBag, level: u8) -> Option<String> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr = &lvl_text[def_rpr_start..def_rpr_end];
+    let latin_start = find_tag_start(def_rpr, "latin")?;
+    extract_own_attr(def_rpr, latin_start, "typeface").filter(|t| !t.is_empty())
+}
+
+/// [`tree_lvl_def_rpr_attr`]'s child-element sibling: the `a:latin`
+/// typeface a parsed tree's own `a:defRPr` names.
+fn tree_lvl_def_rpr_latin(tree: &RawTree, lvl_node: usize) -> Option<String> {
+    let def_rpr = find_first_by_local_name(tree, lvl_node, b"defRPr")?;
+    let latin = find_first_by_local_name(tree, def_rpr, b"latin")?;
+    let RawKind::Element { attrs, .. } = &tree.node(latin).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"typeface")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// The typeface a master's own `p:txStyles` declares for this
+/// placeholder kind and outline level.
+fn master_tx_style_def_rpr_latin(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<String> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    tree_lvl_def_rpr_latin(master_tree, lvl_node)
+}
+
+/// The typeface this shape inherits from its placeholder chain --
+/// [`placeholder_chain_bool`]'s exact shape, for the font instead of a
+/// boolean, and gated the same way.
+///
+/// **Why this tier was missing and what it cost.** The run-style
+/// resolver's font chain was "the run's own `a:latin`, else the theme
+/// slot": a master that names a font in its own `p:txStyles` was simply
+/// not consulted, and the run fell through to the theme. On
+/// `Test_Examples/pptx/lo_sd_slide-sections.pptx` the master's
+/// `p:titleStyle` authors `<a:latin typeface="Helvetica"/>` with
+/// `b="1"`, and PowerPoint sets those titles in Arial Bold (Helvetica's
+/// own Windows substitute) -- 1001 px of ink across slide3's title,
+/// matching Liberation Sans Bold's own 1008.9 px advance at 36pt. This
+/// engine fell through to the theme's `Calibri Light`, reached the
+/// generic Carlito default, and set the same title in 873 px. The
+/// `b="1"` half of that `a:defRPr` was already being read
+/// ([`placeholder_chain_bool`]); only the font was not.
+fn placeholder_chain_typeface(
+    shape: &Shape,
+    level: u8,
+    chain: &RunStyleChain<'_>,
+) -> Option<String> {
+    shape
+        .ph
+        .as_ref()
+        .and_then(|ph| {
+            xenon_layout::placeholder::resolve_placeholder_property(
+                ph,
+                chain.layout_tree,
+                chain.master_shape_tree,
+                |candidate| {
+                    lst_style_lvl_def_rpr_latin(&candidate.body.as_ref()?.unknown, level)
+                },
+            )
+            .map(|(value, _level)| value)
+        })
+        .or_else(|| {
+            shape
+                .ph
+                .as_ref()
+                .zip(chain.master_tree)
+                .and_then(|(ph, mt)| {
+                    master_tx_style_def_rpr_latin(mt, ph.ph_type.as_deref(), level)
+                })
+        })
+}
+
 fn lst_style_lvl_def_rpr_attr(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<String> {
     let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
     let lvl_text = &text[start..end];
@@ -6054,6 +6168,113 @@ mod tests {
             "a layout whose a:defRPr carries no @b must not stop the \
              walk -- the master p:txStyles' own b=\"1\" still applies: \
              {styles:?}"
+        );
+    }
+
+    /// **The font half of the same `a:defRPr` the `@b` test above
+    /// walks to.** A master that names a typeface in its own
+    /// `p:txStyles` must reach a slide run that authors no `a:latin`.
+    /// `Test_Examples/pptx/lo_sd_slide-sections.pptx` is the fixture:
+    /// its `p:titleStyle` authors `<a:latin typeface="Helvetica"/>` and
+    /// PowerPoint sets those titles in Arial Bold, 1001px of ink on
+    /// slide3 against the 873px this engine drew while the run fell
+    /// through to the theme's own `Calibri Light`.
+    #[test]
+    fn a_masters_tx_styles_typeface_reaches_a_slide_run() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2400"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Master title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="1"><a:latin typeface="Helvetica"/></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Chained</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let scheme = FontScheme {
+            major_latin: Some("Calibri Light".to_string()),
+            minor_latin: Some("Calibri".to_string()),
+        };
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master_raw),
+            None,
+            &scheme,
+        );
+        assert_eq!(styles.len(), 1, "one run: {styles:?}");
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Helvetica"),
+            "the master's own p:txStyles font must win over the theme \
+             slot the run would otherwise inherit: {styles:?}"
+        );
+    }
+
+    /// **A chain tier names a theme SLOT as freely as a run does**, and
+    /// `+mj-lt` is by far the commonest value in this corpus's masters
+    /// (185 `p:titleStyle` and 518 `p:bodyStyle` occurrences). Passing
+    /// that token through as if it were a family name is not a small
+    /// error: it matches nothing, lands on the generic fallback, and
+    /// measured over all 3 383 ground-truth points it regressed 107
+    /// slides for +443 blur before the dereference went in.
+    #[test]
+    fn a_theme_token_in_the_tx_styles_tier_is_dereferenced_not_passed_through() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2400"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Master title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="1"><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Chained</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let scheme = FontScheme {
+            major_latin: Some("Georgia".to_string()),
+            minor_latin: Some("Calibri".to_string()),
+        };
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master_raw),
+            None,
+            &scheme,
+        );
+        assert_eq!(styles.len(), 1, "one run: {styles:?}");
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Georgia"),
+            "+mj-lt names the theme's major slot, not a font called \
+             \"+mj-lt\": {styles:?}"
         );
     }
 
