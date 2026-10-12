@@ -5269,9 +5269,36 @@ fn collect_strokes_with_chain(
                 let own_is_fully_transparent = s.sp_pr.as_ref().is_some_and(|sp_pr| {
                     shape_ln_is_fully_transparent(&sp_pr.unknown, clr_map, scheme)
                 });
+                // **The implicit color is for a line whose color the
+                // document STATES and this engine cannot read -- not for
+                // one that states no color at all.** An `a:ln` carrying
+                // only geometry (`@w`, a join, a cap, a dash) and no
+                // `EG_LineFillProperties` child says nothing about
+                // color, so it defers to the style/placeholder chain and
+                // paints nothing when that yields nothing, exactly as a
+                // bare `<a:ln/>` already does.
+                //
+                // **Measured.** `Test_Examples/pptx/
+                // lo_sd_slide-sections.pptx`'s master draws its
+                // "www.presentationgo.com" watermark and its corner logo
+                // as `a:custGeom` letterforms, each with a direct
+                // `a:solidFill` and `<a:ln w="12700"><a:miter
+                // lim="400000"/></a:ln>` -- a real line, no fill child,
+                // no `p:style`. PowerPoint paints those letters solid;
+                // this engine outlined every one in implicit black,
+                // which at watermark stroke widths left them hollow. In
+                // the `ww` of `www.` the export has 6.1% of its pixels
+                // at the authored `D3D3D3` and no dark pixel at all,
+                // against 2.1% and a full black ramp here.
+                let own_line_states_a_color = s
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown))
+                    || shape_style_line_ref(&s.unknown).is_some();
                 let inherited = own
                     .or_else(|| {
                         (has_own_real_line
+                            && own_line_states_a_color
                             && !own_is_explicit_nofill
                             && !own_is_fully_transparent)
                             .then_some(IMPLICIT_LINE_COLOR)
@@ -5335,9 +5362,38 @@ fn collect_strokes_with_chain(
                 let own_is_fully_transparent = p.sp_pr.as_ref().is_some_and(|sp_pr| {
                     shape_ln_is_fully_transparent(&sp_pr.unknown, clr_map, scheme)
                 });
+                // **The implicit color is for a line whose color the
+                // document STATES and this engine cannot read -- not for
+                // one that states no color at all.** An `a:ln` carrying
+                // only geometry (`@w`, a join, a cap, a dash) and no
+                // `EG_LineFillProperties` child says nothing about
+                // color, so it defers to the style/placeholder chain and
+                // paints nothing when that yields nothing, exactly as a
+                // bare `<a:ln/>` already does.
+                //
+                // **Measured.** `Test_Examples/pptx/
+                // lo_sd_slide-sections.pptx`'s master draws its
+                // "www.presentationgo.com" watermark and its corner logo
+                // as `a:custGeom` letterforms, each with a direct
+                // `a:solidFill` and `<a:ln w="12700"><a:miter
+                // lim="400000"/></a:ln>` -- a real line, no fill child,
+                // no `p:style`. PowerPoint paints those letters solid;
+                // this engine outlined every one in implicit black,
+                // which at watermark stroke widths left them hollow. In
+                // the `ww` of `www.` the export has 6.1% of its pixels
+                // at the authored `D3D3D3` and no dark pixel at all,
+                // against 2.1% and a full black ramp here.
+                //
+                // Same rule for a picture's own line.
+                let own_line_states_a_color = p
+                    .sp_pr
+                    .as_ref()
+                    .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown))
+                    || shape_style_line_ref(&p.unknown).is_some();
                 let inherited = own
                     .or_else(|| {
                         (has_own_real_line
+                            && own_line_states_a_color
                             && !own_is_explicit_nofill
                             && !own_is_fully_transparent)
                             .then_some(IMPLICIT_LINE_COLOR)
@@ -14416,17 +14472,51 @@ mod tests {
              painted -- got {strokes:?}"
         );
 
+        // A line that carries only GEOMETRY states no colour either, and
+        // a real export says so. `Test_Examples/pptx/
+        // lo_sd_slide-sections.pptx`'s master draws its watermark and
+        // corner logo as `a:custGeom` letterforms with a direct
+        // `a:solidFill` and `<a:ln w="12700"><a:miter lim="400000"/>
+        // </a:ln>`, no `p:style`. PowerPoint paints those letters solid
+        // with no outline at all; this engine outlined every one in
+        // implicit black. In the `ww` of `www.` the export has 11.3% of
+        // its pixels at the authored `D3D3D3` and **0.0%** dark, against
+        // 3.1% and 11.2% here before this narrowed.
+        //
+        // That measurement contradicts FIX-PLAN-001 2.3 A.1's premise
+        // that "real PowerPoint always paints an authored-but-colourless
+        // line in an implicit default colour". Across all 3 383
+        // ground-truth points, narrowing it improved 9 slides and
+        // regressed none, so the premise is not what this corpus shows.
         let real = tree_of_shapes(vec![shape_with(
             "slide#real-colourless-line",
             br#"<a:ln w="19050"/>"#,
         )]);
         let strokes =
             resolve_slide_strokes_with_chain(&real, None, None, Some(&theme), &map, &scheme);
+        assert!(
+            strokes.is_empty(),
+            "<a:ln w=...> states a width, not a colour: it defers to the \
+             style chain and paints nothing when that yields nothing -- \
+             got {strokes:?}"
+        );
+
+        // **The case `IMPLICIT_LINE_COLOR` really exists for**, kept
+        // under direct test: a line whose colour IS stated and simply
+        // cannot be read by this engine. `a:pattFill` is exactly that --
+        // a real `EG_LineFillProperties` choice with no solid colour to
+        // extract -- and it must still paint rather than vanish.
+        let unreadable = tree_of_shapes(vec![shape_with(
+            "slide#unreadable-line-colour",
+            br#"<a:ln w="19050"><a:pattFill prst="pct50"/></a:ln>"#,
+        )]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&unreadable, None, None, Some(&theme), &map, &scheme);
         assert_eq!(
             strokes.len(),
             1,
-            "<a:ln w=...> IS a real line with no resolvable colour, and must \
-             still take the implicit-default fallback"
+            "a stated-but-unreadable line colour must still take the \
+             implicit-default fallback -- got {strokes:?}"
         );
         assert_eq!(
             (

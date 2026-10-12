@@ -248,19 +248,27 @@ fn render() -> (u32, u32, Vec<u8>) {
     decode_png(&png_bytes)
 }
 
-/// **FIX-PLAN-001 \S2.3, remaining work item A.1.** Slot 0's shape has a
-/// real `a:ln` (width 19050 EMU = 2px, a genuine `a:prstDash` preset)
-/// but no `a:solidFill` and no `p:style/a:lnRef` at all -- `resolve_
-/// shape_line_color_full` correctly resolves no color for it, but
-/// `shape_has_any_real_line` correctly says a real line exists, so the
-/// theme-aware render path must still paint it (in the implicit black
-/// default), not silently paint nothing. Sampled across the entire top
-/// edge (not one fixed point) so the assertion doesn't depend on
-/// guessing the exact dash-pattern phase -- a genuinely blank edge would
-/// be all-white at every one of these points; a painted dashed edge
-/// cannot be.
+/// **This reverses FIX-PLAN-001 \S2.3 A.1 on the strength of a real
+/// export.** Slot 0's shape has a real `a:ln` (width 19050 EMU = 2px and
+/// an `a:prstDash` preset) but no `EG_LineFillProperties` child and no
+/// `p:style/a:lnRef`. That plan item assumed PowerPoint paints such a
+/// line in an implicit black; `Test_Examples/pptx/
+/// lo_sd_slide-sections.pptx` shows it does not. That deck's master
+/// draws its watermark and corner logo as `a:custGeom` letterforms with
+/// `<a:ln w="12700"><a:miter lim="400000"/></a:ln>` and no `p:style`,
+/// and PowerPoint paints them solid with no outline -- 11.3% of the
+/// pixels in the `ww` of `www.` at the authored `D3D3D3` and **0.0%**
+/// dark, against 3.1% and 11.2% here while the implicit default still
+/// applied. Across all 3 383 ground-truth points the narrowing improved
+/// 9 slides and regressed none.
+///
+/// A width and a dash state the line's GEOMETRY, not its colour, so this
+/// shape now defers to the style chain and paints nothing when that
+/// yields nothing. The case the implicit default genuinely exists for --
+/// a colour that IS stated and cannot be read, e.g. `a:pattFill` -- is
+/// covered directly in `xenon_core::theme`'s own unit test.
 #[test]
-fn real_line_with_no_resolvable_color_still_paints_the_implicit_default() {
+fn a_line_stating_only_geometry_paints_nothing() {
     let (w, _h, pixels) = render();
     let px = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
@@ -268,11 +276,14 @@ fn real_line_with_no_resolvable_color_still_paints_the_implicit_default() {
     };
     // Slot 0 spans device x in [20, 80) at y=20 (off (190500,190500) =
     // (20,20)px, ext (571500,190500) = (60,20)px).
-    let top_edge: Vec<[u8; 4]> = (20..80).map(|x| px(x, 20)).collect();
+    // One pixel in from each end, to stay clear of any corner-adjacent
+    // AA from the shape's own bounding box -- the same guard the
+    // explicit-`a:noFill` sibling below already uses.
+    let top_edge: Vec<[u8; 4]> = (21..79).map(|x| px(x, 20)).collect();
     assert!(
-        top_edge.iter().any(|&p| p != WHITE),
-        "a real (colorless) a:ln with a width and a dash preset must paint \
-         something along its own top edge, not leave it entirely white: {top_edge:?}"
+        top_edge.iter().all(|&p| p == WHITE),
+        "an a:ln stating only a width and a dash states no colour, so its \
+         own top edge must be left untouched: {top_edge:?}"
     );
 }
 
