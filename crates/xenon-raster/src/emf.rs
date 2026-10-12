@@ -90,7 +90,7 @@
 //! | `EMR_SETMITERLIMIT` (58) | miter limit; every pen this module accepts is stroked with `tiny-skia`'s own default limit, and no corpus pen uses a miter join at a sharp enough angle for the difference to be expressible |
 //! | `EMR_SETICMMODE` (98) | colour-management mode; this module has no colour management to switch |
 //! | `EMR_SETBRUSHORGEX` (13) | brush origin, which only affects pattern/hatch brushes -- and those bail at creation |
-//! | `EMR_SETWINDOWEXTEX` (9) / `EMR_SETWINDOWORGEX` (10) | validated and ignored: with no `EMR_SETMAPMODE` in the stream the map mode stays `MM_TEXT`, in which GDI forces the window/viewport mapping to 1:1 and these values have no effect. **`EMR_SETMAPMODE` (17) is not in the allowlist and bails**, so this reasoning can never be silently invalidated by a later record |
+//! | `EMR_SETWINDOWEXTEX` (9) / `EMR_SETVIEWPORTEXTEX` (11) | read into the DC and consulted **only** under `MM_ANISOTROPIC`. Under `MM_TEXT` -- GDI's own default, and the map mode every metafile in this corpus but one plays back under -- GDI forces the window-to-viewport scale to 1:1 and reads neither extent, so there they are stored and never used. The window and viewport *origins* (10 and 12) are honoured in every mode, as GDI honours them. See [`DcState::page`] |
 //! | `EMR_COMMENT` (70) | application-private or public comment data. MS-EMF's own documented behavior for a playback device is to ignore it (see "Dual EMF/EMF+", below) |
 //!
 //! # Coordinate mapping
@@ -98,10 +98,14 @@
 //! The one raster canvas represents the header's **`rclFrame`**, its
 //! `.01mm` extent converted to device units by the header's own
 //! `Device`/`Millimeters` pixel-per-millimetre ratio. Logical coordinates
-//! reach that canvas through the world transform alone: with the map mode
-//! left at `MM_TEXT` (see the `EMR_SETMAPMODE` note above) page units and
-//! device units coincide, so world-transformed logical units *are* canvas
-//! pixels, one for one.
+//! reach that canvas through GDI's own two stages, in GDI's own order --
+//! the world transform ([`DcState::world`]) and then the page-to-device
+//! mapping ([`DcState::page`]), composed by [`DcState::to_device`] at
+//! every point where geometry leaves logical space. Under `MM_TEXT` the
+//! second stage is a translation by the window and viewport origins and
+//! nothing else, and every metafile in this corpus places both at the
+//! origin, so there world-transformed logical units *are* canvas pixels
+//! one for one.
 //!
 //! `rclBounds` -- the tight device-unit bounding box of the ink -- is
 //! deliberately **not** used for this. It describes where the ink landed,
@@ -248,8 +252,11 @@
 //! EMFs of the nine it carries, and each of the rest needs its own
 //! source-rectangle, mask or blend model), the remaining clip records (`EXCLUDECLIPRECT`/
 //! `OFFSETCLIPRGN`), the region-paint records
-//! (`FILLRGN`/`FRAMERGN`/`INVERTRGN`/`PAINTRGN`), `EMR_SETMAPMODE` and
-//! every viewport record, the whole palette and colour-space family,
+//! (`FILLRGN`/`FRAMERGN`/`INVERTRGN`/`PAINTRGN`), every map mode but
+//! `MM_TEXT` and `MM_ANISOTROPIC` (see [`DcState::page`] for why
+//! `MM_ISOTROPIC` and the metric modes are refused rather than
+//! approximated), `EMR_SCALEVIEWPORTEXTEX`/`EMR_SCALEWINDOWEXTEX`,
+//! the whole palette and colour-space family,
 //! `CREATEMONOBRUSH`/`CREATEDIBPATTERNBRUSHPT`,
 //! `EMR_EXTTEXTOUTA`, `EMR_SMALLTEXTOUT`, both `POLYTEXTOUT` forms, and
 //! `EMR_SETPIXELV`.
@@ -271,11 +278,24 @@ use tiny_skia::{
 // silent magic constant.
 // ---------------------------------------------------------------------
 
+/// `EMR_SETMAPMODE`'s `MM_TEXT`: GDI's own default map mode, in which
+/// logical units are device units 1:1 and the window/viewport *extents*
+/// are not consulted at all. Every metafile in this corpus but one plays
+/// back under it.
+const MM_TEXT: u32 = 1;
+/// `MM_ANISOTROPIC`: the one mode that uses the extents, as an
+/// independent per-axis `viewport_ext / window_ext` ratio. See
+/// [`DcState::page`].
+const MM_ANISOTROPIC: u32 = 8;
+
 const EMR_HEADER: u32 = 1;
 const EMR_SETWINDOWEXTEX: u32 = 9;
 const EMR_SETWINDOWORGEX: u32 = 10;
+const EMR_SETVIEWPORTEXTEX: u32 = 11;
+const EMR_SETVIEWPORTORGEX: u32 = 12;
 const EMR_SETBRUSHORGEX: u32 = 13;
 const EMR_EOF: u32 = 14;
+const EMR_SETMAPMODE: u32 = 17;
 const EMR_SETBKMODE: u32 = 18;
 const EMR_SETPOLYFILLMODE: u32 = 19;
 const EMR_SETROP2: u32 = 20;
@@ -715,6 +735,20 @@ struct DcState {
     bk_mode: u32,
     /// `EMR_SETTEXTALIGN`. GDI's default is `TA_LEFT | TA_TOP` (0).
     text_align: u32,
+    /// `EMR_SETMAPMODE`'s mode, defaulting to GDI's own [`MM_TEXT`].
+    /// Only [`MM_TEXT`] and [`MM_ANISOTROPIC`] are accepted; see
+    /// [`Self::page`], which is where this is resolved into a transform.
+    map_mode: u32,
+    /// `EMR_SETWINDOWORGEX` / `EMR_SETWINDOWEXTEX` and their
+    /// `EMR_SETVIEWPORT*` counterparts, each as GDI's `POINTL`/`SIZEL`
+    /// pair. GDI's documented defaults are both origins at the origin and
+    /// both extents one unit, which together are the identity mapping --
+    /// so a stream that sets none of them maps exactly as this module did
+    /// before any of this existed.
+    window_org: (i32, i32),
+    window_ext: (i32, i32),
+    viewport_org: (i32, i32),
+    viewport_ext: (i32, i32),
 }
 
 impl Default for DcState {
@@ -724,6 +758,11 @@ impl Default for DcState {
     fn default() -> Self {
         Self {
             world: Xform::IDENTITY,
+            map_mode: MM_TEXT,
+            window_org: (0, 0),
+            window_ext: (1, 1),
+            viewport_org: (0, 0),
+            viewport_ext: (1, 1),
             pen: PenState::Solid {
                 cosmetic: true,
                 width_logical: 0,
@@ -743,6 +782,88 @@ impl Default for DcState {
             bk_mode: BKMODE_OPAQUE,
             text_align: TA_TOP_LEFT,
         }
+    }
+}
+
+impl DcState {
+    /// The **page-to-device** stage of GDI's coordinate pipeline.
+    /// Logical coordinates reach device units through the world
+    /// transform ([`Self::world`]) first and this mapping second, which
+    /// is GDI's own order; [`Self::to_device`] is the composition.
+    /// `None` -- decline the whole decode -- for a mapping this module
+    /// will not guess at.
+    ///
+    /// **[`MM_TEXT`]**, GDI's default, forces the window-to-viewport
+    /// *scale* to 1:1 and consults neither extent. That is why
+    /// `EMR_SETWINDOWEXTEX` can be read and discarded: four metafiles in
+    /// this corpus set a window extent while in `MM_TEXT` -- the largest
+    /// asking for `55594x35661` logical units -- and PowerPoint's own
+    /// render of each maps 1:1 regardless. The *origins* are a different
+    /// matter: GDI translates by them in every map mode including
+    /// `MM_TEXT`, so they are honoured here. All four of those files
+    /// place both origins at `(0, 0)`, so that correction is the
+    /// identity on this corpus and is made for the semantics rather than
+    /// for a measured difference.
+    ///
+    /// **[`MM_ANISOTROPIC`]** is the mode that actually uses the
+    /// extents, as the independent per-axis ratio
+    /// `viewport_ext / window_ext`. One metafile in the corpus uses it
+    /// (`Test_Examples/pptx/poi_KEY02.pptx`'s `ppt/media/image5.emf`,
+    /// mapping a `1824x654` window onto a `608x218` viewport -- a
+    /// uniform third), and before this existed the whole file declined
+    /// on the `EMR_SETMAPMODE` record and the slide got a placeholder
+    /// where its logo belongs.
+    ///
+    /// **Every other documented mode bails.** `MM_ISOTROPIC` (7) is the
+    /// near miss and is refused rather than approximated: GDI adjusts
+    /// one of the two extents so that a logical unit is the same
+    /// physical length on both axes, and *which* extent it adjusts and
+    /// how it positions the result is behaviour this module would be
+    /// inventing. The metric modes (`MM_LOMETRIC` 2 through `MM_TWIPS`
+    /// 6) each fix a logical unit to a physical length, which needs the
+    /// output device's real resolution rather than the nominal
+    /// millimetre ratio in this file's own header.
+    fn page(&self) -> Option<Xform> {
+        let (sx, sy) = match self.map_mode {
+            MM_TEXT => (1.0f32, 1.0f32),
+            MM_ANISOTROPIC => {
+                // A zero window extent is a division by zero, and the
+                // infinity it yields would multiply through every
+                // mapped coordinate before `MAX_CANVAS_COORD` could
+                // catch it. It is not a mapping, so decline.
+                if self.window_ext.0 == 0 || self.window_ext.1 == 0 {
+                    return refuse("a zero window extent under MM_ANISOTROPIC");
+                }
+                (
+                    self.viewport_ext.0 as f32 / self.window_ext.0 as f32,
+                    self.viewport_ext.1 as f32 / self.window_ext.1 as f32,
+                )
+            }
+            _ => return refuse("a map mode this module does not implement"),
+        };
+        // Both scales are ratios of non-zero `i32`s, so neither can be
+        // NaN or infinite. This is the cheap proof of that rather than a
+        // comment asserting it, and it is load-bearing: every coordinate
+        // the module maps is multiplied by these.
+        if !(sx.is_finite() && sy.is_finite()) {
+            return refuse("a window-to-viewport ratio that is not finite");
+        }
+        Some(Xform {
+            m11: sx,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sy,
+            dx: self.viewport_org.0 as f32 - self.window_org.0 as f32 * sx,
+            dy: self.viewport_org.1 as f32 - self.window_org.1 as f32 * sy,
+        })
+    }
+
+    /// Logical units to device units: the world transform, then
+    /// [`Self::page`], in GDI's own order. Every point this module maps
+    /// out of logical space goes through here, so a mapping [`Self::page`]
+    /// declines can never reach the rasterizer.
+    fn to_device(&self) -> Option<Xform> {
+        Some(self.world.then(self.page()?))
     }
 }
 
@@ -1107,8 +1228,10 @@ fn paint_contours(
 /// `PS_NULL` (selected, strokes nothing), and `None` -- decline -- for a
 /// pen wider than [`MAX_PEN_WIDTH_CANVASES`] canvases. `PS_COSMETIC` is
 /// exactly one device pixel; `PS_GEOMETRIC` widths scale by
-/// [`Xform::pen_scale`] of the world transform current *when the stroke
-/// happens*, never less than one pixel.
+/// [`Xform::pen_scale`] of the whole logical-to-device mapping current
+/// *when the stroke happens* ([`DcState::to_device`] -- a geometric pen's
+/// width is in logical units, so the page mapping scales it exactly as it
+/// scales the path), never less than one pixel.
 fn pen_stroke(dc: &DcState, pm: &Pixmap) -> Option<Option<(Paint<'static>, Stroke)>> {
     let PenState::Solid {
         cosmetic,
@@ -1123,7 +1246,7 @@ fn pen_stroke(dc: &DcState, pm: &Pixmap) -> Option<Option<(Paint<'static>, Strok
     let width = if cosmetic {
         1.0
     } else {
-        (width_logical as f32 * dc.world.pen_scale()).max(1.0)
+        (width_logical as f32 * dc.to_device()?.pen_scale()).max(1.0)
     };
     // A pen wider than the picture itself is not something a real writer
     // emits, and a huge one is exactly what trips `tiny-skia`'s own
@@ -1942,7 +2065,7 @@ fn decode_emf_inner(
             EMR_LINETO | EMR_POLYLINETO16 | EMR_POLYBEZIERTO16 => {
                 // The three records that draw *from the current position*
                 // and leave it at their own last point.
-                let world = dc.world.then(to_canvas);
+                let world = dc.to_device()?.then(to_canvas);
                 let map = |(x, y): (i32, i32)| world.apply_checked(x as f32, y as f32);
                 let mut added = Vec::new();
                 let mut end = dc.current_pos;
@@ -2034,12 +2157,13 @@ fn decode_emf_inner(
                 // logical rectangle, or the rectangle itself when there
                 // was none (GDI's default region is the whole surface).
                 // GDI fixes a region in device space when it is set, so
-                // the rectangle goes through the world transform *now*;
-                // a later transform change moves drawing, not the clip.
+                // the rectangle goes through the whole logical-to-device
+                // mapping *now*; a later transform or map-mode change
+                // moves drawing, not the clip.
                 // Its right and bottom edges are excluded -- the
                 // half-open form `DcState::clip` already keeps.
                 let (left, top, right, bottom) = p.rect_l()?;
-                let w = dc.world;
+                let w = dc.to_device()?;
                 // A rotated or sheared rectangle is not a rectangle in
                 // device space; GDI would build a polygonal region, which
                 // is not modeled.
@@ -2070,7 +2194,7 @@ fn decode_emf_inner(
             EMR_POLYGON16 | EMR_POLYLINE16 => {
                 let _bounds = p.rect_l()?;
                 let count = p.u32_le()?;
-                let world = dc.world.then(to_canvas);
+                let world = dc.to_device()?.then(to_canvas);
                 let contours = read_contours16(&mut p, &[count], world)?;
                 if let PathState::Open { segs, figure_open } = &mut path {
                     add_contours_to_path(segs, figure_open, &contours, record_type == EMR_POLYGON16);
@@ -2099,7 +2223,7 @@ fn decode_emf_inner(
                 for _ in 0..n {
                     counts.push(p.u32_le()?);
                 }
-                let world = dc.world.then(to_canvas);
+                let world = dc.to_device()?.then(to_canvas);
                 let contours = read_contours16(&mut p, &counts, world)?;
                 if let PathState::Open { segs, figure_open } = &mut path {
                     add_contours_to_path(segs, figure_open, &contours, record_type == EMR_POLYPOLYGON16);
@@ -2123,7 +2247,7 @@ fn decode_emf_inner(
             }
             EMR_EXTTEXTOUTW => {
                 let bounds = p.rect_l()?;
-                let world = dc.world.then(to_canvas);
+                let world = dc.to_device()?.then(to_canvas);
                 if paint_ext_text_w(&mut pixmap, &dc, world, params).is_none() {
                     // A form this module cannot paint faithfully falls
                     // back to the bounded omission below, exactly as every
@@ -2133,7 +2257,7 @@ fn decode_emf_inner(
             }
             EMR_STRETCHDIBITS => {
                 let bounds = p.rect_l()?;
-                let world = dc.world.then(to_canvas);
+                let world = dc.to_device()?.then(to_canvas);
                 // `offBmiSrc`/`offBitsSrc` are offsets from the start of
                 // the *record*, not of its parameters, so the blit reads
                 // from the whole record -- still bounded by it, exactly
@@ -2199,13 +2323,40 @@ fn decode_emf_inner(
                     return None;
                 }
             }
-            EMR_SETMITERLIMIT | EMR_SETBRUSHORGEX | EMR_SETWINDOWEXTEX
-            | EMR_SETWINDOWORGEX => {
+            EMR_SETMITERLIMIT | EMR_SETBRUSHORGEX => {
                 // Present, parsed for length, and lossless to ignore --
                 // each for the reason its row in the module doc comment
                 // gives. Reading one field proves the record is not
                 // truncated.
                 p.u32_le()?;
+            }
+            EMR_SETMAPMODE => {
+                // Validated on the record that sets it, not on the first
+                // geometry it would have mapped: a mode
+                // [`DcState::page`] cannot express must bail where the
+                // stream states it, so the refusal names the real cause.
+                let mode = p.u32_le()?;
+                DcState { map_mode: mode, ..dc }.page()?;
+                dc.map_mode = mode;
+            }
+            EMR_SETWINDOWEXTEX | EMR_SETWINDOWORGEX | EMR_SETVIEWPORTEXTEX
+            | EMR_SETVIEWPORTORGEX => {
+                // `SIZEL` and `POINTL` are both two `i32`s in that order,
+                // so one read serves all four records.
+                let (a, b) = (p.i32_le()?, p.i32_le()?);
+                match record_type {
+                    EMR_SETWINDOWEXTEX => dc.window_ext = (a, b),
+                    EMR_SETWINDOWORGEX => dc.window_org = (a, b),
+                    EMR_SETVIEWPORTEXTEX => dc.viewport_ext = (a, b),
+                    _ => dc.viewport_org = (a, b),
+                }
+                // The same validation the map-mode record performs, so an
+                // extent that makes the *current* mode unmappable bails
+                // here rather than at the next painting record. Under
+                // `MM_TEXT` this always succeeds, which is what keeps the
+                // four corpus metafiles that set a window extent without
+                // ever setting a map mode decoding exactly as before.
+                dc.page()?;
             }
             EMR_COMMENT => {
                 // Application-private or public comment data, including
@@ -2340,6 +2491,32 @@ mod tests {
             push_f32(&mut p, v);
         }
         record(EMR_SETWORLDTRANSFORM, &p)
+    }
+
+    fn map_mode(mode: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, mode);
+        record(EMR_SETMAPMODE, &p)
+    }
+
+    /// One `EMR_SETWINDOW*` / `EMR_SETVIEWPORT*` record. `SIZEL` and
+    /// `POINTL` are both two `i32`s, so one builder serves all four.
+    fn mapping_point(record_type: u32, a: i32, b: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_i32(&mut p, a);
+        push_i32(&mut p, b);
+        record(record_type, &p)
+    }
+
+    /// A red logical-unit rectangle under an identity world transform,
+    /// on top of [`background`]'s white frame -- so where its ink lands
+    /// reads the page mapping and nothing else.
+    fn red_rect_at_identity(l: i16, t: i16, r: i16, b: i16) -> Vec<u8> {
+        let mut out = set_world_transform(1.0);
+        out.extend_from_slice(&create_brush(2, [255, 0, 0]));
+        out.extend_from_slice(&select(2));
+        out.extend_from_slice(&polygon16_rect(l, t, r, b));
+        out
     }
 
     fn create_brush(handle: u32, rgb: [u8; 3]) -> Vec<u8> {
@@ -2519,6 +2696,125 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // The page-to-device mapping (`EMR_SETMAPMODE` and the window /
+    // viewport records)
+    // -----------------------------------------------------------------
+
+    /// **`MM_ANISOTROPIC` really maps the geometry**, by the per-axis
+    /// `viewport_ext / window_ext` ratio, and composes *after* the world
+    /// transform rather than replacing it.
+    ///
+    /// `Test_Examples/pptx/poi_KEY02.pptx` is the fixture this exists
+    /// for: its `ppt/media/image5.emf` maps a `1824x654` window onto a
+    /// `608x218` viewport -- a uniform third -- and before the mode was
+    /// modelled the whole metafile declined on the `EMR_SETMAPMODE`
+    /// record and the slide drew a placeholder where its logo belongs.
+    #[test]
+    fn mm_anisotropic_scales_logical_units_by_the_window_to_viewport_ratio() {
+        let mut body = background();
+        body.extend_from_slice(&map_mode(MM_ANISOTROPIC));
+        body.extend_from_slice(&mapping_point(EMR_SETWINDOWEXTEX, 2, 2));
+        body.extend_from_slice(&mapping_point(EMR_SETVIEWPORTEXTEX, 1, 1));
+        body.extend_from_slice(&red_rect_at_identity(200, 200, 600, 600));
+        let img = decode(&build(&body)).expect("decodes");
+        // Halved: logical 200..600 lands on device 100..300.
+        assert_eq!(
+            px(&img, 200, 200),
+            [255, 0, 0, 255],
+            "device (200,200) is inside the halved rectangle"
+        );
+        assert_eq!(
+            px(&img, 400, 400),
+            [255, 255, 255, 255],
+            "device (400,400) is where the rectangle would have landed \
+             unmapped, and must be background"
+        );
+    }
+
+    /// **`MM_TEXT` ignores both extents**, which is what lets four
+    /// corpus metafiles set a window extent -- the largest asking for
+    /// `55594x35661` logical units -- and still map 1:1, exactly as
+    /// PowerPoint's own render of each does. The same stream as the test
+    /// above, differing only in the map mode.
+    #[test]
+    fn mm_text_ignores_the_window_and_viewport_extents_as_gdi_does() {
+        let mut body = background();
+        body.extend_from_slice(&map_mode(MM_TEXT));
+        body.extend_from_slice(&mapping_point(EMR_SETWINDOWEXTEX, 2, 2));
+        body.extend_from_slice(&mapping_point(EMR_SETVIEWPORTEXTEX, 1, 1));
+        body.extend_from_slice(&red_rect_at_identity(200, 200, 600, 600));
+        let img = decode(&build(&body)).expect("decodes");
+        assert_eq!(
+            px(&img, 400, 400),
+            [255, 0, 0, 255],
+            "under MM_TEXT the rectangle stays at logical 200..600"
+        );
+    }
+
+    /// **The origins translate in every map mode**, `MM_TEXT` included --
+    /// GDI's own behaviour, and the half of the window/viewport state
+    /// that is *not* conditional on the mode. Every metafile in this
+    /// corpus places both origins at `(0, 0)`, so this is pinned
+    /// synthetically rather than by a fixture.
+    #[test]
+    fn the_window_origin_translates_even_under_mm_text() {
+        let mut body = background();
+        body.extend_from_slice(&map_mode(MM_TEXT));
+        body.extend_from_slice(&mapping_point(EMR_SETWINDOWORGEX, 100, 100));
+        body.extend_from_slice(&red_rect_at_identity(200, 200, 600, 600));
+        let img = decode(&build(&body)).expect("decodes");
+        // Logical 200..600 less the window origin is device 100..500.
+        assert_eq!(
+            px(&img, 120, 120),
+            [255, 0, 0, 255],
+            "the rectangle moved up and left by the window origin"
+        );
+        assert_eq!(
+            px(&img, 550, 550),
+            [255, 255, 255, 255],
+            "its far corner moved with it"
+        );
+    }
+
+    /// A zero window extent is a division by zero, not a mapping. The
+    /// infinity it yields would multiply through every mapped coordinate
+    /// before the canvas-bounds check could catch it, so it bails on the
+    /// record that states it.
+    #[test]
+    fn refuses_a_degenerate_window_extent_under_a_scaling_map_mode() {
+        for ext in [(0, 654), (1824, 0), (0, 0)] {
+            let mut body = background();
+            body.extend_from_slice(&map_mode(MM_ANISOTROPIC));
+            body.extend_from_slice(&mapping_point(EMR_SETWINDOWEXTEX, ext.0, ext.1));
+            assert!(
+                decode(&build(&body)).is_none(),
+                "a window extent of {ext:?} is not a mapping and must bail"
+            );
+        }
+    }
+
+    /// Every map mode this module does not implement bails **on the
+    /// `EMR_SETMAPMODE` record itself**, not on the first geometry it
+    /// would have mapped wrongly.
+    #[test]
+    fn refuses_a_map_mode_this_module_does_not_implement() {
+        // 2..=6 are the metric modes (`MM_LOMETRIC` through `MM_TWIPS`),
+        // each of which fixes a logical unit to a physical length and so
+        // needs the output device's real resolution. 7 is
+        // `MM_ISOTROPIC`, the near miss, whose extent-adjustment rule
+        // this module would be inventing. 0 and 9 are not map modes at
+        // all.
+        for mode in [0u32, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
+            let mut body = background();
+            body.extend_from_slice(&map_mode(mode));
+            assert!(
+                decode(&build(&body)).is_none(),
+                "map mode {mode} is not implemented and must bail the whole decode"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------
     // Refusal: the corpus does not contain these, so this module must
     // not pretend to understand them.
     // -----------------------------------------------------------------
@@ -2540,8 +2836,8 @@ mod tests {
             (3, "EMR_POLYGON (32-bit)"),
             (8, "EMR_POLYPOLYGON (32-bit)"),
             (85, "EMR_POLYBEZIER16"),
-            (17, "EMR_SETMAPMODE"),
-            (11, "EMR_SETVIEWPORTEXTEX"),
+            (31, "EMR_SCALEVIEWPORTEXTEX"),
+            (32, "EMR_SCALEWINDOWEXTEX"),
             (65, "EMR_FLATTENPATH"),
             (66, "EMR_WIDENPATH"),
             (67, "EMR_SELECTCLIPPATH"),
