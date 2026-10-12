@@ -771,11 +771,35 @@ fn resolve_shape_run_styles(
                         .or_else(|| para_def_rpr_bool(para, "i"))
                         .or(placeholder_italic)
                         .unwrap_or(false);
+                    // **A hyperlink is underlined unless the run says
+                    // otherwise.** `a:hlinkClick` carries no formatting of
+                    // its own; PowerPoint supplies the underline (and the
+                    // theme's `hlink` colour, resolved with the run's
+                    // colour) the way every browser and office suite does.
+                    // An authored `@u` -- including `u="none"` -- is the
+                    // run's own opinion and still wins, which is why this
+                    // is a fallback for the absent case rather than an
+                    // override.
+                    //
+                    // `Test_Examples/pptx/poi_alterman_security.pptx`
+                    // slide22 is four bare `<a:rPr><a:hlinkClick
+                    // r:id="..."/></a:rPr>` runs: PowerPoint's own export
+                    // and LibreOffice both draw them red and underlined,
+                    // this engine drew them black and plain.
                     let underline = run
                         .r_pr
                         .as_ref()
                         .and_then(|p| p.underline)
-                        .map_or(TextDecoration::None, underline_decoration);
+                        .map_or_else(
+                            || {
+                                if run_is_hyperlink(run) {
+                                    TextDecoration::Single
+                                } else {
+                                    TextDecoration::None
+                                }
+                            },
+                            underline_decoration,
+                        );
                     let strike = run
                         .r_pr
                         .as_ref()
@@ -3811,6 +3835,22 @@ fn color_value_rgb(
     }
 }
 
+/// Whether this run is a hyperlink -- it authors `a:rPr/a:hlinkClick`.
+///
+/// One predicate for the colour and the underline so the two cannot
+/// disagree about what a link is. Reads the typed
+/// [`xenon_model::tree::RunProps::hlink_click`] rather than rescanning
+/// the raw bag, the same way `highlight` already does for its own lifted
+/// field.
+///
+/// **A link with no target still styles.** `a:hlinkClick` with no `r:id`
+/// is an action-only link (`ppaction://`, a jump to another slide), and
+/// PowerPoint colours and underlines it exactly as it does an external
+/// one -- the styling follows the element, not its destination.
+fn run_is_hyperlink(run: &xenon_model::tree::Run) -> bool {
+    run.r_pr.as_ref().is_some_and(|p| p.hlink_click.is_some())
+}
+
 /// Resolve a run's own `a:rPr/a:solidFill`'s base color ([`color_value_rgb`]
 /// for exactly which [`ColorValue`] variants this reaches). No LR-A2
 /// transform-op chain is applied even when the base resolves (`ColorSpec`
@@ -5845,6 +5885,27 @@ fn resolve_paragraph_text_runs(
                     .as_ref()
                     .and_then(|p| run_direct_gradient_mean_color(&p.unknown, clr_map, scheme)),
             };
+            // The theme's own `hlink` slot, for a run that is a
+            // hyperlink and states no colour of its own -- see
+            // [`run_is_hyperlink`]. It sits BELOW the run's own direct
+            // colour (an author who colours a link means it) and ABOVE
+            // the placeholder chain, because a link's colour is
+            // PowerPoint's answer rather than the surrounding text's.
+            //
+            // `hlink` goes through the colour map like any other scheme
+            // slot, so a deck that remaps it is honoured. On
+            // `poi_alterman_security.pptx` the slot is `FF252E`, which is
+            // the red PowerPoint's own export paints those four links.
+            let hlink_color = if run_is_hyperlink(run) {
+                resolve_scheme_color_name("hlink", clr_map, scheme).map(|rgb| ResolvedColor {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                    a: 255,
+                })
+            } else {
+                None
+            };
             let color = run_grad_color
                 .or_else(|| {
                     resolve_run_color_with_para_default(
@@ -5856,6 +5917,7 @@ fn resolve_paragraph_text_runs(
                         scheme,
                     )
                 })
+                .or(hlink_color)
                 .or(placeholder_color)
                 .unwrap_or(DEFAULT_TEXT_COLOR);
             // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
@@ -8336,6 +8398,125 @@ mod tests {
                 "the None-para-default path must not change existing behavior"
             );
         }
+    }
+
+    /// **A hyperlink run takes the theme's own `hlink` slot and an
+    /// underline.** `a:hlinkClick` carries no formatting of its own, and
+    /// this engine read it only on the editing path -- so a link painted
+    /// in whatever colour the surrounding text had, with no underline.
+    ///
+    /// `Test_Examples/pptx/poi_alterman_security.pptx` slide22 is four
+    /// bare `<a:rPr><a:hlinkClick r:id="..."/></a:rPr>` runs over a theme
+    /// whose `hlink` is `FF252E`; PowerPoint's own export and
+    /// LibreOffice's both draw them that red, underlined.
+    #[test]
+    fn a_hyperlink_run_takes_the_themes_hlink_colour_and_an_underline() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"><a:hlinkClick r:id="rId2"/></a:rPr><a:t>www.example.com</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree, None, None, None, Some(&raw_tree), None, &clr_map, &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x00,
+                g: 0x00,
+                b: 0xFF,
+                a: 255
+            },
+            "the fixture theme's own hlink slot is 0000FF: {:?}",
+            runs[0].color
+        );
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
+        assert_eq!(
+            styles[0].underline,
+            xenon_raster::backend::TextDecoration::Single,
+            "a link is underlined"
+        );
+    }
+
+    /// The run's own opinion still wins, both ways: an authored colour
+    /// beats the `hlink` slot, and an authored `u="none"` beats the
+    /// default underline. The styling is a fallback for a bare
+    /// `a:hlinkClick`, not an override of what the file says.
+    #[test]
+    fn an_authored_colour_or_underline_beats_the_hyperlink_default() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" u="none"><a:solidFill><a:srgbClr val="008000"/></a:solidFill><a:hlinkClick r:id="rId2"/></a:rPr><a:t>styled link</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree, None, None, None, Some(&raw_tree), None, &clr_map, &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x00,
+                g: 0x80,
+                b: 0x00,
+                a: 255
+            },
+            "the run's own 008000 beats the hlink slot: {:?}",
+            runs[0].color
+        );
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
+        assert_eq!(
+            styles[0].underline,
+            xenon_raster::backend::TextDecoration::None,
+            "an authored u=\"none\" beats the link default"
+        );
+    }
+
+    /// A run with no `a:hlinkClick` is untouched -- no colour, no
+    /// underline. This is every other run in the corpus and must stay
+    /// byte-identical.
+    #[test]
+    fn a_plain_run_gets_no_hyperlink_styling() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>plain</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree, None, None, None, Some(&raw_tree), None, &clr_map, &scheme,
+        );
+        assert_ne!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x00,
+                g: 0x00,
+                b: 0xFF,
+                a: 255
+            },
+            "a plain run must not pick up the hlink slot"
+        );
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
+        assert_eq!(
+            styles[0].underline,
+            xenon_raster::backend::TextDecoration::None
+        );
     }
 
     /// A `a:defRPr` that names a color but no `@sz` must let the SIZE walk
