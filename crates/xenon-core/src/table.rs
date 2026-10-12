@@ -431,6 +431,31 @@ pub struct RawTableRun {
     /// or the flat engine default," the same posture the task's own scope
     /// note states for cell text generally.
     pub sz_centipt: Option<i32>,
+    /// This run's own directly-authored `a:rPr/a:latin@typeface`, or
+    /// `None` when it authors none.
+    ///
+    /// **Table text was set in Carlito whatever the file asked for.**
+    /// Both the measurement (`crate::render::layout_table_cell`) and the
+    /// painter called `crate::fonts::carlito_face` unconditionally, so a
+    /// table in Cambria, Arial or Times New Roman was laid out and drawn
+    /// in a Calibri-metric face. Across this corpus 111 ground-truth
+    /// points carry a table, and inside those tables `Cambria` is
+    /// authored 151 times, `Arial` 69 and `Times New Roman` 21 — three
+    /// families this engine bundles a real substitute for and was not
+    /// using.
+    ///
+    /// **Direct `a:latin` only**, no `p:lstStyle`/theme/table-style
+    /// chain: the same "directly authored or the flat engine default"
+    /// posture [`Self::sz_centipt`] states, and the families that matter
+    /// here are all authored on the run. A run that authors none keeps
+    /// Carlito, which is what every cell did before and is the right
+    /// answer whenever the theme's own minor latin is Calibri (`Calibri`
+    /// is itself authored 402 times inside these tables).
+    ///
+    /// Read at `a:rPr`'s own child level, scoped to the `a:rPr` span, so
+    /// an `a:latin` belonging to something else in the paragraph cannot
+    /// be mistaken for it.
+    pub typeface: Option<String>,
     /// This run's own directly-authored `a:rPr/a:solidFill` color, or
     /// `None` when the run authors none — the cell's table-style
     /// `a:tcTxStyle` color then applies, and below that the engine
@@ -1035,6 +1060,14 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
         let sz_centipt = rpr_start
             .and_then(|start| extract_own_attr(r_text, start, "sz"))
             .and_then(|s| s.parse().ok());
+        let typeface = rpr_start
+            .and_then(|start| find_tag_close(r_text, start, "rPr").map(|end| (start, end)))
+            .and_then(|(start, end)| {
+                let span = &r_text[start..end];
+                let latin = find_tag_start(span, "latin")?;
+                extract_own_attr(span, latin, "typeface")
+            })
+            .filter(|tf| !tf.is_empty());
         let bold = rpr_start
             .and_then(|start| extract_own_attr(r_text, start, "b"))
             .and_then(|s| parse_xsd_bool(&s));
@@ -1049,6 +1082,7 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
         runs.push(RawTableRun {
             text,
             sz_centipt,
+            typeface,
             color,
             bold,
             italic,
@@ -1251,6 +1285,30 @@ fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    /// `a:rPr/a:latin@typeface` reaches [`RawTableRun::typeface`], scoped
+    /// to its own `a:rPr` so a later run's face cannot leak into an
+    /// earlier one.
+    #[test]
+    fn parse_runs_reads_each_runs_own_latin_typeface() {
+        let p = concat!(
+            "<a:p><a:r><a:rPr lang=\"en-GB\" b=\"1\">",
+            "<a:latin typeface=\"Times New Roman\" pitchFamily=\"18\"/>",
+            "</a:rPr><a:t>first</a:t></a:r>",
+            "<a:r><a:rPr lang=\"en-GB\"/><a:t>second</a:t></a:r>",
+            "<a:r><a:rPr lang=\"en-GB\"><a:latin typeface=\"Cambria\"/></a:rPr>",
+            "<a:t>third</a:t></a:r></a:p>"
+        );
+        let runs = parse_runs(p);
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(runs[0].typeface.as_deref(), Some("Times New Roman"));
+        assert_eq!(
+            runs[1].typeface, None,
+            "a run authoring no a:latin must not inherit its neighbour's"
+        );
+        assert_eq!(runs[2].typeface.as_deref(), Some("Cambria"));
+    }
+
     use super::*;
     use xenon_xml::emit::Anchor;
 

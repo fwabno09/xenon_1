@@ -3700,6 +3700,23 @@ fn table_cell_anchor_delta_emu(anchor: AnchorKind, content_h_emu: i64, cell_h_em
 /// `content_width_emu <= 0` (a degenerate column, or margins wider than
 /// the column) disables wrapping — every paragraph becomes one line —
 /// rather than producing one line per character.
+/// The bundled face one table cell run is shaped and painted in: the
+/// family its own `a:rPr/a:latin` names, else Carlito.
+///
+/// One function for both the measurement and the painter, which is the
+/// whole point -- they called `carlito_face` separately and so could not
+/// disagree only because neither read the file at all.
+fn table_run_face(
+    run: &crate::table::RawTableRun,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
+    match run.typeface.as_deref() {
+        Some(tf) => crate::fonts::resolve_face(family_for_typeface(tf), bold, italic),
+        None => carlito_face(bold, italic),
+    }
+}
+
 fn layout_table_cell(
     cell: &RawTableCell,
     appearance_for: &dyn Fn(usize, usize) -> TableRunAppearance,
@@ -3855,7 +3872,12 @@ fn layout_table_cell(
             para_text.push_str(&run.text);
             bounds.push(start..para_text.len());
             let a = appearance_for(para_idx, run_idx);
-            let face = carlito_face(a.bold, a.italic);
+            // **The face the painter will use, so the two agree.** A
+            // substituted family has its own advances, and measuring
+            // against Carlito while painting Cambria wraps the line in
+            // the wrong place and sizes the row off it. See
+            // `crate::table::RawTableRun::typeface`.
+            let face = table_run_face(run, a.bold, a.italic);
             let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
             faces.push((face, upem, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT)));
         }
@@ -4358,7 +4380,7 @@ fn table_cell_paint_additions(
                         // only applies when `font_bytes` is `None`, and
                         // shaping against the selected face is what makes
                         // the advances match the outlines.
-                        let face = carlito_face(appearance.bold, appearance.italic);
+                        let face = table_run_face(run, appearance.bold, appearance.italic);
                         let glyphs = reshape_glyphs(text, sz_centipt, face).unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
                             TextInsets {
@@ -19345,6 +19367,7 @@ mod build_glyph_runs_wrapping_tests {
                 runs: vec![crate::table::RawTableRun {
                     text: text.to_string(),
                     sz_centipt,
+                    typeface: None,
                     color: None,
                     bold: None,
                     italic: None,
@@ -19586,6 +19609,86 @@ mod build_glyph_runs_wrapping_tests {
             "a spcBef on the first paragraph changes nothing"
         );
         assert_eq!(spaced.lines[0].space_before_emu, 0);
+    }
+
+    /// **A table cell run is set in the family it authors.** Both the
+    /// measurement and the painter called `carlito_face` outright, so a
+    /// table in Cambria, Arial or Times New Roman was laid out and drawn
+    /// in a Calibri-metric face. 111 ground-truth points in this corpus
+    /// carry a table; inside them `Cambria` is authored 151 times,
+    /// `Arial` 69 and `Times New Roman` 21.
+    #[test]
+    fn table_run_face_selects_the_family_the_run_authors() {
+        let mut cell = table_cell("x", Some(1200), Default::default(), None);
+        let run = |tf: Option<&str>, cell: &mut crate::table::RawTableCell| {
+            cell.paragraphs[0].runs[0].typeface = tf.map(str::to_string);
+            cell.paragraphs[0].runs[0].clone()
+        };
+        // Compared by VALUE, not by pointer: a `const` item is inlined
+        // at each use site, so two references to the same constant need
+        // not share an address and `std::ptr::eq` is not a reliable
+        // identity test for these. `assert!` rather than `assert_eq!`
+        // keeps a failure from dumping a whole font file.
+        let is = |got: &[u8], want: &[u8]| got == want;
+        let r = run(None, &mut cell);
+        assert!(
+            is(table_run_face(&r, false, false), crate::fonts::CARLITO_REGULAR),
+            "a run authoring no a:latin keeps the engine default"
+        );
+        let r = run(Some("Times New Roman"), &mut cell);
+        assert!(
+            is(table_run_face(&r, false, false), crate::fonts::TINOS_REGULAR),
+            "Times New Roman is substituted with Tinos"
+        );
+        let r = run(Some("Cambria"), &mut cell);
+        assert!(
+            is(table_run_face(&r, false, false), crate::fonts::CALADEA_REGULAR),
+            "Cambria is substituted with Caladea"
+        );
+        let r = run(Some("Arial"), &mut cell);
+        assert!(
+            is(table_run_face(&r, true, false), crate::fonts::LIBERATION_SANS_BOLD),
+            "Arial bold is substituted with Liberation Sans Bold"
+        );
+        // An unmapped family still reaches the generic default, exactly
+        // as it does for ordinary shape text.
+        let r = run(Some("Futura Lt BT"), &mut cell);
+        assert!(
+            is(table_run_face(&r, false, false), crate::fonts::CARLITO_REGULAR),
+            "an unmapped family keeps the generic default"
+        );
+    }
+
+    /// The *measurement* reads it too, not just the painter -- which is
+    /// the whole point of the two sharing one function. A face with
+    /// different advances wraps at a different place, and a cell whose
+    /// row height follows its line count would otherwise be sized off a
+    /// font it never paints.
+    #[test]
+    fn table_cell_measures_against_the_authored_family_not_carlito() {
+        // Caladea is appreciably wider than Carlito at the same size, so
+        // a width that just holds this string in one font breaks it in
+        // the other.
+        const TEXT: &str = "Common Core State Standards";
+        let mut carlito = table_cell(TEXT, Some(1800), Default::default(), None);
+        let mut cambria = carlito.clone();
+        cambria.paragraphs[0].runs[0].typeface = Some("Cambria".to_string());
+        carlito.paragraphs[0].runs[0].typeface = Some("Calibri".to_string());
+
+        let mut differed = false;
+        for width in (900_000..2_400_000).step_by(25_000) {
+            let a = layout_table_cell(&carlito, &plain_appearance, width);
+            let b = layout_table_cell(&cambria, &plain_appearance, width);
+            if a.lines.len() != b.lines.len() {
+                differed = true;
+                break;
+            }
+        }
+        assert!(
+            differed,
+            "the two families must wrap differently somewhere, or the \
+             measurement is not reading the typeface at all"
+        );
     }
 
     #[test]
