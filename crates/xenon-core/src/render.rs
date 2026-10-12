@@ -3482,8 +3482,16 @@ const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
 /// a side effect of this one.
 ///
 /// Returns each line as a `(start, end)` byte range into the paragraph.
+///
+/// `first_line_max_width_emu` is the paragraph's own first line's budget
+/// and `max_width_emu` every later line's --
+/// [`xenon_layout::fill::greedy_fill_lines_hanging`]'s own split, for the
+/// same reason: `a:pPr@indent` offsets only the first line's start, so
+/// only the first line's width differs. Passing the same value for both
+/// is exactly the single-budget behaviour.
 fn fill_lines_hanging_trailing_space(
     tokens: &[xenon_layout::fill::MeasuredToken],
+    first_line_max_width_emu: i64,
     max_width_emu: i64,
 ) -> Vec<(usize, usize)> {
     use xenon_layout::linebreak::BreakOpportunity;
@@ -3496,7 +3504,12 @@ fn fill_lines_hanging_trailing_space(
         // space.
         let candidate =
             running.saturating_add(tokens[i].advance_emu - tokens[i].trailing_emu);
-        if i > line_start && candidate > max_width_emu {
+        let budget = if lines.is_empty() {
+            first_line_max_width_emu
+        } else {
+            max_width_emu
+        };
+        if i > line_start && candidate > budget {
             lines.push((tokens[line_start].range.start, tokens[i - 1].range.end));
             line_start = i;
             running = 0;
@@ -3555,6 +3568,20 @@ struct TableCellLine {
     /// and the row-height pass must never see an alignment move as an
     /// indent.
     align_shift_emu: i64,
+    /// The gap this line opens **above itself**, from its own
+    /// paragraph's [`crate::table::RawTableParagraph::space_before`] --
+    /// non-zero on the first line of a paragraph and `0` on every other,
+    /// and always `0` on the cell's own first paragraph, which has
+    /// nothing to be spaced from (the same rule ordinary shape text and
+    /// `crate::diagram` both apply).
+    ///
+    /// Kept beside [`Self::height_emu`] rather than folded into it
+    /// because the two are consumed at different moments: the painter
+    /// advances past this gap **before** placing the line's own baseline
+    /// and past `height_emu` after, so folding them would push the gap
+    /// onto the following line instead of this one. The row-height pass
+    /// sums both.
+    space_before_emu: i64,
     /// The bullet mark this line carries, on the **first** line of a
     /// bulleted paragraph only. `None` on every other line, and on
     /// every paragraph that authors no `a:buChar`.
@@ -3693,10 +3720,80 @@ fn layout_table_cell(
             typeface: b.typeface.clone(),
             mark_offset_emu: mar_l.saturating_add(para.indent_emu).max(0),
         });
+        // **An UNBULLETED paragraph's own first line starts at
+        // `marL + indent`**, not at `marL` -- ECMA-376 21.1.2.2.7, and
+        // exactly the rule ordinary shape text already follows (see
+        // `para_first_line_indent_emu` and `paragraph_paints_a_bullet`).
+        // A BULLETED one keeps `marL`: there the mark takes `marL +
+        // indent` and the text is tabbed across to `marL`, which is what
+        // `TableLineBullet::mark_offset_emu` above already encodes.
+        //
+        // Clamped at the cell's own text-box edge for the same reason
+        // the shape path clamps: a hanging indent can only hang as far
+        // left as `marL` itself reaches, and PowerPoint does not start a
+        // line outside the box it is laying out in.
+        //
+        // Table cells really do author this. `Test_Examples/pptx/
+        // poi_aptia.pptx` slide5's `Group` header cell carries `<a:pPr
+        // marL="1165225" indent="-984250" algn="ctr">` with no bullet:
+        // PowerPoint lays `Group` out on one centred line, because its
+        // first line starts 19px into a 196px column and has 158px to
+        // fill. Starting that line at `marL` instead leaves 42px, which
+        // wrapped it to `Grou` / `p`.
+        // **In a table cell both questions are answered by the authored
+        // mark**, which is where this parts company with the shape path.
+        // There, an `a:buAutoNum` whose scheme the engine cannot write
+        // leaves the hanging gutter genuinely empty, so the text is let
+        // into it. A table cell never paints a number at all
+        // (`RawTableParagraph::bullet` is `a:buChar`-only), yet
+        // PowerPoint still paints one and still tabs the text across to
+        // `marL` -- so letting the text into the gutter would put it
+        // where PowerPoint's NUMBER is, not where its text is. Measured
+        // on `poi_customGeo.pptx` slide28: starting those lines at
+        // `marL + indent` cost +0.638 blur against keeping them at
+        // `marL`.
+        let first_line_start_emu = if bullet.is_some() || para.has_auto_num_bullet {
+            mar_l
+        } else {
+            mar_l.saturating_add(para.indent_emu).max(0)
+        };
         // Text wraps against what is left of the column once `marL` has
         // taken its bite -- measuring against the full width would wrap
         // a line that then paints past the cell's right edge.
         let text_width_emu = content_width_emu.saturating_sub(mar_l);
+        // **Where the first line STARTS and how much room it HAS are two
+        // different questions**, and they are answered by two different
+        // facts about the paragraph -- the identical split
+        // `crate::render`'s own shape path makes between
+        // `paragraph_paints_a_bullet` and `paragraph_has_a_bullet_mark`.
+        //
+        // *Start* depends on what is actually drawn: a painted mark
+        // occupies the hanging gutter and the text follows at `marL`;
+        // nothing drawn there means the text itself takes `marL +
+        // indent` (above).
+        //
+        // *Room* depends on the authored paragraph, not on this engine's
+        // painting gaps. An `a:buAutoNum` paragraph is a bulleted one in
+        // PowerPoint whether or not a number is drawn: its text is tabbed
+        // to `marL`, so its first line is exactly as wide as its
+        // continuation lines. Widening it by `-indent` because the number
+        // went unpainted wraps real text later than PowerPoint does --
+        // `poi_customGeo.pptx` slide28's numbered table cells cost +1.204
+        // blur when this asked the narrower question.
+        //
+        // A pathological indent that would leave the first line no room
+        // falls back to the continuation box rather than handing the
+        // filler a degenerate budget.
+        let first_text_width_emu = if bullet.is_some() || para.has_auto_num_bullet {
+            text_width_emu
+        } else {
+            let first = content_width_emu.saturating_sub(first_line_start_emu);
+            if first > 0 {
+                first
+            } else {
+                text_width_emu
+            }
+        };
         let spacing = para
             .line_spacing_pct1000
             .filter(|v| *v > 0)
@@ -3707,6 +3804,18 @@ fn layout_table_cell(
                 i128::from(em) * i128::from(PPT_LINE_HEIGHT_PCT1000) * i128::from(spacing),
                 100_000i128 * 100_000i128,
             )
+        };
+
+        // `a:spcBef` resolved against this paragraph's own size, and
+        // suppressed on the cell's own first paragraph -- a gap above the
+        // first paragraph would push the whole cell's text down inside a
+        // box PowerPoint does not move it in.
+        let space_before_emu = |sz_centipt: i32| -> i64 {
+            if para_idx == 0 {
+                return 0;
+            }
+            para.space_before
+                .map_or(0, |spec| crate::text::spacing_to_emu(spec, sz_centipt))
         };
 
         // An empty paragraph: one line at the size its (absent) run would
@@ -3721,6 +3830,7 @@ fn layout_table_cell(
             out.lines.push(TableCellLine {
                 pieces: Vec::new(),
                 start_offset_emu: mar_l,
+                space_before_emu: space_before_emu(sz),
                 // An empty line has no visible ink to align, so there is
                 // nothing for `a:pPr@algn` to move.
                 align_shift_emu: 0,
@@ -3822,14 +3932,22 @@ fn layout_table_cell(
         // none that overflows -- so this is consistency, not a measured
         // fix, and the sweep below confirms every table render stays
         // byte-identical.
-        let tokens = split_overlong_tokens(&para_text, tokens, text_width_emu, &measure);
+        // The WIDER of the two budgets: a token that fits on the line
+        // it will actually land on must not be split because the other
+        // line could not have held it.
+        let tokens = split_overlong_tokens(
+            &para_text,
+            tokens,
+            text_width_emu.max(first_text_width_emu),
+            &measure,
+        );
 
         // One line covering the whole paragraph, for a degenerate box or
         // an unsegmentable paragraph -- the exact pre-wrap behaviour.
-        let filled = if tokens.is_empty() || text_width_emu <= 0 {
+        let filled = if tokens.is_empty() || text_width_emu.max(first_text_width_emu) <= 0 {
             vec![(0usize, para_text.len())]
         } else {
-            fill_lines_hanging_trailing_space(&tokens, text_width_emu)
+            fill_lines_hanging_trailing_space(&tokens, first_text_width_emu, text_width_emu)
         };
         let mut first_line_of_para = true;
 
@@ -3856,12 +3974,28 @@ fn layout_table_cell(
                 .get(line_start..line_end)
                 .map_or(0, |s| s.trim_end().len());
             let visible_width_emu = measure(line_start..line_start + trimmed_len);
+            // The first line starts, and is aligned within, its own
+            // narrower-or-wider box; every later line takes `marL`'s.
+            // `a:pPr@algn` centres within the line's OWN measure, so the
+            // two must move together -- centring the first line in the
+            // continuation lines' box would put it back where the
+            // un-indented layout had it.
+            let (line_start_emu, line_width_emu) = if first_line_of_para {
+                (first_line_start_emu, first_text_width_emu)
+            } else {
+                (mar_l, text_width_emu)
+            };
             out.lines.push(TableCellLine {
                 pieces,
-                start_offset_emu: mar_l,
+                start_offset_emu: line_start_emu,
+                space_before_emu: if first_line_of_para {
+                    space_before_emu(sz)
+                } else {
+                    0
+                },
                 align_shift_emu: table_line_align_shift(
                     para.align,
-                    text_width_emu,
+                    line_width_emu,
                     visible_width_emu,
                 ),
                 bullet: if first_line_of_para {
@@ -3876,7 +4010,10 @@ fn layout_table_cell(
         }
     }
     for line in &out.lines {
-        out.height_emu = out.height_emu.saturating_add(line.height_emu);
+        out.height_emu = out
+            .height_emu
+            .saturating_add(line.height_emu)
+            .saturating_add(line.space_before_emu);
     }
     out
 }
@@ -4186,6 +4323,10 @@ fn table_cell_paint_additions(
                     // what it was before wrapping existed, which is why
                     // every single-line cell in the corpus paints
                     // unchanged.
+                    // Past this line's own `a:spcBef` BEFORE its
+                    // baseline is placed, and past its height after --
+                    // see `TableCellLine::space_before_emu`.
+                    line_top_emu = line_top_emu.saturating_add(line.space_before_emu);
                     let line_delta = line_top_emu
                         .saturating_sub(line_em.saturating_mul(i64::from(line_index)))
                         .saturating_add(anchor_delta_emu);
@@ -19210,9 +19351,11 @@ mod build_glyph_runs_wrapping_tests {
                     highlight: None,
                 }],
                 line_spacing_pct1000,
+                space_before: None,
                 end_para_sz_centipt: None,
                 mar_l_emu: 0,
                 indent_emu: 0,
+                has_auto_num_bullet: false,
                 bullet: None,
                 align: None,
             }],
@@ -19296,6 +19439,8 @@ mod build_glyph_runs_wrapping_tests {
             paragraphs: vec![crate::table::RawTableParagraph {
                 runs: Vec::new(),
                 line_spacing_pct1000: None,
+                space_before: None,
+                has_auto_num_bullet: false,
                 end_para_sz_centipt: Some(1100),
                 mar_l_emu: 0,
                 indent_emu: 0,
@@ -19320,6 +19465,127 @@ mod build_glyph_runs_wrapping_tests {
             laid.height_emu < 288_040,
             "must stay under the authored row height PowerPoint kept"
         );
+    }
+
+    /// **An unbulleted table paragraph's first line starts at
+    /// `marL + indent`**, and is measured against the room that leaves
+    /// it -- the rule ordinary shape text already follows, which the
+    /// table path did not.
+    ///
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide5's `Group` header cell
+    /// is the fixture: `<a:pPr marL="1165225" indent="-984250"
+    /// algn="ctr">` with no bullet, in a 196px column. PowerPoint starts
+    /// that line 19px in and gives it 158px, which fits `Group` on one
+    /// centred line. Starting it at `marL` left 42px and wrapped it to
+    /// `Grou` / `p`.
+    #[test]
+    fn table_cell_first_line_of_an_unbulleted_paragraph_takes_its_own_indent() {
+        const CONTENT_W: i64 = 1_866_900;
+        let mut cell = table_cell("Group", Some(1400), Default::default(), None);
+        cell.paragraphs[0].mar_l_emu = 1_165_225;
+        cell.paragraphs[0].indent_emu = -984_250;
+        cell.paragraphs[0].align = Some(AlignKind::Center);
+        let layout = layout_table_cell(&cell, &plain_appearance, CONTENT_W);
+        assert_eq!(
+            layout.lines.len(),
+            1,
+            "the first line's own box is wide enough to hold it: {layout:?}"
+        );
+        assert_eq!(
+            layout.lines[0].start_offset_emu,
+            1_165_225 - 984_250,
+            "the first line starts at marL + indent"
+        );
+    }
+
+    /// A hanging indent can only hang as far left as `marL` reaches:
+    /// `marL + indent` is clamped at the cell's own text-box edge, the
+    /// same clamp the shape path applies.
+    #[test]
+    fn table_cell_first_line_indent_is_clamped_at_the_cells_own_left_edge() {
+        let mut cell = table_cell("x", Some(1400), Default::default(), None);
+        cell.paragraphs[0].mar_l_emu = 0;
+        cell.paragraphs[0].indent_emu = -342_900;
+        let layout = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        assert_eq!(
+            layout.lines[0].start_offset_emu, 0,
+            "an unconsumed hang does not start the line outside the cell"
+        );
+    }
+
+    /// **An `a:buAutoNum` paragraph keeps `marL` for both questions**,
+    /// even though this engine paints no number: PowerPoint paints one
+    /// and tabs the text across, so letting the text into the gutter
+    /// would put it where PowerPoint's NUMBER is. Measured on
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide28.
+    #[test]
+    fn table_cell_an_auto_num_paragraph_keeps_mar_l_for_start_and_width() {
+        let mut cell = table_cell("Quote accurately from a text", Some(1400), Default::default(), None);
+        cell.paragraphs[0].mar_l_emu = 342_900;
+        cell.paragraphs[0].indent_emu = -342_900;
+        cell.paragraphs[0].has_auto_num_bullet = true;
+        let numbered = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        assert_eq!(
+            numbered.lines[0].start_offset_emu, 342_900,
+            "a numbered paragraph's text is tabbed to marL, not into the gutter"
+        );
+
+        // The same paragraph with the mark removed is the contrast: now
+        // nothing occupies the gutter and the text takes it.
+        cell.paragraphs[0].has_auto_num_bullet = false;
+        let plain = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        assert_eq!(
+            plain.lines[0].start_offset_emu, 0,
+            "with no mark authored at all, marL + indent applies"
+        );
+    }
+
+    /// **`a:spcBef` makes the row taller**, and opens its gap above the
+    /// paragraph that authors it rather than below.
+    ///
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide5's first body cell
+    /// authors `<a:spcBef><a:spcPts val="600"/>` on its text paragraph
+    /// -- 6pt, 8px at 96 DPI -- and PowerPoint makes that row 104px tall
+    /// against the 96px of the three below it. This engine read no
+    /// `a:spcBef` at all and made all four 96.
+    #[test]
+    fn table_cell_spc_bef_adds_height_above_a_later_paragraph() {
+        let mut cell = table_cell("second", Some(1200), Default::default(), None);
+        let mut first = cell.paragraphs[0].clone();
+        first.runs[0].text = "first".to_string();
+        cell.paragraphs.insert(0, first);
+        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+
+        cell.paragraphs[1].space_before = Some(xenon_model::tree::PctOrPts::Pts(600));
+        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+
+        const SIX_PT_EMU: i64 = 600 * 127;
+        assert_eq!(
+            spaced.height_emu - bare.height_emu,
+            SIX_PT_EMU,
+            "the cell grows by exactly the authored gap"
+        );
+        assert_eq!(spaced.lines[0].space_before_emu, 0, "nothing above line 0");
+        assert_eq!(
+            spaced.lines[1].space_before_emu, SIX_PT_EMU,
+            "the gap sits above the paragraph that authors it"
+        );
+    }
+
+    /// The cell's own FIRST paragraph takes no `a:spcBef` -- a gap there
+    /// would push the whole cell's text down inside a box PowerPoint
+    /// does not move it in. Same rule as ordinary shape text.
+    #[test]
+    fn table_cell_spc_bef_is_suppressed_on_the_cells_first_paragraph() {
+        let mut cell = table_cell("only", Some(1200), Default::default(), None);
+        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        cell.paragraphs[0].space_before = Some(xenon_model::tree::PctOrPts::Pts(600));
+        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        assert_eq!(
+            spaced.height_emu, bare.height_emu,
+            "a spcBef on the first paragraph changes nothing"
+        );
+        assert_eq!(spaced.lines[0].space_before_emu, 0);
     }
 
     #[test]
@@ -19528,6 +19794,8 @@ mod build_glyph_runs_wrapping_tests {
             paragraphs: vec![crate::table::RawTableParagraph {
                 runs: Vec::new(),
                 line_spacing_pct1000: None,
+                space_before: None,
+                has_auto_num_bullet: false,
                 end_para_sz_centipt: Some(1400),
                 mar_l_emu: 0,
                 indent_emu: 0,

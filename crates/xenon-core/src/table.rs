@@ -62,7 +62,7 @@
 //! [`element_text_in`]'s own naive inner-text search; PowerPoint never
 //! authors `a:t` as CDATA in practice).
 
-use xenon_model::tree::{AlignKind, AnchorKind};
+use xenon_model::tree::{AlignKind, AnchorKind, PctOrPts};
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
@@ -224,12 +224,49 @@ pub struct RawTableParagraph {
     /// line of this paragraph starts at, measured from the cell's own
     /// text box (i.e. inside `a:tcPr@marL`, not instead of it).
     pub mar_l_emu: i64,
+    /// `a:p/a:pPr/a:spcBef`'s own `a:spcPct`/`a:spcPts` value — the gap
+    /// PowerPoint opens **above** this paragraph, as a percentage of the
+    /// line height or an absolute point size, resolved to EMU at layout
+    /// time by [`crate::text::spacing_to_emu`] against the paragraph's
+    /// own size.
+    ///
+    /// **It changes the row's height, not just where the text sits.** A
+    /// cell is as tall as its content, so a gap this reader dropped made
+    /// the whole row short and every row below it slide up. On
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide5 the first body cell's
+    /// text paragraph authors `<a:spcBef><a:spcPts val="600"/>` — 6pt,
+    /// 8px at 96 DPI — and PowerPoint's own export makes that row 104px
+    /// tall against the 96px of the three below it. This engine made all
+    /// four 96 and placed the three lower rules 8px high.
+    ///
+    /// `None` for a paragraph that authors no `a:spcBef`, or whose
+    /// `a:spcBef` carries neither alternative — never a fabricated gap.
+    pub space_before: Option<PctOrPts>,
     /// `a:pPr@indent` in EMU (`0` when absent) — ECMA-376 §21.1.2.2.7's
     /// first-line offset. It moves the **bullet mark**, to
     /// `mar_l_emu + indent_emu`, and never the text: the hanging-indent
     /// idiom authors it negative so the mark sits back in the gutter the
     /// `marL` opened up.
     pub indent_emu: i64,
+    /// This paragraph authors `a:pPr/a:buAutoNum` — a numbered list.
+    ///
+    /// **Authored, not painted.** [`Self::bullet`] stays `a:buChar`-only
+    /// and this engine draws no number, but whether a mark was *authored*
+    /// is a different question from whether one is *drawn*, and the two
+    /// have different consumers. PowerPoint tabs a numbered paragraph's
+    /// text across to `marL` exactly as it does a bulleted one's, so its
+    /// first line has the same width as its continuation lines — widening
+    /// that line by `-indent` because this engine happens not to paint
+    /// the number wraps real text later than PowerPoint does. Measured on
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide28, whose table cells
+    /// carry `a:buAutoNum` paragraphs with `marL="342900"
+    /// indent="-342900"`: treating them as unbulleted cost +1.204 blur.
+    ///
+    /// `crate::render`'s own shape path draws the identical distinction
+    /// between `paragraph_paints_a_bullet` and
+    /// `paragraph_has_a_bullet_mark`; see those for the shape-side
+    /// fixtures.
+    pub has_auto_num_bullet: bool,
     /// `a:pPr/a:buChar` — the literal mark this paragraph is bulleted
     /// with, or [`None`] for `a:buNone` and for a paragraph that authors
     /// no bullet at all.
@@ -833,15 +870,18 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
             break;
         };
         let p_text = &rest[p_start..p_end];
-        let (mar_l_emu, indent_emu, bullet) = p_pr_indent_and_bullet(p_text);
+        let (mar_l_emu, indent_emu, bullet, has_auto_num_bullet) =
+            p_pr_indent_and_bullet(p_text);
         paragraphs.push(RawTableParagraph {
             runs: parse_runs(p_text),
             line_spacing_pct1000: p_pr_line_spacing_pct1000(p_text),
+            space_before: p_pr_spacing(p_text, "spcBef"),
             end_para_sz_centipt: find_tag_start(p_text, "endParaRPr")
                 .and_then(|start| extract_own_attr(p_text, start, "sz"))
                 .and_then(|v| v.parse().ok()),
             mar_l_emu,
             indent_emu,
+            has_auto_num_bullet,
             bullet,
             align: p_pr_align(p_text),
         });
@@ -863,12 +903,12 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
 /// group; a file that somehow authors both is saying "no bullet" last and
 /// loudest, and painting one anyway is the worse failure). `a:buAutoNum`
 /// is deliberately not handled — see [`RawTableParagraph::bullet`].
-fn p_pr_indent_and_bullet(p_text: &str) -> (i64, i64, Option<TableBullet>) {
+fn p_pr_indent_and_bullet(p_text: &str) -> (i64, i64, Option<TableBullet>, bool) {
     let Some(ppr_start) = find_tag_start(p_text, "pPr") else {
-        return (0, 0, None);
+        return (0, 0, None, false);
     };
     let Some(ppr_end) = find_tag_close(p_text, ppr_start, "pPr") else {
-        return (0, 0, None);
+        return (0, 0, None, false);
     };
     let span = &p_text[ppr_start..ppr_end];
     let mar_l = extract_own_attr(p_text, ppr_start, "marL")
@@ -890,7 +930,12 @@ fn p_pr_indent_and_bullet(p_text: &str) -> (i64, i64, Option<TableBullet>) {
                     .filter(|tf| !tf.is_empty()),
             })
     };
-    (mar_l, indent, bullet)
+    // `a:buNone` wins over this too, and for the same reason it wins
+    // over `a:buChar`: a paragraph authoring both is saying "no bullet"
+    // last and loudest.
+    let has_auto_num =
+        find_tag_start(span, "buNone").is_none() && find_tag_start(span, "buAutoNum").is_some();
+    (mar_l, indent, bullet, has_auto_num)
 }
 
 /// `a:p/a:pPr@algn` — this paragraph's own directly-authored horizontal
@@ -941,6 +986,36 @@ fn p_pr_line_spacing_pct1000(p_text: &str) -> Option<i32> {
     let lnspc = &span[lnspc_start..lnspc_end];
     let pct_start = find_tag_start(lnspc, "spcPct")?;
     extract_own_attr(lnspc, pct_start, "val")?.parse().ok()
+}
+
+/// `a:p/a:pPr/a:spcBef`'s (or `a:spcAft`'s) own `a:spcPct`/`a:spcPts`.
+///
+/// Scoped to the `a:pPr` span, and both hops are **direct** lookups
+/// inside their own wrapper, never a search across the paragraph: `a:pPr`
+/// also carries `a:lnSpc`, whose own `a:spcPct` is a line *height* and
+/// not an inter-paragraph gap at all, and confusing the two would
+/// silently rescale every line. `a:spcPct` is checked first because
+/// `CT_TextSpacing` is a choice group — at most one is ever present —
+/// the same ordering and the same `None`-when-unparseable posture
+/// `crate::diagram`'s own reader for this identical grammar uses.
+fn p_pr_spacing(p_text: &str, tag: &str) -> Option<PctOrPts> {
+    let ppr_start = find_tag_start(p_text, "pPr")?;
+    let ppr_end = find_tag_close(p_text, ppr_start, "pPr")?;
+    let span = &p_text[ppr_start..ppr_end];
+    let w_start = find_tag_start(span, tag)?;
+    let w_end = find_tag_close(span, w_start, tag)?;
+    let wrapper = &span[w_start..w_end];
+    if let Some(pct_start) = find_tag_start(wrapper, "spcPct") {
+        return extract_own_attr(wrapper, pct_start, "val")?
+            .parse()
+            .ok()
+            .map(PctOrPts::Pct);
+    }
+    let pts_start = find_tag_start(wrapper, "spcPts")?;
+    extract_own_attr(wrapper, pts_start, "val")?
+        .parse()
+        .ok()
+        .map(PctOrPts::Pts)
 }
 
 /// `a:p/a:r*` — a run with no `a:t` at all contributes an empty-text
