@@ -4383,11 +4383,30 @@ fn word_art_run_advance_emu(
     let Some(shaped) = RustybuzzShaper.shape(face, &shapeable_text(&run.text)) else {
         return shaped_total();
     };
-    shaped
+    let total: i64 = shaped
         .glyphs
         .iter()
         .map(|g| g.to_emu(i64::from(run.sz_centipt), upem).x_advance)
-        .sum()
+        .sum();
+    // **The fit has to measure the width the painter will actually
+    // set.** A substituted face that is merely nearest gets a per-family
+    // width correction (`crate::fonts::typeface_width_scale_pct1000`),
+    // applied to both its advances and its glyph outlines. Measuring the
+    // uncorrected width here and then painting the corrected one makes
+    // the fit solve for a narrower line than it gets, and the text
+    // overruns the band it was fitted into -- measured on
+    // `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx`,
+    // whose `Arial Black` WordArt went 10.901 -> 15.402 blur when the
+    // correction landed in the painter but not here.
+    //
+    // `100_000` is a no-op, which is every metric-identical
+    // substitution and so almost every WordArt run.
+    let scale = word_art_run_typeface(shape, run, font_scheme)
+        .map_or(100_000, |t| crate::fonts::typeface_width_scale_pct1000(&t, true));
+    if scale == 100_000 {
+        return total;
+    }
+    round_emu(i128::from(total) * i128::from(scale), 100_000)
 }
 
 /// The bundled face `crate::render::run_font_bytes` will choose for this
@@ -4417,6 +4436,44 @@ fn word_art_run_advance_emu(
 /// `crate::fonts::face_covering_text`'s missing-glyph swap (which
 /// short-circuits for ASCII anyway). `None` leaves the fit measuring
 /// what it measured before — no better, and no worse.
+/// The authored typeface name this WordArt run resolves to, by the same
+/// tiers [`word_art_run_face`] uses to pick its face -- factored out so
+/// the fit solve and the face selection cannot disagree about which font
+/// the run is in.
+fn word_art_run_typeface(
+    shape: &Shape,
+    run: &ResolvedTextRun,
+    font_scheme: &FontScheme,
+) -> Option<String> {
+    let para = shape
+        .body
+        .as_ref()?
+        .paragraphs
+        .get(usize::try_from(run.paragraph_index).ok()?)?;
+    let authored = para.runs.get(usize::try_from(run.run_index).ok()?)?;
+    let r_pr = authored.r_pr.as_ref();
+    let authored_typeface = r_pr
+        .and_then(|p| p.latin.as_ref())
+        .map(|f| f.typeface.as_str())
+        .filter(|t| !t.is_empty());
+    match authored_typeface.map(classify_typeface) {
+        Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
+        Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
+        Some(TypefaceRef::UnknownReference) => None,
+        Some(TypefaceRef::Name) => authored_typeface,
+        None => None,
+    }
+    .or_else(|| {
+        if is_title_placeholder(shape) {
+            font_scheme.major_latin.as_deref()
+        } else {
+            font_scheme.minor_latin.as_deref()
+        }
+    })
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
+}
+
 fn word_art_run_face(
     shape: &Shape,
     run: &ResolvedTextRun,
@@ -10946,11 +11003,16 @@ mod tests {
     /// `a:latin typeface="Arial Black"` with no `a:rPr@b` of its own is
     /// *painted* in the bundled family's BOLD -- a heavy weight named in
     /// the family name is a weight, not decoration -- so the WordArt fit
-    /// has to measure it there too. Carlito Bold is 3.18% wider than
-    /// Carlito Regular across `lo_oox_tdf139618_WordArtBitmapFill`'s own
-    /// "Birthday" (7268 font units against 7044), and fitting on the
-    /// regular is what used to push that fixture's painted line past its
-    /// own shape box.
+    /// has to measure it there too. Fitting on the regular is what used
+    /// to push `lo_oox_tdf139618_WordArtBitmapFill`'s painted line past
+    /// its own shape box.
+    ///
+    /// **The family is Liberation Sans, not Carlito**: `Arial Black` is
+    /// an Arial and is substituted as one ([`family_for_typeface`]'s own
+    /// arm). It reached the generic Carlito default before, which was
+    /// the wrong family twice over -- a Calibri-metric face standing in
+    /// for an Arial-metric one. The weight half of this test is
+    /// unchanged and is what it has always been about.
     #[test]
     fn word_art_run_face_takes_the_bold_cut_a_heavy_family_name_implies() {
         let shape = word_art_shape("Arial Black", "Birthday");
@@ -10963,12 +11025,16 @@ mod tests {
         // fn`, so the `include_bytes!` blob it hands back is free to be a
         // separately-materialized copy of the same bytes.
         assert!(
-            face.is_some_and(|f| f == crate::fonts::CARLITO_BOLD),
+            face.is_some_and(|f| f == crate::fonts::LIBERATION_SANS_BOLD),
             "Arial Black must measure against the bold cut it paints with"
         );
         assert!(
-            face.is_some_and(|f| f != CARLITO_REGULAR),
+            face.is_some_and(|f| f != crate::fonts::LIBERATION_SANS_REGULAR),
             "and specifically not the regular this module shaped it with"
+        );
+        assert!(
+            face.is_some_and(|f| f != crate::fonts::CARLITO_BOLD),
+            "and no longer the generic default's bold either"
         );
     }
 

@@ -478,6 +478,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Lucida Sans Unicode` | Liberation Sans | `1.0905` |
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
+/// | `Arial Black` | Liberation Sans Bold | `1.1461` |
 ///
 /// **The ratio depends on the WEIGHT whenever the two faces differ in
 /// it.** `Verdana` has a real bold, wider still than Liberation Sans
@@ -508,6 +509,10 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // this family's bold runs on the regular substitute, so both are
         // measured against the same face.
         109_050
+    } else if t.eq_ignore_ascii_case("Arial Black") {
+        // Always set in the bold substitute (`typeface_is_heavy`), so
+        // one ratio covers it whatever `@b` the run authors.
+        114_610
     } else if t.eq_ignore_ascii_case("Verdana") {
         if bold {
             118_790
@@ -539,6 +544,7 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
 /// | `Verdana`            | [`FontFamily::LiberationSans`]    |
 /// | `Lucida Sans Unicode`| [`FontFamily::LiberationSans`]    |
+/// | `Arial Black`        | [`FontFamily::LiberationSans`]    |
 ///
 /// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
 /// unrecognized name — falls back to [`FontFamily::Carlito`], this
@@ -599,6 +605,19 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// per-family advance compensation -- a separate change with its own
 /// decision and its own corpus A/B, not something to fold in here.
 ///
+/// **`"Arial Black"` is an Arial, and is substituted as one.** It
+/// reached the generic Carlito default before, which is the wrong
+/// family twice over: a Calibri-metric face standing in for an
+/// Arial-metric one, and a regular design standing in for a heavy one.
+/// [`typeface_is_heavy`] already selected the bold weight for it, so
+/// only the family was wrong. Against Liberation Sans Bold it is 14.6%
+/// wide; against Carlito Bold, 32.8%. Correcting the smaller of the two
+/// errors is both the safer arithmetic and the right family -- see
+/// [`typeface_width_scale_pct1000`] for the residual.
+///
+/// This is an exact arm, not a prefix one: `Arial Narrow` is a
+/// genuinely narrower design and is still deliberately unmapped.
+///
 /// **The match stays exact, not prefix.** `Lucida Sans`, `Lucida
 /// Grande` and `Lucida Console` are different designs -- the last of
 /// them monospaced -- and none is claimed by this arm; they continue to
@@ -652,6 +671,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         || trimmed.eq_ignore_ascii_case("Helvetica")
         || trimmed.eq_ignore_ascii_case("Verdana")
         || trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
+        || trimmed.eq_ignore_ascii_case("Arial Black")
     {
         FontFamily::LiberationSans
     } else {
@@ -2501,6 +2521,32 @@ mod tests {
         assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Grande"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Console"), FontFamily::Carlito);
+    }
+
+    /// `Arial Black` is an Arial and is substituted as one. It reached
+    /// the generic Carlito default before -- a Calibri-metric face
+    /// standing in for an Arial-metric one, 32.8% narrow against the
+    /// real thing where Liberation Sans Bold is 14.6% narrow.
+    #[test]
+    fn family_for_typeface_maps_arial_black_to_the_arial_substitute() {
+        assert_eq!(
+            family_for_typeface("Arial Black"),
+            FontFamily::LiberationSans
+        );
+        assert_eq!(family_for_typeface("arial black"), FontFamily::LiberationSans);
+        // Still exact, not prefix: `Arial Narrow` is a genuinely
+        // narrower design and stays deliberately unmapped.
+        assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::Carlito);
+    }
+
+    /// Its width correction is one number: `typeface_is_heavy` always
+    /// selects the bold substitute for it, so there is no regular cut to
+    /// measure a second ratio against.
+    #[test]
+    fn typeface_width_scale_for_arial_black_is_weight_independent() {
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", true), 114_610);
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", false), 114_610);
+        assert!(typeface_is_heavy("Arial Black"));
     }
 
     #[test]
