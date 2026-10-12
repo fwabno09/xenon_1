@@ -7908,10 +7908,6 @@ mod tests {
         assert_eq!(lst_style_level_solid_fill(&bag, 0), None);
     }
 
-    /// A deeper level (`a:lvl3pPr` = 0-based level 2) resolves its own
-    /// distinct color, not level 1's -- proof `lvl_ppr_tag_name` picks the
-    /// exact requested level, not just "the first level found".
-    #[test]
     #[test]
     fn resolve_def_rpr_color_in_reads_a_paragraphs_own_ppr_def_rpr() {
         let (scheme, map) = scheme_and_map();
@@ -7970,6 +7966,9 @@ mod tests {
         }
     }
 
+    /// A deeper level (`a:lvl3pPr` = 0-based level 2) resolves its own
+    /// distinct color, not level 1's -- proof `lvl_ppr_tag_name` picks the
+    /// exact requested level, not just "the first level found".
     #[test]
     fn lst_style_level_solid_fill_reads_the_exact_requested_level() {
         let bag = bag_with(
