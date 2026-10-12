@@ -438,6 +438,33 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
 /// changed and not one regression** -- `GeomLec1_s12` 16.007 -> 14.699,
 /// `GeomLec1_s8` 11.326 -> 10.109, `GeomLec1_s4` 5.861 -> 5.106.
 ///
+/// **And then nothing emboldens it -- which is measured, not an
+/// oversight.** The obvious completion is to apply the faux-bold stroke
+/// (`xenon_raster::render`'s own `FAUX_BOLD_WIDTH_RATIO`) on top of the
+/// regular face, since PowerPoint plainly does thicken these runs:
+/// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide7's `Euclid`
+/// is visibly heavier in both PowerPoint's own export and LibreOffice's
+/// than it is here. It was tried, and every stroke width makes the
+/// corpus worse. Over the 16 ground-truth points the change can reach,
+/// against this engine's own unstroked rendering:
+///
+/// | stroke ratio | subset blur | delta |
+/// |---|---|---|
+/// | none (today) | `179.651` | — |
+/// | `0.01` | `181.621` | `+1.97` |
+/// | `0.02` | `184.213` | `+4.56` |
+/// | `0.03` | `187.802` | `+8.15` |
+/// | `0.05` | `195.479` | `+15.83` |
+/// | `0.08` (the faux-bold constant) | `209.039` | `+29.39` |
+///
+/// The response is linear in the ratio and extrapolates through zero, so
+/// there is no better width to find -- not one of the 16 improved at any
+/// setting. Liberation Sans Regular is already heavy enough, relative to
+/// Lucida Sans Unicode at the same size, to stand in for PowerPoint's
+/// synthesized weight; adding ink overshoots. Anyone reaching for this
+/// again should expect the same answer unless the substitute family
+/// changes.
+///
 /// Deliberately a named single entry rather than a guess: `Verdana`,
 /// `Tahoma` and the Croscore families all ship real bolds, and claiming
 /// otherwise would make their bold runs too light. A family this engine
