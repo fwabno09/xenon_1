@@ -1726,6 +1726,58 @@ fn collect_text_insets(
                     .map_or(PresetTextRect::BoundingBox, |sp_pr| {
                         crate::shape_kind::prst_geom_text_rect(&sp_pr.unknown)
                     });
+                // **The four insets resolve on the placeholder chain**,
+                // for exactly the reason `@anchor` just below does: a
+                // placeholder's `a:bodyPr` inherits attribute by
+                // attribute from the layout's shape of the same type and
+                // then the master's, and only an attribute no tier
+                // authors reaches ECMA's own default.
+                //
+                // Reading the shape's own `a:bodyPr` alone, as this did,
+                // turns "the master set this to zero and the slide said
+                // nothing" into "nobody set it, so use 91440" -- and
+                // zeroed insets on a title placeholder are a standard
+                // PowerPoint template idiom, not an exotic one.
+                // `Test_Examples/pptx/poi_KEY02.pptx` is the measured
+                // case: its master's title placeholder authors
+                // `lIns="0" tIns="0" rIns="0" bIns="0"`, its layout's
+                // `ctrTitle` authors an `a:bodyPr` carrying only
+                // `<a:noAutofit/>`, and its slide authors a bare
+                // `<a:bodyPr/>`. PowerPoint's own export starts that
+                // title's ink at x 56 of 1280 and this engine started it
+                // at x 66 -- 10px, which is [`DEFAULT_INSET_L_EMU`]
+                // (91440 EMU = 9.6px) applied where the file said zero.
+                //
+                // `fn` pointers rather than one generic helper because
+                // each side picks a different field off the same
+                // `BodyPr`, and `resolve_placeholder_property` is
+                // generic over its own closure.
+                let chain_inset = |pick: fn(&BodyPr) -> Option<i64>| -> Option<i64> {
+                    s.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| pick(candidate.body.as_ref()?.body_pr.as_ref()?),
+                        )
+                        .map(|(value, _level)| value)
+                    })
+                };
+                let own_inset = |pick: fn(&BodyPr) -> Option<i64>| -> Option<i64> {
+                    body.body_pr.as_ref().and_then(|bp| pick(bp))
+                };
+                insets.l = own_inset(|bp| bp.inset_l)
+                    .or_else(|| chain_inset(|bp| bp.inset_l))
+                    .unwrap_or(d.l);
+                insets.t = own_inset(|bp| bp.inset_t)
+                    .or_else(|| chain_inset(|bp| bp.inset_t))
+                    .unwrap_or(d.t);
+                insets.r = own_inset(|bp| bp.inset_r)
+                    .or_else(|| chain_inset(|bp| bp.inset_r))
+                    .unwrap_or(d.r);
+                insets.b = own_inset(|bp| bp.inset_b)
+                    .or_else(|| chain_inset(|bp| bp.inset_b))
+                    .unwrap_or(d.b);
                 // Own direct `@anchor` first (direct always wins), then
                 // the placeholder chain, then ECMA's own `t` terminal
                 // default -- see `resolve_slide_text_insets_with_chain`'s
@@ -10268,6 +10320,136 @@ mod tests {
             AnchorKind::Center,
             "an anchor-silent own/layout a:bodyPr must fall through to the \
              master placeholder's own anchor=\"ctr\""
+        );
+    }
+
+    /// **The four insets resolve on the placeholder chain**, exactly as
+    /// `@anchor` does, and a tier's own zero is a real zero.
+    ///
+    /// `Test_Examples/pptx/poi_KEY02.pptx` is the measured case: its
+    /// master's title placeholder authors `lIns="0" tIns="0" rIns="0"
+    /// bIns="0"`, its layout's `ctrTitle` an `a:bodyPr` carrying only
+    /// `<a:noAutofit/>`, and its slide a bare `<a:bodyPr/>`. Reading the
+    /// shape's own `a:bodyPr` alone turned "the master set zero and
+    /// nobody overrode it" into "nobody set it, so use 91440", and
+    /// PowerPoint's own export starts that title's ink 10px -- one
+    /// `DEFAULT_INSET_L_EMU` -- left of where this engine started it.
+    #[test]
+    fn resolve_slide_text_insets_with_chain_inherits_the_masters_placeholder_insets() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("Test file", None)])],
+                Some(body_pr_with_autofit(None)),
+            )),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(body_pr_with_autofit(None)))),
+        )]);
+        let mut master_body_pr = body_pr_with_autofit(None);
+        master_body_pr.inset_l = Some(0);
+        master_body_pr.inset_t = Some(0);
+        master_body_pr.inset_r = Some(0);
+        master_body_pr.inset_b = Some(0);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(master_body_pr))),
+        )]);
+        let insets = resolve_slide_text_insets_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+        );
+        assert_eq!(insets.len(), 1);
+        assert_eq!(
+            (insets[0].1.l, insets[0].1.t, insets[0].1.r, insets[0].1.b),
+            (0, 0, 0, 0),
+            "an inset-silent own/layout a:bodyPr must fall through to the \
+             master placeholder's own zeros, not to the ECMA defaults"
+        );
+    }
+
+    /// Direct authoring wins over the chain, per side independently: a
+    /// shape that authors only `@lIns` keeps its own left margin and
+    /// still inherits the other three.
+    #[test]
+    fn resolve_slide_text_insets_prefers_the_shapes_own_inset_over_the_chain() {
+        let mut own_body_pr = body_pr_with_autofit(None);
+        own_body_pr.inset_l = Some(182_880);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("X", None)])],
+                Some(own_body_pr),
+            )),
+        )]);
+        let mut master_body_pr = body_pr_with_autofit(None);
+        master_body_pr.inset_l = Some(0);
+        master_body_pr.inset_r = Some(0);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(master_body_pr))),
+        )]);
+        let insets = resolve_slide_text_insets_with_chain(&tree, None, Some(&master_shapes));
+        assert_eq!(insets[0].1.l, 182_880, "the shape's own @lIns wins");
+        assert_eq!(insets[0].1.r, 0, "and the master's own @rIns still reaches it");
+        assert_eq!(
+            insets[0].1.t, DEFAULT_INSET_T_EMU,
+            "a side no tier authors is still ECMA's default"
+        );
+    }
+
+    /// The layout is the nearer tier and outranks the master, side by
+    /// side -- the same ordering `resolve_placeholder_property` gives
+    /// `@anchor`.
+    #[test]
+    fn resolve_slide_text_insets_takes_the_layouts_inset_over_the_masters() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(
+                vec![para_with_runs(vec![run_with("X", None)])],
+                Some(body_pr_with_autofit(None)),
+            )),
+        )]);
+        let mut layout_body_pr = body_pr_with_autofit(None);
+        layout_body_pr.inset_l = Some(45_720);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "ctrTitle",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(layout_body_pr))),
+        )]);
+        let mut master_body_pr = body_pr_with_autofit(None);
+        master_body_pr.inset_l = Some(0);
+        master_body_pr.inset_t = Some(0);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_body_pr(vec![], Some(master_body_pr))),
+        )]);
+        let insets = resolve_slide_text_insets_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+        );
+        assert_eq!(insets[0].1.l, 45_720, "the layout is the nearer tier");
+        assert_eq!(
+            insets[0].1.t, 0,
+            "a side the layout is silent about still reaches the master"
         );
     }
 
