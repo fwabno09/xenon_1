@@ -3667,10 +3667,29 @@ pub fn resolve_shape_soft_edge_full(
 /// Every shape's (id, [`ResolvedSoftEdge`]) pair in `tree` that resolves
 /// one ([`resolve_shape_soft_edge_full`]) -- [`resolve_slide_shadows`]'s
 /// own effect-category sibling, identical descent (groups recursed into,
-/// [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] skipped -- a picture
-/// has no `p:spPr`-style effect authoring tested here, a graphic frame has
-/// no `p:spPr`/`p:style` at all) and identical "no placeholder-chain
-/// inheritance" v1 scope gap.
+/// [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] skipped) and
+/// identical "no placeholder-chain inheritance" v1 scope gap.
+///
+/// **The picture exclusion is a known gap, not an untested assumption.**
+/// It used to read "a picture has no `p:spPr`-style effect authoring
+/// tested here", and the corpus disproves that premise:
+/// `Test_Examples/pptx/lo_sd_croppedTo0.pptx`'s second `p:pic` authors
+/// `<a:effectLst><a:softEdge rad="127000"/></a:effectLst>` inside its own
+/// `p:spPr`, and PowerPoint's own export feathers that image's edge over
+/// roughly 13px where this engine draws it crisp -- 1.981 blur against
+/// LibreOffice's 0.454, which does feather it.
+///
+/// Adding the `ShapeNode::Picture` arm here would not fix it on its own.
+/// `xenon_raster::render::paint_soft_edge_fill` takes a single solid
+/// `Rgba8` and lays down concentric rings of it, which is the right model
+/// for a shape fill and no model at all for an image: feathering a
+/// picture means attenuating the image's own alpha toward its edge, a
+/// raster capability this backend does not have yet. Resolving the effect
+/// without it would produce a value nothing consumes. Both halves belong
+/// in one change, with its own corpus A/B.
+///
+/// A graphic frame stays excluded for the original reason, which still
+/// holds: it has no `p:spPr`/`p:style` at all.
 #[must_use]
 pub fn resolve_slide_soft_edges(
     tree: &ShapeTree,
