@@ -4880,6 +4880,28 @@ fn resolve_shape_text_runs(
                     // [`default_text_style_sz_centipt`]'s own doc comment
                     // for why this tier sits below (not instead of) the
                     // master `p:txStyles` one just above.
+                    //
+                    // **A shape that is not a placeholder reaches this
+                    // tier DIRECTLY, skipping the master, and that is
+                    // measured rather than assumed.** The reading that
+                    // `p:txStyles/p:otherStyle` is the tier such a shape
+                    // should fall to first is a natural one -- it is what
+                    // the name suggests, and `tx_style_name_for_ph_type`
+                    // already sends every non-title, non-body placeholder
+                    // there. It was implemented and A/B'd, and PowerPoint
+                    // disagrees: 13 ground-truth points moved and **every
+                    // one got worse**, +34.61 blur in total, with
+                    // `poi_aascu.org_hbcu_leadershipsummit_cooper_`
+                    // slide9 alone going 2.732 -> 16.763.
+                    //
+                    // `Test_Examples/pptx/lo_oox_tdf151008_eaVertAnchor.
+                    // pptx` is the clean single-variable case: its six
+                    // plain text boxes author no `sz`, its master's
+                    // `p:otherStyle` says `1512` and its
+                    // `p:defaultTextStyle` says `1800`. Measured on
+                    // PowerPoint's own export, one of its blocks inks 70
+                    // rows; this engine inks 70 at `1800` and 81 at
+                    // `1512`. The far tier is the right one.
                     presentation_tree
                         .and_then(|pt| default_text_style_sz_centipt(pt, level))
                 });
