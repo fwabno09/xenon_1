@@ -1439,19 +1439,40 @@ fn paint_scene(
             PathKind::RightArrow { .. } | PathKind::LeftArrow { .. } => {
                 // A real per-shape `w`/`h` formula, not a fixed point
                 // list (`PathKind::arrow_points`'s own doc comment has
-                // the full fetched-formula derivation) — `local_ext` is
-                // the shape's own *true* pre-rotation/-flip authored
-                // width/height, the ECMA-376 guide formulas for this
-                // preset are defined in terms of; the AABB derived from
-                // `quad`'s own corners would be wrong here for a rotated
-                // arrow (rotation is folded into `quad`, not `local_ext`).
+                // the full fetched-formula derivation). Pre-rotation,
+                // pre-flip: the AABB derived from `quad`'s own corners
+                // would be wrong here for a rotated arrow, since rotation
+                // is folded into `quad` and not into the extent.
                 // `arrow_points` is `None` only for a degenerate non-
                 // positive extent (or a kind other than these two, which
                 // never reaches this arm) — falls back to a zero-area
                 // point list, painting nothing, same "degrade, don't
                 // panic" posture the polygon arm's own empty-slice
                 // fallback above already has.
-                let (w, h) = src.local_ext;
+                //
+                // **`device_ext`, not `local_ext`: the box the shape
+                // actually occupies, after any ancestor group's
+                // child-space remap.** These formulas turn on `ss =
+                // min(w, h)`, and that is the one term a remap can
+                // change the meaning of. A UNIFORM remap cannot: `ss` and
+                // `w` scale together, so the head's own `ss * a2 / (100000
+                // * w)` share of the width is identical either way, and
+                // every arrow outside a remapping group is likewise
+                // unaffected (`device_ext` returns the authored extent
+                // unchanged for one). A NON-UNIFORM remap can, and
+                // PowerPoint resolves it against the remapped box.
+                //
+                // Measured on `Test_Examples/pptx/poi_63200.pptx`, whose
+                // group stretches its children 14.86x in x against
+                // 10.17x in y. Its `rightArrow` authors no `a:avLst`, so
+                // both adjusts are the 50000 default. Against the
+                // authored 353445x243949 box the head is `ss/w * 0.5` =
+                // 34.5% of the width; against the remapped box it is
+                // 23.6%. On the 96-DPI export that places the head's own
+                // notch at x 1077 and x 1137 respectively: PowerPoint
+                // puts it at 1138, LibreOffice at 1137, and this engine
+                // put it at 1077.
+                let (w, h) = resolved.device_ext(src.id).unwrap_or(src.local_ext);
                 let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
                 if let Some(image) = &image {
                     // The arrow outline inscribed in `quad`, not the full

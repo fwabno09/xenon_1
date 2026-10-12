@@ -5501,6 +5501,85 @@ fn collect<'a>(node: &'a SceneNode, out: &mut Vec<&'a SceneNode>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    /// **The arrowhead's share of the width turns on `ss = min(w, h)`,
+    /// so which box that is measured in decides the geometry** -- and
+    /// `crate::render::paint_scene` measures it in the box the shape
+    /// actually occupies, after any ancestor group's child-space remap,
+    /// not the authored one.
+    ///
+    /// This pins the arithmetic for both, using
+    /// `Test_Examples/pptx/poi_63200.pptx`'s own numbers: a `rightArrow`
+    /// authoring no `a:avLst` (so both adjusts default to 50000) in a
+    /// `353445 x 243949` box, inside a group that stretches its children
+    /// 14.86x in x against 10.17x in y.
+    ///
+    /// Against the authored box the head takes 34.5% of the width;
+    /// against the remapped one, 23.6%. On the deck's own 96-DPI export
+    /// those place the head's notch at x 1077 and x 1137: PowerPoint puts
+    /// it at 1138 and LibreOffice at 1137, which is how the remapped box
+    /// was identified as the right one.
+    ///
+    /// A UNIFORM remap cannot change the answer -- `ss` and `w` scale
+    /// together -- which is why this only ever moves a shape inside a
+    /// non-uniformly remapping group, and why every arrow outside one is
+    /// untouched.
+    #[test]
+    fn an_arrows_head_share_is_measured_in_whichever_box_it_is_given() {
+        let kind = PathKind::RightArrow {
+            adj1: 50_000,
+            adj2: 50_000,
+        };
+        // `k` is the head length over the HALF width, since the local
+        // frame spans [-1, 1]; the head's share of the full width is
+        // therefore `k / 2`, and `1 - k` is the notch's own local x.
+        let share = |w: i64, h: i64| -> f32 {
+            let p = kind.arrow_points(w, h).expect("non-degenerate");
+            // vertex 1 is the notch, at local x = 1 - k.
+            (1.0 - p[1].0) / 2.0
+        };
+
+        let authored = share(353_445, 243_949);
+        // The same box after the group's own 14.86x / 10.17x stretch.
+        let remapped = share(353_445 * 1486 / 100, 243_949 * 1017 / 100);
+
+        assert!(
+            (authored - 0.345).abs() < 0.002,
+            "authored box: head takes {authored} of the width, expected ~0.345"
+        );
+        assert!(
+            (remapped - 0.236).abs() < 0.002,
+            "remapped box: head takes {remapped} of the width, expected ~0.236"
+        );
+        assert!(
+            remapped < authored,
+            "the stretch is wider than tall, so the head is a SMALLER \
+             share of the remapped box: {remapped} vs {authored}"
+        );
+    }
+
+    /// A uniform remap leaves the share alone -- the invariant that keeps
+    /// every arrow outside a non-uniformly remapping group byte-identical.
+    #[test]
+    fn a_uniform_remap_does_not_move_an_arrows_head() {
+        let kind = PathKind::RightArrow {
+            adj1: 50_000,
+            adj2: 50_000,
+        };
+        let share = |w: i64, h: i64| -> f32 {
+            let p = kind.arrow_points(w, h).expect("non-degenerate");
+            (1.0 - p[1].0) / 2.0
+        };
+        let authored = share(353_445, 243_949);
+        for scale in [2, 5, 13] {
+            let scaled = share(353_445 * scale, 243_949 * scale);
+            assert!(
+                (scaled - authored).abs() < 1e-6,
+                "a {scale}x uniform scale changed the head share: \
+                 {scaled} vs {authored}"
+            );
+        }
+    }
+
     use super::*;
     use xenon_layout::affine::{shape_local_transform, Affine2Fx};
     use xenon_layout::scene::{ObjectId, ResolvedShape};
