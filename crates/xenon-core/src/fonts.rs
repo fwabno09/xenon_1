@@ -2662,11 +2662,15 @@ mod tests {
         // `Segoe UI` is here on purpose and is the strongest of the three:
         // it is not unmapped for want of measuring. Over this corpus it is
         // `0.9881` of Liberation Sans against `1.0799` of Carlito, which
-        // argues for an arm -- and a full-corpus A/B of exactly that arm
-        // cost **+0.77 blur** across the two points it reaches, because
-        // the real error on them was the placeholder inset chain, not the
-        // family. Measured nearness is not sufficient grounds for an arm;
-        // a measured corpus gain is.
+        // argues for an arm -- and an A/B of exactly that arm costs blur
+        // rather than saving it. It was measured twice. The first run,
+        // before `resolve_slide_text_insets_with_chain` learned to inherit
+        // a placeholder's `a:bodyPr` insets, cost **+0.77** over the two
+        // points it reaches; most of that was the inset error being
+        // attributed to the font. Re-measured after that landed, the arm
+        // still costs **+0.21** (`poi_KEY02` 3.180 -> 3.392). Measured
+        // nearness is not sufficient grounds for an arm; a measured corpus
+        // gain is.
         for name in ["Papyrus", "Segoe UI", "Futura Lt BT"] {
             assert_eq!(
                 family_for_typeface(name),
