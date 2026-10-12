@@ -506,6 +506,8 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
+/// | `Tahoma` | Liberation Sans | `0.9968` |
+/// | `Tahoma` **bold** | Liberation Sans Bold | `1.0583` |
 ///
 /// **The ratio depends on the WEIGHT whenever the two faces differ in
 /// it.** `Verdana` has a real bold, wider still than Liberation Sans
@@ -522,12 +524,11 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// That is the trade this engine is making deliberately -- a correct
 /// line break with slightly loose tracking, over a wrong line break.
 ///
-/// **Not included, deliberately**: `Tahoma`, which this engine
-/// substitutes with Carlito rather than Liberation Sans (it has no arm
-/// in [`family_for_typeface`]), so a ratio measured against Liberation
-/// Sans would be the wrong correction for the face actually selected.
-/// Measuring it against Carlito, and deciding whether Tahoma should have
-/// an arm at all, is its own change with its own corpus A/B.
+/// `Tahoma` was the deferral this table used to name. It now has an arm
+/// in [`family_for_typeface`], so the ratio above really is measured
+/// against the face that gets selected. Its two rows were measured at
+/// 2048 px for the reason the note below gives — the regular cut's
+/// correction is a third of one percent.
 #[must_use]
 pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
     let t = typeface.trim_ascii();
@@ -540,6 +541,12 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // Always set in the bold substitute (`typeface_is_heavy`), so
         // one ratio covers it whatever `@b` the run authors.
         114_610
+    } else if t.eq_ignore_ascii_case("Tahoma") {
+        if bold {
+            105_829
+        } else {
+            99_678
+        }
     } else if t.eq_ignore_ascii_case("Verdana") {
         if bold {
             118_790
@@ -572,6 +579,7 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// | `Verdana`            | [`FontFamily::LiberationSans`]    |
 /// | `Lucida Sans Unicode`| [`FontFamily::LiberationSans`]    |
 /// | `Arial Black`        | [`FontFamily::LiberationSans`]    |
+/// | `Tahoma`             | [`FontFamily::LiberationSans`]    |
 ///
 /// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
 /// unrecognized name — falls back to [`FontFamily::Carlito`], this
@@ -631,6 +639,25 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// either a Lucida-metric face (no free one is known) or deliberate
 /// per-family advance compensation -- a separate change with its own
 /// decision and its own corpus A/B, not something to fold in here.
+///
+/// **`"Tahoma"` is advance-identical to Liberation Sans and 8.9% off
+/// Carlito**, so it moves to the family it actually matches. Over every
+/// character of slide text in this corpus Tahoma measures `0.9968` of
+/// Liberation Sans Regular — closer than `Verdana`, `Lucida Sans
+/// Unicode` or `Arial Black`, and close enough that the residual would
+/// be arguable if the alternative were not `1.0894` of the Carlito it
+/// reached as an unknown family. Its **bold** is a genuinely wider cut
+/// (`1.0583` of Liberation Sans Bold), so the two weights take different
+/// ratios in [`typeface_width_scale_pct1000`], as `Verdana`'s do.
+///
+/// This arm was deliberately deferred when `Verdana`'s went in, with the
+/// note that a ratio measured against Liberation Sans would be the wrong
+/// correction while the family still resolved to Carlito. That is what
+/// this change settles: the family first, then the residual.
+///
+/// `Tahoma`'s own narrower sibling is not claimed — there is no
+/// `Tahoma Narrow`, and `Verdana`/`Segoe UI` keep their own arms or
+/// their own absence.
 ///
 /// **`"Arial Black"` is an Arial, and is substituted as one.** It
 /// reached the generic Carlito default before, which is the wrong
@@ -699,6 +726,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         || trimmed.eq_ignore_ascii_case("Verdana")
         || trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
         || trimmed.eq_ignore_ascii_case("Arial Black")
+        || trimmed.eq_ignore_ascii_case("Tahoma")
     {
         FontFamily::LiberationSans
     } else {
@@ -2510,11 +2538,17 @@ mod tests {
     /// must not get one: `Arial`/Liberation Sans and `Calibri`/Carlito
     /// both measure exactly `1.0000` over this corpus. Anything unmapped
     /// is left alone too, rather than guessed at.
+    ///
+    /// `Tahoma` stood in this list while it had no arm in
+    /// [`family_for_typeface`] and so no face to be corrected against. It
+    /// has one now, and two measured ratios with it, so it has graduated
+    /// to [`typeface_width_scale_for_tahoma_is_weight_keyed`] — the same
+    /// path `Verdana` and `Lucida Sans Unicode` took out of here.
     #[test]
     fn typeface_width_scale_is_neutral_for_everything_it_has_not_measured() {
         for name in [
             "Arial", "Helvetica", "Calibri", "Times New Roman", "Courier New",
-            "Cambria", "Tahoma", "Papyrus", "", "   ",
+            "Cambria", "Segoe UI", "Papyrus", "", "   ",
         ] {
             for bold in [false, true] {
                 assert_eq!(
@@ -2548,6 +2582,35 @@ mod tests {
         assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Grande"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Console"), FontFamily::Carlito);
+    }
+
+    /// `Tahoma` is advance-identical to Liberation Sans (`0.9968` over
+    /// this corpus) and 8.9% off the Carlito it reached as an unknown
+    /// family, so it moves to the family it actually matches. The arm
+    /// was deliberately deferred when `Verdana`'s went in, on the stated
+    /// grounds that a ratio measured against Liberation Sans is the
+    /// wrong correction while the family still resolves to Carlito.
+    #[test]
+    fn family_for_typeface_maps_tahoma_to_the_arial_substitute() {
+        assert_eq!(family_for_typeface("Tahoma"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("tahoma"), FontFamily::LiberationSans);
+        assert_eq!(family_for_typeface("  TAHOMA  "), FontFamily::LiberationSans);
+        // Exact, not prefix.
+        assert_eq!(family_for_typeface("Tahoma Negreta"), FontFamily::Carlito);
+    }
+
+    /// Its two weights take different ratios: the regular cut is within a
+    /// third of a percent of Liberation Sans Regular, while Tahoma Bold
+    /// is a genuinely wider design than Liberation Sans Bold.
+    #[test]
+    fn typeface_width_scale_for_tahoma_is_weight_keyed() {
+        assert_eq!(typeface_width_scale_pct1000("Tahoma", false), 99_678);
+        assert_eq!(typeface_width_scale_pct1000("Tahoma", true), 105_829);
+        assert_eq!(typeface_width_scale_pct1000("  tahoma ", false), 99_678);
+        // A near name is not this family and takes no correction.
+        assert_eq!(typeface_width_scale_pct1000("Tahoma Negreta", false), 100_000);
+        // Not a heavy design, so it does not force the bold face.
+        assert!(!typeface_is_heavy("Tahoma"));
     }
 
     /// `Arial Black` is an Arial and is substituted as one. It reached
@@ -2589,13 +2652,22 @@ mod tests {
     /// happen incidentally.
     #[test]
     fn family_for_typeface_default_fallback_is_still_carlito_after_the_arial_arm_landed() {
-        // `Verdana`, and now `Lucida Sans Unicode`, used to stand in
-        // this list and each has a named arm of its own
+        // `Verdana`, `Lucida Sans Unicode` and now `Tahoma` used to stand
+        // in this list and each has a named arm of its own
         // ([`family_for_typeface`]'s own table). The pin is unchanged in
         // intent: it guards the generic DEFAULT, not any particular
         // name's absence from the table, so the names left are ones that
         // remain genuinely unmapped.
-        for name in ["Papyrus", "Tahoma"] {
+        //
+        // `Segoe UI` is here on purpose and is the strongest of the three:
+        // it is not unmapped for want of measuring. Over this corpus it is
+        // `0.9881` of Liberation Sans against `1.0799` of Carlito, which
+        // argues for an arm -- and a full-corpus A/B of exactly that arm
+        // cost **+0.77 blur** across the two points it reaches, because
+        // the real error on them was the placeholder inset chain, not the
+        // family. Measured nearness is not sufficient grounds for an arm;
+        // a measured corpus gain is.
+        for name in ["Papyrus", "Segoe UI", "Futura Lt BT"] {
             assert_eq!(
                 family_for_typeface(name),
                 FontFamily::Carlito,
