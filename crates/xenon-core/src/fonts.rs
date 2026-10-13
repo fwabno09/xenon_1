@@ -554,6 +554,9 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
 /// | `Tahoma` | Liberation Sans | `0.9968` |
 /// | `Tahoma` **bold** | Liberation Sans Bold | `1.0583` |
+/// | `Franklin Gothic Medium` | Carlito **Bold** | `1.0225` |
+/// | `Franklin Gothic Book` | Carlito | `1.0289` |
+/// | `Franklin Gothic Book` **bold** | Carlito Bold | `1.0032` |
 ///
 /// **The ratio depends on the WEIGHT whenever the two faces differ in
 /// it.** `Verdana` has a real bold, wider still than Liberation Sans
@@ -590,6 +593,35 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // rather than growing them, and a reader who assumes these
         // ratios are all > 1 will misread it.
         96_620
+    } else if t.eq_ignore_ascii_case("Franklin Gothic Medium") {
+        // **One number, because this name always lands in the bold
+        // face.** `"Medium"` is one of [`typeface_is_heavy`]'s own
+        // trailing weight words, so a run naming this family selects
+        // Carlito Bold whatever its `a:rPr@b` says -- exactly the
+        // situation `Arial Black` is in, and measured the same way.
+        //
+        // `poi_themes.pptx` slide9 is the fixture: its "Trek" theme
+        // (`theme5`) names Franklin Gothic Medium as the major latin,
+        // and PowerPoint's own export sets "SECTION HEADER IN THE TRECK
+        // THEME" in 815px of ink against this engine's 776 -- 4.8%
+        // narrow. That slide's own ratio is 1.047 rather than the 1.022
+        // recorded here because its title is all capitals, which Franklin
+        // Gothic sets relatively wider; the table keeps the
+        // corpus-weighted number every other row is measured the same
+        // way, rather than tuning one row to one slide.
+        102_248
+    } else if t.eq_ignore_ascii_case("Franklin Gothic Book") {
+        // A separate family name from `Medium`, not a weight of it, and
+        // not heavy -- so this one really does take two numbers. The
+        // bold ratio is near 1.0000 and still recorded rather than
+        // dropped: Carlito Bold happens to be almost exactly as wide as
+        // Franklin Gothic Book, and a reader needs to see that it was
+        // measured rather than assumed.
+        if bold {
+            100_317
+        } else {
+            102_888
+        }
     } else if t.eq_ignore_ascii_case("Arial Black") {
         // Always set in the bold substitute (`typeface_is_heavy`), so
         // one ratio covers it whatever `@b` the run authors.
@@ -793,6 +825,16 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
         FontFamily::Caladea
+    } else if trimmed.eq_ignore_ascii_case("Franklin Gothic Medium")
+        || trimmed.eq_ignore_ascii_case("Franklin Gothic Book")
+    {
+        // Already where the unrecognized-name fallback put them. Named
+        // explicitly so the width ratios below have a face they are
+        // actually measured against -- the same reason `Tahoma` had to
+        // get an arm before its own ratios could go in, and the same
+        // reason this one must not quietly become the generic default
+        // again if that default ever moves.
+        FontFamily::Carlito
     } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode") {
         FontFamily::DejaVuSans
     } else if trimmed.eq_ignore_ascii_case("Arial")
@@ -2654,6 +2696,66 @@ mod tests {
     /// differ by 4.8% in cap height and roughly 5.5 points of RMS advance
     /// error against the real face, neither of which a reader would spot
     /// in a diff.
+    /// **The two Franklin Gothic names reach Carlito by an arm of their
+    /// own, not by the unrecognized-name fallback**, and the difference
+    /// matters even though both land in the same place today: the width
+    /// ratios below are measured against Carlito specifically, so if the
+    /// generic fallback ever moves they must not move with it. This is
+    /// the same order `Tahoma` was made to follow -- the family first,
+    /// then the residual.
+    ///
+    /// Carlito is the nearest bundled face on the axis a width ratio
+    /// cannot correct: Franklin Gothic's own cap height is 0.6665 em
+    /// against Carlito's 0.6416 (3.7% short), Liberation Sans' 0.6880
+    /// (3.2% tall) and DejaVu Sans' 0.7290 (9.4% tall), and its x-height
+    /// 0.4932 against 0.4775 / 0.5283 / 0.5469. Carlito is closest on
+    /// both.
+    #[test]
+    fn the_franklin_gothic_names_reach_carlito_by_their_own_arm() {
+        for name in [
+            "Franklin Gothic Medium",
+            "franklin gothic medium",
+            "  Franklin Gothic Book  ",
+        ] {
+            assert_eq!(family_for_typeface(name), FontFamily::Carlito, "{name}");
+        }
+        // Still exact, not a prefix: the family's other members are
+        // different designs and this arm does not claim them.
+        for other in ["Franklin Gothic", "Franklin Gothic Heavy", "Franklin Gothic Demi"] {
+            assert_eq!(
+                typeface_width_scale_pct1000(other, false),
+                100_000,
+                "{other} is unmeasured and must be left uncorrected"
+            );
+        }
+    }
+
+    /// `Franklin Gothic Medium` always lands in the BOLD substitute --
+    /// `"Medium"` is one of [`typeface_is_heavy`]'s own trailing weight
+    /// words -- so like `Arial Black` it needs one ratio, measured
+    /// against Carlito Bold, and both weights must return it. Getting
+    /// this wrong is the mistake
+    /// `typeface_width_scale_depends_on_the_weight_where_the_faces_differ`
+    /// already documents for Lucida: correcting a run against a face it
+    /// is not set in.
+    ///
+    /// `Franklin Gothic Book` is a separate family name rather than a
+    /// weight of that one, is not heavy, and so really does take two
+    /// numbers.
+    #[test]
+    fn franklin_gothic_mediums_ratio_is_measured_against_the_bold_face() {
+        assert!(
+            typeface_is_heavy("Franklin Gothic Medium"),
+            "the Medium cut always selects the bold substitute"
+        );
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", false), 102_248);
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", true), 102_248);
+
+        assert!(!typeface_is_heavy("Franklin Gothic Book"));
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", false), 102_888);
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", true), 100_317);
+    }
+
     #[test]
     fn family_for_typeface_maps_lucida_sans_unicode_to_the_nearest_bundled_face() {
         assert_eq!(
