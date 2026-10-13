@@ -18,12 +18,16 @@
 //! (`font-intake-003`) close the *selection* half of the
 //! substitution-table gap this module doc comment has always named:
 //! given an authored `a:latin`/`a:ea`/`a:cs` typeface name,
-//! [`family_for_typeface`] resolves which of these five bundled families
-//! it substitutes to (nine names — Calibri, Times New Roman, Times,
+//! [`family_for_typeface`] resolves which of these six bundled families
+//! it substitutes to (twelve names — Calibri, Times New Roman, Times,
 //! Courier New, Courier, Cambria, Arial, Helvetica, Verdana, Lucida Sans
-//! Unicode — mapped across five
-//! families; anything else falls back to Carlito, honestly documented on
-//! [`family_for_typeface`] itself, not silently).
+//! Unicode, Arial Black, Tahoma — mapped across six families; anything
+//! else falls back to Carlito, honestly documented on
+//! [`family_for_typeface`] itself, not silently). The sixth family is
+//! DejaVu Sans (`docs/decisions/font-intake-005-dejavu-sans.md`), which
+//! `Lucida Sans Unicode` moved to from Liberation Sans; the count and
+//! the name list above were already one arm behind reality before that
+//! change and are corrected here rather than re-approximated.
 //!
 //! **Wired into rendering, as of `font-intake-003`'s own follow-up
 //! landing**: `xenon_core::render`'s `run_font_bytes` and
@@ -266,14 +270,36 @@ pub const LIBERATION_SANS_ITALIC: &[u8] =
 pub const LIBERATION_SANS_BOLD_ITALIC: &[u8] =
     include_bytes!("../assets/fonts/liberation-sans/LiberationSans-BoldItalic.ttf");
 
-/// The bundled-*family* selection axis — which of the five bundled font
+/// DejaVu Sans -- the Lucida Sans Unicode metric substitute, vendored
+/// under the Bitstream Vera licence (the font's own `name` ID 13 carries
+/// the full text; DejaVu's own changes are public domain).
+pub const DEJAVU_SANS_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/dejavu-sans/DejaVuSans.ttf");
+
+/// DejaVu Sans Bold -- same family and licence as [`DEJAVU_SANS_REGULAR`].
+pub const DEJAVU_SANS_BOLD: &[u8] =
+    include_bytes!("../assets/fonts/dejavu-sans/DejaVuSans-Bold.ttf");
+
+/// DejaVu Sans Oblique -- same family and licence as
+/// [`DEJAVU_SANS_REGULAR`].
+pub const DEJAVU_SANS_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/dejavu-sans/DejaVuSans-Oblique.ttf");
+
+/// DejaVu Sans Bold Oblique -- same family and licence as
+/// [`DEJAVU_SANS_REGULAR`].
+pub const DEJAVU_SANS_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/dejavu-sans/DejaVuSans-BoldOblique.ttf");
+
+/// The bundled-*family* selection axis — which of the six bundled font
 /// families ([`CARLITO_REGULAR`] et al., plus the three families
-/// `docs/decisions/font-intake-003-croscore-substitutes.md` added and the
-/// one `docs/decisions/font-intake-004-liberation-sans.md` added) a
+/// `docs/decisions/font-intake-003-croscore-substitutes.md` added, the
+/// one `docs/decisions/font-intake-004-liberation-sans.md` added and the
+/// one `docs/decisions/font-intake-005-dejavu-sans.md` added) a
 /// run's own authored typeface name resolves to. This is a distinct axis
 /// from [`carlito_face`]'s (and [`resolve_face`]'s own) *weight*-
 /// selection axis: picking a family answers "which of Carlito/Tinos/
-/// Cousine/Caladea/Liberation Sans", picking a weight (bold/italic)
+/// Cousine/Caladea/Liberation Sans/DejaVu Sans", picking a weight
+/// (bold/italic)
 /// answers "which of that one family's own four static files" —
 /// orthogonal questions, both needed to fully resolve one run's own font
 /// bytes.
@@ -293,18 +319,22 @@ pub enum FontFamily {
     Caladea,
     /// Arial/Helvetica substitute — see [`LIBERATION_SANS_REGULAR`].
     LiberationSans,
+    /// Lucida Sans Unicode substitute — see [`DEJAVU_SANS_REGULAR`].
+    DejaVuSans,
 }
 
 /// Select the real bundled face for `family` matching a run's own
 /// resolved `bold`/`italic` (`xenon_core::text::ResolvedRunStyle`,
 /// `a:rPr@b`/`@i`) — the direct generalization of [`carlito_face`]
-/// across all five bundled families (`docs/decisions/
+/// across all six bundled families (`docs/decisions/
 /// font-intake-003-croscore-substitutes.md`, `docs/decisions/
-/// font-intake-004-liberation-sans.md`). Always exact, never a
-/// fallback-within-the-match: every one of the five families now has
+/// font-intake-004-liberation-sans.md`, `docs/decisions/
+/// font-intake-005-dejavu-sans.md`). Always exact, never a
+/// fallback-within-the-match: every one of the six families now has
 /// complete four-weight coverage (Carlito since `font-intake-002`,
 /// Tinos/Cousine/Caladea since `font-intake-003`, Liberation Sans since
-/// `font-intake-004`), the same "always `Some` in effect" posture
+/// `font-intake-004`, DejaVu Sans since `font-intake-005`), the same
+/// "always `Some` in effect" posture
 /// [`carlito_face`]'s own doc comment already establishes for its own one
 /// family.
 ///
@@ -341,6 +371,12 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
             (true, false) => LIBERATION_SANS_BOLD,
             (false, true) => LIBERATION_SANS_ITALIC,
             (true, true) => LIBERATION_SANS_BOLD_ITALIC,
+        },
+        FontFamily::DejaVuSans => match (bold, italic) {
+            (false, false) => DEJAVU_SANS_REGULAR,
+            (true, false) => DEJAVU_SANS_BOLD,
+            (false, true) => DEJAVU_SANS_ITALIC,
+            (true, true) => DEJAVU_SANS_BOLD_ITALIC,
         },
     }
 }
@@ -459,11 +495,21 @@ pub fn classify_typeface(typeface: &str) -> TypefaceRef {
 ///
 /// The response is linear in the ratio and extrapolates through zero, so
 /// there is no better width to find -- not one of the 16 improved at any
-/// setting. Liberation Sans Regular is already heavy enough, relative to
-/// Lucida Sans Unicode at the same size, to stand in for PowerPoint's
-/// synthesized weight; adding ink overshoots. Anyone reaching for this
-/// again should expect the same answer unless the substitute family
-/// changes.
+/// setting. The substitute's own regular face is already heavy enough,
+/// relative to Lucida Sans Unicode at the same size, to stand in for
+/// PowerPoint's synthesized weight; adding ink overshoots.
+///
+/// **That table was measured against Liberation Sans, and the
+/// substitute family has since changed** -- `font-intake-005` moved this
+/// arm to DejaVu Sans, which is the one condition the note above said
+/// would invalidate it. Keeping the regular face was re-measured on the
+/// new family and still wins by a wide margin -- over the 49 points
+/// those three decks own, selecting real DejaVu Sans Bold instead costs
+/// **+51.329 blur** (324.747 -> 376.075) across 16 changed slides, not
+/// one of them improved -- so the rule itself stands; the faux-bold
+/// sweep was NOT re-run, so those six rows describe a face this arm no
+/// longer selects. Treat them as the reason the question was closed,
+/// not as a current measurement, and re-sweep before reopening it.
 ///
 /// Deliberately a named single entry rather than a guess: `Verdana`,
 /// `Tahoma` and the Croscore families all ship real bolds, and claiming
@@ -502,7 +548,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 ///
 /// | authored | substitute | ratio |
 /// |------------------------|-----------------------|----------|
-/// | `Lucida Sans Unicode` | Liberation Sans | `1.0905` |
+/// | `Lucida Sans Unicode` | DejaVu Sans | `0.9662` |
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
@@ -536,7 +582,14 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // One number for both weights: `authored_face_has_no_bold` keeps
         // this family's bold runs on the regular substitute, so both are
         // measured against the same face.
-        109_050
+        //
+        // **Below 100_000, unlike every other row**: DejaVu Sans
+        // (`font-intake-005`) is slightly WIDER than Lucida Sans
+        // Unicode, where the Liberation Sans this arm used to point at
+        // was 9% narrower. The correction therefore shrinks advances
+        // rather than growing them, and a reader who assumes these
+        // ratios are all > 1 will misread it.
+        96_620
     } else if t.eq_ignore_ascii_case("Arial Black") {
         // Always set in the bold substitute (`typeface_is_heavy`), so
         // one ratio covers it whatever `@b` the run authors.
@@ -577,7 +630,7 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// | `Arial`              | [`FontFamily::LiberationSans`]    |
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
 /// | `Verdana`            | [`FontFamily::LiberationSans`]    |
-/// | `Lucida Sans Unicode`| [`FontFamily::LiberationSans`]    |
+/// | `Lucida Sans Unicode`| [`FontFamily::DejaVuSans`]        |
 /// | `Arial Black`        | [`FontFamily::LiberationSans`]    |
 /// | `Tahoma`             | [`FontFamily::LiberationSans`]    |
 ///
@@ -617,28 +670,47 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// this corpus, so the arm is narrow in reach and decisive where it
 /// reaches.
 ///
-/// **`"Lucida Sans Unicode"` maps there on the same footing as
-/// `"Verdana"`: nearest bundled face, measured, with no claim of metric
-/// identity.** Liberation Sans is not a Lucida clone and is narrower;
-/// the arm buys a smaller error, not a correct one. On the body text of
-/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34 at
-/// 28pt, real Lucida Sans Unicode sets the string in 3668.0px against
-/// Liberation Sans' 3384.9px (7.7% narrow) and Carlito's 3088.0px
-/// (15.8% narrow) -- Caladea and Tinos are narrower still and Cousine,
-/// being monospaced, is 27.9% wide. **Measured over all 3 383
-/// ground-truth points**: 24 changed, 9 improved, aggregate blur
-/// -7.899, largest single move `GeomLec1_s13` 20.231 -> 15.212 (which
-/// is the wrap coming into agreement with PowerPoint's own, line for
-/// line), largest regression `..._5864_s14` +0.729.
+/// **`"Lucida Sans Unicode"` is the one arm that does NOT point at
+/// Liberation Sans**, and `font-intake-005` is why. It sat there from
+/// `font-intake-004` until this change, on the same "nearest bundled
+/// face, measured, no claim of metric identity" footing `"Verdana"`
+/// still holds -- and the paragraph that used to stand here named the
+/// way out: *"Closing it needs either a Lucida-metric face (no free one
+/// is known) or deliberate per-family advance compensation."* Both were
+/// then tried. The compensation went in first, as this family's row in
+/// [`typeface_width_scale_pct1000`]; the face turned out to exist after
+/// all, and is DejaVu Sans.
 ///
-/// **The residual is a width gap this engine cannot close by
-/// substitution**, and that is worth stating rather than leaving for
-/// someone to rediscover: at 7.7% narrow the engine still fits roughly
-/// one extra word per line on long measures, so slides whose error is
-/// dominated by wrap position keep a floor under them. Closing it needs
-/// either a Lucida-metric face (no free one is known) or deliberate
-/// per-family advance compensation -- a separate change with its own
-/// decision and its own corpus A/B, not something to fold in here.
+/// **A scalar could not have closed it, and that is the point.** A
+/// single per-family number corrects a line's total width, never the
+/// shape of a letter, so it is only ever right on average. Measured
+/// over every character of the three decks in this corpus that author
+/// Lucida Sans Unicode (12 762 characters, 86 distinct,
+/// frequency-weighted), the best possible scalar still leaves
+/// **11.2% RMS per-character advance error** against Liberation Sans --
+/// `J` alone is 76% off -- and the surviving line-break disagreements
+/// were exactly where the error concentrated. Against DejaVu Sans the
+/// same arithmetic leaves **5.7%**, and the vertical proportions, which
+/// no width scalar touches at all, come into agreement as well: cap
+/// height 0.7290 em against Lucida's own 0.7227 where Liberation Sans
+/// is 0.6880 (4.8% short), `l` ascender 0.7598 against 0.7710 where
+/// Liberation Sans is 0.7246 (6.0% short).
+///
+/// **Measured over all 3 383 ground-truth points.** See
+/// `docs/decisions/font-intake-005-dejavu-sans.md` for the table; the
+/// 49 points those three decks own improve in aggregate by `-29.125`
+/// blur with 21 slides better, 2 marginally worse and no slide newly
+/// behind LibreOffice, and the wrap on
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34
+/// lands line-for-line on PowerPoint's own for the first time.
+///
+/// **DejaVu Sans is still not a Lucida clone**, and this arm claims no
+/// more than the one it replaces: 5.7% RMS is a smaller error, not a
+/// correct one. It is also the first bundled family chosen for being
+/// the nearest match rather than an exact one by design, so its
+/// residual scalar in [`typeface_width_scale_pct1000`] stays, at
+/// `0.96620` -- DejaVu Sans is slightly WIDE where Liberation Sans was
+/// narrow, which is why the correction changed sign.
 ///
 /// **`"Tahoma"` is advance-identical to Liberation Sans and 8.9% off
 /// Carlito**, so it moves to the family it actually matches. Over every
@@ -721,10 +793,11 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
         FontFamily::Caladea
+    } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode") {
+        FontFamily::DejaVuSans
     } else if trimmed.eq_ignore_ascii_case("Arial")
         || trimmed.eq_ignore_ascii_case("Helvetica")
         || trimmed.eq_ignore_ascii_case("Verdana")
-        || trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
         || trimmed.eq_ignore_ascii_case("Arial Black")
         || trimmed.eq_ignore_ascii_case("Tahoma")
     {
@@ -1931,6 +2004,7 @@ impl FontSet {
             FontFamily::Cousine => "Cousine",
             FontFamily::Caladea => "Caladea",
             FontFamily::LiberationSans => "Liberation Sans",
+            FontFamily::DejaVuSans => "DejaVu Sans",
         };
         if let Some(index) = self.faces.iter().position(|f| {
             f.family.eq_ignore_ascii_case(mapped_family) && f.bold == bold && f.italic == italic
@@ -2469,24 +2543,25 @@ mod tests {
         }
     }
 
-    /// `Lucida Sans Unicode` is mapped, and mapped to the Arial-metric
-    /// face as the nearest of the five this engine bundles rather than as
-    /// any claim of metric identity. Measured on the body text of
-    /// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 34
-    /// at 28pt, real Lucida Sans Unicode sets the string in 3668.0px;
-    /// Liberation Sans sets it 3384.9px (7.7% narrow) where Carlito sets
-    /// it 3088.0px (15.8% narrow). The name reaches this corpus only
-    /// through three decks' themes, so the arm is narrow in reach.
+    /// `Lucida Sans Unicode` is mapped, and since `font-intake-005` to
+    /// DejaVu Sans as the nearest of the six this engine bundles -- still
+    /// not a claim of metric identity, just a much smaller error than the
+    /// Liberation Sans it used to reach. Frequency-weighted over every
+    /// character of the three decks that author it (12 762 characters, 86
+    /// distinct), the best achievable scalar leaves 5.7% RMS
+    /// per-character advance error against DejaVu Sans where Liberation
+    /// Sans left 11.2%. The name reaches this corpus only through those
+    /// three decks' themes, so the arm is narrow in reach.
     /// The measured ratios, pinned. These are not tuning knobs: each is
     /// the authored font's own advance over the substitute's, summed over
     /// every character of slide text in this corpus weighted by how often
     /// it occurs.
     #[test]
     fn typeface_width_scale_matches_the_measured_ratios() {
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false), 109_050);
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false), 96_620);
         // Same ratio for its bold: its bold runs stay on the regular
         // substitute face (`authored_face_has_no_bold`).
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 109_050);
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 96_620);
         assert_eq!(typeface_width_scale_pct1000("Verdana", false), 114_090);
         assert_eq!(typeface_width_scale_pct1000("Verdana", true), 118_790);
     }
@@ -2566,22 +2641,110 @@ mod tests {
     fn typeface_width_scale_trims_and_ignores_ascii_case() {
         assert_eq!(
             typeface_width_scale_pct1000("  lucida sans UNICODE  ", false),
-            109_050
+            96_620
         );
         assert_eq!(typeface_width_scale_pct1000("VERDANA", true), 118_790);
     }
 
+    /// **`Lucida Sans Unicode` is the one name that leaves the Liberation
+    /// Sans block**, and it must not drift back: `font-intake-005` moved
+    /// it to DejaVu Sans on a measurement (`-29.125` blur over the 49
+    /// ground-truth points its three decks own), and routing it back to
+    /// an Arial-metric face would undo that silently -- the two families
+    /// differ by 4.8% in cap height and roughly 5.5 points of RMS advance
+    /// error against the real face, neither of which a reader would spot
+    /// in a diff.
     #[test]
     fn family_for_typeface_maps_lucida_sans_unicode_to_the_nearest_bundled_face() {
         assert_eq!(
             family_for_typeface("Lucida Sans Unicode"),
-            FontFamily::LiberationSans
+            FontFamily::DejaVuSans
         );
+        // And it is the ONLY name that goes there -- the Arial block is
+        // unchanged by this intake.
+        for arial_ish in ["Arial", "Helvetica", "Verdana", "Arial Black", "Tahoma"] {
+            assert_eq!(
+                family_for_typeface(arial_ish),
+                FontFamily::LiberationSans,
+                "{arial_ish} must stay on Liberation Sans"
+            );
+        }
         // Still an exact match and not a prefix one: the family's other
         // members are different designs and are not claimed here.
         assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Grande"), FontFamily::Carlito);
         assert_eq!(family_for_typeface("Lucida Console"), FontFamily::Carlito);
+    }
+
+    /// **The six DejaVu Sans bytes really are the four DejaVu Sans faces**,
+    /// read from the vendored files themselves rather than assumed from
+    /// their names -- the same posture
+    /// `the_arial_substitute_carries_arials_own_vertical_metrics` holds for
+    /// Liberation Sans. A careless later re-pointing of this family at some
+    /// other file fails here.
+    ///
+    /// The vertical numbers are the half of the substitution a width
+    /// correction cannot touch, and they are why this family exists:
+    /// against real Lucida Sans Unicode's own `H` cap height of 0.7227 em
+    /// and `l` ascender of 0.7710, DejaVu Sans measures 0.7290 and 0.7598
+    /// where Liberation Sans measures 0.6880 and 0.7246.
+    #[test]
+    fn the_lucida_substitute_is_dejavu_sans_and_is_four_distinct_faces() {
+        let faces = [
+            (false, false, DEJAVU_SANS_REGULAR),
+            (true, false, DEJAVU_SANS_BOLD),
+            (false, true, DEJAVU_SANS_ITALIC),
+            (true, true, DEJAVU_SANS_BOLD_ITALIC),
+        ];
+        for (bold, italic, expected) in faces {
+            let got = resolve_face(FontFamily::DejaVuSans, bold, italic);
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "DejaVu Sans (bold={bold}, italic={italic}) selects the wrong file"
+            );
+            assert!(!got.is_empty(), "a bundled face is never empty");
+        }
+        // Four DISTINCT files, not one file reached four ways.
+        let lens = [
+            DEJAVU_SANS_REGULAR.len(),
+            DEJAVU_SANS_BOLD.len(),
+            DEJAVU_SANS_ITALIC.len(),
+            DEJAVU_SANS_BOLD_ITALIC.len(),
+        ];
+        for i in 0..lens.len() {
+            for j in (i + 1)..lens.len() {
+                assert_ne!(lens[i], lens[j], "two DejaVu faces are the same file");
+            }
+        }
+        // And a real TrueType header on each, so a truncated or
+        // wrong-format asset cannot pass the length checks above.
+        for bytes in [
+            DEJAVU_SANS_REGULAR,
+            DEJAVU_SANS_BOLD,
+            DEJAVU_SANS_ITALIC,
+            DEJAVU_SANS_BOLD_ITALIC,
+        ] {
+            assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00], "a TrueType sfnt header");
+        }
+    }
+
+    /// **This family's width correction points the other way**, and that
+    /// is load-bearing: every other row in [`typeface_width_scale_pct1000`]
+    /// grows advances because the substitute is narrower than the authored
+    /// face, while DejaVu Sans is slightly WIDER than Lucida Sans Unicode
+    /// and has to be shrunk. A later edit that "normalised" this row above
+    /// `100_000` would silently re-break every wrap this intake fixed.
+    #[test]
+    fn the_lucida_correction_shrinks_where_every_other_one_grows() {
+        let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false);
+        assert!(lucida < 100_000, "DejaVu Sans is wider than Lucida: {lucida}");
+        for wider in ["Verdana", "Arial Black", "Tahoma"] {
+            assert!(
+                typeface_width_scale_pct1000(wider, true) > 100_000,
+                "{wider} bold is corrected upward"
+            );
+        }
     }
 
     /// `Tahoma` is advance-identical to Liberation Sans (`0.9968` over
