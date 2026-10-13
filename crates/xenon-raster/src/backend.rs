@@ -3443,12 +3443,32 @@ fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Pai
 /// widen to cover the source texels collapsing into one destination
 /// pixel, so it undersamples exactly like the tent does but adds negative
 /// lobes on top — PowerPoint evidently area-averages instead, and the
-/// tent's lack of ringing lands closer to that. Widening the kernel on
-/// minification (a true area/mip filter) is the real fix for the
-/// downscale side and would need a resampling dependency `tiny_skia` does
-/// not provide; that is deliberately **not** done here (ARCH-REQ-9 — see
-/// `docs/PROGRESS.md`), leaving the downscale path exactly at its
-/// previous `Bilinear` behavior rather than regressing it.
+/// tent's lack of ringing lands closer to that.
+///
+/// **Widening the kernel on minification — the "real fix" this comment
+/// used to name and defer — was then built and measured, and it loses.**
+/// The deferral's stated blocker was a resampling dependency
+/// `tiny_skia` does not provide (ARCH-REQ-9), and that blocker is not
+/// real: a box pre-reduction needs no dependency at all, just one
+/// integer-factor averaging pass over the already-premultiplied buffer
+/// before the pattern is built. 183 of the 313 pictures this corpus'
+/// slide parts draw are minified 2x or more and 136 of those by 8x or
+/// more, so the case is the common one rather than an exotic one, and
+/// an offline check against a true area filter said the pre-reduction
+/// should help: a 2-tap tent sits 6.248 mean-abs from an area-filtered
+/// reference on `oxpt_PB001-Input2`'s own largest logo, a box
+/// pre-reduction plus the same tent 4.171.
+///
+/// Measured against real PowerPoint over all 3 383 ground-truth points
+/// it comes back **+0.5751 blur: 45 slides worse against 9 better**,
+/// and the two the offline check predicted most for are among the
+/// losses (`lo_sd_tdf134174` +0.089, `oxpt_PB001-Input2` +0.002). So
+/// "PowerPoint area-averages" is the wrong inference from the table
+/// above, or at least not an area filter this reduction reproduces; the
+/// `Bilinear` tent really is nearer whatever PowerPoint does on the
+/// downscale side than a box-reduced tent is. The downscale path stays
+/// exactly where it was, now on a measurement rather than on a
+/// dependency constraint.
 ///
 /// **Determinism (RN-INV-1 / LR-INV-2)** is unaffected. The predicate is
 /// pure `f32` multiply/add/compare on the already-deterministic
