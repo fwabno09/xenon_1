@@ -1008,6 +1008,39 @@ pub struct TextInsets {
     /// a property of this shape's own geometry, and a placeholder's
     /// geometry is not inherited through `p:ph` by this engine at all.
     pub preset_rect: PresetTextRect,
+    /// The shape's own `a:bodyPr@anchorCtr="1"` -- ECMA-376 21.1.2.1.1's
+    /// "Anchor Center", which **centres the text's own bounds box inside
+    /// the shape** rather than aligning text inside the text box.
+    ///
+    /// The spec states the distinction and it is the whole of the
+    /// behaviour: *"determine the smallest possible bounds box for the
+    /// text and then centre that bounds box accordingly. This is
+    /// different than paragraph alignment, which aligns the text within
+    /// the text body."* So a left-aligned two-line label keeps its two
+    /// lines left-aligned **to each other** and the pair of them moves as
+    /// one; only when the block is a single line does this coincide with
+    /// `algn="ctr"`.
+    ///
+    /// **Measured, on the fixture that exposed it.**
+    /// `Test_Examples/pptx/lo_sd_slide-section-test.pptx` slide6 sets a
+    /// single digit in an `prst="ellipse"` circle whose `a:bodyPr` is
+    /// `wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr"
+    /// anchorCtr="1"`, and the paragraph authors no `algn` at all, so it
+    /// is left-aligned. In PowerPoint's own 1058x595 export the circle
+    /// spans x 47..164 and the digit's ink is centred on it at x 105.5;
+    /// LibreOffice agrees to the pixel. This engine put the digit at
+    /// 78.5 -- flush against the left edge of the ellipse's own inscribed
+    /// text rectangle, which is exactly right for a left-aligned
+    /// paragraph and exactly wrong for this attribute.
+    ///
+    /// **Direct authoring only**, like [`Self::wrap_none`] and for the
+    /// same coupling: a shape carrying `anchorCtr` has had its box
+    /// authored around the text it holds, and pushing the attribute down
+    /// a placeholder chain onto a shape whose extent was never fitted
+    /// that way would move text PowerPoint leaves alone. `false` is both
+    /// ECMA's own default and what every render before this field
+    /// existed did.
+    pub anchor_ctr: bool,
 }
 
 impl Default for TextInsets {
@@ -1021,6 +1054,7 @@ impl Default for TextInsets {
             anchor: AnchorKind::Top,
             wrap_none: false,
             preset_rect: PresetTextRect::BoundingBox,
+            anchor_ctr: false,
         }
     }
 }
@@ -1051,6 +1085,9 @@ impl TextInsets {
         // rectangular preset and what every shape's text frame was
         // before this field existed.
         preset_rect: PresetTextRect::BoundingBox,
+        // ECMA's own default, and the no-contribution value: a shape
+        // that never reached the resolver must not be re-centred.
+        anchor_ctr: false,
     };
 }
 
@@ -1732,6 +1769,10 @@ fn collect_text_insets(
                     // comment for why this one does NOT walk the
                     // placeholder chain the way `anchor` below does.
                     wrap_none: bp.wrap == Some(WrapKind::None),
+                    // Direct authoring only too -- see the field's own
+                    // doc comment for the coupling that keeps it off
+                    // the placeholder chain.
+                    anchor_ctr: bp.anchor_ctr == Some(true),
                     // Overwritten unconditionally just below, like
                     // `line_spacing_pct1000`: it comes from `p:spPr`,
                     // not from `a:bodyPr`, so it has no business being

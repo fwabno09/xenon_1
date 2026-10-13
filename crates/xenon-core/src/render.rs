@@ -12460,6 +12460,105 @@ fn build_glyph_runs(
                 }
             }
         }
+        // **`a:bodyPr@anchorCtr` -- centre the whole block, not each
+        // line.** ECMA-376 21.1.2.1.1 asks for the smallest box that
+        // encloses the text, centred inside the shape; paragraph
+        // alignment has already placed each line inside the text frame,
+        // so what is left is one shared horizontal shift for every line
+        // of this shape. A single-line block lands exactly where
+        // `algn="ctr"` would put it, which is the common case here; a
+        // multi-line one keeps its lines aligned to each other and moves
+        // as a unit, which `algn="ctr"` would not do.
+        //
+        // The box centred INTO is the text frame (`insets`, with the
+        // preset rect already folded in by `text_frame_insets` above),
+        // not the raw shape box. For `lo_sd_slide-section-test.pptx`'s
+        // own circles the two coincide -- an ellipse's inscribed rect is
+        // concentric with it -- so that fixture does not distinguish
+        // them; the frame is chosen because it is the box every other
+        // horizontal decision in this function already measures against,
+        // and a shape whose insets are asymmetric should centre in the
+        // space its text actually has.
+        //
+        // Measured on `lo_sd_slide-section-test.pptx` slide6: circle at
+        // x 47..164px of PowerPoint's own 1058x595 export with the digit
+        // centred on 105.5, where this engine painted it at 78.5.
+        if insets.anchor_ctr {
+            if let Some((shape_width_emu, _)) = scene.device_ext(shape_id) {
+                let content_l_emu = insets.l;
+                let content_r_emu = shape_width_emu - insets.r;
+                if content_r_emu > content_l_emu {
+                    // One (start, visible advance) per LINE: several
+                    // runs may share a `line_index`, and this function's
+                    // own paint loop continues a single pen across them,
+                    // so a line's width is their advances summed -- see
+                    // `GlyphRunPaint::line_index`.
+                    //
+                    // **Trailing whitespace is excluded exactly where
+                    // `apply_paragraph_alignment` excludes it**, through
+                    // the same `trailing_space_advance_emu` helper, and
+                    // the two must not be allowed to disagree: that
+                    // function centres a line on its VISIBLE width, so a
+                    // bounds box measured on the full advance makes an
+                    // already-centred block look off-centre by half a
+                    // space and this pass then "corrects" it. Measured:
+                    // `poi_customGeo.pptx` slide6, whose five
+                    // `anchorCtr="1"` labels are all `algn="ctr"` with
+                    // symmetric insets -- a no-op by construction -- went
+                    // 2.751 -> 3.012 blur on the full-advance reading and
+                    // back to byte-identical on this one.
+                    //
+                    // That function's own condition is
+                    // `ends_at_a_soft_wrap || !insets.wrap_none`, and the
+                    // first term can only be true when the second is:
+                    // `wrap="none"` never soft-wraps. So the rule here is
+                    // simply `!wrap_none`, which is the same rule.
+                    let strip_hanging = !insets.wrap_none;
+                    let mut min_x_emu = i64::MAX;
+                    let mut max_x_emu = i64::MIN;
+                    let mut i = k;
+                    while i < end {
+                        let line_index = out[i].1.line_index;
+                        let line_start_idx = i;
+                        while i < end && out[i].1.line_index == line_index {
+                            i += 1;
+                        }
+                        let line = &out[line_start_idx..i];
+                        let start_emu = line
+                            .iter()
+                            .map(|(_, g)| g.line_start_offset_emu)
+                            .min()
+                            .unwrap_or(0);
+                        let advance_emu: i64 = line
+                            .iter()
+                            .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
+                            .sum();
+                        let hanging_emu = if strip_hanging {
+                            trailing_space_advance_emu(line)
+                        } else {
+                            0
+                        };
+                        min_x_emu = min_x_emu.min(start_emu);
+                        max_x_emu = max_x_emu.max(start_emu + advance_emu - hanging_emu);
+                    }
+                    if min_x_emu <= max_x_emu {
+                        // One rounded halving rather than two, so the
+                        // shift cannot pick up a second rounding error.
+                        let delta_emu = round_emu(
+                            i128::from(content_l_emu + content_r_emu)
+                                - i128::from(min_x_emu + max_x_emu),
+                            2,
+                        );
+                        if delta_emu != 0 {
+                            for (_, g) in &mut out[k..end] {
+                                g.line_start_offset_emu =
+                                    g.line_start_offset_emu.saturating_add(delta_emu);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         k = end;
     }
     // ------------------------------------------------------------------
@@ -15901,6 +16000,114 @@ mod build_glyph_runs_wrapping_tests {
             lines.len() > 1,
             "the same paragraph must wrap inside the inscribed rect              ({} EMU against a {box_w_emu} EMU box): {on_rect:?}",
             text_w_emu
+        );
+    }
+
+    /// **`anchorCtr` centres the text's own bounds box in the shape**,
+    /// which for a single-line block is where `algn="ctr"` would put it
+    /// -- but reached without the paragraph saying anything about
+    /// alignment, which is the whole point of the attribute.
+    ///
+    /// `Test_Examples/pptx/lo_sd_slide-section-test.pptx` slide6 is the
+    /// fixture: a left-aligned single digit in a circle whose `a:bodyPr`
+    /// authors `anchorCtr="1"`, drawn by PowerPoint and LibreOffice alike
+    /// on the circle's own centre and by this engine flush against the
+    /// left edge of the ellipse's inscribed text rect.
+    #[test]
+    fn anchor_ctr_centres_a_single_line_block_in_the_shape() {
+        let shape_id = ObjectId::from_key("actr#1");
+        let run = run_with_text(shape_id, 0, 0, "2", 4400);
+        let text_w_emu = total_advance(&run.glyphs_emu);
+        let box_w_emu = text_w_emu + 800_000;
+        let scene = scene_with_shape_width(shape_id, box_w_emu);
+        let start_of = |anchor_ctr| {
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    anchor_ctr,
+                    ..TextInsets::ZERO
+                },
+            )];
+            let out = build_glyph_runs(vec![run.clone()], &[], &[], &insets, &[], &[], &scene);
+            assert_eq!(out.len(), 1, "{out:?}");
+            out[0].1.line_start_offset_emu
+        };
+        assert_eq!(start_of(false), 0, "left-aligned against a zero inset");
+        let centred = start_of(true);
+        let expected = (box_w_emu - text_w_emu) / 2;
+        assert!(
+            (centred - expected).abs() <= 1,
+            "anchorCtr put the line at {centred}, expected ~{expected}"
+        );
+    }
+
+    /// The bounds box is centred as ONE unit: a two-line block keeps its
+    /// lines in the same relative positions and both move by the same
+    /// shift. This is the half `algn="ctr"` would get wrong -- it would
+    /// centre each line independently and pull the short one in.
+    #[test]
+    fn anchor_ctr_moves_every_line_of_a_block_by_the_same_shift() {
+        let shape_id = ObjectId::from_key("actr#2");
+        let long = run_with_text(shape_id, 0, 0, "a much longer first line", 1800);
+        let mut short = run_with_text(shape_id, 1, 0, "short", 1800);
+        short.paragraph_index = 1;
+        let box_w_emu = total_advance(&long.glyphs_emu) + 1_200_000;
+        let scene = scene_with_shape_width(shape_id, box_w_emu);
+        let starts = |anchor_ctr| {
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    anchor_ctr,
+                    ..TextInsets::ZERO
+                },
+            )];
+            let out = build_glyph_runs(
+                vec![long.clone(), short.clone()],
+                &[],
+                &[],
+                &insets,
+                &[],
+                &[],
+                &scene,
+            );
+            out.iter()
+                .map(|(_, g)| g.line_start_offset_emu)
+                .collect::<Vec<_>>()
+        };
+        let plain = starts(false);
+        let centred = starts(true);
+        assert_eq!(plain.len(), centred.len(), "{plain:?} {centred:?}");
+        assert!(plain.len() >= 2, "two lines expected: {plain:?}");
+        let shifts = plain
+            .iter()
+            .zip(centred.iter())
+            .map(|(a, b)| b - a)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(shifts.len(), 1, "one shared shift, not per-line centring: {shifts:?}");
+        let shift = *shifts.iter().next().expect("one shift");
+        assert!(shift > 0, "the block moves right off a zero left inset: {shift}");
+    }
+
+    /// A shape that does not author it is untouched, bit for bit -- the
+    /// overwhelming majority of this corpus (353 occurrences of
+    /// `anchorCtr="1"` across 6 decks, against every other shape in 262).
+    #[test]
+    fn a_shape_without_anchor_ctr_is_not_moved() {
+        let shape_id = ObjectId::from_key("actr#3");
+        let run = run_with_text(shape_id, 0, 0, "untouched", 1800);
+        let scene = scene_with_shape_width(shape_id, 7_924_800);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                l: 91_440,
+                ..TextInsets::ZERO
+            },
+        )];
+        let out = build_glyph_runs(vec![run], &[], &[], &insets, &[], &[], &scene);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(
+            out[0].1.line_start_offset_emu, 91_440,
+            "still flush against its own left inset"
         );
     }
 
