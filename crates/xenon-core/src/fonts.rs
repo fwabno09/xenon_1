@@ -561,6 +561,9 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
+/// | `Calibri Light` | Carlito | `0.9869` |
+/// | `Arial Narrow` | Liberation Sans | `0.8202` |
+/// | `Consolas` | Cousine | `0.9162` |
 /// | `Century Gothic` | Liberation Sans | `1.0251` |
 /// | `Tahoma` | Liberation Sans | `0.9968` |
 /// | `Tahoma` **bold** | Liberation Sans Bold | `1.0583` |
@@ -628,6 +631,41 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // rather than growing them, and a reader who assumes these
         // ratios are all > 1 will misread it.
         96_620
+    } else if t.eq_ignore_ascii_case("Calibri Light") {
+        // **A weight of Calibri, not a different family**, and it
+        // already reached Carlito through the unrecognized-name fallback
+        // -- 118 references across 62 of this corpus' files, the widest
+        // reach of any unmapped name. What it never had was the residual:
+        // Calibri Light is 1.3% narrower than Calibri, so Carlito (which
+        // IS Calibri, to 1.00000) set it 1.3% wide on every line.
+        //
+        // `0.98687` over every character of slide text in this corpus,
+        // at **1.14% RMS** -- the two faces differ by a nearly uniform
+        // scale, which is what a weight of the same design should do.
+        // Carlito has no light cut to select, so the glyphs stay Carlito
+        // Regular's and only the advances are corrected; this does not
+        // claim to reproduce the lighter stroke.
+        98_687
+    } else if t.eq_ignore_ascii_case("Arial Narrow") {
+        // **The tightest pairing in this table**: `0.82016` with 0.04%
+        // RMS residual, i.e. Arial Narrow really is Arial's own advances
+        // flat-scaled, and Liberation Sans is Arial to 0.99999. See
+        // `family_for_typeface`'s own note for why this name was
+        // deliberately excluded until it was measured.
+        //
+        // One number for both weights: this corpus' sixteen references
+        // are all regular, so the bold cut is unmeasured and is not
+        // claimed -- applying the regular ratio to a bold run is the
+        // smaller error than leaving it uncorrected.
+        82_016
+    } else if t.eq_ignore_ascii_case("Consolas") {
+        // Monospaced against monospaced, so the ratio is exact by
+        // construction and the RMS residual is **0.0000**: every glyph
+        // in Consolas is 0.550 em and every glyph in Cousine is 0.600,
+        // and `0.91619` is that quotient. Before this, Consolas reached
+        // Carlito -- a proportional face -- so a code listing's columns
+        // did not line up at all.
+        91_619
     } else if t.eq_ignore_ascii_case("Century Gothic") {
         // One number: this family's bold is a real cut but no corpus run
         // authors `@b` on it, so only the regular pairing is measured and
@@ -865,10 +903,22 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 /// match, not a CSS-font-stack-aware fallback chain (`"Arial, Helvetica,
 /// sans-serif"` is not parsed as a list; the whole string either exactly
 /// matches one of the eight names above, post-trim and case-fold, or it
-/// falls back whole). `"Helvetica Neue"` and `"Arial Narrow"` therefore
-/// do **not** reach the Liberation Sans arm, and deliberately so: both
-/// are separate designs with their own advance widths, so routing them
-/// to an Arial-metric face would be a different and unmeasured claim.
+/// falls back whole). `"Helvetica Neue"` therefore does **not** reach the Liberation Sans
+/// arm, and deliberately so: it is a separate design with its own
+/// advance widths, so routing it to an Arial-metric face would be a
+/// different and unmeasured claim.
+///
+/// **`"Arial Narrow"` stood beside it on exactly that reasoning and has
+/// since been measured.** It is not a separate design at all in the
+/// sense that mattered: over every character of slide text in this
+/// corpus it is Arial's own advances scaled by a flat `0.82016`, with
+/// **0.04% RMS residual** -- the tightest pairing in this table by two
+/// orders of magnitude, tighter than several of the "metric-identical"
+/// ones are against their own partners. Its cap height (0.7158 em) and
+/// x-height (0.5186) sit within 4% and 2% of Liberation Sans'. So it
+/// gets an exact arm of its own and a ratio, and the prefix rule is
+/// unchanged -- `Arial Narrow` is still matched whole, never as a prefix
+/// of `Arial`.
 /// A real, honestly-scoped narrower-than-ideal behavior, the same
 /// posture every other narrow-first-slice function in this codebase
 /// already documents about itself; widen it deliberately, in its own
@@ -876,13 +926,15 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
 #[must_use]
 pub fn family_for_typeface(typeface: &str) -> FontFamily {
     let trimmed = typeface.trim_ascii();
-    if trimmed.eq_ignore_ascii_case("Calibri") {
+    if trimmed.eq_ignore_ascii_case("Calibri") || trimmed.eq_ignore_ascii_case("Calibri Light") {
         FontFamily::Carlito
     } else if trimmed.eq_ignore_ascii_case("Times New Roman")
         || trimmed.eq_ignore_ascii_case("Times")
     {
         FontFamily::Tinos
-    } else if trimmed.eq_ignore_ascii_case("Courier New") || trimmed.eq_ignore_ascii_case("Courier")
+    } else if trimmed.eq_ignore_ascii_case("Courier New")
+        || trimmed.eq_ignore_ascii_case("Courier")
+        || trimmed.eq_ignore_ascii_case("Consolas")
     {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
@@ -905,6 +957,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         || trimmed.eq_ignore_ascii_case("Arial Black")
         || trimmed.eq_ignore_ascii_case("Tahoma")
         || trimmed.eq_ignore_ascii_case("Century Gothic")
+        || trimmed.eq_ignore_ascii_case("Arial Narrow")
     {
         FontFamily::LiberationSans
     } else {
@@ -2748,6 +2801,59 @@ mod tests {
         }
     }
 
+    /// **Three pairings that are near-exact scales of a face this engine
+    /// already bundles**, each reached by the unrecognized-name Carlito
+    /// fallback until it was measured:
+    ///
+    /// * `Calibri Light` is a WEIGHT of Calibri, and Carlito is Calibri
+    ///   to `1.00000` -- so the family was already right and only the
+    ///   residual was missing. `0.98687` at **1.14% RMS**: the two cuts
+    ///   differ by a nearly uniform scale, which is what a weight of one
+    ///   design should do. 118 references across 62 of this corpus'
+    ///   files, the widest reach of any unmapped name.
+    /// * `Arial Narrow` is Arial's own advances flat-scaled: `0.82016`
+    ///   at **0.04% RMS**, the tightest row in the table.
+    /// * `Consolas` against `Cousine` is exact by construction --
+    ///   `0.0000` RMS -- because both are monospaced: every Consolas
+    ///   glyph is 0.550 em, every Cousine glyph 0.600, and `0.91619` is
+    ///   that quotient. It reached a PROPORTIONAL face before, so a code
+    ///   listing's columns did not line up at all.
+    #[test]
+    fn the_three_near_exact_pairings_reach_their_own_families() {
+        assert_eq!(family_for_typeface("Calibri Light"), FontFamily::Carlito);
+        assert_eq!(typeface_width_scale_pct1000("Calibri Light", false), 98_687);
+        assert_eq!(typeface_width_scale_pct1000("  calibri LIGHT  ", true), 98_687);
+
+        assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::LiberationSans);
+        assert_eq!(typeface_width_scale_pct1000("Arial Narrow", false), 82_016);
+        assert_eq!(typeface_width_scale_pct1000("arial narrow", true), 82_016);
+
+        assert_eq!(family_for_typeface("Consolas"), FontFamily::Cousine);
+        assert_eq!(typeface_width_scale_pct1000("Consolas", false), 91_619);
+        assert_eq!(typeface_width_scale_pct1000("CONSOLAS", true), 91_619);
+
+        // Exact, never a prefix: these three neighbours are different
+        // designs and must stay unmeasured.
+        for other in ["Calibri Light Italic", "Arial Narrow Bold", "Consolas Mono"] {
+            assert_eq!(
+                typeface_width_scale_pct1000(other, false),
+                100_000,
+                "{other} is unmeasured and must be left uncorrected"
+            );
+        }
+    }
+
+    /// `Calibri Light` must NOT be treated as a heavy weight -- it is
+    /// lighter than regular, and [`typeface_is_heavy`]'s own doc comment
+    /// already records that `Light`/`Thin`/`UltraLight` are deliberately
+    /// absent from its list because the bundled families have nothing
+    /// lighter to select. Giving it a family arm does not change that.
+    #[test]
+    fn calibri_light_is_not_a_heavy_weight() {
+        assert!(!typeface_is_heavy("Calibri Light"));
+        assert!(!typeface_is_heavy("Segoe UI Light"));
+    }
+
     /// **`Cambria`/Caladea was assumed metric-identical and is not.**
     /// Four of this engine's five substitute pairings really are
     /// (`Calibri`/Carlito and `Courier New`/Cousine measure `1.00000`
@@ -3019,9 +3125,16 @@ mod tests {
             FontFamily::LiberationSans
         );
         assert_eq!(family_for_typeface("arial black"), FontFamily::LiberationSans);
-        // Still exact, not prefix: `Arial Narrow` is a genuinely
-        // narrower design and stays deliberately unmapped.
-        assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::Carlito);
+        // Still exact, not prefix -- `Arial Narrow` has an arm of its
+        // own now (measured at 0.82016 of Liberation Sans with 0.04% RMS
+        // residual), and it is reached by the whole name, never as a
+        // prefix of `Arial`. `Arial Rounded MT` has no arm and proves
+        // the prefix rule is still a rule.
+        assert_eq!(
+            family_for_typeface("Arial Narrow"),
+            FontFamily::LiberationSans
+        );
+        assert_eq!(family_for_typeface("Arial Rounded MT"), FontFamily::Carlito);
     }
 
     /// Its width correction is one number: `typeface_is_heavy` always
@@ -3036,8 +3149,11 @@ mod tests {
 
     #[test]
     fn family_for_typeface_does_not_prefix_match_arial_narrow_or_helvetica_neue() {
-        assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::Carlito);
+        // `Arial Narrow` stood here until it was measured; `Helvetica
+        // Neue` still has not been, and the prefix rule it tests is
+        // unchanged -- the name is matched whole either way.
         assert_eq!(family_for_typeface("Helvetica Neue"), FontFamily::Carlito);
+        assert_eq!(family_for_typeface("Helvetica Neue UltraLight"), FontFamily::Carlito);
     }
 
     /// The default fallback is still Carlito, and `font-intake-004`
