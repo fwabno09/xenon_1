@@ -4894,7 +4894,33 @@ fn resolve_shape_text_runs(
             // footer measurably rendered 18pt (its slideLayout `ftr`'s own
             // `<a:lvl1pPr><a:defRPr/></a:lvl1pPr>` is size-silent and must
             // fall through to the master's, not stop the walk).
+            // **The shape's OWN `p:txBody/a:lstStyle` comes first.** It is
+            // this very body's own default run properties (ECMA-376
+            // 21.1.2.4.12), authored on the element being laid out, so
+            // nothing inherited can outrank it -- and it was read only
+            // off layout/master CANDIDATES, never off the shape itself,
+            // so a shape that stated its own size was ignored entirely.
+            //
+            // `Test_Examples/pptx/lo_sd_numfmt.pptx` is the fixture, and
+            // its date shape is the clean case: `<p:nvPr/>` with no
+            // `p:ph` at all, so every tier below this one is gated off
+            // for it, and its own `a:lstStyle/a:lvl1pPr/a:defRPr` states
+            // `sz="1200"` with `tx1` at a 75% tint. PowerPoint's own
+            // export draws that date 13px tall in grey; this engine drew
+            // it 19px tall in black -- the bare engine defaults, because
+            // the authored values were never consulted.
+            //
+            // Positioned below the paragraph's own `a:pPr/a:defRPr`
+            // (nearer still to the run) and above the placeholder chain.
+            // Across this corpus 28 ground-truth points carry a
+            // non-placeholder shape with its own non-empty `a:lstStyle`,
+            // and **no** placeholder carries one, so the placeholder
+            // chain's own behaviour is untouched by construction.
             let placeholder_sz_centipt = shape
+                .body
+                .as_ref()
+                .and_then(|b| lst_style_lvl_def_rpr_sz(&b.unknown, level))
+                .or_else(|| shape
                 .ph
                 .as_ref()
                 .and_then(|ph| {
@@ -4912,7 +4938,7 @@ fn resolve_shape_text_runs(
                     shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                         master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
                     })
-                })
+                }))
                 .or_else(|| {
                     // ECMA-376's actual terminal size fallback, tried for
                     // EVERY shape (placeholder or not) -- unlike every
@@ -4952,7 +4978,25 @@ fn resolve_shape_text_runs(
             // above), consulted only as a fallback *after*
             // [`resolve_run_color_full`]'s own two tiers both resolve
             // nothing (see [`resolve_paragraph_text_runs`]).
+            // The colour half of the same tier -- see
+            // `placeholder_sz_centipt` just above for why the shape's own
+            // `a:lstStyle` outranks everything inherited, and for the
+            // `lo_sd_numfmt.pptx` date that measured it. The resolver
+            // applies the level entry's own transform chain, which is
+            // what turns that fixture's `tx1` + 75% tint into the grey
+            // PowerPoint paints rather than flat black.
             let placeholder_color = shape
+                .body
+                .as_ref()
+                .and_then(|b| {
+                    crate::theme::resolve_lst_style_level_color(
+                        &b.unknown,
+                        level,
+                        clr_map,
+                        scheme,
+                    )
+                })
+                .or_else(|| shape
                 .ph
                 .as_ref()
                 .and_then(|ph| {
@@ -4964,7 +5008,7 @@ fn resolve_shape_text_runs(
                         clr_map,
                         scheme,
                     )
-                })
+                }))
                 .or_else(|| {
                     // The master `p:txStyles` chain's own COLOR tier --
                     // `master_tx_style_sz_centipt`'s color sibling
@@ -8516,6 +8560,107 @@ mod tests {
         assert_eq!(
             styles[0].underline,
             xenon_raster::backend::TextDecoration::None
+        );
+    }
+
+    /// **A text body's OWN `a:lstStyle` supplies its default size and
+    /// colour**, and it outranks everything inherited -- it is authored on
+    /// the very element being laid out.
+    ///
+    /// It was read only off layout/master CANDIDATE shapes, through
+    /// `resolve_placeholder_property`, so a shape's own entry was never
+    /// consulted at all. `Test_Examples/pptx/lo_sd_numfmt.pptx` is the
+    /// clean case: its date shape authors `<p:nvPr/>` with no `p:ph`, so
+    /// every inherited tier is gated off for it, and its own
+    /// `a:lstStyle/a:lvl1pPr/a:defRPr` states `sz="1200"` with `tx1` at a
+    /// 75% tint. PowerPoint's own export draws that date 13px tall in
+    /// grey; this engine drew it 19px tall in black -- the bare engine
+    /// defaults.
+    #[test]
+    fn a_shapes_own_lst_style_supplies_its_size_and_colour() {
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let raw = RawTree::parse(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Date Placeholder 3"/><p:cNvSpPr><a:spLocks/></p:cNvSpPr><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="1200"><a:solidFill><a:srgbClr val="808080"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:rPr lang="en-US"/><a:t>9/20/2026</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#, &limits).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&raw),
+            None,
+            &fixture_clr_map(),
+            &fixture_theme_scheme(),
+        );
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].sz_centipt, 1200, "the body's own a:lstStyle size");
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x80,
+                g: 0x80,
+                b: 0x80,
+                a: 255
+            },
+            "and its own colour: {:?}",
+            runs[0].color
+        );
+    }
+
+    /// An empty `<a:lstStyle/>` states nothing, so the engine defaults
+    /// still apply -- the tier must not fabricate a size or a colour out
+    /// of an empty element. This is the overwhelmingly common shape and
+    /// must stay byte-identical.
+    #[test]
+    fn an_empty_own_lst_style_changes_nothing() {
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let raw = RawTree::parse(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Date Placeholder 3"/><p:cNvSpPr><a:spLocks/></p:cNvSpPr><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>9/20/2026</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#, &limits).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree, None, None, None, Some(&raw), None,
+            &fixture_clr_map(), &fixture_theme_scheme(),
+        );
+        assert_eq!(runs[0].sz_centipt, DEFAULT_SZ_CENTIPT);
+        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+    }
+
+    /// The run's own `a:rPr` still wins over the body's `a:lstStyle` --
+    /// the new tier sits below the run and below its paragraph's own
+    /// `a:defRPr`, not above them.
+    #[test]
+    fn a_runs_own_rpr_still_beats_the_bodys_lst_style() {
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let raw = RawTree::parse(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Date Placeholder 3"/><p:cNvSpPr><a:spLocks/></p:cNvSpPr><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="1200"><a:solidFill><a:srgbClr val="808080"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:rPr lang="en-US" sz="4000"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>9/20/2026</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#, &limits).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree, None, None, None, Some(&raw), None,
+            &fixture_clr_map(), &fixture_theme_scheme(),
+        );
+        assert_eq!(runs[0].sz_centipt, 4000, "the run's own sz wins");
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            },
+            "and its own colour wins: {:?}",
+            runs[0].color
         );
     }
 
