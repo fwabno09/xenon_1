@@ -1513,6 +1513,21 @@ pub fn line_box_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64,
     // its ascent. Carlito (1.22070em) and Caladea (1.30000em) take this
     // arm, which is why every Calibri- and Cambria-themed deck in the
     // corpus renders byte-identically to before this function existed.
+    //
+    // **Removing this arm -- renormalising in BOTH directions, so the
+    // rule becomes one uniform "always fit the pair onto 1.2em" -- was
+    // measured over all 3 383 ground-truth points and loses badly.** It
+    // moves 2 533 slides (Carlito is the unrecognized-name fallback, so
+    // nearly everything), and across them costs **+44.51 blur: 2 192
+    // worse against 341 better**. The wins are real and large where they
+    // land -- `lo_sd_tdf114848` -1.677, `poi_customGeo_s34` -1.417, four
+    // `..._Vertiefungsvortrag_elektronik` slides around -1.1 each -- and
+    // the losses are small and everywhere. The reading that motivated it
+    // was `..._5864_s34`, whose 40pt Lucida-authored lines sit 5px below
+    // PowerPoint's: `1.0967 x 1.2/1.5366 = 0.8564em` predicts
+    // PowerPoint's own first baseline there within half a pixel, which
+    // is a clean story and still not grounds to change the rule for
+    // every other face. Keep the branch.
     if own_extent_pct1000 >= DEFAULT_LINE_PITCH_PCT1000 {
         return Some((asc_pct1000, desc_pct1000));
     }
