@@ -527,8 +527,15 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// substitutes for it, in Pct1000 (`100_000` = same width).
 ///
 /// **Why this exists.** A substitute that is metric-identical needs
-/// nothing: Arial/Liberation Sans and Calibri/Carlito both measure
-/// `1.0000` over this corpus, and neither appears below. A substitute
+/// nothing, and four of this engine's five pairings are: measured over
+/// every character of slide text in this corpus, Calibri/Carlito and
+/// Courier New/Cousine are `1.00000` exactly, Arial/Liberation Sans and
+/// Times New Roman/Tinos `0.99999`. None of those appears below.
+/// **Cambria/Caladea is the exception and was assumed to be one of
+/// them** -- it measures `1.0395`, with per-glyph ratios running from
+/// `0.918` (`M`) to `1.530` (`1`, where Cambria's digits are tabular at
+/// a uniform `0.5537` em and Caladea's are proportional). It has a row
+/// below now. A substitute
 /// that is merely *nearest* does not have that property, and the
 /// difference is not cosmetic -- it is where lines break. A face 9%
 /// narrow fits roughly one extra word per long line, so every line after
@@ -548,6 +555,8 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 ///
 /// | authored | substitute | ratio |
 /// |------------------------|-----------------------|----------|
+/// | `Cambria` | Caladea | `1.0395` |
+/// | `Cambria` **bold** | Caladea Bold | `1.0197` |
 /// | `Lucida Sans Unicode` | DejaVu Sans | `0.9662` |
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
@@ -581,7 +590,32 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 #[must_use]
 pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
     let t = typeface.trim_ascii();
-    if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
+    if t.eq_ignore_ascii_case("Cambria") {
+        // **The one pairing that was assumed metric-identical and is
+        // not.** Caladea is Cambria's Croscore substitute and shares its
+        // vertical metrics almost exactly (cap height 0.6670 em against
+        // 0.6665, x-height 0.4670 against 0.4668), which is what made the
+        // assumption easy to believe; the advances are a different
+        // matter. Cambria's digits are TABULAR, every one `0.5537` em,
+        // where Caladea's are proportional (`1` is `0.3620`), and its
+        // round lowercase is wider throughout (`e`/`o` both `1.106`).
+        //
+        // `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3 is where it
+        // showed: a `rightArrow` 202.5px wide whose text rectangle
+        // leaves 166.4px of content, holding "Arrow + Texture" at the
+        // deck's own 18pt default. Cambria sets that string in 170.5px
+        // and wraps; Caladea sets it in 162.6px and does not. PowerPoint
+        // and LibreOffice both break it over two lines; this engine kept
+        // it on one.
+        //
+        // Exact match only, so `Cambria Math` -- a different family,
+        // five references in this corpus -- is untouched.
+        if bold {
+            101_968
+        } else {
+            103_954
+        }
+    } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
         // One number for both weights: `authored_face_has_no_bold` keeps
         // this family's bold runs on the regular substitute, so both are
         // measured against the same face.
@@ -2656,6 +2690,14 @@ mod tests {
     /// both measure exactly `1.0000` over this corpus. Anything unmapped
     /// is left alone too, rather than guessed at.
     ///
+    /// `Cambria` stood in this list on the assumption that
+    /// `Cambria`/Caladea was a fifth metric-identical pairing. It is not
+    /// -- it measures `1.0395` -- so it has graduated to
+    /// [`the_cambria_pairing_is_not_metric_identical`], the same path
+    /// `Verdana`, `Lucida Sans Unicode` and `Tahoma` took out of here.
+    /// `Cambria Math` takes its place: a different family, five
+    /// references in this corpus, genuinely unmeasured.
+    ///
     /// `Tahoma` stood in this list while it had no arm in
     /// [`family_for_typeface`] and so no face to be corrected against. It
     /// has one now, and two measured ratios with it, so it has graduated
@@ -2665,7 +2707,7 @@ mod tests {
     fn typeface_width_scale_is_neutral_for_everything_it_has_not_measured() {
         for name in [
             "Arial", "Helvetica", "Calibri", "Times New Roman", "Courier New",
-            "Cambria", "Segoe UI", "Papyrus", "", "   ",
+            "Cambria Math", "Segoe UI", "Papyrus", "", "   ",
         ] {
             for bold in [false, true] {
                 assert_eq!(
@@ -2674,6 +2716,42 @@ mod tests {
                     "{name} (bold={bold}) must be left uncorrected"
                 );
             }
+        }
+    }
+
+    /// **`Cambria`/Caladea was assumed metric-identical and is not.**
+    /// Four of this engine's five substitute pairings really are
+    /// (`Calibri`/Carlito and `Courier New`/Cousine measure `1.00000`
+    /// exactly over this corpus, `Arial`/Liberation Sans and
+    /// `Times New Roman`/Tinos `0.99999`); this one measures `1.0395`.
+    ///
+    /// The vertical metrics are what made the assumption easy to believe
+    /// -- cap height 0.6670 em against Cambria's 0.6665, x-height 0.4670
+    /// against 0.4668 -- while the advances diverge throughout. Cambria's
+    /// digits are tabular, every one `0.5537` em, against Caladea's
+    /// proportional set (`1` is `0.3620`, a ratio of `1.530`), and its
+    /// round lowercase is wider (`e` and `o` both `1.106`); `M` goes the
+    /// other way at `0.918`.
+    ///
+    /// The bold cut is closer (`1.0197`) than the regular, so the two
+    /// weights take different numbers, as `Verdana`'s and `Tahoma`'s do.
+    #[test]
+    fn the_cambria_pairing_is_not_metric_identical() {
+        assert_eq!(typeface_width_scale_pct1000("Cambria", false), 103_954);
+        assert_eq!(typeface_width_scale_pct1000("Cambria", true), 101_968);
+        assert_eq!(
+            family_for_typeface("Cambria"),
+            FontFamily::Caladea,
+            "the family is unchanged -- only the residual is new"
+        );
+        // Exact match, like every other row: `Cambria Math` is a
+        // different family and must not pick this correction up.
+        for other in ["Cambria Math", "Cambria Bold", "Cambrian"] {
+            assert_eq!(
+                typeface_width_scale_pct1000(other, false),
+                100_000,
+                "{other} is unmeasured and must be left uncorrected"
+            );
         }
     }
 
