@@ -561,6 +561,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
+/// | `Garamond` | Tinos | `0.9527` |
 /// | `Calibri Light` | Carlito | `0.9869` |
 /// | `Arial Narrow` | Liberation Sans | `0.8202` |
 /// | `Consolas` | Cousine | `0.9162` |
@@ -631,6 +632,34 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // rather than growing them, and a reader who assumes these
         // ratios are all > 1 will misread it.
         96_620
+    } else if t.eq_ignore_ascii_case("Garamond") {
+        // **A serif reaching a sans fallback is the defect here**, and
+        // the ratio is secondary: `Garamond` landed on Carlito as an
+        // unrecognized name, so a slide's serif body rendered in a
+        // humanist sans. Tinos is the closest bundled face at 7.5% RMS
+        // (against Caladea's 8.0% and Carlito's 9.8%) with cap height
+        // 0.6548 em against Garamond's own 0.6396.
+        //
+        // **`Palatino Linotype` is the same shape of defect and was NOT
+        // adopted, because it measured worse.** It is the other serif in
+        // this corpus reaching the sans fallback (29 references, all in
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`), and
+        // Caladea is nearer it than Tinos or Carlito on every number
+        // available beforehand: 6.5% RMS against 6.9% and 8.6%, cap
+        // height 0.6670 em against Palatino's own 0.6938 where Carlito is
+        // 0.6416, x-height 0.4670 against 0.4712 where Carlito is 0.4775.
+        // Routing it there anyway costs **+2.750 blur on that deck's own
+        // slide3** (16.748 -> 19.498), swamping everything else the arm
+        // gained. Nearness on the metrics is not sufficient; a measured
+        // corpus gain is, which is the same rule `Segoe UI` is held to.
+        //
+        // **Its x-height is NOT close and cannot be made so.** Garamond's
+        // is 0.3857 em, famously small; Tinos' is 0.4590 and Caladea's
+        // 0.4670, so every bundled serif sets its lowercase about a fifth
+        // too large whatever the advances do. A width ratio corrects the
+        // line, not the colour of the text, and that limit is recorded
+        // here rather than discovered later.
+        95_274
     } else if t.eq_ignore_ascii_case("Calibri Light") {
         // **A weight of Calibri, not a different family**, and it
         // already reached Carlito through the unrecognized-name fallback
@@ -930,6 +959,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Carlito
     } else if trimmed.eq_ignore_ascii_case("Times New Roman")
         || trimmed.eq_ignore_ascii_case("Times")
+        || trimmed.eq_ignore_ascii_case("Garamond")
     {
         FontFamily::Tinos
     } else if trimmed.eq_ignore_ascii_case("Courier New")
@@ -2799,6 +2829,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `Garamond` is a SERIF that was reaching the sans fallback, so the
+    /// family move is the fix and the `0.95274` residual is secondary.
+    /// Its x-height cannot be matched by any bundled serif -- 0.3857 em
+    /// against Tinos' 0.4590 -- and that limit is stated on the ratio
+    /// itself rather than left to be rediscovered.
+    ///
+    /// `Palatino Linotype` is the other serif in the same position and
+    /// is deliberately still unmapped: Caladea is nearer it on every
+    /// metric, and routing it there cost +2.750 blur on
+    /// `poi_aascu...5864` slide3. Pinned so the arm cannot be added back
+    /// on the metrics alone.
+    #[test]
+    fn garamond_moves_to_a_serif_and_palatino_deliberately_does_not() {
+        assert_eq!(family_for_typeface("Garamond"), FontFamily::Tinos);
+        assert_eq!(family_for_typeface("  garamond  "), FontFamily::Tinos);
+        assert_eq!(typeface_width_scale_pct1000("Garamond", false), 95_274);
+        assert_eq!(typeface_width_scale_pct1000("Garamond", true), 95_274);
+
+        assert_eq!(family_for_typeface("Palatino Linotype"), FontFamily::Carlito);
+        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false), 100_000);
+
+        // Exact, not prefix.
+        assert_eq!(family_for_typeface("Garamond Premier Pro"), FontFamily::Carlito);
     }
 
     /// **Three pairings that are near-exact scales of a face this engine
