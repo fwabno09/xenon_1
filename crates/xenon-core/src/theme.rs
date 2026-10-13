@@ -3670,23 +3670,27 @@ pub fn resolve_shape_soft_edge_full(
 /// [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] skipped) and
 /// identical "no placeholder-chain inheritance" v1 scope gap.
 ///
-/// **The picture exclusion is a known gap, not an untested assumption.**
-/// It used to read "a picture has no `p:spPr`-style effect authoring
-/// tested here", and the corpus disproves that premise:
+/// **The picture exclusion is closed.** It used to read "a picture has
+/// no `p:spPr`-style effect authoring tested here", which the corpus
+/// disproved, and then "adding the `ShapeNode::Picture` arm here would
+/// not fix it on its own" -- true at the time, because feathering a
+/// picture means attenuating the image's own alpha toward its edge and
+/// the raster backend had no way to do that. It does now
+/// (`xenon_raster::image::feather_premultiplied_edges`), so both halves
+/// landed together as that note said they had to. The measurement that
+/// drove it:
 /// `Test_Examples/pptx/lo_sd_croppedTo0.pptx`'s second `p:pic` authors
 /// `<a:effectLst><a:softEdge rad="127000"/></a:effectLst>` inside its own
 /// `p:spPr`, and PowerPoint's own export feathers that image's edge over
 /// roughly 13px where this engine draws it crisp -- 1.981 blur against
 /// LibreOffice's 0.454, which does feather it.
 ///
-/// Adding the `ShapeNode::Picture` arm here would not fix it on its own.
 /// `xenon_raster::render::paint_soft_edge_fill` takes a single solid
 /// `Rgba8` and lays down concentric rings of it, which is the right model
-/// for a shape fill and no model at all for an image: feathering a
-/// picture means attenuating the image's own alpha toward its edge, a
-/// raster capability this backend does not have yet. Resolving the effect
-/// without it would produce a value nothing consumes. Both halves belong
-/// in one change, with its own corpus A/B.
+/// for a shape fill and no model at all for an image. The image path
+/// instead attenuates the decoded buffer's own alpha on the same eight
+/// bands that ring stack paints, so the two agree about where a soft
+/// edge's falloff sits.
 ///
 /// A graphic frame stays excluded for the original reason, which still
 /// holds: it has no `p:spPr`/`p:style` at all.
@@ -3717,9 +3721,24 @@ fn collect_soft_edges(
                 }
             }
             ShapeNode::Group(g) => collect_soft_edges(&g.children, theme_tree, out),
-            // See resolve_slide_soft_edges's own doc comment for the
-            // deliberate Picture/GraphicFrame exclusion.
-            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            // A picture authors `a:softEdge` in its own `p:spPr` exactly
+            // as a shape does, and the raster layer can feather an
+            // image's alpha now -- see this function's own doc comment
+            // for the measured fixture and for why resolving the effect
+            // without that capability would have produced a value
+            // nothing consumed.
+            ShapeNode::Picture(p) => {
+                if let Some(sp_pr) = &p.sp_pr {
+                    if let Some(soft_edge) =
+                        resolve_shape_soft_edge_full(&p.unknown, &sp_pr.unknown, theme_tree)
+                    {
+                        out.push((p.id, soft_edge));
+                    }
+                }
+            }
+            // A graphic frame stays excluded for the original reason,
+            // which still holds: it has no `p:spPr`/`p:style` at all.
+            ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

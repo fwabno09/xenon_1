@@ -594,6 +594,57 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// leaving the shape on the ordinary stretch path rather than painting a
 /// degenerate grid (REL-REQ-5). Never applied to the metafile-hatch
 /// fallback, the same real-decode-arms-only scope as `crop`'s insets.
+
+/// Feather a picture's own decoded alpha for `a:softEdge`, in place --
+/// see [`crate::image::feather_premultiplied_edges`] for the falloff and
+/// why it is the same one [`paint_soft_edge_fill`] paints.
+///
+/// **Axis-aligned quads only.** The feather distance has to be converted
+/// from device px into image px per axis, and for a rotated quad the two
+/// axes are not the image's own; rather than compute an edge length (a
+/// `sqrt` this module deliberately avoids, see
+/// [`crate::backend::pattern_filter_quality`]'s own determinism note) and
+/// still get the corners wrong, a rotated soft-edged picture keeps its
+/// crisp edge. No picture in this corpus is both.
+fn feather_image_soft_edge(image: &mut ImagePaint, quad: &QuadPath, rad_emu: i64, scale_fx: i64) {
+    let [a, b, _c, d] = quad.corners;
+    if (b.1 - a.1).abs() > 0.01 || (d.0 - a.0).abs() > 0.01 {
+        return;
+    }
+    let dev_w = (b.0 - a.0).abs();
+    let dev_h = (d.1 - a.1).abs();
+    if !(dev_w > 0.0) || !(dev_h > 0.0) {
+        return;
+    }
+    let rad_px = emu_to_px_subpixel(rad_emu, scale_fx);
+    if !(rad_px > 0.0) {
+        return;
+    }
+    // The visible source region, in image px -- the same `a:srcRect`
+    // fractions the pattern map already honours.
+    let edge = |full: u32, pct1000: i32| -> f32 {
+        (full as f32) * (pct1000 as f32) / 100_000.0
+    };
+    let x0 = edge(image.width, image.crop.l_pct1000).max(0.0);
+    let x1 = (image.width as f32) - edge(image.width, image.crop.r_pct1000);
+    let y0 = edge(image.height, image.crop.t_pct1000).max(0.0);
+    let y1 = (image.height as f32) - edge(image.height, image.crop.b_pct1000);
+    if !(x1 > x0) || !(y1 > y0) {
+        return;
+    }
+    // Device px -> image px, per axis.
+    let feather_x = rad_px * (x1 - x0) / dev_w;
+    let feather_y = rad_px * (y1 - y0) / dev_h;
+    crate::image::feather_premultiplied_edges(
+        &mut image.premultiplied_rgba,
+        image.width,
+        image.height,
+        (x0 as u32, y0 as u32, x1 as u32, y1 as u32),
+        feather_x,
+        feather_y,
+    );
+}
+
 fn decode_paintable_image(
     raw_bytes: &[u8],
     crop: ImageCrop,
@@ -1181,7 +1232,19 @@ fn paint_scene(
             .find(|(id, _, _)| *id == src.id)
             .and_then(|(_, raw_bytes, crop)| {
                     decode_paintable_image(raw_bytes, *crop, scale_fx, metafile_faces)
-                });
+                })
+            .map(|mut img| {
+                // `a:softEdge` on a PICTURE: the ring stack below is a
+                // solid-fill model and cannot express this, so the
+                // image's own alpha is attenuated instead, on the same
+                // eight bands -- see `feather_image_soft_edge`.
+                if let Some((_, se)) = soft_edges.iter().find(|(id, _)| *id == src.id) {
+                    if se.rad_emu > 0 {
+                        feather_image_soft_edge(&mut img, &quad, se.rad_emu, scale_fx);
+                    }
+                }
+                img
+            });
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion

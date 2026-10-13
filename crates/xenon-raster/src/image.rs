@@ -69,6 +69,135 @@ const MAX_DECODE_BYTES: usize = 400_000_000;
 /// [`MAX_DECODED_PIXELS`] — REL-REQ-5 discipline throughout: never
 /// panic, never fabricate a plausible-looking image from bytes that
 /// aren't really a decodable PNG.
+
+/// Attenuate a decoded image's alpha toward the edges of its VISIBLE
+/// region -- `a:softEdge` for a picture, the image counterpart of
+/// `crate::render::paint_soft_edge_fill`'s ring stack.
+///
+/// **The two use the same eight bands, deliberately.** That function
+/// paints concentric rings at inflations `e_k = 2*sigma*(1 - 2k/7)`
+/// offset inward by `rad`, with `sigma = rad/2.5`, so a pixel sitting
+/// `d` inside the silhouette ends up at the cumulative weight of the
+/// innermost ring that still covers it. Solving `rad - e_k <= d` gives
+/// the band edges `d_k = rad * (0.2 + 1.6k/7)`, which is exactly the
+/// ladder this function walks. A shape and a picture carrying the same
+/// `rad` therefore fall off over the same distance and in the same
+/// steps, rather than through two independently-tuned curves.
+///
+/// `near_px`/`far_px` are the feather distances at each edge measured in
+/// IMAGE pixels: the caller converts `rad` from device px through the
+/// image→device scale of each axis, so a stretched picture feathers over
+/// the right number of device pixels rather than the right number of
+/// source texels.
+///
+/// **Texels outside the visible region are zeroed, not left alone.**
+/// The pattern map does not sample them, but a 2-tap filter at the
+/// region boundary reaches one texel past it, and an un-feathered texel
+/// there paints a hard line exactly where the effect is supposed to have
+/// faded out. On `lo_sd_croppedTo0` that showed as a 3px red strip below
+/// the ramp, and zeroing them is worth a further -0.019 blur there.
+///
+/// **Premultiplied, so the colour channels scale with the alpha.** The
+/// buffer is `crate::backend::ImagePaint::premultiplied_rgba`; halving a
+/// pixel's alpha without halving its RGB would leave a bright fringe
+/// exactly where the effect is supposed to fade out.
+pub fn feather_premultiplied_edges(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    visible: (u32, u32, u32, u32),
+    feather_x_px: f32,
+    feather_y_px: f32,
+) {
+    // `rad * (0.2 + 1.6k/7)` for k = 0..=7, the band edges derived in
+    // this function's own doc comment.
+    const BAND_EDGE: [f32; 8] = [
+        0.2, 0.428_571_4, 0.657_142_9, 0.885_714_3, 1.114_285_8, 1.342_857_2, 1.571_428_6, 1.8,
+    ];
+    const BAND_ALPHA: [f32; 8] = [
+        0.0431, 0.1265, 0.2837, 0.5000, 0.7163, 0.8735, 0.9569, 1.0,
+    ];
+    let (x0, y0, x1, y1) = visible;
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return;
+    }
+    if !(feather_x_px > 0.0) || !(feather_y_px > 0.0) {
+        return;
+    }
+    let x1 = (x1 as usize).min(w);
+    let y1 = (y1 as usize).min(h);
+    let x0 = (x0 as usize).min(x1);
+    let y0 = (y0 as usize).min(y1);
+    // A feather wider than the region itself would drive every pixel to
+    // zero; clamp it to half the region so the centre still paints
+    // (REL-REQ-5: degrade, never blank the picture out).
+    let fx = feather_x_px.min(((x1 - x0) as f32) / 2.0).max(0.0);
+    let fy = feather_y_px.min(((y1 - y0) as f32) / 2.0).max(0.0);
+    if !(fx > 0.0) || !(fy > 0.0) {
+        return;
+    }
+    // `alpha_for(t)` with `t` the distance inside the edge as a FRACTION
+    // of the feather width: the ladder above is in those units already.
+    let alpha_for = |t: f32| -> f32 {
+        if t >= BAND_EDGE[7] {
+            return 1.0;
+        }
+        let mut a = 0.0;
+        for k in 0..8 {
+            if t >= BAND_EDGE[k] {
+                a = BAND_ALPHA[k];
+            } else {
+                break;
+            }
+        }
+        a
+    };
+    // **Everything outside the visible region goes to zero.** Those
+    // texels are not sampled by the pattern map itself, but a 2-tap
+    // filter at the region boundary reaches one texel past it, and an
+    // un-feathered texel there paints a hard line exactly where the
+    // effect is supposed to have faded out -- measured on
+    // `lo_sd_croppedTo0`, whose bottom edge showed a 3px red strip below
+    // the ramp before this.
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            if y >= y0 && y < y1 && x >= x0 && x < x1 {
+                continue;
+            }
+            let i = row + x * 4;
+            for c in 0..4 {
+                rgba[i + c] = 0;
+            }
+        }
+    }
+    for y in y0..y1 {
+        let dy_near = (y - y0) as f32;
+        let dy_far = (y1 - 1 - y) as f32;
+        let ty = dy_near.min(dy_far) / fy;
+        let row = y * w * 4;
+        for x in x0..x1 {
+            let dx_near = (x - x0) as f32;
+            let dx_far = (x1 - 1 - x) as f32;
+            let tx = dx_near.min(dx_far) / fx;
+            let a = alpha_for(tx.min(ty));
+            if a >= 1.0 {
+                continue;
+            }
+            let i = row + x * 4;
+            for c in 0..4 {
+                // Round half up in integer arithmetic once the one
+                // multiply is done, so the result is bit-identical on
+                // every target (RN-INV-1).
+                let v = (f32::from(rgba[i + c]) * a) + 0.5;
+                rgba[i + c] = v as u8;
+            }
+        }
+    }
+}
+
 #[must_use]
 pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -1280,6 +1409,102 @@ fn jpeg_density(bytes: &[u8]) -> Option<ImageDensity> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    /// **A feathered picture fades at its edges and is untouched in the
+    /// middle**, and the fade follows the same eight bands
+    /// `crate::render::paint_soft_edge_fill` paints for a solid fill --
+    /// so a shape and a picture carrying the same `a:softEdge rad` fall
+    /// off over the same distance in the same steps.
+    ///
+    /// `Test_Examples/pptx/lo_sd_croppedTo0.pptx`'s second `p:pic`
+    /// authors `<a:effectLst><a:softEdge rad="127000"/></a:effectLst>`
+    /// inside its own `p:spPr`; PowerPoint's own export feathers that
+    /// image over roughly 13px where this engine drew it crisp.
+    #[test]
+    fn feathering_fades_the_edges_and_leaves_the_middle_alone() {
+        let (w, h) = (40u32, 40u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        feather_premultiplied_edges(&mut rgba, w, h, (0, 0, w, h), 8.0, 8.0);
+        let at = |x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(at(20, 20), 255, "the centre is untouched");
+        assert_eq!(at(0, 0), 0, "the very corner is fully transparent");
+        assert_eq!(at(0, 20), 0, "and so is the very edge");
+        // Monotone inward along one row, and fully opaque once past the
+        // innermost band (1.8 x the feather width, i.e. x >= 14 here --
+        // the ladder is in `feather_premultiplied_edges`'s own doc).
+        let mut prev = 0u8;
+        for x in 0..20 {
+            let a = at(x, 20);
+            assert!(a >= prev, "alpha must not fall going inward at x={x}: {a} after {prev}");
+            prev = a;
+        }
+        assert_eq!(at(15, 20), 255, "past 1.8x the feather, fully opaque");
+        // The RGB channels scale with the alpha -- the buffer is
+        // premultiplied, so a bright fringe would mean they had not.
+        for c in 0..3 {
+            assert_eq!(
+                rgba[((20 * w + 5) * 4 + c) as usize],
+                rgba[((20 * w + 5) * 4 + 3) as usize],
+                "channel {c} must track alpha in a premultiplied buffer"
+            );
+        }
+    }
+
+    /// Texels outside the visible region are ZEROED rather than left
+    /// alone -- see [`feather_premultiplied_edges`]'s own doc comment for
+    /// the hard line a 2-tap filter otherwise paints from an
+    /// un-feathered neighbour -- while the visible region itself still
+    /// fades from its own edge inward.
+    #[test]
+    fn feathering_zeroes_the_cropped_away_texels_and_fades_from_its_own_edge() {
+        let (w, h) = (40u32, 40u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        // Visible region is the middle 20x20.
+        feather_premultiplied_edges(&mut rgba, w, h, (10, 10, 30, 30), 4.0, 4.0);
+        let at = |x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(at(0, 0), 0, "outside the crop, zeroed");
+        assert_eq!(at(5, 20), 0, "still outside, zeroed");
+        assert_eq!(at(10, 20), 0, "the visible region's own edge fades");
+        assert_eq!(at(20, 20), 255, "its centre does not");
+    }
+
+    /// Degenerate inputs degrade to "change nothing" rather than to a
+    /// blank or a panic (REL-REQ-5): a zero or negative feather, an empty
+    /// region, and a buffer whose length does not match its dimensions.
+    #[test]
+    fn feathering_degrades_rather_than_blanking_or_panicking() {
+        let (w, h) = (8u32, 8u32);
+        let full = vec![255u8; (w * h * 4) as usize];
+
+        let mut a = full.clone();
+        feather_premultiplied_edges(&mut a, w, h, (0, 0, w, h), 0.0, 4.0);
+        assert_eq!(a, full, "a zero feather changes nothing");
+
+        let mut b = full.clone();
+        feather_premultiplied_edges(&mut b, w, h, (4, 4, 4, 4), 4.0, 4.0);
+        assert_eq!(b, full, "an empty visible region changes nothing");
+
+        let mut z = full.clone();
+        feather_premultiplied_edges(&mut z, w, h, (0, 0, w, h), 2.0, 2.0);
+        assert!(
+            z.iter().any(|&v| v != 0),
+            "a region covering the whole image must not zero all of it"
+        );
+
+        let mut c = vec![255u8; 7];
+        let before = c.clone();
+        feather_premultiplied_edges(&mut c, w, h, (0, 0, w, h), 4.0, 4.0);
+        assert_eq!(c, before, "a mismatched buffer is left exactly alone");
+
+        // A feather wider than the region cannot blank it out: the
+        // centre still paints.
+        let mut e = full.clone();
+        feather_premultiplied_edges(&mut e, w, h, (0, 0, w, h), 100.0, 100.0);
+        assert!(
+            e[((4 * w + 4) * 4 + 3) as usize] > 0,
+            "an over-wide feather must still leave a centre"
+        );
+    }
+
     use super::*;
     use crate::backend::Rgba8;
 
