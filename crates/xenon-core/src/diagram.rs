@@ -204,20 +204,26 @@ pub struct ResolvedDiagramShape {
     /// The stroke's own width in EMU, or `None` for the raster's default
     /// hairline.
     ///
-    /// **Always `None` for a shape read out of a drawing part.** Every
-    /// `dsp:sp` PowerPoint generates carries an `a:ln@w`, and this slice
-    /// still does not read it -- a disclosed, unchanged gap, kept
-    /// unchanged deliberately so that adding a width to the
-    /// layout-definition path below moves no pixel on any deck that
-    /// ships real geometry.
+    /// **Both paths resolve one now.** The drawing-part path reads
+    /// `dsp:spPr/a:ln@w` directly, off the same `a:ln` its stroke colour
+    /// already comes from; [`crate::diagram_layout`] resolves one from
+    /// the style label's own `a:lnRef@idx` through the theme's
+    /// `a:lnStyleLst`, the same two-step every `p:style/a:lnRef` takes.
     ///
-    /// [`crate::diagram_layout`] does resolve one, from the style
-    /// label's own `a:lnRef@idx` through the theme's `a:lnStyleLst` --
-    /// the same two-step every `p:style/a:lnRef` already takes. It is
-    /// load-bearing there: a centred 2pt stroke eats 1.33 device px off
-    /// each edge of the shape it outlines, which on
+    /// It is load-bearing on both. A centred 2pt stroke eats 1.33 device
+    /// px off each edge of the shape it outlines, which on
     /// `lo_sd_vertical-bracket-list`'s white-outlined band is the whole
-    /// difference between its measured rectangle and PowerPoint's.
+    /// difference between its measured rectangle and PowerPoint's. On
+    /// the drawing-part side, `poi_customGeo.pptx` slide13's SmartArt
+    /// bands each author `<a:ln w="38100">` in `lt1` -- a 4px white ring
+    /// PowerPoint's own export draws between the band's fill and its drop
+    /// shadow, and which this engine drew as a hairline, so its fill ran
+    /// 4px wider on every edge and straight into the shadow.
+    ///
+    /// 164 of this corpus' 221 diagram-drawing strokes are in that one
+    /// deck; the authored widths across all ten decks that have any are
+    /// 9525 (163), 38100 (21), 12700 (17), 25400 (12), 55000 (8) and
+    /// 15875 (5) EMU.
     pub line_width_emu: Option<i64>,
     /// This shape's own `a:effectLst/a:outerShdw`, fully resolved
     /// ([`outer_shadow_in_diagram_sp_pr`]) — read off `dsp:spPr` on the
@@ -644,9 +650,7 @@ pub fn resolve_slide_diagrams(
                     text_insets: s.text_insets,
                     text_vert: s.text_vert,
                     paragraphs: s.paragraphs,
-                    // See the field's own doc comment: a drawing part's
-                    // `a:ln@w` stays unread, so this path is unchanged.
-                    line_width_emu: None,
+                    line_width_emu: s.line_width_emu,
                 })
                 .collect();
             Some((frame_id, resolved))
@@ -783,6 +787,10 @@ struct RawDspShape {
     /// `dsp:spPr/a:ln/a:solidFill`'s own raw byte span -- [`Self::
     /// fill_span`]'s stroke-side twin, read and resolved identically.
     line_span: Option<Vec<u8>>,
+    /// `dsp:spPr/a:ln@w` in EMU -- the stroke's own authored width,
+    /// `None` when the element omits it (then the raster's own default
+    /// hairline applies, exactly as before).
+    line_width_emu: Option<i64>,
     /// `dsp:spPr/a:effectLst`'s own raw byte span, kept unresolved until
     /// `clr_map`/`scheme` are in scope — the same "raw here, resolved in
     /// [`resolve_slide_diagrams`]" split `fill_span`/`line_span`/
@@ -966,6 +974,15 @@ fn read_dsp_sp(
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .map(|n| tree.node(n).span)
         .map(|span| tree.bytes(span).to_vec());
+    // `a:ln@w`, off the SAME `a:ln` the color above comes from. A
+    // non-positive width is dropped rather than passed on: ECMA's
+    // `ST_LineWidth` is a non-negative measure, `0` means the authoring
+    // tool wrote "no width" rather than "a zero-wide line", and the
+    // raster's own hairline is the honest answer for both (REL-REQ-5 --
+    // never fabricate, never hand a backend a degenerate value).
+    let line_width_emu = direct_child_by_local(tree, sp_pr, b"ln")
+        .and_then(|ln| element_attr_i64(tree, ln, b"w"))
+        .filter(|w| *w > 0);
     // `a:effectLst` -- spPr's own DIRECT child, read the same raw-span way
     // `a:gradFill` above is, and for the same reason: the whole element,
     // resolved by `crate::theme`'s shared reader rather than re-walked
@@ -1047,6 +1064,7 @@ fn read_dsp_sp(
         fill_image_grayscale,
         grad_fill,
         line_span,
+        line_width_emu,
         effect_lst,
         font_span,
         text_box_emu,
@@ -1586,6 +1604,40 @@ mod tests {
         span.as_deref().map(|b| std::str::from_utf8(b).expect("utf-8"))
     }
 
+    /// **An `a:ln` with no usable `@w` falls back to the raster's own
+    /// hairline rather than to a fabricated width.** ECMA's
+    /// `ST_LineWidth` is a non-negative measure, so a `w="0"` is the
+    /// authoring tool writing "no width", not "a zero-wide line" -- and
+    /// both it and an absent `@w` have to reach the backend as the same
+    /// `None` the shape had before this was read at all.
+    ///
+    /// The stroke COLOUR is unaffected by any of this: a shape can state
+    /// a colour and no width, and must still be stroked.
+    #[test]
+    fn a_dsp_shapes_stroke_width_is_only_read_when_it_is_usable() {
+        const XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{A}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>a</a:t></a:r></a:p></dsp:txBody></dsp:sp><dsp:sp modelId="{B}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="0" y="200"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="0"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>b</a:t></a:r></a:p></dsp:txBody></dsp:sp><dsp:sp modelId="{C}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="0" y="400"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="38100"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>c</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(
+            &tree,
+            &package,
+            drawing_part_name,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0].line_width_emu, None, "an a:ln with no @w");
+        assert_eq!(shapes[1].line_width_emu, None, "w=\"0\" is not a width");
+        assert_eq!(shapes[2].line_width_emu, Some(38_100), "a real width");
+        for (i, s) in shapes.iter().enumerate() {
+            assert!(
+                s.line_span.is_some(),
+                "shape {i} states a stroke colour and must still be stroked"
+            );
+        }
+    }
+
     /// A structural miniature of the fixture's own `drawing1.xml` (same
     /// element shapes, shortened values): two `dsp:sp` rects with
     /// scheme fill/line and one centered text run each, plus the
@@ -1625,6 +1677,11 @@ mod tests {
             span_text(&a.line_span),
             Some(r#"<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>"#),
             "the a:ln-nested a:solidFill, kept distinct from the fill's"
+        );
+        assert_eq!(
+            a.line_width_emu,
+            Some(12_700),
+            "a:ln@w, off the same a:ln the colour comes from"
         );
         assert_eq!(
             span_text(&a.font_span),
@@ -1669,6 +1726,7 @@ mod tests {
             "an a:srgbClr fill is captured too -- it is an ordinary              EG_ColorChoice, and the old scheme-name-only reader returned None              for it, i.e. painted no fill at all"
         );
         assert_eq!(b.line_span, None, "no a:ln authored at all");
+        assert_eq!(b.line_width_emu, None, "and so no width either");
         assert_eq!(b.font_span, None, "no dsp:style authored at all");
         assert_eq!(
             b.fill_image_bytes, None,

@@ -5048,8 +5048,9 @@ fn table_cell_paint_additions(
 /// scheme colors ([`crate::diagram::ResolvedDiagramShape`] — absent =
 /// no entry = nothing painted, never a fabricated default), converted
 /// through the same [`resolved_color_to_rgba8`] as every other color;
-/// no `widths`/`styles` entry (the raster default hairline applies —
-/// the authored `a:ln@w` is not read in this slice); a non-[`PathKind::
+/// a `widths` entry whenever the shape states a usable `a:ln@w` (and
+/// the raster default hairline when it does not), no `styles` entry; a
+/// non-[`PathKind::
 /// Rect`] preset contributes a `kinds` entry through the same
 /// absent-means-Rect convention as [`slide_path_kinds`].
 ///
@@ -5122,10 +5123,12 @@ fn diagram_paint_additions(
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
-    // Only ever populated by the layout-definition fallback, which is
-    // the one producer of a `ResolvedDiagramShape::line_width_emu` --
-    // see that field's doc comment for why the drawing-part path
-    // deliberately stays on the default hairline.
+    // Populated by BOTH diagram paths: the layout-definition fallback
+    // resolves a width from the style label's own `a:lnRef@idx`, and the
+    // drawing part reads `dsp:spPr/a:ln@w` directly -- see
+    // `ResolvedDiagramShape::line_width_emu`'s own doc comment. A shape
+    // that states no usable width still contributes no entry and keeps
+    // the raster default hairline.
     let mut dsp_widths: Vec<(ObjectId, i64)> = Vec::new();
     let mut dsp_custom_paths: Vec<(ObjectId, CustomPath)> = Vec::new();
     let mut kinds = Vec::new();
