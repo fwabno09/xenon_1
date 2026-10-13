@@ -652,6 +652,50 @@ pub enum PresetTextRect {
     /// `idx`/`idy`/`il`/`ir`/`it`/`ib` pair of formulas, for the same
     /// reason their fill sub-path is the identical arc geometry.
     InscribedEllipse,
+    /// `roundRect`'s own `<a:rect l="il" t="il" r="ir" b="ib"/>`, whose
+    /// guides are `x1 = ss * a / 100000` (the corner radius, `a` being
+    /// the pinned `adj`) and `il = x1 * 29289 / 100000`, with
+    /// `ir = r - il` and `ib = b - il`. The same inset on all four
+    /// edges, so the rect stays centred in the box.
+    ///
+    /// **`29289` is `1 - 1/sqrt(2)` to five places**, and that is the
+    /// whole derivation: the corner is a quarter-circle of radius `x1`,
+    /// and the furthest a straight edge can be pushed into that corner
+    /// while staying inside the arc is `x1 - x1/sqrt(2)`. ECMA writes
+    /// the constant rather than the trigonometry, the same way
+    /// [`Self::InscribedEllipse`]'s guides write `cos(45 deg)` out as a
+    /// parametric point. A reader who recognises the number can check
+    /// this arm without the spec in front of them.
+    ///
+    /// Shared by `wedgeRoundRectCallout`, whose rounded body is the same
+    /// construction and whose corner radius is its **third** adjust
+    /// (`adj3`, same `16667` default) rather than its only one -- its
+    /// first two place the tail. The tail itself is deliberately NOT
+    /// subtracted: it points away from the body, PowerPoint sets text in
+    /// the body alone, and this engine's own renders agree with that
+    /// reading on every one of the corpus's fourteen callouts.
+    ///
+    /// **Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide6**'s
+    /// own "The main focus of the content within each strand." callout
+    /// (`ext (2286000, 1066800)` = 240 by 112px, `adj3` authored at the
+    /// 16667 default). PowerPoint's own export breaks it over **three**
+    /// centred lines and LibreOffice's over three; this engine took
+    /// **two**, its second line 210px of ink in a box the full 240 wide
+    /// less its 9.6px insets -- 220.8px of room, which fits
+    /// "content within each strand." where PowerPoint's does not.
+    /// `ss = min(240, 112) = 112`, so `x1 = 18.67px` and `il = 5.47px`,
+    /// leaving 209.9px: narrower than the line this engine fitted, which
+    /// is exactly the measurement that distinguishes the two readings.
+    /// The three lines' own ink spans (166 / 152 / 52 px) are identical
+    /// in PowerPoint's export and LibreOffice's, so the target is not in
+    /// doubt.
+    RoundedCorner {
+        /// The corner-radius adjust in Pct1000 of `ss = min(w, h)`:
+        /// `roundRect`'s own `adj`, or `wedgeRoundRectCallout`'s `adj3`.
+        /// Stored raw and pinned at use, the same posture
+        /// [`Self::LowerTriangle`]'s own `adj` has.
+        adj: i32,
+    },
     /// `diamond`'s own `<a:rect l="wd4" t="hd4" r="ir" b="ib"/>` with
     /// `ir = 3w/4` and `ib = 3h/4` -- the box inset one quarter on every
     /// side, i.e. `w/2` by `h/2` centred, which is the maximal-area
@@ -804,9 +848,9 @@ pub fn prst_geom_text_rect(sp_pr_bag: &UnknownBag) -> PresetTextRect {
 ///
 /// `av_lst_text` is the span the `adj` extractors scan, exactly as
 /// [`preset_name_kind`]'s own argument of that name is. Only
-/// [`PresetTextRect::LowerTriangle`] and [`PresetTextRect::RightArrow`]
-/// read it; every other preset mapped here resolves its rect from
-/// `w`/`h` alone. A caller with no raw span to offer passes `""`
+/// [`PresetTextRect::LowerTriangle`], [`PresetTextRect::RightArrow`]
+/// and [`PresetTextRect::RoundedCorner`] read it; every other preset
+/// mapped here resolves its rect from `w`/`h` alone. A caller with no raw span to offer passes `""`
 /// and gets ECMA's own documented default, the same disclosed narrowing
 /// [`preset_name_kind`] already records for that case.
 #[must_use]
@@ -816,6 +860,15 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
             PresetTextRect::InscribedEllipse
         }
         "diamond" | "flowChartDecision" | "flowChartSort" => PresetTextRect::InscribedDiamond,
+        "roundRect" => PresetTextRect::RoundedCorner {
+            adj: extract_adj_guide_value(av_lst_text).unwrap_or(ROUND_RECT_DEFAULT_ADJ),
+        },
+        // The corner radius is this preset's THIRD adjust; `adj1`/`adj2`
+        // place the tail and must not be read here.
+        "wedgeRoundRectCallout" => PresetTextRect::RoundedCorner {
+            adj: extract_named_adj_guide_value(av_lst_text, "adj3")
+                .unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ3),
+        },
         "flowChartMerge" | "flowChartOfflineStorage" => PresetTextRect::FlowChartMerge,
         "triangle" => PresetTextRect::LowerTriangle {
             adj: extract_adj_guide_value(av_lst_text).unwrap_or(TRIANGLE_DEFAULT_ADJ),
@@ -876,6 +929,21 @@ pub fn preset_text_rect_insets_emu(
             };
             let dx = half_margin(w_emu);
             let dy = half_margin(h_emu);
+            (dx, dy, dx, dy)
+        }
+        // `il = x1 * 29289/100000` with `x1 = ss * pin(0, adj, 50000)
+        // / 100000` -- the same inset on all four edges. Evaluated as a
+        // single rounded rational in `i128` so the corner radius is
+        // never rounded before being scaled, which at this size is the
+        // difference between a 5px and a 6px inset.
+        PresetTextRect::RoundedCorner { adj } => {
+            let ss_emu = i128::from(w_emu.min(h_emu));
+            let a = i128::from(adj.clamp(0, 50_000));
+            let il = round_emu(ss_emu * a * 29_289, 100_000 * 100_000);
+            // Never past the box's own half-extent: a degenerate box
+            // must shrink its rect to nothing, not invert it.
+            let dx = il.min(round_emu(i128::from(w_emu), 2));
+            let dy = il.min(round_emu(i128::from(h_emu), 2));
             (dx, dy, dx, dy)
         }
         // `l = wd4`, `r = 3w/4`, `t = hd4`, `b = 3h/4` -- one quarter in
@@ -5631,8 +5699,12 @@ mod tests {
             prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="rect"/>"#)),
             PresetTextRect::BoundingBox,
         );
+        // `roundRect` stood here until it got a measured rect of its
+        // own; `snipRoundRect` is its nearest unmeasured sibling and
+        // takes its place, so this test keeps asserting what it was
+        // written to assert.
         assert_eq!(
-            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="roundRect"/>"#)),
+            prst_geom_text_rect(&bag_with(br#"<a:prstGeom prst="snipRoundRect"/>"#)),
             PresetTextRect::BoundingBox,
         );
         assert_eq!(
@@ -5709,6 +5781,124 @@ mod tests {
             },
             "flowChartExtract declares no avLst and is pinned to the default"
         );
+    }
+
+    /// Both rounded-corner presets resolve the same rect, and each reads
+    /// the adjust that actually carries its corner radius -- `adj` for
+    /// `roundRect`, `adj3` for `wedgeRoundRectCallout`, whose first two
+    /// adjusts place the tail and would be a wildly wrong radius if read
+    /// here (`poi_customGeo.pptx` slide6 authors `adj1="-89365"`).
+    #[test]
+    fn the_rounded_corner_presets_read_their_own_radius_adjust() {
+        assert_eq!(
+            preset_name_text_rect("roundRect", ""),
+            PresetTextRect::RoundedCorner {
+                adj: ROUND_RECT_DEFAULT_ADJ
+            },
+            "no authored avLst rests at ECMA's own documented default"
+        );
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom>"#
+            )),
+            PresetTextRect::RoundedCorner { adj: 50_000 },
+            "a fully rounded corner is read, not defaulted"
+        );
+        assert_eq!(
+            preset_name_text_rect("wedgeRoundRectCallout", ""),
+            PresetTextRect::RoundedCorner {
+                adj: WEDGE_CALLOUT_DEFAULT_ADJ3
+            },
+        );
+        // `poi_customGeo.pptx` slide6's own callout, verbatim: the tail
+        // adjusts must not be mistaken for the radius.
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="wedgeRoundRectCallout"><a:avLst><a:gd name="adj1" fmla="val -89365"/><a:gd name="adj2" fmla="val 13468"/><a:gd name="adj3" fmla="val 16667"/></a:avLst></a:prstGeom>"#
+            )),
+            PresetTextRect::RoundedCorner { adj: 16_667 },
+            "adj3 is the radius; adj1/adj2 place the tail"
+        );
+    }
+
+    /// The inset is `ss * pin(0, adj, 50000) / 100000 * 29289 / 100000`
+    /// on every edge, with `ss = min(w, h)` -- so a wide, short box is
+    /// inset by its HEIGHT's share, which is what keeps the corner arc
+    /// circular rather than elliptical.
+    ///
+    /// Measured against `poi_customGeo.pptx` slide6's own callout, the
+    /// shape that exposed the gap: a 240 by 112px box at the 16667
+    /// default leaves 209.9px of content width after this engine's own
+    /// 9.6px insets, where the full bounding box leaves 220.8px.
+    /// PowerPoint's export takes three lines; 220.8px fits the two this
+    /// engine used to take.
+    #[test]
+    fn a_rounded_corners_text_rect_is_inset_by_its_own_corner_radius() {
+        // 2_286_000 x 1_066_800 EMU = 240 x 112 px.
+        let (l, t, r, b) = preset_text_rect_insets_emu(
+            PresetTextRect::RoundedCorner { adj: 16_667 },
+            2_286_000,
+            1_066_800,
+        );
+        assert_eq!((l, t, r, b), (52_077, 52_077, 52_077, 52_077));
+        // 52_079 EMU is 5.467px; the content box is 240 - 2*5.467 px.
+        let content_px = (2_286_000 - l - r) as f64 / 9525.0;
+        assert!(
+            (content_px - 229.07).abs() < 0.01,
+            "text rect is {content_px}px wide, expected ~229.07"
+        );
+
+        // `ss` is the SHORT side: swapping the box's two extents leaves
+        // the inset unchanged, because the corner radius cannot exceed
+        // what the short side affords.
+        let swapped = preset_text_rect_insets_emu(
+            PresetTextRect::RoundedCorner { adj: 16_667 },
+            1_066_800,
+            2_286_000,
+        );
+        assert_eq!(swapped, (l, t, r, b), "ss = min(w, h) on either axis");
+    }
+
+    /// `adj` is pinned to ECMA's own `0..=50000`, and the rect can never
+    /// invert: an out-of-range adjust and a degenerate box both have to
+    /// degrade to something a layout can use rather than to a negative
+    /// width.
+    #[test]
+    fn a_rounded_corners_text_rect_never_inverts() {
+        let at = |adj, w, h| preset_text_rect_insets_emu(PresetTextRect::RoundedCorner { adj }, w, h);
+        // Pinned high: 90000 behaves exactly as the 50000 ceiling.
+        assert_eq!(at(90_000, 2_286_000, 1_066_800), at(50_000, 2_286_000, 1_066_800));
+        // Pinned low: a negative adjust is no rounding, so no inset.
+        assert_eq!(at(-30_000, 2_286_000, 1_066_800), (0, 0, 0, 0));
+        // A non-positive box carries no rect at all, like every other
+        // variant.
+        assert_eq!(at(16_667, 0, 0), (0, 0, 0, 0));
+        assert_eq!(at(16_667, 2_286_000, -1), (0, 0, 0, 0));
+        // And even at the ceiling the two insets never swallow the box.
+        let (l, t, r, b) = at(50_000, 914_400, 914_400);
+        assert!(l + r < 914_400 && t + b < 914_400, "{l} {t} {r} {b}");
+    }
+
+    /// The presets this round did NOT measure keep the bounding box, so
+    /// a later reader can tell "verified" from "not yet looked at".
+    #[test]
+    fn the_other_rounded_family_presets_are_still_on_the_bounding_box() {
+        for prst in [
+            "round1Rect",
+            "round2SameRect",
+            "round2DiagRect",
+            "snip1Rect",
+            "snipRoundRect",
+            "plaque",
+            "wedgeRectCallout",
+            "wedgeEllipseCallout",
+        ] {
+            assert_eq!(
+                preset_name_text_rect(prst, ""),
+                PresetTextRect::BoundingBox,
+                "{prst} has no measured rect yet and must not get a guessed one"
+            );
+        }
     }
 
     #[test]

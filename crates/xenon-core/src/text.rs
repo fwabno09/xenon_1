@@ -11896,11 +11896,16 @@ mod tests {
         );
     }
 
+    /// `roundRect` stood in this list until it gained a measured text
+    /// rect of its own (`shape_kind::PresetTextRect::RoundedCorner`);
+    /// `snipRoundRect` is its nearest still-unmeasured sibling and takes
+    /// its place, so the case this test exists to cover -- a preset whose
+    /// rect this engine has NOT derived -- is still covered.
     #[test]
     fn resolve_slide_text_insets_leaves_a_rectangular_preset_on_its_bounding_box() {
         for geom in [
             Some(br#"<a:prstGeom prst="rect"/>"#.as_slice()),
-            Some(br#"<a:prstGeom prst="roundRect"/>"#.as_slice()),
+            Some(br#"<a:prstGeom prst="snipRoundRect"/>"#.as_slice()),
             None,
         ] {
             let tree = shape_tree_of(vec![shape_with_prst_geom(
