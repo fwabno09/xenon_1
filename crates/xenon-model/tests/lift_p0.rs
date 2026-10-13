@@ -2457,6 +2457,96 @@ fn picture_without_ph_lifts_to_none() {
     assert!(pic.ph.is_none());
 }
 
+/// **A `p:pic` may hold its `p:blipFill` inside `mc:AlternateContent`,
+/// and the `mc:Fallback` branch is the one to take.**
+///
+/// `mc:Choice@Requires` names the extension namespace a consumer must
+/// implement to use that branch, and this engine implements none of them
+/// -- so by MCE's own rule every `mc:Choice` in this corpus is unusable
+/// and the fallback is the branch that applies. The branches carry
+/// genuinely different payloads here, unlike the OLE case `find_ole_obj`
+/// handles where both state the same `spid`.
+///
+/// `Test_Examples/pptx/poi_2411-Performance_Up.pptx` slide5 is the
+/// fixture, verbatim in shape: `<mc:Choice Requires="ma">` pointing at
+/// `media/image3.pdf`, which this engine has no decoder for, with
+/// `<mc:Fallback>` pointing at `media/image4.png`. PowerPoint's own
+/// export and LibreOffice's both paint the PNG; this engine, finding no
+/// direct `p:blipFill`, painted nothing where they paint a revolver
+/// across the middle of the slide.
+#[test]
+fn picture_blip_fill_inside_alternate_content_takes_the_fallback_branch() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice Requires=\"ma\">",
+        "<p:blipFill><a:blip r:embed=\"rIdChoice\"/></p:blipFill>",
+        "</mc:Choice>",
+        "<mc:Fallback>",
+        "<p:blipFill><a:blip r:embed=\"rIdFallback\"/></p:blipFill>",
+        "</mc:Fallback>",
+        "</mc:AlternateContent>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert_eq!(
+        pic.image_rel.as_deref(),
+        Some("rIdFallback"),
+        "the fallback branch is the one this engine can actually use"
+    );
+}
+
+/// With no `mc:Fallback` at all, the first `mc:Choice` is better than
+/// nothing -- it is what a consumer that happened to implement that
+/// namespace would have used, and the alternative is painting an empty
+/// box.
+#[test]
+fn picture_blip_fill_falls_back_to_the_first_choice_when_no_fallback_exists() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice Requires=\"v\">",
+        "<p:blipFill><a:blip r:embed=\"rIdOnly\"/></p:blipFill>",
+        "</mc:Choice>",
+        "</mc:AlternateContent>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert_eq!(pic.image_rel.as_deref(), Some("rIdOnly"));
+}
+
+/// A DIRECT `p:blipFill` still wins outright, so every picture in this
+/// corpus that authors one -- which is all but a single shape -- lifts
+/// bit-for-bit as it did.
+#[test]
+fn a_direct_blip_fill_outranks_any_alternate_content() {
+    let xml = slide_xml(concat!(
+        "<p:pic><p:nvPicPr>",
+        "<p:cNvPr id=\"5\" name=\"Picture 1\"/><p:cNvPicPr/><p:nvPr/>",
+        "</p:nvPicPr>",
+        "<p:blipFill><a:blip r:embed=\"rIdDirect\"/></p:blipFill>",
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Fallback>",
+        "<p:blipFill><a:blip r:embed=\"rIdWrapped\"/></p:blipFill>",
+        "</mc:Fallback></mc:AlternateContent>",
+        "<p:spPr/></p:pic>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let pic = only_picture(&lp);
+    assert_eq!(pic.image_rel.as_deref(), Some("rIdDirect"));
+}
+
 /// `p:blipFill/a:blip/a:grayscl` mines to `Picture::grayscale: true` --
 /// the exact real-file XML shape `Test_Examples/pptx/
 /// oxpt_PB001-Input1.pptx` slide1's own layout picture authors

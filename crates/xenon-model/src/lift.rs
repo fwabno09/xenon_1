@@ -628,11 +628,68 @@ fn check_duplicate_placeholder_idx(
     }
 }
 
+/// The `p:blipFill` under a `p:pic`, whether authored as its **direct**
+/// child or wrapped one markup-compatibility level down inside
+/// `mc:AlternateContent`.
+///
+/// [`find_ole_obj`]'s own sibling, same bounded shape and same
+/// namespace-oblivious `mc:` match, with one deliberate difference: this
+/// one prefers **`mc:Fallback` over `mc:Choice`**, where that function
+/// takes document order.
+///
+/// The preference is forced rather than stylistic. `mc:Choice@Requires`
+/// names the extension namespace a consumer must implement to use that
+/// branch, and this engine implements none of them -- the values in this
+/// corpus are `v`, `p14`, `a14`, `p159` and `ma` -- so by MCE's own rule
+/// every `mc:Choice` here is unusable and the fallback is the branch to
+/// take. The branches also carry genuinely different payloads, unlike the
+/// OLE case where both state the same `spid`:
+/// `Test_Examples/pptx/poi_2411-Performance_Up.pptx` slide5's picture
+/// offers `<mc:Choice Requires="ma">` pointing at `media/image3.pdf` --
+/// a format this engine has no decoder for and never will on this path --
+/// with `<mc:Fallback>` pointing at `media/image4.png`. PowerPoint's own
+/// export and LibreOffice's both paint the PNG; this engine, finding no
+/// direct `p:blipFill`, painted nothing at all where they paint a
+/// revolver across the middle of the slide.
+///
+/// **Bounded and deliberately shallow**, exactly as [`find_ole_obj`] is:
+/// one `mc:AlternateContent` child, then that element's own branches,
+/// never a recursive descent.
+fn pic_blip_fill(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> Option<usize> {
+    if let Some(direct) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") {
+        return Some(direct);
+    }
+    let (_, children) = elem_parts(tree, pic)?;
+    let mut choice = None;
+    for &child in children {
+        if elem_local_name(tree, child) != Some(b"AlternateContent".as_slice()) {
+            continue;
+        }
+        let Some((_, branches)) = elem_parts(tree, child) else {
+            continue;
+        };
+        for &branch in branches {
+            let Some(found) = find_child(tree, &ctx.ns, branch, Family::Pml, b"blipFill") else {
+                continue;
+            };
+            match elem_local_name(tree, branch) {
+                Some(b"Fallback") => return Some(found),
+                Some(b"Choice") => choice = choice.or(Some(found)),
+                _ => {}
+            }
+        }
+    }
+    // No fallback branch at all: the first choice is better than nothing,
+    // and is what a consumer that happened to implement that namespace
+    // would have used.
+    choice
+}
+
 /// Mine `a:blip@r:embed` / `@r:link` from the (bag-preserved)
 /// `p:blipFill` (rel ids verbatim; target resolution is the rel graph's
 /// job, never this module's).
 fn mine_blip_rels(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> (Option<String>, Option<String>) {
-    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+    let Some(blip_fill) = pic_blip_fill(tree, ctx, pic) else {
         return (None, None);
     };
     let Some(blip) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip") else {
@@ -664,7 +721,7 @@ fn mine_blip_rels(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> (Option<String>,
 /// including why a parsed-negative value is kept verbatim, not clamped.
 fn mine_src_rect(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> SrcRect {
     let mut out = SrcRect::default();
-    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+    let Some(blip_fill) = pic_blip_fill(tree, ctx, pic) else {
         return out;
     };
     let Some(src_rect) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"srcRect") else {
@@ -703,7 +760,7 @@ fn mine_src_rect(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> SrcRect {
 /// (the overwhelmingly common case), both read as `false` — REL-REQ-5:
 /// never fabricate a color transform that was not actually authored.
 fn mine_blip_grayscl(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> bool {
-    let Some(blip_fill) = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill") else {
+    let Some(blip_fill) = pic_blip_fill(tree, ctx, pic) else {
         return false;
     };
     let Some(blip) = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip") else {
@@ -722,7 +779,7 @@ fn mine_blip_grayscl(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> bool {
 /// garbled percentage is "not authored", never a fabricated opacity.
 /// A negative `amt` is likewise rejected (`ST_PositivePercentage`).
 fn mine_blip_alpha_mod_fix(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> Option<i32> {
-    let blip_fill = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill")?;
+    let blip_fill = pic_blip_fill(tree, ctx, pic)?;
     let blip = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip")?;
     let amf = find_child(tree, &ctx.ns, blip, Family::Dml, b"alphaModFix")?;
     let (attrs, _) = elem_parts(tree, amf)?;
