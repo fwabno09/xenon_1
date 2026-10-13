@@ -561,6 +561,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Verdana` | Liberation Sans | `1.1409` |
 /// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
 /// | `Arial Black` | Liberation Sans Bold | `1.1461` |
+/// | `Century Gothic` | Liberation Sans | `1.0251` |
 /// | `Tahoma` | Liberation Sans | `0.9968` |
 /// | `Tahoma` **bold** | Liberation Sans Bold | `1.0583` |
 /// | `Franklin Gothic Medium` | Carlito **Bold** | `1.0225` |
@@ -627,6 +628,33 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // rather than growing them, and a reader who assumes these
         // ratios are all > 1 will misread it.
         96_620
+    } else if t.eq_ignore_ascii_case("Century Gothic") {
+        // One number: this family's bold is a real cut but no corpus run
+        // authors `@b` on it, so only the regular pairing is measured and
+        // only it is claimed. Applying the regular ratio to a bold run is
+        // the smaller error than leaving it at `1.0000`, which is why
+        // this is unconditional rather than `if bold { 100_000 }`.
+        //
+        // **Chosen for the smallest residual, not the closest shapes.**
+        // Century Gothic is a geometric design and none of the three
+        // bundled sans faces is near it per glyph -- the RMS advance
+        // error after the best scalar is 14.7% against Liberation Sans,
+        // 15.1% against DejaVu Sans and 16.0% against the Carlito this
+        // name used to reach as an unknown family. Liberation Sans needs
+        // the smallest correction of the three (`1.0251` against DejaVu
+        // Sans' `0.8890` and Carlito's `1.1053`), so it distorts the
+        // tracking least, and its vertical metrics are a near-tie with
+        // DejaVu Sans' on the two numbers a width ratio cannot touch:
+        // cap height 0.6880 em against Century Gothic's own 0.7183 and
+        // x-height 0.5283 against 0.5312, where Carlito is 0.6416 and
+        // 0.4775 -- about 10% short on both.
+        //
+        // `poi_themes.pptx` slide4 is the fixture: its "Austin" theme
+        // names Century Gothic for both slots, and PowerPoint's own
+        // export sets "Austin Theme" in 235px of ink where this engine
+        // set 211 -- 10% narrow, with LibreOffice matching PowerPoint at
+        // 235.
+        102_506
     } else if t.eq_ignore_ascii_case("Franklin Gothic Medium") {
         // **One number, because this name always lands in the bold
         // face.** `"Medium"` is one of [`typeface_is_heavy`]'s own
@@ -876,6 +904,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         || trimmed.eq_ignore_ascii_case("Verdana")
         || trimmed.eq_ignore_ascii_case("Arial Black")
         || trimmed.eq_ignore_ascii_case("Tahoma")
+        || trimmed.eq_ignore_ascii_case("Century Gothic")
     {
         FontFamily::LiberationSans
     } else {
@@ -2774,6 +2803,29 @@ mod tests {
     /// differ by 4.8% in cap height and roughly 5.5 points of RMS advance
     /// error against the real face, neither of which a reader would spot
     /// in a diff.
+    /// **`Century Gothic` is routed for the smallest residual**, not for
+    /// the closest letterforms -- it is a geometric design and no bundled
+    /// sans is near it per glyph (RMS advance error after the best scalar
+    /// is 14.7% against Liberation Sans, 15.1% against DejaVu Sans, 16.0%
+    /// against the Carlito it used to reach as an unknown family).
+    /// Liberation Sans needs the smallest correction of the three, so it
+    /// distorts tracking least, and is a near-tie with DejaVu Sans on the
+    /// verticals a ratio cannot touch.
+    #[test]
+    fn century_gothic_reaches_liberation_sans_with_the_smallest_residual() {
+        for name in ["Century Gothic", "  century gothic  "] {
+            assert_eq!(family_for_typeface(name), FontFamily::LiberationSans, "{name}");
+            assert_eq!(typeface_width_scale_pct1000(name, false), 102_506, "{name}");
+            // One number: no corpus run authors `@b` on this family, so
+            // only the regular pairing is measured, and applying it to a
+            // bold run is the smaller error than leaving it uncorrected.
+            assert_eq!(typeface_width_scale_pct1000(name, true), 102_506, "{name}");
+        }
+        // Exact, not prefix: a different family must not pick it up.
+        assert_eq!(typeface_width_scale_pct1000("Century Schoolbook", false), 100_000);
+        assert_eq!(family_for_typeface("Century"), FontFamily::Carlito);
+    }
+
     /// **The two Franklin Gothic names reach Carlito by an arm of their
     /// own, not by the unrecognized-name fallback**, and the difference
     /// matters even though both land in the same place today: the width
