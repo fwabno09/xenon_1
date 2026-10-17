@@ -614,15 +614,19 @@ fn insert_run_then_set_run_text_and_reserialize_succeeds_against_the_new_positio
     let inserted = insert_run_and_reserialize(&original, SLIDE_PART, shape_id, 0, 3, "NEW".into())
         .expect("insert must succeed");
 
-    // Fixture precondition, checked live: the freshly-inserted run really
-    // does have no a:rPr, so set_run_style_and_reserialize is genuinely
-    // not the right composability partner here.
+    // Fixture precondition, checked live: the freshly-inserted run DOES
+    // carry an `a:rPr` now (an empty one -- `emit::synthesize_new_run_xml`),
+    // which is what makes it styleable as well as re-typeable. This
+    // assertion used to state the opposite and was the reason
+    // `set_run_style_and_reserialize` could not be composed with an insert
+    // at all; it is inverted rather than deleted so the fixture's shape
+    // stays pinned in whichever direction is true.
     let before = resolve_shape_via_engine(&inserted, SLIDE_PART, shape_id);
     assert!(
         before.body.as_ref().unwrap().paragraphs[0].runs[3]
             .r_pr
-            .is_none(),
-        "fixture precondition: a freshly-inserted run carries no a:rPr"
+            .is_some(),
+        "fixture precondition: a freshly-inserted run carries an empty a:rPr"
     );
 
     let retyped = set_run_text_and_reserialize(&inserted, SLIDE_PART, shape_id, 0, 3, "Retyped")

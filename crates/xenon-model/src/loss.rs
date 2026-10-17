@@ -3050,7 +3050,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             let new_t = format!("{new_r}/a:t#0");
             (delta.path == tx_body && inserted_tag("a:p"))
                 || (delta.path == new_p && inserted_tag("a:r"))
-                || (delta.path == new_r && inserted_tag("a:t"))
+                // `a:rPr` joins `a:t` here because every run this crate
+                // synthesizes now carries an empty one -- see
+                // `emit::synthesize_new_run_xml`'s own doc comment for why.
+                // Without this clause the detector reports a legitimately
+                // inserted `a:rPr` as UNEXPLAINED, which is an E_SERIALIZE
+                // for any document that gained text.
+                || (delta.path == new_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
         EditOpKind::RunInserted { at_run_index } => {
@@ -3062,7 +3068,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             let new_r = format!("{target_path}/a:r#{at_run_index}");
             let new_t = format!("{new_r}/a:t#0");
             (delta.path == target_path && inserted_tag("a:r"))
-                || (delta.path == new_r && inserted_tag("a:t"))
+                // `a:rPr` joins `a:t` here because every run this crate
+                // synthesizes now carries an empty one -- see
+                // `emit::synthesize_new_run_xml`'s own doc comment for why.
+                // Without this clause the detector reports a legitimately
+                // inserted `a:rPr` as UNEXPLAINED, which is an E_SERIALIZE
+                // for any document that gained text.
+                || (delta.path == new_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
         EditOpKind::SlideBackgroundSet => {
@@ -3122,7 +3134,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == prst_geom && (attr_touch("prst") || inserted_tag("a:avLst")))
                 || (delta.path == sh_tx_body && (inserted_tag("a:bodyPr") || inserted_tag("a:p")))
                 || (delta.path == sh_p && inserted_tag("a:r"))
-                || (delta.path == sh_r && inserted_tag("a:t"))
+                // `a:rPr` joins `a:t` here because every run this crate
+                // synthesizes now carries an empty one -- see
+                // `emit::synthesize_new_run_xml`'s own doc comment for why.
+                // Without this clause the detector reports a legitimately
+                // inserted `a:rPr` as UNEXPLAINED, which is an E_SERIALIZE
+                // for any document that gained text.
+                || (delta.path == sh_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == sh_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
         EditOpKind::TitlePlaceholderInserted { at_sp_index } => {
@@ -3160,7 +3178,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ph && attr_touch("type"))
                 || (delta.path == ttl_tx_body && (inserted_tag("a:bodyPr") || inserted_tag("a:p")))
                 || (delta.path == ttl_p && inserted_tag("a:r"))
-                || (delta.path == ttl_r && inserted_tag("a:t"))
+                // `a:rPr` joins `a:t` here because every run this crate
+                // synthesizes now carries an empty one -- see
+                // `emit::synthesize_new_run_xml`'s own doc comment for why.
+                // Without this clause the detector reports a legitimately
+                // inserted `a:rPr` as UNEXPLAINED, which is an E_SERIALIZE
+                // for any document that gained text.
+                || (delta.path == ttl_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == ttl_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
         // EditOpKind::ShapesReordered's own contract is established

@@ -2427,7 +2427,12 @@ fn detects_unexpected_content_on_a_middle_inserted_paragraph_as_unexplained() {
         .expect("slide member must read")
         .bytes;
 
-    let needle = b"<a:r><a:t>Middle</a:t></a:r>";
+    // The fresh run now carries an empty `a:rPr` (emit::synthesize_new_run_xml).
+    // The corruption below replaces it with `<a:rPr b="1"/>`, so what this test
+    // proves has sharpened rather than weakened: the detector's new allowance is
+    // for an inserted `a:rPr` ELEMENT, not for arbitrary attributes on it, and
+    // the bold attribute must still come back unexplained.
+    let needle = b"<a:r><a:rPr/><a:t>Middle</a:t></a:r>";
     let pos = slide_bytes
         .windows(needle.len())
         .position(|w| w == needle)

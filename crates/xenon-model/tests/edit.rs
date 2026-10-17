@@ -3637,12 +3637,22 @@ fn insert_paragraph_produces_the_exact_synthesized_bytes_spliced_between_sibling
         Package::open(&edited, &opc_limits, &XmlLimits::default()).expect("edited bytes open");
     let part_str = String::from_utf8_lossy(package.part(SLIDE_PART).unwrap().bytes()).into_owned();
 
-    let expected_in_context = "<a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Inserted</a:t>\
-                                </a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p>";
+    // The fresh paragraph carries an empty `a:rPr` and still no `a:pPr`.
+    // The `rPr` is what makes the new run styleable at all -- see
+    // `emit::synthesize_new_run_xml`'s own doc comment -- and the absence
+    // of `pPr` is still the point this test pins: the insert authors no
+    // paragraph properties of its own, so the paragraph inherits.
+    let expected_in_context = "<a:p><a:r><a:t>First</a:t></a:r></a:p>\
+                               <a:p><a:r><a:rPr/><a:t>Inserted</a:t></a:r></a:p>\
+                               <a:p><a:r><a:t>Second</a:t></a:r></a:p>";
     assert!(
         part_str.contains(expected_in_context),
-        "expected the exact synthesized bytes -- no a:pPr, no a:rPr -- spliced verbatim between \
-         First and Second; got: {part_str}"
+        "expected the exact synthesized bytes -- an empty a:rPr, no a:pPr -- spliced verbatim \
+         between First and Second; got: {part_str}"
+    );
+    assert!(
+        !part_str.contains("<a:pPr"),
+        "the insert must author no paragraph properties: {part_str}"
     );
 }
 

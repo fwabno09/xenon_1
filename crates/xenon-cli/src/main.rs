@@ -487,7 +487,7 @@
 //! module is `pub(crate)`, not reachable from here, hence plain text
 //! rather than an intra-doc link -- see
 //! `crates/xenon-core/src/transaction.rs`) is explicit that the op grammar
-//! covers **twenty-three of `xenon_model::edit`'s 36 write primitives** --
+//! covers **all twenty-three of `xenon_model::edit`'s write primitives** --
 //! DM-REQ-17's frozen `set_run_text`, `set_shape_transform`, `reset_all`,
 //! plus `add_shape`, `delete_shape`, `set_run_style`,
 //! `set_paragraph_align`, `set_shape_fill`, `reorder_shape_z`,
@@ -782,8 +782,8 @@ runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
 SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
 full statement is printed to stderr on every successful `serialize` run.
 
-`edit` reaches Engine::apply_transaction, whose op grammar covers 23 of
-xenon_model::edit's 36 write primitives (set_run_text,
+`edit` reaches Engine::apply_transaction, whose op grammar covers all 23 of
+xenon_model::edit's write primitives (set_run_text,
 set_shape_transform, reset_all, add_shape, delete_shape, set_run_style,
 set_paragraph_align, set_shape_fill, reorder_shape_z, duplicate_shape,
 set_shape_line, insert_paragraph, delete_paragraph, insert_run,

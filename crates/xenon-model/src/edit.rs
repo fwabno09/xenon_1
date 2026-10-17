@@ -6631,13 +6631,40 @@ fn resolve_slide_layout_part_name(
 /// only ever substitutes `slide_part_name`'s own bytes, so a successful
 /// call here has zero effect on the bytes that whole primitive returns,
 /// only on whether it proceeds at all.
+/// The two `p:ph@type` spellings a title placeholder can carry, in the
+/// order [`ensure_layout_has_title_placeholder`] prefers them.
+///
+/// **`ctrTitle` is not an exotic variant.** ECMA's `ST_PlaceholderType`
+/// lists `title` and `ctrTitle` (the "Title Slide" layout's centred title)
+/// as separate values, and LR-REQ-23 treats `{title, ctrTitle}` as one
+/// type-equivalence class for inheritance. Measured across the 185 decks in
+/// `Test_Examples/pptx`, `slideLayout1.xml` carries a plain `title` in 20
+/// and ONLY `ctrTitle` in 120 -- so matching `title` alone refused about
+/// two thirds of real first layouts, and (because a new slide inherits
+/// slide 1's layout) usually refused a freshly added slide too.
+///
+/// This is deliberately NOT a re-derivation of LR-REQ-23's full
+/// idx-first-then-type-equivalence matcher, which `xenon-layout` owns and
+/// SPEC-02's layering puts out of reach from this crate. It is two literals
+/// and an order of preference, which is all this primitive needs.
+pub(crate) const TITLE_PH_TYPES: [&str; 2] = ["title", "ctrTitle"];
+
+/// Whether a shape is a title placeholder of either accepted spelling.
+fn is_title_placeholder(node: &ShapeNode) -> Option<&'static str> {
+    let ShapeNode::Shape(s) = node else {
+        return None;
+    };
+    let ph_type = s.ph.as_ref()?.ph_type.as_deref()?;
+    TITLE_PH_TYPES.into_iter().find(|t| *t == ph_type)
+}
+
 fn ensure_layout_has_title_placeholder(
     pptx_bytes: &[u8],
     inventory: &PartInventory,
     opc_limits: &OpcLimits,
     xml_limits: &XmlLimits,
     slide_part_name: &str,
-) -> Result<(), EditError> {
+) -> Result<&'static str, EditError> {
     let layout_part_name = resolve_slide_layout_part_name(
         pptx_bytes,
         inventory,
@@ -6660,16 +6687,18 @@ fn ensure_layout_has_title_placeholder(
     let layout_lifted =
         lift_part(&layout_tree, &layout_part_name, &mut diags)?.ok_or_else(not_found)?;
 
-    let has_title = layout_lifted.tree.shapes.iter().any(|node| {
-        matches!(
-            node,
-            ShapeNode::Shape(s)
-                if s.ph.as_ref().is_some_and(|p| p.ph_type.as_deref() == Some("title"))
-        )
-    });
+    // The layout's OWN spelling is returned, not just a yes/no, because the
+    // slide's new placeholder has to carry the same one for inheritance to
+    // bind: a `ctrTitle` layout placeholder positions a `ctrTitle` slide
+    // placeholder, and a mismatched pair inherits nothing.
+    let found = layout_lifted
+        .tree
+        .shapes
+        .iter()
+        .find_map(is_title_placeholder);
 
-    if has_title {
-        Ok(())
+    if let Some(ph_type) = found {
+        Ok(ph_type)
     } else {
         Err(EditError::LayoutHasNoTitlePlaceholder {
             part_name: slide_part_name.to_string(),
@@ -6769,33 +6798,27 @@ fn ensure_layout_has_title_placeholder(
 ///
 /// # Scope, precisely (v1 boundaries, stated plainly)
 ///
-/// - **Exact-string `p:ph@type="title"` match only**, both when looking
-///   for the layout's own title placeholder and the slide's own. NOT
-///   `xenon_layout::placeholder`'s own LR-REQ-23 idx-first-then-type-
-///   equivalence matching (that module's own doc comment: `{title,
-///   ctrTitle}` is a type-equivalence class for INHERITANCE resolution) --
-///   a `ctrTitle` placeholder (the "Title Slide" layout's own center-title
-///   variant) is never found by either check this function makes. Fully
-///   reusing that matching logic is impossible from this crate in any case
-///   (SPEC-02 layering: `xenon-layout` depends on `xenon-model`, never the
-///   reverse), and re-deriving its own type-equivalence table a second,
-///   independently-maintained time here -- for a case this slice never
-///   needed -- was rejected as scope creep, not an oversight.
+/// - **Both title spellings, `title` and `ctrTitle`** ([`TITLE_PH_TYPES`]),
+///   matched by exact string on the layout's own placeholder and on the
+///   slide's. The layout's spelling is what the synthesized slide
+///   placeholder carries, because inheritance binds by type: a `ctrTitle`
+///   layout placeholder positions a `ctrTitle` slide placeholder and
+///   nothing else.
 ///
-///   **How often that bites, measured rather than guessed.** Across the
-///   185 real decks in `Test_Examples/pptx`, `slideLayout1.xml` carries a
-///   plain `type="title"` placeholder in 20, carries ONLY `ctrTitle` in
-///   **120**, and carries neither in 34 (11 would not open). So this
-///   function refuses roughly two thirds of real first layouts, and since
+///   This is still NOT `xenon_layout::placeholder`'s own LR-REQ-23
+///   idx-first-then-type-equivalence matcher, which SPEC-02's layering
+///   puts out of reach from this crate (`xenon-layout` depends on
+///   `xenon-model`, never the reverse). It is two literals and an order of
+///   preference, which is what this primitive actually needs.
+///
+///   **Why the second literal was worth adding, measured.** Across the 185
+///   real decks in `Test_Examples/pptx`, `slideLayout1.xml` carries a plain
+///   `title` in 20 and ONLY `ctrTitle` in 120. Matching `title` alone
+///   refused about two thirds of real first layouts -- and since
 ///   `add_slide_and_reserialize` gives a new slide slide 1's layout, a
-///   freshly added slide usually cannot take a title either. An earlier
-///   version of this comment called the type-only match "the common case
-///   in practice"; the measurement says it is the minority case, and the
-///   sentence has been struck rather than left to reassure a reader who
-///   would then be surprised. Widening to `ctrTitle` is a real, bounded
-///   piece of work -- match the second literal, and decide which `ph@type`
-///   the synthesized shape should carry -- not the full LR-REQ-23 matcher
-///   the paragraph above rules out.
+///   freshly added slide usually could not take a title either. With both
+///   spellings the count of decks whose first layout can take a title goes
+///   from 20 to 140.
 /// - **No `idx`-based matching at all.** A title placeholder conventionally
 ///   carries no `idx` (confirmed against `corpus/00_smoke/one-title.pptx`'s
 ///   own layout AND slide, and against
@@ -6878,7 +6901,7 @@ pub fn add_title_and_reserialize_recording(
             name: part_name.to_string(),
         })?;
 
-    ensure_layout_has_title_placeholder(
+    let layout_ph_type = ensure_layout_has_title_placeholder(
         pptx_bytes,
         &inventory,
         &opc_limits,
@@ -6892,13 +6915,11 @@ pub fn add_title_and_reserialize_recording(
         .iter()
         .enumerate()
         .find_map(|(idx, node)| match node {
-            ShapeNode::Shape(s)
-                if s.ph
-                    .as_ref()
-                    .is_some_and(|p| p.ph_type.as_deref() == Some("title")) =>
-            {
-                Some((idx, s))
-            }
+            // Either spelling: a slide whose title placeholder is
+            // `ctrTitle` already HAS a title, and appending a second one
+            // would leave two overlapping placeholders bound to the same
+            // layout slot.
+            ShapeNode::Shape(s) if is_title_placeholder(node).is_some() => Some((idx, s)),
             _ => None,
         });
 
@@ -6913,7 +6934,8 @@ pub fn add_title_and_reserialize_recording(
         }
         None => {
             let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
-            let new_shape_bytes = synthesize_new_title_placeholder_xml(minted_id, &text);
+            let new_shape_bytes =
+                synthesize_new_title_placeholder_xml(minted_id, layout_ph_type, &text);
             let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, new_shape_bytes);
             (new_part_bytes, ObjectId::derive_shape(part_name, minted_id))
         }

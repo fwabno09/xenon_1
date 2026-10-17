@@ -3000,7 +3000,7 @@ pub(crate) fn synthesize_new_shape_xml(
     out.extend_from_slice(b"><a:avLst/></a:prstGeom></p:spPr>");
 
     if let Some(text) = text {
-        out.extend_from_slice(b"<p:txBody><a:bodyPr/><a:p><a:r><a:t>");
+        out.extend_from_slice(b"<p:txBody><a:bodyPr/><a:p><a:r><a:rPr/><a:t>");
         out.extend_from_slice(escape_text(text).as_bytes());
         out.extend_from_slice(b"</a:t></a:r></a:p></p:txBody>");
     }
@@ -3405,7 +3405,7 @@ pub fn emit_part_with_paragraph_op(
 /// module's own top-of-file doc comment: genuinely new bytes, no source
 /// span to slice).
 ///
-/// Always exactly `<a:p><a:r><a:t>{escaped}</a:t></a:r></a:p>` -- no
+/// Always exactly `<a:p><a:r><a:rPr/><a:t>{escaped}</a:t></a:r></a:p>` -- no
 /// `a:pPr`, no `a:rPr` -- matching [`synthesize_new_shape_xml`]'s own
 /// minimal `p:txBody` synthesis precedent exactly
 /// ([`crate::edit::add_shape_and_reserialize`]'s own "Scope, precisely"
@@ -3425,8 +3425,9 @@ pub fn emit_part_with_paragraph_op(
 /// establishes.
 pub(crate) fn synthesize_new_paragraph_xml(text: &str) -> Vec<u8> {
     let escaped = escape_text(text);
-    let mut out = Vec::with_capacity("<a:p><a:r><a:t></a:t></a:r></a:p>".len() + escaped.len());
-    out.extend_from_slice(b"<a:p><a:r><a:t>");
+    let mut out =
+        Vec::with_capacity("<a:p><a:r><a:rPr/><a:t></a:t></a:r></a:p>".len() + escaped.len());
+    out.extend_from_slice(b"<a:p><a:r><a:rPr/><a:t>");
     out.extend_from_slice(escaped.as_bytes());
     out.extend_from_slice(b"</a:t></a:r></a:p>");
     out
@@ -4562,7 +4563,7 @@ pub enum RunOp {
         /// Splice position among the paragraph's own runs.
         at_run_index: u32,
         /// The new run's own complete, already-escaped source bytes
-        /// (`<a:r><a:t>...</a:t></a:r>`, [`synthesize_new_run_xml`]).
+        /// (`<a:r><a:rPr/><a:t>...</a:t></a:r>`, [`synthesize_new_run_xml`]).
         run_bytes: Vec<u8>,
     },
     /// Exclude the run at `run_index` from the rebuilt list entirely,
@@ -4932,7 +4933,19 @@ pub fn emit_part_with_run_op(
     Some(out)
 }
 
-/// Hand-synthesizes one brand-new `<a:r><a:t>...</a:t></a:r>`'s complete
+/// **Every run this module synthesizes carries an empty `<a:rPr/>`**, and
+/// that is load-bearing rather than cosmetic. `xenon_model::edit`'s
+/// run-level mutate primitives require an `a:rPr` to write into
+/// (`EditError::RunHasNoProperties`), so a run emitted without one could
+/// have its text rewritten but could never be styled or given a
+/// hyperlink -- text this engine created was, in practice, text this
+/// engine could not format. An empty `a:rPr` is schema-legal
+/// (`CT_TextCharacterProperties` has no required attribute or child) and
+/// carries no direct formatting, so it means exactly what its absence
+/// meant: inherit everything. The difference is that it can now be
+/// edited.
+///
+/// Hand-synthesizes one brand-new `<a:r><a:rPr/><a:t>...</a:t></a:r>`'s complete
 /// byte sequence -- [`crate::edit::insert_run_and_reserialize`]'s own
 /// fresh content, with no source span to slice (same "genuinely new
 /// bytes" posture [`synthesize_new_shape_xml`]'s own doc comment already
@@ -4957,8 +4970,8 @@ pub fn emit_part_with_run_op(
 /// its own `text`/`name` fields.
 pub(crate) fn synthesize_new_run_xml(text: &str) -> Vec<u8> {
     let escaped = escape_text(text);
-    let mut out = Vec::with_capacity(escaped.len() + "<a:r><a:t></a:t></a:r>".len());
-    out.extend_from_slice(b"<a:r><a:t>");
+    let mut out = Vec::with_capacity(escaped.len() + "<a:r><a:rPr/><a:t></a:t></a:r>".len());
+    out.extend_from_slice(b"<a:r><a:rPr/><a:t>");
     out.extend_from_slice(escaped.as_bytes());
     out.extend_from_slice(b"</a:t></a:r>");
     out
@@ -5566,7 +5579,7 @@ fn emit_txbody_paragraph_align(
 /// tested code" discipline, [`wrap_part_root`]'s own doc comment).
 pub(crate) fn synthesize_new_txbody_xml(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + text.len());
-    out.extend_from_slice(b"<p:txBody><a:bodyPr/><a:p><a:r><a:t>");
+    out.extend_from_slice(b"<p:txBody><a:bodyPr/><a:p><a:r><a:rPr/><a:t>");
     out.extend_from_slice(escape_text(text).as_bytes());
     out.extend_from_slice(b"</a:t></a:r></a:p></p:txBody>");
     out
@@ -5610,15 +5623,31 @@ pub(crate) fn synthesize_new_txbody_xml(text: &str) -> Vec<u8> {
 /// caller-configurable field -- [`crate::edit::add_title_and_reserialize`]
 /// takes no `NewShapeSpec`-style name override (see that function's own
 /// "Scope, precisely" section).
-pub(crate) fn synthesize_new_title_placeholder_xml(cnvpr_id: u32, text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(160 + text.len());
+/// `ph_type` is the LAYOUT's own title spelling (`"title"` or
+/// `"ctrTitle"` -- [`crate::edit::TITLE_PH_TYPES`]), mirrored onto the
+/// slide's new placeholder.
+///
+/// **Mirrored rather than hardcoded, because inheritance binds by
+/// type.** A slide placeholder takes its position and size from a
+/// LAYOUT placeholder of the same `p:ph@type`; writing `"title"` onto a
+/// slide whose layout offers only `ctrTitle` produces a placeholder
+/// bound to nothing, which renders unpositioned rather than erroring.
+/// Two thirds of the real decks measured for
+/// [`crate::edit::TITLE_PH_TYPES`] have exactly that layout.
+pub(crate) fn synthesize_new_title_placeholder_xml(
+    cnvpr_id: u32,
+    ph_type: &str,
+    text: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + ph_type.len() + text.len());
     out.extend_from_slice(b"<p:sp><p:nvSpPr><p:cNvPr");
     push_attr(&mut out, b"id", cnvpr_id.to_string().as_bytes());
     push_attr(&mut out, b"name", b"Title 1");
     out.extend_from_slice(
-        b"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr>\
-          </p:nvSpPr><p:spPr/>",
+        b"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"",
     );
+    out.extend_from_slice(ph_type.as_bytes());
+    out.extend_from_slice(b"\"/></p:nvPr></p:nvSpPr><p:spPr/>");
     out.extend_from_slice(&synthesize_new_txbody_xml(text));
     out.extend_from_slice(b"</p:sp>");
     out
