@@ -1039,6 +1039,7 @@ fn round_trip_combines_size_color_bold_italic_and_underline_in_one_call() {
             italic: Some(true),
             underline: Some(true),
             size_centipt: Some(6600),
+            ..RunStyleEdit::default()
         },
     )
     .expect("edit must succeed");
@@ -1074,6 +1075,7 @@ fn round_trip_size_edit_leaves_sibling_shapes_on_the_same_part_untouched() {
             italic: Some(true),
             underline: Some(true),
             size_centipt: Some(6600),
+            ..RunStyleEdit::default()
         },
     )
     .expect("edit must succeed");

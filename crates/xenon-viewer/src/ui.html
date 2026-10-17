@@ -610,6 +610,89 @@
         the same as removing the fill &mdash; there is no op for returning a shape to inheriting
         one. &ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute.</div>
 
+      <h2>More text</h2>
+      <div class="fieldGrid">
+        <label for="tFont">Font</label><input id="tFont" type="text" placeholder="e.g. Georgia">
+        <label for="tHl">Highlight</label><input id="tHl" type="text" placeholder="RRGGBB">
+        <label for="tStrike">Strike</label>
+        <select id="tStrike">
+          <option value="none">None</option>
+          <option value="single">Single</option>
+          <option value="double">Double</option>
+        </select>
+        <label for="tCaps">Caps</label>
+        <select id="tCaps">
+          <option value="none">None</option>
+          <option value="small">Small caps</option>
+          <option value="all">All caps</option>
+        </select>
+        <label for="tSpc">Spacing</label><input id="tSpc" type="number" step="10" placeholder="centipt">
+        <label for="tBase">Baseline</label><input id="tBase" type="number" step="5000" placeholder="pct1000">
+      </div>
+      <div class="btnRow">
+        <button id="applyFont">Font</button>
+        <button id="applyHl">Highlight</button>
+        <button id="applyStrike">Strike</button>
+        <button id="applyCaps">Caps</button>
+        <button id="applySpc">Spacing</button>
+        <button id="applyBase">Baseline</button>
+      </div>
+      <div class="hint">Spacing is letter spacing in centipoints (negative tightens).
+        Baseline is a shift in thousandths of a percent &mdash; <code>30000</code> is
+        superscript, <code>-25000</code> subscript, <code>0</code> back on the line.
+        These apply to the selected <em>run</em>.</div>
+
+      <h2>Paragraph</h2>
+      <div class="fieldGrid">
+        <label for="pLvl">Level</label><input id="pLvl" type="number" min="0" max="8" step="1">
+        <label for="pMarL">Left margin</label><input id="pMarL" type="number" step="91440" placeholder="EMU">
+        <label for="pInd">Indent</label><input id="pInd" type="number" step="91440" placeholder="EMU">
+        <label for="pRtl">Direction</label>
+        <select id="pRtl">
+          <option value="false">Left to right</option>
+          <option value="true">Right to left</option>
+        </select>
+      </div>
+      <div class="btnRow">
+        <button id="applyLvl">Level</button>
+        <button id="applyIndent">Indent</button>
+        <button id="applyRtl">Direction</button>
+      </div>
+      <div class="hint">A negative indent is a hanging indent, the usual shape for a
+        bulleted list. Level is the outline depth, 0&ndash;8.</div>
+
+      <h2>Text box</h2>
+      <div class="fieldGrid">
+        <label for="bAnchor">Anchor</label>
+        <select id="bAnchor">
+          <option value="top">Top</option>
+          <option value="middle">Middle</option>
+          <option value="bottom">Bottom</option>
+          <option value="justify">Justify</option>
+          <option value="distribute">Distribute</option>
+        </select>
+        <label for="bWrap">Wrap</label>
+        <select id="bWrap">
+          <option value="true">Wrap at the edge</option>
+          <option value="false">No wrapping</option>
+        </select>
+        <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
+        <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
+        <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
+        <label for="bB">Inset B</label><input id="bB" type="number" step="45720" placeholder="EMU">
+      </div>
+      <div class="btnRow">
+        <button id="applyAnchor">Anchor</button>
+        <button id="applyWrap">Wrap</button>
+        <button id="applyInset">Insets</button>
+      </div>
+      <div class="hint" id="previewGap"><b>Not all of these change the preview.</b>
+        The engine writes every one of them into the file, and PowerPoint and
+        LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
+        small/all caps, letter spacing, highlight, outline level, indents, right-to-left
+        direction, or wrap. Those edits are real and they are saved; this page just
+        cannot show them to you yet.</div>
+
       <h2>Outline</h2>
       <div class="fieldGrid">
         <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
@@ -829,7 +912,13 @@
       <span>Run the engine&rsquo;s checks</span>
       <span>Edit text</span>
       <span>Bold, italic, size, colour</span>
-      <span>Fonts via style</span>
+      <span>Fonts</span>
+      <span>Highlight</span>
+      <span>Strike &amp; caps</span>
+      <span>Letter spacing</span>
+      <span>Super &amp; subscript</span>
+      <span>Outline levels &amp; indents</span>
+      <span>Text anchor, wrap &amp; insets</span>
       <span>Alignment</span>
       <span>Bullets</span>
       <span>Hyperlinks</span>
@@ -850,7 +939,7 @@
     </div>
 
     <div class="startFoot">
-      Twenty-three editing operations, all of them the engine&rsquo;s own. Not yet possible:
+      Thirty-five editing operations, all of them the engine&rsquo;s own. Not yet possible:
       deleting, reordering or duplicating a slide, and gradient or picture fills &mdash; the
       engine has no building block for those. Nothing leaves this machine.
     </div>
@@ -867,7 +956,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · add slides, titles and slide backgrounds (the engine’s twenty-three ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-five ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
 </footer>
 
 <script>
@@ -2565,6 +2654,93 @@ async function applyAlign() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// The twelve later ops. Each is the same three steps -- read a field,
+// refuse an empty one here rather than at the engine, post one op -- so
+// they share two helpers instead of twelve near-identical bodies.
+// ---------------------------------------------------------------------------
+
+/// Post one op against the selected RUN.
+async function runOp(op, fields) {
+  if (!selectedId) return;
+  await postEdit({ ops: [{ [op]: { target: runTarget(), ...fields } }] }, op);
+}
+
+/// Post one op against the selected PARAGRAPH or the shape itself.
+async function shapeOp(op, target, fields) {
+  if (!selectedId) return;
+  await postEdit({ ops: [{ [op]: { target, ...fields } }] }, op);
+}
+
+/// A number field's value, or `null` when it is blank.
+///
+/// Blank means "not naming this one", which matters for the two ops that
+/// take several optional numbers: sending `0` for an untouched box would
+/// write a real zero into the document.
+function numOrNull(id) {
+  const raw = $(id).value.trim();
+  if (raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+async function applyFont() {
+  const typeface = $("tFont").value.trim();
+  if (!typeface) { logEdit("name a font first", "bad"); return; }
+  await runOp("set_run_font", { typeface });
+}
+
+async function applyHl() {
+  const hex = normHex("tHl");
+  if (!hex) { logEdit("highlight must be six hex digits (RRGGBB)", "bad"); return; }
+  await runOp("set_run_highlight", { color_rgb: hex });
+}
+
+async function applySpc() {
+  const v = numOrNull("tSpc");
+  if (v === null) { logEdit("type a spacing in centipoints", "bad"); return; }
+  await runOp("set_run_spacing", { spacing_centipt: v });
+}
+
+async function applyBase() {
+  const v = numOrNull("tBase");
+  if (v === null) { logEdit("type a baseline shift in pct1000", "bad"); return; }
+  await runOp("set_run_baseline", { baseline_pct1000: v });
+}
+
+async function applyLvl() {
+  const v = numOrNull("pLvl");
+  if (v === null || v < 0 || v > 8) { logEdit("level must be 0 to 8", "bad"); return; }
+  await shapeOp("set_paragraph_level", paraTarget(), { level: v });
+}
+
+async function applyIndent() {
+  const margin_l_emu = numOrNull("pMarL");
+  const indent_emu = numOrNull("pInd");
+  if (margin_l_emu === null && indent_emu === null) {
+    logEdit("type a left margin, an indent, or both", "bad");
+    return;
+  }
+  // Only the fields actually filled in are sent: the engine treats an
+  // absent field as "leave it alone", and sending a 0 instead would be a
+  // different, real edit.
+  const fields = {};
+  if (margin_l_emu !== null) fields.margin_l_emu = margin_l_emu;
+  if (indent_emu !== null) fields.indent_emu = indent_emu;
+  await shapeOp("set_paragraph_indent", paraTarget(), fields);
+}
+
+async function applyInset() {
+  const map = { left_emu: "bL", top_emu: "bT", right_emu: "bR", bottom_emu: "bB" };
+  const fields = {};
+  for (const [field, id] of Object.entries(map)) {
+    const v = numOrNull(id);
+    if (v !== null) fields[field] = v;
+  }
+  if (Object.keys(fields).length === 0) { logEdit("type at least one inset", "bad"); return; }
+  await shapeOp("set_shape_text_inset", selectedId, fields);
+}
+
 async function moveZ(direction) {
   if (!selectedId) return;
   await postEdit(
@@ -2893,6 +3069,23 @@ async function presentShow(n) {
 }
 
 // --- Wiring for everything added above -------------------------------------
+$("applyFont").addEventListener("click", applyFont);
+$("applyHl").addEventListener("click", applyHl);
+$("applyStrike").addEventListener("click", () =>
+  runOp("set_run_strike", { strike: $("tStrike").value }));
+$("applyCaps").addEventListener("click", () =>
+  runOp("set_run_caps", { caps: $("tCaps").value }));
+$("applySpc").addEventListener("click", applySpc);
+$("applyBase").addEventListener("click", applyBase);
+$("applyLvl").addEventListener("click", applyLvl);
+$("applyIndent").addEventListener("click", applyIndent);
+$("applyRtl").addEventListener("click", () =>
+  shapeOp("set_paragraph_direction", paraTarget(), { rtl: $("pRtl").value === "true" }));
+$("applyAnchor").addEventListener("click", () =>
+  shapeOp("set_shape_text_anchor", selectedId, { anchor: $("bAnchor").value }));
+$("applyWrap").addEventListener("click", () =>
+  shapeOp("set_shape_text_wrap", selectedId, { wrap: $("bWrap").value === "true" }));
+$("applyInset").addEventListener("click", applyInset);
 $("homeBtn").addEventListener("click", goHome);
 $("startOpen").addEventListener("click", openPicker);
 $("startNew").addEventListener("click", newDeck);

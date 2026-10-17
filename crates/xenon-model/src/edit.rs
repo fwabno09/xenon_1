@@ -494,11 +494,17 @@ use crate::tree::{
 // [`duplicate_shape_and_reserialize`]'s own new `p:graphicFrame` arm,
 // this slice's own addition.
 use crate::emit::clone_graphic_frame_with_new_id;
+// Own cluster, own line, same posture as the others: the `a:pPr` attribute
+// edit `set_paragraph_props_and_reserialize_recording` takes.
+pub use crate::emit::{AlignEdit, BodyPropsEdit, ChildEdit, ParaPropsEdit};
 use crate::tree::GraphicFrame;
 // Own line, same posture as the cluster above: [`SpPr`] is
 // [`find_transform_container_mut`]'s own return type, this slice's addition
 // (a group's `p:grpSpPr` and a shape's `p:spPr` are both `Option<SpPr>`).
 use crate::tree::SpPr;
+// Own cluster, own line, same posture as the two above: the closed
+// vocabularies [`RunStyleEdit::strike`] and [`RunStyleEdit::caps`] carry.
+use crate::tree::{CapsKind, StrikeKind};
 // Separate use block (own cluster, own line) rather than folded into the
 // block above -- avoids editing an existing, actively shared import list
 // mid-line while several other clusters extend this same file concurrently.
@@ -598,6 +604,36 @@ pub enum EditError {
         run_index: u32,
         centipt: i32,
     },
+    /// [`ParaPropsEdit::level`] was above ECMA's own 0-8 outline depth
+    /// (`ST_TextIndentLevelType`). Unlike the EMU magnitudes beside it,
+    /// this attribute HAS a stated range, and a deck carrying `lvl="12"`
+    /// is one PowerPoint refuses to open -- so the value is rejected
+    /// rather than written, the same "invalid value fails the whole call"
+    /// posture [`EditError::InvalidFontSize`] takes one field over.
+    ///
+    /// Note this is a WRITE-side guard only: a level outside 0-8 that was
+    /// already authored in the document still lifts and still round-trips
+    /// verbatim ([`crate::tree::ParaProps::level`]'s own doc comment --
+    /// "type the lexical space, don't range-validate at lift"). This
+    /// primitive declines to ADD one, which is a different question from
+    /// declining to read one.
+    ParagraphLevelOutOfRange {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        level: u8,
+    },
+    /// [`set_body_props_and_reserialize_recording`]'s target shape has a
+    /// `p:txBody` with no `a:bodyPr` in it — or one whose typed attributes
+    /// failed their lift trial ([`crate::tree::TextBody::body_pr`]'s own
+    /// doc comment: both collapse to `None` there).
+    ///
+    /// `CT_TextBody` makes the element REQUIRED, so this is a malformed
+    /// source rather than a shape that merely has not been styled. The
+    /// primitive refuses instead of synthesizing one, on the same ground
+    /// as [`EditError::ParagraphHasUnparseableProperties`]: silently
+    /// authoring an element over something that failed to parse would
+    /// discard whatever was actually there.
+    ShapeHasNoBodyProps { shape_id: ObjectId },
     /// [`RunStyleEdit`] passed to [`set_run_style_and_reserialize`] had
     /// every field `None` — no actual change requested. REL-REQ-5's
     /// "degrade gracefully" posture is read here as "report a real, named
@@ -1424,6 +1460,20 @@ impl core::fmt::Display for EditError {
                 shape_id.to_hex(),
                 crate::tree::RunProps::SZ_CENTIPT_RANGE
             ),
+            EditError::ParagraphLevelOutOfRange {
+                shape_id,
+                paragraph_index,
+                level,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}: outline level {level} out of range                  (0..=8)",
+                shape_id.to_hex()
+            ),
+            EditError::ShapeHasNoBodyProps { shape_id } => write!(
+                f,
+                "shape {}: text body has no usable a:bodyPr to edit",
+                shape_id.to_hex()
+            ),
             EditError::NoStyleChangeRequested {
                 shape_id,
                 paragraph_index,
@@ -1951,7 +2001,7 @@ fn locate_run_props_mut(
     })
 }
 
-/// One run's stylistic edit request: any subset of these four fields, all
+/// One run's stylistic edit request: any subset of these fields, all
 /// combinable in a single [`set_run_style_and_reserialize`] call/one
 /// re-save — the user-facing shape this module's own doc comment
 /// describes ("simultaneously or just alone"). `Default` gives the
@@ -1959,7 +2009,11 @@ fn locate_run_props_mut(
 /// [`set_run_style_and_reserialize`] itself treats as
 /// [`EditError::NoStyleChangeRequested`], not a silent no-op success —
 /// see that variant's own doc comment for the REL-REQ-5 reasoning.
-#[derive(Debug, Clone, Copy, Default)]
+// NOT `Copy`: `latin_typeface` is an owned `String`. It was `Copy` while
+// every field was a scalar; a typeface is not one, and boxing or interning
+// a font name to keep the marker would be contorting the type to preserve
+// a convenience.
+#[derive(Debug, Clone, Default)]
 pub struct RunStyleEdit {
     /// New RGB color ([`crate::tree::RunProps::set_solid_fill_rgb`]'s own
     /// `(r, g, b)` channel shape); `None` leaves color untouched.
@@ -1987,6 +2041,46 @@ pub struct RunStyleEdit {
     /// `underline`, whose `bool`/simple-on-off shapes have no invalid
     /// value to reject in the first place).
     pub size_centipt: Option<i32>,
+    /// New strikethrough kind (`a:rPr@strike`); `None` leaves it
+    /// untouched. Unlike `underline`, the full
+    /// [`crate::tree::StrikeKind`] vocabulary IS exposed here, because it
+    /// is only three values (`noStrike`/`sngStrike`/`dblStrike`) and the
+    /// middle one is not expressible as a boolean without losing the
+    /// double-strike form that real decks use.
+    pub strike: Option<StrikeKind>,
+    /// New capitalization (`a:rPr@cap`); `None` leaves it untouched. Note
+    /// this is a RENDERING property, not a text transform: the run's own
+    /// characters are unchanged, which is why it belongs here rather than
+    /// alongside `set_run_text`.
+    pub caps: Option<CapsKind>,
+    /// New letter spacing (tracking) in centipoints (`a:rPr@spc`); `None`
+    /// leaves it untouched. Negative tightens, which ECMA permits and
+    /// real decks use, so there is no range to reject here.
+    pub tracking_centipt: Option<i32>,
+    /// New baseline shift in 1/1000 of a percent (`a:rPr@baseline`);
+    /// `None` leaves it untouched. Positive raises (superscript),
+    /// negative lowers (subscript), `0` returns the run to the baseline --
+    /// ECMA's own convention, carried through verbatim rather than
+    /// re-expressed as a three-value enum, because the authored value is a
+    /// magnitude and decks do use magnitudes other than the familiar
+    /// 30000/-25000 pair.
+    pub baseline_pct1000: Option<i32>,
+    /// New highlight colour (`a:rPr/a:highlight`), as `(r, g, b)`; `None`
+    /// leaves it untouched.
+    ///
+    /// **There is no way to REMOVE a highlight here**, the same limit
+    /// `color_rgb` has one field over: this writes a colour, and a caller
+    /// wanting none again has no op for it. Said plainly rather than
+    /// papered over with a value that would silently mean something else.
+    pub highlight_rgb: Option<(u8, u8, u8)>,
+    /// New latin typeface (`a:rPr/a:latin@typeface`); `None` leaves it
+    /// untouched.
+    ///
+    /// Written verbatim, as authored. No font is resolved, substituted or
+    /// validated here: whether the name matches anything installed is a
+    /// rendering question, and a deck may legitimately name a font the
+    /// authoring machine has and this one does not.
+    pub latin_typeface: Option<String>,
 }
 
 impl RunStyleEdit {
@@ -2003,6 +2097,12 @@ impl RunStyleEdit {
             && self.italic.is_none()
             && self.underline.is_none()
             && self.size_centipt.is_none()
+            && self.strike.is_none()
+            && self.caps.is_none()
+            && self.tracking_centipt.is_none()
+            && self.baseline_pct1000.is_none()
+            && self.highlight_rgb.is_none()
+            && self.latin_typeface.is_none()
     }
 }
 
@@ -2114,7 +2214,7 @@ pub fn set_run_style_and_reserialize_recording(
             name: part_name.to_string(),
         })?;
 
-    let color_edit = {
+    let (color_edit, highlight_edit, latin_edit) = {
         let run_props =
             locate_run_props_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?;
 
@@ -2148,7 +2248,50 @@ pub fn set_run_style_and_reserialize_recording(
                 });
             }
         }
-        color_edit
+        // The four attribute-only fields. No validation step: each one's
+        // own type IS its lexical space (two closed enums and two i32
+        // magnitudes ECMA leaves unbounded), so unlike `size_centipt`
+        // there is no out-of-range value to reject.
+        if let Some(strike) = edit.strike {
+            run_props.set_strike(strike);
+        }
+        if let Some(caps) = edit.caps {
+            run_props.set_caps(caps);
+        }
+        if let Some(spc) = edit.tracking_centipt {
+            run_props.set_tracking_centipt(spc);
+        }
+        if let Some(baseline) = edit.baseline_pct1000 {
+            run_props.set_baseline_pct1000(baseline);
+        }
+
+        // The two CHILD elements. Each needs the same before/after
+        // bookkeeping `color_edit` does: whether there was one already
+        // decides between rewriting in place (keeping its ordinal, so the
+        // child order is preserved) and inserting a fresh one.
+        let highlight_edit = match edit.highlight_rgb {
+            Some(rgb) => {
+                let existing = run_props.highlight.as_ref().map(|c| c.at.ordinal);
+                run_props.set_highlight_rgb(rgb.0, rgb.1, rgb.2);
+                match existing {
+                    Some(ordinal) => ChildEdit::Replaced { ordinal },
+                    None => ChildEdit::Inserted,
+                }
+            }
+            None => ChildEdit::Untouched,
+        };
+        let latin_edit = match &edit.latin_typeface {
+            Some(typeface) => {
+                let existing = run_props.latin.as_ref().map(|f| f.at.ordinal);
+                run_props.set_latin_typeface(typeface.clone());
+                match existing {
+                    Some(ordinal) => ChildEdit::Replaced { ordinal },
+                    None => ChildEdit::Inserted,
+                }
+            }
+            None => ChildEdit::Untouched,
+        };
+        (color_edit, highlight_edit, latin_edit)
     };
 
     let new_part_bytes = emit_edited_part(
@@ -2160,6 +2303,8 @@ pub fn set_run_style_and_reserialize_recording(
             run_index,
             color_edit,
             hlink_edit: HlinkEdit::Untouched,
+            highlight_edit,
+            latin_edit,
         },
     )
     .ok_or_else(|| EditError::Internal {
@@ -2204,6 +2349,24 @@ pub fn set_run_style_and_reserialize_recording(
     }
     if edit.size_centipt.is_some() {
         changeset.record_touch(part_name, path("@sz"))?;
+    }
+    if edit.strike.is_some() {
+        changeset.record_touch(part_name, path("@strike"))?;
+    }
+    if edit.caps.is_some() {
+        changeset.record_touch(part_name, path("@cap"))?;
+    }
+    if edit.tracking_centipt.is_some() {
+        changeset.record_touch(part_name, path("@spc"))?;
+    }
+    if edit.baseline_pct1000.is_some() {
+        changeset.record_touch(part_name, path("@baseline"))?;
+    }
+    if edit.highlight_rgb.is_some() {
+        changeset.record_touch(part_name, path("/highlight"))?;
+    }
+    if edit.latin_typeface.is_some() {
+        changeset.record_touch(part_name, path("/latin@typeface"))?;
     }
     Ok((final_bytes, changeset))
 }
@@ -6180,6 +6343,66 @@ pub fn set_paragraph_alignment_and_reserialize_recording(
     paragraph_index: u32,
     align: Option<AlignKind>,
 ) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    set_paragraph_props_and_reserialize_recording(
+        pptx_bytes,
+        part_name,
+        shape_id,
+        paragraph_index,
+        ParaPropsEdit {
+            align: match align {
+                Some(a) => AlignEdit::Set(a),
+                None => AlignEdit::Clear,
+            },
+            ..ParaPropsEdit::default()
+        },
+    )
+}
+
+/// Write any subset of `a:pPr`'s scalar attributes on one paragraph.
+///
+/// The general form of [`set_paragraph_alignment_and_reserialize_recording`],
+/// which is now a thin wrapper over this: `@algn` was the first attribute
+/// here to get an op, and when `@lvl`/`@marL`/`@indent`/`@rtl` followed
+/// there was no reason for each to re-walk the package, re-lift the part
+/// and re-run the same guard separately.
+///
+/// **Everything this does not name is preserved byte for byte** — the
+/// other `a:pPr` attributes, and all of its children (`a:lnSpc`/
+/// `a:spcBef`/`a:spcAft`, the bullet choice, `a:tabLst`), which this
+/// primitive never reads and never writes.
+///
+/// # Errors
+/// The identity failures [`set_paragraph_alignment_and_reserialize`]
+/// documents, plus [`EditError::NoStyleChangeRequested`] for an edit that
+/// names no attribute at all, and [`EditError::ParagraphLevelOutOfRange`]
+/// for a `level` above ECMA's own 0–8 outline depth.
+pub fn set_paragraph_props_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    edit: ParaPropsEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    if edit.is_empty() {
+        return Err(EditError::NoStyleChangeRequested {
+            shape_id,
+            paragraph_index,
+            run_index: 0,
+        });
+    }
+    // The one attribute here with a range ECMA actually states. Checked
+    // before anything is written, so an out-of-range level fails the whole
+    // call rather than landing a partial edit -- the same posture
+    // `RunStyleEdit::size_centipt` already takes.
+    if let Some(level) = edit.level {
+        if level > 8 {
+            return Err(EditError::ParagraphLevelOutOfRange {
+                shape_id,
+                paragraph_index,
+                level,
+            });
+        }
+    }
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -6221,7 +6444,7 @@ pub fn set_paragraph_alignment_and_reserialize_recording(
     // is safe and deliberate. Only reached when align is actually Some --
     // a None request is satisfied by leaving whatever a:pPr already
     // exists exactly as authored, so it never needs this guard.
-    if align.is_some()
+    if edit.needs_an_element()
         && para.props.is_none()
         && crate::lift::paragraph_has_ppr_element(&tree, para.at.node)
     {
@@ -6235,9 +6458,9 @@ pub fn set_paragraph_alignment_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::ParagraphAlign {
+        EditKind::ParagraphProps {
             paragraph_index,
-            align,
+            edit,
         },
     )
     .ok_or_else(|| EditError::Internal {
@@ -6254,16 +6477,142 @@ pub fn set_paragraph_alignment_and_reserialize_recording(
         &new_part_bytes,
     )?;
 
+    // One touch per attribute this edit actually wrote. `AlignEdit::Clear`
+    // produces one too: removing `@algn` restores inheritance, which is a
+    // real change to the document, and a log that stayed silent about it
+    // would make a deinherit indistinguishable from a no-op.
     let mut changeset = ChangeSet::new();
-    changeset.record_touch(
-        part_name,
-        Some(paragraph_props_node_path(
-            shape_id,
-            paragraph_index,
-            "@algn",
-        )),
-    )?;
+    let path = |leaf: &str| Some(paragraph_props_node_path(shape_id, paragraph_index, leaf));
+    if edit.align != AlignEdit::Untouched {
+        changeset.record_touch(part_name, path("@algn"))?;
+    }
+    if edit.level.is_some() {
+        changeset.record_touch(part_name, path("@lvl"))?;
+    }
+    if edit.margin_l.is_some() {
+        changeset.record_touch(part_name, path("@marL"))?;
+    }
+    if edit.indent.is_some() {
+        changeset.record_touch(part_name, path("@indent"))?;
+    }
+    if edit.rtl.is_some() {
+        changeset.record_touch(part_name, path("@rtl"))?;
+    }
     Ok((final_bytes, changeset))
+}
+
+// ------------------------------------------------------ body-props edit path
+
+/// Write any subset of one shape's `a:bodyPr` scalar attributes —
+/// `@anchor`, `@wrap`, and the four text insets.
+///
+/// **This edits the box, not the text.** Every paragraph, run and
+/// character in the shape is passed through byte for byte; so are
+/// `a:bodyPr`'s own children (the autofit choice, `a:prstTxWarp`) and any
+/// attribute this edit does not name.
+///
+/// **A shape with no `a:bodyPr` is refused rather than given one.**
+/// `CT_TextBody` requires the element, so a text body without one is
+/// already malformed, and the right response to a malformed document here
+/// is to say so — not to repair it as a side effect of an unrelated edit.
+/// [`EditError::ShapeHasNoBodyProps`] names that case specifically.
+///
+/// # Errors
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
+/// identity failure on `part_name`; [`EditError::ShapeNotFound`] when
+/// `shape_id` does not resolve at any `p:grpSp` depth;
+/// [`EditError::ShapeHasNoTextBody`] for a shape with no `p:txBody`;
+/// [`EditError::ShapeHasNoBodyProps`] per the paragraph above; and
+/// [`EditError::NoStyleChangeRequested`] for an edit naming no attribute.
+pub fn set_body_props_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    edit: BodyPropsEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    if edit.is_empty() {
+        return Err(EditError::NoStyleChangeRequested {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+        });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    // Resolved before emitting, so the two "cannot do this" cases are
+    // reported as themselves rather than as the emitter's generic
+    // Internal "resolved during validation but not during re-emit".
+    let shape =
+        find_shape(&lifted.tree.shapes, shape_id).ok_or(EditError::ShapeNotFound { shape_id })?;
+    let body = shape
+        .body
+        .as_ref()
+        .ok_or(EditError::ShapeHasNoTextBody { shape_id })?;
+    if body.body_pr.is_none() {
+        return Err(EditError::ShapeHasNoBodyProps { shape_id });
+    }
+
+    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, EditKind::BodyProps { edit })
+        .ok_or_else(|| EditError::Internal {
+            detail: format!(
+                "{part_name}: shape identity resolved during validation but not during re-emit"
+            ),
+        })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    let path = |leaf: &str| Some(body_props_node_path(shape_id, leaf));
+    if edit.anchor.is_some() {
+        changeset.record_touch(part_name, path("@anchor"))?;
+    }
+    if edit.wrap.is_some() {
+        changeset.record_touch(part_name, path("@wrap"))?;
+    }
+    if edit.inset_l.is_some() {
+        changeset.record_touch(part_name, path("@lIns"))?;
+    }
+    if edit.inset_t.is_some() {
+        changeset.record_touch(part_name, path("@tIns"))?;
+    }
+    if edit.inset_r.is_some() {
+        changeset.record_touch(part_name, path("@rIns"))?;
+    }
+    if edit.inset_b.is_some() {
+        changeset.record_touch(part_name, path("@bIns"))?;
+    }
+    Ok((final_bytes, changeset))
+}
+
+/// One `a:bodyPr` attribute's ChangeSet node path, the body-properties
+/// counterpart of [`paragraph_props_node_path`] one level over.
+fn body_props_node_path(shape_id: ObjectId, leaf: &str) -> String {
+    format!("/sp[{}]/txBody/bodyPr{leaf}", shape_id.to_hex())
 }
 
 // ---------------------------------------------------- shape-shadow edit path
@@ -8356,6 +8705,8 @@ pub fn set_run_hyperlink_and_reserialize_recording(
             run_index,
             color_edit: ColorEdit::Untouched,
             hlink_edit,
+            highlight_edit: ChildEdit::Untouched,
+            latin_edit: ChildEdit::Untouched,
         },
     )
     .ok_or_else(|| EditError::Internal {

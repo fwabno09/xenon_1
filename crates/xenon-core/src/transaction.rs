@@ -92,6 +92,13 @@ use xenon_model::edit::{
     ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::tree::AlignKind;
+// The two closed vocabularies `RunAttrOp`'s own parse step maps its
+// caller-facing spellings onto.
+use xenon_model::tree::{CapsKind, StrikeKind};
+// The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
+use xenon_model::edit::{BodyPropsEdit, ParaPropsEdit};
+// The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
+use xenon_model::tree::{AnchorKind, WrapKind};
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{array_elements, object_fields, parse_string};
@@ -101,6 +108,101 @@ use crate::json::{array_elements, object_fields, parse_string};
 /// the `supported_ops` error detail and to reject an op name outside it.
 ///
 /// See [`OP_SET_VERSION`] for what adding to this list obligated.
+/// Which `a:rPr` attribute a [`TxnOp::SetRunAttr`] writes.
+///
+/// Each arm is one op name in `supported_ops`. The value shapes differ --
+/// two closed vocabularies and two signed magnitudes -- which is why the
+/// parse step branches on this rather than sharing one field parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAttrOp {
+    /// `set_run_strike{target, strike:"none"|"single"|"double"}`.
+    Strike,
+    /// `set_run_caps{target, caps:"none"|"small"|"all"}`.
+    Caps,
+    /// `set_run_spacing{target, spacing_centipt}` — letter spacing;
+    /// negative tightens.
+    Spacing,
+    /// `set_run_baseline{target, baseline_pct1000}` — positive raises
+    /// (superscript), negative lowers (subscript), `0` sits on the
+    /// baseline.
+    Baseline,
+    /// `set_run_font{target, typeface}` — the run's latin typeface,
+    /// written verbatim. These last two write `a:rPr` CHILDREN rather
+    /// than attributes, but they ride the same orchestrator and the same
+    /// run target, so they belong to the same family here.
+    Font,
+    /// `set_run_highlight{target, color_rgb}` — the highlight behind the
+    /// text, as `"RRGGBB"`.
+    Highlight,
+}
+
+impl RunAttrOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            RunAttrOp::Strike => "set_run_strike",
+            RunAttrOp::Caps => "set_run_caps",
+            RunAttrOp::Spacing => "set_run_spacing",
+            RunAttrOp::Baseline => "set_run_baseline",
+            RunAttrOp::Font => "set_run_font",
+            RunAttrOp::Highlight => "set_run_highlight",
+        }
+    }
+}
+
+/// Which `a:pPr` attribute a [`TxnOp::SetParaAttr`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParaAttrOp {
+    /// `set_paragraph_level{target, level}` — outline depth, 0-8.
+    Level,
+    /// `set_paragraph_indent{target, margin_l_emu?, indent_emu?}` — the
+    /// left margin and the first line's offset from it. Both optional
+    /// individually, but at least one required: they are one concept
+    /// (a hanging indent is the pair), which is why they share an op.
+    Indent,
+    /// `set_paragraph_direction{target, rtl}` — right-to-left.
+    Direction,
+}
+
+impl ParaAttrOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ParaAttrOp::Level => "set_paragraph_level",
+            ParaAttrOp::Indent => "set_paragraph_indent",
+            ParaAttrOp::Direction => "set_paragraph_direction",
+        }
+    }
+}
+
+/// Which `a:bodyPr` attributes a [`TxnOp::SetBodyAttr`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyAttrOp {
+    /// `set_shape_text_anchor{target, anchor:"top"|"middle"|"bottom"}` —
+    /// where the text block sits vertically in the box.
+    Anchor,
+    /// `set_shape_text_wrap{target, wrap}` — a boolean, because the
+    /// underlying `ST_TextWrappingType` has exactly two values and
+    /// "wrap: true/false" is what the choice actually is.
+    Wrap,
+    /// `set_shape_text_inset{target, left_emu?, top_emu?, right_emu?,
+    /// bottom_emu?}` — the padding between the box and its text. All four
+    /// optional individually, at least one required: they are one concept
+    /// and a caller usually sets some but not all.
+    Inset,
+}
+
+impl BodyAttrOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            BodyAttrOp::Anchor => "set_shape_text_anchor",
+            BodyAttrOp::Wrap => "set_shape_text_wrap",
+            BodyAttrOp::Inset => "set_shape_text_inset",
+        }
+    }
+}
+
 pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_run_text",
     "set_shape_transform",
@@ -125,6 +227,22 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_slide_background",
     "add_title",
     "add_slide",
+    // The four `a:rPr` attribute ops -- see `RunAttrOp`.
+    "set_run_strike",
+    "set_run_caps",
+    "set_run_spacing",
+    "set_run_baseline",
+    // The three `a:pPr` attribute ops -- see `ParaAttrOp`.
+    "set_paragraph_level",
+    "set_paragraph_indent",
+    "set_paragraph_direction",
+    // The three `a:bodyPr` ops -- see `BodyAttrOp`.
+    "set_shape_text_anchor",
+    "set_shape_text_wrap",
+    "set_shape_text_inset",
+    // The two `a:rPr` CHILD ops -- see `RunAttrOp`.
+    "set_run_font",
+    "set_run_highlight",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -179,7 +297,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.5";
+pub(crate) const OP_SET_VERSION: &str = "0.7";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -283,6 +401,50 @@ pub(crate) enum TxnOp {
         paragraph: u32,
         run: u32,
         edit: RunStyleEdit,
+    },
+    /// One of the four `a:rPr` attribute ops that share `set_run_style`'s
+    /// orchestrator and its composite run-target grammar, differing only
+    /// in which attribute they write and what shape of value they take.
+    ///
+    /// **Why one variant for four ops** when every other op in this
+    /// grammar gets its own. These four are not four operations that
+    /// happen to resemble each other; they are one operation
+    /// (`xenon_model::edit::set_run_style_and_reserialize`, writing one
+    /// `a:rPr` attribute) under four names. Giving each its own variant
+    /// would mean four identical `target`/`shape_hex`/`paragraph`/`run`
+    /// field lists and four identical arms in every `match` over `TxnOp`,
+    /// with the only real difference -- the attribute -- buried in the
+    /// variant name where no code can read it. Here it is a value, so
+    /// `name()` and the dispatch each read it directly.
+    ///
+    /// They remain four distinct op NAMES in `supported_ops`, because
+    /// that is what a caller composes against.
+    SetRunAttr {
+        op: RunAttrOp,
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        run: u32,
+        edit: RunStyleEdit,
+    },
+    /// One of the three `a:pPr` attribute ops. Same "one variant, four
+    /// names" reasoning as [`TxnOp::SetRunAttr`] one level up, applied to
+    /// the paragraph target form instead of the run one.
+    SetParaAttr {
+        op: ParaAttrOp,
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        edit: ParaPropsEdit,
+    },
+    /// One of the three `a:bodyPr` ops. Takes the BARE shape target, not
+    /// a paragraph or run one: these attributes belong to the text box,
+    /// not to anything inside it.
+    SetBodyAttr {
+        op: BodyAttrOp,
+        target: String,
+        shape_hex: String,
+        edit: BodyPropsEdit,
     },
     /// `set_paragraph_align{target:"<hex>:p<N>", align}` — a **paragraph**
     /// target, this grammar's third target form after the bare shape id and
@@ -711,6 +873,12 @@ impl TxnOp {
             TxnOp::AddShape { .. } => "add_shape",
             TxnOp::DeleteShape { .. } => "delete_shape",
             TxnOp::SetRunStyle { .. } => "set_run_style",
+            // The one arm in this match that reads its name from a value
+            // rather than from the variant -- see `TxnOp::SetRunAttr`'s
+            // own doc comment for why those four ops share a variant.
+            TxnOp::SetRunAttr { op, .. } => op.name(),
+            TxnOp::SetParaAttr { op, .. } => op.name(),
+            TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetParagraphAlign { .. } => "set_paragraph_align",
             TxnOp::SetShapeFill { .. } => "set_shape_fill",
             TxnOp::ReorderShapeZ { .. } => "reorder_shape_z",
@@ -739,6 +907,9 @@ impl TxnOp {
             | TxnOp::SetShapeTransform { target, .. }
             | TxnOp::DeleteShape { target, .. }
             | TxnOp::SetRunStyle { target, .. }
+            | TxnOp::SetRunAttr { target, .. }
+            | TxnOp::SetParaAttr { target, .. }
+            | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetParagraphAlign { target, .. }
             | TxnOp::SetShapeFill { target, .. }
             | TxnOp::ReorderShapeZ { target, .. }
@@ -808,6 +979,9 @@ impl TxnOp {
             | TxnOp::SetShapeTransform { shape_hex, .. }
             | TxnOp::DeleteShape { shape_hex, .. }
             | TxnOp::SetRunStyle { shape_hex, .. }
+            | TxnOp::SetRunAttr { shape_hex, .. }
+            | TxnOp::SetParaAttr { shape_hex, .. }
+            | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetParagraphAlign { shape_hex, .. }
             | TxnOp::SetShapeFill { shape_hex, .. }
             | TxnOp::ReorderShapeZ { shape_hex, .. }
@@ -1061,6 +1235,18 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "add_shape" => parse_add_shape(index, body),
         "delete_shape" => parse_delete_shape(index, body),
         "set_run_style" => parse_set_run_style(index, body),
+        "set_run_strike" => parse_set_run_attr(index, body, RunAttrOp::Strike),
+        "set_run_caps" => parse_set_run_attr(index, body, RunAttrOp::Caps),
+        "set_run_spacing" => parse_set_run_attr(index, body, RunAttrOp::Spacing),
+        "set_run_baseline" => parse_set_run_attr(index, body, RunAttrOp::Baseline),
+        "set_paragraph_level" => parse_set_para_attr(index, body, ParaAttrOp::Level),
+        "set_paragraph_indent" => parse_set_para_attr(index, body, ParaAttrOp::Indent),
+        "set_paragraph_direction" => parse_set_para_attr(index, body, ParaAttrOp::Direction),
+        "set_shape_text_anchor" => parse_set_body_attr(index, body, BodyAttrOp::Anchor),
+        "set_shape_text_wrap" => parse_set_body_attr(index, body, BodyAttrOp::Wrap),
+        "set_shape_text_inset" => parse_set_body_attr(index, body, BodyAttrOp::Inset),
+        "set_run_font" => parse_set_run_attr(index, body, RunAttrOp::Font),
+        "set_run_highlight" => parse_set_run_attr(index, body, RunAttrOp::Highlight),
         "set_paragraph_align" => parse_set_paragraph_align(index, body),
         "set_shape_fill" => parse_set_shape_fill(index, body),
         "reorder_shape_z" => parse_reorder_shape_z(index, body),
@@ -1336,6 +1522,13 @@ fn parse_set_run_style(index: usize, body: &str) -> Result<TxnOp, XnError> {
         italic: bool_field(index, "set_run_style", &fields, "italic")?,
         underline: bool_field(index, "set_run_style", &fields, "underline")?,
         size_centipt,
+        // Not this op's business. The four `a:rPr` attributes below are
+        // each their own op (`RunAttrOp`), sharing this orchestrator but
+        // not this op's field list -- so `set_run_style` keeps meaning
+        // exactly the five properties it has always meant, and a caller
+        // reading its refusal message is not told about fields it does
+        // not accept.
+        ..RunStyleEdit::default()
     };
     if edit.is_empty() {
         return Err(rejected(
@@ -1351,6 +1544,292 @@ fn parse_set_run_style(index: usize, body: &str) -> Result<TxnOp, XnError> {
         shape_hex,
         paragraph,
         run,
+        edit,
+    })
+}
+
+/// The four `a:rPr` attribute ops, parsed through one function because
+/// they differ only in which field they read:
+///
+/// * `set_run_strike{target, strike:"none"|"single"|"double"}`
+/// * `set_run_caps{target, caps:"none"|"small"|"all"}`
+/// * `set_run_spacing{target, spacing_centipt}`
+/// * `set_run_baseline{target, baseline_pct1000}`
+///
+/// Each takes the same composite run target as `set_run_text`, and each
+/// REQUIRES its own value field: unlike `set_run_style`, where five
+/// optional fields make "at least one" the only sensible rule, an op named
+/// after a single property that was handed no value has named nothing to
+/// do, so it is refused rather than silently succeeding.
+///
+/// **The two vocabularies are spelled for callers, not for ECMA.**
+/// `strike` takes `none`/`single`/`double`, not ECMA's own
+/// `noStrike`/`sngStrike`/`dblStrike`, matching how `set_run_style`
+/// already exposes `underline` as a plain boolean rather than
+/// `ST_TextUnderlineType`'s eighteen spellings. The document still
+/// receives the ECMA spelling; the grammar is the part that is readable.
+///
+/// `spacing_centipt` and `baseline_pct1000` carry their units in their
+/// names, and both accept negative values -- that is what makes them
+/// useful (tightened tracking, subscript) rather than an error to catch.
+fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, XnError> {
+    let name = op.name();
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let (shape_hex, paragraph, run) = parse_run_target(&target)?;
+
+    // One i32 field reader, shared by the two magnitude ops. Neither has a
+    // range to enforce beyond the type: ECMA bounds neither `@spc` nor
+    // `@baseline`, and clamping a value a caller deliberately asked for
+    // would be inventing a limit the format does not have.
+    let magnitude = |field: &str| -> Result<i32, XnError> {
+        let raw = integer_field(index, name, &fields, field)?.ok_or_else(|| {
+            rejected(
+                index,
+                name,
+                Some(&target),
+                &format!("names no {field} to set ({field} is required)"),
+            )
+        })?;
+        i32::try_from(raw).map_err(|_| {
+            rejected(
+                index,
+                name,
+                Some(&target),
+                &format!("{field} {raw} is outside i32"),
+            )
+        })
+    };
+
+    let mut edit = RunStyleEdit::default();
+    match op {
+        RunAttrOp::Strike => {
+            let word = required_string(index, name, &fields, "strike")?;
+            edit.strike = Some(match word.as_str() {
+                "none" => StrikeKind::NoStrike,
+                "single" => StrikeKind::SingleStrike,
+                "double" => StrikeKind::DoubleStrike,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "strike {other:?} is not one of \"none\", \"single\", \"double\""
+                        ),
+                    ))
+                }
+            });
+        }
+        RunAttrOp::Caps => {
+            let word = required_string(index, name, &fields, "caps")?;
+            edit.caps = Some(match word.as_str() {
+                "none" => CapsKind::None,
+                "small" => CapsKind::Small,
+                "all" => CapsKind::All,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!("caps {other:?} is not one of \"none\", \"small\", \"all\""),
+                    ))
+                }
+            });
+        }
+        RunAttrOp::Spacing => edit.tracking_centipt = Some(magnitude("spacing_centipt")?),
+        RunAttrOp::Baseline => edit.baseline_pct1000 = Some(magnitude("baseline_pct1000")?),
+        RunAttrOp::Font => {
+            let typeface = required_string(index, name, &fields, "typeface")?;
+            // An empty typeface would author `<a:latin typeface=""/>`,
+            // which is well-formed and meaningless -- a caller asking to
+            // set a font has not named one, so say so rather than write it.
+            if typeface.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "typeface is empty; name a font, or leave the run's own alone",
+                ));
+            }
+            edit.latin_typeface = Some(typeface);
+        }
+        RunAttrOp::Highlight => {
+            let hex = required_string(index, name, &fields, "color_rgb")?;
+            edit.highlight_rgb = Some(parse_rgb_triplet(index, name, &target, &hex)?);
+        }
+    }
+
+    Ok(TxnOp::SetRunAttr {
+        op,
+        target,
+        shape_hex,
+        paragraph,
+        run,
+        edit,
+    })
+}
+
+/// The three `a:pPr` attribute ops:
+///
+/// * `set_paragraph_level{target, level}` — 0-8.
+/// * `set_paragraph_indent{target, margin_l_emu?, indent_emu?}` — at
+///   least one of the two.
+/// * `set_paragraph_direction{target, rtl}` — a boolean.
+///
+/// Each takes the paragraph target form (`"<hex>:p<N>"`), and each
+/// requires its own value, for the same reason the run attribute ops do:
+/// an op named after one property that was handed no value has named
+/// nothing to do.
+///
+/// **`level` is range-checked here as well as in the model.** The model's
+/// own guard is the one that matters for correctness; this one exists so
+/// a caller gets `E_RANGE` at parse time with the op and target named,
+/// rather than the same refusal from two layers down.
+fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp, XnError> {
+    let name = op.name();
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
+
+    let emu = |field: &str| -> Result<Option<i64>, XnError> {
+        integer_field(index, name, &fields, field)
+    };
+
+    let mut edit = ParaPropsEdit::default();
+    match op {
+        ParaAttrOp::Level => {
+            let raw = integer_field(index, name, &fields, "level")?.ok_or_else(|| {
+                rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names no level to set (level is required)",
+                )
+            })?;
+            if !(0..=8).contains(&raw) {
+                return Err(XnError::new(
+                    XnCode::Range,
+                    name,
+                    format!(
+                        "E_RANGE: {name} target {target}: outline level {raw} is outside 0..=8"
+                    ),
+                ));
+            }
+            // In 0..=8 by the check above, so the cast cannot truncate.
+            edit.level = Some(raw as u8);
+        }
+        ParaAttrOp::Indent => {
+            edit.margin_l = emu("margin_l_emu")?;
+            edit.indent = emu("indent_emu")?;
+            if edit.margin_l.is_none() && edit.indent.is_none() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names neither margin_l_emu nor indent_emu (both are optional, \
+                     but at least one is required)",
+                ));
+            }
+        }
+        ParaAttrOp::Direction => {
+            edit.rtl = Some(bool_field(index, name, &fields, "rtl")?.ok_or_else(|| {
+                rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names no rtl to set (rtl is required)",
+                )
+            })?);
+        }
+    }
+
+    Ok(TxnOp::SetParaAttr {
+        op,
+        target,
+        shape_hex,
+        paragraph,
+        edit,
+    })
+}
+
+/// The three `a:bodyPr` ops:
+///
+/// * `set_shape_text_anchor{target, anchor}` —
+///   `"top"`/`"middle"`/`"bottom"`/`"justify"`/`"distribute"`.
+/// * `set_shape_text_wrap{target, wrap}` — a boolean.
+/// * `set_shape_text_inset{target, left_emu?, top_emu?, right_emu?,
+///   bottom_emu?}` — at least one.
+///
+/// All three take the BARE shape target: these attributes belong to the
+/// text box rather than to a paragraph or a run inside it.
+///
+/// **`anchor` is spelled for callers**, the same choice the strike and
+/// caps ops make: `"top"`/`"middle"`/`"bottom"` rather than ECMA's
+/// `t`/`ctr`/`b`. The two ECMA spellings with no plain-English synonym
+/// (`just`, `dist`) keep their own names, because inventing words for
+/// them would be worse than borrowing the format's.
+fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp, XnError> {
+    let name = op.name();
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let mut edit = BodyPropsEdit::default();
+    match op {
+        BodyAttrOp::Anchor => {
+            let word = required_string(index, name, &fields, "anchor")?;
+            edit.anchor = Some(match word.as_str() {
+                "top" => AnchorKind::Top,
+                "middle" => AnchorKind::Center,
+                "bottom" => AnchorKind::Bottom,
+                "justify" | "just" => AnchorKind::Justify,
+                "distribute" | "dist" => AnchorKind::Distribute,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "anchor {other:?} is not one of \"top\", \"middle\", \
+                             \"bottom\", \"justify\", \"distribute\""
+                        ),
+                    ))
+                }
+            });
+        }
+        BodyAttrOp::Wrap => {
+            let on = bool_field(index, name, &fields, "wrap")?.ok_or_else(|| {
+                rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names no wrap to set (wrap is required)",
+                )
+            })?;
+            edit.wrap = Some(if on { WrapKind::Square } else { WrapKind::None });
+        }
+        BodyAttrOp::Inset => {
+            edit.inset_l = integer_field(index, name, &fields, "left_emu")?;
+            edit.inset_t = integer_field(index, name, &fields, "top_emu")?;
+            edit.inset_r = integer_field(index, name, &fields, "right_emu")?;
+            edit.inset_b = integer_field(index, name, &fields, "bottom_emu")?;
+            if edit.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names no inset to set (left_emu/top_emu/right_emu/bottom_emu \
+                     are each optional, but at least one is required)",
+                ));
+            }
+        }
+    }
+
+    Ok(TxnOp::SetBodyAttr {
+        op,
+        target,
+        shape_hex,
         edit,
     })
 }
@@ -2328,17 +2807,24 @@ mod tests {
         );
         assert_eq!(one_op(&json).name(), "set_run_text");
 
-        // `set_run_font`, not `set_run_style`: this test used the latter as
-        // its "unknown op" example until that became a real op, at which
-        // point it started asserting about a target error instead. The
-        // example has to be a name the set genuinely does not contain, and
-        // `SUPPORTED_OPS` is checked below so a future addition of this one
-        // fails here loudly rather than silently weakening the test.
-        assert!(
-            !SUPPORTED_OPS.contains(&"set_run_font"),
-            "this test's example op must not be a real op"
-        );
-        let err = parse_transaction(r#"{"ops":[{"set_run_font":{"target":"x"}}]}"#).unwrap_err();
+        // **The example op name is derived, not written down.** This test
+        // has now been broken twice by its own example becoming real:
+        // `set_run_style` first, then `set_run_font`. Each time the guard
+        // fired correctly and each time the fix was to pick another name
+        // that would eventually go the same way. Deriving one that is
+        // absent by construction ends that cycle without weakening
+        // anything -- the assertions below still prove an unknown op name
+        // is refused, which is the only thing this test is about.
+        let absent = {
+            let mut candidate = String::from("set_nothing_this_grammar_knows");
+            while SUPPORTED_OPS.contains(&candidate.as_str()) {
+                candidate.push('_');
+            }
+            candidate
+        };
+        let err =
+            parse_transaction(&format!(r#"{{"ops":[{{"{absent}":{{"target":"x"}}}}]}}"#))
+                .unwrap_err();
         assert_eq!(err.code(), 1);
         assert_eq!(err.name(), "E_INVALID_ARG");
         assert!(err.message().contains("unknown op"));
@@ -2539,6 +3025,18 @@ mod tests {
                 "set_slide_background",
                 "add_title",
                 "add_slide",
+                "set_run_strike",
+                "set_run_caps",
+                "set_run_spacing",
+                "set_run_baseline",
+                "set_paragraph_level",
+                "set_paragraph_indent",
+                "set_paragraph_direction",
+                "set_shape_text_anchor",
+                "set_shape_text_wrap",
+                "set_shape_text_inset",
+                "set_run_font",
+                "set_run_highlight",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -2593,7 +3091,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.5");
+        assert_eq!(OP_SET_VERSION, "0.7");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -2780,6 +3278,7 @@ mod tests {
                     italic: Some(false),
                     underline: Some(true),
                     size_centipt: Some(2400),
+                    ..RunStyleEdit::default()
                 },
             }]
         );

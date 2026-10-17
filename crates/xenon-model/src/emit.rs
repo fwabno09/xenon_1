@@ -442,6 +442,12 @@ use crate::tree::{
 // [`GraphicFrame`] is [`clone_graphic_frame_with_new_id`]'s own new
 // parameter type, this slice's own addition.
 use crate::tree::GraphicFrame;
+// Same posture, own line: the two `a:rPr` kinds `build_run_props_start_tag`'s
+// own attribute table reaches for ([`strike_kind_str`]/[`caps_kind_str`]).
+use crate::tree::{CapsKind, StrikeKind};
+// The `a:bodyPr` element and the two vocabularies its own attribute table
+// reaches for.
+use crate::tree::{AnchorKind, BodyPr, WrapKind};
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
 /// threaded down through every level between [`emit_edited_part`] and
@@ -541,6 +547,10 @@ pub enum RunEdit {
         color_edit: ColorEdit,
         /// Whether/how this edit touched `RunProps::hlink_click`.
         hlink_edit: HlinkEdit,
+        /// Whether/how this edit touched `RunProps::highlight`.
+        highlight_edit: ChildEdit,
+        /// Whether/how this edit touched `RunProps::latin`.
+        latin_edit: ChildEdit,
     },
     /// Edit the target run's own `a:t` text content — see [`TextEdit`]'s
     /// own doc comment.
@@ -842,6 +852,10 @@ pub enum EditKind {
         color_edit: ColorEdit,
         /// Whether/how this edit touched `RunProps::hlink_click`.
         hlink_edit: HlinkEdit,
+        /// Whether/how this edit touched `RunProps::highlight`.
+        highlight_edit: ChildEdit,
+        /// Whether/how this edit touched `RunProps::latin`.
+        latin_edit: ChildEdit,
     },
     /// Edit one run's own `a:t` text content — same `paragraph_index`/
     /// `run_index` identity shape as `RunStyle`; `text_edit` says whether
@@ -922,12 +936,148 @@ pub enum EditKind {
     /// otherwise be needed to resolve — see
     /// [`crate::edit::set_paragraph_alignment_and_reserialize`]'s own doc
     /// comment for the full reasoning.
-    ParagraphAlign {
+    ParagraphProps {
         /// The target paragraph's index within the shape's `p:txBody`.
         paragraph_index: u32,
-        /// The new `@algn` value; `None` removes the attribute.
-        align: Option<AlignKind>,
+        /// Which `a:pPr` attributes to write, and to what.
+        edit: ParaPropsEdit,
     },
+    /// One shape's `a:bodyPr` scalar attributes — how its text sits in its
+    /// box, rather than what the text says.
+    BodyProps {
+        /// Which `a:bodyPr` attributes to write, and to what.
+        edit: BodyPropsEdit,
+    },
+}
+
+/// What happened to one optional `a:rPr` CHILD element.
+///
+/// The same three states [`ColorEdit`] carries for `a:solidFill`,
+/// generalized so `a:highlight` and `a:latin` do not each need their own
+/// copy of it. `Replaced` carries the original's own ordinal so the
+/// rewritten element keeps its position among its siblings; `Inserted`
+/// has none, and [`emit_run_props`] places it by ECMA child order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildEdit {
+    /// Not touched by this edit — pass whatever is there through verbatim.
+    Untouched,
+    /// Freshly added; there was no such child before.
+    Inserted,
+    /// Rewritten in place, at this ordinal among typed siblings.
+    Replaced {
+        /// The original child's own ordinal.
+        ordinal: u32,
+    },
+}
+
+/// Which of `a:bodyPr`'s scalar attributes an edit writes, and to what.
+///
+/// Every field is `Option<T>`, where `None` means "this edit does not
+/// speak to that attribute". None of these has a remove state, for the
+/// same reason [`ParaPropsEdit`]'s non-`algn` fields do not: no op here
+/// removes one, so the type does not offer a value it would ignore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodyPropsEdit {
+    /// `@anchor` — where the text block sits vertically in the box.
+    pub anchor: Option<AnchorKind>,
+    /// `@wrap` — whether lines wrap at the box edge.
+    pub wrap: Option<WrapKind>,
+    /// `@lIns` in EMU.
+    pub inset_l: Option<i64>,
+    /// `@tIns` in EMU.
+    pub inset_t: Option<i64>,
+    /// `@rIns` in EMU.
+    pub inset_r: Option<i64>,
+    /// `@bIns` in EMU.
+    pub inset_b: Option<i64>,
+}
+
+impl BodyPropsEdit {
+    /// True when this edit writes nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.anchor.is_none()
+            && self.wrap.is_none()
+            && self.inset_l.is_none()
+            && self.inset_t.is_none()
+            && self.inset_r.is_none()
+            && self.inset_b.is_none()
+    }
+}
+
+/// Which of `a:pPr`'s scalar attributes an edit writes, and to what.
+///
+/// **Why `align` is shaped differently from the rest.** Every other field
+/// here is `Option<T>`, where `None` means "this edit does not speak to
+/// that attribute". `@algn` needs a third state: a caller may want the
+/// attribute REMOVED, restoring whatever the layout/master chain
+/// specifies, and that is a real edit rather than an absence of one.
+/// `Option<Option<AlignKind>>` would say so but reads as a puzzle at every
+/// use site, so it gets a named three-state enum instead.
+///
+/// The other four have no such state and do not pretend to: there is no
+/// op here that removes `@lvl`, so none of them can express it, and the
+/// type says that rather than accepting a value it would quietly ignore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParaPropsEdit {
+    /// `@algn` — set, cleared, or left alone.
+    pub align: AlignEdit,
+    /// `@lvl`, the outline/indent depth. ECMA caps this at 0–8; a value
+    /// above 8 is refused by the orchestrator rather than written,
+    /// because unlike the magnitudes below there IS a stated range here
+    /// and a deck carrying `lvl="12"` is one PowerPoint will not open.
+    pub level: Option<u8>,
+    /// `@marL` in EMU, the paragraph's left margin.
+    pub margin_l: Option<i64>,
+    /// `@indent` in EMU, the first line's extra indent relative to
+    /// `@marL`. Negative is a hanging indent — the normal shape for a
+    /// bulleted list, so it is not an error to reject.
+    pub indent: Option<i64>,
+    /// `@rtl`, right-to-left paragraph direction.
+    pub rtl: Option<bool>,
+}
+
+/// `@algn`'s three states — see [`ParaPropsEdit::align`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlignEdit {
+    /// Leave `@algn` exactly as authored.
+    #[default]
+    Untouched,
+    /// Write this alignment.
+    Set(AlignKind),
+    /// Remove `@algn`, restoring inheritance.
+    Clear,
+}
+
+impl ParaPropsEdit {
+    /// True when this edit writes nothing at all.
+    ///
+    /// The orchestrator's own "unparseable existing `a:pPr`" guard keys on
+    /// this: an edit that touches nothing never needs to reason about what
+    /// was already there.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.align == AlignEdit::Untouched
+            && self.level.is_none()
+            && self.margin_l.is_none()
+            && self.indent.is_none()
+            && self.rtl.is_none()
+    }
+
+    /// True when this edit would need an `a:pPr` that does not exist yet.
+    ///
+    /// [`AlignEdit::Clear`] is deliberately excluded: removing an
+    /// attribute from an element that is not there is already satisfied,
+    /// and synthesizing an empty `<a:pPr/>` to express it would add
+    /// authoring noise that changes nothing.
+    #[must_use]
+    pub fn needs_an_element(&self) -> bool {
+        matches!(self.align, AlignEdit::Set(_))
+            || self.level.is_some()
+            || self.margin_l.is_some()
+            || self.indent.is_some()
+            || self.rtl.is_some()
+    }
 }
 
 /// One original child's exact source bytes, materialized (the same
@@ -1009,6 +1159,24 @@ fn merged_content(items: &[RawTypedChild], bag: &UnknownBag) -> Vec<u8> {
 /// read in opposite directions over disjoint concerns (lift never writes,
 /// emit never parses), the same posture this crate's read/write split
 /// takes everywhere else (B.47).
+fn strike_kind_str(kind: StrikeKind) -> &'static str {
+    match kind {
+        StrikeKind::NoStrike => "noStrike",
+        StrikeKind::SingleStrike => "sngStrike",
+        StrikeKind::DoubleStrike => "dblStrike",
+    }
+}
+
+/// `@cap`'s own ECMA spellings (`ST_TextCapsType`), the [`CapsKind`]
+/// counterpart of [`strike_kind_str`] one field over.
+fn caps_kind_str(kind: CapsKind) -> &'static str {
+    match kind {
+        CapsKind::None => "none",
+        CapsKind::Small => "small",
+        CapsKind::All => "all",
+    }
+}
+
 fn underline_kind_str(kind: UnderlineKind) -> &'static str {
     match kind {
         UnderlineKind::None => "none",
@@ -1111,60 +1279,68 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
         return Vec::new();
     };
 
-    let mut seen_sz = false;
-    let mut seen_b = false;
-    let mut seen_i = false;
-    let mut seen_u = false;
+    // **Every attribute this emitter is willing to rewrite, in one table.**
+    //
+    // Was eight hand-written `seen_x` flags and two parallel blocks per
+    // attribute -- one inside the passthrough loop, one after it -- which
+    // is twenty lines of identical shape for every field added and four
+    // places to get a new one wrong. The table says the same thing once:
+    // the attribute's name, and the bytes it should carry, or `None` to
+    // mean "this edit does not speak to that attribute, leave whatever the
+    // document already had".
+    //
+    // **`None` and absent are not the same thing.** A `None` entry whose
+    // attribute IS present copies it through verbatim; a `Some` entry
+    // overwrites it in place, keeping its original position so the diff
+    // stays minimal; a `Some` entry whose attribute is absent is appended.
+    // That is exactly the old behaviour, which is why this refactor is
+    // pinned by the existing b/i/u/sz tests rather than new ones.
+    let bool_bytes = |v: bool| -> Vec<u8> { if v { b"1".to_vec() } else { b"0".to_vec() } };
+    let table: [(&[u8], Option<Vec<u8>>); 8] = [
+        (b"sz", props.sz_centipt.map(|v| v.to_string().into_bytes())),
+        (b"b", props.bold.map(bool_bytes)),
+        (b"i", props.italic.map(bool_bytes)),
+        (
+            b"u",
+            props
+                .underline
+                .map(|v| underline_kind_str(v).as_bytes().to_vec()),
+        ),
+        (
+            b"strike",
+            props.strike.map(|v| strike_kind_str(v).as_bytes().to_vec()),
+        ),
+        (
+            b"cap",
+            props.caps.map(|v| caps_kind_str(v).as_bytes().to_vec()),
+        ),
+        (b"spc", props.tracking_centipt.map(|v| v.to_string().into_bytes())),
+        (
+            b"baseline",
+            props.baseline_pct1000.map(|v| v.to_string().into_bytes()),
+        ),
+    ];
+
+    let mut seen = [false; 8];
     let mut out = Vec::with_capacity(64);
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
-        match attr.name.as_slice() {
-            b"sz" => {
-                seen_sz = true;
-                if let Some(sz) = props.sz_centipt {
-                    push_attr(&mut out, b"sz", sz.to_string().as_bytes());
+        match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
+            Some(idx) => {
+                seen[idx] = true;
+                if let Some(value) = &table[idx].1 {
+                    push_attr(&mut out, table[idx].0, value);
                 }
             }
-            b"b" => {
-                seen_b = true;
-                if let Some(b) = props.bold {
-                    push_attr(&mut out, b"b", if b { b"1" } else { b"0" });
-                }
+            None => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    for (idx, (attr_name, value)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let Some(value) = value {
+                push_attr(&mut out, attr_name, value);
             }
-            b"i" => {
-                seen_i = true;
-                if let Some(i) = props.italic {
-                    push_attr(&mut out, b"i", if i { b"1" } else { b"0" });
-                }
-            }
-            b"u" => {
-                seen_u = true;
-                if let Some(u) = props.underline {
-                    push_attr(&mut out, b"u", underline_kind_str(u).as_bytes());
-                }
-            }
-            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
-        }
-    }
-    if !seen_sz {
-        if let Some(sz) = props.sz_centipt {
-            push_attr(&mut out, b"sz", sz.to_string().as_bytes());
-        }
-    }
-    if !seen_b {
-        if let Some(b) = props.bold {
-            push_attr(&mut out, b"b", if b { b"1" } else { b"0" });
-        }
-    }
-    if !seen_i {
-        if let Some(i) = props.italic {
-            push_attr(&mut out, b"i", if i { b"1" } else { b"0" });
-        }
-    }
-    if !seen_u {
-        if let Some(u) = props.underline {
-            push_attr(&mut out, b"u", underline_kind_str(u).as_bytes());
         }
     }
     out.push(b'>');
@@ -1323,14 +1499,22 @@ fn emit_run_props(
     props: &RunProps,
     color_edit: ColorEdit,
     hlink_edit: HlinkEdit,
+    highlight_edit: ChildEdit,
+    latin_edit: ChildEdit,
 ) -> Option<Vec<u8>> {
     let elem_node = props.at.node;
     let start_tag = build_run_props_start_tag(tree, elem_node, props);
 
     let color_untouched = matches!(color_edit, ColorEdit::Untouched);
     let hlink_untouched = matches!(hlink_edit, HlinkEdit::Untouched);
+    let highlight_untouched = matches!(highlight_edit, ChildEdit::Untouched);
+    let latin_untouched = matches!(latin_edit, ChildEdit::Untouched);
 
-    let content = if color_untouched && hlink_untouched {
+    let content = if color_untouched
+        && hlink_untouched
+        && highlight_untouched
+        && latin_untouched
+    {
         original_run_props_content(tree, elem_node)
     } else {
         let color_item: Option<RawTypedChild> = match color_edit {
@@ -1377,12 +1561,83 @@ fn emit_run_props(
                 front.push(item);
             }
         }
-        if let Some(highlight) = &props.highlight {
-            middle.push(raw_typed(tree, highlight.at));
+        // **Placing a FRESHLY inserted child.** `middle` is sorted by
+        // ordinal, and a fresh child has none. Putting it in `front` the
+        // way a fresh `a:solidFill` goes would be wrong for these two:
+        // ECMA's `CT_TextCharacterProperties` sequence puts `a:highlight`
+        // after the fill group and `a:latin` after that, so a fresh one
+        // landing first would produce a document in the wrong child
+        // order.
+        //
+        // So a fresh child inherits the ordinal of the last EXISTING
+        // sibling that must precede it, and is pushed after it. The sort
+        // is stable, so equal keys keep push order, which puts the fresh
+        // child immediately after its predecessor and before everything
+        // with a higher ordinal. With no predecessor at all it takes 0 and
+        // sorts to the front, which is also correct — nothing of lower
+        // rank exists to sit above it.
+        let mut last_existing: u32 = 0;
+        if let Some(color) = &props.color {
+            last_existing = color.at.ordinal;
         }
-        if let Some(latin) = &props.latin {
-            middle.push(raw_typed(tree, latin.at));
+
+        match highlight_edit {
+            ChildEdit::Untouched => {
+                if let Some(highlight) = &props.highlight {
+                    last_existing = highlight.at.ordinal;
+                    middle.push(raw_typed(tree, highlight.at));
+                }
+            }
+            ChildEdit::Inserted | ChildEdit::Replaced { .. } => {
+                let spec = props.highlight.as_ref()?;
+                let ColorValue::Srgb(hex) = &spec.value else {
+                    // set_highlight_rgb only ever produces Srgb; anything
+                    // else means this ran against an unmutated RunProps --
+                    // a caller bug, degraded rather than panicked
+                    // (REL-REQ-5), same posture as the color arm above.
+                    return None;
+                };
+                let bytes =
+                    format!(r#"<a:highlight><a:srgbClr val="{hex}"/></a:highlight>"#).into_bytes();
+                let ordinal = match highlight_edit {
+                    ChildEdit::Replaced { ordinal } => ordinal,
+                    _ => last_existing,
+                };
+                last_existing = ordinal;
+                middle.push(RawTypedChild {
+                    ordinal: Some(ordinal),
+                    bytes,
+                });
+            }
         }
+
+        match latin_edit {
+            ChildEdit::Untouched => {
+                if let Some(latin) = &props.latin {
+                    last_existing = latin.at.ordinal;
+                    middle.push(raw_typed(tree, latin.at));
+                }
+            }
+            ChildEdit::Inserted | ChildEdit::Replaced { .. } => {
+                let face = props.latin.as_ref()?;
+                let bytes = format!(
+                    r#"<a:latin typeface="{}"/>"#,
+                    escape_attr_value(&face.typeface)
+                )
+                .into_bytes();
+                let ordinal = match latin_edit {
+                    ChildEdit::Replaced { ordinal } => ordinal,
+                    _ => last_existing,
+                };
+                last_existing = ordinal;
+                middle.push(RawTypedChild {
+                    ordinal: Some(ordinal),
+                    bytes,
+                });
+            }
+        }
+        let _ = last_existing;
+
         if let Some(ea) = &props.ea {
             middle.push(raw_typed(tree, ea.at));
         }
@@ -1446,9 +1701,18 @@ fn emit_run(tree: &RawTree, run: &Run, run_edit: RunEdit) -> Option<Vec<u8>> {
         RunEdit::Style {
             color_edit,
             hlink_edit,
+            highlight_edit,
+            latin_edit,
         } => {
             let props = run.r_pr.as_ref()?;
-            let rpr_bytes = emit_run_props(tree, props, color_edit, hlink_edit)?;
+            let rpr_bytes = emit_run_props(
+                tree,
+                props,
+                color_edit,
+                hlink_edit,
+                highlight_edit,
+                latin_edit,
+            )?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(props.at.ordinal),
                 bytes: rpr_bytes,
@@ -2512,6 +2776,8 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             run_index,
             color_edit,
             hlink_edit,
+            highlight_edit,
+            latin_edit,
         } => emit_shape_run_edit(
             tree,
             shape,
@@ -2520,6 +2786,8 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             RunEdit::Style {
                 color_edit,
                 hlink_edit,
+                highlight_edit,
+                latin_edit,
             },
         ),
         EditKind::RunText {
@@ -2547,6 +2815,41 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 tree,
                 shape.at.node,
                 &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::BodyProps { edit } => {
+            // `a:bodyPr` is `p:txBody`'s own first child, so this rebuilds
+            // the text body around a freshly-emitted one and leaves every
+            // paragraph exactly as authored -- this edit never touches
+            // what the text says, only how it sits.
+            let body = shape.body.as_ref()?;
+            let body_pr = body.body_pr.as_ref()?;
+            let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
+            items.push(RawTypedChild {
+                ordinal: Some(body_pr.at.ordinal),
+                bytes: emit_body_pr(tree, body_pr, &edit),
+            });
+            for para in &body.paragraphs {
+                items.push(raw_typed(tree, para.at));
+            }
+            let body_bytes = wrap_element(
+                tree,
+                body.at.node,
+                &merged_content(&items, &body.unknown),
+            );
+
+            let mut shape_items = Vec::with_capacity(2);
+            if let Some(sp_pr) = &shape.sp_pr {
+                shape_items.push(raw_typed(tree, sp_pr.at));
+            }
+            shape_items.push(RawTypedChild {
+                ordinal: Some(body.at.ordinal),
+                bytes: body_bytes,
+            });
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&shape_items, &shape.unknown),
             ))
         }
         EditKind::ShapeFill { write } => {
@@ -2597,16 +2900,16 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 &merged_content(&items, &shape.unknown),
             ))
         }
-        EditKind::ParagraphAlign {
+        EditKind::ParagraphProps {
             paragraph_index,
-            align,
+            edit,
         } => {
             let mut items = Vec::with_capacity(2);
             if let Some(sp_pr) = &shape.sp_pr {
                 items.push(raw_typed(tree, sp_pr.at));
             }
             let body = shape.body.as_ref()?;
-            let body_bytes = emit_txbody_paragraph_align(tree, body, paragraph_index, align)?;
+            let body_bytes = emit_txbody_paragraph_align(tree, body, paragraph_index, &edit)?;
             items.push(RawTypedChild {
                 ordinal: Some(body.at.ordinal),
                 bytes: body_bytes,
@@ -5394,10 +5697,19 @@ fn align_kind_str(kind: AlignKind) -> &'static str {
 /// [`build_run_props_start_tag`] — the caller ([`emit_para_props_align`])
 /// has its own separate, correct answer for self-closing vs. expanded via
 /// [`wrap_run_props`].
+/// One row of an attribute-rewrite table: the attribute's name, whether
+/// this edit touches it at all, and the bytes to write when it does.
+///
+/// Named rather than spelled inline because the three-part shape only
+/// reads as a tuple once you already know what it means -- and because
+/// `a:pPr`'s table is the one that needs the middle field, `@algn` having
+/// a remove state the others lack.
+type AttrWrite<'a> = (&'a [u8], bool, Option<Vec<u8>>);
+
 fn build_para_align_start_tag(
     tree: &RawTree,
     elem_node: usize,
-    align: Option<AlignKind>,
+    edit: &ParaPropsEdit,
 ) -> Vec<u8> {
     let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
         // Not an element -- unreachable on any node index this module is
@@ -5405,27 +5717,166 @@ fn build_para_align_start_tag(
         // own branch), but total rather than panicking (REL-REQ-5).
         return Vec::new();
     };
-    let mut seen_algn = false;
+
+    // Same table shape as `build_run_props_start_tag`, and for the same
+    // reason -- see that function's own comment. The one difference is
+    // `@algn`, which has a third state (remove it), so its entry is built
+    // from the three-way `AlignEdit` rather than from an `Option`:
+    // `Untouched` copies whatever is there, `Clear` drops it, `Set`
+    // overwrites it.
+    let (algn_touched, algn_value) = match edit.align {
+        AlignEdit::Untouched => (false, None),
+        AlignEdit::Clear => (true, None),
+        AlignEdit::Set(a) => (true, Some(align_kind_str(a).as_bytes().to_vec())),
+    };
+    let table: [AttrWrite; 5] = [
+        (b"algn", algn_touched, algn_value),
+        (
+            b"lvl",
+            edit.level.is_some(),
+            edit.level.map(|v| v.to_string().into_bytes()),
+        ),
+        (
+            b"marL",
+            edit.margin_l.is_some(),
+            edit.margin_l.map(|v| v.to_string().into_bytes()),
+        ),
+        (
+            b"indent",
+            edit.indent.is_some(),
+            edit.indent.map(|v| v.to_string().into_bytes()),
+        ),
+        (
+            b"rtl",
+            edit.rtl.is_some(),
+            edit.rtl
+                .map(|v| if v { b"1".to_vec() } else { b"0".to_vec() }),
+        ),
+    ];
+
+    let mut seen = [false; 5];
     let mut out = Vec::with_capacity(48);
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
-        if attr.name.as_slice() == b"algn" {
-            seen_algn = true;
-            if let Some(a) = align {
-                push_attr(&mut out, b"algn", align_kind_str(a).as_bytes());
+        match table.iter().position(|(n, _, _)| *n == attr.name.as_slice()) {
+            // Touched: write the new value, or -- for a cleared `@algn` --
+            // write nothing at all, which is how the attribute is removed.
+            Some(idx) if table[idx].1 => {
+                seen[idx] = true;
+                if let Some(value) = &table[idx].2 {
+                    push_attr(&mut out, table[idx].0, value);
+                }
             }
-        } else {
-            push_attr(&mut out, &attr.name, &attr.value_raw);
+            // In the table but untouched by this edit, or not in the table
+            // at all: verbatim, position kept.
+            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
         }
     }
-    if !seen_algn {
-        if let Some(a) = align {
-            push_attr(&mut out, b"algn", align_kind_str(a).as_bytes());
+    for (idx, (attr_name, _, value)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let Some(value) = value {
+                push_attr(&mut out, attr_name, value);
+            }
         }
     }
     out.push(b'>');
     out
+}
+
+/// `a:bodyPr`, attribute rewrite only: the element's START TAG is rebuilt
+/// from [`build_body_pr_start_tag`] and its CONTENT (`a:normAutofit`/
+/// `a:spAutoFit`/`a:noAutofit`, `a:prstTxWarp`, …) is reused 100%
+/// verbatim — the same [`original_run_props_content`]/[`wrap_run_props`]
+/// pair every other attribute-rewrite emitter in this module uses (see
+/// [`wrap_run_props`]'s own doc comment on why those two are generic over
+/// any element despite their `run_props`-flavored names).
+fn emit_body_pr(tree: &RawTree, body_pr: &BodyPr, edit: &BodyPropsEdit) -> Vec<u8> {
+    let elem_node = body_pr.at.node;
+    let start_tag = build_body_pr_start_tag(tree, elem_node, edit);
+    let content = original_run_props_content(tree, elem_node);
+    wrap_run_props(tree, elem_node, &start_tag, &content)
+}
+
+/// `a:bodyPr`'s own start tag, rebuilt. Same table shape and same
+/// "touched overwrites in place, untouched copies through, absent-but-
+/// touched appends" rules as [`build_run_props_start_tag`] — see that
+/// function's own comment.
+fn build_body_pr_start_tag(
+    tree: &RawTree,
+    elem_node: usize,
+    edit: &BodyPropsEdit,
+) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        return Vec::new();
+    };
+
+    let table: [(&[u8], Option<Vec<u8>>); 6] = [
+        (
+            b"anchor",
+            edit.anchor.map(|v| anchor_kind_str(v).as_bytes().to_vec()),
+        ),
+        (
+            b"wrap",
+            edit.wrap.map(|v| wrap_kind_str(v).as_bytes().to_vec()),
+        ),
+        (b"lIns", edit.inset_l.map(|v| v.to_string().into_bytes())),
+        (b"tIns", edit.inset_t.map(|v| v.to_string().into_bytes())),
+        (b"rIns", edit.inset_r.map(|v| v.to_string().into_bytes())),
+        (b"bIns", edit.inset_b.map(|v| v.to_string().into_bytes())),
+    ];
+
+    let mut seen = [false; 6];
+    let mut out = Vec::with_capacity(64);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        // **The guard matters.** Unlike `build_run_props_start_tag`, whose
+        // table is built from the fully-lifted `RunProps` and therefore
+        // already holds every attribute's current value, this table is
+        // built from the EDIT -- so a `None` entry means "not this edit's
+        // business", not "absent from the document". Matching on position
+        // alone would mark such an attribute seen and write nothing,
+        // silently deleting it: three ops in a row would each erase the
+        // previous one's work and only the last would survive.
+        match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
+            Some(idx) if table[idx].1.is_some() => {
+                seen[idx] = true;
+                if let Some(value) = &table[idx].1 {
+                    push_attr(&mut out, table[idx].0, value);
+                }
+            }
+            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    for (idx, (attr_name, value)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let Some(value) = value {
+                push_attr(&mut out, attr_name, value);
+            }
+        }
+    }
+    out.push(b'>');
+    out
+}
+
+/// `@anchor`'s own ECMA spellings (`ST_TextAnchoringType`).
+fn anchor_kind_str(kind: AnchorKind) -> &'static str {
+    match kind {
+        AnchorKind::Top => "t",
+        AnchorKind::Center => "ctr",
+        AnchorKind::Bottom => "b",
+        AnchorKind::Justify => "just",
+        AnchorKind::Distribute => "dist",
+    }
+}
+
+/// `@wrap`'s own ECMA spellings (`ST_TextWrappingType`).
+fn wrap_kind_str(kind: WrapKind) -> &'static str {
+    match kind {
+        WrapKind::Square => "square",
+        WrapKind::None => "none",
+    }
 }
 
 /// `a:pPr`, the alignment leaf's own leaf (mirrors [`emit_run_props`]'s own
@@ -5440,9 +5891,9 @@ fn build_para_align_start_tag(
 /// already reuses it unchanged for `a:xfrm`'s own attribute rewrite; this
 /// is the identical reuse shape, one more call site rather than a third
 /// near-identical function under a new name).
-fn emit_para_props_align(tree: &RawTree, props: &ParaProps, align: Option<AlignKind>) -> Vec<u8> {
+fn emit_para_props_align(tree: &RawTree, props: &ParaProps, edit: &ParaPropsEdit) -> Vec<u8> {
     let elem_node = props.at.node;
-    let start_tag = build_para_align_start_tag(tree, elem_node, align);
+    let start_tag = build_para_align_start_tag(tree, elem_node, edit);
     let content = original_run_props_content(tree, elem_node);
     wrap_run_props(tree, elem_node, &start_tag, &content)
 }
@@ -5457,8 +5908,28 @@ fn emit_para_props_align(tree: &RawTree, props: &ParaProps, align: Option<AlignK
 /// exactly one attribute — this cluster's own single-attribute scope
 /// (module doc comment) means there is never anything else to author onto
 /// a freshly-synthesized `a:pPr`.
-fn synthesize_para_props_xml(align: AlignKind) -> Vec<u8> {
-    format!(r#"<a:pPr algn="{}"/>"#, align_kind_str(align)).into_bytes()
+fn synthesize_para_props_xml(edit: &ParaPropsEdit) -> Vec<u8> {
+    let mut out = b"<a:pPr".to_vec();
+    // Only what the edit actually asks for. A fresh element carries no
+    // history to preserve, so there is nothing here to pass through --
+    // and an attribute this edit does not name has no value to invent.
+    if let AlignEdit::Set(a) = edit.align {
+        push_attr(&mut out, b"algn", align_kind_str(a).as_bytes());
+    }
+    if let Some(level) = edit.level {
+        push_attr(&mut out, b"lvl", level.to_string().as_bytes());
+    }
+    if let Some(margin_l) = edit.margin_l {
+        push_attr(&mut out, b"marL", margin_l.to_string().as_bytes());
+    }
+    if let Some(indent) = edit.indent {
+        push_attr(&mut out, b"indent", indent.to_string().as_bytes());
+    }
+    if let Some(rtl) = edit.rtl {
+        push_attr(&mut out, b"rtl", if rtl { b"1" } else { b"0" });
+    }
+    out.extend_from_slice(b"/>");
+    out
 }
 
 /// `a:p`, alignment leaf (mirrors [`emit_paragraph`]'s own shape one level
@@ -5489,20 +5960,20 @@ fn synthesize_para_props_xml(align: AlignKind) -> Vec<u8> {
 /// which places `a:pPr` strictly FIRST when present. Pushing it first,
 /// unconditionally, and simply never sorting afterward is what actually
 /// keeps it first.
-fn emit_paragraph_align(tree: &RawTree, para: &Paragraph, align: Option<AlignKind>) -> Vec<u8> {
+fn emit_paragraph_align(tree: &RawTree, para: &Paragraph, edit: &ParaPropsEdit) -> Vec<u8> {
     let mut items = Vec::with_capacity(para.runs.len() + 1);
     match &para.props {
         Some(props) => {
             items.push(RawTypedChild {
                 ordinal: Some(props.at.ordinal),
-                bytes: emit_para_props_align(tree, props, align),
+                bytes: emit_para_props_align(tree, props, edit),
             });
         }
         None => {
-            if let Some(align) = align {
+            if edit.needs_an_element() {
                 items.push(RawTypedChild {
                     ordinal: None,
-                    bytes: synthesize_para_props_xml(align),
+                    bytes: synthesize_para_props_xml(edit),
                 });
             }
         }
@@ -5526,7 +5997,7 @@ fn emit_txbody_paragraph_align(
     tree: &RawTree,
     body: &TextBody,
     paragraph_index: u32,
-    align: Option<AlignKind>,
+    edit: &ParaPropsEdit,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
     if let Some(bp) = &body.body_pr {
@@ -5536,7 +6007,7 @@ fn emit_txbody_paragraph_align(
     for (idx, para) in body.paragraphs.iter().enumerate() {
         if !found && idx as u32 == paragraph_index {
             found = true;
-            let bytes = emit_paragraph_align(tree, para, align);
+            let bytes = emit_paragraph_align(tree, para, edit);
             items.push(RawTypedChild {
                 ordinal: Some(para.at.ordinal),
                 bytes,

@@ -684,6 +684,30 @@ pub enum EditOpKind {
     /// [`crate::tree::RunProps::set_size_centipt`]. Contract: an attribute
     /// add/change on the target run's own `a:rPr@sz`.
     RunSizeSet,
+    /// [`crate::tree::RunProps::set_strike`]. Contract: an attribute
+    /// add/change on the target run's own `a:rPr@strike`.
+    RunStrikeSet,
+    /// [`crate::tree::RunProps::set_caps`]. Contract: an attribute
+    /// add/change on the target run's own `a:rPr@cap`.
+    RunCapsSet,
+    /// [`crate::tree::RunProps::set_tracking_centipt`]. Contract: an
+    /// attribute add/change on the target run's own `a:rPr@spc`.
+    RunTrackingSet,
+    /// [`crate::tree::RunProps::set_baseline_pct1000`]. Contract: an
+    /// attribute add/change on the target run's own `a:rPr@baseline`.
+    RunBaselineSet,
+    /// [`crate::tree::RunProps::set_highlight_rgb`]. Contract: the fresh
+    /// `a:highlight` under the target run's own `a:rPr`, its `a:srgbClr`
+    /// child, and -- when one was already there -- the old colour
+    /// choice's removal. The same shape as
+    /// [`EditOpKind::RunColorSet`] one slot over, because it is the same
+    /// `<wrapper><a:srgbClr val=.../></wrapper>` write at a different
+    /// element.
+    RunHighlightSet,
+    /// [`crate::tree::RunProps::set_latin_typeface`]. Contract: an
+    /// `a:latin` insertion under the target run's own `a:rPr`, or an
+    /// attribute change on an existing `a:latin@typeface`.
+    RunFontSet,
     /// [`crate::edit::set_run_text_and_reserialize`]. Contract: exactly one
     /// text-node content change under the target run's own `a:t`; OR, if
     /// the run had no `a:t` at all before, a fresh `a:t` insertion directly
@@ -816,6 +840,49 @@ pub enum EditOpKind {
     /// `AttributeAdded{algn}` row is covered by the same `@algn` clause,
     /// with nothing else riding along).
     ParagraphAlignSet,
+    /// [`crate::edit::set_paragraph_props_and_reserialize_recording`] with
+    /// `level` set. Contract: an attribute add/change on the target
+    /// paragraph's own `a:pPr@lvl`; OR, if the paragraph had no `a:pPr`
+    /// at all, a fresh one directly under `a:p`.
+    ///
+    /// The fresh-element clause is exact for the same reason
+    /// [`EditOpKind::ParagraphAlignSet`]'s is: each of these ops sets
+    /// exactly one field of `ParaPropsEdit`, so the element
+    /// `synthesize_para_props_xml` authors carries exactly that one
+    /// attribute and nothing rides along with it.
+    ParagraphLevelSet,
+    /// [`crate::edit::set_paragraph_props_and_reserialize_recording`] with
+    /// `margin_l` and/or `indent` set. Contract: an attribute add/change
+    /// on `a:pPr@marL` or `a:pPr@indent`; OR a fresh `a:pPr`.
+    ///
+    /// **Two attributes, one variant**, unlike the field-per-variant rule
+    /// the run/transform ops follow. They are one op here because they are
+    /// one concept -- a paragraph's indentation is the pair, and setting
+    /// a hanging indent means writing both -- so splitting them would
+    /// describe a granularity this op does not actually offer.
+    ParagraphIndentSet,
+    /// [`crate::edit::set_paragraph_props_and_reserialize_recording`] with
+    /// `rtl` set. Contract: an attribute add/change on `a:pPr@rtl`; OR a
+    /// fresh `a:pPr`.
+    ParagraphDirectionSet,
+    /// [`crate::edit::set_body_props_and_reserialize_recording`].
+    /// Contract: an attribute add/change on the target shape's own
+    /// `p:txBody/a:bodyPr`, limited to the six scalar attributes
+    /// [`crate::edit::BodyPropsEdit`] can write.
+    ///
+    /// **One variant for three ops**, unlike the field-per-variant rule
+    /// the run/transform ops follow. The anchor, wrap and inset ops all
+    /// rewrite one element's start tag through one orchestrator, and the
+    /// attribute list below is already exhaustive -- splitting it three
+    /// ways would restate the same closed set three times without
+    /// narrowing anything, since no delta row can name an attribute
+    /// `BodyPropsEdit` cannot write.
+    ///
+    /// No fresh-element clause: a shape whose `p:txBody` has no
+    /// `a:bodyPr` is REFUSED
+    /// ([`crate::edit::EditError::ShapeHasNoBodyProps`]) rather than given
+    /// one, so this op can never insert an element.
+    BodyPropsSet,
     /// [`crate::edit::set_paragraph_bullet_and_reserialize`] -- the
     /// paragraph-level, CHILD-ELEMENT-choice-group counterpart of
     /// [`EditOpKind::ParagraphAlignSet`]'s own attribute-choice contract, one
@@ -2910,6 +2977,9 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     let shdw_alpha = format!("{shdw_srgb}/a:alpha#0");
     // Paragraph-level: anchored at EditTarget::Paragraph's own a:p path.
     let p_pr = format!("{target_path}/a:pPr#0");
+    let hl = format!("{r_pr}/a:highlight#0");
+    let hl_srgb = format!("{hl}/a:srgbClr#0");
+    let latin = format!("{r_pr}/a:latin#0");
     // a:pPr's own bullet-choice-group slot (EG_TextBullet) --
     // EditOpKind::ParagraphBulletSet's own three reachable tags.
     let bu_char = format!("{p_pr}/a:buChar#0");
@@ -2919,6 +2989,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // fixed segment further in (EditOpKind::ParagraphDeleted's own doc
     // comment explains why `#0` is always correct here).
     let tx_body = format!("{target_path}/p:txBody#0");
+    let body_pr = format!("{tx_body}/a:bodyPr#0");
 
     let attr_touch = |name: &str| {
         matches!(
@@ -2976,6 +3047,19 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::RunItalicSet => delta.path == r_pr && attr_touch("i"),
         EditOpKind::RunUnderlineSet => delta.path == r_pr && attr_touch("u"),
         EditOpKind::RunSizeSet => delta.path == r_pr && attr_touch("sz"),
+        EditOpKind::RunStrikeSet => delta.path == r_pr && attr_touch("strike"),
+        EditOpKind::RunCapsSet => delta.path == r_pr && attr_touch("cap"),
+        EditOpKind::RunTrackingSet => delta.path == r_pr && attr_touch("spc"),
+        EditOpKind::RunBaselineSet => delta.path == r_pr && attr_touch("baseline"),
+        EditOpKind::RunHighlightSet => {
+            (delta.path == r_pr && (inserted_tag("a:highlight") || removed_tag("a:highlight")))
+                || (delta.path == hl && (inserted_tag("a:srgbClr") || removed_color_choice()))
+                || (delta.path == hl_srgb && attr_touch("val"))
+        }
+        EditOpKind::RunFontSet => {
+            (delta.path == r_pr && inserted_tag("a:latin"))
+                || (delta.path == latin && attr_touch("typeface"))
+        }
         EditOpKind::RunTextSet => {
             (delta.path == target_path && inserted_tag("a:t"))
                 || (delta.path == t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
@@ -3025,6 +3109,27 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::ParagraphAlignSet => {
             (delta.path == target_path && inserted_tag("a:pPr"))
                 || (delta.path == p_pr && attr_touch("algn"))
+        }
+        EditOpKind::ParagraphLevelSet => {
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr && attr_touch("lvl"))
+        }
+        EditOpKind::ParagraphIndentSet => {
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr && (attr_touch("marL") || attr_touch("indent")))
+        }
+        EditOpKind::ParagraphDirectionSet => {
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr && attr_touch("rtl"))
+        }
+        EditOpKind::BodyPropsSet => {
+            delta.path == body_pr
+                && (attr_touch("anchor")
+                    || attr_touch("wrap")
+                    || attr_touch("lIns")
+                    || attr_touch("tIns")
+                    || attr_touch("rIns")
+                    || attr_touch("bIns"))
         }
         EditOpKind::ParagraphBulletSet => {
             (delta.path == target_path && inserted_tag("a:pPr"))

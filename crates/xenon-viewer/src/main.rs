@@ -2893,53 +2893,87 @@ mod tests {
     /// engine's `SUPPORTED_OPS` cannot drift apart without a red test.
     #[test]
     fn the_edit_panel_composes_exactly_the_engines_current_op_set() {
-        for op in [
-            "set_run_text",
-            "set_shape_transform",
-            "reset_all",
-            "add_shape",
-            "delete_shape",
-            "set_run_style",
-            "set_paragraph_align",
-            "set_shape_fill",
-            "reorder_shape_z",
-            "duplicate_shape",
-            "set_shape_line",
-            "insert_paragraph",
-            "delete_paragraph",
-            "insert_run",
-            "delete_run",
-            "set_run_hyperlink",
-            "set_paragraph_bullet",
-            "set_shape_shadow",
-            "group_shapes",
-            "ungroup_shapes",
-            "set_slide_background",
-            "add_title",
-            "add_slide",
-        ] {
-            assert!(UI_HTML.contains(op), "the panel must offer {op}");
+        // **The list is the engine's, read at runtime, not a copy kept
+        // here.** This test previously held its own transcription of every
+        // op name. That made it a second place to update, and it fired --
+        // correctly but uselessly -- every time the op set grew, with the
+        // fix each time being to paste the new names in. Asking the engine
+        // turns the same guard into one that cannot go stale: if a future
+        // op is added and the page does not offer it, this fails on its
+        // own, which is exactly the DM-REQ-17 obligation it exists to
+        // enforce ("must extend the ChangeSet mapping and the SPEC-09
+        // supervision view together").
+        let ops = engine_supported_ops();
+        assert!(
+            ops.len() >= 35,
+            "the engine should report its whole op set; got {ops:?}"
+        );
+        for op in &ops {
+            assert!(
+                UI_HTML.contains(op.as_str()),
+                "the engine offers {op} but the page does not compose it"
+            );
         }
-        // No write primitive exists for any of these, so no op does either;
-        // the page composing one would be building a transaction the engine
-        // must refuse.
+
+        // No write primitive exists for any of these, so no op does
+        // either; the page composing one would be building a transaction
+        // the engine must refuse. Each is checked against the engine's own
+        // list first, so this half cannot quietly become a tautology the
+        // way it did when `set_run_font` graduated into a real op.
         for absent in [
             "delete_slide",
             "reorder_slide",
             "duplicate_slide",
             "set_shape_gradient",
-            "set_run_font",
         ] {
+            assert!(
+                !ops.iter().any(|op| op == absent),
+                "{absent} is a real op now; move it out of this list and into the page"
+            );
             assert!(
                 !UI_HTML.contains(absent),
                 "{absent} is not in the engine's op set; the page must not compose it"
             );
         }
-        // And the scope line has to say how many it means, because "editing"
-        // with no qualifier reads as "any editing".
+
+        // And the scope line has to say how many it means, because
+        // "editing" with no qualifier reads as "any editing". Checked
+        // against the real count rather than a remembered word.
+        let spelled = match ops.len() {
+            23 => "twenty-three",
+            35 => "thirty-five",
+            n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
+        };
         assert!(
-            UI_HTML.contains("twenty-three ops"),
-            "the page must say how many ops it actually has"
+            UI_HTML.contains(&format!("{spelled} ops")),
+            "the scope line must say the page has {spelled} ops"
         );
+    }
+
+    /// Every op name the engine admits, asked of the engine itself.
+    ///
+    /// There is no public accessor for the op set, but a refused
+    /// transaction names it: `E_INVALID_ARG`'s record carries
+    /// `"supported_ops":[...]`. Provoking one is a smaller price than
+    /// keeping a second copy of the list in this file.
+    fn engine_supported_ops() -> Vec<String> {
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let err = engine
+            .apply_transaction(r#"{"ops":[{"xenon_no_such_op":{}}]}"#)
+            .expect_err("an unknown op must be refused");
+        let record = err.record().to_string();
+
+        let key = r#""supported_ops":["#;
+        let from = record.find(key).expect("the refusal names the op set") + key.len();
+        let len = record[from..].find(']').expect("a closed array");
+        record[from..from + len]
+            .split(',')
+            .map(|name| name.trim().trim_matches('"').to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 }

@@ -679,6 +679,7 @@ fn set_run_style_declares_one_touch_per_applied_field() {
             italic: Some(false),
             underline: Some(true),
             size_centipt: Some(2400),
+            ..RunStyleEdit::default()
         },
     )
     .expect("a five-field style edit");

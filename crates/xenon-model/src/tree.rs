@@ -997,6 +997,64 @@ impl RunProps {
         self.italic = Some(italic);
     }
 
+    /// Sets this run's `a:rPr/a:highlight` to a solid sRGB colour.
+    ///
+    /// Same "reuse the prior [`ChildRef`] when there was one" posture as
+    /// [`RunProps::set_solid_fill_rgb`] one field over -- only the
+    /// addressed value changes, so a replaced child keeps its position
+    /// among its siblings.
+    pub fn set_highlight_rgb(&mut self, r: u8, g: u8, b: u8) {
+        let hex = format!("{r:02X}{g:02X}{b:02X}");
+        let at = self.highlight.as_ref().map_or(self.at, |c| c.at);
+        self.highlight = Some(ColorSpec {
+            value: ColorValue::Srgb(hex),
+            at,
+        });
+    }
+
+    /// Sets this run's `a:rPr/a:latin@typeface`, verbatim. Same "reuse the
+    /// prior [`ChildRef`] when there was one" posture as
+    /// [`RunProps::set_solid_fill_rgb`]: only the addressed value changes,
+    /// so a replaced child keeps its position among its siblings.
+    pub fn set_latin_typeface(&mut self, typeface: String) {
+        let (at, unknown_attrs) = match self.latin.take() {
+            Some(face) => (face.at, face.unknown_attrs),
+            None => (self.at, Vec::new()),
+        };
+        self.latin = Some(FontFace {
+            typeface,
+            unknown_attrs,
+            at,
+        });
+    }
+
+    /// Sets this run's `a:rPr@strike`. Same "no position bookkeeping"
+    /// shape as [`RunProps::set_bold`] -- an attribute, not a child, so
+    /// there is no [`ChildRef`] to carry forward.
+    pub fn set_strike(&mut self, strike: StrikeKind) {
+        self.strike = Some(strike);
+    }
+
+    /// Sets this run's `a:rPr@cap`. See [`RunProps::set_strike`].
+    pub fn set_caps(&mut self, caps: CapsKind) {
+        self.caps = Some(caps);
+    }
+
+    /// Sets this run's `a:rPr@spc` (letter spacing/tracking) in
+    /// centipoints. Negative tightens; ECMA bounds neither direction, so
+    /// unlike [`RunProps::set_size_centipt`] this is infallible.
+    pub fn set_tracking_centipt(&mut self, spc: i32) {
+        self.tracking_centipt = Some(spc);
+    }
+
+    /// Sets this run's `a:rPr@baseline` in Pct1000 (positive =
+    /// superscript, negative = subscript, `0` = on the baseline).
+    /// Infallible for the same reason as
+    /// [`RunProps::set_tracking_centipt`].
+    pub fn set_baseline_pct1000(&mut self, baseline: i32) {
+        self.baseline_pct1000 = Some(baseline);
+    }
+
     /// Sets this run's `a:rPr@u` to the given full [`UnderlineKind`]. The
     /// fuller primitive underlying [`RunProps::set_underline`]'s simple
     /// on/off convenience form — same "no position bookkeeping" shape as
