@@ -993,6 +993,24 @@ pub struct ShadowPaint {
     pub algn_bottom: bool,
 }
 
+/// One shape's resolved `a:glow` effect (`xenon_core::theme::
+/// resolve_slide_glows`) -- the coloured halo PowerPoint paints OUTSIDE a
+/// shape's own silhouette. Same "backend-agnostic local type, converted
+/// field-by-field at the caller boundary" posture [`ShadowPaint`]'s own
+/// doc comment establishes.
+///
+/// Two fields, because `a:glow` has exactly two: how far the halo reaches
+/// and what colour it is. How it FADES across that reach is this crate's
+/// model, measured in [`crate::render::paint_glow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlowPaint {
+    /// The resolved glow colour -- alpha carries the authored `a:alpha`,
+    /// the peak coverage just outside the shape's own edge.
+    pub color: Rgba8,
+    /// `a:glow@rad`, EMU.
+    pub rad_emu: i64,
+}
+
 /// One shape's resolved `a:softEdge` effect (whether authored directly in
 /// `p:spPr/a:effectLst` or reached through `p:style/a:effectRef` into the
 /// theme's `a:effectStyleLst` — resolved by `xenon_core::theme::

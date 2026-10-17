@@ -27,7 +27,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle, TextImageFill,
+    GlowPaint, LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    TextImageFill,
     TextWarpBand,
 };
 use xenon_raster::render::{
@@ -91,12 +92,13 @@ use crate::theme::{
     resolve_slide_background_shade_to_title, resolve_slide_fill_overlay_gradients,
     resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
-    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_glows, resolve_slide_shadows, resolve_slide_soft_edges,
+    resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
     show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef, FillRef,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
     ResolvedBgGradient, ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient,
-    ResolvedSoftEdge,
+    ResolvedGlow, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -858,6 +860,19 @@ pub struct SlideSceneWithFills {
     /// disclosed v1 scope (softEdge only, no placeholder-chain
     /// inheritance, Picture/GraphicFrame excluded).
     pub soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
+    /// `(shape id, resolved glow)` for every shape that resolves one
+    /// ([`crate::theme::resolve_slide_glows`]: a direct
+    /// `p:spPr/a:effectLst/a:glow`) -- [`Self::shadows`]' own
+    /// effect-category sibling, with a colour tier like the shadow's and
+    /// a single radius like the soft edge's. Shapes without one are
+    /// simply absent, never a fabricated default.
+    ///
+    /// See that resolver's own doc comment for the disclosed scope:
+    /// direct properties only (no `p:style/a:effectRef` tier, because no
+    /// deck in this corpus reaches a glow that way), and shape glow only
+    /// -- a run's own `a:rPr/a:effectLst/a:glow` is a text property and is
+    /// not resolved here.
+    pub glows: Vec<(ObjectId, ResolvedGlow)>,
     /// Every real, parseable `a:tbl` table on this slide
     /// ([`crate::shape_kind::slide_tables`], `(graphic-frame id,
     /// RawTable)` pairs) — [`resolve_slide_render_inputs`] is what
@@ -1143,6 +1158,13 @@ pub fn resolve_slide_scene_with_theme(
     // identical graceful theme_raw degrade, no clr_map/scheme needed at
     // all (a:softEdge has no color tier to resolve).
     let mut soft_edges = resolve_slide_soft_edges(&lifted.tree, theme_raw);
+
+    // The third effect category, resolved at the same point and the same
+    // way: direct `p:spPr/a:effectLst/a:glow` only, so no `theme_raw` is
+    // consulted at all -- see `resolve_slide_glows`' own doc comment for
+    // why the style-matrix tier is a stated boundary rather than an
+    // omission.
+    let glows = resolve_slide_glows(&lifted.tree, &clr_map, &scheme);
 
     // Same "direct properties only, no style-matrix indirection" posture
     // as `styles`/`shadows` above -- `a:headEnd`/`a:tailEnd` have no
@@ -1817,6 +1839,7 @@ pub fn resolve_slide_scene_with_theme(
         background_path_gradient,
         shadows,
         soft_edges,
+        glows,
         tables,
         table_cell_fills,
         table_grid_borders,
@@ -2399,6 +2422,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.glows,
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
@@ -2466,6 +2490,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
+        &inputs.glows,
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
@@ -2566,6 +2591,13 @@ struct SlideRenderInputs {
     /// at paint time), unlike `shadows`' own [`resolved_color_to_rgba8`]
     /// step: `a:softEdge` has no color of its own to convert.
     soft_edges: Vec<(ObjectId, SoftEdgePaint)>,
+    /// [`SlideSceneWithFills::glows`], converted to the raster backend's
+    /// own [`GlowPaint`] -- the colour through the same
+    /// [`resolved_color_to_rgba8`] every other colour field uses, the
+    /// radius copied verbatim (still EMU, so the caller's own `scale_fx`
+    /// applies at paint time). Exactly `shadows`' own conversion minus
+    /// the offset/scale/shear fields `a:glow` does not have.
+    glows: Vec<(ObjectId, GlowPaint)>,
     /// [`SlideSceneWithFills::line_ends`], carried straight through
     /// unchanged — connector arrowhead decorations, one more per-shape
     /// paint parameter alongside `fills`/`strokes`/`widths`/`styles`.
@@ -2755,6 +2787,7 @@ fn resolve_slide_render_inputs(
         background_path_gradient,
         shadows,
         soft_edges,
+        glows,
         tables,
         table_cell_fills,
         table_grid_borders,
@@ -2842,6 +2875,18 @@ fn resolve_slide_render_inputs(
     let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
         .into_iter()
         .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
+        .collect();
+    let glows: Vec<(ObjectId, GlowPaint)> = glows
+        .into_iter()
+        .map(|(id, g)| {
+            (
+                id,
+                GlowPaint {
+                    color: resolved_color_to_rgba8(g.color),
+                    rad_emu: g.rad_emu,
+                },
+            )
+        })
         .collect();
     let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
@@ -3022,6 +3067,7 @@ fn resolve_slide_render_inputs(
         background_path_gradient,
         shadows,
         soft_edges,
+        glows,
         line_ends,
     })
 }

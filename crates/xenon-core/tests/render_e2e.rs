@@ -6307,6 +6307,11 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            // This e2e harness resolves no glows of its own; an empty
+            // list is the "nothing authored" identity, so these renders
+            // are byte-identical to what they produced before a:glow
+            // existed.
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -6992,6 +6997,11 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            // This e2e harness resolves no glows of its own; an empty
+            // list is the "nothing authored" identity, so these renders
+            // are byte-identical to what they produced before a:glow
+            // existed.
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -7976,6 +7986,11 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            // This e2e harness resolves no glows of its own; an empty
+            // list is the "nothing authored" identity, so these renders
+            // are byte-identical to what they produced before a:glow
+            // existed.
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
