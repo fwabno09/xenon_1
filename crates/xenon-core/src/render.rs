@@ -3898,6 +3898,21 @@ fn table_cell_anchor_delta_emu(anchor: AnchorKind, content_h_emu: i64, cell_h_em
 /// `content_width_emu <= 0` (a degenerate column, or margins wider than
 /// the column) disables wrapping — every paragraph becomes one line —
 /// rather than producing one line per character.
+/// One table cell run's own text **as it is actually set** -- its
+/// authored `a:t` with `a:rPr@cap` applied.
+///
+/// One function for both the measurement and the painter, for exactly
+/// the reason [`table_run_face`] below is: upper-casing a string changes
+/// its width, so measuring the authored text and painting the capped one
+/// would wrap the cell in the wrong place. See
+/// [`crate::table::RawTableRun::caps`] for the fixture.
+fn table_run_text(run: &crate::table::RawTableRun) -> std::borrow::Cow<'_, str> {
+    match run.caps {
+        Some(caps) => crate::text::apply_caps(&run.text, caps),
+        None => std::borrow::Cow::Borrowed(&run.text),
+    }
+}
+
 /// The bundled face one table cell run is shaped and painted in: the
 /// family its own `a:rPr/a:latin` names, else **the theme's own minor
 /// latin**, else Carlito.
@@ -4091,7 +4106,7 @@ fn layout_table_cell(
         let mut faces = Vec::with_capacity(para.runs.len());
         for (run_idx, run) in para.runs.iter().enumerate() {
             let start = para_text.len();
-            para_text.push_str(&run.text);
+            para_text.push_str(&table_run_text(run));
             bounds.push(start..para_text.len());
             let a = appearance_for(para_idx, run_idx);
             // **The face the painter will use, so the two agree.** A
@@ -4587,7 +4602,12 @@ fn table_cell_paint_additions(
                         else {
                             continue;
                         };
-                        let Some(text) = run.text.get(byte_range.clone()) else {
+                        // Sliced out of the run's text **as it is set**,
+                        // not as it was authored: `layout_table_cell`
+                        // measured and split the capped string, so these
+                        // byte ranges index that one.
+                        let run_text = table_run_text(run);
+                        let Some(text) = run_text.get(byte_range.clone()) else {
                             continue;
                         };
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
@@ -20568,6 +20588,10 @@ mod build_glyph_runs_wrapping_tests {
         crate::table::RawTableCell {
             paragraphs: vec![crate::table::RawTableParagraph {
                 runs: vec![crate::table::RawTableRun {
+                    // These fixtures predate `a:rPr@cap` on a cell run;
+                    // none of them exercises it, so None -- the text as
+                    // authored.
+                    caps: None,
                     text: text.to_string(),
                     sz_centipt,
                     typeface: None,

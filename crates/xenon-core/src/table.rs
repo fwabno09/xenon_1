@@ -423,6 +423,21 @@ pub struct RawTableRun {
     /// applied to a raw byte span instead of a `RawTree` node since this
     /// run was never lifted through the typed model at all).
     pub text: String,
+    /// This run's own directly-authored `a:rPr@cap`, or `None` when it
+    /// authors none.
+    ///
+    /// **Cell text ignored `@cap` entirely.** Ordinary shape text has
+    /// applied it since long before this; a table cell is the same run
+    /// property with the same meaning, and it reaches the MEASUREMENT as
+    /// well as the painter, because upper-casing a string changes how
+    /// wide it is and therefore where its cell wraps.
+    ///
+    /// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_
+    /// .pptx` slide15 is the fixture: its table's header row authors
+    /// `<a:rPr lang="en-US" sz="1200" b="1" cap="all">` over the words
+    /// "Strategy", "How" and "Result", which PowerPoint's own export
+    /// sets as "STRATEGY", "HOW" and "RESULT".
+    pub caps: Option<xenon_model::tree::CapsKind>,
     /// This run's own directly-authored `a:rPr@sz` (hundredths of a
     /// point), or `None` when absent/unparseable — callers default to
     /// [`crate::text::DEFAULT_SZ_CENTIPT`], the same ECMA default every
@@ -1074,6 +1089,9 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
         let italic = rpr_start
             .and_then(|start| extract_own_attr(r_text, start, "i"))
             .and_then(|s| parse_xsd_bool(&s));
+        let caps = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "cap"))
+            .and_then(|v| crate::text::caps_kind_from_attr(&v));
         let color = rpr_start.and_then(|start| rpr_direct_solid_fill(r_text, start));
         let highlight = rpr_start.and_then(|start| rpr_direct_highlight(r_text, start));
         let text = find_tag_start(r_text, "t")
@@ -1081,6 +1099,7 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             .unwrap_or_default();
         runs.push(RawTableRun {
             text,
+            caps,
             sz_centipt,
             typeface,
             color,
@@ -1285,6 +1304,45 @@ fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    /// `a:rPr@cap` reaches [`RawTableRun::caps`], scoped to its own
+    /// `a:rPr` the same way `@sz`/`@b`/`a:latin` already are, so one
+    /// run's caps cannot leak into its neighbour.
+    ///
+    /// The header row of `Test_Examples/pptx/poi_aascu.org_hbcu_
+    /// leadershipsummit_cooper_.pptx` slide15's table authors exactly
+    /// `<a:rPr lang="en-US" sz="1200" b="1" cap="all">`.
+    #[test]
+    fn parse_runs_reads_each_runs_own_cap() {
+        let p = concat!(
+            "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1200\" b=\"1\" cap=\"all\"/>",
+            "<a:t>Strategy</a:t></a:r>",
+            "<a:r><a:rPr lang=\"en-US\"/><a:t>plain</a:t></a:r>",
+            "<a:r><a:rPr lang=\"en-US\" cap=\"none\"/><a:t>off</a:t></a:r>",
+            "<a:r><a:rPr lang=\"en-US\" cap=\"small\"/><a:t>small</a:t></a:r></a:p>",
+        );
+        let runs = parse_runs(p);
+        assert_eq!(runs.len(), 4, "{runs:?}");
+        assert_eq!(
+            runs[0].caps,
+            Some(xenon_model::tree::CapsKind::All),
+            "the header run's own cap=\"all\": {runs:?}"
+        );
+        assert_eq!(runs[1].caps, None, "a run authoring none resolves None: {runs:?}");
+        assert_eq!(
+            runs[2].caps,
+            Some(xenon_model::tree::CapsKind::None),
+            "an explicit cap=\"none\" is read, not dropped: {runs:?}"
+        );
+        assert_eq!(
+            runs[3].caps,
+            Some(xenon_model::tree::CapsKind::Small),
+            "cap=\"small\" is read even though it paints unchanged: {runs:?}"
+        );
+        // The text itself is kept exactly as authored -- the capping
+        // happens where the line is measured and painted, not here.
+        assert_eq!(runs[0].text, "Strategy", "{runs:?}");
+    }
 
     /// `a:rPr/a:latin@typeface` reaches [`RawTableRun::typeface`], scoped
     /// to its own `a:rPr` so a later run's face cannot leak into an

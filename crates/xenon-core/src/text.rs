@@ -3152,7 +3152,7 @@ fn default_text_style_def_rpr_attr(
 /// resolves `None` ("this tier says nothing"), never a fabricated
 /// `CapsKind::None` — the same absent-vs-unparseable discipline
 /// `xenon_model::lift`'s own `caps_kind` applies on the model side.
-fn caps_kind_from_attr(value: &str) -> Option<CapsKind> {
+pub(crate) fn caps_kind_from_attr(value: &str) -> Option<CapsKind> {
     match value {
         "none" => Some(CapsKind::None),
         "small" => Some(CapsKind::Small),
@@ -3233,7 +3233,7 @@ fn placeholder_lst_style_caps(
 /// them instead would paint them at full height, a visibly wrong answer
 /// dressed as support. It is one single occurrence in the entire corpus,
 /// and stays honestly unimplemented.
-fn apply_caps(text: &str, caps: CapsKind) -> std::borrow::Cow<'_, str> {
+pub(crate) fn apply_caps(text: &str, caps: CapsKind) -> std::borrow::Cow<'_, str> {
     match caps {
         CapsKind::All => std::borrow::Cow::Owned(text.to_uppercase()),
         CapsKind::None | CapsKind::Small => std::borrow::Cow::Borrowed(text),
