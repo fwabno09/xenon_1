@@ -12288,6 +12288,48 @@ fn build_glyph_runs(
         // one nor cross one (see that function's own doc comment for the
         // slide that measures the crossing).
         let mut prev_default_line_height_emu: Option<i64> = None;
+        // **This shape's own tallest run on each of its emitted lines.**
+        // A line box is as tall as the tallest thing set on it, so the
+        // DEFAULT pitch below is taken from this rather than from the
+        // entry that happens to start the line -- see the
+        // `own_default_line_height_emu` site for the fixture that
+        // measured the difference.
+        //
+        // Built by a linear find rather than a map: a shape's emitted
+        // lines are few and arrive in line order, so this is the same
+        // small-N-clarity posture `resolved_paragraph_align` already
+        // takes, and it does not assume same-line entries are adjacent.
+        //
+        // **Only an entry that actually SETS something counts.** An empty
+        // run (`<a:t/>`) and a hard `a:br` both carry a resolved size and
+        // shape to no glyphs, and PowerPoint does not let either raise
+        // the box. `Test_Examples/pptx/poi_customGeo.pptx` slide6 is the
+        // fixture: its title paragraph is an empty run, a break,
+        // `sz="3600"` "ELA Standards Framework", a second empty run at
+        // the inherited placeholder size, then another break -- so
+        // counting the glyph-less run made that line 39.6pt tall and
+        // dropped the title about 6px below the export (blur 2.751 ->
+        // 3.038 on that slide alone). A line with no glyph-bearing entry
+        // at all falls back to its line-starting entry's size, which is
+        // the historical value bit-for-bit (REL-REQ-5).
+        //
+        // A run of pure whitespace does shape to glyphs and so does
+        // count. Nothing in this corpus separates that reading from
+        // excluding it, so the simpler one stands rather than an
+        // unmeasured carve-out.
+        let mut tallest_sz_by_line: Vec<(u32, i32)> = Vec::new();
+        for (_, g) in &out[k..end] {
+            if g.glyphs.is_empty() {
+                continue;
+            }
+            match tallest_sz_by_line
+                .iter_mut()
+                .find(|(line, _)| *line == g.line_index)
+            {
+                Some((_, sz)) => *sz = (*sz).max(g.sz_centipt),
+                None => tallest_sz_by_line.push((g.line_index, g.sz_centipt)),
+            }
+        }
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
@@ -12309,8 +12351,41 @@ fn build_glyph_runs(
                 // `@lnSpcReduction` exactly as before. Computed whether
                 // or not this line ends up using it, because it is also
                 // what the line BELOW spans against.
+                //
+                // **"Its own size" is the tallest run ON the line, not
+                // the run that starts it.** A line box is as tall as the
+                // tallest thing set on it; charging it to the first run
+                // made a line that begins in small text and continues in
+                // large text as short as the small text alone.
+                //
+                // Measured on `Test_Examples/pptx/oxpt_PB001-Input2.pptx`
+                // slide1's left body, against its PowerPoint COM export
+                // (1040x720). That shape has three bulleted paragraphs
+                // that each open in 12pt black and continue in an 18pt
+                // blue run which the chain, not the run, sizes. Every one
+                // of its fifteen ink bands was placed correctly until the
+                // first such line; from there our whole block walked
+                // upward, -7px at the first mixed line and -29px by the
+                // last, because each mixed paragraph lost about 10px of
+                // height. Taking the tallest run restores ~9.6px of that
+                // 10px per paragraph: the step INTO a mixed line gains
+                // 7.49px (the export wants 7) and the step off it gains
+                // 2.11px (the export wants 3).
+                //
+                // **This is NOT the first-baseline claim, which was
+                // measured and rejected.** The shape's own first baseline
+                // still comes from `own_sz_emu` above -- the
+                // line-starting entry's size, untouched -- because
+                // sizing it by the tallest run cost +0.12 over this
+                // corpus. What changes here is the DEFAULT PITCH between
+                // lines, which is a different quantity resolved at a
+                // different site.
+                let line_sz_centipt = tallest_sz_by_line
+                    .iter()
+                    .find(|(line, _)| *line == g.line_index)
+                    .map_or(g.sz_centipt, |(_, sz)| *sz);
                 let own_default_line_height_emu = reduce_by_ln_spc_reduction(
-                    scaled_default_line_pitch_emu(g.sz_centipt, insets.line_spacing_pct1000),
+                    scaled_default_line_pitch_emu(line_sz_centipt, insets.line_spacing_pct1000),
                     current_ln_spc_reduction,
                 );
                 let pitch_emu = if prev_line_index.is_none() {
@@ -18572,6 +18647,128 @@ mod build_glyph_runs_wrapping_tests {
              paragraph 1 itself, it advances by exactly its own default \
              pitch (1.2em of its own size), not the prior paragraph's \
              wider authored advance: {glyph_runs:?}"
+        );
+    }
+
+    /// **A line's own default height is its TALLEST run's, not the run
+    /// that starts it.** A line box is as tall as the tallest thing set
+    /// on it; charging it to the first run made a line that opens in
+    /// small text and continues in large text as short as the small text
+    /// alone, and every line below it rose by the difference.
+    ///
+    /// `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1's left body is
+    /// the fixture: three bulleted paragraphs each open in 12pt black and
+    /// continue in an 18pt blue run. Against its PowerPoint COM export
+    /// that shape was correct to the pixel until the first such line and
+    /// then walked upward, -7px at that line and -29px by the last.
+    ///
+    /// Asserted against [`spanning_default_line_pitch_emu`] rather than
+    /// against a re-derived number: what this test pins is WHICH SIZE
+    /// reaches that function, not the apportioning it already documents
+    /// and tests. The strict inequality underneath is what fails loudly
+    /// if the tallest-run lookup silently reverts to the line-starting
+    /// entry.
+    #[test]
+    fn build_glyph_runs_sizes_a_mixed_line_by_its_tallest_run() {
+        let shape_id = ObjectId::from_key("mixed_line#1");
+        let small = 1200;
+        let big = 2400;
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "small", small),
+            run_with_text(shape_id, 1, 0, "small ", small),
+            run_with_text(shape_id, 1, 1, "BIG", big),
+            run_with_text(shape_id, 2, 0, "small", small),
+        ];
+        // Wide enough that nothing wraps -- every paragraph is one line,
+        // and the middle one carries both of its runs.
+        let scene = scene_with_shape_width(shape_id, 9_000_000);
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 4, "one entry per run: {glyph_runs:?}");
+        let line = |i: usize| i64::from(glyph_runs[i].1.line_index);
+        assert_eq!(
+            (line(0), line(1), line(2), line(3)),
+            (0, 1, 1, 2),
+            "the two runs of paragraph 1 must share one line: {glyph_runs:?}"
+        );
+
+        let small_height = default_line_pitch_emu(small);
+        let big_height = default_line_pitch_emu(big);
+        let into_mixed = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        let off_mixed = baseline_emu(&glyph_runs[3].1) - baseline_emu(&glyph_runs[1].1);
+        assert_eq!(
+            into_mixed,
+            spanning_default_line_pitch_emu(
+                Some(small_height),
+                big_height,
+                Some(CARLITO_REGULAR)
+            ),
+            "the step INTO the mixed line must span against that line's \
+             own 24pt height, not the 12pt run that starts it: \
+             {glyph_runs:?}"
+        );
+        assert_eq!(
+            off_mixed,
+            spanning_default_line_pitch_emu(
+                Some(big_height),
+                small_height,
+                Some(CARLITO_REGULAR)
+            ),
+            "and the step OFF it must span against that same 24pt height \
+             as the line above: {glyph_runs:?}"
+        );
+        assert!(
+            into_mixed > small_height,
+            "a mixed line must be taller than a plain 12pt one ({into_mixed} \
+             vs {small_height}) -- equality here means the tallest-run \
+             lookup reverted to the line-starting entry: {glyph_runs:?}"
+        );
+    }
+
+    /// **A glyph-less entry does not raise its line's box.** An empty run
+    /// (`<a:t/>`) and a hard `a:br` both carry a resolved size and shape
+    /// to nothing, and PowerPoint does not let either make the line
+    /// taller.
+    ///
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide6 measured it: its
+    /// title paragraph is an empty run, a break, `sz="3600"` "ELA
+    /// Standards Framework", a second empty run at the larger inherited
+    /// placeholder size, then another break. Counting that glyph-less run
+    /// dropped the title about 6px below the export (`blur_abs` 2.751 ->
+    /// 3.038 on that slide), which is how the carve-out was found rather
+    /// than assumed.
+    #[test]
+    fn build_glyph_runs_does_not_let_a_glyphless_run_raise_its_lines_box() {
+        let shape_id = ObjectId::from_key("empty_tall_run#1");
+        let small = 1200;
+        let big = 2400;
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "small", small),
+            run_with_text(shape_id, 1, 0, "small ", small),
+            // Same 24pt size as the test above, but no text at all.
+            run_with_text(shape_id, 1, 1, "", big),
+            run_with_text(shape_id, 2, 0, "small", small),
+        ];
+        let scene = scene_with_shape_width(shape_id, 9_000_000);
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
+        let entry = |line: u32| {
+            glyph_runs
+                .iter()
+                .find(|(_, g)| g.line_index == line && !g.glyphs.is_empty())
+                .map(|(_, g)| g)
+                .unwrap_or_else(|| panic!("a glyph-bearing entry on line {line}"))
+        };
+        let small_height = default_line_pitch_emu(small);
+        assert_eq!(
+            baseline_emu(entry(1)) - baseline_emu(entry(0)),
+            small_height,
+            "an empty 24pt run must leave its line exactly as tall as the \
+             12pt text actually set on it: {glyph_runs:?}"
+        );
+        assert_eq!(
+            baseline_emu(entry(2)) - baseline_emu(entry(1)),
+            small_height,
+            "and must not make the line below span against a height \
+             nothing was set at: {glyph_runs:?}"
         );
     }
 
