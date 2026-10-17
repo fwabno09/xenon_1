@@ -157,6 +157,36 @@ use xenon_core::engine::{Blob, Engine};
 /// VV-INV-2's "loads no external resource" posture wants.
 const UI_HTML: &str = include_str!("ui.html");
 
+/// A blank deck, compiled in, for "start a new presentation".
+///
+/// **Why an embedded template rather than building one in code.** A
+/// `.pptx` is an OPC package: a content-type map, package and part
+/// relationships, a presentation part, a slide master, a layout, a theme
+/// and a slide, all cross-referencing each other by name and `r:id`.
+/// `xenon-model` has no "mint an empty package" primitive -- every write
+/// primitive it ships edits a package that already exists -- so a viewer
+/// that synthesized one here would be writing a second, parallel package
+/// builder in the layer least equipped to own it.
+///
+/// **Where these bytes came from.** `corpus/00_smoke/one-title.pptx` with
+/// its single title shape removed, produced by this very engine
+/// (`delete_shape` then `serialize`) rather than by hand or by
+/// PowerPoint. So the template is a deck the engine itself wrote and can
+/// re-read, and it inherits the corpus fixture's properties: 16:9
+/// (`12192000 x 6858000` EMU), one empty slide, and -- the part that
+/// matters for editing -- a layout carrying a `p:ph type="title"`
+/// placeholder, so `add_title` works on a new deck instead of refusing it.
+/// `corpus/00_smoke/minimal.pptx` was the other candidate and was rejected
+/// for exactly that: its layout has no placeholders at all.
+const BLANK_DECK: &[u8] = include_bytes!("../assets/blank.pptx");
+
+/// What [`deck_state_json`] reports as the `path` of a deck that has never
+/// been saved anywhere. Deliberately not a filename: there is no file, and
+/// showing a plausible-looking one would invite a user to go looking for
+/// it. The page shows this verbatim and the save sheet starts from a blank
+/// destination when it is in force.
+const UNSAVED_PATH: &str = "(new presentation)";
+
 /// One open deck: the retained bytes, the engine over them, and where they
 /// came from. The engine is rebuilt (not mutated) whenever a different
 /// deck is opened, matching SPEC-09's "the viewer holds no document state
@@ -445,6 +475,30 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
             let body = deck_state_json();
             http::respond(stream, 200, "application/json", body.as_bytes())
         }
+        ("POST", "/api/close") => {
+            match close_session() {
+                Ok(()) => {
+                    let body = deck_state_json();
+                    http::respond(stream, 200, "application/json", body.as_bytes())
+                }
+                Err(message) => {
+                    let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
+                    http::respond(stream, 500, "application/json", body.as_bytes())
+                }
+            }
+        }
+        ("POST", "/api/new") => {
+            match open_blank_deck() {
+                Ok(_) => {
+                    let body = deck_state_json();
+                    http::respond(stream, 200, "application/json", body.as_bytes())
+                }
+                Err(message) => {
+                    let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
+                    http::respond(stream, 500, "application/json", body.as_bytes())
+                }
+            }
+        }
         ("POST", "/api/open") => {
             let path = String::from_utf8_lossy(&request.body).trim().to_string();
             match open_deck(&path) {
@@ -477,6 +531,88 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// Drop the current session, leaving the viewer with no document.
+///
+/// **Why the server closes rather than the page just covering itself.**
+/// The start screen is shown exactly when no deck is open, and the page
+/// learns that from `/api/deck`. A page that returned to the start screen
+/// while the server still held a session would be showing a state the
+/// server disagrees with: a reload would snap back to the deck, and
+/// `/api/slide` would still serve its pixels. Closing for real keeps the
+/// one answer in one place.
+///
+/// Discards unsaved edits, which is why the page confirms first -- there is
+/// no persistence here beyond an explicit save, by design (SPEC-09: the
+/// viewer never writes over the file it opened).
+///
+/// # Errors
+/// Only if the session lock was poisoned by an earlier panic.
+fn close_session() -> Result<(), String> {
+    // Same ordering as adopting one: no request may observe the absence of
+    // a deck while renders of the old one are still keyed live.
+    invalidate_renders();
+
+    let mut guard = SESSION
+        .lock()
+        .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
+    *guard = None;
+    if let Ok(mut jobs) = VERIFY.lock() {
+        jobs.job = None;
+    }
+    Ok(())
+}
+
+/// Open the compiled-in [`BLANK_DECK`] as a new session.
+///
+/// Shares every line of [`open_deck`]'s publishing discipline through
+/// [`adopt_session`] -- same render-cache generation bump, same stale
+/// verify-job drop -- because a new deck invalidates exactly what a
+/// different opened file does. The only difference is where the bytes came
+/// from and what `path` the page is told.
+///
+/// # Errors
+/// Only if the embedded template fails to open, which would mean the
+/// compiled-in bytes are not a valid package -- a build-time mistake, not
+/// anything a user can cause. The message says so rather than blaming the
+/// caller.
+fn open_blank_deck() -> Result<u32, String> {
+    let blobs = [Blob {
+        name: "document",
+        bytes: BLANK_DECK,
+    }];
+    let engine = Engine::open(&blobs, "{}").map_err(|e| {
+        format!("the compiled-in blank template did not open ({e}); this is a build defect")
+    })?;
+    adopt_session(UNSAVED_PATH.to_string(), engine)
+}
+
+/// Publish `engine` as the process-wide session, invalidating everything
+/// that described the previous one.
+///
+/// Split out of [`open_deck`] when `/api/new` arrived: both paths must bump
+/// the render-cache generation before publishing and drop any verify job
+/// after, and two copies of that sequence is one copy too many for a rule
+/// whose whole purpose is that no request can observe a new deck through
+/// old state.
+fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
+    let slide_count = engine.slide_count();
+
+    // Bump the cache generation BEFORE publishing the new session, so no
+    // request can observe a new deck while stale entries are still keyed
+    // live.
+    invalidate_renders();
+
+    let mut guard = SESSION
+        .lock()
+        .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
+    *guard = Some(Session { path, engine });
+    // A new deck invalidates any report the previous one produced.
+    if let Ok(mut jobs) = VERIFY.lock() {
+        jobs.job = None;
+    }
+    Ok(slide_count)
+}
+
 /// Open `path` through the real engine, replacing any current session.
 ///
 /// Returns the slide count, or a human-readable message. The message is
@@ -497,30 +633,11 @@ fn open_deck(path: &str) -> Result<u32, String> {
         }];
         Engine::open(&blobs, "{}").map_err(|e| format!("{e}"))?
     };
-    let slide_count = engine.slide_count();
-
-    // Bump the cache generation BEFORE publishing the new session, so no
-    // request can observe a new deck while stale entries are still keyed
-    // live. Entries are dropped outright rather than aged out -- serving a
-    // previous deck's slide would be a correctness bug, not a staleness
-    // annoyance.
-    invalidate_renders();
-
-    let mut guard = SESSION
-        .lock()
-        .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
-    *guard = Some(Session {
-        path: path.to_string(),
-        engine,
-    });
-    // A new deck invalidates any report the previous one produced. Dropping
-    // the job here (rather than letting a stale one linger) is what keeps
-    // `/api/verify/result` from ever handing the page a report for a
-    // different document than the one on screen.
-    if let Ok(mut jobs) = VERIFY.lock() {
-        jobs.job = None;
-    }
-    Ok(slide_count)
+    // Publishing is [`adopt_session`]'s, shared with `/api/new`: the
+    // cache-generation bump and the stale-verify-job drop are required
+    // identically by both, and a second copy here is a second place for
+    // one of them to be forgotten.
+    adopt_session(path.to_string(), engine)
 }
 
 /// `{"open":bool,"path":str,"slide_count":n,"slide_cx_emu":n,"slide_cy_emu":n}`
@@ -2222,6 +2339,158 @@ mod tests {
         );
     }
 
+    /// `/api/new` opens a real, editable deck from the compiled-in template.
+    ///
+    /// Asserting it returns 200 would prove nothing; this asserts the
+    /// session that results is a document the engine can render and edit —
+    /// which is the whole claim the start screen's "Create a presentation"
+    /// button makes.
+    #[test]
+    fn new_deck_opens_a_blank_editable_presentation() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+
+        let (code, body) = http_post(port, "/api/new", "");
+        let state = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200, "{state}");
+        assert!(state.contains(r#""open":true"#), "{state}");
+        assert!(state.contains(r#""slide_count":1"#), "one blank slide: {state}");
+        assert!(
+            state.contains(UNSAVED_PATH),
+            "a deck with no file must say so rather than invent a path: {state}"
+        );
+        // 16:9, so a new deck does not open at some surprising shape.
+        assert!(state.contains(r#""slide_cx_emu":12192000"#), "{state}");
+        assert!(state.contains(r#""slide_cy_emu":6858000"#), "{state}");
+
+        // It renders.
+        let (code, png) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_eq!(code, 200);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "real PNG bytes");
+
+        // It is empty, and it is editable: a shape added to it resolves.
+        let (_, slide) = http_call(
+            port,
+            "GET",
+            &format!(
+                "/api/model?q={}",
+                percent_encode_for_test(r#"{"kind":"slide","index":0}"#)
+            ),
+        );
+        let slide = String::from_utf8_lossy(&slide).into_owned();
+        assert!(slide.contains(r#""shapes":[]"#), "a blank slide: {slide}");
+
+        let (code, result) = http_post(
+            port,
+            "/api/edit",
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":100,"cy":100},"text":"hi"}}]}"#,
+        );
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "a new deck must be editable: {result}");
+    }
+
+    /// **The template's layout can take a title**, which is the one
+    /// property that made `one-title.pptx`-minus-its-title the right
+    /// starting point and `minimal.pptx` the wrong one: `minimal`'s layout
+    /// carries no placeholders at all, so `add_title` would refuse on every
+    /// deck a user created here.
+    #[test]
+    fn a_new_deck_can_take_a_title() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let (code, _) = http_post(port, "/api/new", "");
+        assert_eq!(code, 200);
+
+        let (code, result) = http_post(
+            port,
+            "/api/edit",
+            r#"{"ops":[{"add_title":{"slide":0,"text":"First slide"}}]}"#,
+        );
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "a new deck's layout must support a title: {result}");
+        assert!(result.contains(r#""created""#), "{result}");
+    }
+
+    /// Closing really closes: the deck is gone from the server, not just
+    /// hidden by the page.
+    ///
+    /// This is the half that makes the start screen honest. If `/api/close`
+    /// only told the page to show the start screen, a reload would bring
+    /// the old deck straight back and `/api/slide` would keep serving its
+    /// pixels to anything that asked.
+    #[test]
+    fn closing_drops_the_session_on_the_server() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let (code, _) = http_post(port, "/api/new", "");
+        assert_eq!(code, 200);
+
+        let (code, body) = http_post(port, "/api/close", "");
+        let state = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200, "{state}");
+        assert!(state.contains(r#""open":false"#), "{state}");
+
+        // The page would learn the same thing on a reload.
+        let (_, body) = http_call(port, "GET", "/api/deck");
+        let state = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            state.contains(r#""open":false"#),
+            "a reload must not resurrect the closed deck: {state}"
+        );
+
+        // And the pixels are gone with it.
+        let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_ne!(code, 200, "a closed deck must not still serve renders");
+    }
+
+    /// There is a way back to the start screen from an open deck.
+    ///
+    /// Without one, "create a presentation" is reachable only in a process
+    /// that was launched with no file and has not opened one yet -- so
+    /// anyone who ran `xenon-viewer deck.pptx` could never reach it at all.
+    #[test]
+    fn an_open_deck_can_return_to_the_start_screen() {
+        assert!(UI_HTML.contains(r#"id="homeBtn""#), "a way back to the start screen");
+        assert!(UI_HTML.contains("/api/close"), "it must really close the deck");
+        // Closing discards unsaved edits, so it must not be a single
+        // unguarded click when there are any.
+        assert!(
+            UI_HTML.contains("confirm(") && UI_HTML.contains("goHome"),
+            "returning home with unsaved edits must ask first"
+        );
+    }
+
+    /// The page and the server must agree on the never-saved sentinel.
+    ///
+    /// The page compares `path` against its own copy to decide whether a
+    /// save has a file to sit beside; if the two drifted, a new deck would
+    /// silently fall into the "derive a name from the path" branch and
+    /// propose `(new presentation)-edited.pptx` again — a relative,
+    /// nonsense destination. Cheap to pin, invisible when wrong.
+    #[test]
+    fn the_page_and_the_server_agree_on_the_unsaved_sentinel() {
+        assert!(
+            UI_HTML.contains(&format!(r#"const UNSAVED_PATH = "{UNSAVED_PATH}";"#)),
+            "ui.html must declare the same sentinel as main.rs ({UNSAVED_PATH:?})"
+        );
+    }
+
+    /// The start screen exists, offers both routes, and is what a deckless
+    /// viewer shows.
+    #[test]
+    fn the_start_screen_offers_both_ways_in() {
+        assert!(UI_HTML.contains(r#"id="start""#), "a start screen");
+        assert!(UI_HTML.contains(r#"id="startOpen""#), "an open-a-deck choice");
+        assert!(UI_HTML.contains(r#"id="startNew""#), "a create-a-deck choice");
+        assert!(UI_HTML.contains("/api/new"), "the create choice must call the endpoint");
+        // The create path must land in the editor, not just open a deck:
+        // a blank deck with no edit panel is a dead end.
+        assert!(
+            UI_HTML.contains("if (!editOpen()) toggleEdit();"),
+            "creating a deck should open the editing panel"
+        );
+    }
+
     #[test]
     fn open_deck_reports_the_engines_own_slide_count() {
         let _guard = lock_globals();
@@ -2590,6 +2859,17 @@ mod tests {
         assert!(
             scope.contains("virtualiz"),
             "the scope line should say the lists virtualize: {scope}"
+        );
+        // The line claims a deck can be created here, not only opened --
+        // which is only true if the start screen's second choice reaches a
+        // real endpoint.
+        assert!(
+            scope.contains("create a deck"),
+            "the scope line must say a deck can be created: {scope}"
+        );
+        assert!(
+            UI_HTML.contains("/api/new"),
+            "the line claims creating a deck; the page must really call the endpoint"
         );
         assert!(
             UI_HTML.contains("/api/verify/status") && UI_HTML.contains("/api/verify/cancel"),

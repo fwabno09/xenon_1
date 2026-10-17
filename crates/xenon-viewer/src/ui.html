@@ -105,6 +105,76 @@
     align-items: center; justify-content: center; padding: 18px; overflow: auto;
   }
   #slide { max-width: 100%; max-height: 100%; box-shadow: 0 6px 28px rgba(0,0,0,.55); border-radius: 3px; }
+  /* --- Start screen -------------------------------------------------- */
+  /* Covers the whole window, not just the stage: with no deck open there
+     is no slide to frame, and a welcome panel floating inside an empty
+     editor chrome reads as a failure state rather than a starting point. */
+  #start {
+    position: fixed; inset: 0; z-index: 30; overflow-y: auto;
+    background:
+      radial-gradient(900px 500px at 50% -10%, #1d2740 0%, rgba(29,39,64,0) 70%),
+      var(--bg);
+    display: flex; align-items: center; justify-content: center; padding: 40px 24px;
+  }
+  #start[hidden] { display: none; }
+  .startInner { width: min(760px, 100%); }
+  .brand { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+  .brand h1 {
+    margin: 0; font-size: 42px; font-weight: 300; letter-spacing: -0.5px; line-height: 1;
+  }
+  .brand h1 b { font-weight: 650; color: var(--accent); }
+  .brand .ver {
+    font: 11.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
+    border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px;
+  }
+  .tagline { color: var(--ink-dim); font-size: 15px; margin: 0 0 28px; line-height: 1.55; }
+  .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 620px) { .choices { grid-template-columns: 1fr; } }
+  .choice {
+    display: block; width: 100%; text-align: left; cursor: pointer;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 22px 20px; color: var(--ink); font: inherit;
+    transition: border-color .12s ease, background .12s ease, transform .12s ease;
+  }
+  .choice:hover { background: var(--panel-2); border-color: var(--accent); transform: translateY(-1px); }
+  .choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .choice .ic { font-size: 26px; line-height: 1; display: block; margin-bottom: 12px; }
+  .choice .ttl { font-size: 17px; font-weight: 620; display: block; margin-bottom: 5px; }
+  .choice .sub { font-size: 13px; color: var(--ink-dim); line-height: 1.5; }
+  /* `lead`, not `primary`: the stylesheet already has a `button.primary`
+     rule that paints dark text (#0b1220) on the bright accent background,
+     and a card carrying both classes inherited that colour onto its own
+     DARK background -- dark-on-dark, invisible. Renaming sidesteps the
+     collision instead of out-specifying a rule written for a different
+     kind of button. */
+  .choice.lead { border-color: var(--accent); background: #16233a; }
+  .choice.lead:hover { background: #1b2b47; }
+
+  #startPathRow { display: flex; gap: 8px; margin-top: 14px; }
+  #startPath {
+    flex: 1; min-width: 0; padding: 9px 11px; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 8px;
+    font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  #startPath:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #startErr { color: var(--err); font-size: 12.5px; margin-top: 10px; word-break: break-word; }
+  #startErr[hidden] { display: none; }
+
+  .capsHead {
+    margin: 30px 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .7px;
+    color: var(--ink-dim); font-weight: 650;
+  }
+  .caps { display: flex; flex-wrap: wrap; gap: 6px; }
+  .caps span {
+    font-size: 12px; color: var(--ink-dim);
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 999px; padding: 3px 10px;
+  }
+  .startFoot {
+    margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--line);
+    color: var(--ink-dim); font-size: 12px; line-height: 1.6;
+  }
+
   #empty { color: var(--ink-dim); text-align: center; max-width: 460px; }
   #empty code {
     display: block; margin-top: 10px; padding: 10px;
@@ -379,7 +449,9 @@
 <body>
 
 <header>
-  <h1>Xenon<span>·</span>Viewer</h1>
+  <button id="homeBtn" title="Close this deck and return to the start screen">
+    <h1>Xenon<span>·</span>Viewer</h1>
+  </button>
   <button id="browseBtn" title="Browse this machine for a presentation (o)">Browse…</button>
   <input id="path" type="text" spellcheck="false"
          placeholder="path to a .pptx  —  or press Browse"
@@ -394,7 +466,7 @@
   <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
 
   <section id="stage">
-    <div id="empty">
+    <div id="empty" hidden>
       No deck open. Type a path above and press <kbd>Enter</kbd>.
       <code>xenon-viewer path/to/deck.pptx</code>
     </div>
@@ -712,6 +784,79 @@
 </div>
 </main>
 
+<!-- The start screen. Shown whenever no deck is open; both choices lead to
+     the same editor, because the editing surface is a property of the open
+     document, not of how it was opened. -->
+<div id="start">
+  <div class="startInner">
+    <div class="brand">
+      <h1>Xenon<b>&middot;</b>Viewer</h1>
+      <span class="ver" id="startVer">local &middot; loopback only</span>
+    </div>
+    <p class="tagline">
+      A review and editing surface over the Xenon engine. Every slide you see is the
+      engine&rsquo;s own render &mdash; this page draws no slide content of its own &mdash; and
+      every change goes through the engine&rsquo;s own transaction surface.
+    </p>
+
+    <div class="choices">
+      <button class="choice lead" id="startOpen">
+        <span class="ic">&#128194;</span>
+        <span class="ttl">Open a presentation</span>
+        <span class="sub">Browse this machine for a .pptx, .pptm, .ppsx or .potx and edit it.
+          Your file is never modified &mdash; saving always writes a copy.</span>
+      </button>
+      <button class="choice" id="startNew">
+        <span class="ic">&#10010;</span>
+        <span class="ttl">Create a presentation</span>
+        <span class="sub">Start from a blank 16:9 deck and build it here &mdash; slides, shapes,
+          text, styling &mdash; then save it to a file.</span>
+      </button>
+    </div>
+
+    <div id="startPathRow">
+      <input id="startPath" type="text" spellcheck="false"
+             placeholder="…or paste a full path to a .pptx"
+             aria-label="Path to a presentation">
+      <button id="startGo">Open</button>
+    </div>
+    <div id="startErr" hidden role="alert"></div>
+
+    <div class="capsHead">What you can do once it&rsquo;s open</div>
+    <div class="caps">
+      <span>Step through slides</span>
+      <span>Present full screen</span>
+      <span>Run the engine&rsquo;s checks</span>
+      <span>Edit text</span>
+      <span>Bold, italic, size, colour</span>
+      <span>Fonts via style</span>
+      <span>Alignment</span>
+      <span>Bullets</span>
+      <span>Hyperlinks</span>
+      <span>Add &amp; delete paragraphs</span>
+      <span>Add &amp; delete runs</span>
+      <span>Add shapes</span>
+      <span>Move, resize, rotate</span>
+      <span>Fill &amp; outline</span>
+      <span>Drop shadow</span>
+      <span>Layer order</span>
+      <span>Group &amp; ungroup</span>
+      <span>Duplicate &amp; delete</span>
+      <span>Add slides</span>
+      <span>Titles</span>
+      <span>Slide backgrounds</span>
+      <span>Undo everything</span>
+      <span>Save a copy</span>
+    </div>
+
+    <div class="startFoot">
+      Twenty-three editing operations, all of them the engine&rsquo;s own. Not yet possible:
+      deleting, reordering or duplicating a slide, and gradient or picture fills &mdash; the
+      engine has no building block for those. Nothing leaves this machine.
+    </div>
+  </div>
+</div>
+
 <footer>
   <span id="status">ready</span>
   <span class="sp"></span>
@@ -722,7 +867,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · add slides, titles and slide backgrounds (the engine’s twenty-three ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · add slides, titles and slide backgrounds (the engine’s twenty-three ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
 </footer>
 
 <script>
@@ -732,6 +877,14 @@
 // plus per-slide image requests, matching SPEC-09's "the viewer holds no
 // document state outside the worker" stance.
 // ---------------------------------------------------------------------------
+/// What the server reports as `path` for a deck that has never been saved.
+/// Must match `UNSAVED_PATH` in `main.rs`; the page tests `path` against it
+/// to decide whether a save has a file to sit beside. (Worded to avoid the
+/// word the footer scope line reserves for denying a before/after view: a
+/// guard in `main.rs` pins that word to exactly one occurrence, and an
+/// incidental use here would weaken it into noise.)
+const UNSAVED_PATH = "(new presentation)";
+
 let slideCount = 0;
 let current = 0;
 let filter = "all";
@@ -807,7 +960,10 @@ function applyDeck(state) {
   dropThumbs();
   if (!state.open) {
     slideCount = 0;
-    $("empty").hidden = false;
+    // No document: the start screen IS the no-deck state, so the old
+    // inline "no deck open" line stays hidden behind it.
+    showStart(true);
+    $("empty").hidden = true;
     $("slide").hidden = true;
     $("canvasWrap").hidden = true;
     $("verifyBtn").disabled = true;
@@ -824,6 +980,7 @@ function applyDeck(state) {
   slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
   $("path").value = state.path;
   $("empty").hidden = true;
+  showStart(false);
   $("canvasWrap").hidden = false;
   $("verifyBtn").disabled = false;
   $("presentBtn").disabled = false;
@@ -868,6 +1025,13 @@ async function openDeck() {
     if (!res.ok) {
       // `data.error` is engine/OS text -- textContent, never markup.
       setStatus("");
+      // Report the failure ON the start screen when that is where the user
+      // is, rather than behind it on a stage they cannot see.
+      if (!$("start").hidden) {
+        startError(data.error || "open failed");
+        $("openBtn").disabled = false;
+        return;
+      }
       $("empty").hidden = false;
       $("empty").replaceChildren(textNode("div", null, data.error || "open failed"));
       $("slide").hidden = true;
@@ -1470,6 +1634,103 @@ for (const b of document.querySelectorAll("#filters button")) {
 }
 
 // SPEC-09's keyboard map, the subset this slice implements.
+
+// ---------------------------------------------------------------------------
+// Start screen.
+//
+// Shown whenever no deck is open, and hidden the moment one is. It is a
+// fixed overlay rather than a state of the stage: with nothing open there
+// is no slide to frame, and an editor chrome wrapped around emptiness
+// reads as something broken rather than as a place to begin.
+//
+// Both choices end in the same place. "Open" goes through /api/open and
+// "Create" through /api/new, and after either the page is driven entirely
+// by /api/deck -- so the editing surface is a property of having a
+// document open, not of how it was opened.
+// ---------------------------------------------------------------------------
+function showStart(on) {
+  $("start").hidden = !on;
+  if (on) {
+    $("startErr").hidden = true;
+    // Focus the primary action, so Enter or Space starts the common path.
+    $("startOpen").focus();
+  }
+}
+
+function startError(message) {
+  const box = $("startErr");
+  box.hidden = false;
+  // Engine/OS text -- textContent, never markup.
+  box.textContent = message;
+}
+
+/// Create a brand-new deck from the engine's own blank template.
+async function newDeck() {
+  $("startNew").disabled = true;
+  setStatus("creating…");
+  try {
+    const res = await fetch("/api/new", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) {
+      startError(data.error || "could not create a presentation");
+      setStatus("");
+      return;
+    }
+    applyDeck(data);
+    showStart(false);
+    // A new deck is made to be edited, so open the panel rather than
+    // leaving the user to find it.
+    if (!editOpen()) toggleEdit();
+  } catch (e) {
+    startError("could not create a presentation: " + e);
+  } finally {
+    $("startNew").disabled = false;
+  }
+}
+
+/// Close the current deck and return to the start screen.
+///
+/// Closes on the SERVER, not just on the page: the start screen means "no
+/// deck open", and a page showing it while the server still held a session
+/// would be contradicted by the next reload.
+///
+/// Unsaved edits are discarded, because the viewer holds no document state
+/// of its own to carry forward -- so ask first when there are any.
+async function goHome() {
+  if (dirty && !confirm(
+        "This deck has edits that have not been saved to a file.\n\n" +
+        "Returning to the start screen discards them. Continue?")) {
+    return;
+  }
+  setStatus("closing…");
+  try {
+    const res = await fetch("/api/close", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) { setStatus(data.error || "close failed"); return; }
+    // Torn down inline rather than through exitPresent(), which ends by
+    // re-showing a slide -- and there is no longer a deck to show.
+    if (presenting) {
+      presenting = false;
+      $("present").hidden = true;
+      tryFullscreen(false);
+    }
+    applyDeck(data);
+    setStatus("ready");
+  } catch (e) {
+    setStatus("close failed: " + e);
+  }
+}
+
+/// Open the path typed on the start screen.
+async function startOpenPath() {
+  const typed = $("startPath").value.trim();
+  if (!typed) {
+    startError("type a path, or use Open a presentation to browse");
+    return;
+  }
+  $("path").value = typed;
+  await openDeck();
+}
 
 // ===========================================================================
 // File picker: "open any deck on this machine" without knowing its path.
@@ -2447,9 +2708,20 @@ async function openSave() {
   $("saveMsg").textContent = "";
   $("lossBox").textContent = "serializing…";
   $("saveMode").textContent = "";
+  // A deck that came from a file defaults beside it, with `-edited` so the
+  // original is never the destination. A deck created HERE has no file to
+  // sit beside -- and deriving one from the "(new presentation)" label
+  // produced `(new presentation)-edited.pptx`, a nonsense name that is not
+  // even an absolute path, so `/api/save/to` would have resolved it
+  // against the server's working directory. Ask the server where a person
+  // actually keeps things instead.
   const here = $("path").value.trim();
-  const dot = here.lastIndexOf(".");
-  $("savePath").value = dot > 0 ? here.slice(0, dot) + "-edited.pptx" : here + "-edited.pptx";
+  if (here === UNSAVED_PATH) {
+    $("savePath").value = await defaultNewDeckPath();
+  } else {
+    const dot = here.lastIndexOf(".");
+    $("savePath").value = dot > 0 ? here.slice(0, dot) + "-edited.pptx" : here + "-edited.pptx";
+  }
 
   let res, body;
   try {
@@ -2474,6 +2746,31 @@ async function openSave() {
         + "detector ran, not that a detector ran and found nothing."
       : "")
     + (mode ? ` Mode: ${mode}.` : "");
+}
+
+/// A plausible absolute destination for a deck that has never been saved.
+///
+/// Reads the same roots the file picker offers and prefers the user's Home
+/// over the process's working directory -- a viewer launched from a build
+/// tree should not propose writing a person's new deck into it. Falls back
+/// to a bare filename only if the browse endpoint cannot be reached, in
+/// which case the save will fail with the server's own message rather than
+/// write somewhere surprising.
+async function defaultNewDeckPath() {
+  try {
+    const data = await (await fetch("/api/browse")).json();
+    const roots = data.roots || [];
+    const pick =
+      roots.find((r) => r.label === "Documents") ||
+      roots.find((r) => r.label === "Home") ||
+      roots[0];
+    if (pick && pick.path) {
+      const sep = pick.path.includes("\\") ? "\\" : "/";
+      const base = pick.path.endsWith(sep) ? pick.path : pick.path + sep;
+      return base + "presentation.pptx";
+    }
+  } catch (e) { /* fall through to the bare name */ }
+  return "presentation.pptx";
 }
 
 function closeSave() { $("saveSheet").hidden = true; }
@@ -2596,6 +2893,11 @@ async function presentShow(n) {
 }
 
 // --- Wiring for everything added above -------------------------------------
+$("homeBtn").addEventListener("click", goHome);
+$("startOpen").addEventListener("click", openPicker);
+$("startNew").addEventListener("click", newDeck);
+$("startGo").addEventListener("click", startOpenPath);
+$("startPath").addEventListener("keydown", (e) => { if (e.key === "Enter") startOpenPath(); });
 $("browseBtn").addEventListener("click", openPicker);
 $("pickClose").addEventListener("click", closePicker);
 $("pickUp").addEventListener("click", () => browseTo($("pickUp").dataset.to || ""));
@@ -2702,6 +3004,15 @@ document.addEventListener("keydown", (e) => {
     }
     flashPresentUi();
     e.preventDefault();
+    return;
+  }
+  // The start screen owns the keyboard while it is up: there is no deck to
+  // page through, and `n`/`o` are the two things worth a shortcut here.
+  if (!$("start").hidden && $("picker").hidden) {
+    const tag = e.target.tagName;
+    if (tag === "INPUT") return;
+    if (e.key === "o") { openPicker(); e.preventDefault(); }
+    else if (e.key === "n") { newDeck(); e.preventDefault(); }
     return;
   }
   // A modal likewise: Esc closes it, and nothing else pages the deck behind
