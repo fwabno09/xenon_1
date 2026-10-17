@@ -11701,9 +11701,11 @@ fn build_glyph_runs(
         // applies there, via the `ln_spc_reduction_pct1000` column
         // carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
-        let authored_line_height_emu = spacing
-            .and_then(|s| s.line_spacing)
-            .map(|v| authored_line_advance_emu(v, reference_sz, ln_spc_reduction_pct1000));
+        // Carried as authored; the second pass converts it per line,
+        // at that line's own size. `reference_sz` is still what the
+        // FIRST-baseline fields below resolve against, which is correct
+        // there: that pass places one line, the paragraph's first.
+        let authored_ln_spc = spacing.and_then(|s| s.line_spacing);
         // Clamped at 0 the same way `spacing_to_emu` clamps its own
         // result (REL-REQ-5): `a:spcPct@val` is preserved-as-authored at
         // lift, and a negative percentage must never pull a first
@@ -11734,7 +11736,7 @@ fn build_glyph_runs(
             ParaAdvance {
                 first_line_index: next_line_index,
                 cumulative_gap_emu,
-                authored_line_height_emu,
+                authored_ln_spc,
                 ln_spc_reduction_pct1000,
                 authored_ln_spc_pct1000,
                 authored_exact_ln_spc_emu,
@@ -12235,7 +12237,7 @@ fn build_glyph_runs(
                 None => (
                     insets.line_spacing_pct1000,
                     first_gap
-                        .filter(|g| g.authored_line_height_emu.is_none())
+                        .filter(|g| g.authored_ln_spc.is_none())
                         .and_then(|g| g.ln_spc_reduction_pct1000),
                 ),
             };
@@ -12275,7 +12277,7 @@ fn build_glyph_runs(
         };
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
-        let mut current_authored_line_height_emu: Option<i64> = None;
+        let mut current_authored_ln_spc: Option<PctOrPts> = None;
         let mut current_ln_spc_reduction: Option<i32> = None;
         let mut running_baseline_emu = 0i64;
         let mut prev_line_index: Option<u32> = None;
@@ -12333,7 +12335,7 @@ fn build_glyph_runs(
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
-                current_authored_line_height_emu = gaps[gap_idx].authored_line_height_emu;
+                current_authored_ln_spc = gaps[gap_idx].authored_ln_spc;
                 current_ln_spc_reduction = gaps[gap_idx].ln_spc_reduction_pct1000;
                 gap_idx += 1;
             }
@@ -12392,12 +12394,21 @@ fn build_glyph_runs(
                     // The shape's own first line: legacy one-own-em
                     // advance, see this pass's own doc comment above.
                     own_sz_emu
-                } else if let Some(authored_emu) = current_authored_line_height_emu {
+                } else if let Some(spec) = current_authored_ln_spc {
                     // An authored `a:lnSpc` is an explicit instruction
                     // and keeps its value outright, unspanned -- the
                     // same split `authored_line_advance_emu` already
                     // documents for the two authored forms.
-                    authored_emu
+                    //
+                    // **Converted HERE, at this line's own size.** An
+                    // exact `a:spcPts` ignores the size it is handed, so
+                    // it is unchanged by passing the line's own; a
+                    // percentage is a factor on the line's own 1.2em box,
+                    // and handing it the paragraph's first run's size
+                    // instead charged every line of a mixed-size
+                    // paragraph the first line's advance. See
+                    // [`ParaAdvance::authored_ln_spc`] for the fixture.
+                    authored_line_advance_emu(spec, line_sz_centipt, current_ln_spc_reduction)
                 } else {
                     // The DEFAULT pitch spans the line above's descent
                     // plus this line's own ascent, so it needs that
@@ -12420,7 +12431,7 @@ fn build_glyph_runs(
                 // leaves `None` behind it: the line below it takes its
                 // own flat default pitch, exactly as it did before this
                 // span existed.
-                prev_default_line_height_emu = current_authored_line_height_emu
+                prev_default_line_height_emu = current_authored_ln_spc
                     .is_none()
                     .then_some(own_default_line_height_emu);
             }
@@ -13141,19 +13152,35 @@ struct ParaAdvance {
     /// pairs, plus every skipped run-less paragraph's own full blank-line
     /// advance) applying from this paragraph's first line onward.
     cumulative_gap_emu: i64,
-    /// This paragraph's own `a:lnSpc` as an absolute baseline-to-baseline
-    /// advance ([`authored_line_advance_emu`] — `lnSpcReduction` already
-    /// applied for the percentage form, deliberately NOT applied for the
-    /// exact `a:spcPts` form), when authored; `None` means each of this
-    /// paragraph's own lines advances by the default pitch of its own
-    /// size instead ([`default_line_pitch_emu`]).
+    /// This paragraph's own authored `a:lnSpc`, **as authored** rather
+    /// than as an advance; `None` means each of this paragraph's own
+    /// lines advances by the default pitch of its own size instead
+    /// ([`default_line_pitch_emu`]).
+    ///
+    /// Kept in its authored form because the two forms do not resolve at
+    /// the same place. An exact `a:spcPts` is an absolute height and is
+    /// the same number for every line of the paragraph; a percentage
+    /// `a:spcPct` is a factor, and **what it is a percentage OF is the
+    /// line's own height** -- so it has to be converted per line, at that
+    /// line's own size, by [`authored_line_advance_emu`]. Converting it
+    /// once here, at the paragraph's first run's size, charged every line
+    /// of a mixed-size paragraph the FIRST line's advance.
+    ///
+    /// `Test_Examples/pptx/poi_KEY02.pptx` slide1's title is the fixture.
+    /// Its layout's `ctrTitle` `a:lstStyle` authors `<a:lnSpc><a:spcPct
+    /// val="90000"/>` at `sz="5400"`, and the paragraph runs 54pt, a
+    /// break, an empty line, a break, then three 44pt runs. Every line
+    /// was advancing by 90% of 1.2 x 54pt = 77.76px, where the 44pt line
+    /// should advance by 90% of 1.2 x 44pt = 63.36px -- 14.4px too much,
+    /// which is what put "HTML5, Hardware Accelerated" 14px below
+    /// PowerPoint's own export.
     ///
     /// The advance BETWEEN lines only. A shape's own FIRST baseline is
     /// placed from [`Self::authored_ln_spc_pct1000`] or
     /// [`Self::authored_exact_ln_spc_emu`] -- which of the two forms was
-    /// authored changes the rule, and this field has already lost that
-    /// distinction.
-    authored_line_height_emu: Option<i64>,
+    /// authored changes the rule there too, and those two fields keep the
+    /// distinction in the shape that pass needs it in.
+    authored_ln_spc: Option<PctOrPts>,
     /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
     /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
     /// separately so it can still reduce the DEFAULT pitch when
@@ -18647,6 +18674,110 @@ mod build_glyph_runs_wrapping_tests {
              paragraph 1 itself, it advances by exactly its own default \
              pitch (1.2em of its own size), not the prior paragraph's \
              wider authored advance: {glyph_runs:?}"
+        );
+    }
+
+    /// **A percentage `a:lnSpc` is a percentage OF THE LINE'S OWN
+    /// height.** It was being converted once per paragraph, at the
+    /// paragraph's first run's size, so every line of a mixed-size
+    /// paragraph advanced by the first line's advance.
+    ///
+    /// `Test_Examples/pptx/poi_KEY02.pptx` slide1's title is the
+    /// fixture: its layout's `ctrTitle` `a:lstStyle` authors
+    /// `<a:lnSpc><a:spcPct val="90000"/>` at `sz="5400"`, and the one
+    /// paragraph runs 54pt, a break, an empty line, a break, then 44pt.
+    /// Every line advanced by 90% of 1.2 x 54pt = 77.76px where the 44pt
+    /// line wants 90% of 1.2 x 44pt = 63.36px, putting "HTML5, Hardware
+    /// Accelerated" 14px below PowerPoint's own export.
+    #[test]
+    fn build_glyph_runs_scales_a_percentage_ln_spc_by_each_lines_own_size() {
+        let shape_id = ObjectId::from_key("pct_lnspc_mixed#1");
+        let big = 5400;
+        let small = 4400;
+        let pct1000 = 90_000;
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "big", big),
+            run_with_text(shape_id, 1, 0, "small", small),
+            run_with_text(shape_id, 2, 0, "small", small),
+        ];
+        let scene = scene_with_shape_width(shape_id, 9_000_000);
+        let spacing: Vec<ResolvedParagraphSpacing> = (0..3)
+            .map(|paragraph_index| ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index,
+                line_spacing: Some(xenon_model::tree::PctOrPts::Pct(pct1000)),
+                space_before: None,
+                space_after: None,
+                empty_line_sz_centipt: None,
+                ln_spc_reduction_pct1000: None,
+            })
+            .collect();
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &spacing, &[], &scene);
+        assert_eq!(glyph_runs.len(), 3, "{glyph_runs:?}");
+
+        let want = |sz: i32| {
+            authored_line_advance_emu(xenon_model::tree::PctOrPts::Pct(pct1000), sz, None)
+        };
+        assert_eq!(
+            baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1),
+            want(small),
+            "the step onto the 44pt line must be 90% of ITS OWN 1.2em \
+             box, not 90% of the 54pt line above it: {glyph_runs:?}"
+        );
+        assert_eq!(
+            baseline_emu(&glyph_runs[2].1) - baseline_emu(&glyph_runs[1].1),
+            want(small),
+            "and 44pt-to-44pt is that same advance: {glyph_runs:?}"
+        );
+        assert!(
+            want(small) < want(big),
+            "the two advances must differ at all ({} vs {}), or this test \
+             cannot tell the per-line reading from the per-paragraph one",
+            want(small),
+            want(big)
+        );
+    }
+
+    /// The other authored form does **not** vary with the line's size.
+    /// `a:spcPts` is an absolute baseline-to-baseline measure, so every
+    /// line of the paragraph takes the identical advance however its own
+    /// runs are sized -- which is exactly what passing the line's own
+    /// size to [`authored_line_advance_emu`] already gives, since its
+    /// exact arm ignores that argument. Pinned so the per-line
+    /// conversion above cannot quietly start scaling it.
+    #[test]
+    fn build_glyph_runs_keeps_an_exact_ln_spc_flat_across_a_size_change() {
+        let shape_id = ObjectId::from_key("pts_lnspc_mixed#1");
+        let exact_centipt = 3000; // 30pt
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "big", 5400),
+            run_with_text(shape_id, 1, 0, "small", 4400),
+            run_with_text(shape_id, 2, 0, "small", 4400),
+        ];
+        let scene = scene_with_shape_width(shape_id, 9_000_000);
+        let spacing: Vec<ResolvedParagraphSpacing> = (0..3)
+            .map(|paragraph_index| ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index,
+                line_spacing: Some(xenon_model::tree::PctOrPts::Pts(exact_centipt)),
+                space_before: None,
+                space_after: None,
+                empty_line_sz_centipt: None,
+                ln_spc_reduction_pct1000: None,
+            })
+            .collect();
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &spacing, &[], &scene);
+        let exact_emu = i64::from(exact_centipt) * 127;
+        assert_eq!(
+            baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1),
+            exact_emu,
+            "an exact 30pt a:lnSpc across a 54pt-to-44pt change must stay \
+             exactly 30pt: {glyph_runs:?}"
+        );
+        assert_eq!(
+            baseline_emu(&glyph_runs[2].1) - baseline_emu(&glyph_runs[1].1),
+            exact_emu,
+            "and stay 30pt again below it: {glyph_runs:?}"
         );
     }
 
