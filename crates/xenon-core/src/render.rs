@@ -2938,6 +2938,7 @@ fn resolve_slide_render_inputs(
             &table_grid_borders,
             &table_cell_borders,
             &table_run_appearances,
+            font_scheme.minor_latin.as_deref(),
         );
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
@@ -3898,17 +3899,40 @@ fn table_cell_anchor_delta_emu(anchor: AnchorKind, content_h_emu: i64, cell_h_em
 /// the column) disables wrapping — every paragraph becomes one line —
 /// rather than producing one line per character.
 /// The bundled face one table cell run is shaped and painted in: the
-/// family its own `a:rPr/a:latin` names, else Carlito.
+/// family its own `a:rPr/a:latin` names, else **the theme's own minor
+/// latin**, else Carlito.
 ///
 /// One function for both the measurement and the painter, which is the
 /// whole point -- they called `carlito_face` separately and so could not
 /// disagree only because neither read the file at all.
+///
+/// **The theme tier used to be missing**, and a cell that named no face
+/// of its own fell straight to Carlito -- a Calibri-metric face standing
+/// in for whatever the deck actually chose. Ordinary shape text has
+/// resolved `+mn-lt` since long before this; a table cell is the same
+/// question with the same answer, and nothing about a cell argues for a
+/// different default.
+///
+/// `Test_Examples/pptx/poi_aptia.pptx` slide5 is the fixture: its theme
+/// names Arial for both slots and none of its cell runs authors an
+/// `a:latin`, so PowerPoint sets that table in Arial and this engine set
+/// it in Carlito. "Passenger Vehicle Transportation Award 2010" measures
+/// 488px of ink in PowerPoint's own export and 441 here, 9.6% narrow,
+/// and the row above it fitted one word more than PowerPoint's did and
+/// wrapped in a different place because of it.
+///
+/// Still no width ratio: a table glyph run is emitted with
+/// `width_scale_pct1000: 100_000` whatever face it lands on. That is
+/// exact for this fixture (Arial/Liberation Sans measure `0.99999` over
+/// this corpus) and a disclosed gap for a theme naming a family that is
+/// merely nearest.
 fn table_run_face(
     run: &crate::table::RawTableRun,
+    theme_minor_latin: Option<&str>,
     bold: bool,
     italic: bool,
 ) -> &'static [u8] {
-    match run.typeface.as_deref() {
+    match run.typeface.as_deref().or(theme_minor_latin) {
         Some(tf) => crate::fonts::resolve_face(family_for_typeface(tf), bold, italic),
         None => carlito_face(bold, italic),
     }
@@ -3918,6 +3942,7 @@ fn layout_table_cell(
     cell: &RawTableCell,
     appearance_for: &dyn Fn(usize, usize) -> TableRunAppearance,
     content_width_emu: i64,
+    theme_minor_latin: Option<&str>,
 ) -> TableCellLayout {
     let mut out = TableCellLayout {
         lines: Vec::new(),
@@ -4074,7 +4099,7 @@ fn layout_table_cell(
             // against Carlito while painting Cambria wraps the line in
             // the wrong place and sizes the row off it. See
             // `crate::table::RawTableRun::typeface`.
-            let face = table_run_face(run, a.bold, a.italic);
+            let face = table_run_face(run, theme_minor_latin, a.bold, a.italic);
             let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
             faces.push((face, upem, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT)));
         }
@@ -4244,6 +4269,9 @@ fn table_cell_paint_additions(
     grid_borders: &[(ObjectId, TableGridBorders)],
     cell_borders: &[(ObjectId, ResolvedCellBorders)],
     run_appearances: &[(ObjectId, TableRunAppearance)],
+    // The theme's own `a:minorFont/a:latin` (`+mn-lt`), for a cell run
+    // that names no face of its own -- see `table_run_face`.
+    theme_minor_latin: Option<&str>,
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -4363,7 +4391,7 @@ fn table_cell_paint_additions(
                                 .find(|(rid, _)| *rid == id)
                                 .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a)
                         };
-                        layout_table_cell(cell, &appearance_for, content_w)
+                        layout_table_cell(cell, &appearance_for, content_w, theme_minor_latin)
                     })
                     .collect()
             })
@@ -4578,7 +4606,8 @@ fn table_cell_paint_additions(
                         // only applies when `font_bytes` is `None`, and
                         // shaping against the selected face is what makes
                         // the advances match the outlines.
-                        let face = table_run_face(run, appearance.bold, appearance.italic);
+                        let face =
+                            table_run_face(run, theme_minor_latin, appearance.bold, appearance.italic);
                         let glyphs = reshape_glyphs(text, sz_centipt, face).unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
                             TextInsets {
@@ -20587,7 +20616,7 @@ mod build_glyph_runs_wrapping_tests {
             None,
         );
         let content_w = 1_590_876 - crate::text::DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU;
-        let laid = layout_table_cell(&cell, &plain_appearance, content_w);
+        let laid = layout_table_cell(&cell, &plain_appearance, content_w, None);
         assert_eq!(laid.lines.len(), 3, "{laid:?}");
         assert_eq!(
             laid.height_emu, 914_400,
@@ -20612,7 +20641,7 @@ mod build_glyph_runs_wrapping_tests {
             b: 0,
         };
         let cell = table_cell("Row 1 Col 1", Some(1100), margins, Some(115_000));
-        let laid = layout_table_cell(&cell, &plain_appearance, 2_000_000);
+        let laid = layout_table_cell(&cell, &plain_appearance, 2_000_000, None);
         assert_eq!(laid.lines.len(), 1, "{laid:?}");
         assert_eq!(laid.height_emu, 192_786, "{laid:?}");
     }
@@ -20655,7 +20684,7 @@ mod build_glyph_runs_wrapping_tests {
             direct_fill: None,
             has_direct_border: false,
         };
-        let laid = layout_table_cell(&cell, &plain_appearance, 668_177);
+        let laid = layout_table_cell(&cell, &plain_appearance, 668_177, None);
         assert_eq!(laid.lines.len(), 1, "an empty paragraph still takes a line");
         assert_eq!(laid.height_emu, 239_640, "{laid:?}");
         assert!(
@@ -20682,7 +20711,7 @@ mod build_glyph_runs_wrapping_tests {
         cell.paragraphs[0].mar_l_emu = 1_165_225;
         cell.paragraphs[0].indent_emu = -984_250;
         cell.paragraphs[0].align = Some(AlignKind::Center);
-        let layout = layout_table_cell(&cell, &plain_appearance, CONTENT_W);
+        let layout = layout_table_cell(&cell, &plain_appearance, CONTENT_W, None);
         assert_eq!(
             layout.lines.len(),
             1,
@@ -20703,7 +20732,7 @@ mod build_glyph_runs_wrapping_tests {
         let mut cell = table_cell("x", Some(1400), Default::default(), None);
         cell.paragraphs[0].mar_l_emu = 0;
         cell.paragraphs[0].indent_emu = -342_900;
-        let layout = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let layout = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
         assert_eq!(
             layout.lines[0].start_offset_emu, 0,
             "an unconsumed hang does not start the line outside the cell"
@@ -20721,7 +20750,7 @@ mod build_glyph_runs_wrapping_tests {
         cell.paragraphs[0].mar_l_emu = 342_900;
         cell.paragraphs[0].indent_emu = -342_900;
         cell.paragraphs[0].has_auto_num_bullet = true;
-        let numbered = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let numbered = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
         assert_eq!(
             numbered.lines[0].start_offset_emu, 342_900,
             "a numbered paragraph's text is tabbed to marL, not into the gutter"
@@ -20730,7 +20759,7 @@ mod build_glyph_runs_wrapping_tests {
         // The same paragraph with the mark removed is the contrast: now
         // nothing occupies the gutter and the text takes it.
         cell.paragraphs[0].has_auto_num_bullet = false;
-        let plain = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let plain = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
         assert_eq!(
             plain.lines[0].start_offset_emu, 0,
             "with no mark authored at all, marL + indent applies"
@@ -20751,10 +20780,10 @@ mod build_glyph_runs_wrapping_tests {
         let mut first = cell.paragraphs[0].clone();
         first.runs[0].text = "first".to_string();
         cell.paragraphs.insert(0, first);
-        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
 
         cell.paragraphs[1].space_before = Some(xenon_model::tree::PctOrPts::Pts(600));
-        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
 
         const SIX_PT_EMU: i64 = 600 * 127;
         assert_eq!(
@@ -20775,9 +20804,9 @@ mod build_glyph_runs_wrapping_tests {
     #[test]
     fn table_cell_spc_bef_is_suppressed_on_the_cells_first_paragraph() {
         let mut cell = table_cell("only", Some(1200), Default::default(), None);
-        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let bare = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
         cell.paragraphs[0].space_before = Some(xenon_model::tree::PctOrPts::Pts(600));
-        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900);
+        let spaced = layout_table_cell(&cell, &plain_appearance, 1_866_900, None);
         assert_eq!(
             spaced.height_emu, bare.height_emu,
             "a spcBef on the first paragraph changes nothing"
@@ -20806,31 +20835,91 @@ mod build_glyph_runs_wrapping_tests {
         let is = |got: &[u8], want: &[u8]| got == want;
         let r = run(None, &mut cell);
         assert!(
-            is(table_run_face(&r, false, false), crate::fonts::CARLITO_REGULAR),
+            is(table_run_face(&r, None, false, false), crate::fonts::CARLITO_REGULAR),
             "a run authoring no a:latin keeps the engine default"
         );
         let r = run(Some("Times New Roman"), &mut cell);
         assert!(
-            is(table_run_face(&r, false, false), crate::fonts::TINOS_REGULAR),
+            is(table_run_face(&r, None, false, false), crate::fonts::TINOS_REGULAR),
             "Times New Roman is substituted with Tinos"
         );
         let r = run(Some("Cambria"), &mut cell);
         assert!(
-            is(table_run_face(&r, false, false), crate::fonts::CALADEA_REGULAR),
+            is(table_run_face(&r, None, false, false), crate::fonts::CALADEA_REGULAR),
             "Cambria is substituted with Caladea"
         );
         let r = run(Some("Arial"), &mut cell);
         assert!(
-            is(table_run_face(&r, true, false), crate::fonts::LIBERATION_SANS_BOLD),
+            is(table_run_face(&r, None, true, false), crate::fonts::LIBERATION_SANS_BOLD),
             "Arial bold is substituted with Liberation Sans Bold"
         );
         // An unmapped family still reaches the generic default, exactly
         // as it does for ordinary shape text.
         let r = run(Some("Futura Lt BT"), &mut cell);
         assert!(
-            is(table_run_face(&r, false, false), crate::fonts::CARLITO_REGULAR),
+            is(table_run_face(&r, None, false, false), crate::fonts::CARLITO_REGULAR),
             "an unmapped family keeps the generic default"
         );
+    }
+
+    /// **A cell run that names no face takes the THEME's minor latin**,
+    /// not the engine default -- `+mn-lt`, the same tier ordinary shape
+    /// text has always resolved.
+    ///
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide5 is the fixture: its
+    /// theme names Arial for both slots and no cell run authors an
+    /// `a:latin`, so PowerPoint sets that table in Arial where this
+    /// engine set it in Carlito. "Passenger Vehicle Transportation Award
+    /// 2010" measures 488px of ink in PowerPoint's own export against
+    /// 441 here, and the row above it fitted one word more and wrapped
+    /// somewhere PowerPoint did not.
+    #[test]
+    fn table_run_face_falls_through_to_the_themes_minor_latin() {
+        let mut cell = table_cell("x", Some(1200), Default::default(), None);
+        let run = |tf: Option<&str>, cell: &mut crate::table::RawTableCell| {
+            cell.paragraphs[0].runs[0].typeface = tf.map(str::to_string);
+            cell.paragraphs[0].runs[0].clone()
+        };
+        let is = |got: &[u8], want: &[u8]| got == want;
+
+        let bare = run(None, &mut cell);
+        assert!(
+            is(
+                table_run_face(&bare, Some("Arial"), false, false),
+                crate::fonts::LIBERATION_SANS_REGULAR
+            ),
+            "a run authoring no a:latin must take the theme's Arial"
+        );
+        assert!(
+            is(
+                table_run_face(&bare, Some("Arial"), true, false),
+                crate::fonts::LIBERATION_SANS_BOLD
+            ),
+            "...at the weight the appearance asks for"
+        );
+        // The run's own face still wins over the theme's, which is the
+        // whole point of a fallback.
+        let owned = run(Some("Cambria"), &mut cell);
+        assert!(
+            is(
+                table_run_face(&owned, Some("Arial"), false, false),
+                crate::fonts::CALADEA_REGULAR
+            ),
+            "a run that names its own family beats the theme"
+        );
+        // A theme that names nothing, and a theme naming an unmapped
+        // family, both land on the engine default -- unchanged from
+        // before this tier existed.
+        let bare = run(None, &mut cell);
+        for theme in [None, Some("Futura Lt BT")] {
+            assert!(
+                is(
+                    table_run_face(&bare, theme, false, false),
+                    crate::fonts::CARLITO_REGULAR
+                ),
+                "theme {theme:?} must leave the generic default in place"
+            );
+        }
     }
 
     /// The *measurement* reads it too, not just the painter -- which is
@@ -20851,8 +20940,8 @@ mod build_glyph_runs_wrapping_tests {
 
         let mut differed = false;
         for width in (900_000..2_400_000).step_by(25_000) {
-            let a = layout_table_cell(&carlito, &plain_appearance, width);
-            let b = layout_table_cell(&cambria, &plain_appearance, width);
+            let a = layout_table_cell(&carlito, &plain_appearance, width, None);
+            let b = layout_table_cell(&cambria, &plain_appearance, width, None);
             if a.lines.len() != b.lines.len() {
                 differed = true;
                 break;
@@ -20873,8 +20962,8 @@ mod build_glyph_runs_wrapping_tests {
         // `poi_table_test2.pptx`'s own `sed diam nonumy` header.
         let text = "sed diam nonumy";
         let one_col = table_cell(text, None, crate::table::RawTableCellMargins::default(), None);
-        let narrow = layout_table_cell(&one_col, &plain_appearance, 1_016_000 - 182_880);
-        let wide = layout_table_cell(&one_col, &plain_appearance, 2_032_000 - 182_880);
+        let narrow = layout_table_cell(&one_col, &plain_appearance, 1_016_000 - 182_880, None);
+        let wide = layout_table_cell(&one_col, &plain_appearance, 2_032_000 - 182_880, None);
         assert!(
             narrow.lines.len() > wide.lines.len(),
             "the narrow measurement must be the one that wraps: \
@@ -20912,7 +21001,7 @@ mod build_glyph_runs_wrapping_tests {
             None,
         );
         cell.paragraphs[0].align = Some(AlignKind::Center);
-        let laid = layout_table_cell(&cell, &plain_appearance, CONTENT_W);
+        let laid = layout_table_cell(&cell, &plain_appearance, CONTENT_W, None);
         assert_eq!(laid.lines.len(), 1, "{laid:?}");
         let shift = laid.lines[0].align_shift_emu;
 
@@ -20922,14 +21011,14 @@ mod build_glyph_runs_wrapping_tests {
         let mut plain = cell.clone();
         plain.paragraphs[0].align = None;
         assert_eq!(
-            layout_table_cell(&plain, &plain_appearance, CONTENT_W).lines[0].align_shift_emu,
+            layout_table_cell(&plain, &plain_appearance, CONTENT_W, None).lines[0].align_shift_emu,
             0
         );
         // ...and so must an explicitly left-aligned one.
         let mut left = cell.clone();
         left.paragraphs[0].align = Some(AlignKind::Left);
         assert_eq!(
-            layout_table_cell(&left, &plain_appearance, CONTENT_W).lines[0].align_shift_emu,
+            layout_table_cell(&left, &plain_appearance, CONTENT_W, None).lines[0].align_shift_emu,
             0
         );
 
@@ -20940,7 +21029,7 @@ mod build_glyph_runs_wrapping_tests {
         let mut right = cell.clone();
         right.paragraphs[0].align = Some(AlignKind::Right);
         let slack =
-            layout_table_cell(&right, &plain_appearance, CONTENT_W).lines[0].align_shift_emu;
+            layout_table_cell(&right, &plain_appearance, CONTENT_W, None).lines[0].align_shift_emu;
         assert!(
             slack > 0,
             "a 12pt \"1.0\" is far narrower than a 1047749 EMU column"
@@ -20984,8 +21073,8 @@ mod build_glyph_runs_wrapping_tests {
         let mut bare = spaced.clone();
         bare.paragraphs[0].runs[0].text = "Care".to_string();
 
-        let a = layout_table_cell(&spaced, &plain_appearance, CONTENT_W);
-        let b = layout_table_cell(&bare, &plain_appearance, CONTENT_W);
+        let a = layout_table_cell(&spaced, &plain_appearance, CONTENT_W, None);
+        let b = layout_table_cell(&bare, &plain_appearance, CONTENT_W, None);
         assert_eq!(a.lines.len(), 1, "{a:?}");
         assert_eq!(b.lines.len(), 1, "{b:?}");
         assert_eq!(
@@ -21016,7 +21105,7 @@ mod build_glyph_runs_wrapping_tests {
             );
             cell.paragraphs[0].align = Some(algn);
             assert_eq!(
-                layout_table_cell(&cell, &plain_appearance, 1_800_000).lines[0].align_shift_emu,
+                layout_table_cell(&cell, &plain_appearance, 1_800_000, None).lines[0].align_shift_emu,
                 0,
                 "{algn:?}"
             );
@@ -21090,7 +21179,7 @@ mod build_glyph_runs_wrapping_tests {
             direct_fill: None,
             has_direct_border: false,
         };
-        let laid = layout_table_cell(&cell, &plain_appearance, 1_000_000);
+        let laid = layout_table_cell(&cell, &plain_appearance, 1_000_000, None);
         assert_eq!(laid.lines.len(), 1);
         assert_eq!(laid.lines[0].align_shift_emu, 0);
     }
@@ -21123,8 +21212,8 @@ mod build_glyph_runs_wrapping_tests {
         // what makes choosing between them load-bearing rather than
         // cosmetic: this cell spans three rows (1336294 EMU of height)
         // and one 1920875 EMU column.
-        let along_height = layout_table_cell(&cell, &plain_appearance, 1_336_294 - 274_320);
-        let along_width = layout_table_cell(&cell, &plain_appearance, 1_920_875 - 274_320);
+        let along_height = layout_table_cell(&cell, &plain_appearance, 1_336_294 - 274_320, None);
+        let along_width = layout_table_cell(&cell, &plain_appearance, 1_920_875 - 274_320, None);
         assert_ne!(
             along_height.lines.len(),
             along_width.lines.len(),
