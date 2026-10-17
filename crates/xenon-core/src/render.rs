@@ -12157,7 +12157,74 @@ fn build_glyph_runs(
         // The shape's own preset TEXT RECTANGLE, folded into those four
         // sides before anything reads them -- see `text_frame_insets`.
         let insets = text_frame_insets(insets, shape_id, scene);
+        // **This shape's own tallest run on each of its emitted lines.**
+        // A line box is as tall as the tallest thing set on it, so both
+        // the first baseline below and the per-line pitch further down
+        // are taken from this rather than from the entry that happens to
+        // start the line.
+        //
+        // **Only an entry that actually SETS something counts.** An empty
+        // run (`<a:t/>`) and a hard `a:br` both carry a resolved size and
+        // shape to no glyphs, and PowerPoint does not let either raise
+        // the box. `Test_Examples/pptx/poi_customGeo.pptx` slide6 is the
+        // fixture: its title paragraph is an empty run, a break,
+        // `sz="3600"` "ELA Standards Framework", a second empty run at
+        // the inherited placeholder size, then another break -- so
+        // counting the glyph-less run made that line 39.6pt tall and
+        // dropped the title about 6px below the export (blur 2.751 ->
+        // 3.038 on that slide alone). A line with no glyph-bearing entry
+        // at all falls back to its line-starting entry's size, which is
+        // the historical value bit-for-bit (REL-REQ-5).
+        //
+        // A run of pure whitespace does shape to glyphs and so does
+        // count. Nothing in this corpus separates that reading from
+        // excluding it, so the simpler one stands rather than an
+        // unmeasured carve-out.
+        //
+        // Built by a linear find rather than a map: a shape's emitted
+        // lines are few and arrive in line order, so this is the same
+        // small-N-clarity posture `resolved_paragraph_align` already
+        // takes, and it does not assume same-line entries are adjacent.
+        let mut tallest_sz_by_line: Vec<(u32, i32)> = Vec::new();
+        for (_, g) in &out[k..end] {
+            if g.glyphs.is_empty() {
+                continue;
+            }
+            match tallest_sz_by_line
+                .iter_mut()
+                .find(|(line, _)| *line == g.line_index)
+            {
+                Some((_, sz)) => *sz = (*sz).max(g.sz_centipt),
+                None => tallest_sz_by_line.push((g.line_index, g.sz_centipt)),
+            }
+        }
         let first = &out[k].1;
+        // The size the shape's own FIRST baseline is placed from: its
+        // first line's tallest glyph-bearing run, not whichever entry
+        // happens to start that line.
+        //
+        // **This is the reading that was measured at `+0.12` and
+        // rejected, re-measured after the glyph-less carve-out above
+        // landed, and it is now a gain.** That is not a reversal of the
+        // earlier result: the earlier attempt had no such carve-out, so
+        // an empty run or an `a:br` at a larger inherited size pushed a
+        // first line down with nothing set on it -- which is exactly
+        // what `poi_customGeo` slide6's title does. With glyph-less
+        // entries excluded, what is left is real text that really is
+        // taller, and PowerPoint really does make room for it.
+        //
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide21's `TextBox 8` is the fixture: its first
+        // paragraph opens with twelve spaces at the inherited 18pt and
+        // then runs "Teacher Professional Learning (PLCs)" at 32pt.
+        // Against that deck's own PowerPoint export the whole heading sat
+        // **17px high**, and one Carlito ascent of the 14pt size
+        // difference is 17.5px -- the error IS the size gap, not a
+        // constant.
+        let first_line_sz_centipt = tallest_sz_by_line
+            .iter()
+            .find(|(line, _)| *line == first.line_index)
+            .map_or(first.sz_centipt, |(_, sz)| *sz);
         // This shape's own `para_gaps` entries, in ascending `line_index`
         // order (built that way above — paragraphs are only ever appended
         // in increasing order) — a two-pointer walk alongside `out[k..end]`
@@ -12307,7 +12374,7 @@ fn build_glyph_runs(
         let base_top_offset = match first_gap.and_then(|g| g.authored_exact_ln_spc_emu) {
             Some(exact_advance_emu) => crate::text::exact_line_spacing_line_top_offset_emu(
                 insets,
-                first.sz_centipt,
+                first_line_sz_centipt,
                 first.font_bytes,
                 exact_advance_emu,
             ),
@@ -12316,7 +12383,7 @@ fn build_glyph_runs(
                     line_spacing_pct1000: first_line_spacing_pct1000,
                     ..insets
                 },
-                first.sz_centipt,
+                first_line_sz_centipt,
                 first.font_bytes,
                 shape_ln_spc_reduction,
             ),
@@ -12336,48 +12403,6 @@ fn build_glyph_runs(
         // one nor cross one (see that function's own doc comment for the
         // slide that measures the crossing).
         let mut prev_default_line_height_emu: Option<i64> = None;
-        // **This shape's own tallest run on each of its emitted lines.**
-        // A line box is as tall as the tallest thing set on it, so the
-        // DEFAULT pitch below is taken from this rather than from the
-        // entry that happens to start the line -- see the
-        // `own_default_line_height_emu` site for the fixture that
-        // measured the difference.
-        //
-        // Built by a linear find rather than a map: a shape's emitted
-        // lines are few and arrive in line order, so this is the same
-        // small-N-clarity posture `resolved_paragraph_align` already
-        // takes, and it does not assume same-line entries are adjacent.
-        //
-        // **Only an entry that actually SETS something counts.** An empty
-        // run (`<a:t/>`) and a hard `a:br` both carry a resolved size and
-        // shape to no glyphs, and PowerPoint does not let either raise
-        // the box. `Test_Examples/pptx/poi_customGeo.pptx` slide6 is the
-        // fixture: its title paragraph is an empty run, a break,
-        // `sz="3600"` "ELA Standards Framework", a second empty run at
-        // the inherited placeholder size, then another break -- so
-        // counting the glyph-less run made that line 39.6pt tall and
-        // dropped the title about 6px below the export (blur 2.751 ->
-        // 3.038 on that slide alone). A line with no glyph-bearing entry
-        // at all falls back to its line-starting entry's size, which is
-        // the historical value bit-for-bit (REL-REQ-5).
-        //
-        // A run of pure whitespace does shape to glyphs and so does
-        // count. Nothing in this corpus separates that reading from
-        // excluding it, so the simpler one stands rather than an
-        // unmeasured carve-out.
-        let mut tallest_sz_by_line: Vec<(u32, i32)> = Vec::new();
-        for (_, g) in &out[k..end] {
-            if g.glyphs.is_empty() {
-                continue;
-            }
-            match tallest_sz_by_line
-                .iter_mut()
-                .find(|(line, _)| *line == g.line_index)
-            {
-                Some((_, sz)) => *sz = (*sz).max(g.sz_centipt),
-                None => tallest_sz_by_line.push((g.line_index, g.sz_centipt)),
-            }
-        }
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
@@ -12437,9 +12462,12 @@ fn build_glyph_runs(
                     current_ln_spc_reduction,
                 );
                 let pitch_emu = if prev_line_index.is_none() {
-                    // The shape's own first line: legacy one-own-em
-                    // advance, see this pass's own doc comment above.
-                    own_sz_emu
+                    // The shape's own first line: one em of it, the
+                    // raster's own flat stacking term (see this pass's
+                    // own doc comment above). Of the LINE's size, so the
+                    // first baseline agrees with the `base_top_offset`
+                    // computed from the same size.
+                    i64::from(line_sz_centipt) * 127
                 } else if let Some(spec) = current_authored_ln_spc {
                     // An authored `a:lnSpc` is an explicit instruction
                     // and keeps its value outright, unspanned -- the
@@ -18720,6 +18748,96 @@ mod build_glyph_runs_wrapping_tests {
              paragraph 1 itself, it advances by exactly its own default \
              pitch (1.2em of its own size), not the prior paragraph's \
              wider authored advance: {glyph_runs:?}"
+        );
+    }
+
+    /// **The shape's own FIRST baseline follows its first line's tallest
+    /// run too**, not whichever entry happens to start that line -- the
+    /// same rule the per-line pitch follows, applied to the one line
+    /// that pitch never reaches.
+    ///
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+    /// id=5864.pptx` slide21's `TextBox 8` is the fixture: its first
+    /// paragraph opens with twelve spaces at the inherited 18pt and then
+    /// runs "Teacher Professional Learning (PLCs)" at 32pt. Against that
+    /// deck's own PowerPoint export the whole heading sat 17px high, and
+    /// one Carlito ascent of the 14pt difference is 17.5px -- the error
+    /// IS the size gap, not a constant offset.
+    ///
+    /// **This reading was measured at `+0.12` once and rejected.** It is
+    /// kept now because the glyph-less carve-out landed in between: the
+    /// earlier attempt let an empty run or an `a:br` at a larger
+    /// inherited size push a first line down with nothing set on it.
+    /// With those excluded, re-measuring gives `-4.97` over the corpus
+    /// and no regression at all.
+    #[test]
+    fn build_glyph_runs_places_the_first_baseline_from_its_lines_tallest_run() {
+        let small = 1800;
+        let big = 3200;
+        let baseline_of = |runs: Vec<ResolvedTextRun>| -> i64 {
+            let shape_id = runs[0].shape_id;
+            let scene = scene_with_shape_width(shape_id, 9_000_000);
+            let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
+            // Every entry of a line shares one baseline, so the first
+            // entry's is the line's.
+            baseline_emu(&glyph_runs[0].1)
+        };
+        // A line that opens small and continues large.
+        let mixed = ObjectId::from_key("first_line_mixed#1");
+        let mixed_baseline = baseline_of(vec![
+            run_with_text(mixed, 0, 0, "   ", small),
+            run_with_text(mixed, 0, 1, "Teacher", big),
+        ]);
+        // The same line set entirely in the large size.
+        let all_big = ObjectId::from_key("first_line_big#1");
+        let big_baseline = baseline_of(vec![run_with_text(all_big, 0, 0, "   Teacher", big)]);
+        // ...and entirely in the small one.
+        let all_small = ObjectId::from_key("first_line_small#1");
+        let small_baseline = baseline_of(vec![run_with_text(all_small, 0, 0, "   Teacher", small)]);
+
+        assert_eq!(
+            mixed_baseline, big_baseline,
+            "a first line that opens in 18pt and continues in 32pt must \
+             sit where an all-32pt line sits -- the tallest run decides"
+        );
+        assert!(
+            big_baseline > small_baseline,
+            "the test is only meaningful if the two sizes place the \
+             baseline differently at all: 32pt {big_baseline} vs 18pt \
+             {small_baseline}"
+        );
+    }
+
+    /// ...and a glyph-less run still does not raise it. The same
+    /// carve-out the per-line pitch has, at the first line -- which is
+    /// precisely where the earlier, rejected version of this rule went
+    /// wrong (`poi_customGeo` slide6's title opens with an empty run at
+    /// the larger inherited placeholder size).
+    #[test]
+    fn build_glyph_runs_first_baseline_ignores_a_glyphless_tall_run() {
+        let small = 1800;
+        let big = 3200;
+        let baseline_of = |runs: Vec<ResolvedTextRun>| -> i64 {
+            let shape_id = runs[0].shape_id;
+            let scene = scene_with_shape_width(shape_id, 9_000_000);
+            let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
+            let first = glyph_runs
+                .iter()
+                .find(|(_, g)| !g.glyphs.is_empty())
+                .expect("a glyph-bearing entry");
+            baseline_emu(&first.1)
+        };
+        let with_empty = ObjectId::from_key("first_line_empty_tall#1");
+        let got = baseline_of(vec![
+            run_with_text(with_empty, 0, 0, "", big),
+            run_with_text(with_empty, 0, 1, "Teacher", small),
+        ]);
+        let plain = ObjectId::from_key("first_line_plain#1");
+        let want = baseline_of(vec![run_with_text(plain, 0, 0, "Teacher", small)]);
+        assert_eq!(
+            got, want,
+            "an empty 32pt run must leave the first baseline exactly where \
+             the 18pt text alone puts it"
         );
     }
 
