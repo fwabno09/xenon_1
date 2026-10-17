@@ -660,6 +660,39 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // line, not the colour of the text, and that limit is recorded
         // here rather than discovered later.
         95_274
+    } else if t.eq_ignore_ascii_case("Segoe UI") {
+        // **The one arm in this table whose nearer-looking candidate
+        // lost.** `Segoe UI` is Microsoft's own UI face and has no free
+        // metric clone; it already reached Carlito through the
+        // unrecognized-name fallback, 8% narrow on every line it set.
+        //
+        // On the raw ratio Liberation Sans is the obvious home --
+        // `0.98851` of it against `1.08297` of Carlito over the slide
+        // text of all three decks that author `<a:latin
+        // typeface="Segoe UI"/>`. **An A/B of exactly that arm costs
+        // `+0.21` blur** (`poi_KEY02` 3.180 -> 3.392), and the
+        // dispersion says why: Segoe UI's per-character scatter about
+        // its own mean is `10.06%` RMS against Liberation Sans and
+        // `6.63%` against Carlito. A single width ratio can only correct
+        // the mean, so the face it is nearest ON AVERAGE is not
+        // necessarily the face it is nearest on the characters that
+        // actually get set.
+        //
+        // `1.07577`, measured over `poi_KEY02.pptx`'s own slide text --
+        // the one measurement point this arm reaches, and the honest
+        // scope for it. (A `hmtx`-only recomputation of the same scope
+        // gives `1.07507` at `5.67%` RMS; the shipped figure is the
+        // shaped one, which is what the renderer actually applies.)
+        // Worth **-1.164 blur** there, 3.208 -> 2.044.
+        //
+        // **Regular weight only.** Segoe UI Bold against Carlito Bold
+        // measures `1.13382` over the same three decks -- five points
+        // away from this one -- so bold Segoe UI is currently
+        // under-corrected. A weight-keyed second ratio is the obvious
+        // next step and is deliberately not asserted here until it has
+        // its own A/B, the same rule every other arm in this table was
+        // held to.
+        107_577
     } else if t.eq_ignore_ascii_case("Calibri Light") {
         // **A weight of Calibri, not a different family**, and it
         // already reached Carlito through the unrecognized-name fallback
@@ -971,6 +1004,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::Caladea
     } else if trimmed.eq_ignore_ascii_case("Franklin Gothic Medium")
         || trimmed.eq_ignore_ascii_case("Franklin Gothic Book")
+        || trimmed.eq_ignore_ascii_case("Segoe UI")
     {
         // Already where the unrecognized-name fallback put them. Named
         // explicitly so the width ratios below have a face they are
@@ -2815,11 +2849,18 @@ mod tests {
     /// has one now, and two measured ratios with it, so it has graduated
     /// to [`typeface_width_scale_for_tahoma_is_weight_keyed`] — the same
     /// path `Verdana` and `Lucida Sans Unicode` took out of here.
+    ///
+    /// `Segoe UI` stood here longest, and on purpose: it was not
+    /// unmapped for want of measuring but because the arm that its
+    /// metrics argued for — Liberation Sans — measured WORSE. It has now
+    /// graduated to [`typeface_width_scale_for_segoe_ui_is_measured`] on
+    /// a ratio against the face it already reached, which is a different
+    /// claim from the one that was rejected.
     #[test]
     fn typeface_width_scale_is_neutral_for_everything_it_has_not_measured() {
         for name in [
             "Arial", "Helvetica", "Calibri", "Times New Roman", "Courier New",
-            "Cambria Math", "Segoe UI", "Papyrus", "", "   ",
+            "Cambria Math", "Segoe UI Semibold", "Papyrus", "", "   ",
         ] {
             for bold in [false, true] {
                 assert_eq!(
@@ -3169,6 +3210,62 @@ mod tests {
         assert!(!typeface_is_heavy("Tahoma"));
     }
 
+    /// `Segoe UI` resolves to the Carlito it already reached, but now
+    /// through an arm of its own rather than the unrecognized-name
+    /// fallback. The family does not change; what changes is that the
+    /// ratio below has a face it is measured against and cannot be
+    /// silently re-pointed if that fallback ever moves (this table's own
+    /// Rule 1, the same reason `Tahoma` needed an arm before its ratios
+    /// could go in).
+    #[test]
+    fn family_for_typeface_keeps_segoe_ui_on_carlito_through_its_own_arm() {
+        for name in ["Segoe UI", "segoe ui", "  SEGOE UI  "] {
+            assert_eq!(family_for_typeface(name), FontFamily::Carlito, "{name}");
+        }
+        // Exact, not prefix. These are different designs -- the last two
+        // are symbol fonts -- and none of them is claimed. They reach
+        // Carlito too, but as the generic default, which is why they
+        // take no width correction.
+        for other in [
+            "Segoe",
+            "Segoe UI Light",
+            "Segoe UI Semibold",
+            "Segoe UI Black",
+            "Segoe UI Emoji",
+            "Segoe UI Symbol",
+            "Segoe Print",
+        ] {
+            assert_eq!(
+                typeface_width_scale_pct1000(other, false),
+                100_000,
+                "{other} is not Segoe UI and must take no correction"
+            );
+        }
+    }
+
+    /// The ratio itself. `1.07577` is measured over `poi_KEY02.pptx`'s
+    /// own slide text -- the one measurement point this arm reaches --
+    /// and is worth `-1.164` blur there.
+    ///
+    /// **Regular weight only, deliberately.** Segoe UI Bold against
+    /// Carlito Bold measures `1.13382`, five points away, so the bold
+    /// cut is under-corrected by this arm. That is recorded rather than
+    /// guessed at: a second ratio goes in when it has its own A/B, not
+    /// because the metrics suggest it.
+    #[test]
+    fn typeface_width_scale_for_segoe_ui_is_measured() {
+        assert_eq!(typeface_width_scale_pct1000("Segoe UI", false), 107_577);
+        // Case and surrounding space are not part of the key, exactly as
+        // for every other family here.
+        assert_eq!(typeface_width_scale_pct1000("  segoe ui  ", false), 107_577);
+        // Both weights take the one measured ratio while only one is
+        // measured. Pinned so that adding the bold figure is a visible
+        // change to this assertion rather than a silent one.
+        assert_eq!(typeface_width_scale_pct1000("Segoe UI", true), 107_577);
+        // Not a heavy design, so it does not force the bold face.
+        assert!(!typeface_is_heavy("Segoe UI"));
+    }
+
     /// `Arial Black` is an Arial and is substituted as one. It reached
     /// the generic Carlito default before -- a Calibri-metric face
     /// standing in for an Arial-metric one, 32.8% narrow against the
@@ -3225,19 +3322,20 @@ mod tests {
         // name's absence from the table, so the names left are ones that
         // remain genuinely unmapped.
         //
-        // `Segoe UI` is here on purpose and is the strongest of the three:
-        // it is not unmapped for want of measuring. Over this corpus it is
-        // `0.9881` of Liberation Sans against `1.0799` of Carlito, which
-        // argues for an arm -- and an A/B of exactly that arm costs blur
-        // rather than saving it. It was measured twice. The first run,
-        // before `resolve_slide_text_insets_with_chain` learned to inherit
-        // a placeholder's `a:bodyPr` insets, cost **+0.77** over the two
+        // `Segoe UI` stood in this list and no longer does, and the
+        // reason is worth keeping: what was rejected for it was the
+        // LIBERATION SANS arm, not a correction as such. That arm was
+        // measured twice. The first run, before
+        // `resolve_slide_text_insets_with_chain` learned to inherit a
+        // placeholder's `a:bodyPr` insets, cost **+0.77** over the two
         // points it reaches; most of that was the inset error being
-        // attributed to the font. Re-measured after that landed, the arm
-        // still costs **+0.21** (`poi_KEY02` 3.180 -> 3.392). Measured
-        // nearness is not sufficient grounds for an arm; a measured corpus
-        // gain is.
-        for name in ["Papyrus", "Segoe UI", "Futura Lt BT"] {
+        // attributed to the font. Re-measured after that landed, it still
+        // cost **+0.21** (`poi_KEY02` 3.180 -> 3.392). Segoe UI now has
+        // an explicit arm to the Carlito it was already reaching, so that
+        // its measured ratio has a face it is actually measured against
+        // (this table's own Rule 1) -- the family is unchanged, and this
+        // pin is about the family.
+        for name in ["Papyrus", "Futura Lt BT"] {
             assert_eq!(
                 family_for_typeface(name),
                 FontFamily::Carlito,
