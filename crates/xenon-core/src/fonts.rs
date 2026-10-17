@@ -765,13 +765,38 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // `poi_themes.pptx` slide9 is the fixture: its "Trek" theme
         // (`theme5`) names Franklin Gothic Medium as the major latin,
         // and PowerPoint's own export sets "SECTION HEADER IN THE TRECK
-        // THEME" in 815px of ink against this engine's 776 -- 4.8%
-        // narrow. That slide's own ratio is 1.047 rather than the 1.022
-        // recorded here because its title is all capitals, which Franklin
-        // Gothic sets relatively wider; the table keeps the
-        // corpus-weighted number every other row is measured the same
-        // way, rather than tuning one row to one slide.
-        102_248
+        // THEME" in 814px of ink.
+        //
+        // **Measured on the text as SET, not as authored**, and that is
+        // what moved this row. `a:rPr@cap="all"` is in force on both
+        // titles that reach this family, so the glyphs actually measured
+        // are capitals -- and Franklin Gothic sets capitals relatively
+        // wider against Carlito Bold than it sets lower case. Reading
+        // the `<a:t>` text without resolving `@cap` measures a string
+        // this engine never paints.
+        //
+        // Every corpus run that resolves to this family, size-weighted:
+        // `poi_themes` slide9's title at 36pt (`1.04721` as set),
+        // slide8's at 36pt (`1.05676`), and
+        // `poi_aascu...id=5864.pptx` slide11's 24pt body sentence, which
+        // authors no `@cap` and wants `1.02868`. That is `1.04283`
+        // together; the same three runs taken as authored give `1.03402`
+        // and the figure this row carried before was `1.02248`.
+        //
+        // **One scalar cannot serve both cases, and the cost is
+        // recorded rather than hidden.** The A/B of this change is
+        // `-0.469` on slide9 and `-0.206` on slide8 against `+0.116` on
+        // the mixed-case `poi_aascu...s11`, i.e. `-0.558` over the
+        // corpus. The capitalised runs dominate because they are larger
+        // and there are two of them, which is exactly what the
+        // size-weighting says.
+        //
+        // **What this does NOT fix.** slide9's title is still 1.489 of
+        // its own 1.831 blur after this change, against LibreOffice's
+        // 0.446 for the same band: LibreOffice can open the real
+        // Franklin Gothic Medium installed on this machine, and a width
+        // ratio corrects the line, never the letterforms.
+        104_283
     } else if t.eq_ignore_ascii_case("Franklin Gothic Book") {
         // A separate family name from `Medium`, not a weight of it, and
         // not heavy -- so this one really does take two numbers. The
@@ -3080,8 +3105,11 @@ mod tests {
             typeface_is_heavy("Franklin Gothic Medium"),
             "the Medium cut always selects the bold substitute"
         );
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", false), 102_248);
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", true), 102_248);
+        // Measured on the text as SET -- `cap="all"` resolved -- over
+        // every corpus run that reaches this family, size-weighted. See
+        // the arm itself for the three runs and the A/B.
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", false), 104_283);
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", true), 104_283);
 
         assert!(!typeface_is_heavy("Franklin Gothic Book"));
         assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", false), 102_888);
