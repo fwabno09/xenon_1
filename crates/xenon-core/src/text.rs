@@ -323,6 +323,28 @@ pub struct ResolvedTextRun {
     /// this module's own doc comment, and its cross-run-kerning tradeoff
     /// note).
     pub glyphs_emu: Vec<ShapedGlyphEmu>,
+    /// This run's own resolved `a:rPr@spc` — **character tracking** in
+    /// hundredths of a point (ECMA-376 21.1.2.3.9's `ST_TextPoint`),
+    /// added to every glyph's advance. `0` when nothing in the chain
+    /// authors one, which is almost every run in this corpus.
+    ///
+    /// `xenon_model::tree::RunProps::tracking_centipt` has carried the
+    /// attribute since the P0 lift and nothing read it -- the same shape
+    /// of gap `a:bodyPr@anchorCtr` and a SmartArt `a:ln@w` were both in.
+    /// `Test_Examples/pptx/poi_KEY02.pptx` is what found it: its master's
+    /// `p:titleStyle/a:lvl1pPr/a:defRPr` authors `spc="-150"`, and over
+    /// the title's thirty characters at 54pt that is -45pt = -60px of
+    /// width. PowerPoint's own export sets "Welcome to Internet Explorer
+    /// 9" in 924px where the untracked setting is 984.
+    ///
+    /// **Resolved on the same closest-wins chain as [`Self::sz_centipt`]**
+    /// -- the run's own `a:rPr`, then its paragraph's `a:pPr/a:defRPr`,
+    /// then the placeholder chain (the body's own `a:lstStyle`, the
+    /// layout/master candidate shapes', the master's `p:txStyles`), then
+    /// `p:defaultTextStyle` -- because it is a run property authored at
+    /// exactly the tiers `@sz` is, and `poi_KEY02`'s own value sits at the
+    /// master tier where a direct-properties-only reading would miss it.
+    pub tracking_centipt: i32,
     /// This run's own resolved `a:effectLst/a:outerShdw` text shadow, or
     /// `None` when nothing in the chain resolves one -- unlike
     /// [`Self::color`], there is no fabricated default here: "no shadow"
@@ -2704,6 +2726,13 @@ fn para_def_rpr_sz_centipt(para: &Paragraph) -> Option<i32> {
     extract_own_attr(text, 0, "sz")?.parse().ok()
 }
 
+/// One paragraph's own `a:pPr/a:defRPr@spc` — [`para_def_rpr_sz_centipt`]'s
+/// tracking twin, read the same way off the same element.
+fn para_def_rpr_tracking_centipt(para: &Paragraph) -> Option<i32> {
+    let text = para_def_rpr_text(para)?;
+    extract_own_attr(text, 0, "spc")?.parse().ok()
+}
+
 /// One paragraph's own `a:pPr/a:defRPr@`*attr* as an ECMA `xsd:boolean`
 /// -- [`para_def_rpr_sz_centipt`]'s on/off sibling, used for `@b`/`@i`.
 ///
@@ -2954,6 +2983,14 @@ fn default_text_style_spacing(
 /// `sz="1200"`.
 fn lst_style_lvl_def_rpr_sz(body_bag: &UnknownBag, level: u8) -> Option<i32> {
     lst_style_lvl_def_rpr_attr(body_bag, level, "sz")?
+        .parse()
+        .ok()
+}
+
+/// [`lst_style_lvl_def_rpr_sz`]'s tracking twin: an `a:lstStyle`'s own
+/// `a:lvlNpPr/a:defRPr@spc` at `level`, through the same generic reader.
+fn lst_style_lvl_def_rpr_tracking(body_bag: &UnknownBag, level: u8) -> Option<i32> {
+    lst_style_lvl_def_rpr_attr(body_bag, level, "spc")?
         .parse()
         .ok()
 }
@@ -5027,6 +5064,46 @@ fn resolve_shape_text_runs(
                     presentation_tree
                         .and_then(|pt| default_text_style_sz_centipt(pt, level))
                 });
+            // The tracking half of the same tier, walked exactly as
+            // `placeholder_sz_centipt` just above walks it: the body's
+            // own `a:lstStyle`, then the layout/master candidate shapes',
+            // then the master's `p:txStyles`, then `p:defaultTextStyle`.
+            // `poi_KEY02.pptx`'s own `spc="-150"` sits at the
+            // `p:txStyles` tier, which is why this tier exists at all --
+            // a direct-properties-only reading would miss it.
+            let placeholder_tracking_centipt = shape
+                .body
+                .as_ref()
+                .and_then(|b| lst_style_lvl_def_rpr_tracking(&b.unknown, level))
+                .or_else(|| shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_shape_tree,
+                        |candidate| {
+                            lst_style_lvl_def_rpr_tracking(
+                                &candidate.body.as_ref()?.unknown,
+                                level,
+                            )
+                        },
+                    )
+                    .map(|(spc, _level)| spc)
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_def_rpr_attr(mt, ph.ph_type.as_deref(), level, b"spc")
+                            .and_then(|v| v.parse().ok())
+                    })
+                }))
+                .or_else(|| {
+                    presentation_tree.and_then(|pt| {
+                        default_text_style_def_rpr_attr(pt, level, b"spc")
+                            .and_then(|v| v.parse().ok())
+                    })
+                });
             // This run's own placeholder-chain text-color tier -- see
             // [`placeholder_lst_style_color`]'s own doc comment. Computed
             // once per paragraph (same "level can differ paragraph-to-
@@ -5217,6 +5294,7 @@ fn resolve_shape_text_runs(
                 font_scale_pct1000,
                 default_sz_centipt,
                 placeholder_sz_centipt,
+                placeholder_tracking_centipt,
                 placeholder_color,
                 placeholder_shadow,
                 placeholder_caps,
@@ -5904,6 +5982,7 @@ fn resolve_paragraph_text_runs(
     font_scale_pct1000: Option<i32>,
     default_sz_centipt: i32,
     placeholder_sz_centipt: Option<i32>,
+    placeholder_tracking_centipt: Option<i32>,
     placeholder_color: Option<ResolvedColor>,
     placeholder_shadow: Option<ResolvedOuterShadow>,
     placeholder_caps: Option<CapsKind>,
@@ -5953,6 +6032,27 @@ fn resolve_paragraph_text_runs(
                 Some(scale) => autofit_scaled_sz_centipt(sz_centipt, scale),
                 None => sz_centipt,
             };
+            // `a:rPr@spc`, on the identical closest-wins chain the size
+            // just took -- see [`ResolvedTextRun::tracking_centipt`] for
+            // why it is resolved through the chain rather than directly,
+            // and for the `poi_KEY02.pptx` master tier that measured it.
+            // `0` is "nothing authored", which is almost every run, and
+            // leaves the advances bit-for-bit as they were.
+            //
+            // Deliberately NOT scaled by `font_scale_pct1000`. Autofit
+            // shrinks the type size; ECMA states `@spc` as an absolute
+            // measure in its own right, and PowerPoint's own autofit UI
+            // reports a font scale and a line-spacing reduction, never a
+            // tracking one. Nothing in this corpus authors both, so this
+            // is an untested reading rather than a measured one, and it
+            // is recorded as such.
+            let tracking_centipt = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.tracking_centipt)
+                .or_else(|| para_def_rpr_tracking_centipt(para))
+                .or(placeholder_tracking_centipt)
+                .unwrap_or(0);
             // The same closest-wins chain as size, one tier further:
             // (1) the run's own direct color, or its owning shape's own
             // `p:style/a:fontRef` ([`resolve_run_color_full`]'s own two
@@ -6094,6 +6194,7 @@ fn resolve_paragraph_text_runs(
                 sz_centipt,
                 color,
                 glyphs_emu,
+                tracking_centipt,
                 shadow,
                 highlight,
             })
@@ -6358,6 +6459,136 @@ mod tests {
              a:lvl1pPr/a:defRPr must reach a slide run that authors no \
              @b, and must beat the master p:txStyles' own b=\"0\": \
              {after:?}"
+        );
+    }
+
+    /// **`a:rPr@spc` walks the same chain `@sz` does**, and the master
+    /// `p:txStyles` tier is the one that matters.
+    /// `Test_Examples/pptx/poi_KEY02.pptx` authors its tracking nowhere
+    /// else: its master's `p:titleStyle/a:lvl1pPr/a:defRPr` carries
+    /// `spc="-150"` -- minus one and a half points per character -- and
+    /// over that slide's own title at 54pt that is 60px of width.
+    /// PowerPoint's own export sets the title in 924px where the
+    /// untracked setting is 984.
+    ///
+    /// A direct-properties-only reading would miss it entirely, which is
+    /// why this resolves through the placeholder chain rather than off
+    /// `a:rPr` alone.
+    #[test]
+    fn tracking_falls_through_to_the_masters_tx_styles_tier() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "t#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with("Tracked", None)])])),
+        )]);
+        let master_tree = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" spc="-150"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert_eq!(
+            runs[0].tracking_centipt, -150,
+            "the master p:titleStyle's own spc must reach a run that \
+             authors none: {runs:?}"
+        );
+        assert_eq!(
+            runs[0].sz_centipt, 4400,
+            "the size still resolves off the same a:defRPr, which pins \
+             that the two walk the one chain: {runs:?}"
+        );
+    }
+
+    /// A run that authors its own `@spc` beats the inherited tier, and a
+    /// run with no `@spc` anywhere in its chain resolves `0` -- never a
+    /// fabricated default. That zero is what keeps almost every run in
+    /// this corpus bit-for-bit unchanged.
+    #[test]
+    fn a_runs_own_spc_wins_and_absent_spc_is_zero() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let master_tree = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" spc="-150"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let mut own = r_pr_with_sz_and_color(None, None);
+        own.tracking_centipt = Some(200);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "t#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![
+                run_with("own", Some(own)),
+                run_with("inherited", None),
+            ])])),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs.len(), 2, "two runs: {runs:?}");
+        assert_eq!(
+            runs[0].tracking_centipt, 200,
+            "the run's own spc beats the master tier: {runs:?}"
+        );
+        assert_eq!(
+            runs[1].tracking_centipt, -150,
+            "its untracked neighbour still inherits -- resolved per run, \
+             not per shape: {runs:?}"
+        );
+
+        // Nothing anywhere in the chain: zero, not guessed.
+        let bare = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let none = resolve_slide_text_runs_with_chain(
+            &bare, None, None, None, None, None, &clr_map, &scheme,
+        );
+        assert_eq!(
+            none[0].tracking_centipt, 0,
+            "absent is zero: {none:?}"
+        );
+    }
+
+    /// The bottom tier of the same walk: `p:defaultTextStyle` reaches a
+    /// non-placeholder shape, exactly as it does for `@sz`.
+    #[test]
+    fn tracking_falls_through_to_the_default_text_style_tier() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="2600" spc="50"/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].tracking_centipt, 50,
+            "a non-placeholder shape must still reach the \
+             presentation's own defaultTextStyle spc: {runs:?}"
         );
     }
 
@@ -11789,6 +12020,9 @@ mod tests {
                 a: 255,
             },
             glyphs_emu: vec![],
+            // These test fixtures predate `a:rPr@spc`; nothing they
+            // exercise tracks, so zero -- the untracked advances.
+            tracking_centipt: 0,
             shadow: None,
             highlight: None,
         }

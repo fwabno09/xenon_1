@@ -4040,12 +4040,13 @@ fn layout_table_cell(
                 let end = range.end.min(b.end);
                 if start < end {
                     let (face, upem, sz) = faces[k];
-                    total = total.saturating_add(measure_substring_emu(
-                        &para_text[start..end],
-                        sz,
-                        face,
-                        upem,
-                    ));
+                    // `.0` is the advance total; this helper's own
+                    // callers do not track (a chart/table measure has no
+                    // run to read `@spc` off), so the glyph count it now
+                    // returns alongside is deliberately unused here.
+                    total = total.saturating_add(
+                        measure_substring_emu(&para_text[start..end], sz, face, upem).0,
+                    );
                 }
             }
             total
@@ -14172,17 +14173,124 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 fn scaled_advances(
     mut glyphs: Vec<xenon_layout::shape::ShapedGlyphEmu>,
     width_scale_pct1000: i32,
+    tracking_emu: i64,
 ) -> Vec<xenon_layout::shape::ShapedGlyphEmu> {
-    if width_scale_pct1000 == 100_000 {
+    if width_scale_pct1000 == 100_000 && tracking_emu == 0 {
         return glyphs;
     }
     for g in &mut glyphs {
-        g.x_advance = round_emu(
-            i128::from(g.x_advance) * i128::from(width_scale_pct1000),
-            100_000,
-        );
+        if width_scale_pct1000 != 100_000 {
+            g.x_advance = round_emu(
+                i128::from(g.x_advance) * i128::from(width_scale_pct1000),
+                100_000,
+            );
+        }
+        // **Tracking is ADDED, after the scale, once per glyph.**
+        // `a:rPr@spc` is an absolute measure in hundredths of a point
+        // (ECMA-376 21.1.2.3.9), not a factor, so it does not belong
+        // inside the multiply; and the substitution correction above
+        // exists to make the advances match the AUTHORED font's, which
+        // is what PowerPoint then tracks. Applying it the other way
+        // round would scale the authored tracking by the substitute's
+        // own width error.
+        //
+        // `saturating_add` rather than `+`: `@spc` is preserved as
+        // authored, so a pathological value must not overflow
+        // (REL-REQ-5). A negative tracking can legitimately drive one
+        // glyph's advance below zero -- PowerPoint lets letters overlap
+        // -- so it is deliberately not clamped at zero.
+        g.x_advance = g.x_advance.saturating_add(tracking_emu);
     }
     glyphs
+}
+
+/// `a:rPr@spc` (hundredths of a point) as EMU -- `12700` EMU per point,
+/// so one hundredth of a point is `127`.
+///
+/// Its own function rather than an inline multiply so the one conversion
+/// is stated once and every call site is visibly the same one.
+const fn tracking_emu(tracking_centipt: i32) -> i64 {
+    (tracking_centipt as i64) * 127
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::{scaled_advances, tracking_emu};
+    use xenon_layout::shape::ShapedGlyphEmu;
+
+    fn glyphs(advances: &[i64]) -> Vec<ShapedGlyphEmu> {
+        advances
+            .iter()
+            .map(|&a| ShapedGlyphEmu {
+                glyph_id: 1,
+                x_advance: a,
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            })
+            .collect()
+    }
+
+    /// `a:rPr@spc` is hundredths of a point and a point is 12700 EMU, so
+    /// one unit is 127 EMU. Stated once, here, so no call site has to
+    /// restate it.
+    #[test]
+    fn one_hundredth_of_a_point_is_127_emu() {
+        assert_eq!(tracking_emu(100), 12_700, "one point");
+        assert_eq!(tracking_emu(-150), -19_050, "poi_KEY02's own -1.5pt");
+        assert_eq!(tracking_emu(0), 0);
+    }
+
+    /// **Tracking is added AFTER the scale, once per glyph.** The width
+    /// correction exists to make a substituted face's advances match the
+    /// authored font's, which is what PowerPoint then tracks; folding
+    /// the tracking into the multiply would scale the authored value by
+    /// the substitute's own width error.
+    #[test]
+    fn tracking_is_added_after_the_scale_once_per_glyph() {
+        let out = scaled_advances(glyphs(&[1000, 2000]), 200_000, -100);
+        assert_eq!(
+            out.iter().map(|g| g.x_advance).collect::<Vec<_>>(),
+            vec![1900, 3900],
+            "each advance doubles, then loses 100 -- not (1000 - 100) * 2"
+        );
+    }
+
+    /// No scale and no tracking returns the glyphs untouched, which is
+    /// almost every run in this corpus and is what keeps them
+    /// bit-for-bit identical.
+    #[test]
+    fn no_scale_and_no_tracking_is_a_no_op() {
+        let before = glyphs(&[1000, 2000, 3000]);
+        let after = scaled_advances(before.clone(), 100_000, 0);
+        assert_eq!(
+            after.iter().map(|g| g.x_advance).collect::<Vec<_>>(),
+            before.iter().map(|g| g.x_advance).collect::<Vec<_>>()
+        );
+    }
+
+    /// Tracking alone, with no scale, still applies -- the early return
+    /// must not swallow it.
+    #[test]
+    fn tracking_applies_without_a_scale() {
+        let out = scaled_advances(glyphs(&[1000, 1000]), 100_000, 250);
+        assert_eq!(
+            out.iter().map(|g| g.x_advance).collect::<Vec<_>>(),
+            vec![1250, 1250]
+        );
+    }
+
+    /// A negative tracking may legitimately drive one glyph's advance
+    /// below zero -- PowerPoint lets letters overlap -- so it is not
+    /// clamped, and a pathological authored value saturates rather than
+    /// overflowing (REL-REQ-5).
+    #[test]
+    fn negative_tracking_is_not_clamped_and_cannot_overflow() {
+        let out = scaled_advances(glyphs(&[100]), 100_000, -500);
+        assert_eq!(out[0].x_advance, -400, "overlap is a real answer");
+        let out = scaled_advances(glyphs(&[i64::MAX]), 100_000, 1);
+        assert_eq!(out[0].x_advance, i64::MAX, "saturates, never wraps");
+    }
 }
 
 /// [`reshape_glyphs`], but a literal Tab advances the pen to its stop
@@ -14203,14 +14311,15 @@ fn reshape_glyphs_tabbed(
     font_bytes: &[u8],
     mar_l_emu: i64,
     width_scale_pct1000: i32,
+    tracking_emu: i64,
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     if !text.contains('\t') {
         return reshape_glyphs(text, sz_centipt, font_bytes)
-            .map(|g| scaled_advances(g, width_scale_pct1000));
+            .map(|g| scaled_advances(g, width_scale_pct1000, tracking_emu));
     }
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     xenon_layout::shape::shape_emu_with_tabs(font_bytes, text, sz_centipt, upem, mar_l_emu)
-        .map(|g| scaled_advances(g, width_scale_pct1000))
+        .map(|g| scaled_advances(g, width_scale_pct1000, tracking_emu))
 }
 
 /// [`measure_substring_emu`], counting a Tab's own advance so the line
@@ -14223,20 +14332,30 @@ fn measure_substring_tabbed_emu(
     upem: u16,
     mar_l_emu: i64,
     width_scale_pct1000: i32,
+    tracking_emu: i64,
 ) -> i64 {
     if !s.contains('\t') {
-        let plain = measure_substring_emu(s, sz_centipt, font_bytes, upem);
-        if width_scale_pct1000 == 100_000 {
-            return plain;
-        }
-        return round_emu(
-            i128::from(plain) * i128::from(width_scale_pct1000),
-            100_000,
-        );
+        // The measure has to count the tracking the painter will add, or
+        // a tracked line wraps where its untracked width says rather
+        // than where it is actually set. `measure_substring_emu` returns
+        // the glyph count alongside the total for exactly this -- the
+        // count is the SHAPER's, not `s.chars().count()`, so a cluster
+        // that shapes to one glyph is tracked once as PowerPoint tracks
+        // it.
+        let (plain, glyph_count) = measure_substring_emu(s, sz_centipt, font_bytes, upem);
+        let scaled = if width_scale_pct1000 == 100_000 {
+            plain
+        } else {
+            round_emu(
+                i128::from(plain) * i128::from(width_scale_pct1000),
+                100_000,
+            )
+        };
+        return scaled.saturating_add(tracking_emu.saturating_mul(glyph_count));
     }
     xenon_layout::shape::shape_emu_with_tabs(font_bytes, s, sz_centipt, upem, mar_l_emu)
         .map_or(0, |glyphs| {
-            scaled_advances(glyphs, width_scale_pct1000)
+            scaled_advances(glyphs, width_scale_pct1000, tracking_emu)
                 .iter()
                 .map(|g| g.x_advance)
                 .sum()
@@ -14278,6 +14397,7 @@ fn wrap_single_run_paragraph(
             upem,
             mar_l_emu,
             width_scale_pct1000,
+            tracking_emu(run.tracking_centipt),
         );
     if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
@@ -14292,6 +14412,7 @@ fn wrap_single_run_paragraph(
             upem,
             mar_l_emu,
             width_scale_pct1000,
+            tracking_emu(run.tracking_centipt),
         )
     });
     if tokens.is_empty() {
@@ -14324,6 +14445,7 @@ fn wrap_single_run_paragraph(
                 upem,
                 mar_l_emu,
                 width_scale_pct1000,
+                tracking_emu(run.tracking_centipt),
             )
         },
     );
@@ -14346,6 +14468,7 @@ fn wrap_single_run_paragraph(
                     font_bytes,
                     mar_l_emu,
                     width_scale_pct1000,
+                    tracking_emu(run.tracking_centipt),
                 )?;
             entries.push((
                 run.shape_id,
@@ -14546,6 +14669,7 @@ fn wrap_multi_run_paragraph(
                 upem,
                 mar_l_emu,
                 width_scale_pct1000,
+                tracking_emu(run.tracking_centipt),
             )
         })
         .sum();
@@ -14622,6 +14746,7 @@ fn wrap_multi_run_paragraph(
                         font_bytes,
                         mar_l_emu,
                         width_scale_pct1000,
+                        tracking_emu(run.tracking_centipt),
                     )?;
                 entries.push((
                     run.shape_id,
@@ -14700,6 +14825,7 @@ fn measure_paragraph_range_emu(
                 upem,
                 mar_l_emu,
                 width_scale_pct1000,
+                tracking_emu(run.tracking_centipt),
             );
         }
     }
@@ -14777,17 +14903,26 @@ fn measure_paragraph_tokens(
 /// own advance, so a stray zero here cannot corrupt any other token's own
 /// placement, only (in the unreachable failure case) under-measure this
 /// one token.
-fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16) -> i64 {
+fn measure_substring_emu(
+    s: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+    upem: u16,
+) -> (i64, i64) {
     xenon_layout::shape::RustybuzzShaper
         .shape(font_bytes, &xenon_layout::shape::shapeable_text(s))
         .map(|shaped| {
-            shaped
+            let total = shaped
                 .glyphs
                 .iter()
                 .map(|g| g.to_emu(i64::from(sz_centipt), upem).x_advance)
-                .sum()
+                .sum();
+            // The count travels with the total so a caller adding
+            // per-glyph tracking does not have to shape the same string
+            // a second time to learn it.
+            (total, i64::try_from(shaped.glyphs.len()).unwrap_or(0))
         })
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
 }
 
 /// [`ResolvedTextRun`] -> the raster layer's own [`GlyphRunPaint`] —
@@ -14900,12 +15035,26 @@ fn text_run_to_glyph_run(
         && shaping_sz_centipt == run.sz_centipt
         && width_scale_pct1000 == 100_000
     {
-        run.glyphs_emu
+        // `run.glyphs_emu` carries the UNTRACKED advances -- `a:rPr@spc`
+        // is added on the way out, not baked into the shaped run -- so a
+        // tracked run still needs the pass below. It is deliberately not
+        // a reshape: the glyphs are already right for this face and size
+        // (that is what this arm's own condition establishes), and
+        // reshaping them instead measurably moves a handful of slides
+        // that author a negligible `spc="-1"`. With no tracking and no
+        // scale, `scaled_advances` returns the vector untouched, so every
+        // untracked run keeps the free path it always had.
+        scaled_advances(
+            run.glyphs_emu,
+            100_000,
+            tracking_emu(run.tracking_centipt),
+        )
     } else {
         scaled_advances(
             reshape_glyphs(&run.text, shaping_sz_centipt, selected_font_bytes)
                 .unwrap_or_else(|| run.glyphs_emu.clone()),
             width_scale_pct1000,
+            tracking_emu(run.tracking_centipt),
         )
     };
     (
@@ -15001,6 +15150,9 @@ mod glyph_run_conversion_tests {
                 a: 255,
             },
             glyphs_emu: vec![],
+            // These test fixtures predate `a:rPr@spc`; nothing they
+            // exercise tracks, so zero -- the untracked advances.
+            tracking_centipt: 0,
             shadow: None,
             highlight: None,
         }
@@ -15570,6 +15722,9 @@ mod build_glyph_runs_wrapping_tests {
                 a: 255,
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
+            // These test fixtures predate `a:rPr@spc`; nothing they
+            // exercise tracks, so zero -- the untracked advances.
+            tracking_centipt: 0,
             shadow: None,
             highlight: None,
         }
@@ -15601,6 +15756,9 @@ mod build_glyph_runs_wrapping_tests {
                 a: 255,
             },
             glyphs_emu: vec![],
+            // These test fixtures predate `a:rPr@spc`; nothing they
+            // exercise tracks, so zero -- the untracked advances.
+            tracking_centipt: 0,
             shadow: None,
             highlight: None,
         }
