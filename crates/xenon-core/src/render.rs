@@ -2931,7 +2931,26 @@ fn resolve_slide_render_inputs(
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_styles, cell_widths, cell_glyph_runs) =
+    // `a:tbl/a:tblPr/a:effectLst` -> the table's own drop shadow, through
+    // the SAME span reader a `dsp:sp`'s effect list already goes through
+    // (`crate::diagram::outer_shadow_in_diagram_sp_pr`) -- the colour is
+    // an `EG_ColorChoice` with its own transform chain and only
+    // `crate::theme` can resolve one. A table that authors no effect
+    // list, or one with no recognized `a:outerShdw`, contributes no
+    // entry and paints exactly as before.
+    let table_shadows: Vec<(ObjectId, ResolvedOuterShadow)> = tables
+        .iter()
+        .filter_map(|(frame_id, table)| {
+            let span = table.tbl_pr.effect_lst.as_ref()?;
+            crate::diagram::outer_shadow_in_diagram_sp_pr(
+                span.as_bytes(),
+                &clr_map,
+                &scheme,
+            )
+            .map(|sh| (*frame_id, sh))
+        })
+        .collect();
+    let (cell_shapes, cell_strokes, cell_styles, cell_widths, cell_glyph_runs, cell_shadow_fills) =
         table_cell_paint_additions(
             &tables,
             &scene,
@@ -2939,7 +2958,10 @@ fn resolve_slide_render_inputs(
             &table_cell_borders,
             &table_run_appearances,
             font_scheme.minor_latin.as_deref(),
+            &fills,
+            &table_shadows,
         );
+    fills.extend(cell_shadow_fills);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
@@ -4337,12 +4359,20 @@ fn table_cell_paint_additions(
     // The theme's own `a:minorFont/a:latin` (`+mn-lt`), for a cell run
     // that names no face of its own -- see `table_run_face`.
     theme_minor_latin: Option<&str>,
+    // Every fill resolved so far, cell fills included -- read only, so a
+    // shadowed table's filled cells cast a filled shadow rather than a
+    // grid-only one.
+    fills_so_far: &[(ObjectId, Rgba8)],
+    // `a:tbl/a:tblPr/a:effectLst/a:outerShdw`, already resolved, per
+    // table frame -- see `table_shadow_additions` for what it paints.
+    table_shadows: &[(ObjectId, ResolvedOuterShadow)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, i64)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Rgba8)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
@@ -4358,10 +4388,14 @@ fn table_cell_paint_additions(
         ..StrokeStyle::default()
     };
 
+    // Where each table's own emitted shapes begin, so a shadowed table
+    // can find exactly its own and no one else's after the loop.
+    let mut table_spans: Vec<(ObjectId, usize)> = Vec::new();
     for (frame_id, table) in tables {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
+        table_spans.push((*frame_id, shapes.len()));
         let (origin_x, origin_y, _, frame_bottom) = frame_shape.device_aabb();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
@@ -5174,7 +5208,119 @@ fn table_cell_paint_additions(
         }
     }
 
-    (shapes, strokes, styles, widths_out, glyph_runs)
+    let shadow_fills = table_shadow_additions(
+        &table_spans,
+        table_shadows,
+        fills_so_far,
+        &mut shapes,
+        &mut strokes,
+        &mut styles,
+        &mut widths_out,
+    );
+    (
+        shapes,
+        strokes,
+        styles,
+        widths_out,
+        glyph_runs,
+        shadow_fills,
+    )
+}
+
+/// `a:tbl/a:tblPr/a:effectLst/a:outerShdw` — **the table's own grid and
+/// cell fills, painted again at the shadow's offset in the shadow's
+/// colour, behind the table itself.**
+///
+/// A table is not a shape: it has no `p:spPr`, so the per-shape outer-
+/// shadow path every `p:sp` uses cannot reach it, and its silhouette is
+/// not one quad but a grid of thin lines and filled cells. This engine
+/// painted nothing at all for it. `Test_Examples/pptx/
+/// lo_oox_table-shadow.pptx` is the fixture: its `a:tblPr` authors
+/// `dist="127000" dir="2700000"` in `FF0000`, and against PowerPoint's
+/// own export this engine laid down **43% less ink than PowerPoint**
+/// (ink-mass ratio `0.5696`, with 96% of the slide's whole blur cost in
+/// the one band the table occupies).
+///
+/// **What PowerPoint paints there, measured from that export**: the red
+/// appears on exactly three kinds of row — the table's top border row
+/// (852px wide), its bottom border rows (855px), and every row between
+/// them at 3px, which is the left edge, the one interior column divider
+/// and the right edge. So the shadow is the GRID, divider included, and
+/// **not the text**: the cells set "A1"/"B1" and no red falls where
+/// their glyphs would cast. The offset is `+10, +10` device px against
+/// `dist * cos/sin(45 degrees) = 9.43`, and the geometry is hard-edged.
+///
+/// **Scope, stated rather than implied.** Each emitted piece casts its
+/// own shadow, so the union is right for an opaque shadow and would
+/// double-darken where two pieces overlap under a translucent one; no
+/// corpus table authors a translucent one. `@blurRad` is honoured by
+/// declining: a blurred table shadow paints nothing here rather than a
+/// hard edge where PowerPoint draws a soft one, which is the same
+/// "absent beats wrong" posture the rest of this module takes.
+fn table_shadow_additions(
+    table_spans: &[(ObjectId, usize)],
+    table_shadows: &[(ObjectId, ResolvedOuterShadow)],
+    fills_so_far: &[(ObjectId, Rgba8)],
+    shapes: &mut Vec<ResolvedShape>,
+    strokes: &mut Vec<(ObjectId, Rgba8)>,
+    styles: &mut Vec<(ObjectId, StrokeStyle)>,
+    widths_out: &mut Vec<(ObjectId, i64)>,
+) -> Vec<(ObjectId, Rgba8)> {
+    let mut shadow_shapes: Vec<ResolvedShape> = Vec::new();
+    let mut shadow_fills: Vec<(ObjectId, Rgba8)> = Vec::new();
+    let mut shadow_strokes: Vec<(ObjectId, Rgba8)> = Vec::new();
+    let mut shadow_styles: Vec<(ObjectId, StrokeStyle)> = Vec::new();
+    let mut shadow_widths: Vec<(ObjectId, i64)> = Vec::new();
+    for (idx, (frame_id, start)) in table_spans.iter().enumerate() {
+        let Some((_, shadow)) = table_shadows.iter().find(|(id, _)| id == frame_id) else {
+            continue;
+        };
+        if shadow.blur_emu != 0 || shadow.color.a == 0 {
+            continue; // see this function's own doc comment
+        }
+        let end = table_spans
+            .get(idx + 1)
+            .map_or(shapes.len(), |(_, next)| *next);
+        let color = resolved_color_to_rgba8(shadow.color);
+        for (i, shape) in shapes[*start..end].iter().enumerate() {
+            let paints_fill = fills_so_far.iter().any(|(id, _)| *id == shape.id);
+            let paints_stroke = strokes.iter().any(|(id, _)| *id == shape.id);
+            if !paints_fill && !paints_stroke {
+                continue; // nothing to cast
+            }
+            let id = frame_id.child_key(&format!(":shdw{i}"));
+            shadow_shapes.push(ResolvedShape {
+                id,
+                local_off: (
+                    shape.local_off.0.saturating_add(shadow.dx_emu),
+                    shape.local_off.1.saturating_add(shadow.dy_emu),
+                ),
+                ..shape.clone()
+            });
+            if paints_fill {
+                shadow_fills.push((id, color));
+            }
+            if paints_stroke {
+                shadow_strokes.push((id, color));
+                if let Some((_, s)) = styles.iter().find(|(sid, _)| *sid == shape.id) {
+                    shadow_styles.push((id, *s));
+                }
+                if let Some((_, w)) = widths_out.iter().find(|(wid, _)| *wid == shape.id) {
+                    shadow_widths.push((id, *w));
+                }
+            }
+        }
+    }
+    if shadow_shapes.is_empty() {
+        return Vec::new();
+    }
+    // **Behind**, which for this scene vector means first: the raster's
+    // own paint loop walks it in order.
+    shapes.splice(0..0, shadow_shapes);
+    strokes.extend(shadow_strokes);
+    styles.extend(shadow_styles);
+    widths_out.extend(shadow_widths);
+    shadow_fills
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide

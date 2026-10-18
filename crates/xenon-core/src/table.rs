@@ -104,6 +104,21 @@ pub struct RawTblPr {
     /// absent or empty — [`crate::table_style::TableStyleList::
     /// style_for`]'s own `def`-fallback edge case.
     pub table_style_id: Option<String>,
+    /// `a:tblPr/a:effectLst`'s own verbatim span, element included, or
+    /// `None` when `a:tblPr` authors no effect list.
+    ///
+    /// **A span rather than a parsed effect**, for the same reason
+    /// `crate::diagram`'s own `RawDspShape::effect_lst` is one: the
+    /// shadow's colour is an `EG_ColorChoice` with its own transform
+    /// chain, and only `crate::theme` can turn that into RGB. This
+    /// module lifts; it does not resolve.
+    ///
+    /// `Test_Examples/pptx/lo_oox_table-shadow.pptx` is the fixture --
+    /// its `a:tblPr` authors `<a:outerShdw dist="127000" dir="2700000"
+    /// algn="tl" rotWithShape="0"><a:srgbClr val="FF0000"/>`, and
+    /// PowerPoint's own export paints the table's grid again 9.4px down
+    /// and right in red, behind the table.
+    pub effect_lst: Option<String>,
 }
 
 /// One `a:tbl`, narrowly lifted (see the module's own doc comment for the
@@ -560,6 +575,20 @@ fn parse_tbl_pr(tbl_text: &str) -> RawTblPr {
         .map(|rel_start| tblpr_start + rel_start)
         .map(|abs_start| element_text_in(tbl_text, abs_start, "tableStyleId"))
         .filter(|s| !s.is_empty());
+    // The whole `a:effectLst` element, from inside `a:tblPr`'s own span
+    // so a cell's or a style's effect list can never be mistaken for the
+    // table's -- the same containment `tableStyleId` above relies on.
+    let effect_lst = find_tag_start(&tbl_text[tblpr_start..tblpr_end], "effectLst")
+        .map(|rel_start| tblpr_start + rel_start)
+        .and_then(|abs_start| {
+            // `find_tag_start` reports the tag NAME's own position, one
+            // past the `<` (that is what `extract_own_attr` above wants
+            // from it), and a span reader needs the whole element --
+            // including the angle bracket, or it sees no element at all.
+            let open = abs_start.checked_sub(1)?;
+            find_tag_close(tbl_text, abs_start, "effectLst")
+                .map(|abs_end| tbl_text[open..abs_end].to_string())
+        });
     RawTblPr {
         first_row: attr_bool_on(tbl_text, tblpr_start, "firstRow"),
         last_row: attr_bool_on(tbl_text, tblpr_start, "lastRow"),
@@ -568,6 +597,7 @@ fn parse_tbl_pr(tbl_text: &str) -> RawTblPr {
         band_row: attr_bool_on(tbl_text, tblpr_start, "bandRow"),
         band_col: attr_bool_on(tbl_text, tblpr_start, "bandCol"),
         table_style_id,
+        effect_lst,
     }
 }
 
@@ -1420,6 +1450,8 @@ mod tests {
                 band_row: true,
                 band_col: false,
                 table_style_id: Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}".to_string()),
+                // This real fixture's `a:tblPr` authors no effect list.
+                effect_lst: None,
             }
         );
 
@@ -1430,6 +1462,39 @@ mod tests {
                 assert_eq!(cell.direct_fill, None);
             }
         }
+    }
+
+    /// **The whole element, angle bracket included.** The span goes to
+    /// a reader that parses it as XML, so one missing `<` is the
+    /// difference between a shadow and nothing -- and nothing is exactly
+    /// what it rendered while this captured `find_tag_start`'s own
+    /// name-position instead of the element's.
+    /// REQ: SPEC-16 (table drop shadow)
+    #[test]
+    fn parse_tbl_pr_captures_the_whole_effect_lst_element() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1"><a:effectLst><a:outerShdw dist="127000" dir="2700000" algn="tl"><a:srgbClr val="FF0000"/></a:outerShdw></a:effectLst></a:tblPr><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        let span = table.tbl_pr.effect_lst.as_deref().expect("the effect list");
+        assert!(span.starts_with("<a:effectLst>"), "{span}");
+        assert!(span.ends_with("</a:effectLst>"), "{span}");
+        assert!(span.contains(r#"dist="127000""#), "{span}");
+        assert!(span.contains(r#"val="FF0000""#), "{span}");
+        // The flags beside it still read, so capturing the span did not
+        // disturb the attribute scan that shares `a:tblPr`'s own range.
+        assert!(table.tbl_pr.first_row);
+        assert!(!table.tbl_pr.band_row);
+    }
+
+    /// A table with no effect list of its own contributes no span, and
+    /// therefore no shadow -- absent, never a fabricated default.
+    #[test]
+    fn parse_tbl_pr_has_no_effect_lst_when_the_table_authors_none() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr bandRow="1"/><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        assert_eq!(table.tbl_pr.effect_lst, None);
+        assert_eq!(RawTblPr::default().effect_lst, None);
     }
 
     #[test]
@@ -1456,6 +1521,7 @@ mod tests {
                 band_row: false,
                 band_col: true,
                 table_style_id: None,
+                effect_lst: None,
             }
         );
     }
