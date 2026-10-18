@@ -48,7 +48,7 @@
 //! | `META_SELECTCLIPREGION` | the index-0 "no region" form only, which resets the clip to the whole surface. Any other index bails: no region object can exist, because `META_CREATEREGION` bails |
 //! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_DIBBITBLT` | `SRCCOPY`(`0x00CC0020`) only, carrying an uncompressed bottom-up 24-bit `BI_RGB` `BITMAPINFOHEADER` DIB, blitted whole and 1:1 ([`read_dib`]/[`blit_dib`]). Every other raster op, header form, bit depth, compression and a partial source rectangle bail |
-//! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`) and `SRCPAINT`(`0x00EE0086`) -- the last two being the AND-mask/OR-image pair every Windows icon blit is made of ([`ROP_SRCAND`]). The DIB is any form [`read_dib_parts`] admits; the source rectangle must still be the whole bitmap at the origin, but the destination may stretch it ([`blit_dib_rop`]). Every other raster op and DIB form bails |
+//! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`), `SRCPAINT`(`0x00EE0086`) and `SRCINVERT`(`0x00660046`) -- the last three being the AND-mask/OR-or-XOR-image pair every Windows icon blit is made of ([`ROP_SRCAND`], [`ROP_SRCINVERT`]). The DIB is any form [`read_dib_parts`] admits; the source rectangle may select part of the bitmap, in top-down image coordinates ([`crop_dib`]), but must lie wholly inside it, and the destination may stretch it ([`blit_dib_rop`]). Onto an unpainted pixel an op paints only where its result is the same for every backdrop. Every other raster op and DIB form bails |
 //! | `META_EXTTEXTOUT` | `ETO_CLIPPED` only, with the per-character `Dx` advance array present and an all-ASCII string ([`paint_ext_text`]). The record's own advances place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
 //! | `META_CREATEFONTINDIRECT` | the `LOGFONT`'s height/escapement/orientation/weight/italic/underline/face, resolved to real face bytes through [`WmfFaces`]. Nothing is refused here -- a font may be created and never drawn with -- so every refusal lives at [`paint_ext_text`] |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
@@ -407,11 +407,27 @@ pub(crate) const ROP_SRCCOPY: u32 = 0x00CC_0020;
 /// own footprint to black), then the 24-bit color bitmap is `OR`ed over
 /// the hole. Every `META_DIBSTRETCHBLT` in `lo_sd_activex_picture`'s 17
 /// ActiveX previews is one half of exactly that pair or a plain
-/// `SRCCOPY`; no other op is accepted, and in particular no op *without*
-/// a source operand is (see [`ROP_SRCCOPY`] for why the presence of a
-/// source is what keeps the destination rectangle at a known offset).
+/// `SRCCOPY`; apart from the XOR form of the pair ([`ROP_SRCINVERT`]) no
+/// other op is accepted, and in particular no op *without* a source
+/// operand is (see [`ROP_SRCCOPY`] for why the presence of a source is
+/// what keeps the destination rectangle at a known offset).
 pub(crate) const ROP_SRCAND: u32 = 0x0088_00C6;
 pub(crate) const ROP_SRCPAINT: u32 = 0x00EE_0086;
+
+/// `SRCINVERT` (`D ^ S`): the colour half of the same icon idiom when the
+/// producer pairs the 1-bit AND mask with an **XOR** image instead of an
+/// OR one. The two end the same way -- the mask has already punched the
+/// glyph's footprint to black, and over black `D ^ S` and `D | S` are both
+/// just `S` -- so the pair differs only in what the colour bitmap may hold
+/// *outside* the footprint (XOR needs black there, OR needs nothing).
+/// `poi_bug64693`'s and `poi_bug62513`'s OLE icon previews are this pair:
+/// 10 `SRCINVERT` records in the corpus, every one the second half of a
+/// `SRCAND` mask.
+///
+/// Like [`ROP_SRCAND`]/[`ROP_SRCPAINT`] it is source-bearing, so the
+/// record carries no `Reserved` word and every field sits at a known
+/// offset.
+pub(crate) const ROP_SRCINVERT: u32 = 0x0066_0046;
 
 /// `COLORREF`'s `PALETTERGB` form marker -- see [`colorref_to_rgb`] for
 /// why this one resolves and `PALETTEINDEX` does not.
@@ -1723,6 +1739,44 @@ fn read_dib_parts(bmi: &[u8], bits: Option<&[u8]>) -> Option<Dib> {
     })
 }
 
+/// The `width x height` sub-bitmap of `dib` whose upper-left texel is
+/// `(x, y)`, in **top-down image coordinates** -- `y = 0` is the picture's
+/// own top row, which is the *last* row of a bottom-up `BI_RGB` file.
+/// [`Dib::rgba`] is already flipped to top-down, so this is a plain
+/// row-by-row copy and no orientation question survives into it.
+///
+/// `None` for a rectangle that is empty, has a negative origin, or is not
+/// wholly inside the bitmap: there are no pixels to read, and nothing in
+/// the corpus says what GDI substitutes for the ones that would be missing.
+///
+/// Why the origin is the top and not the bottom (the corner a bottom-up
+/// DIB's own row 0 would suggest): `poi_bug64693`'s mask is a 40x80 1-bit
+/// bitmap blitted with `SrcHeight` 40 and `YSrc` 0. Its top half is a real
+/// AND mask -- the silhouette matches the colour image's footprint -- and
+/// its bottom half is noise, and PowerPoint's own render paints the clean
+/// icon, so the half it read is the top one. MS-WMF 2.3.1.3 words the
+/// field the same way ("the upper-left corner of the source rectangle").
+fn crop_dib(dib: &Dib, x: i32, y: i32, width: i32, height: i32) -> Option<Dib> {
+    if x < 0 || y < 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (x, y, w, h) = (x as u32, y as u32, width as u32, height as u32);
+    if x.checked_add(w)? > dib.width || y.checked_add(h)? > dib.height {
+        return None;
+    }
+    let (src_w, w_us) = (dib.width as usize, w as usize);
+    let mut rgba = Vec::with_capacity(w_us.checked_mul(4)?.checked_mul(h as usize)?);
+    for row in y..y + h {
+        let start = (row as usize * src_w + x as usize) * 4;
+        rgba.extend_from_slice(dib.rgba.get(start..start + w_us * 4)?);
+    }
+    Some(Dib {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
 /// Paints `dib` over the already-mapped `dest` rectangle, sampled
 /// **nearest-neighbor** and with anti-aliasing off.
 ///
@@ -1810,21 +1864,44 @@ fn device_span(lo: f32, hi: f32, limit: u32) -> (usize, usize) {
 /// keeps the result a pure function of the source bytes, the destination
 /// bytes and the rectangle -- no filter kernel, no blend approximation.
 ///
-/// **`SRCAND`/`SRCPAINT` touch only fully opaque destination pixels.**
+/// **What each op may change depends on what the destination pixel is.**
 /// GDI's own playback surface has no alpha at all; this module's canvas
-/// uses alpha 0 to mean "no record has painted here yet", which is a
-/// distinction GDI cannot express and therefore gives no answer for. On
-/// a transparent pixel the op is skipped rather than guessed, which
-/// leaves the canvas exactly as unpainted as it already was -- and
-/// crucially keeps `tiny-skia`'s premultiplication invariant
-/// (`channel <= alpha`) intact, which a bare `D | S` on a zero-alpha
-/// pixel would break. Where alpha is 255 premultiplied and straight
-/// bytes coincide, so the op runs on the file's own color values with no
-/// conversion. Every corpus blit lands inside a `META_PATBLT`-filled
-/// button face, so nothing is lost in practice; a preview that blitted
-/// onto bare canvas would simply show the icon's opaque `SRCCOPY` half
-/// and not its mask.
+/// uses alpha 0 to mean "no record has painted here yet" (and a vector
+/// edge leaves an alpha in between), a distinction GDI cannot express and
+/// therefore gives no direct answer for. So:
+///
+/// * **Alpha 255 is a real backdrop**, and `SRCAND`/`SRCPAINT`/`SRCINVERT`
+///   run on the file's own color values exactly as GDI would. (Where alpha
+///   is 255 premultiplied and straight bytes coincide, so no conversion is
+///   involved.)
+/// * **Anything less is a backdrop this canvas does not have**, and the op
+///   is applied only where its result is the *same for every possible
+///   backdrop* ([`result_on_unknown_backdrop`]): `D & 0 = 0` and
+///   `D | 1 = 1` give a known color, which is painted opaque; `D & 1`,
+///   `D | 0` and `D ^ 0` return `D`, so the pixel is left exactly as it
+///   was; anything else -- a source with some bits set and some clear, or
+///   `D ^ S` for a nonzero `S` -- is a function of a backdrop that does
+///   not exist, and the pixel is left unpainted rather than guessed. That
+///   also keeps `tiny-skia`'s premultiplication invariant
+///   (`channel <= alpha`) intact, which a bare `D | S` on a zero-alpha
+///   pixel would break.
+///
+/// The second rule is what lets an OLE icon preview that blits straight
+/// onto bare canvas decode (`poi_bug64693`, `poi_bug62513`): a 1-bit mask
+/// under `SRCAND` followed by the colour image under `SRCINVERT` is, per
+/// pixel, "this is the icon" (`0 & D = 0`, then `0 ^ S = S`) or "keep
+/// whatever is behind" (`1 & D = D`, then `D ^ 0 = D`) -- an answer that
+/// needs no backdrop at all, and leaves the pixels outside the icon
+/// transparent for the slide to show through. Until then every corpus
+/// blit landed inside a `META_PATBLT`-filled button face, which is why
+/// the unpainted case had never mattered.
+///
+/// Anything but the four ops named above returns `None`: the op is not
+/// silently read as one of them.
 pub(crate) fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> Option<()> {
+    if !matches!(rop, ROP_SRCCOPY | ROP_SRCAND | ROP_SRCPAINT | ROP_SRCINVERT) {
+        return None;
+    }
     if dib.width == 0 || dib.height == 0 {
         return None;
     }
@@ -1857,16 +1934,44 @@ pub(crate) fn blit_dib_rop(pm: &mut Pixmap, dib: &Dib, dest: Rect, rop: u32) -> 
                 data[d + 3] = 255;
             } else if data[d + 3] == 255 {
                 for c in 0..3 {
-                    data[d + c] = if rop == ROP_SRCAND {
-                        data[d + c] & src[c]
-                    } else {
-                        data[d + c] | src[c]
+                    data[d + c] = match rop {
+                        ROP_SRCAND => data[d + c] & src[c],
+                        ROP_SRCPAINT => data[d + c] | src[c],
+                        // `ROP_SRCINVERT`: the only op left past the
+                        // check at the top of this function.
+                        _ => data[d + c] ^ src[c],
                     };
                 }
+            } else if let Some(rgb) = result_on_unknown_backdrop(rop, [src[0], src[1], src[2]]) {
+                data[d] = rgb[0];
+                data[d + 1] = rgb[1];
+                data[d + 2] = rgb[2];
+                data[d + 3] = 255;
             }
         }
     }
     Some(())
+}
+
+/// The color a `SRCAND`/`SRCPAINT`/`SRCINVERT` leaves in a destination
+/// pixel **whatever its backdrop was**, or `None` when there is no such
+/// color -- which covers two different cases a caller treats alike (leave
+/// the pixel as it is): the op is the identity there (`D & 1`, `D | 0`,
+/// `D ^ 0`), or the result is a function of the backdrop (a source with
+/// both set and clear bits under `AND`/`OR`, any nonzero source under
+/// `XOR`). See [`blit_dib_rop`] for why a canvas with no backdrop needs
+/// this.
+///
+/// It is judged per **pixel**, not per channel: a pixel is one color, so a
+/// source whose red bits decide the result and whose green bits do not
+/// leaves a pixel that is partly known, which this canvas cannot hold.
+fn result_on_unknown_backdrop(rop: u32, src: [u8; 3]) -> Option<[u8; 3]> {
+    let all = |bits: u8| src.iter().all(|&c| c == bits);
+    match rop {
+        ROP_SRCAND if all(0x00) => Some([0x00; 3]),
+        ROP_SRCPAINT if all(0xFF) => Some([0xFF; 3]),
+        _ => None,
+    }
 }
 
 /// Paints one `META_EXTTEXTOUT` record's string.
@@ -3609,42 +3714,55 @@ fn decode_wmf_inner(
                 // would shift every field after it), so the three ops
                 // accepted here are all source-bearing.
                 //
-                // The source rectangle must still be the whole bitmap at
-                // the origin, for the same unanswered question
-                // META_DIBBITBLT declines on: a bottom-up DIB's YSrc
-                // counts from a corner this module has no corpus
-                // evidence to identify. The DESTINATION, unlike
-                // META_DIBBITBLT's, is free to differ from the source's
-                // own size -- that is the entire point of the record,
-                // and three of `lo_sd_activex_picture`'s previews really
-                // do stretch a 57x57 icon (to 41x57, 173x112, 112x112).
+                // The source rectangle may select part of the bitmap, in
+                // **top-down image coordinates** -- `XSrc`/`YSrc` name its
+                // upper-left corner, counted from the bitmap's own top row
+                // even though a `BI_RGB` DIB stores its rows bottom-up
+                // ([`crop_dib`]). That is MS-WMF's own wording ("the
+                // upper-left corner of the source rectangle"), and it is
+                // what the corpus needs: `poi_bug64693` and `poi_bug62513`
+                // (10 records) blit the TOP half of a 1-bit mask DIB twice
+                // as tall as the rectangle (`YSrc` 0, `SrcHeight` half),
+                // and PowerPoint's own render paints the icon from exactly
+                // that half -- the bottom half is noise. A rectangle that
+                // is not wholly inside the bitmap has no pixels to read,
+                // and no evidence for what GDI substitutes, so it still
+                // declines. The DESTINATION, unlike META_DIBBITBLT's, is
+                // free to differ from the source's own size -- that is the
+                // entire point of the record, and three of
+                // `lo_sd_activex_picture`'s previews really do stretch a
+                // 57x57 icon (to 41x57, 173x112, 112x112).
                 if !dc.has_window {
                     return None;
                 }
                 let mut pc = WmfCursor::new(params);
                 let rop = pc.u32_le()?;
-                if rop != ROP_SRCCOPY && rop != ROP_SRCAND && rop != ROP_SRCPAINT {
+                if rop != ROP_SRCCOPY
+                    && rop != ROP_SRCAND
+                    && rop != ROP_SRCPAINT
+                    && rop != ROP_SRCINVERT
+                {
                     return None;
                 }
                 let src_height = i32::from(pc.i16_le()?);
                 let src_width = i32::from(pc.i16_le()?);
-                let y_src = pc.i16_le()?;
-                let x_src = pc.i16_le()?;
+                let y_src = i32::from(pc.i16_le()?);
+                let x_src = i32::from(pc.i16_le()?);
                 let dest_height = i32::from(pc.i16_le()?);
                 let dest_width = i32::from(pc.i16_le()?);
                 let y_dest = i32::from(pc.i16_le()?);
                 let x_dest = i32::from(pc.i16_le()?);
                 let dib = read_dib(params.get(pc.pos..)?)?;
-                if (x_src, y_src) != (0, 0)
-                    || src_width <= 0
-                    || src_height <= 0
-                    || src_width as u32 != dib.width
-                    || src_height as u32 != dib.height
-                    || dest_width <= 0
-                    || dest_height <= 0
-                {
+                if dest_width <= 0 || dest_height <= 0 {
                     return None;
                 }
+                let whole = (x_src, y_src, src_width, src_height)
+                    == (0, 0, dib.width as i32, dib.height as i32);
+                let dib = if whole {
+                    dib
+                } else {
+                    crop_dib(&dib, x_src, y_src, src_width, src_height)?
+                };
                 let pm = ensure_canvas(
                     &mut canvas,
                     &mut canvas_w,
@@ -4307,6 +4425,20 @@ mod tests {
         rect: Option<[i16; 4]>,
         dx_advance: Option<i16>,
     ) -> Vec<u8> {
+        pack_exttextout_bytes(y, x, s.as_bytes(), opts, rect, dx_advance)
+    }
+
+    /// [`pack_exttextout`] for a string that is **bytes**, not UTF-8 --
+    /// which is what a `META_EXTTEXTOUT` string really is: code-page
+    /// bytes whose meaning belongs to the selected font's `CharSet`.
+    fn pack_exttextout_bytes(
+        y: i16,
+        x: i16,
+        s: &[u8],
+        opts: u16,
+        rect: Option<[i16; 4]>,
+        dx_advance: Option<i16>,
+    ) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&y.to_le_bytes());
         v.extend_from_slice(&x.to_le_bytes());
@@ -4317,7 +4449,7 @@ mod tests {
                 v.extend_from_slice(&n.to_le_bytes());
             }
         }
-        v.extend_from_slice(s.as_bytes());
+        v.extend_from_slice(s);
         if v.len() % 2 == 1 {
             v.push(0);
         }
@@ -4358,6 +4490,34 @@ mod tests {
                 v.extend_from_slice(&[c[2], c[1], c[0]]); // BGR
             }
             v.resize(v.len() + (stride - width * 3), 0);
+        }
+        v
+    }
+
+    /// A 24-bit `BI_RGB` DIB whose pixel at **top-down** image coordinates
+    /// `(x, y)` is `f(x, y)` -- for a test that has to tell *which part* of
+    /// a bitmap a source rectangle selected, which [`pack_dib`]'s one
+    /// odd-pixel-out cannot. Packed bottom-up like every `BI_RGB` DIB, so
+    /// file row 0 is `y = h - 1`.
+    fn pack_dib_px(w: i32, h: i32, f: impl Fn(i32, i32) -> [u8; 3]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        v.extend_from_slice(&DIB_BITCOUNT_24.to_le_bytes());
+        v.extend_from_slice(&DIB_BI_RGB.to_le_bytes());
+        for _ in 0..5 {
+            v.extend_from_slice(&0u32.to_le_bytes()); // size/ppm/clr fields
+        }
+        let stride = (w as usize * 3 + 3) & !3usize;
+        for row in 0..h {
+            let y = h - 1 - row;
+            for x in 0..w {
+                let c = f(x, y);
+                v.extend_from_slice(&[c[2], c[1], c[0]]); // BGR
+            }
+            v.resize(v.len() + (stride - w as usize * 3), 0);
         }
         v
     }
@@ -4974,17 +5134,54 @@ mod tests {
             .is_none(),
             "an unrecognized ternary raster op must decline rather than blit as a copy"
         );
-        // A partial source rectangle: the same unanswered question
-        // `META_DIBBITBLT` declines on -- which corner does `YSrc` count
-        // from in a bottom-up DIB?
+        // A source rectangle inside the bitmap now decodes -- `YSrc`
+        // counts from the top, see
+        // `a_stretch_blit_source_rect_is_cut_from_the_bitmaps_top_left`
+        // -- but one that is NOT inside it has no pixels to read and no
+        // evidence for what GDI substitutes, so each of these declines.
         assert!(
             one_blit(
                 pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 1, 1, 40, 40, 10, 10, &dib),
                 None
             )
-            .is_none(),
-            "a partial-source stretch blit must decline rather than guess the source origin"
+            .is_some(),
+            "an in-range partial source is now decoded; the refusals below prove nothing without it"
         );
+        for (name, blit) in [
+            (
+                "a source rectangle running off the bottom edge",
+                pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 3, 1, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "a source rectangle running off the right edge",
+                pack_dibstretchblt(ROP_SRCCOPY, 2, 2, 1, 3, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "a source rectangle taller than the bitmap",
+                pack_dibstretchblt(ROP_SRCCOPY, 5, 4, 0, 0, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "a source rectangle wider than the bitmap",
+                pack_dibstretchblt(ROP_SRCCOPY, 4, 5, 0, 0, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "a negative source origin",
+                pack_dibstretchblt(ROP_SRCCOPY, 2, 2, -1, 0, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "a negative source width (a mirrored blit)",
+                pack_dibstretchblt(ROP_SRCCOPY, 4, -4, 0, 3, 40, 40, 10, 10, &dib),
+            ),
+            (
+                "an empty source rectangle",
+                pack_dibstretchblt(ROP_SRCCOPY, 0, 4, 0, 0, 40, 40, 10, 10, &dib),
+            ),
+        ] {
+            assert!(
+                one_blit(blit, None).is_none(),
+                "{name} must decline rather than read outside the bitmap"
+            );
+        }
         // A degenerate destination.
         assert!(
             one_blit(
@@ -5013,6 +5210,344 @@ mod tests {
             .is_none(),
             "an out-of-range stretch mode must decline rather than be silently ignored"
         );
+    }
+
+    /// One `META_DIBSTRETCHBLT` into the `(10, 10)` corner of a 100x100
+    /// window, then probes at the centre of each destination cell of a
+    /// `cols x rows` grid of `cell`-sized texels, row-major.
+    fn blit_grid(
+        dib: &[u8],
+        src: (i16, i16, i16, i16), // (x_src, y_src, w, h)
+        cols: i32,
+        rows: i32,
+        cell: i32,
+    ) -> Option<Vec<[u8; 4]>> {
+        let (x_src, y_src, w, h) = src;
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(
+                0x0B41,
+                &pack_dibstretchblt(
+                    ROP_SRCCOPY,
+                    h,
+                    w,
+                    y_src,
+                    x_src,
+                    (rows * cell) as i16,
+                    (cols * cell) as i16,
+                    10,
+                    10,
+                    dib,
+                ),
+            ),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 0), &NoFaces)?;
+        let mut out = Vec::new();
+        for j in 0..rows {
+            for i in 0..cols {
+                let lx = (10 + i * cell + cell / 2) as u32;
+                let ly = (10 + j * cell + cell / 2) as u32;
+                out.push(px_logical(&img, lx, ly));
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn a_stretch_blit_source_rect_is_cut_from_the_bitmaps_top_left() {
+        // `poi_bug64693` and `poi_bug62513` (10 records between them)
+        // blit a 1-bit AND mask whose DIB is TWICE as tall as the source
+        // rectangle: 40x80 bitmap, `SrcHeight` 40, `YSrc` 0. The decoder
+        // used to decline the whole file for it, because "which corner
+        // does `YSrc` count from in a bottom-up DIB?" had no evidence.
+        // It does now: the top half of that bitmap is the real mask
+        // (its silhouette matches the colour image's footprint) and the
+        // bottom half is noise, and PowerPoint's own render paints the
+        // icon with the top half -- so the source rectangle is in
+        // top-down image coordinates, as MS-WMF 2.3.1.3 words it ("the
+        // upper-left corner of the source rectangle").
+        //
+        // A 6x8 bitmap whose every texel names its own (x, y) in its
+        // colour, so a probe reads back *where* the rectangle was cut,
+        // on both axes at once: red = x * 40, green = y * 30.
+        let dib = pack_dib_px(6, 8, |x, y| [(x * 40) as u8, (y * 30) as u8, 7]);
+        // XSrc 2, YSrc 3, 3 wide and 4 tall, stretched to 30x40 so each
+        // source texel covers a 10x10 destination cell.
+        let cells = blit_grid(&dib, (2, 3, 3, 4), 3, 4, 10)
+            .expect("an in-range partial source must decode");
+        for j in 0..4i32 {
+            for i in 0..3i32 {
+                let got = cells[(j * 3 + i) as usize];
+                assert_eq!(
+                    [got[0], got[1], got[2]],
+                    [((2 + i) * 40) as u8, ((3 + j) * 30) as u8, 7],
+                    "destination cell ({i}, {j}) must show source texel ({}, {})",
+                    2 + i,
+                    3 + j
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_blit_with_ysrc_zero_and_half_the_height_reads_the_top_half() {
+        // The exact shape of the corpus record, reduced: a bitmap that is
+        // red in its top half and blue in its bottom half, `YSrc` 0 and
+        // `SrcHeight` half of it. The wrong answer -- the bitmap's last
+        // rows, which is where a bottom-up file's *first* rows are -- is
+        // blue, and is what a decoder that read `YSrc` from the file's
+        // own origin would paint.
+        let dib = pack_dib_px(4, 8, |_, y| if y < 4 { [255, 0, 0] } else { [0, 0, 255] });
+        let top = blit_grid(&dib, (0, 0, 4, 4), 1, 1, 40).expect("the top half decodes");
+        assert_eq!(&top[0][..3], &[255, 0, 0], "YSrc 0 is the top half");
+        let bottom = blit_grid(&dib, (0, 4, 4, 4), 1, 1, 40).expect("the bottom half decodes");
+        assert_eq!(&bottom[0][..3], &[0, 0, 255], "YSrc 4 is the bottom half");
+    }
+
+    /// A 100x100 window with the `(0xF0, 0xF0, 0xF0)` button face already
+    /// painted -- or **not**, which is the point of `with_face` -- and
+    /// then `blits` in order.
+    fn blit_probe(with_face: bool, blits: &[(u32, &[u8])]) -> ImagePaint {
+        let mut recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+        ];
+        if with_face {
+            recs.push(record(0x02FC, &pack_brush(0, [0xF0, 0xF0, 0xF0], 0)));
+            recs.push(record(0x012D, &(0u16).to_le_bytes()));
+            recs.push(record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)));
+        }
+        for (rop, dib) in blits {
+            // 4x4 source onto a 40x40 destination at (20, 20): each
+            // source texel is a 10x10 cell, texel (0,0) centred at
+            // logical (25, 25).
+            recs.push(record(
+                0x0B41,
+                &pack_dibstretchblt(*rop, 4, 4, 0, 0, 40, 40, 20, 20, dib),
+            ));
+        }
+        recs.push(record(0x0000, &[]));
+        decode_wmf(&wrap(&recs, 1), &NoFaces).expect("the blit sequence must decode")
+    }
+
+    #[test]
+    fn srcinvert_xors_the_bitmap_over_the_destination() {
+        // 0xF0 ^ 0x0F = 0xFF, 0xF0 ^ 0x3C = 0xCC, 0xF0 ^ 0xFF = 0x0F.
+        // Each of the three ops this module could have confused it with
+        // gives a different answer: SRCPAINT (0xFF, 0xFC, 0xFF), SRCAND
+        // (0x00, 0x30, 0xF0) and SRCCOPY (0x0F, 0x3C, 0xFF).
+        let color = pack_dib(
+            4,
+            4,
+            DIB_BITCOUNT_24,
+            DIB_BI_RGB,
+            [0x0F, 0x3C, 0xFF],
+            [0x0F, 0x3C, 0xFF],
+        );
+        let img = blit_probe(true, &[(ROP_SRCINVERT, &color)]);
+        let got = px_logical(&img, 35, 35);
+        assert_eq!(
+            [got[0], got[1], got[2], got[3]],
+            [0xFF, 0xCC, 0x0F, 255],
+            "SRCINVERT is D ^ S over the button face: {got:?}"
+        );
+        let face = px_logical(&img, 10, 10);
+        assert_eq!(
+            [face[0], face[1], face[2]],
+            [0xF0, 0xF0, 0xF0],
+            "outside the blit the face is untouched"
+        );
+    }
+
+    #[test]
+    fn the_and_mask_xor_image_icon_pair_leaves_the_canvas_transparent_outside_the_icon() {
+        // `poi_bug64693`'s own shape: no button face underneath at all.
+        // The OLE icon's preview blits straight onto an unpainted canvas,
+        // a 1-bit mask under SRCAND and then the colour image under
+        // SRCINVERT. GDI has a backdrop for that; this canvas does not --
+        // alpha 0 means "no record has painted here yet" -- so every
+        // pixel must be decided by what the PAIR leaves, independent of
+        // whatever the backdrop was.
+        //
+        // Mask: bit 1 (white = "keep the backdrop") at the top-left texel
+        // only; bit 0 (black = "this is the icon") everywhere else.
+        // Colour: red where the mask is 0 and black where it is 1 -- the
+        // idiom's own contract, which is what makes XOR over the kept
+        // backdrop an identity.
+        let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0)]);
+        let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 0]);
+        let img = blit_probe(false, &[(ROP_SRCAND, &mask), (ROP_SRCINVERT, &color)]);
+        let icon = px_logical(&img, 35, 35);
+        assert_eq!(
+            [icon[0], icon[1], icon[2], icon[3]],
+            [255, 0, 0, 255],
+            "an icon pixel: AND with 0 clears the backdrop whatever it was, \
+             then XOR with the colour leaves exactly the colour: {icon:?}"
+        );
+        let kept = px_logical(&img, 25, 25);
+        assert_eq!(
+            kept[3], 0,
+            "a pixel the mask keeps and the colour leaves black is an identity \
+             on the backdrop, so it must stay transparent: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_pixel_whose_result_depends_on_an_unknown_backdrop_is_left_unpainted() {
+        // The same pair, but the colour image breaks the idiom's
+        // contract: at the pixel the mask KEEPS, the colour is blue, so
+        // the final value is `backdrop ^ blue` -- a function of a
+        // backdrop this canvas does not have. Painting any particular
+        // colour there would be a guess; the pixel stays unpainted, which
+        // is the rule SRCAND/SRCPAINT already follow on bare canvas.
+        let mask = pack_dib_1bpp(4, 4, [0, 0, 0], [255, 255, 255], &[(0, 0)]);
+        let color = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [255, 0, 0], [0, 0, 255]);
+        let img = blit_probe(false, &[(ROP_SRCAND, &mask), (ROP_SRCINVERT, &color)]);
+        assert_eq!(
+            px_logical(&img, 25, 25)[3],
+            0,
+            "XOR with a nonzero source over an unknown backdrop must not be guessed"
+        );
+        let icon = px_logical(&img, 35, 35);
+        assert_eq!(
+            [icon[0], icon[1], icon[2], icon[3]],
+            [255, 0, 0, 255],
+            "the rest of the icon is still decided: {icon:?}"
+        );
+    }
+
+    #[test]
+    fn and_and_or_on_bare_canvas_paint_exactly_when_the_result_ignores_the_backdrop() {
+        // `D & 0 = 0` and `D | 1 = 1` for ANY `D`, so a source of all
+        // zero bits under SRCAND, or all one bits under SRCPAINT, has a
+        // determined result on a canvas with no backdrop. The opposite
+        // source (all ones under AND, all zeros under OR) is an identity,
+        // so the canvas is left as it was. Anything in between mixes the
+        // two per channel and is a function of the backdrop.
+        let black = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [0, 0, 0], [0, 0, 0]);
+        let white = pack_dib(
+            4,
+            4,
+            DIB_BITCOUNT_24,
+            DIB_BI_RGB,
+            [255, 255, 255],
+            [255, 255, 255],
+        );
+        let mixed = pack_dib(
+            4,
+            4,
+            DIB_BITCOUNT_24,
+            DIB_BI_RGB,
+            [255, 0, 255],
+            [255, 0, 255],
+        );
+        for (name, rop, dib, want) in [
+            ("SRCAND with black", ROP_SRCAND, &black, Some([0u8, 0, 0])),
+            (
+                "SRCPAINT with white",
+                ROP_SRCPAINT,
+                &white,
+                Some([255, 255, 255]),
+            ),
+            ("SRCAND with white", ROP_SRCAND, &white, None),
+            ("SRCPAINT with black", ROP_SRCPAINT, &black, None),
+            ("SRCAND with a mixed colour", ROP_SRCAND, &mixed, None),
+            ("SRCPAINT with a mixed colour", ROP_SRCPAINT, &mixed, None),
+            ("SRCINVERT with black", ROP_SRCINVERT, &black, None),
+            ("SRCINVERT with white", ROP_SRCINVERT, &white, None),
+        ] {
+            let img = blit_probe(false, &[(rop, dib)]);
+            let got = px_logical(&img, 35, 35);
+            match want {
+                Some(rgb) => assert_eq!(
+                    [got[0], got[1], got[2], got[3]],
+                    [rgb[0], rgb[1], rgb[2], 255],
+                    "{name} has a backdrop-independent result and must paint it: {got:?}"
+                ),
+                None => assert_eq!(
+                    got[3], 0,
+                    "{name} is an identity or backdrop-dependent and must leave the canvas unpainted: {got:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_ternary_op_over_a_partly_covered_edge_pixel_still_decides_what_the_backdrop_cannot_change()
+    {
+        // An anti-aliased vector edge leaves alpha strictly between 0 and
+        // 255, which is not "painted" (the backdrop under the uncovered
+        // part is unknown) and not "unpainted" either. SRCAND with black
+        // is still determined there -- `D & 0 = 0` -- so the pixel
+        // becomes opaque black rather than keeping a half-covered fill.
+        // This pins the boundary: only alpha 255 takes the real op.
+        let black = pack_dib(4, 4, DIB_BITCOUNT_24, DIB_BI_RGB, [0, 0, 0], [0, 0, 0]);
+        let render = |with_blit: bool| {
+            let mut recs = vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+                record(0x02FC, &pack_brush(0, [200, 100, 50], 0)),
+                record(0x012D, &(0u16).to_le_bytes()),
+                // No outline: a hairline would add opaque pixels of its own.
+                record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // PS_NULL -> slot 1
+                record(0x012D, &(1u16).to_le_bytes()),
+                // A diagonal triangle: its hypotenuse crosses pixels, and
+                // the fill is anti-aliased, so those pixels have
+                // 0 < alpha < 255.
+                record(0x0324, &{
+                    let mut v = Vec::new();
+                    v.extend_from_slice(&3u16.to_le_bytes());
+                    for (x, y) in [(20i16, 20i16), (60, 20), (20, 60)] {
+                        v.extend_from_slice(&x.to_le_bytes());
+                        v.extend_from_slice(&y.to_le_bytes());
+                    }
+                    v
+                }),
+            ];
+            if with_blit {
+                recs.push(record(
+                    0x0B41,
+                    &pack_dibstretchblt(ROP_SRCAND, 4, 4, 0, 0, 40, 40, 20, 20, &black),
+                ));
+            }
+            recs.push(record(0x0000, &[]));
+            decode_wmf(&wrap(&recs, 2), &NoFaces).expect("a fill then a blit decodes")
+        };
+        // The precondition, measured rather than assumed: without the
+        // blit this fill really does leave partly covered pixels.
+        let before = render(false);
+        let partial = (0..before.height)
+            .flat_map(|y| (0..before.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let a = px(&before, x, y)[3];
+                a != 0 && a != 255
+            })
+            .count();
+        assert!(
+            partial > 20,
+            "the fill must leave partly covered edge pixels: {partial}"
+        );
+        let img = render(true);
+        // Every pixel inside the blit square that any record painted must
+        // now be opaque black or untouched-transparent -- never the
+        // un-ANDed fill colour, and never a translucent blend.
+        let mut checked = 0usize;
+        for y in (img.height * 20 / 100)..(img.height * 60 / 100) {
+            for x in (img.width * 20 / 100)..(img.width * 60 / 100) {
+                let p = px(&img, x, y);
+                if p[3] != 0 {
+                    checked += 1;
+                    assert_eq!(
+                        [p[0], p[1], p[2], p[3]],
+                        [0, 0, 0, 255],
+                        "pixel ({x}, {y}) kept some of the fill: {p:?}"
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "the probe must have covered painted pixels");
     }
 
     #[test]
