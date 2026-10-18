@@ -789,6 +789,27 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // export sets "Austin Theme" in 235px of ink where this engine
         // set 211 -- 10% narrow, with LibreOffice matching PowerPoint at
         // 235.
+        //
+        // **A later, independent re-measurement of this row disagreed
+        // with it, and the corpus sided with the row.** Summing `hmtx`
+        // advances over the slide text of all three decks that name this
+        // family, weighted by character frequency, gives `1.07622`
+        // against Liberation Sans -- five points above what ships here,
+        // and the same `1.07622` for the italic cut, whose advances
+        // match the regular's. A/B of exactly that number over all 3 383
+        // ground-truth points: **`+0.2598`**, and split down the middle
+        // rather than uniformly -- `poi_themes` slide7 `-0.302` and
+        // slide6 `-0.224` against slide5 `+0.439`, slide4 `+0.146` and
+        // `lo_sd_tdf160591` `+0.177`.
+        //
+        // That split IS the 15% per-glyph scatter above, seen from the
+        // other side: with a residual that large, the best scalar is a
+        // property of WHICH TEXT a slide sets, not of the family, and an
+        // advance sum weighted by one corpus's character mix is not the
+        // same question as "what renders best". Neither number is wrong
+        // about what it measures; the one that ships is the one measured
+        // against renders. Re-deriving this row from advances alone and
+        // "correcting" it would cost a quarter of a blur point.
         102_506
     } else if t.eq_ignore_ascii_case("Franklin Gothic Medium") {
         // **One number, because this name always lands in the bold
