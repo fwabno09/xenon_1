@@ -3424,7 +3424,80 @@ impl PathKind {
     /// Computing it as `h/2` here is therefore the exact value, not an
     /// approximation of the two rounded constants (whose product,
     /// `1.000_000_48`, would otherwise push `y1` a hair below the box).
+    /// `roundRect`'s own outline, flattened to a polygon in the same
+    /// centred `[-1, 1]` local frame every other vertex list here uses --
+    /// the silhouette [`Self::shadow_outline`] offsets to build this
+    /// shape's drop shadow.
+    ///
+    /// **This is not a second geometry, it is the painted one sampled.**
+    /// `crate::backend::quad_round_rect_path` builds the fill from four
+    /// quarter-turn cubics at `(rx, ry)`; the same `rx`/`ry` are derived
+    /// here and each corner is walked as a quarter ellipse. The radii
+    /// there come from the device transform's own axis lengths
+    /// (`adj.clamp(0, 0.5) * 2 * min(len_x, len_y)`, divided per axis);
+    /// those lengths are proportional to `w`/`h` for any parallelogram,
+    /// so the same ratio falls out of the local extents and the two
+    /// cannot drift apart.
+    ///
+    /// **Why it is worth having at all.** Without it `roundRect` took
+    /// the box-shaped fallback, so every shadowed rounded rectangle in
+    /// the corpus painted a SQUARE shadow corner poking out past its own
+    /// rounded outline -- a hard-edged grey wedge, clearly visible at
+    /// `poi_customGeo.pptx` slide13's "Reading Strand" boxes against
+    /// that deck's own PowerPoint export, where PowerPoint and
+    /// LibreOffice both paint a rounded one.
+    ///
+    /// `ARC_STEPS` segments per corner. A quarter ellipse sampled that
+    /// finely is within a twentieth of a pixel of the cubic at every
+    /// size this corpus contains, and the vertex count stays small
+    /// enough for the per-ring miter offset above it.
+    ///
+    /// `adj = 0` collapses every arc vertex onto its own corner;
+    /// [`Self::shadow_outline`]'s `dedup_consecutive` then hands back a
+    /// plain 4-vertex rectangle, which is exactly right for that shape.
     #[must_use]
+    pub fn round_rect_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::RoundRect { radius_pct1000 } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined radius.
+        }
+        // The one conversion of OOXML Pct1000 into a bare geometry
+        // fraction, mirroring `quad_round_rect_path`'s own, including
+        // ECMA's `pin 0 adj 50000`.
+        let adj = (f64::from(radius_pct1000) / 100_000.0).clamp(0.0, 0.5);
+        #[allow(clippy::cast_precision_loss)]
+        let (wf, hf) = (w as f64, h as f64);
+        // ONE radius in device units (`adj * 2 * min(len_x, len_y)`),
+        // expressed per axis as a fraction of that axis' own half-extent
+        // -- so a wide box gets a smaller `rx` than `ry`, and the corner
+        // is a circle rather than an ellipse, which is what ECMA asks and
+        // what `quad_round_rect_path` already paints.
+        let r = adj * 2.0 * wf.min(hf);
+        let (rx, ry) = ((r / wf).min(1.0), (r / hf).min(1.0));
+        const ARC_STEPS: usize = 8;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(4 * (ARC_STEPS + 1));
+        // Centre, start angle: the four corners in the same clockwise
+        // winding `quad_round_rect_path` walks, starting on the top edge.
+        let corners = [
+            ((1.0 - rx, -1.0 + ry), -std::f64::consts::FRAC_PI_2), // top-right
+            ((1.0 - rx, 1.0 - ry), 0.0),                           // bottom-right
+            ((-1.0 + rx, 1.0 - ry), std::f64::consts::FRAC_PI_2),  // bottom-left
+            ((-1.0 + rx, -1.0 + ry), std::f64::consts::PI),        // top-left
+        ];
+        for ((cx, cy), a0) in corners {
+            for s in 0..=ARC_STEPS {
+                #[allow(clippy::cast_precision_loss)]
+                let t = a0 + std::f64::consts::FRAC_PI_2 * (s as f64) / (ARC_STEPS as f64);
+                #[allow(clippy::cast_possible_truncation)]
+                pts.push(((cx + rx * t.cos()) as f32, (cy + ry * t.sin()) as f32));
+            }
+        }
+        Some(pts)
+    }
+
     pub fn hexagon_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
         let PathKind::Hexagon { adj } = self else {
             return None;
@@ -4107,7 +4180,6 @@ impl PathKind {
             // Already correct, or already better, without this.
             PathKind::Rect
             | PathKind::Ellipse
-            | PathKind::RoundRect { .. }
             | PathKind::SmileyFace { .. }
             // No fill, so no silhouette.
             | PathKind::CurvedConnector2
@@ -4138,6 +4210,7 @@ impl PathKind {
                 self.star_points()
             }
             PathKind::Hexagon { .. } => self.hexagon_points(w, h),
+            PathKind::RoundRect { .. } => self.round_rect_points(w, h),
             // `chevron` carries an `ss = min(w, h)` cross term like
             // `hexagon` above, so [`Self::polygon_points`] returns `None`
             // for it and the `_` fallback below cannot reach it -- which
@@ -8020,14 +8093,18 @@ mod tests {
     /// Extending, not replacing: the kinds with a dedicated ring path
     /// must stay on it. `Ellipse`/`SmileyFace` get true elliptical rings,
     /// which are exact and better than any polygon approximation.
+    ///
+    /// **`RoundRect` left this list**, and the reason is the point of
+    /// [`PathKind::round_rect_points`]: it never had a dedicated ring
+    /// path at all. It took the BOX fallback, which paints a square
+    /// shadow corner outside the shape's own rounded one -- see that
+    /// method's doc comment for the fixture and the corpus A/B. It is
+    /// asserted below rather than merely dropped from here.
     #[test]
     fn shadow_outline_is_none_for_kinds_that_keep_their_own_rings() {
         for kind in [
             PathKind::Rect,
             PathKind::Ellipse,
-            PathKind::RoundRect {
-                radius_pct1000: 16_667,
-            },
             PathKind::SmileyFace { adj: 4_653 },
             PathKind::CurvedConnector2,
             PathKind::Bevel { adj: 12_500 },
@@ -8039,6 +8116,62 @@ mod tests {
                 "{kind:?} must keep its existing shadow path"
             );
         }
+        assert!(
+            PathKind::RoundRect {
+                radius_pct1000: 16_667
+            }
+            .shadow_outline(1_000, 1_000, &[])
+            .is_some(),
+            "a roundRect's shadow follows its own rounded outline, not its box"
+        );
+    }
+
+    /// **The silhouette is the painted geometry, sampled** -- a square
+    /// `roundRect` at the ECMA default `adj` must put its corner arcs
+    /// exactly where `crate::backend::quad_round_rect_path` puts its
+    /// cubics, and must stay inside the shape's own box everywhere.
+    #[test]
+    fn round_rect_points_trace_the_painted_outline() {
+        let kind = PathKind::RoundRect {
+            radius_pct1000: 16_667,
+        };
+        let pts = kind.round_rect_points(1_000, 1_000).expect("a square box");
+        // Four corners, each sampled at `ARC_STEPS + 1` angles.
+        assert_eq!(pts.len(), 36);
+        for &(x, y) in &pts {
+            assert!(
+                (-1.0..=1.0).contains(&x) && (-1.0..=1.0).contains(&y),
+                "({x}, {y}) escapes the shape's own box"
+            );
+        }
+        // `rx = ry = adj * 2` on a square box, so the straight-edge
+        // endpoints land at `1 - 0.33334` and the arcs reach the edges.
+        let r = 2.0 * 16_667.0 / 100_000.0;
+        assert!((pts[0].0 - (1.0 - r)).abs() < 1e-4, "{:?}", pts[0]);
+        assert!((pts[0].1 + 1.0).abs() < 1e-4, "{:?}", pts[0]);
+        // A WIDE box keeps one device-equal radius, so the fraction of
+        // the half-extent is smaller on the long axis -- the same
+        // `min(w, h)` rule the painted path applies.
+        let wide = kind.round_rect_points(2_000, 1_000).expect("a wide box");
+        let max_x = wide.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let corner_x = wide[0].0;
+        assert!(
+            (max_x - 1.0).abs() < 1e-4 && corner_x > 1.0 - r,
+            "the long axis takes the smaller fraction: {corner_x} vs {}",
+            1.0 - r
+        );
+        // `adj = 0` is a plain rectangle, and `shadow_outline`'s own
+        // dedup is what turns the collapsed arcs back into four corners.
+        let square = PathKind::RoundRect { radius_pct1000: 0 };
+        assert_eq!(
+            square.shadow_outline(1_000, 1_000, &[]).map(|p| p.len()),
+            Some(4),
+            "no rounding at all is a rectangle, not 36 coincident points"
+        );
+        // Degenerate boxes decline rather than divide by zero
+        // (REL-REQ-5): no silhouette, so the caller keeps its fallback.
+        assert_eq!(kind.round_rect_points(0, 1_000), None);
+        assert_eq!(kind.round_rect_points(1_000, -1), None);
     }
 
     /// Exactly **one** tail, on the edge facing the anchor, reaching out
