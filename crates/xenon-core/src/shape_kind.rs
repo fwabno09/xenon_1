@@ -903,6 +903,30 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
         "flowChartExtract" => PresetTextRect::LowerTriangle {
             adj: TRIANGLE_DEFAULT_ADJ,
         },
+        // **If you are here because a `rightArrow`'s text wraps one word
+        // later than PowerPoint's, the rect is not the reason.**
+        // `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3's arrow is
+        // 202.5x67.5px and sets "Arrow + Texture": PowerPoint breaks it
+        // after the `+` and this engine does not. The rect was checked
+        // against that export first and is right -- both renders centre
+        // their ink on it to within a pixel, which is what rules it out,
+        // and ECMA's `r = x2 = 185.6px` leaves `166.4px` of content width
+        // after the default insets.
+        //
+        // What differs is **accumulated per-glyph advance rounding**, not
+        // the size and not the rect. Word by word against that export,
+        // same face and same authored 18pt: `Callout` on the same
+        // slide's cloud is 70px of ink in BOTH, `+` is 10px in both,
+        // `Texture` is 76 against 75, and `Arrow` is 66 against 64. A
+        // uniform size difference cannot produce that pattern; a
+        // rasterizer that rounds each glyph's advance to a whole pixel
+        // can, and PowerPoint's does. Over the fifteen glyphs of this
+        // line it adds up to roughly 3px, which is exactly enough to
+        // cross `166.4` when this engine's fractional advances land just
+        // under it.
+        //
+        // Narrowing this rect would make that one fixture break in the
+        // right place and would be fitting, not measuring. Left as is.
         "rightArrow" => PresetTextRect::RightArrow {
             adj1: extract_named_adj_guide_value(av_lst_text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
             adj2: extract_named_adj_guide_value(av_lst_text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
