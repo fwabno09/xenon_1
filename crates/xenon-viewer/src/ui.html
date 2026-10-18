@@ -175,6 +175,12 @@
     color: var(--ink-dim); font-size: 12px; line-height: 1.6;
   }
 
+  /* Destructive, and labelled as such: deleting a slide is the only
+     control in this panel whose effect cannot be undone by doing the
+     opposite thing. */
+  button.danger { border-color: #7f3340; color: #ffb3bf; }
+  button.danger:hover { background: #3b1b22; border-color: #b14a5c; }
+
   #empty { color: var(--ink-dim); text-align: center; max-width: 460px; }
   #empty code {
     display: block; margin-top: 10px; padding: 10px;
@@ -538,7 +544,26 @@
     <div class="hint">A title is positioned by the slide&rsquo;s layout, and both title
       placeholder kinds are matched (<code>title</code> and a Title Slide layout&rsquo;s
       <code>ctrTitle</code>); a layout with neither is refused. A new slide is appended and copies
-      slide&nbsp;1&rsquo;s layout; there is no op to delete a slide.</div>
+      slide&nbsp;1&rsquo;s layout.</div>
+
+    <div class="btnRow">
+      <button id="dupSlideBtn">Duplicate slide</button>
+      <button id="delSlideBtn" class="danger">Delete slide</button>
+    </div>
+    <div class="fieldGrid">
+      <label for="moveTo">Move to</label><input id="moveTo" type="number" min="1" step="1">
+    </div>
+    <div class="btnRow">
+      <button id="slideLeft">&larr; Earlier</button>
+      <button id="slideRight">Later &rarr;</button>
+      <button id="moveSlideBtn">Move</button>
+    </div>
+    <div class="hint">These act on the slide you are looking at. A duplicate is inserted
+      directly after it and shares the original&rsquo;s layout and images rather than
+      copying them, so editing one does not change the other. Deleting removes the slide,
+      its relationship and its content-type entry together; the last slide cannot be
+      deleted, because a presentation must keep one. &ldquo;Move to&rdquo; is a slide
+      number, counting from 1.</div>
 
     <h2>Group</h2>
     <div class="hint" id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
@@ -934,14 +959,15 @@
       <span>Add slides</span>
       <span>Titles</span>
       <span>Slide backgrounds</span>
+      <span>Delete, duplicate &amp; reorder slides</span>
       <span>Undo everything</span>
       <span>Save a copy</span>
     </div>
 
     <div class="startFoot">
-      Thirty-five editing operations, all of them the engine&rsquo;s own. Not yet possible:
-      deleting, reordering or duplicating a slide, and gradient or picture fills &mdash; the
-      engine has no building block for those. Nothing leaves this machine.
+      Thirty-eight editing operations, all of them the engine&rsquo;s own. Not yet possible:
+      gradient or picture fills &mdash; the engine has no building block for those.
+      Nothing leaves this machine.
     </div>
   </div>
 </div>
@@ -956,7 +982,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-five ops) · save a copy — still no report export, no before/after compare, no slide delete or reorder, and no gradient or picture fills</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-eight ops) · save a copy · delete, duplicate and reorder slides — still no report export, no before/after compare, and no gradient or picture fills</span>
 </footer>
 
 <script>
@@ -2655,6 +2681,70 @@ async function applyAlign() {
 }
 
 // ---------------------------------------------------------------------------
+// Slide lifecycle.
+//
+// All three act on `current` -- the slide on screen -- rather than on a
+// selected shape, and all three change which slides exist or what order
+// they are in, so each reloads the deck state rather than just the slide.
+// ---------------------------------------------------------------------------
+
+/// Delete the slide being viewed.
+///
+/// Confirmed first: this is the one control here whose effect cannot be
+/// undone by doing the opposite thing. (Reset-all still rewinds the whole
+/// session, which is a different promise.)
+async function deleteSlide() {
+  if (slideCount <= 1) {
+    logEdit("this is the only slide; a presentation must keep one", "bad");
+    return;
+  }
+  if (!confirm(`Delete slide ${current + 1} of ${slideCount}?\n\n` +
+               "Reset all edits still undoes it, but nothing else will.")) {
+    return;
+  }
+  const wasAt = current;
+  await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide");
+  // The slide that was here is gone, so there is no "stay where you
+  // were": clamp to whatever now occupies this position, or the new last.
+  await refreshDeck(Math.min(wasAt, slideCount - 1));
+}
+
+/// Copy the slide being viewed, and follow the copy.
+async function duplicateSlide() {
+  const wasAt = current;
+  await postEdit({ ops: [{ duplicate_slide: { slide: current } }] }, "duplicate_slide");
+  // The copy is inserted directly after the source, so that is where to go.
+  await refreshDeck(wasAt + 1);
+}
+
+/// Move the slide being viewed to `to` (0-based).
+async function moveSlide(to) {
+  if (to === current) return;
+  if (to < 0 || to >= slideCount) {
+    logEdit(`slide ${to + 1} is outside this deck's ${slideCount}`, "bad");
+    return;
+  }
+  await postEdit({ ops: [{ reorder_slide: { slide: current, to } }] }, "reorder_slide");
+  // Follow the slide, not the position: a user who moved THIS slide wants
+  // to still be looking at it.
+  await refreshDeck(to);
+}
+
+/// Re-read the deck and land on `index`, clamped into range.
+///
+/// Every lifecycle op changes the slide COUNT or the ORDER, so the strip,
+/// the counter and the cached count all have to come from the engine
+/// again -- a repaint of the current slide alone would leave the page
+/// describing a deck that no longer exists.
+async function refreshDeck(index) {
+  const state = await (await fetch("/api/deck")).json();
+  applyDeck(state);
+  if (slideCount > 0) {
+    await showSlide(Math.max(0, Math.min(index, slideCount - 1)));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The twelve later ops. Each is the same three steps -- read a field,
 // refuse an empty one here rather than at the engine, post one op -- so
 // they share two helpers instead of twelve near-identical bodies.
@@ -3069,6 +3159,16 @@ async function presentShow(n) {
 }
 
 // --- Wiring for everything added above -------------------------------------
+$("delSlideBtn").addEventListener("click", deleteSlide);
+$("dupSlideBtn").addEventListener("click", duplicateSlide);
+$("slideLeft").addEventListener("click", () => moveSlide(current - 1));
+$("slideRight").addEventListener("click", () => moveSlide(current + 1));
+$("moveSlideBtn").addEventListener("click", () => {
+  // The box is 1-based, the op is 0-based.
+  const raw = $("moveTo").value.trim();
+  if (raw === "") { logEdit("type a slide number to move to", "bad"); return; }
+  moveSlide(Math.round(Number(raw)) - 1);
+});
 $("applyFont").addEventListener("click", applyFont);
 $("applyHl").addEventListener("click", applyHl);
 $("applyStrike").addEventListener("click", () =>

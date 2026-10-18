@@ -243,6 +243,11 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     // The two `a:rPr` CHILD ops -- see `RunAttrOp`.
     "set_run_font",
     "set_run_highlight",
+    // Slide lifecycle. `add_slide` has been here since the op set grew to
+    // twenty-three; these three complete it.
+    "delete_slide",
+    "reorder_slide",
+    "duplicate_slide",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -297,7 +302,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.7";
+pub(crate) const OP_SET_VERSION: &str = "0.8";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -437,6 +442,16 @@ pub(crate) enum TxnOp {
         paragraph: u32,
         edit: ParaPropsEdit,
     },
+    /// `delete_slide{slide}` — a **slide-addressed** op, like `add_shape`
+    /// and `set_slide_background`: it takes a 0-based index in
+    /// presentation order rather than an ObjectId target.
+    DeleteSlide { slide: u32 },
+    /// `reorder_slide{slide, to}` — move one slide to another position,
+    /// both 0-based in presentation order.
+    ReorderSlide { slide: u32, to: u32 },
+    /// `duplicate_slide{slide}` — copy a slide, inserting the copy
+    /// directly after it.
+    DuplicateSlide { slide: u32 },
     /// One of the three `a:bodyPr` ops. Takes the BARE shape target, not
     /// a paragraph or run one: these attributes belong to the text box,
     /// not to anything inside it.
@@ -879,6 +894,9 @@ impl TxnOp {
             TxnOp::SetRunAttr { op, .. } => op.name(),
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
+            TxnOp::DeleteSlide { .. } => "delete_slide",
+            TxnOp::ReorderSlide { .. } => "reorder_slide",
+            TxnOp::DuplicateSlide { .. } => "duplicate_slide",
             TxnOp::SetParagraphAlign { .. } => "set_paragraph_align",
             TxnOp::SetShapeFill { .. } => "set_shape_fill",
             TxnOp::ReorderShapeZ { .. } => "reorder_shape_z",
@@ -933,7 +951,10 @@ impl TxnOp {
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
-            | TxnOp::AddSlide => None,
+            | TxnOp::AddSlide
+            | TxnOp::DeleteSlide { .. }
+            | TxnOp::ReorderSlide { .. }
+            | TxnOp::DuplicateSlide { .. } => None,
         }
     }
 
@@ -949,7 +970,35 @@ impl TxnOp {
         match self {
             TxnOp::AddShape { slide, .. }
             | TxnOp::SetSlideBackground { slide, .. }
-            | TxnOp::AddTitle { slide, .. } => Some(*slide),
+            | TxnOp::AddTitle { slide, .. }
+            // The slide-lifecycle ops address a slide the same way.
+            // `reorder_slide` names TWO ordinals; this is its first, and
+            // [`TxnOp::destination_slide_index`] is its second.
+            | TxnOp::DeleteSlide { slide }
+            | TxnOp::ReorderSlide { slide, .. }
+            | TxnOp::DuplicateSlide { slide } => Some(*slide),
+            _ => None,
+        }
+    }
+
+    /// The SECOND slide ordinal of an op that names two -- only
+    /// `reorder_slide`, whose `to` is a destination position.
+    ///
+    /// Separate from [`TxnOp::slide_index`] rather than widening it to a
+    /// list, for the same reason [`TxnOp::shape_hexes`] is separate from
+    /// [`TxnOp::shape_hex`]: one op in the grammar has a second ordinal,
+    /// and making every other op answer a two-element question to
+    /// accommodate it would cost more than it explains.
+    ///
+    /// **Why it is pre-validated at all**, given the primitive
+    /// range-checks it too: without this, one op's two fields refuse the
+    /// same mistake with two different error codes -- `slide` through
+    /// this pre-pass as `E_MUTATION_REJECTED`, `to` through the model as
+    /// `E_RANGE`. Same op, same kind of wrong number, same fix, two
+    /// answers.
+    pub(crate) fn destination_slide_index(&self) -> Option<u32> {
+        match self {
+            TxnOp::ReorderSlide { to, .. } => Some(*to),
             _ => None,
         }
     }
@@ -1000,7 +1049,10 @@ impl TxnOp {
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
-            | TxnOp::AddSlide => None,
+            | TxnOp::AddSlide
+            | TxnOp::DeleteSlide { .. }
+            | TxnOp::ReorderSlide { .. }
+            | TxnOp::DuplicateSlide { .. } => None,
         }
     }
 }
@@ -1247,6 +1299,9 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_text_inset" => parse_set_body_attr(index, body, BodyAttrOp::Inset),
         "set_run_font" => parse_set_run_attr(index, body, RunAttrOp::Font),
         "set_run_highlight" => parse_set_run_attr(index, body, RunAttrOp::Highlight),
+        "delete_slide" => parse_delete_slide(index, body),
+        "reorder_slide" => parse_reorder_slide(index, body),
+        "duplicate_slide" => parse_duplicate_slide(index, body),
         "set_paragraph_align" => parse_set_paragraph_align(index, body),
         "set_shape_fill" => parse_set_shape_fill(index, body),
         "reorder_shape_z" => parse_reorder_shape_z(index, body),
@@ -1750,6 +1805,72 @@ fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp
         shape_hex,
         paragraph,
         edit,
+    })
+}
+
+/// `delete_slide{slide}` / `duplicate_slide{slide}` — one required
+/// 0-based slide index each.
+///
+/// The index is validated for SHAPE here (present, non-negative, fits a
+/// `u32`) but not for RANGE: whether the deck actually has that many
+/// slides is the engine's question, answered against the live document
+/// rather than guessed at parse time.
+fn parse_slide_index(index: usize, op: &str, body: &str) -> Result<u32, XnError> {
+    let fields = op_body_fields(index, op, body)?;
+    slide_index_field(index, op, &fields, "slide")
+}
+
+/// One named slide-index field, required, 0-based, `u32`.
+fn slide_index_field(
+    index: usize,
+    op: &str,
+    fields: &[(String, String)],
+    field: &str,
+) -> Result<u32, XnError> {
+    let raw = integer_field(index, op, fields, field)?.ok_or_else(|| {
+        rejected(
+            index,
+            op,
+            None,
+            &format!("names no {field} ({field} is required, 0-based)"),
+        )
+    })?;
+    u32::try_from(raw).map_err(|_| {
+        rejected(
+            index,
+            op,
+            None,
+            &format!("{field} {raw} is not a valid 0-based slide index"),
+        )
+    })
+}
+
+/// `delete_slide{slide}`.
+fn parse_delete_slide(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    Ok(TxnOp::DeleteSlide {
+        slide: parse_slide_index(index, "delete_slide", body)?,
+    })
+}
+
+/// `duplicate_slide{slide}`.
+fn parse_duplicate_slide(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    Ok(TxnOp::DuplicateSlide {
+        slide: parse_slide_index(index, "duplicate_slide", body)?,
+    })
+}
+
+/// `reorder_slide{slide, to}` — both required.
+///
+/// **`to` is the destination INDEX, not an offset.** `{slide:3,to:0}`
+/// makes the fourth slide first. Phrased as an index rather than as
+/// "move up"/"move down" because the caller composing this already knows
+/// where it wants the slide, and a direction word would make the result
+/// depend on how many steps it asked for.
+fn parse_reorder_slide(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "reorder_slide", body)?;
+    Ok(TxnOp::ReorderSlide {
+        slide: slide_index_field(index, "reorder_slide", &fields, "slide")?,
+        to: slide_index_field(index, "reorder_slide", &fields, "to")?,
     })
 }
 
@@ -3037,6 +3158,9 @@ mod tests {
                 "set_shape_text_inset",
                 "set_run_font",
                 "set_run_highlight",
+                "delete_slide",
+                "reorder_slide",
+                "duplicate_slide",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3091,7 +3215,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.7");
+        assert_eq!(OP_SET_VERSION, "0.8");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

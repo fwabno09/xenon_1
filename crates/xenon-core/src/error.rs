@@ -508,7 +508,16 @@ pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
             stage,
             format!("E_UNKNOWN_OBJECT: {e}"),
         ),
-        EditError::ParagraphIndexOutOfRange { .. } | EditError::RunIndexOutOfRange { .. } => {
+        // `SlideIndexOutOfRange` joins the other two: all three are "the
+        // ordinal you named is past the end", which is what E_RANGE is
+        // for. Its siblings `CannotDeleteLastSlide` and
+        // `SlideRelationshipBroken` deliberately do NOT come here -- one
+        // is a semantic refusal of a well-formed request, the other a
+        // defect in the document being edited, and neither is an ordinal
+        // problem the caller can fix by picking a smaller number.
+        EditError::ParagraphIndexOutOfRange { .. }
+        | EditError::RunIndexOutOfRange { .. }
+        | EditError::SlideIndexOutOfRange { .. } => {
             XnError::new(XnCode::Range, stage, format!("E_RANGE: {e}"))
         }
         EditError::Internal { .. } => {

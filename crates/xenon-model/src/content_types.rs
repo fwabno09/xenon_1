@@ -293,6 +293,40 @@ pub fn append_override(tree: &RawTree, part_name: &str, content_type: &str) -> V
     append_last_child(tree, tree.root_index(), elem.as_bytes())
 }
 
+/// Remove the `Override` row naming `part_name`, if there is one.
+///
+/// The counterpart of [`append_override`], for a part being deleted from
+/// the package. An override left behind pointing at a part that no longer
+/// exists is the kind of inconsistency a validator rejects and a renderer
+/// silently tolerates -- so the two have to move together.
+///
+/// A package with no such row comes back unchanged: the target state
+/// ("nothing claims a content type for this part") already holds, and
+/// there is nothing to splice out.
+pub fn remove_override(tree: &RawTree, part_name: &str) -> Vec<u8> {
+    let src = tree.src();
+    let RawKind::Element { children, .. } = &tree.node(tree.root_index()).kind else {
+        return src.to_vec();
+    };
+    let target = children.iter().copied().find(|&c| {
+        let RawKind::Element { name, attrs, .. } = &tree.node(c).kind else {
+            return false;
+        };
+        local_name(name) == b"Override"
+            && attrs.iter().any(|a| {
+                local_name(&a.name) == b"PartName" && a.value_raw == part_name.as_bytes()
+            })
+    });
+    let Some(node) = target else {
+        return src.to_vec();
+    };
+    let span = tree.node(node).span;
+    let mut out = Vec::with_capacity(src.len());
+    out.extend_from_slice(&src[..span.start]);
+    out.extend_from_slice(&src[span.end..]);
+    out
+}
+
 /// Splice `insert_bytes` in as a new LAST child of the element at
 /// `elem_node`, operating directly on `tree`'s own original whole-document
 /// byte buffer at a single insertion offset rather than reconstructing the

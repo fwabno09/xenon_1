@@ -2797,7 +2797,13 @@ mod tests {
         for absent in [
             "no report export",
             "no before/after compare",
-            "no slide delete or reorder",
+            // "no slide delete or reorder" used to be here. It came out
+            // when those three ops landed -- not to quiet the guard, but
+            // because the line no longer says it: a denial that is no
+            // longer true is the one thing this test must NOT keep
+            // enforcing. The claim that replaced it is checked below,
+            // against the endpoints, the same way every other positive
+            // claim in this line is.
             "no gradient or picture fills",
         ] {
             assert!(
@@ -2871,6 +2877,18 @@ mod tests {
             UI_HTML.contains("/api/new"),
             "the line claims creating a deck; the page must really call the endpoint"
         );
+        // The line now claims the three slide-lifecycle ops where it used
+        // to deny two of them, so each has to be real in the page.
+        assert!(
+            scope.contains("delete, duplicate and reorder slides"),
+            "the scope line must say what it can now do to slides: {scope}"
+        );
+        for op in ["delete_slide", "duplicate_slide", "reorder_slide"] {
+            assert!(
+                UI_HTML.contains(op),
+                "the line claims {op}; the page must really compose it"
+            );
+        }
         assert!(
             UI_HTML.contains("/api/verify/status") && UI_HTML.contains("/api/verify/cancel"),
             "the page must really poll and really offer a cancel"
@@ -2905,7 +2923,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 35,
+            ops.len() >= 38,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -2920,12 +2938,15 @@ mod tests {
         // the engine must refuse. Each is checked against the engine's own
         // list first, so this half cannot quietly become a tautology the
         // way it did when `set_run_font` graduated into a real op.
-        for absent in [
-            "delete_slide",
-            "reorder_slide",
-            "duplicate_slide",
-            "set_shape_gradient",
-        ] {
+        // `delete_slide`/`reorder_slide`/`duplicate_slide` used to be
+        // here. They are real ops now, and this list's own first
+        // assertion is what said so -- it fired with "delete_slide is a
+        // real op now; move it out of this list and into the page",
+        // which is exactly the handoff it was written for.
+        // Both halves of what the scope line still denies -- "no gradient
+        // or picture fills" -- rather than only the gradient half it
+        // happened to list before.
+        for absent in ["set_shape_gradient", "set_shape_picture_fill"] {
             assert!(
                 !ops.iter().any(|op| op == absent),
                 "{absent} is a real op now; move it out of this list and into the page"
@@ -2942,6 +2963,7 @@ mod tests {
         let spelled = match ops.len() {
             23 => "twenty-three",
             35 => "thirty-five",
+            38 => "thirty-eight",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         assert!(
