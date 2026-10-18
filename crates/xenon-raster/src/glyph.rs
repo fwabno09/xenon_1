@@ -191,6 +191,34 @@ pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
     Some((metrics.ascent, -metrics.descent))
 }
 
+/// The horizontal advance of `ch`'s glyph at `ppem`, in device pixels --
+/// the font's own `hmtx` advance (with `HVAR` applied for a variable
+/// face), scaled by the same `Size::new(ppem)` mechanism
+/// [`vertical_metrics`] and [`glyph_path_at`] use, **unhinted**.
+///
+/// A character the font has no coverage for resolves to `.notdef`, exactly
+/// as [`glyph_id_for_char`] resolves it -- so the advance a caller walks
+/// by is the advance of the glyph it paints, and an uncovered character is
+/// not an error.
+///
+/// This exists for [`crate::wmf`]'s `META_EXTTEXTOUT` records that carry
+/// **no `Dx` array** (MS-WMF makes it optional): there the file states no
+/// advances, GDI advances by the font's own character widths, and so must
+/// this. It is one glyph's advance, not shaping -- no kerning, no
+/// ligatures, no reordering, which is also what GDI applies in that
+/// record. It is not for ordinary text runs, which shape through
+/// `xenon_layout::shape`.
+///
+/// `None` only for genuinely unparseable font bytes, or a glyph the font's
+/// metrics tables cannot answer for.
+#[must_use]
+pub fn glyph_advance_at(font_bytes: &[u8], ch: char, ppem: f32) -> Option<f32> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+    font.glyph_metrics(Size::new(ppem), LocationRef::default())
+        .advance_width(gid)
+}
+
 /// [`OutlinePen`] impl collecting into [`GlyphPathCommand`]s instead of
 /// building a `tiny_skia::Path` directly -- the same callback shape the
 /// standalone proof-of-concept's `SkPen` used, ported here so the
@@ -1546,5 +1574,47 @@ mod tests {
             }
         }
         assert!(checked > 0, "the glyph has outline points to compare");
+    }
+
+    #[test]
+    fn glyph_advance_is_the_fonts_own_per_glyph_advance_scaled_to_ppem() {
+        // Ahem's letters are exactly one em wide (hmtx advance 1000 of
+        // `unitsPerEm` 1000), so the advance at a ppem IS the ppem -- and
+        // proportional to it. EN SPACE (U+2002) is the one mapped glyph
+        // with a different, exact advance (500), which is what proves the
+        // function reads the glyph's OWN advance and not a face-wide
+        // constant.
+        let em = |ch: char, ppem: f32| {
+            glyph_advance_at(font_test_data::AHEM, ch, ppem)
+                .expect("Ahem is a real, parseable font")
+        };
+        assert!((em('A', 20.0) - 20.0).abs() < 1e-3, "{}", em('A', 20.0));
+        assert!((em('A', 7.5) - 7.5).abs() < 1e-3, "{}", em('A', 7.5));
+        assert!(
+            (em('\u{2002}', 20.0) - 10.0).abs() < 1e-3,
+            "{}",
+            em('\u{2002}', 20.0)
+        );
+        // A Latin-1 supplement scalar is covered too (the WMF text path
+        // reads high bytes as Latin-1).
+        assert!((em('\u{00D0}', 20.0) - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn glyph_advance_of_an_uncovered_character_is_notdef_s_not_an_error() {
+        // The same "legal, non-error answer" split `glyph_id_for_char`
+        // draws: an uncovered character resolves to glyph 0, so it has
+        // glyph 0's advance, and a caller that paints `.notdef` for it
+        // advances by exactly what it painted.
+        let notdef = glyph_advance_at(font_test_data::AHEM, '\u{4E2D}', 20.0)
+            .expect("an uncovered character is not an error");
+        let gid = glyph_id_for_char(font_test_data::AHEM, '\u{4E2D}').expect("parses");
+        assert_eq!(gid, 0, "the premise: Ahem has no CJK coverage");
+        assert!(notdef > 0.0);
+    }
+
+    #[test]
+    fn glyph_advance_returns_none_for_unparseable_font_bytes() {
+        assert!(glyph_advance_at(b"not a font at all", 'A', 20.0).is_none());
     }
 }
