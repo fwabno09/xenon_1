@@ -4,6 +4,84 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A right-to-left paragraph is mirrored: `marL` insets the text from the
+  RIGHT and the hanging bullet stands to the right of it** (branch
+  `fidelity/gamma-sigma-gradient`, on top of the two-colour commits; not
+  merged). `GeomLec1` slide 11 falls from 12.8 blur to 8.2,
+  `lo_sd_rightToLeftParagraph` from 0.36 to 0.14, and the deck's slide 1 by
+  0.14: 3 of the 3,383 points change, none regress, aggregate **-5.005
+  (1319.545 -> 1314.540)**. The engine drew every `rtl="1"` paragraph
+  left-to-right: bullet at the left, `marL` ignored on the right, text flush
+  against the unmirrored right edge.
+
+  **The measurement**, from PowerPoint's own export of `GeomLec1` slide 11.
+  The master's `p:bodyStyle` authors `marL="365760" indent="-256032" algn="r"
+  rtl="1"` (level 2: `marL="621792"`, and the slide's own `marL="579438"`), so
+  every body paragraph is right-to-left by inheritance. Box `x 48..912` of a
+  960 px slide, default 9.6 px insets, text area `57.6 .. 902.4`. The export's
+  rightmost dark pixel per line, against what the mirrored geometry computes
+  (the text's right boundary `902.4 - marL`, the mark's right edge
+  `902.4 - (marL + indent)`), then this engine's render before and after:
+
+  | line | export | computed | before | after |
+  |---|---|---|---|---|
+  | level 1, first line (the bullet) | 887 | 890.9 | 901 | 887 |
+  | level 1, second line (text) | 860 | 864.0 | 897 | 859 |
+  | level 1, underlined (bullet) | 887 | 890.9 | 901 | 887 |
+  | level 2, first line (bullet) | 863 | 865.6 | 900 | 859 |
+  | level 2, second line (text) | 840 | 841.6 | 900 | 840 |
+  | level 2, third line (text) | 839 | 841.6 | 897 | 836 |
+
+  Ink ends a few pixels inside the computed edge (side bearings), and the same
+  in both renders. The level-2 mark is U+25E6 in `Verdana`, drawn here from
+  another face, so its ink ends 4 px short of the export's while its right
+  edge is exact. An independent producer agrees: `lo_sd_rightToLeftParagraph`
+  (LibreOffice-authored, `marL="457200" indent="-457200" algn="r" rtl="1"`
+  direct on the paragraph) has the text ending at x=332 and its bullet
+  starting at x=353 in the export -- a 20 px gap that the left-to-right
+  drawing closed by running the text to the edge.
+
+  **The model is a mirror of the SIDE, not of the alignment.** `@algn` stays
+  physical (`r` is the right edge, as the export shows); `@marL` and the
+  first-line `@indent` inset the right edge of the paragraph's box and `@marR`
+  the left; the box has the same width either way, so **line breaks do not
+  move** (a unit test wraps one text both ways and compares per-line glyph
+  counts) and only `apply_paragraph_alignment`'s `left_emu` differs. The bullet
+  pass hangs the mark's right edge at `right inset + marL + indent` from the
+  paragraph's start edge (recorded per paragraph by the layout loop, which is
+  the one place the shape's width and insets are in hand).
+
+  **Plumbing**: `ResolvedParagraphAlign` gains `rtl: bool`. It is resolved
+  through the same five tiers as the margins (`GeomLec1` authors it only in
+  the master's body style), as a `1`/`0` through the existing integer reader,
+  so a style-tier `rtl="true"` is not read (PowerPoint and LibreOffice write
+  `1`). The BiDi base direction is untouched: `segment_text(.., None)` still
+  detects it from the text, and the export's Latin lines under `rtl="1"` keep
+  their trailing full stop at the right.
+
+  **An earlier estimate was wrong, and the correction matters**: the gap map
+  put ~71 blur of `GeomLec1` slides 4-14 on this geometry. Only slide 11 (and
+  the LibreOffice fixture) carries both `rtl` and a margin: the other text
+  slides author `marL="0"` or `rtl="0"` locally, and their per-line ink
+  extents already matched the export within a few pixels at both edges
+  before this change. What remains on them is the font (Lucida Sans Unicode
+  against DejaVu Sans), PowerPoint's synthesised bold and italic, and TAB
+  stops (slide 4's lines start 96 px right of ours: each begins with a Tab,
+  and `defTabSz="914400"` is exactly that distance). The reach of this change
+  on ground truth is small; on a real Arabic or Hebrew deck, where every
+  paragraph is `rtl="1"` with bullets, it is the difference between bullets
+  on the wrong side of the page and the right one.
+
+  **Tests**: four in `render.rs` (the mirrored text and mark offsets on a
+  `GeomLec1` paragraph; margin sides swap for a left-aligned rtl line but not
+  its alignment; identical wrapping both ways), one in `text.rs` (`rtl` from
+  the master's body style, a direct `rtl="0"` winning, a non-placeholder
+  staying left-to-right), and `tests/render_rtl_e2e.rs` (six rightmost-ink
+  pins on `GeomLec1` slide 11 and the LibreOffice gap, red before: ink at
+  x=901 against the export's 887, text running across the bullet's column).
+  Workspace `--no-fail-fast`: 3,322 passed / 11 failed -- the same 11 as the
+  entry below (the `c0ff9d6` baseline's 12 less one), no new failure.
+
 - **Two stops at the two ends make a gradient sigma-blended, marker or not --
   `poi_themes` slide 3 falls from 7.9 blur to 0.6, `poi_backgrounds` slide 4
   from 5.3 to 0.6, four decks improve and none regress** (branch
