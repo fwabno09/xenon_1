@@ -1154,9 +1154,11 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// puts the whole text block at the wrong height, by a constant that
 /// scales with the font size and with nothing else.
 ///
-/// | authored | raw A / D | line-box ascent | the substitute's |
-/// |-----------------------|---------------------|-----------|---------------------|
-/// | `Lucida Sans Unicode` | `1.09668`/`0.43994` | `0.85644` | DejaVu Sans `0.95688` |
+/// | authored | raw A / D | line-box ascent | the substitute's | worth |
+/// |-----------------------|---------------------|-----------|-----------------------|---------|
+/// | `Lucida Sans Unicode` | `1.09668`/`0.43994` | `0.85644` | DejaVu Sans `0.95688` | `-41.240` |
+/// | `Verdana` | `1.00537`/`0.20996` | `0.99269` | DejaVu Sans `0.95688` | `-0.516` |
+/// | `Arial Black` | `1.10059`/`0.30957` | `0.93657` | DejaVu Sans `0.95688` | `-0.071` |
 ///
 /// **The fixture.** `Test_Examples/pptx/poi_aascu.org_workarea_
 /// downloadasset.aspx_id=5864.pptx` slide34 is a `spAutoFit` text box
@@ -1199,23 +1201,43 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// true no-ops -- but they get no row either, on the same "a row is a
 /// measurement, not a tidy-up" rule.
 ///
-/// **The four nearest-match families that DO differ are deliberately
-/// left out until each has its own corpus A/B**, the same rule every
-/// row of [`typeface_width_scale_pct1000`] was held to: `Verdana`
-/// `+0.03581em` against DejaVu Sans, `Tahoma` `+0.02228em` against
-/// Liberation Sans, `Segoe UI` `+0.02142em` against Carlito, `Arial
-/// Black` `-0.02031em` against DejaVu Sans. All four are a third of
-/// Lucida's offset or less, which is why Lucida is the one that showed
-/// up as a visible block shift and the one measured first.
+/// **The other three nearest-match families were each A/B'd on their
+/// own, and two of the three are not here.** All of them differ from
+/// their substitutes by a third of Lucida's offset or less, which is why
+/// Lucida is the one that showed up as a visible block shift and the one
+/// measured first; the rest had to be measured one at a time, because
+/// nothing about the size of the offset predicts its sign in blur.
+///
+/// * `Verdana`, `+0.03581em`: **`-0.516`** over 4 points, no regression.
+///   Almost all of it is `poi_aascu...id=5864` slide18, 2.101 -> 1.588.
+/// * `Arial Black`, `-0.02031em`: **`-0.071`** over 2 points.
+///   `poi_themes` slide10 -0.105 against `poi_placeholder-layout-color`
+///   +0.034 -- a real gain, and an honestly mixed one.
+/// * `Segoe UI`, `+0.02142em`: **`+0.149`, so no row.** The whole of it
+///   is `poi_KEY02.pptx`, whose 54pt title this engine already places
+///   within a pixel of PowerPoint's; what that slide is actually short
+///   of is Carlito's cap height (`0.6406em` against Segoe UI's own
+///   `0.6992em`), which a vertical-metric row cannot reach and a
+///   baseline shift only makes worse.
+/// * `Tahoma`, `+0.02228em`: **`-0.009`, and no row either.** Two points
+///   move, `poi_alterman_security` slide10 -0.014 against
+///   `lo_sd_bnc870233_1` +0.005. That is a gain by arithmetic and not a
+///   measurement of anything: it does not distinguish the row from no
+///   row, and a row is a claim about what PowerPoint did. Recorded so
+///   the question is not re-opened as if it were untested.
 /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
 #[must_use]
 pub fn typeface_win_ascent_descent_ratios_pct1000(typeface: &str) -> Option<(i64, i64)> {
-    if typeface
-        .trim_ascii()
-        .eq_ignore_ascii_case("Lucida Sans Unicode")
-    {
+    let t = typeface.trim_ascii();
+    if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
         // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
         Some((109_668, 43_994))
+    } else if t.eq_ignore_ascii_case("Verdana") {
+        // `2059/2048` and `430/2048`, from `verdana.ttf`.
+        Some((100_537, 20_996))
+    } else if t.eq_ignore_ascii_case("Arial Black") {
+        // `2254/2048` and `634/2048`, from `ariblk.ttf`.
+        Some((110_059, 30_957))
     } else {
         None
     }
@@ -2933,15 +2955,29 @@ mod tests {
         assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
     }
 
-    /// The authored-metric table is one row and a `None`, and both
-    /// halves carry weight: the row is a measurement, and the `None` is
+    /// The authored-metric table is three rows and a `None`, and both
+    /// halves carry weight: each row is a measurement, and the `None` is
     /// what keeps every other family placing its first baseline exactly
     /// where it always has.
     /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
     #[test]
-    fn only_lucida_sans_unicode_carries_authored_vertical_metrics() {
-        // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
-        for spelling in ["Lucida Sans Unicode", "LUCIDA SANS UNICODE", "  lucida sans unicode "] {
+    fn the_authored_vertical_metric_table_is_exactly_its_measured_rows() {
+        // Each pair is `usWinAscent`/`usWinDescent` over `unitsPerEm`,
+        // read from that family's own file on a Windows machine. The
+        // arm's doc comment carries each row's own corpus A/B.
+        for (name, pair) in [
+            ("Lucida Sans Unicode", (109_668, 43_994)),
+            ("Verdana", (100_537, 20_996)),
+            ("Arial Black", (110_059, 30_957)),
+        ] {
+            assert_eq!(
+                typeface_win_ascent_descent_ratios_pct1000(name),
+                Some(pair),
+                "{name}"
+            );
+        }
+        // Trimmed and ASCII-case-insensitive, like every other table here.
+        for spelling in ["LUCIDA SANS UNICODE", "  lucida sans unicode "] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(spelling),
                 Some((109_668, 43_994)),
@@ -2956,10 +2992,12 @@ mod tests {
         // slide in the corpus by `0.016em` for no measured reason. The
         // arm's own doc comment carries the full account.
         //
-        // The other three names are families whose authored metrics DO
-        // differ from their substitutes', each left out until it has its
-        // own A/B.
-        for unmapped in ["Calibri", "Arial", "Verdana", "Segoe UI", "Tahoma", "Arial Black", ""] {
+        // `Segoe UI` and `Tahoma` DO differ from their substitutes
+        // vertically and are still absent on purpose: the first measured
+        // `+0.149` blur with a row and the second `-0.009`, which is a
+        // gain by arithmetic and not a measurement. Both figures are in
+        // the arm's own doc comment so neither is re-opened as untested.
+        for unmapped in ["Calibri", "Arial", "Segoe UI", "Tahoma", "Times New Roman", ""] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(unmapped),
                 None,
