@@ -4,6 +4,77 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Two stops at the two ends make a gradient sigma-blended, marker or not --
+  `poi_themes` slide 3 falls from 7.9 blur to 0.6, `poi_backgrounds` slide 4
+  from 5.3 to 0.6, four decks improve and none regress** (branch
+  `fidelity/gamma-sigma-gradient`, on top of the focal-circle commits; not
+  merged). The sigma entry below named the `a:gamma` wrapper as what marks a
+  gradient. That was incomplete: found while landing the focal circle,
+  `poi_themes` slide 3's centred background carries no wrapper at all and is
+  blended through the very same curve.
+
+  **The measurement**, the same way the marked ones were done: solve each
+  channel's blend weight in a 2.2-power space. For `poi_themes` slide 3 (a
+  centred two-stop circle) the weight is the same on R, G and B to three
+  decimals and matches the erf bell to 0.001 at twenty radii (0.119 / 0.171 /
+  0.230 / 0.376 / 0.542 / 0.699 / 0.831 / 0.953 against the bell's 0.118 /
+  0.169 / 0.230 / 0.376 / 0.542 / 0.701 / 0.831 / 0.954). For `poi_backgrounds`
+  slide 4's `Rectangle 5` and `Rectangle 6` -- plain direct `a:lin` fills,
+  `tx2` to `bg1` -- the midpoint weights are 0.501 / 0.497 / 0.502 against the
+  bell's 0.500, where plain sRGB gives 0.696 / 0.648 / 0.600: three different
+  weights for one blend, which is how a wrong space shows itself.
+
+  **The rule that separates every gradient measured**: exactly two stops, at
+  `pos=0` and `pos=100000`. Sigma: `poi_45541` (background and banner, also
+  marked), `poi_themes` slide 3, `poi_backgrounds` slide 4's two rectangles.
+  Plain sRGB: every gradient with three or more stops (`poi_backgrounds`
+  slide 3, `GeomLec1`'s background, `lo_sd_tdf114848` slide 4's), and the one
+  two-stop gradient whose first stop is not at the start -- `poi_themes`
+  slide 10, `pos=20000` to `pos=100000`, linear to within 0.01 of weight
+  above its knee -- which is why the rule says "at the two ends" and not "two
+  stops". The marked three-stop footer bar still breaks the stop-count
+  pattern, and it is marked, so the marker stays. **Why it is plausible**
+  (inference, not read from PowerPoint): a two-colour fill is a different
+  object from a multi-colour preset in Office's fill model, and the smooth
+  blend belongs to the first. Translucent stops fall back to plain sRGB as
+  before (`poi_backgrounds` slide 2's alpha-21% placeholder is byte-identical).
+
+  **Implementation**: `gradient_interpolation_of` gains the two-colour test
+  alongside the marker; `ResolvedPathGradient` carries an `interpolation`
+  like `ResolvedGradient` does, set at its three construction sites; the path
+  densify in `render.rs` now goes through `densify_gradient_stops_with`. No
+  new colour math -- the integer-only sigma path of the entry below.
+
+  **Full-corpus A/B, all 3,383 ground-truth points, `blur_abs` (sigma 2.0),
+  release builds**: 3,377 byte-identical, **6 changed, every one better** --
+  `poi_themes` s3 7.859 -> 0.578, `poi_backgrounds` s4 5.304 -> 0.551,
+  `lo_sd_tdf125551` 2.321 -> 1.237, `lo_sd_slide-section-test` s3 / s6 / s10
+  -0.167 each -- no regression, aggregate **-13.620 (1333.165 -> 1319.545)**.
+  The last two decks were not fitted to; they are an independent check.
+
+  **Tests**: three in `xenon-core::theme` (two ends in either document order;
+  every other layout stays sRGB; a path gradient takes the rule too), and two
+  real-file pins in `tests/render_gamma_sigma_e2e.rs` (13 samples of
+  `poi_themes` slide 3 at +-1, 10 of `poi_backgrounds` slide 4 at +-2, red
+  before). Two
+  existing theme tests used a two-stop 0 / 100000 gradient as their
+  "ordinary, unmarked" case and now use three stops, which is what they meant.
+  The baseline failure `real_world_bg_ref_path_gradient_slot_paints_the_
+  layouts_radial_background` now PASSES (its corner pixel is exactly
+  `[143, 140, 127]`), so the workspace's failing set is 11, not 12.
+
+  **Measured on the way, not fixed**: (1) `a:lin@scaled` is not read anywhere.
+  `poi_themes` slide 10 (`ang="2700000" scaled="1"`, 960x720) has the same
+  colour at `(480, 0)` and `(0, 360)` in the export -- isolines parallel to
+  the box's anti-diagonal, the gradient taken in unit-square space -- where
+  the engine's isolines are perpendicular to 45 degrees in pixels and put
+  161 at `(0, 360)` against 154 at `(480, 0)`. Taking the angle in
+  unit-square space (the isoline direction scaled by the box's width and
+  height) reproduces the export. Small in this corpus (2 or 3 slides), and
+  general: 45-degree gradients are the stock "diagonal" presets.
+  (2) Gradient TEXT fills (`a:rPr/a:gradFill`: `poi_backgrounds` slides 2 and
+  4, `tdf114848` slides 1, 2 and 4, about 20 blur) are painted solid.
+
 - **A `path="circle"` gradient whose focus is off the tile's centre is a focal
   gradient -- `GeomLec1` slides 2 and 3 fall from 15.1 blur to 1.3 and 2.2**
   (branch `fidelity/gamma-sigma-gradient`, stacked on the sigma-blend commits;
@@ -75,19 +146,14 @@
   `(792, 7)` -- the old focus -- paints the first stop, 179; PowerPoint has
   171 there and 179 at the corner, so it now asserts that.
 
-  **Found on the way, NOT fixed -- the next ticket.** `poi_themes` slide 3's
+  **Found on the way, and fixed in the entry above.** `poi_themes` slide 3's
   centred two-stop `path="circle"` background (`bgRef idx="1003"`) is
-  sigma-blended: solving each channel for the blend weight in gamma-2.2 space
-  gives the same weight on R, G and B to three decimals, and it matches the
-  erf bell of the `poi_45541` entry to 0.001 at twenty radii (t = d / 600:
-  0.119 / 0.171 / 0.230 / 0.376 / 0.542 / 0.699 / 0.831 / 0.953 against the
-  bell's 0.118 / 0.169 / 0.230 / 0.376 / 0.542 / 0.701 / 0.831 / 0.954). It
-  carries NO `a:gamma` wrapper -- so the marker rule in the entry below is not
-  the whole story -- while `GeomLec1`'s three-stop path gradient, the
-  three-stop `poi_backgrounds` ramp and `tdf114848` slide 4's three-stop
+  sigma-blended with no `a:gamma` wrapper -- so the marker rule in the sigma
+  entry is not the whole story -- while `GeomLec1`'s three-stop path gradient,
+  the three-stop `poi_backgrounds` ramp and `tdf114848` slide 4's three-stop
   circle are plain sRGB. That slide's `real_world_bg_ref_path_gradient_slot_
-  paints_the_layouts_radial_background` has failed at the baseline for the
-  same reason: the corner pixel is `[144, 141, 127]` where PowerPoint has
+  paints_the_layouts_radial_background` had failed at the baseline for the
+  same reason: the corner pixel was `[144, 141, 127]` where PowerPoint has
   `[143, 140, 127]`.
 
   Workspace `--no-fail-fast`: the same 12 failures as `c0ff9d6`, no others.
