@@ -643,18 +643,19 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // (against Caladea's 8.0% and Carlito's 9.8%) with cap height
         // 0.6548 em against Garamond's own 0.6396.
         //
-        // **`Palatino Linotype` is the same shape of defect and was NOT
-        // adopted, because it measured worse.** It is the other serif in
-        // this corpus reaching the sans fallback (29 references, all in
-        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`), and
-        // Caladea is nearer it than Tinos or Carlito on every number
-        // available beforehand: 6.5% RMS against 6.9% and 8.6%, cap
-        // height 0.6670 em against Palatino's own 0.6938 where Carlito is
-        // 0.6416, x-height 0.4670 against 0.4712 where Carlito is 0.4775.
-        // Routing it there anyway costs **+2.750 blur on that deck's own
-        // slide3** (16.748 -> 19.498), swamping everything else the arm
-        // gained. Nearness on the metrics is not sufficient; a measured
-        // corpus gain is, which is the same rule `Segoe UI` is held to.
+        // **`Palatino Linotype` is the same shape of defect and now
+        // takes the same arm, but only alongside two things a family
+        // move cannot carry on its own.** The move was tried first,
+        // alone, and cost **+2.750 blur** on
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // slide3 -- a real measurement, and a correct rejection at the
+        // time. What a bare family move cannot fix is that the serif
+        // places its own first baseline from its own `OS/2`: every line
+        // of that slide landed 4-5px low. Its row in
+        // [`typeface_win_ascent_descent_ratios_pct1000`] closes that,
+        // and the ratio below closes the width. With all three the
+        // slide measures **16.748 -> 15.210**; that function's own
+        // Palatino row carries the full ladder.
         //
         // **Its x-height is NOT close and cannot be made so.** Garamond's
         // is 0.3857 em, famously small; Tinos' is 0.4590 and Caladea's
@@ -663,6 +664,36 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // line, not the colour of the text, and that limit is recorded
         // here rather than discovered later.
         95_274
+    } else if t.eq_ignore_ascii_case("Palatino Linotype") {
+        // **The width was the part nothing here had measured**, and it
+        // is visible directly in PowerPoint's own export rather than
+        // only in the font files. PowerPoint sets this slide's 32pt
+        // title in 671px of ink; this engine set it in 594px, `1.1296`
+        // short. Measured on the faces themselves over the same string:
+        // `1.1291`. The body agrees line for line -- "progress is
+        // possible." is 330px against our 299 (`1.1037`) where the
+        // faces predict `1.1013`.
+        //
+        // **On its own this ratio is worth `-0.191`, and that is the
+        // point.** Carlito plus this ratio measures 16.557 against the
+        // 16.748 that was there; the serif family plus this ratio plus
+        // the vertical-metric row measures 15.210. No one of the three
+        // reaches it -- the ratio alone leaves a sans, the family alone
+        // *regresses* by 2.750, and the row alone does nothing for
+        // Carlito (16.557 -> 16.709, slightly worse, because Carlito's
+        // own ascent already sat near the renormalised Palatino one).
+        //
+        // Measured over the 412 characters this corpus actually sets in
+        // the family, weighted by occurrence and split by the weight
+        // each run authors, which is why the two numbers are far apart:
+        // the bold text here is one 32pt title line, not a sample of the
+        // whole slide. Tinos, not the nearer-on-paper Caladea: `15.210`
+        // against `15.620` with everything else held equal.
+        if bold {
+            107_628
+        } else {
+            111_338
+        }
     } else if t.eq_ignore_ascii_case("Trebuchet MS") {
         // **The second arm whose nearer-looking candidate lost, and it
         // lost the same way `Segoe UI`'s did.** On the raw ratio
@@ -1259,6 +1290,27 @@ pub fn typeface_win_ascent_descent_ratios_pct1000(typeface: &str) -> Option<(i64
     } else if t.eq_ignore_ascii_case("Arial Black") {
         // `2254/2048` and `634/2048`, from `ariblk.ttf`.
         Some((110_059, 30_957))
+    } else if t.eq_ignore_ascii_case("Palatino Linotype") {
+        // `2150/2048` and `613/2048`, read from `pala.ttf`. `palab.ttf`
+        // reads the identical pair, so one row covers both weights.
+        //
+        // **This row is what makes a serif substitution pay at all**,
+        // and it is the clearest case in this table of a row carrying a
+        // family rather than trimming one. Palatino's own extent is
+        // `1.34912em`, so the renormalising arm puts its ascent at
+        // `1.04980 / 1.34912 * 1.2 = 0.93365em`. On
+        // `poi_aascu...id=5864` slide3 that is `39.84px` of the 32pt
+        // title's own em below a text top at `20.8px`, i.e. a baseline
+        // at `60.6`; PowerPoint's own export draws it at `60`.
+        //
+        // Without the row the substitute places that baseline from its
+        // OWN `OS/2`: Tinos and Caladea both read an ascent near
+        // `1.05em` raw, which landed every line of that slide 4-5px low
+        // and turned a `-1.5` family move into a `+2.5` regression. The
+        // ladder, all else equal: Carlito 16.748, +ratio 16.557,
+        // +ratio+row 16.709; Caladea +ratio 19.231, +ratio+row 15.620;
+        // Tinos +ratio+row **15.210**.
+        Some((104_980, 29_932))
     } else {
         None
     }
@@ -1272,6 +1324,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     } else if trimmed.eq_ignore_ascii_case("Times New Roman")
         || trimmed.eq_ignore_ascii_case("Times")
         || trimmed.eq_ignore_ascii_case("Garamond")
+        || trimmed.eq_ignore_ascii_case("Palatino Linotype")
     {
         FontFamily::Tinos
     } else if trimmed.eq_ignore_ascii_case("Courier New")
@@ -3305,19 +3358,31 @@ mod tests {
     /// itself rather than left to be rediscovered.
     ///
     /// `Palatino Linotype` is the other serif in the same position and
-    /// is deliberately still unmapped: Caladea is nearer it on every
-    /// metric, and routing it there cost +2.750 blur on
-    /// `poi_aascu...5864` slide3. Pinned so the arm cannot be added back
-    /// on the metrics alone.
+    /// now takes the same arm -- but only together with a width ratio
+    /// and a [`typeface_win_ascent_descent_ratios_pct1000`] row, since
+    /// the family move alone cost +2.750 blur on `poi_aascu...5864`
+    /// slide3 and the three together are worth -1.538. All three are
+    /// pinned here so none can quietly leave without the others.
     #[test]
-    fn garamond_moves_to_a_serif_and_palatino_deliberately_does_not() {
+    fn garamond_and_palatino_both_reach_a_serif() {
         assert_eq!(family_for_typeface("Garamond"), FontFamily::Tinos);
         assert_eq!(family_for_typeface("  garamond  "), FontFamily::Tinos);
         assert_eq!(typeface_width_scale_pct1000("Garamond", false, false), 95_274);
         assert_eq!(typeface_width_scale_pct1000("Garamond", true, false), 95_274);
 
-        assert_eq!(family_for_typeface("Palatino Linotype"), FontFamily::Carlito);
-        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false, false), 100_000);
+        assert_eq!(family_for_typeface("Palatino Linotype"), FontFamily::Tinos);
+        assert_eq!(family_for_typeface("  palatino linotype  "), FontFamily::Tinos);
+        assert_eq!(
+            typeface_win_ascent_descent_ratios_pct1000("Palatino Linotype"),
+            Some((104_980, 29_932))
+        );
+        // Tinos sets this text ~11% narrow regular and ~8% narrow bold,
+        // each measured on the runs that actually author that weight.
+        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false, false), 111_338);
+        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", true, false), 107_628);
+        assert_eq!(typeface_width_scale_pct1000("  palatino linotype  ", false, false), 111_338);
+        // Exact, not prefix: "Palatino" alone is a different family.
+        assert_eq!(typeface_width_scale_pct1000("Palatino", false, false), 100_000);
 
         // Exact, not prefix.
         assert_eq!(family_for_typeface("Garamond Premier Pro"), FontFamily::Carlito);
