@@ -660,6 +660,38 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // line, not the colour of the text, and that limit is recorded
         // here rather than discovered later.
         95_274
+    } else if t.eq_ignore_ascii_case("Trebuchet MS") {
+        // **The second arm whose nearer-looking candidate lost, and it
+        // lost the same way `Segoe UI`'s did.** On the raw ratio
+        // Liberation Sans is almost an identity -- `1.00563` of it,
+        // against `1.10313` of Carlito -- and its x-height is nearer too
+        // (`0.5283` em against Trebuchet's own `0.5229`, where Carlito is
+        // `0.4775`). An A/B of exactly that arm is worth `-0.347` over
+        // the four points this family reaches; the Carlito arm is worth
+        // **`-0.784`**, more than twice as much, and it is the lower-
+        // scatter pairing: `11.28%` RMS about the mean against Liberation
+        // Sans' `19.28%`.
+        //
+        // That is the same reading Century Gothic's row already records
+        // -- a single scalar corrects the mean, so the face whose
+        // per-character error is tightest around that mean is the one
+        // that benefits from being corrected at all.
+        //
+        // Measured over the slide text of both decks that reach this
+        // family (`poi_2411-Performance_Up.pptx`, which names it in its
+        // own `p:defaultTextStyle`, and `lo_sd_ooxtheme.pptx`, which
+        // names it in a theme): `1.10313` regular, `1.12809` bold, over
+        // 6,962 characters.
+        //
+        // **It was the `p:defaultTextStyle` font tier that made this
+        // reachable at all.** Before that tier landed, this deck's body
+        // runs took the theme's Arial and the name was never resolved,
+        // so this row could not have been measured against anything.
+        if bold {
+            112_809
+        } else {
+            110_313
+        }
     } else if t.eq_ignore_ascii_case("Segoe UI") {
         // **The one arm in this table whose nearer-looking candidate
         // lost.** `Segoe UI` is Microsoft's own UI face and has no free
@@ -1067,6 +1099,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     } else if trimmed.eq_ignore_ascii_case("Franklin Gothic Medium")
         || trimmed.eq_ignore_ascii_case("Franklin Gothic Book")
         || trimmed.eq_ignore_ascii_case("Segoe UI")
+        || trimmed.eq_ignore_ascii_case("Trebuchet MS")
     {
         // Already where the unrecognized-name fallback put them. Named
         // explicitly so the width ratios below have a face they are
@@ -3299,6 +3332,47 @@ mod tests {
         assert_eq!(typeface_width_scale_pct1000("Tahoma Negreta", false, false), 100_000);
         // Not a heavy design, so it does not force the bold face.
         assert!(!typeface_is_heavy("Tahoma"));
+    }
+
+    /// `Trebuchet MS` takes an explicit Carlito arm and its measured
+    /// ratios -- the second row in this table whose nearer-looking
+    /// candidate lost an A/B, after `Segoe UI`.
+    ///
+    /// Liberation Sans is the near-identity on the raw ratio (`1.00563`
+    /// against Carlito's `1.10313`) and nearer on x-height too, and it
+    /// measured `-0.347` where Carlito measured `-0.784` over the four
+    /// points this family reaches. The arm itself carries the numbers.
+    #[test]
+    fn trebuchet_ms_takes_the_carlito_arm_it_measured_best_against() {
+        for name in ["Trebuchet MS", "trebuchet ms", "  TREBUCHET MS  "] {
+            assert_eq!(family_for_typeface(name), FontFamily::Carlito, "{name}");
+            assert_eq!(typeface_width_scale_pct1000(name, false, false), 110_313, "{name}");
+            assert_eq!(typeface_width_scale_pct1000(name, true, false), 112_809, "{name}");
+        }
+        // Weight-keyed, and the two really do differ -- or the pair
+        // would be one number dressed as two.
+        assert_ne!(
+            typeface_width_scale_pct1000("Trebuchet MS", false, false),
+            typeface_width_scale_pct1000("Trebuchet MS", true, false)
+        );
+        // Measured over mixed-case corpus text, so the capitals key
+        // changes nothing here (this family has one measurement, not
+        // two -- the same posture every row but Franklin Gothic takes).
+        assert_eq!(
+            typeface_width_scale_pct1000("Trebuchet MS", false, true),
+            typeface_width_scale_pct1000("Trebuchet MS", false, false)
+        );
+        // Exact, not prefix: a near name is a different design and takes
+        // no correction.
+        for other in ["Trebuchet", "Trebuchet MS Bold", "Trebu"] {
+            assert_eq!(
+                typeface_width_scale_pct1000(other, false, false),
+                100_000,
+                "{other} is not Trebuchet MS"
+            );
+        }
+        // Not a heavy design, so it does not force the bold face.
+        assert!(!typeface_is_heavy("Trebuchet MS"));
     }
 
     /// `Segoe UI` resolves to the Carlito it already reached, but now
