@@ -16,6 +16,12 @@
 //! export is itself 8-bit. The plain-sRGB reading misses the same rows by
 //! 10 to 36, so the tolerance cannot hide a regression to it.
 //!
+//! A **two-colour** gradient -- exactly two stops, at `pos=0` and
+//! `pos=100000` -- takes the same blend with no `a:gamma` marker at all; the
+//! last two tests pin `poi_themes` slide 3 (a centred circle) and
+//! `poi_backgrounds` slide 4 (two plain linear fills), whose expected values
+//! are likewise read from PowerPoint's export.
+//!
 //! `poi_backgrounds` slide 3 is the control: an ordinary three-stop
 //! `tint`/`satMod` background (no `a:gamma` anywhere) that already matched the
 //! export to within one code value and must keep doing so.
@@ -167,5 +173,90 @@ fn real_world_poi_backgrounds_ordinary_gradient_stays_plain_srgb() {
         (719, [225, 232, 245]),
     ] {
         assert_near(px(&img, 4, y), want, 1, &format!("background at y={y}"));
+    }
+}
+
+/// `poi_themes` slide 3's layout background: `p:bgRef idx="1003"` -> the
+/// Office theme's third `bgFillStyleLst` entry, a **two-stop** `a:path
+/// path="circle"` gradient (`bg2` + `tint 80%` + `satMod 300%` at `pos=0`,
+/// `bg2` + `shade 30%` + `satMod 200%` at `pos=100000`), centred. It carries
+/// **no `a:gamma` anywhere** -- and PowerPoint's export blends it through the
+/// same sigma S-curve as the legacy gradients above: solving each channel for
+/// the blend weight in a 2.2-power space gives the same weight on R, G and B
+/// to three decimals, and it matches the erf bell to 0.001 at twenty radii.
+/// Plain interpolation misses these samples by up to 14 code values (the
+/// ring at `d = 240` is 208 where the export has 222).
+///
+/// Every sample is on a row or column clear of the slide's own text, at the
+/// stated distance `d` from the centre `(480, 360)`; the last ring (`d = 600`)
+/// is the circle through the slide's corners.
+#[test]
+fn real_world_poi_themes_slide3_centred_two_stop_circle_follows_the_sigma_curve() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let img = render_slide(&bytes, "slide3.xml");
+    assert_eq!((img.0, img.1), (960, 720));
+    // (x, y, the export's own RGB)
+    for (x, y, want) in [
+        (400, 360, [248, 243, 217]),
+        (300, 360, [235, 231, 206]),
+        (630, 360, [240, 235, 211]),
+        (720, 360, [222, 218, 195]),
+        (200, 360, [212, 208, 186]),
+        (810, 360, [197, 193, 174]),
+        (100, 360, [183, 179, 161]),
+        (900, 360, [171, 168, 151]),
+        (950, 360, [160, 156, 141]),
+        (480, 60, [206, 202, 181]),
+        (480, 650, [209, 205, 184]),
+        (850, 650, [159, 156, 141]),
+        (2, 2, [143, 140, 127]),
+    ] {
+        assert_near(
+            px(&img, x, y),
+            want,
+            1,
+            &format!("ring sample at ({x}, {y})"),
+        );
+    }
+}
+
+/// `poi_backgrounds` slide 4's two rectangles (`Rectangle 5` at the top,
+/// `Rectangle 6` bottom-right): direct **two-stop** `a:lin ang="5400000"`
+/// fills, `tx2` at `pos=0` to `bg1` at `pos=100000`, no `a:gamma`. Same
+/// finding as the circle above, on an ordinary linear fill: the export's
+/// per-channel weight in a 2.2-power space agrees across R, G and B and
+/// follows the erf bell (0.501 / 0.497 / 0.502 against 0.500 at the midpoint;
+/// plain sRGB gives 0.696 / 0.648 / 0.600 -- three different weights for one
+/// blend). The control is `poi_backgrounds` slide 3's three-stop ramp, which
+/// stays plain sRGB, in `real_world_poi_backgrounds_ordinary_gradient_stays_
+/// plain_srgb` above.
+#[test]
+fn real_world_poi_backgrounds_slide4_two_stop_rectangles_follow_the_sigma_curve() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_backgrounds.pptx") else {
+        return;
+    };
+    let img = render_slide(&bytes, "slide4.xml");
+    assert_eq!((img.0, img.1), (960, 720));
+    // Rectangle 5: x 0..784, y 0..128; column 770 is clear of its own text.
+    for (y, want) in [
+        (20, [78, 99, 138]),
+        (40, [128, 139, 164]),
+        (64, [187, 191, 203]),
+        (90, [231, 233, 236]),
+        (110, [249, 249, 250]),
+    ] {
+        assert_near(px(&img, 770, y), want, 2, &format!("Rectangle 5 at y={y}"));
+    }
+    // Rectangle 6: x 552..960, y 488..720; column 950.
+    for (y, want) in [
+        (526, [81, 101, 139]),
+        (570, [142, 150, 172]),
+        (604, [187, 191, 203]),
+        (637, [221, 223, 228]),
+        (670, [242, 243, 245]),
+    ] {
+        assert_near(px(&img, 950, y), want, 2, &format!("Rectangle 6 at y={y}"));
     }
 }

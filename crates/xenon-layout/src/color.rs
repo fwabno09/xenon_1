@@ -725,7 +725,12 @@ pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8,
 /// carries `a:gamma` anywhere, and every ordinary gradient measured -- e.g.
 /// `poi_backgrounds` slide 3's three-stop `tint`/`satMod` ramp -- matches
 /// [`Srgb`](Self::Srgb) to within one code value, so this is a distinct mode,
-/// not a correction to the common one.
+/// not a correction to the common one. Which gradients select it is decided
+/// by the caller (`xenon_core::theme`'s `gradient_interpolation_of`): the
+/// marker above, **or a two-colour gradient** -- exactly two stops, at
+/// `pos=0` and `pos=100000` -- which blends this way with no marker at all
+/// (`poi_themes` slide 3's centred circle, `poi_backgrounds` slide 4's plain
+/// linear fills; two more decks improve with it, none regress).
 ///
 /// **Not applied to a translucent gradient**: the master's `Rectangle 2`
 /// (`bg1` at 50% alpha to the shaded `bg1`) carries the same marker but

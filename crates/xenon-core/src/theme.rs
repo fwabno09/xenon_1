@@ -5128,6 +5128,7 @@ fn resolve_bg_path_gradient_full(
         path_kind: grad.path_kind,
         fill_to_rect: grad.fill_to_rect,
         tile_rect: grad.tile_rect,
+        interpolation: gradient_interpolation_of(&grad.stops, None),
     })
 }
 
@@ -5199,6 +5200,7 @@ fn resolve_bg_gradient_style_ref_full(
                 path_kind: grad.path_kind,
                 fill_to_rect: grad.fill_to_rect,
                 tile_rect: grad.tile_rect,
+                interpolation: gradient_interpolation_of(&grad.stops, Some(&style_ref.fill)),
             }))
         }
     }
@@ -6016,8 +6018,8 @@ pub struct ResolvedGradient {
     pub angle_60000ths: i64,
     /// How the stops blend into one another:
     /// [`GradientInterpolation::GammaSigma`] when any stop's color carries
-    /// the legacy `a:gamma`/`a:invGamma` wrapper
-    /// ([`gradient_interpolation_of`]), plain sRGB otherwise.
+    /// the legacy `a:gamma`/`a:invGamma` wrapper or the gradient is a
+    /// two-colour one ([`gradient_interpolation_of`]), plain sRGB otherwise.
     pub interpolation: GradientInterpolation,
 }
 
@@ -6038,8 +6040,31 @@ pub struct ResolvedGradient {
 /// The whole gradient is marked, not just the wrapped stop: the title banner
 /// on `poi_45541`'s master (`bg1`, unwrapped, to a wrapped `bg1`) follows the
 /// gamma-sigma blend from its first stop. Measured in
-/// [`GradientInterpolation`]'s own doc comment; the corpus has no other
-/// gradient that carries the marker.
+/// [`GradientInterpolation`]'s own doc comment.
+///
+/// **The marker is not the only way in: a *two-colour* gradient -- exactly two
+/// stops, one at `pos=0` and one at `pos=100000` -- takes the same blend
+/// with no marker at all.** Three ground-truth fixtures that carry none of
+/// it, measured the way the marked ones were (solve each channel's blend
+/// weight in a 2.2-power space; the same weight on R, G and B, matching the
+/// erf bell to 0.005 or better at twenty positions):
+///
+/// * `poi_themes` slide 3, a centred `path="circle"` background
+///   (`bgRef idx="1003"`, `bg2` tint/satMod to shade/satMod);
+/// * `poi_backgrounds` slide 4, `Rectangle 5` and `Rectangle 6`, direct
+///   `a:lin ang="5400000"` fills, `tx2` to `bg1` -- at the midpoint the
+///   export's channels have weights 0.501 / 0.497 / 0.502 in that space
+///   against the bell's 0.500, where plain sRGB gives 0.696 / 0.648 / 0.600.
+///
+/// Every gradient measured with *more* than two stops is plain sRGB
+/// (`poi_backgrounds` slide 3's ramp, `GeomLec1`'s three-stop background,
+/// `lo_sd_tdf114848` slide 4's), and so is the one two-stop gradient whose
+/// first stop is not at the start (`poi_themes` slide 10: `pos=20000` to
+/// `pos=100000`) -- hence the exact `0` and `100000`, not "two stops". Only
+/// the marked footer bar breaks the stop-count pattern (three stops, sigma),
+/// and it is marked. A translucent two-colour gradient falls back to plain
+/// sRGB exactly as a translucent marked one does
+/// ([`xenon_layout::color::densify_gradient_stops_with`]).
 fn gradient_interpolation_of(
     raw_stops: &[GradientStop],
     ref_color: Option<&FillRef>,
@@ -6048,7 +6073,12 @@ fn gradient_interpolation_of(
         ops.iter()
             .any(|op| matches!(op, ColorTransformOp::Gamma | ColorTransformOp::InvGamma))
     };
-    if raw_stops.iter().any(|s| wrapped(&s.fill.transforms))
+    let two_colour = matches!(
+        raw_stops,
+        [a, b] if (a.pos == 0 && b.pos == 100_000) || (a.pos == 100_000 && b.pos == 0)
+    );
+    if two_colour
+        || raw_stops.iter().any(|s| wrapped(&s.fill.transforms))
         || ref_color.is_some_and(|r| wrapped(&r.transforms))
     {
         GradientInterpolation::GammaSigma
@@ -6781,6 +6811,9 @@ pub struct ResolvedPathGradient {
     pub fill_to_rect: FillToRect,
     /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
     pub tile_rect: TileRect,
+    /// How the stops blend into one another ([`gradient_interpolation_of`]):
+    /// the sigma curve for a two-colour gradient, plain sRGB otherwise.
+    pub interpolation: GradientInterpolation,
 }
 
 /// Fully resolve a shape's `path="circle"` gradient ([`shape_path_grad_fill`]):
@@ -6813,6 +6846,7 @@ pub fn resolve_shape_path_gradient_fill(
         path_kind: grad.path_kind,
         fill_to_rect: grad.fill_to_rect,
         tile_rect: grad.tile_rect,
+        interpolation: gradient_interpolation_of(&grad.stops, None),
     })
 }
 
@@ -8712,11 +8746,14 @@ mod tests {
         assert_eq!((end.r, end.g, end.b), (0x00, 0x2F, 0x5E));
     }
 
-    /// The marker is the **wrapper**, not a bare `a:shade`: a gradient whose
-    /// stops use `shade`/`tint` on their own (the stock Office theme's
-    /// `fillStyleLst`, `poi_backgrounds`' three-stop ramp) matches plain
-    /// sRGB interpolation in PowerPoint's own export to within a code value
-    /// and must stay on it. Either half of the wrapper is enough to mark it.
+    /// The marker is the **wrapper**, not a bare `a:shade`: a three-stop
+    /// gradient whose stops use `shade`/`tint` on their own (the stock Office
+    /// theme's `fillStyleLst`, `poi_backgrounds`' three-stop ramp) matches
+    /// plain sRGB interpolation in PowerPoint's own export to within a code
+    /// value and must stay on it. Either half of the wrapper is enough to
+    /// mark it, at any stop count. (Three stops, because a two-colour
+    /// gradient is sigma-blended marker or no marker --
+    /// [`a_two_colour_gradient_blends_through_the_sigma_curve_without_a_marker`].)
     #[test]
     fn resolve_shape_gradient_fill_leaves_an_ordinary_gradient_on_plain_srgb() {
         let (scheme, map) = scheme_and_map();
@@ -8728,6 +8765,7 @@ mod tests {
             let xml = format!(
                 concat!(
                     r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"<a:gs pos="50000"><a:srgbClr val="808080"/></a:gs>"#,
                     r#"<a:gs pos="100000">{}</a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#,
                 ),
                 stop
@@ -8744,6 +8782,7 @@ mod tests {
             let xml = format!(
                 concat!(
                     r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"<a:gs pos="50000"><a:srgbClr val="808080"/></a:gs>"#,
                     r#"<a:gs pos="100000"><a:srgbClr val="0066CC">{}</a:srgbClr></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#,
                 ),
                 wrapper
@@ -8780,6 +8819,7 @@ mod tests {
         let plain = parse_bytes(&sld_with_bg(concat!(
             r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
             r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+            r#"<a:gs pos="50000"><a:srgbClr val="00488F"/></a:gs>"#,
             r#"<a:gs pos="100000"><a:srgbClr val="002F5E"/></a:gs>"#,
             r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill></p:bgPr></p:bg>"#,
         )));
@@ -8789,6 +8829,121 @@ mod tests {
         else {
             panic!("Linear");
         };
+        assert_eq!(resolved.interpolation, GradientInterpolation::Srgb);
+    }
+
+    /// A **two-colour** gradient -- exactly two stops, at `pos=0` and
+    /// `pos=100000` -- is sigma-blended with no `a:gamma` marker anywhere
+    /// ([`gradient_interpolation_of`] has the measurements). This is
+    /// `poi_backgrounds` slide 4's `Rectangle 6` fill verbatim in shape
+    /// (`tx2` to `bg1`, `a:lin ang="5400000"`), in either document order.
+    #[test]
+    fn a_two_colour_gradient_blends_through_the_sigma_curve_without_a_marker() {
+        let (scheme, map) = scheme_and_map();
+        for stops in [
+            concat!(
+                r#"<a:gs pos="0"><a:srgbClr val="1F497D"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            ),
+            concat!(
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="1F497D"/></a:gs>"#,
+            ),
+        ] {
+            let xml = format!(
+                r#"<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#
+            );
+            let grad = resolve_shape_gradient_fill(&bag_with(xml.as_bytes()), &map, &scheme)
+                .expect("resolves");
+            assert_eq!(
+                grad.interpolation,
+                GradientInterpolation::GammaSigma,
+                "{stops}"
+            );
+        }
+    }
+
+    /// ... and only that. Every other stop layout stays plain sRGB: the
+    /// two-stop gradient whose first stop is not at the start
+    /// (`poi_themes` slide 10: `pos=20000` to `pos=100000`, linear in the
+    /// export), a two-stop gradient that stops short of the end, and three or
+    /// more stops (`poi_backgrounds` slide 3, `GeomLec1`'s background).
+    #[test]
+    fn only_two_stops_at_the_two_ends_make_a_two_colour_gradient() {
+        let (scheme, map) = scheme_and_map();
+        for (what, stops) in [
+            (
+                "first stop at 20000",
+                concat!(
+                    r#"<a:gs pos="20000"><a:srgbClr val="A3C3D1"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="5194AF"/></a:gs>"#,
+                ),
+            ),
+            (
+                "last stop at 80000",
+                concat!(
+                    r#"<a:gs pos="0"><a:srgbClr val="A3C3D1"/></a:gs>"#,
+                    r#"<a:gs pos="80000"><a:srgbClr val="5194AF"/></a:gs>"#,
+                ),
+            ),
+            (
+                "three stops",
+                concat!(
+                    r#"<a:gs pos="0"><a:srgbClr val="A3C3D1"/></a:gs>"#,
+                    r#"<a:gs pos="40000"><a:srgbClr val="808080"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="5194AF"/></a:gs>"#,
+                ),
+            ),
+            (
+                "four stops",
+                concat!(
+                    r#"<a:gs pos="0"><a:srgbClr val="A3C3D1"/></a:gs>"#,
+                    r#"<a:gs pos="30000"><a:srgbClr val="808080"/></a:gs>"#,
+                    r#"<a:gs pos="60000"><a:srgbClr val="909090"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="5194AF"/></a:gs>"#,
+                ),
+            ),
+        ] {
+            let xml = format!(
+                r#"<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang="5400000"/></a:gradFill>"#
+            );
+            let grad = resolve_shape_gradient_fill(&bag_with(xml.as_bytes()), &map, &scheme)
+                .expect("resolves");
+            assert_eq!(grad.interpolation, GradientInterpolation::Srgb, "{what}");
+        }
+    }
+
+    /// The rule belongs to the gradient, not its geometry: a two-colour
+    /// `a:path` gradient (the Office theme's third `bgFillStyleLst` entry,
+    /// `poi_themes` slide 3) takes it, and a three-stop one (`GeomLec1`'s
+    /// second entry) does not.
+    #[test]
+    fn a_path_gradient_takes_the_same_two_colour_rule() {
+        let (scheme, map) = scheme_and_map();
+        let two = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="FCF7DD"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="8F8C7F"/></a:gs></a:gsLst>"#,
+                r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#,
+                r#"</a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let resolved = resolve_shape_path_gradient_fill(&two, &map, &scheme).expect("resolves");
+        assert_eq!(resolved.interpolation, GradientInterpolation::GammaSigma);
+        let three = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="B3B3B3"/></a:gs>"#,
+                r#"<a:gs pos="40000"><a:srgbClr val="A0A0A0"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs></a:gsLst>"#,
+                r#"<a:path path="circle"><a:fillToRect l="65000" b="98000"/></a:path>"#,
+                r#"</a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let resolved = resolve_shape_path_gradient_fill(&three, &map, &scheme).expect("resolves");
         assert_eq!(resolved.interpolation, GradientInterpolation::Srgb);
     }
 

@@ -44,8 +44,7 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{
-    apply_color_transforms, densify_gradient_stops, densify_gradient_stops_with, ColorTransformOp,
-    ResolvedColor,
+    apply_color_transforms, densify_gradient_stops_with, ColorTransformOp, ResolvedColor,
 };
 
 use crate::chart::{
@@ -103,7 +102,7 @@ use crate::theme::{
     ResolvedGlow, ResolvedSoftEdge,
 };
 
-/// How many evenly spaced samples [`densify_gradient_stops`] generates
+/// How many evenly spaced samples [`xenon_layout::color::densify_gradient_stops`] generates
 /// across a resolved gradient's full `pos` range before handing them to
 /// the raster backend's own native gradient shader — see that function's
 /// own doc comment for why densifying at all (keeping the linear-light
@@ -516,7 +515,7 @@ pub struct SlideSceneWithFills {
     /// both) inherited from the matching layout/master placeholder's own
     /// gradient ([`crate::theme::resolve_slide_gradient_fills_with_chain`]
     /// — the fill category's own chain-inheritance sibling). Each entry's
-    /// stop list is already densified ([`densify_gradient_stops`],
+    /// stop list is already densified ([`xenon_layout::color::densify_gradient_stops`],
     /// [`GRADIENT_LUT_STEPS`] samples) and converted to straight
     /// [`Rgba8`] — the raster backend receives already-correct discrete
     /// samples, never authored stops directly. Mutually exclusive with
@@ -535,7 +534,7 @@ pub struct SlideSceneWithFills {
     /// lo_sd_tdf114848.pptx` slide1's "Subtitle 2" placeholder authors
     /// exactly this shape directly, with no style-ref/inheritance
     /// involved. Each entry's stop list is already densified
-    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
+    /// ([`xenon_layout::color::densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) and
     /// converted to straight [`Rgba8`], the identical conversion
     /// [`Self::gradients`] already gets. Mutually exclusive with both
     /// [`Self::fills`] and [`Self::gradients`] per shape (`a:gradFill` is
@@ -793,7 +792,7 @@ pub struct SlideSceneWithFills {
     /// own doc comment for the full disclosed-gap account of how the three
     /// chains can, in a rare case, each resolve at a different level).
     /// Already densified and converted to straight [`Rgba8`]
-    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) --
+    /// ([`xenon_layout::color::densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) --
     /// [`Self::gradients`]'s own per-shape conversion, applied here to a
     /// whole-canvas gradient instead of one shape's own, the same
     /// "resolve to the raster backend's own ready-to-paint form early"
@@ -2050,7 +2049,7 @@ fn densify_resolved_path_gradients(
 /// raster crate's own mirrored types (both plain `Copy` enums/structs, no
 /// conversion logic needed beyond the type name).
 fn densify_resolved_background_path_gradient(grad: ResolvedPathGradient) -> PathGradient {
-    let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+    let dense = densify_gradient_stops_with(&grad.stops, GRADIENT_LUT_STEPS, grad.interpolation);
     let stops = dense
         .into_iter()
         .map(|s| GradientStop {
