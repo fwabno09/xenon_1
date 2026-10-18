@@ -3292,6 +3292,89 @@
   export plus the `poi_backgrounds` control (baseline renders violate 17 of
   those 21 pins). Workspace `--no-fail-fast`: 3,299 passed / 12 failed, the
   same 12 as `c0ff9d6`.
+- **WMF OLE-icon previews decode: `poi_bug64693` slide 1 and seven
+  `poi_bug62513` slides stop falling back to the grid placeholder** (branch
+  `fidelity/wmf-bug64693-decode`, commits `b263d5f` + `9cfe363`, two ahead
+  of `fidelity/lucida-liberation` `c0ff9d6`; not merged). The Package-icon
+  preview `image5.wmf` was declined whole by `decode_wmf` for three reasons,
+  each now decoded from evidence rather than from the spec alone:
+
+  1. **`META_DIBSTRETCHBLT`'s source rectangle may select part of the
+     bitmap**, in top-down image coordinates (`crop_dib`). The mask is a
+     40x80 1-bit DIB blitted with `SrcHeight` 40, `YSrc` 0: its top half is
+     the real AND mask (the silhouette matches the colour image's
+     footprint), its bottom half is noise, and PowerPoint paints the clean
+     icon. MS-WMF 2.3.1.3 words `YSrc` as "the upper-left corner of the
+     source rectangle" and says nothing about DIB orientation, so the
+     evidence is what resolves it. A rectangle not wholly inside the bitmap
+     still declines; `META_DIBBITBLT` and `META_STRETCHDIB` keep their
+     whole-bitmap guard (no corpus record needs more).
+  2. **`SRCINVERT`** joins `SRCAND`/`SRCPAINT`: the colour half of the same
+     idiom with an XOR image. All 10 corpus records follow a `SRCAND` mask.
+     EMF's whitelist is unchanged (no corpus EMF uses it).
+  3. **`blit_dib_rop` on a pixel with no backdrop.** It skipped AND/OR on
+     every non-opaque pixel, right on a PATBLT'd button face and wrong on
+     bare canvas. Such a pixel now takes the op wherever the result is the
+     same for every backdrop (`D & 0`, `D | 1` paint a known colour;
+     `D & 1`, `D | 0`, `D ^ 0` are the identity) and stays unpainted where
+     it depends on one (`result_on_unknown_backdrop`) -- which is what
+     leaves the pixels outside the icon transparent. An unrecognised op now
+     returns `None` instead of being read as OR. The routine is shared with
+     `emf.rs`; no EMF slide moved.
+  4. **`META_EXTTEXTOUT`.** (a) No `Dx` array (optional in MS-WMF; 13
+     records) advances by the face's own per-glyph widths
+     (`glyph::glyph_advance_at`, no kerning); a present array must still be
+     one value per character. (b) `TA_CENTER`, accepted only for unrotated
+     text with no `Dx` array -- the one form the corpus has; `TA_RIGHT`,
+     `TA_UPDATECP` and centring over an explicit `Dx` stay refused and
+     pinned. (c) Bytes `0xA0..=0xFF` read as Latin-1 under `ANSI_CHARSET`
+     and `DEFAULT_CHARSET`: the label is twelve GBK bytes in a
+     `DEFAULT_CHARSET` font and PowerPoint paints them as cp1252 mojibake,
+     not Chinese; `0x80..=0x9F` and every other charset still decline.
+     (d) The baseline rule splits the `Rectangle` by the face's
+     ascent:descent only when its top is the record's `Y` (true of every
+     control preview); a `Rectangle` that is only a clip -- here the whole
+     120x104 window around a label at `Y = 44` -- takes `Y` plus one ascent.
+
+  **Measured against PowerPoint's COM export** (1281x720): differing pixels
+  13,079 -> 6,495 (1.418% -> 0.704%); my sigma-2 blur approximation
+  0.3685 -> 0.2231 (not the project metric -- it gave 0.3685 for the base
+  where the gap map says 0.940, so quote the delta only). Icon ink bbox
+  identical, ink mass 1079 vs 1080; the label is centred to a pixel.
+  **Corpus A/B over every WMF- or EMF-bearing deck (22 decks, 246 slides):
+  238 byte-identical, 8 changed** -- this slide, and `poi_bug62513` slides
+  11 and 13-18, which have no ground truth and now show their real PDF/Word
+  icons with centred labels where grids were.
+
+  **What is left is not the decoder.** The installed `msyh.ttc` shows
+  `Microsoft YaHei UI`'s label advance sum is 94.8 px at this size against
+  Carlito's 74.4 (the unrecognised-name fallback it gets), and its ascent
+  1.0156 em puts the baseline where PowerPoint put it -- so the advance walk
+  and the `Y + ascent` rule are right and the substitute face is wrong.
+  DejaVu Sans sums 95.6. The family occurs nowhere else in the corpus, so
+  an arm is worth this one point (and needs its ratio and vertical row, the
+  fonts rule 3); the slide's three CJK lines paint as tofu and cannot be
+  fixed without a CJK face. Found, not fixed: a slide-number field in a
+  non-placeholder master text box paints its cached text (the `<#>`
+  marker, U+2039 U+0023 U+203A) because the render path never evaluates
+  `a:fld type="slidenum"` (3 ground-truth points reach it).
+
+  **Tests**: `xenon-raster` 494 -> 514, all green. New: a source rect cut on
+  both axes with a nonzero origin and the `YSrc` 0 / half-height corpus
+  shape, out-of-range and negative rects decline, XOR over an opaque face,
+  the mask+XOR pair on bare canvas, a backdrop-dependent pixel left
+  unpainted, the AND/OR/XOR determinacy table, an anti-aliased edge pixel
+  (precondition measured, not assumed); Dx-less advance, explicit `Dx`
+  still wins, a short `Dx` declines, a centred run and centred+baseline,
+  the refusals that remain, Latin-1 under ANSI/DEFAULT, the exact
+  byte/charset boundary, a clip rectangle that is not the cell versus one
+  that is; three `glyph_advance_at` tests. The `exttextout` refusal table
+  moved to the new boundary. Full workspace `--no-fail-fast`: 3,304 passed /
+  12 failed -- **the same 12 as `c0ff9d6`** (chart_e2e 1, diagram_layout_e2e
+  1, edit_e2e 2, render_bg_image_e2e 1, render_e2e 7), reproduced on a
+  detached baseline worktree; none touch metafiles. `cargo fmt --all` was
+  not run (the tree is not fmt-clean); this branch's hunks were checked
+  against rustfmt on a copy.
 
 - **Liberation Sans vendored as the Arial/Helvetica substitute** (branch
   `fidelity/font-arial`, `docs/decisions/font-intake-004-liberation-sans.md`):
