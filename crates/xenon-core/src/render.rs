@@ -76,7 +76,7 @@ use crate::table_style::{
     StyleMatrixLists,
 };
 use crate::text::{
-    default_line_pitch_emu, line_box_ascent_descent_ratios_pct1000,
+    default_line_pitch_emu,
     resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
@@ -11747,6 +11747,28 @@ fn build_glyph_runs(
     paragraph_bullets: &[ResolvedParagraphBullet],
     scene: &ResolvedScene,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
+    // **The authored `a:latin` of each shape, where the shape agrees with
+    // itself about it.** `crate::fonts::
+    // typeface_win_ascent_descent_ratios_pct1000` needs the name the deck
+    // wrote, not the file this engine selected for it, because
+    // PowerPoint's own first baseline is placed with the authored font's
+    // metrics. Only a shape whose every run resolves to the SAME authored
+    // typeface gets an entry: a mixed-face shape keeps today's
+    // substitute-derived placement rather than picking one run's family
+    // to speak for all of them.
+    let mut shape_authored_face: Vec<(ObjectId, Option<String>)> = Vec::new();
+    for r in &text_runs {
+        let (.., typeface) =
+            resolve_run_style(r.shape_id, r.paragraph_index, r.run_index, run_styles);
+        match shape_authored_face.last_mut() {
+            Some((id, face)) if *id == r.shape_id => {
+                if face.as_deref() != typeface {
+                    *face = None;
+                }
+            }
+            _ => shape_authored_face.push((r.shape_id, typeface.map(str::to_owned))),
+        }
+    }
     let mut out = Vec::new();
     let mut current_shape: Option<ObjectId> = None;
     let mut next_line_index: u32 = 0;
@@ -12345,6 +12367,17 @@ fn build_glyph_runs(
         // The shape's own preset TEXT RECTANGLE, folded into those four
         // sides before anything reads them -- see `text_frame_insets`.
         let insets = text_frame_insets(insets, shape_id, scene);
+        // This shape's own authored family, as the `(winAscent,
+        // winDescent)` pair PowerPoint would have laid its first baseline
+        // out with. `None` for every family with no measured row, which
+        // is every family but one -- see `crate::fonts::
+        // typeface_win_ascent_descent_ratios_pct1000` for why the list is
+        // deliberately that short.
+        let authored_win_pct1000 = shape_authored_face
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .and_then(|(_, face)| face.as_deref())
+            .and_then(crate::fonts::typeface_win_ascent_descent_ratios_pct1000);
         // **This shape's own tallest run on each of its emitted lines.**
         // A line box is as tall as the tallest thing set on it, so both
         // the first baseline below and the per-line pitch further down
@@ -12566,7 +12599,8 @@ fn build_glyph_runs(
                 first.font_bytes,
                 exact_advance_emu,
             ),
-            None => crate::text::shape_line_top_offset_emu_with_ln_spc_reduction(
+            None => crate::text::shape_line_top_offset_emu_for(
+                authored_win_pct1000,
                 TextInsets {
                     line_spacing_pct1000: first_line_spacing_pct1000,
                     ..insets
@@ -12748,12 +12782,12 @@ fn build_glyph_runs(
             // `device_ext`, not `local_ext` -- the same distinction the
             // wrapping width above draws.
             let shape_h_emu = scene.device_ext(shape_id).map(|(_, h)| h);
-            let first_ratios = first
-                .font_bytes
-                .and_then(line_box_ascent_descent_ratios_pct1000);
-            let last_ratios = last
-                .font_bytes
-                .and_then(line_box_ascent_descent_ratios_pct1000);
+            let first_ratios = first.font_bytes.and_then(|b| {
+                crate::text::line_box_ascent_descent_ratios_pct1000_for(authored_win_pct1000, b)
+            });
+            let last_ratios = last.font_bytes.and_then(|b| {
+                crate::text::line_box_ascent_descent_ratios_pct1000_for(authored_win_pct1000, b)
+            });
             if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
                 (shape_h_emu, first_ratios, last_ratios)
             {
@@ -18188,7 +18222,8 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(ctr.len(), 1);
         assert_eq!(bottom.len(), 1);
 
-        let (asc_pct1000, desc_pct1000) = line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+        let (asc_pct1000, desc_pct1000) =
+            crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
             .expect("bundled font has OS/2");
         let sz_emu = i64::from(sz_centipt) * 127;
         let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)

@@ -1136,6 +1136,91 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// posture every other narrow-first-slice function in this codebase
 /// already documents about itself; widen it deliberately, in its own
 /// decision doc, not incidentally.
+/// The **authored** face's own `(OS/2.usWinAscent, usWinDescent)` as
+/// Pct1000 of its em, for the families where that pair differs from the
+/// substitute's -- the vertical sibling of
+/// [`typeface_width_scale_pct1000`], and measured the same way: the real
+/// font on a Windows machine is read ONCE to derive two integers, which
+/// are recorded here with their provenance. Nothing is copied, embedded
+/// or shipped.
+///
+/// **Why the authored pair and not the substitute's.** PowerPoint lays a
+/// shape's first baseline out with the metrics of the font the deck
+/// names, because on the machine that produced the ground truth that
+/// font is installed. This engine substitutes a different file, and
+/// `crate::text::line_box_ascent_descent_ratios_pct1000` then
+/// renormalises *that* file's pair onto the 1.2em line box -- so a
+/// family whose own ascent:descent ratio differs from its substitute's
+/// puts the whole text block at the wrong height, by a constant that
+/// scales with the font size and with nothing else.
+///
+/// | authored | raw A / D | line-box ascent | the substitute's |
+/// |-----------------------|---------------------|-----------|---------------------|
+/// | `Lucida Sans Unicode` | `1.09668`/`0.43994` | `0.85644` | DejaVu Sans `0.95688` |
+///
+/// **The fixture.** `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide34 is a `spAutoFit` text box
+/// whose theme names Lucida Sans Unicode and whose first paragraph sets
+/// 40pt. Against this deck's own PowerPoint export all ten of its text
+/// rows sit 4-6px below PowerPoint's while the line-to-line pitch is
+/// already exact to the pixel -- a constant block offset, which is the
+/// signature of a first-baseline term and not of a spacing one.
+/// `1.09668 x 1.2 / 1.53662 = 0.85644em` is `0.10044em` below DejaVu
+/// Sans' own `0.95688em`, and `0.10044em` at 40pt is `5.4px`.
+///
+/// **Measured over all 3 383 ground-truth points**: 23 changed, 23
+/// improved, **aggregate blur -41.240, no regression at all**. The
+/// largest moves are `GeomLec1_s13` 13.080 -> 7.820, `GeomLec1_s7`
+/// 13.560 -> 9.236 and `GeomLec1_s12` 11.297 -> 7.024; the fixture
+/// itself goes 18.492 -> 16.476, which also takes it past LibreOffice's
+/// 18.077 on that point.
+///
+/// **This pair is renormalised onto the 1.2em box unconditionally, and
+/// the substitute's is not** -- `crate::text::
+/// line_box_ascent_descent_ratios_pct1000` keeps a SELECTED face's raw
+/// pair when its own extent already reaches 1.2em, and that asymmetry
+/// is load-bearing in both directions. Removing it on the substitute
+/// side was measured at **+44.51 blur** (that function's own doc
+/// comment has the figures); keeping it on the authored side was
+/// measured here, at **+57.64**, because Lucida's own extent is
+/// `1.53662em` and the raw `1.09668` ascent it would then keep is
+/// `0.14em` BELOW PowerPoint's own placement rather than above it.
+///
+/// **The honest consequence of that asymmetry**: a metric-identical
+/// pairing is a no-op through this table only while the substitute also
+/// takes the renormalising arm. `Calibri`/Carlito is the counter-
+/// example, and the reason this function must never acquire a row for
+/// it: the two faces read `1950`/`550` at 2048 upem on BOTH sides, yet
+/// Carlito's own extent is `1.2207em`, so it keeps `0.95215` while a
+/// `Calibri` row would renormalise the identical pair to `0.93600` and
+/// move every one of the ~2 500 Carlito slides in this corpus.
+/// `Arial`/Liberation Sans, `Times New Roman`/Tinos and `Courier New`/
+/// Cousine are identical on both sides AND below 1.2em, so they are
+/// true no-ops -- but they get no row either, on the same "a row is a
+/// measurement, not a tidy-up" rule.
+///
+/// **The four nearest-match families that DO differ are deliberately
+/// left out until each has its own corpus A/B**, the same rule every
+/// row of [`typeface_width_scale_pct1000`] was held to: `Verdana`
+/// `+0.03581em` against DejaVu Sans, `Tahoma` `+0.02228em` against
+/// Liberation Sans, `Segoe UI` `+0.02142em` against Carlito, `Arial
+/// Black` `-0.02031em` against DejaVu Sans. All four are a third of
+/// Lucida's offset or less, which is why Lucida is the one that showed
+/// up as a visible block shift and the one measured first.
+/// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+#[must_use]
+pub fn typeface_win_ascent_descent_ratios_pct1000(typeface: &str) -> Option<(i64, i64)> {
+    if typeface
+        .trim_ascii()
+        .eq_ignore_ascii_case("Lucida Sans Unicode")
+    {
+        // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
+        Some((109_668, 43_994))
+    } else {
+        None
+    }
+}
+
 #[must_use]
 pub fn family_for_typeface(typeface: &str) -> FontFamily {
     let trimmed = typeface.trim_ascii();
@@ -2846,6 +2931,48 @@ mod tests {
     fn family_for_typeface_maps_helvetica_alongside_arial() {
         assert_eq!(family_for_typeface("Helvetica"), FontFamily::LiberationSans);
         assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
+    }
+
+    /// The authored-metric table is one row and a `None`, and both
+    /// halves carry weight: the row is a measurement, and the `None` is
+    /// what keeps every other family placing its first baseline exactly
+    /// where it always has.
+    /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+    #[test]
+    fn only_lucida_sans_unicode_carries_authored_vertical_metrics() {
+        // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
+        for spelling in ["Lucida Sans Unicode", "LUCIDA SANS UNICODE", "  lucida sans unicode "] {
+            assert_eq!(
+                typeface_win_ascent_descent_ratios_pct1000(spelling),
+                Some((109_668, 43_994)),
+                "{spelling}"
+            );
+        }
+        // **`Calibri` must never appear here**, and not because the
+        // pairing is poor -- it is exact. Carlito reads the same
+        // `1950`/`550` that Calibri does, but its own extent reaches
+        // 1.2em so it keeps that pair raw, while this table's value is
+        // always renormalised. A row would therefore move every Carlito
+        // slide in the corpus by `0.016em` for no measured reason. The
+        // arm's own doc comment carries the full account.
+        //
+        // The other three names are families whose authored metrics DO
+        // differ from their substitutes', each left out until it has its
+        // own A/B.
+        for unmapped in ["Calibri", "Arial", "Verdana", "Segoe UI", "Tahoma", "Arial Black", ""] {
+            assert_eq!(
+                typeface_win_ascent_descent_ratios_pct1000(unmapped),
+                None,
+                "{unmapped} has no measured row and must not acquire one by accident"
+            );
+        }
+        // Exact-name matching, the same boundary every other table here
+        // draws.
+        assert_eq!(typeface_win_ascent_descent_ratios_pct1000("Lucida Sans"), None);
+        assert_eq!(
+            typeface_win_ascent_descent_ratios_pct1000("Lucida Sans Unicode Pro"),
+            None
+        );
     }
 
     /// **Verdana is a Bitstream-Vera-shaped design and resolves to the

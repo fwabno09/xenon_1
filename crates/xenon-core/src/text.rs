@@ -1315,10 +1315,35 @@ pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
     font_bytes: Option<&[u8]>,
     ln_spc_reduction_pct1000: Option<i32>,
 ) -> i64 {
+    shape_line_top_offset_emu_for(
+        None,
+        insets,
+        sz_centipt,
+        font_bytes,
+        ln_spc_reduction_pct1000,
+    )
+}
+
+/// [`shape_line_top_offset_emu_with_ln_spc_reduction`] over an authored
+/// face's own `(winAscent, winDescent)` -- `None` is exactly that
+/// function, so a shape whose authored family has no measured row keeps
+/// its first baseline bit-for-bit.
+#[must_use]
+pub fn shape_line_top_offset_emu_for(
+    authored_win_pct1000: Option<(i64, i64)>,
+    insets: TextInsets,
+    sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+    ln_spc_reduction_pct1000: Option<i32>,
+) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
     let ascent_minus_em = font_bytes
         .and_then(|bytes| {
-            line_box_ascent_ratio_at_spacing_pct1000(bytes, insets.line_spacing_pct1000)
+            line_box_ascent_ratio_at_spacing_pct1000(
+                authored_win_pct1000,
+                bytes,
+                insets.line_spacing_pct1000,
+            )
         })
         .map_or(0, |scaled_asc_pct1000| {
             let reduced_asc_pct1000 = match ln_spc_reduction_pct1000 {
@@ -1388,12 +1413,20 @@ pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
 /// `None` exactly where [`line_box_ascent_descent_ratios_pct1000`]
 /// returns `None` -- callers degrade to the historical 1em model, never
 /// panic (REL-REQ-5).
+///
+/// `authored_win_pct1000` is the **authored** family's own
+/// `(winAscent, winDescent)` where this engine has measured one
+/// ([`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`]);
+/// `None` -- every family but one -- reads the substitute's own bytes,
+/// exactly as this function always has.
 #[must_use]
 pub(crate) fn line_box_ascent_ratio_at_spacing_pct1000(
+    authored_win_pct1000: Option<(i64, i64)>,
     font_bytes: &[u8],
     line_spacing_pct1000: i64,
 ) -> Option<i64> {
-    let (ascent_pct1000, _descent_pct1000) = line_box_ascent_descent_ratios_pct1000(font_bytes)?;
+    let (ascent_pct1000, _descent_pct1000) =
+        line_box_ascent_descent_ratios_pct1000_for(authored_win_pct1000, font_bytes)?;
     Some(round_emu(
         i128::from(ascent_pct1000) * i128::from(line_spacing_pct1000),
         100_000,
@@ -1524,7 +1557,28 @@ const DEFAULT_LINE_PITCH_PCT1000: i64 = 120_000;
 /// to their own historical model rather than divide by zero.
 #[must_use]
 pub fn line_box_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64, i64)> {
-    let (asc_pct1000, desc_pct1000) = win_ascent_descent_ratios_pct1000(font_bytes)?;
+    line_box_ascent_descent_ratios_pct1000_for(None, font_bytes)
+}
+
+/// [`line_box_ascent_descent_ratios_pct1000`] over an **authored** face's
+/// own `(winAscent, winDescent)` pair when one is known, and over the
+/// substitute's own bytes when it is not.
+///
+/// `None` is exactly [`line_box_ascent_descent_ratios_pct1000`], so a
+/// family with no row in
+/// [`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`] places
+/// its first baseline bit-for-bit where it always has. That function's
+/// own doc comment carries why the authored pair is the right one and
+/// which families deliberately have no row.
+#[must_use]
+pub fn line_box_ascent_descent_ratios_pct1000_for(
+    authored_win_pct1000: Option<(i64, i64)>,
+    font_bytes: &[u8],
+) -> Option<(i64, i64)> {
+    let (asc_pct1000, desc_pct1000) = match authored_win_pct1000 {
+        Some(pair) => pair,
+        None => win_ascent_descent_ratios_pct1000(font_bytes)?,
+    };
     let own_extent_pct1000 = asc_pct1000.checked_add(desc_pct1000)?;
     if own_extent_pct1000 <= 0 {
         return None;
@@ -1550,7 +1604,13 @@ pub fn line_box_ascent_descent_ratios_pct1000(font_bytes: &[u8]) -> Option<(i64,
     // PowerPoint's own first baseline there within half a pixel, which
     // is a clean story and still not grounds to change the rule for
     // every other face. Keep the branch.
-    if own_extent_pct1000 >= DEFAULT_LINE_PITCH_PCT1000 {
+    // **The authored path never takes this arm.** It exists for a face
+    // this engine SELECTED, whose own extent is the box it would set its
+    // own text in; an authored pair is a measurement of what PowerPoint
+    // did with a font this engine does not have, and the one slide that
+    // measures it says PowerPoint renormalised a 1.53662em face onto the
+    // 1.2em box rather than letting it keep its own extent.
+    if authored_win_pct1000.is_none() && own_extent_pct1000 >= DEFAULT_LINE_PITCH_PCT1000 {
         return Some((asc_pct1000, desc_pct1000));
     }
     let ascent = round_emu(
@@ -7755,6 +7815,51 @@ mod tests {
         assert_eq!(spacing[2].empty_line_sz_centipt, None);
     }
 
+    /// **The authored pair is renormalised where the substitute's would
+    /// not be**, and that asymmetry is the whole measurement: Lucida
+    /// Sans Unicode's own extent is `1.53662em`, so the selected-face
+    /// rule would hand back its raw `1.09668` ascent, which is `0.14em`
+    /// BELOW where PowerPoint actually puts that deck's first baseline.
+    /// Renormalised it is `0.85644em`, which matches to within half a
+    /// pixel at 40pt. See
+    /// [`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`] for
+    /// the fixture and the corpus A/B of both readings.
+    /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+    #[test]
+    fn an_authored_pair_is_renormalised_even_when_it_overflows_the_line_box() {
+        let lucida =
+            crate::fonts::typeface_win_ascent_descent_ratios_pct1000("Lucida Sans Unicode")
+                .expect("the one measured row");
+        let (asc, desc) = line_box_ascent_descent_ratios_pct1000_for(
+            Some(lucida),
+            crate::fonts::DEJAVU_SANS_REGULAR,
+        )
+        .expect("a renormalised pair");
+        assert_eq!(asc + desc, 120_000, "the box is 1.2em whatever the face");
+        assert_eq!(asc, 85_644);
+        assert!(
+            asc < lucida.0,
+            "a face that overflows 1.2em must come DOWN to the box, not keep its raw ascent"
+        );
+        // The substitute's own bytes still take the rule they always
+        // did: the override is the only thing that changed.
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000_for(None, crate::fonts::DEJAVU_SANS_REGULAR),
+            line_box_ascent_descent_ratios_pct1000(crate::fonts::DEJAVU_SANS_REGULAR)
+        );
+        // And Carlito still reaches 1.2em on its own and keeps its raw
+        // pair -- the arm this override deliberately steps around, and
+        // the reason `Calibri` must never acquire a row of its own.
+        let (carlito_asc, carlito_desc) =
+            line_box_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
+                .expect("Carlito parses");
+        assert_eq!(
+            carlito_asc + carlito_desc,
+            122_070,
+            "Carlito's own extent, kept rather than renormalised"
+        );
+    }
+
     /// Every bundled face's line box is the taller of
     /// [`DEFAULT_LINE_PITCH_PCT1000`] and its own `winAscent +
     /// winDescent`, and its ascent/descent pair sums to exactly that
@@ -7854,7 +7959,7 @@ mod tests {
                 .0;
             for spacing in [50_000i64, 80_000, 85_000, 90_000, 100_000, 150_000] {
                 assert_eq!(
-                    line_box_ascent_ratio_at_spacing_pct1000(face, spacing),
+                    line_box_ascent_ratio_at_spacing_pct1000(None, face, spacing),
                     Some(round_emu(
                         i128::from(unscaled) * i128::from(spacing),
                         100_000
@@ -7942,7 +8047,7 @@ mod tests {
         // raw `OS/2.usWinAscent` one. (For Carlito the two coincide:
         // its own 1.22070em extent already fills the 1.2em box.)
         let asc_pct1000 =
-            line_box_ascent_ratio_at_spacing_pct1000(crate::fonts::CARLITO_REGULAR, 100_000)
+            line_box_ascent_ratio_at_spacing_pct1000(None, crate::fonts::CARLITO_REGULAR, 100_000)
                 .expect("bundled font has OS/2");
 
         assert_eq!(
