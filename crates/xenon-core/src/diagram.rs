@@ -142,12 +142,13 @@ pub struct ResolvedDiagramShape {
     /// `dsp:spPr/a:xfrm@flipV`, `false` when absent or unparseable.
     pub flip_v: bool,
     /// `dsp:spPr/a:prstGeom@prst` mapped through the one shared preset
-    /// table ([`crate::shape_kind::preset_name_kind`] — `avLst` guide
-    /// overrides are not read here, a disclosed narrowing of that
-    /// function's own documented empty-span behavior; this fixture
-    /// authors `rect` with an empty `avLst`). [`PathKind::Rect`] when
-    /// the geometry is absent/unrecognized, the same honest default as
-    /// everywhere else.
+    /// table ([`crate::shape_kind::preset_name_kind`]), with that
+    /// element's own `a:avLst` guides -- see
+    /// [`RawDspShape::prst_geom_span`] for why reading them is not
+    /// optional. Passing `""` here was a disclosed narrowing until
+    /// `poi_customGeo` slide13 measured what it cost.
+    /// [`PathKind::Rect`] when the geometry is absent/unrecognized, the
+    /// same honest default as everywhere else.
     pub kind: PathKind,
     /// Vertices for a shape whose geometry this engine synthesizes
     /// rather than reads (`BracketList+Icon`'s `leftBrace`).
@@ -591,10 +592,20 @@ pub fn resolve_slide_diagrams(
                     rot_60kdeg: s.rot_60kdeg,
                     flip_h: s.flip_h,
                     flip_v: s.flip_v,
-                    kind: s
-                        .prst
-                        .as_deref()
-                        .map_or(PathKind::Rect, |p| preset_name_kind(p, "")),
+                    // The shape's own `a:prstGeom` span, so an
+                    // authored `a:avLst` guide reaches the preset table
+                    // (see `RawDspShape::prst_geom_span` for the fixture
+                    // and the 27px-against-16px it was worth). Bytes that
+                    // are not UTF-8 degrade to `""`, which is the ECMA
+                    // default guide -- never a fabricated one.
+                    kind: s.prst.as_deref().map_or(PathKind::Rect, |p| {
+                        let av = s
+                            .prst_geom_span
+                            .as_deref()
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .unwrap_or("");
+                        preset_name_kind(p, av)
+                    }),
                     custom_path: None,
                     // The whole `a:solidFill` span, through the shared
                     // base-plus-transform-chain reader every other color
@@ -767,6 +778,21 @@ struct RawDspShape {
     flip_h: bool,
     flip_v: bool,
     prst: Option<String>,
+    /// `dsp:spPr/a:prstGeom`'s own raw byte span -- the whole element,
+    /// so the `a:avLst` guides inside it survive to
+    /// [`crate::shape_kind::preset_name_kind`], which scans exactly this
+    /// span for an authored `adj`.
+    ///
+    /// **An authored guide is not a refinement here, it is the shape.**
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide13's SmartArt panels
+    /// author `<a:gd name="adj" fmla="val 10000"/>` on every `roundRect`
+    /// in `diagrams/drawing7.xml`. Passing `""` instead -- which this
+    /// reader did, as a disclosed narrowing -- resolved each one to
+    /// ECMA's documented default `16667` and painted a corner radius
+    /// `1.67x` too large: measured against that deck's own PowerPoint
+    /// export, the first panel's top-left arc spans 27px where
+    /// PowerPoint's spans 16.
+    prst_geom_span: Option<Vec<u8>>,
     /// `dsp:spPr/a:solidFill`'s own raw byte span -- the whole element,
     /// not just the color's name, so its `EG_ColorChoice` child's own
     /// transform chain survives to [`resolve_slide_diagrams`].
@@ -922,8 +948,14 @@ fn read_dsp_sp(
     let flip_h = dsp_xfrm_flip(tree, xfrm, b"flipH");
     let flip_v = dsp_xfrm_flip(tree, xfrm, b"flipV");
 
-    let prst = direct_child_by_local(tree, sp_pr, b"prstGeom")
-        .and_then(|n| element_attr_utf8(tree, n, b"prst"));
+    let prst_geom = direct_child_by_local(tree, sp_pr, b"prstGeom");
+    let prst = prst_geom.and_then(|n| element_attr_utf8(tree, n, b"prst"));
+    // The whole element, for the same reason `fill_span` below is a span
+    // and not a name: the `a:avLst` guides live inside it and are what
+    // `preset_name_kind` scans.
+    let prst_geom_span = prst_geom
+        .map(|n| tree.node(n).span)
+        .map(|span| tree.bytes(span).to_vec());
 
     // Fill: spPr's own DIRECT solidFill child only -- a recursive search
     // would reach into `a:ln`'s own nested solidFill (the stroke color)
@@ -1059,6 +1091,7 @@ fn read_dsp_sp(
         flip_h,
         flip_v,
         prst,
+        prst_geom_span,
         fill_span,
         fill_image_bytes,
         fill_image_grayscale,
@@ -1644,6 +1677,60 @@ mod tests {
     /// `dsp:txXfrm` sibling that must NOT be misread as the shape xfrm.
     const MINI_DRAWING_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{X}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/></a:schemeClr></a:solidFill><a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:style><a:lnRef idx="2"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fillRef idx="1"><a:scrgbClr r="0" g="0" b="0"/></a:fillRef><a:effectRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="6500"/><a:t>A</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="999" y="999"/><a:ext cx="9" cy="9"/></dsp:txXfrm></dsp:sp><dsp:sp modelId="{Y}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="700"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>B</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    /// A `roundRect` in a drawing part that authors its OWN corner
+    /// guide must get that guide, not ECMA's default.
+    ///
+    /// `Test_Examples/pptx/poi_customGeo.pptx`'s `diagrams/drawing7.xml`
+    /// writes `<a:gd name="adj" fmla="val 10000"/>` on all eighteen of
+    /// its panels. Reading `""` instead resolved every one to `16667`
+    /// and painted a corner `1.67x` too round -- 27px of arc against
+    /// PowerPoint's own 16px on slide13's first panel, and **+4.147
+    /// blur** over the eleven ground-truth points this reaches.
+    /// REQ: SPEC-16 (preset geometry)
+    #[test]
+    fn a_diagram_shapes_preset_reads_its_own_authored_adj_guide() {
+        const XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="urn:dsp" xmlns:a="urn:a"><dsp:spTree><dsp:sp modelId="{A}"><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="300" cy="300"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 10000"/></a:avLst></a:prstGeom></dsp:spPr></dsp:sp><dsp:sp modelId="{B}"><dsp:spPr><a:xfrm><a:off x="0" y="400"/><a:ext cx="300" cy="300"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(
+            &tree,
+            &package,
+            drawing_part_name,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
+        assert_eq!(shapes.len(), 2);
+        let kind_of = |s: &RawDspShape| {
+            let av = s
+                .prst_geom_span
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("");
+            crate::shape_kind::preset_name_kind(s.prst.as_deref().unwrap_or(""), av)
+        };
+        assert_eq!(
+            kind_of(&shapes[0]),
+            xenon_raster::scene::PathKind::RoundRect {
+                radius_pct1000: 10_000
+            },
+            "the authored guide, not the default"
+        );
+        // **The empty `avLst` still means the default**, and that is not
+        // the same claim: it is the state this reader used to produce for
+        // BOTH shapes, so pinning it here is what shows the fix changed
+        // only the authored case.
+        assert_eq!(
+            kind_of(&shapes[1]),
+            xenon_raster::scene::PathKind::RoundRect {
+                // `ROUND_RECT_DEFAULT_ADJ`, written out because that
+                // constant is private to `crate::shape_kind`.
+                radius_pct1000: 16_667
+            },
+            "an empty avLst is ECMA's documented default"
+        );
+    }
 
     #[test]
     fn dsp_shapes_in_drawing_reads_geometry_colors_and_text() {
