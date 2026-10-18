@@ -913,20 +913,33 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
         // and ECMA's `r = x2 = 185.6px` leaves `166.4px` of content width
         // after the default insets.
         //
-        // What differs is **accumulated per-glyph advance rounding**, not
-        // the size and not the rect. Word by word against that export,
-        // same face and same authored 18pt: `Callout` on the same
-        // slide's cloud is 70px of ink in BOTH, `+` is 10px in both,
-        // `Texture` is 76 against 75, and `Arrow` is 66 against 64. A
-        // uniform size difference cannot produce that pattern; a
-        // rasterizer that rounds each glyph's advance to a whole pixel
-        // can, and PowerPoint's does. Over the fifteen glyphs of this
-        // line it adds up to roughly 3px, which is exactly enough to
-        // cross `166.4` when this engine's fractional advances land just
-        // under it.
+        // What IS measured, word by word against that export, same face
+        // and same authored 18pt, comparing this engine's render of the
+        // same strings:
+        //
+        // | word | PowerPoint | this engine |
+        // |------|-----------|-------------|
+        // | `Callout` (the cloud on the same slide) | 70px | 70px |
+        // | `+` | 10px | 10px |
+        // | `Texture` | 76px | 75px |
+        // | `Arrow` | 66px | 64px |
+        //
+        // Those are INK extents, which is what a PNG can be measured
+        // for, and a uniform size difference cannot produce that
+        // pattern -- two of the four are identical. **Two mechanisms fit
+        // it and this engine has not separated them**: PowerPoint
+        // rounding each glyph's ADVANCE to a whole pixel (which would
+        // also widen the line and explain the earlier break), or
+        // PowerPoint's hinted OUTLINES snapping stems to the pixel grid
+        // (which widens the ink of some words without widening the line
+        // at all). Only the first can explain the wrap. Separating them
+        // needs a fixture where PowerPoint sets a long line WITHOUT
+        // wrapping, so the two engines' total advance can be compared
+        // directly; until that is measured, neither is asserted here.
         //
         // Narrowing this rect would make that one fixture break in the
-        // right place and would be fitting, not measuring. Left as is.
+        // right place whichever mechanism is at work, and would be
+        // fitting, not measuring. Left as is.
         "rightArrow" => PresetTextRect::RightArrow {
             adj1: extract_named_adj_guide_value(av_lst_text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
             adj2: extract_named_adj_guide_value(av_lst_text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
