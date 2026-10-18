@@ -2059,6 +2059,20 @@ pub struct ResolvedParagraphAlign {
     /// bullets at `457200` (113.7px). The real PowerPoint export puts
     /// them at 67px and 114px respectively.
     pub indent_emu: i64,
+    /// This paragraph's resolved `a:pPr@rtl`: `true` for a right-to-left
+    /// paragraph, whose start edge is the RIGHT one. PowerPoint **mirrors**
+    /// such a paragraph's horizontal geometry: [`Self::margin_l_emu`] insets
+    /// the text from the right, the hanging bullet sits to the right of the
+    /// text, [`Self::margin_r_emu`] insets it from the left -- and
+    /// [`Self::align`] stays physical (`r` is the right edge, whichever way
+    /// the text reads). Measured on the two corpus fixtures that carry it,
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` (the flag comes
+    /// from the master's `p:bodyStyle`, so it is resolved through the same
+    /// tiers as the margins) and `lo_sd_rightToLeftParagraph.pptx` (direct).
+    /// Only the numeric `1`/`0` forms are read through the style tiers (the
+    /// shared attribute reader parses an integer); PowerPoint and
+    /// LibreOffice both write `1`.
+    pub rtl: bool,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -2112,6 +2126,7 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 margin_l_emu,
                 margin_r_emu,
                 indent_emu,
+                rtl: para.props.as_ref().and_then(|p| p.rtl).unwrap_or(false),
             })
         })
         .collect()
@@ -2331,6 +2346,11 @@ fn resolve_shape_paragraph_aligns_with_chain(
             let margin_l_emu = resolve_attr_emu("marL", b"marL", direct.and_then(|p| p.margin_l));
             let margin_r_emu = resolve_attr_emu("marR", b"marR", direct.and_then(|p| p.margin_r));
             let indent_emu = resolve_attr_emu("indent", b"indent", direct.and_then(|p| p.indent));
+            // `@rtl` rides the same five tiers (a boolean read as `1`/`0`
+            // through the integer reader): `GeomLec1` authors it solely on
+            // the master's `p:bodyStyle` levels.
+            let rtl =
+                resolve_attr_emu("rtl", b"rtl", direct.and_then(|p| p.rtl.map(i64::from))) != 0;
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
@@ -2338,6 +2358,7 @@ fn resolve_shape_paragraph_aligns_with_chain(
                 margin_l_emu,
                 margin_r_emu,
                 indent_emu,
+                rtl,
             })
         })
         .collect()
@@ -10587,6 +10608,79 @@ mod tests {
         let aligns =
             resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
         assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// `@rtl` resolves through the same tiers as the margins. The real
+    /// fixture: `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`'s master
+    /// authors `<p:bodyStyle><a:lvl1pPr marL="365760" indent="-256032"
+    /// algn="r" rtl="1">` and no slide, layout or placeholder says anything
+    /// about direction, so every body paragraph is right-to-left only by
+    /// inheritance. A paragraph's own direct `@rtl` still wins, a shape no
+    /// tier reaches stays left-to-right, and the chain-less resolver reads
+    /// the direct value alone.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_reads_rtl_from_the_master_body_style() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="365760" indent="-256032" algn="r" rtl="1"><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        // Inherited from the master's body style, margins alongside it.
+        let inherited = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&inherited, None, None, Some(&master), None);
+        assert!(
+            aligns[0].rtl,
+            "the master's rtl=\"1\" reaches the paragraph"
+        );
+        assert_eq!(aligns[0].margin_l_emu, 365_760);
+        assert_eq!(aligns[0].indent_emu, -256_032);
+        assert_eq!(aligns[0].align, AlignKind::Right);
+
+        // A direct `rtl="0"` beats the master.
+        let mut props = para_props_with_align(None);
+        props.rtl = Some(false);
+        let direct = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#2",
+            "body",
+            Some(text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])),
+        )]);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&direct, None, None, Some(&master), None);
+        assert!(!aligns[0].rtl, "a paragraph's own rtl=\"0\" wins");
+
+        // A shape that is not a placeholder never consults the master tier.
+        let plain = shape_tree_of(vec![shape_with_body(
+            "a#3",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&plain, None, None, Some(&master), None);
+        assert!(!aligns[0].rtl);
+
+        // The chain-less resolver sees the direct value and nothing else.
+        let mut props = para_props_with_align(None);
+        props.rtl = Some(true);
+        let own = shape_tree_of(vec![shape_with_body(
+            "a#4",
+            Some(text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])),
+        )]);
+        assert!(resolve_slide_paragraph_aligns(&own)[0].rtl);
+        assert!(!resolve_slide_paragraph_aligns(&inherited)[0].rtl);
     }
 
     /// A non-placeholder shape must never consult the master `p:txStyles`

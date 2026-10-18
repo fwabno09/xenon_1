@@ -12172,6 +12172,12 @@ fn build_glyph_runs(
     // so it can read each paragraph's own *final* `line_top_offset_emu`/
     // `sz_centipt` straight off `out` instead of re-deriving them).
     let mut para_first_line: Vec<(ObjectId, u32, u32)> = Vec::new();
+    // `(shape, paragraph, x)`: for each right-to-left paragraph, the device
+    // x (EMU, from the shape's left edge) its **start edge** sits at -- the
+    // right text boundary `marL` in from the right inset. The bullet pass
+    // hangs the mark off this edge, which only the paragraph loop (where the
+    // shape's width and insets are in hand) can compute.
+    let mut para_rtl_start_edge: Vec<(ObjectId, u32, i64)> = Vec::new();
 
     let mut i = 0usize;
     while i < text_runs.len() {
@@ -12359,6 +12365,7 @@ fn build_glyph_runs(
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
         let (para_mar_l_emu, para_mar_r_emu) =
             resolved_paragraph_margins(shape_id, paragraph_index, paragraph_aligns);
+        let para_rtl = resolved_paragraph_rtl(shape_id, paragraph_index, paragraph_aligns);
         // Only an UNBULLETED paragraph's own first line takes `@indent`
         // directly; a bulleted one's text is tabbed to `marL` while the
         // bullet mark itself takes `marL + indent` (applied in the bullet
@@ -12416,6 +12423,15 @@ fn build_glyph_runs(
         // `ResolvedScene::child_space_scales` for why they cannot differ
         // outside one.
         let shape_width_emu = scene.device_ext(shape_id).map(|(w, _)| w);
+        if para_rtl {
+            if let Some(w) = shape_width_emu {
+                para_rtl_start_edge.push((
+                    shape_id,
+                    paragraph_index,
+                    w - insets.r - para_mar_l_emu,
+                ));
+            }
+        }
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -12591,6 +12607,7 @@ fn build_glyph_runs(
                                 para_mar_l_emu,
                                 para_mar_r_emu,
                                 if idx == 0 { para_first_line_indent_emu } else { 0 },
+                                para_rtl,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -12626,6 +12643,7 @@ fn build_glyph_runs(
                             para_mar_l_emu,
                             para_mar_r_emu,
                             para_first_line_indent_emu,
+                            para_rtl,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -12668,6 +12686,7 @@ fn build_glyph_runs(
                                 para_mar_l_emu,
                                 para_mar_r_emu,
                                 if idx == 0 { para_first_line_indent_emu } else { 0 },
+                                para_rtl,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -12691,6 +12710,7 @@ fn build_glyph_runs(
                             para_mar_l_emu,
                             para_mar_r_emu,
                             para_first_line_indent_emu,
+                            para_rtl,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -13693,7 +13713,21 @@ fn build_glyph_runs(
         let mark_advance_emu = glyphs
             .iter()
             .fold(0i64, |a, g| a.saturating_add(g.x_advance));
-        let bullet_line_start_offset_emu = if bullet_indent_emu != 0 {
+        // **A right-to-left paragraph hangs its mark off the RIGHT edge**:
+        // the mark's right edge sits at `marL + indent` in from the right
+        // inset (`indent` is typically negative, so the mark stands to the
+        // right of the text, whose boundary is `marL` in), and the mark
+        // begins one advance to its left. Mirror image of the hanging
+        // indent below, measured on `GeomLec1` (level 1: bullet ink ends at
+        // x=887, text at x=860, against 890.9 and 864.0 computed) and on
+        // `lo_sd_rightToLeftParagraph`.
+        let rtl_start_edge_emu = para_rtl_start_edge
+            .iter()
+            .find(|&&(sid, pi, _)| sid == pb.shape_id && pi == pb.paragraph_index)
+            .map(|&(_, _, edge)| edge);
+        let bullet_line_start_offset_emu = if let Some(edge) = rtl_start_edge_emu {
+            edge - bullet_indent_emu - mark_advance_emu
+        } else if bullet_indent_emu != 0 {
             reference_line_start_offset_emu + bullet_indent_emu
         } else if is_bu_char {
             reference_line_start_offset_emu - mark_advance_emu
@@ -14367,6 +14401,21 @@ fn resolved_paragraph_indent(
         .map_or(0, |a| a.indent_emu)
 }
 
+/// Whether this paragraph is right-to-left (`a:pPr@rtl`, resolved through the
+/// style tiers), `false` when it has no entry -- [`resolved_paragraph_indent`]'s
+/// direction sibling. A right-to-left paragraph's horizontal geometry is
+/// mirrored; see [`ResolvedParagraphAlign::rtl`] and [`apply_paragraph_alignment`].
+fn resolved_paragraph_rtl(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> bool {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .is_some_and(|a| a.rtl)
+}
+
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
 /// fully assembled **line**'s own resolved [`AlignKind`] and the owning
 /// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
@@ -14425,6 +14474,7 @@ fn apply_paragraph_alignment(
     margin_l_emu: i64,
     margin_r_emu: i64,
     first_line_indent_emu: i64,
+    rtl: bool,
 ) {
     // Every line starts at the shape's own left text inset PLUS this
     // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
@@ -14447,7 +14497,22 @@ fn apply_paragraph_alignment(
     // knows the line's position within the paragraph. Wrapped
     // continuation lines always start at `marL`, which is why this cannot
     // simply be folded into `margin_l_emu`.
-    let left_emu = insets.l + margin_l_emu + first_line_indent_emu;
+    //
+    // **A right-to-left paragraph is mirrored**
+    // ([`ResolvedParagraphAlign::rtl`]): its start edge is the right one, so
+    // `marL` and the first line's `@indent` inset the RIGHT edge of the
+    // content box and `marR` the left. The box has the same width either way
+    // (`marL + fli + width + marR` spans the same space), so wrapping is
+    // untouched and only where the box sits moves -- `left_emu` is the one
+    // thing that differs, and `@algn` stays physical. Measured on
+    // `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` (`marL="365760"
+    // algn="r" rtl="1"` from the master): the export's right-aligned text
+    // ends 38.4px in from the right inset, not on it.
+    let left_emu = if rtl {
+        insets.l + margin_r_emu
+    } else {
+        insets.l + margin_l_emu + first_line_indent_emu
+    };
     for (_, g) in entries.iter_mut() {
         g.line_start_offset_emu = left_emu;
     }
@@ -16749,6 +16814,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         // `wrap="none"`, exactly as the real fixture authors it.
         let insets = [(
@@ -17423,6 +17489,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -17824,6 +17891,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -18031,6 +18099,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 635_000,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -18059,6 +18128,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: mar_l,
             margin_r_emu: mar_r,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -18092,6 +18162,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_l_emu: 0,
                 margin_r_emu: 0,
                 indent_emu: 0,
+                rtl: false,
             }];
             let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
             let expected = match align {
@@ -18120,6 +18191,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -18146,6 +18218,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -18185,6 +18258,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -18261,6 +18335,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -18323,6 +18398,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs =
             build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
@@ -18381,6 +18457,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         // No insets entry at all -- `TextInsets::ZERO`, whose
         // `wrap_none` is `false`: a wrapping shape.
@@ -18426,6 +18503,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -18454,6 +18532,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -18570,6 +18649,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -18610,6 +18690,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -18644,6 +18725,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -18689,6 +18771,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
@@ -20325,6 +20408,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 342_900,
             margin_r_emu: 0,
             indent_emu: -342_900,
+            rtl: false,
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
@@ -20339,6 +20423,126 @@ mod build_glyph_runs_wrapping_tests {
             bullet.1.line_start_offset_emu, 0,
             "and its bullet mark sits at marL+indent (342900 + -342900)"
         );
+    }
+
+    /// A right-to-left bulleted paragraph is **mirrored**: `GeomLec1`'s master
+    /// authors `marL="365760" indent="-256032" algn="r" rtl="1"`, and
+    /// PowerPoint's export puts the text's right edge `marL` in from the right
+    /// inset and the bullet mark's right edge at `marL + indent` -- to the
+    /// RIGHT of the text -- where this engine drew the mark at the left and
+    /// the text flush against the unmirrored edge. (This helper's shape has no
+    /// text insets, so the right inset is the shape's own edge.)
+    #[test]
+    fn build_glyph_runs_mirrors_a_right_to_left_bulleted_paragraph() {
+        let shape_id = ObjectId::from_key("rtl_bulleted#1");
+        let run = run_with_text(shape_id, 0, 0, "Bulleted line", 1600);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = 9_144_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Right,
+            margin_l_emu: 365_760,
+            margin_r_emu: 0,
+            indent_emu: -256_032,
+            rtl: true,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "•")];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
+        assert_eq!(glyph_runs.len(), 2, "one text entry + one bullet entry");
+        let text = glyph_runs
+            .iter()
+            .max_by_key(|(_, g)| g.glyphs.len())
+            .expect("text");
+        let bullet = glyph_runs
+            .iter()
+            .min_by_key(|(_, g)| g.glyphs.len())
+            .expect("bullet");
+        assert_eq!(
+            text.1.line_start_offset_emu,
+            shape_width_emu - 365_760 - line_width_emu,
+            "the right-aligned text ends marL in from the right edge"
+        );
+        let mark_advance: i64 = bullet.1.glyphs.iter().map(|g| g.x_advance).sum();
+        assert_eq!(
+            bullet.1.line_start_offset_emu + mark_advance,
+            shape_width_emu - (365_760 - 256_032),
+            "the mark's right edge sits at marL + indent from the right edge, \
+             to the right of the text"
+        );
+        assert!(
+            bullet.1.line_start_offset_emu > text.1.line_start_offset_emu + line_width_emu,
+            "the mark stands entirely to the right of the text"
+        );
+    }
+
+    /// The mirror is of the **side**, not of `@algn`: a left-aligned
+    /// right-to-left paragraph stays at the left, now inset by `marR` (its
+    /// end margin), and `marL` no longer touches the left edge.
+    #[test]
+    fn build_glyph_runs_swaps_the_margin_sides_of_a_right_to_left_paragraph_but_not_its_alignment()
+    {
+        let shape_id = ObjectId::from_key("rtl_left#1");
+        let run = run_with_text(shape_id, 0, 0, "Left line", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let rtl = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 400_000,
+            margin_r_emu: 150_000,
+            indent_emu: 0,
+            rtl: true,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &rtl, &[], &[], &[], &scene);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 150_000,
+            "a left-aligned rtl line starts marR in from the left edge"
+        );
+        let ltr = [ResolvedParagraphAlign {
+            rtl: false,
+            ..rtl[0]
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &ltr, &[], &[], &[], &scene);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 400_000,
+            "and the same paragraph left-to-right still starts at marL"
+        );
+    }
+
+    /// Mirroring moves a line's box, it does not resize it: the same
+    /// paragraph wraps at the same width whichever way it reads, so line
+    /// breaks stay where they were (only the x positions change).
+    #[test]
+    fn build_glyph_runs_wraps_a_right_to_left_paragraph_exactly_as_the_left_to_right_one() {
+        let shape_id = ObjectId::from_key("rtl_wrap#1");
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+        let run = run_with_text(shape_id, 0, 0, text, 1800);
+        let scene = scene_with_shape_width(shape_id, 2_400_000);
+        let mk = |rtl| {
+            [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align: AlignKind::Right,
+                margin_l_emu: 365_760,
+                margin_r_emu: 91_440,
+                indent_emu: 0,
+                rtl,
+            }]
+        };
+        let lines = |rtl| {
+            let aligns = mk(rtl);
+            let runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
+            let mut per_line: std::collections::BTreeMap<u32, usize> = Default::default();
+            for (_, g) in &runs {
+                *per_line.entry(g.line_index).or_default() += g.glyphs.len();
+            }
+            per_line.into_values().collect::<Vec<_>>()
+        };
+        let (ltr, rtl) = (lines(false), lines(true));
+        assert!(ltr.len() > 1, "the premise: this text wraps ({ltr:?})");
+        assert_eq!(ltr, rtl, "same glyph count on every line, direction aside");
     }
 
     /// Same authored margins, UNBULLETED: the paragraph's own first line
@@ -20359,6 +20563,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 342_900,
             margin_r_emu: 0,
             indent_emu: -342_900,
+            rtl: false,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20412,6 +20617,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_l_emu: mar_l,
                 margin_r_emu: 0,
                 indent_emu: indent,
+                rtl: false,
             }];
             let glyph_runs =
                 build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
@@ -20478,6 +20684,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: 0,
             margin_r_emu: 0,
             indent_emu: 0,
+            rtl: false,
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
@@ -20570,6 +20777,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_l_emu: mar_l,
             margin_r_emu: mar_r,
             indent_emu: 0,
+            rtl: false,
         }];
         let glyph_runs =
             build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
