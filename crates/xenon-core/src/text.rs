@@ -3048,6 +3048,49 @@ fn master_tx_style_def_rpr_latin(
     tree_lvl_def_rpr_latin(master_tree, lvl_node)
 }
 
+/// Whether this shape's own `p:style` names an `a:fontRef` at all.
+///
+/// **A style font reference outranks `p:defaultTextStyle`, and this is
+/// the gate that says so.** `a:fontRef idx="minor"`/`"major"` IS a font
+/// choice -- it points at the theme slot explicitly -- so a shape
+/// carrying one has already answered the question the presentation
+/// default would otherwise answer, and must not fall through to it.
+///
+/// Measured, and the measurement is what put this gate here.
+/// `Test_Examples/pptx/poi_customGeo.pptx` names Arial in its own
+/// `p:defaultTextStyle` while its theme names Calibri, and nearly every
+/// shape in it carries `<p:style>...<a:fontRef idx="minor">`. Reaching
+/// the presentation default for those shapes cost **+17.4 over the
+/// corpus**, twelve points regressing by more than 0.5 and one
+/// (`poi_customGeo` slide25) by 6.77, against the 0.83 the one fixture
+/// without a `p:style` gained. With the gate the gain is kept and every
+/// one of those regressions is gone.
+///
+/// Only the PRESENCE of the reference is read. Which slot it names does
+/// not matter here: either way the run falls through to the theme slot
+/// `inherited_typeface` already supplies, and that is what PowerPoint
+/// paints.
+fn shape_names_a_font_ref(shape_bag: &UnknownBag) -> bool {
+    shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"style".as_slice()))
+        .and_then(|e| std::str::from_utf8(&e.bytes).ok())
+        .is_some_and(|text| find_tag_start(text, "fontRef").is_some())
+}
+
+/// `p:presentation/p:defaultTextStyle`'s own `a:lvlNpPr/a:defRPr/a:latin`
+/// -- [`default_text_style_def_rpr_attr`]'s font sibling, reached the
+/// same way and for the same tier.
+fn default_text_style_def_rpr_latin(presentation_tree: &RawTree, level: u8) -> Option<String> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    tree_lvl_def_rpr_latin(presentation_tree, lvl_node)
+}
+
 /// The typeface this shape inherits from its placeholder chain --
 /// [`placeholder_chain_bool`]'s exact shape, for the font instead of a
 /// boolean, and gated the same way.
@@ -3092,6 +3135,36 @@ fn placeholder_chain_typeface(
                 .and_then(|(ph, mt)| {
                     master_tx_style_def_rpr_latin(mt, ph.ph_type.as_deref(), level)
                 })
+        })
+        .or_else(|| {
+            // **The bottom tier, for a shape that is not a placeholder
+            // at all**: `p:presentation/p:defaultTextStyle`. Gated on
+            // `ph.is_none()` for the reason the `@b`/`@i`/`@sz` chain
+            // beside this one is already gated -- a placeholder's chain
+            // terminates at its master, and reaching past it would let
+            // the presentation default override a master that
+            // deliberately said nothing.
+            //
+            // **A plain text box had no font tier below the theme at
+            // all.** Its runs went straight from "no `a:latin` of my
+            // own" to `+mn-lt`, so a deck whose `p:defaultTextStyle`
+            // names a different family was set in the theme's instead.
+            // `Test_Examples/pptx/poi_ArtisticEffectSample.pptx` is the
+            // fixture: its `p:defaultTextStyle` authors
+            // `<a:latin typeface="Arial" charset="0"/>` while the theme
+            // names Calibri for both slots, and its body text lives in a
+            // plain `TextBox`. PowerPoint's own export sets "This is
+            // sample pptx file." in 301px of ink and the line below it
+            // in 663px; this engine set them in 277 and 615 -- 8% and
+            // 7% narrow, which is just what Carlito is against
+            // Liberation Sans for lower-case text. LibreOffice matches
+            // the export at 300 and 662.
+            if shape.ph.is_some() || shape_names_a_font_ref(&shape.unknown) {
+                return None;
+            }
+            chain
+                .presentation_tree
+                .and_then(|pt| default_text_style_def_rpr_latin(pt, level))
         })
 }
 
@@ -9673,6 +9746,74 @@ mod tests {
             "a non-placeholder shape must resolve the presentation's own \
              defaultTextStyle size (2600), not the unreachable master \
              otherStyle size (1400) nor the flat terminal default (1800)"
+        );
+    }
+
+    /// **A non-placeholder shape's font chain reaches
+    /// `p:defaultTextStyle`**, and a `p:style/a:fontRef` stops it there.
+    ///
+    /// `Test_Examples/pptx/poi_ArtisticEffectSample.pptx` is the fixture
+    /// for the tier: its `p:defaultTextStyle` authors
+    /// `<a:latin typeface="Arial"/>` while the theme names Calibri, and
+    /// its body lives in a plain `TextBox` with no `p:style` at all.
+    /// `Test_Examples/pptx/poi_customGeo.pptx` is the fixture for the
+    /// gate: same shape of deck -- Arial in the presentation default,
+    /// Calibri in the theme -- but its shapes carry
+    /// `<a:fontRef idx="minor">`, and PowerPoint paints those in the
+    /// theme's Calibri.
+    #[test]
+    fn a_plain_text_boxs_font_falls_through_to_the_presentation_default() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let _ = (&clr_map, &scheme);
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="1800"><a:latin typeface="Arial"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let font_scheme = FontScheme {
+            major_latin: Some("Calibri".to_string()),
+            minor_latin: Some("Calibri".to_string()),
+        };
+        let body = text_body(vec![para_with_runs(vec![run_with("plain", None)])]);
+
+        // No `p:style`, no placeholder: the presentation default wins
+        // over the theme slot.
+        let bare = shape_tree_of(vec![shape_with_body("t#1", Some(body.clone()))]);
+        let styles = resolve_slide_run_styles_with_chain(
+            &bare,
+            None,
+            None,
+            None,
+            Some(&presentation),
+            &font_scheme,
+        );
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Arial"),
+            "a plain text box takes p:defaultTextStyle's own font: {styles:?}"
+        );
+
+        // The same shape carrying `<a:fontRef idx="minor">` stops at the
+        // theme slot instead -- the reference IS a font choice.
+        let ShapeNode::Shape(mut styled) = shape_with_body("t#2", Some(body)) else {
+            panic!("shape_with_body builds a Shape");
+        };
+        styled.unknown.push(
+            Anchor::AtStart,
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#
+                .to_vec(),
+        );
+        let with_ref = shape_tree_of(vec![ShapeNode::Shape(styled)]);
+        let styles = resolve_slide_run_styles_with_chain(
+            &with_ref,
+            None,
+            None,
+            None,
+            Some(&presentation),
+            &font_scheme,
+        );
+        assert_eq!(
+            styles[0].typeface.as_deref(),
+            Some("Calibri"),
+            "an a:fontRef outranks the presentation default: {styles:?}"
         );
     }
 
