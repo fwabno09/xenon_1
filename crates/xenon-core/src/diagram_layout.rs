@@ -162,6 +162,11 @@ pub(crate) const SUPPORTED_LAYOUT_URIS: &[&str] = &[
     // Office "Vertical Bracket List", authored by
     // `Test_Examples/pptx/lo_sd_vertical-bracket-list.pptx`.
     "urn:diagrams.loki3.com/BracketList+Icon",
+    // Office "Organization Chart", authored by
+    // `Test_Examples/pptx/lo_sd_smartart-org-chart2.pptx` -- which, like
+    // `hList1`, ships no `ppt/diagrams/drawing1.xml` at all, so this is
+    // the only thing between that slide and a blank page.
+    "urn:microsoft.com/office/officeart/2005/8/layout/orgChart1",
 ];
 
 /// EMU per point of `primFontSz` when a **length** constraint
@@ -442,6 +447,20 @@ enum Alg {
     Text,
     /// `sp` — a leaf that is pure shape/space. No children, no text.
     Space,
+    /// `hierRoot` — one org-chart node: its own box stacked above the
+    /// container holding its children. See [`org_measure`].
+    HierRoot,
+    /// `hierChild` — the container holding one node's children, which it
+    /// either spreads side by side or hangs in a column. See
+    /// [`org_measure`].
+    HierChild,
+    /// `conn` — the line from a parent to a child. Placed with a zero
+    /// box, so it occupies nothing and paints nothing: this slice does
+    /// the org chart's BOXES, and a connector drawn from a layout this
+    /// engine has only just learned to place would be a guess on top of
+    /// a guess. Stated here rather than left to be inferred from a
+    /// missing arm.
+    Conn,
 }
 
 /// One placed presentation node: its index, its own box, and the box of
@@ -968,7 +987,8 @@ fn layout_children(
     };
     let mut font_emu = font_emu;
     let boxes: Vec<Box4> = match alg {
-        Alg::Text | Alg::Space => return false, // a leaf algorithm with children: unmodelled
+        Alg::Text | Alg::Space | Alg::Conn => return false, // a leaf with children: unmodelled
+        Alg::HierRoot | Alg::HierChild => org_boxes(nodes, parent, parent_box),
         Alg::Composite => layout_composite(layout_tree, nodes, parent_box, kids, font_emu),
         Alg::Linear(axis) => {
             let (boxes, solved) =
@@ -983,6 +1003,75 @@ fn layout_children(
         }
     }
     true
+}
+
+/// One org-chart node's children, placed.
+///
+/// `hierRoot` stacks its own box above each of its children's containers,
+/// the box centred over them; `hierChild` either spreads its sub-trees
+/// left to right or hangs them in an indented column
+/// ([`org_hangs`]). Every child is given exactly its own measured size,
+/// which is what makes [`org_scale`] exact one level down.
+///
+/// A `conn` child gets a zero box: this slice places the boxes, not the
+/// lines between them.
+fn org_boxes(nodes: &[PresNode], parent: usize, parent_box: Box4) -> Vec<Box4> {
+    let (px, py, _, _) = parent_box;
+    let measured = org_measure(nodes, parent);
+    let (num, den) = org_scale(parent_box, measured);
+    let s = |u: i64| u * num / den.max(1);
+    let kids = &nodes[parent].children;
+    let mut out = vec![(0, 0, 0, 0); kids.len()];
+    if nodes[parent].pres_name.starts_with("hierRoot") {
+        // The node's own box, centred over everything below it.
+        let bw = s(ORG_BOX_W);
+        let bh = s(ORG_BOX_H);
+        let total_w = s(measured.0);
+        let mut y = py + bh;
+        for (i, &k) in kids.iter().enumerate() {
+            if nodes[k].pres_name.starts_with("rootComposite") {
+                out[i] = (px + (total_w - bw) / 2, py, bw, bh);
+            } else if nodes[k].pres_name.starts_with("hierChild") {
+                let m = org_measure(nodes, k);
+                if m.0 <= 0 {
+                    continue; // an empty container takes no row
+                }
+                let cw = s(m.0);
+                let ch = s(m.1);
+                y += s(ORG_GAP);
+                out[i] = (px + (total_w - cw) / 2, y, cw, ch);
+                y += ch;
+            }
+        }
+        return out;
+    }
+    // a `hierChild`. **Centred in the box it was given**, which is a
+    // no-op everywhere but the root: every deeper container is handed
+    // exactly its own measured size, while the root is handed the whole
+    // frame and the tree inside it is narrower than that. Without this
+    // the whole chart hangs off the frame's left edge -- measured, it
+    // put every box 96px left of PowerPoint's.
+    let hang = org_hangs(nodes, kids);
+    let (_, _, bw, bh) = parent_box;
+    let px = px + (bw - s(measured.0)).max(0) / 2;
+    let py = py + (bh - s(measured.1)).max(0) / 2;
+    let mut cx = px;
+    let mut cy = py;
+    for (i, &k) in kids.iter().enumerate() {
+        if !nodes[k].pres_name.starts_with("hierRoot") {
+            continue; // `conn`: zero box, nothing painted
+        }
+        let m = org_measure(nodes, k);
+        let (w, h) = (s(m.0), s(m.1));
+        if hang {
+            out[i] = (px + s(ORG_HANG_INDENT), cy, w, h);
+            cy += h + s(ORG_GAP);
+        } else {
+            out[i] = (cx, py, w, h);
+            cx += w + s(ORG_GAP);
+        }
+    }
+    out
 }
 
 /// The `lin` algorithm: stack `kids` end to end along one axis inside
@@ -1890,7 +1979,148 @@ fn layout_alg(layout_tree: &RawTree, name: &str) -> Option<Alg> {
         },
         "tx" => Some(Alg::Text),
         "sp" => Some(Alg::Space),
+        "hierRoot" => Some(Alg::HierRoot),
+        "hierChild" => Some(Alg::HierChild),
+        "conn" => Some(Alg::Conn),
         _ => None,
+    }
+}
+
+/// One box width, in the arbitrary units [`org_measure`] works in. Every
+/// other org-chart length below is a fraction of it, so the unit itself
+/// cancels: only the ratios reach the device.
+const ORG_BOX_W: i64 = 1_000;
+
+/// A node box's height. `orgChart1`'s own `dgm:constrLst` declares
+/// `h = 0.5 * w` for every `rootComposite`, and PowerPoint's own export
+/// of `lo_sd_smartart-org-chart2.pptx` draws its nine boxes 172x85 px --
+/// `0.494`, which is that constraint to within the half pixel an
+/// antialiased edge is worth.
+const ORG_BOX_H: i64 = ORG_BOX_W / 2;
+
+/// The gap between siblings, and between a node and its children's row.
+///
+/// **Measured, and it is not the number the layout declares.**
+/// `orgChart1` states `sibSp`/`secSibSp`/`sp` as `0.21 * w`. The export
+/// disagrees consistently: its rows sit on a 124px pitch with 85px
+/// boxes, so the vertical gap is 39px of a 172px box = `0.227`, and
+/// `C1`/`C2` are 39px apart horizontally for the same `0.227`. Taking
+/// the declared `0.21` instead puts the solved box at 175.2px against
+/// PowerPoint's 172 and every row 2-3px low; `0.227` lands the box at
+/// 171.7px. The declared figure is recorded here because it is what the
+/// file says, and the measured one is what ships, the same order
+/// `CHEVRON_DEFAULT_ADJ` already follows.
+const ORG_GAP: i64 = 227;
+
+/// How far a hanging child is indented past its parent's own left edge.
+/// Measured on the same export: `D1`/`D2` sit 44px right of `C2`, and
+/// `C3`/`C4` 44px right of `B2` -- `0.256` of a 172px box.
+const ORG_HANG_INDENT: i64 = 256;
+
+/// Whether this `hierChild`'s own sub-trees hang in a column instead of
+/// spreading side by side.
+///
+/// **PowerPoint mixes the two at the SAME depth**, which is what rules
+/// out every depth-based reading: in `lo_sd_smartart-org-chart2`, `B1`
+/// spreads its children and `B2`, its sibling, hangs them. What fits all
+/// four interior nodes of that chart is whether the children are leaves
+/// -- `A` over `{B1, B2}` spreads and `B1` over `{C1, C2}` spreads
+/// because those children have children of their own, while `B2` over
+/// `{C3, C4}` and `C2` over `{D1, D2}` hang because theirs do not.
+///
+/// One fixture is one fixture, and this is stated as the rule it is: a
+/// hypothesis that reproduces every branch of the only org chart in this
+/// corpus, and that also lands the solved box size within `0.3px` of
+/// PowerPoint's, which a wrong branch rule would not.
+fn org_hangs(nodes: &[PresNode], kids: &[usize]) -> bool {
+    let subs = org_subtrees(nodes, kids);
+    !subs.is_empty()
+        && subs
+            .iter()
+            .all(|&r| org_child_containers(nodes, r).is_empty())
+}
+
+/// The `hierRoot` children of a `hierChild` -- its sub-trees. The rest of
+/// its children are `conn` nodes, which occupy nothing.
+fn org_subtrees(nodes: &[PresNode], kids: &[usize]) -> Vec<usize> {
+    kids.iter()
+        .copied()
+        .filter(|&k| nodes[k].pres_name.starts_with("hierRoot"))
+        .collect()
+}
+
+/// The `hierChild` children of a `hierRoot` that actually hold sub-trees.
+/// An org chart carries two per node (the ordinary children and the
+/// assistants' container); the empty one is skipped rather than given a
+/// row of its own.
+fn org_child_containers(nodes: &[PresNode], root: usize) -> Vec<usize> {
+    nodes[root]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            nodes[c].pres_name.starts_with("hierChild")
+                && !org_subtrees(nodes, &nodes[c].children).is_empty()
+        })
+        .collect()
+}
+
+/// A sub-tree's own extent, in [`ORG_BOX_W`] units.
+///
+/// This is why the org chart needs its own pass rather than
+/// [`layout_composite`]/[`layout_linear`]: a node's width is its own
+/// sub-tree's width, which no constraint against the parent box can
+/// state. Measure bottom-up here, then place top-down in
+/// [`layout_children`].
+fn org_measure(nodes: &[PresNode], node: usize) -> (i64, i64) {
+    if nodes[node].pres_name.starts_with("hierRoot") {
+        let containers = org_child_containers(nodes, node);
+        if containers.is_empty() {
+            return (ORG_BOX_W, ORG_BOX_H);
+        }
+        let mut w = ORG_BOX_W;
+        let mut h = ORG_BOX_H;
+        for c in containers {
+            let (cw, ch) = org_measure(nodes, c);
+            w = w.max(cw);
+            h += ORG_GAP + ch;
+        }
+        return (w, h);
+    }
+    // a `hierChild`
+    let subs = org_subtrees(nodes, &nodes[node].children);
+    if subs.is_empty() {
+        return (0, 0);
+    }
+    let sizes: Vec<(i64, i64)> = subs.iter().map(|&s| org_measure(nodes, s)).collect();
+    if org_hangs(nodes, &nodes[node].children) {
+        let w = ORG_HANG_INDENT + sizes.iter().map(|s| s.0).max().unwrap_or(0);
+        let h = sizes.iter().map(|s| s.1).sum::<i64>()
+            + ORG_GAP * (sizes.len() as i64 - 1);
+        (w.max(ORG_BOX_W), h)
+    } else {
+        let w = sizes.iter().map(|s| s.0).sum::<i64>() + ORG_GAP * (sizes.len() as i64 - 1);
+        let h = sizes.iter().map(|s| s.1).max().unwrap_or(0);
+        (w.max(ORG_BOX_W), h)
+    }
+}
+
+/// Scale `units` by `box`'s own ratio to this node's measured size.
+///
+/// Every box this pass hands down is exactly its own measured size times
+/// one scale, so recovering the scale from the box is exact at every
+/// level rather than a value that has to be threaded through -- and at
+/// the root, where the box IS the frame, taking the smaller of the two
+/// ratios is what fits the tree inside it.
+fn org_scale(box4: Box4, measured: (i64, i64)) -> (i64, i64) {
+    let (_, _, bw, bh) = box4;
+    if measured.0 <= 0 || measured.1 <= 0 {
+        return (0, 1);
+    }
+    if bw * measured.1 <= bh * measured.0 {
+        (bw, measured.0)
+    } else {
+        (bh, measured.1)
     }
 }
 
