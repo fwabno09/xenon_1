@@ -210,7 +210,8 @@
 //! documented scope gap, not a parse failure.
 
 use xenon_layout::color::{
-    apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
+    apply_color_transforms, ColorTransformOp, GradientInterpolation, ResolvedColor,
+    ResolvedGradientStop,
 };
 use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
@@ -5090,6 +5091,7 @@ fn resolve_bg_gradient_full(
     Some(ResolvedGradient {
         stops,
         angle_60000ths: grad.angle_60000ths,
+        interpolation: gradient_interpolation_of(&grad.stops, None),
     })
 }
 
@@ -5183,6 +5185,7 @@ fn resolve_bg_gradient_style_ref_full(
             Some(ResolvedBgGradient::Linear(ResolvedGradient {
                 stops,
                 angle_60000ths: grad.angle_60000ths,
+                interpolation: gradient_interpolation_of(&grad.stops, Some(&style_ref.fill)),
             }))
         }
         BgStyleSlotGradient::Path(grad) => {
@@ -5990,6 +5993,7 @@ pub fn resolve_gradient_fill(
     Some(ResolvedGradient {
         stops,
         angle_60000ths: grad.angle_60000ths,
+        interpolation: gradient_interpolation_of(&grad.stops, None),
     })
 }
 
@@ -6006,6 +6010,47 @@ pub struct ResolvedGradient {
     pub stops: Vec<ResolvedGradientStop>,
     /// `a:lin@ang`, 60000ths of a degree, clockwise from 3 o'clock.
     pub angle_60000ths: i64,
+    /// How the stops blend into one another:
+    /// [`GradientInterpolation::GammaSigma`] when any stop's color carries
+    /// the legacy `a:gamma`/`a:invGamma` wrapper
+    /// ([`gradient_interpolation_of`]), plain sRGB otherwise.
+    pub interpolation: GradientInterpolation,
+}
+
+/// The blend mode a gradient's authored stops select. **The marker is the
+/// `a:gamma`/`a:invGamma` wrapper inside a stop's color** -- the idiom
+/// PowerPoint's own binary-`.ppt` -> `.pptx` converter writes around a
+/// `shade` (`<a:gamma/><a:shade val="46275"/><a:invGamma/>`), see
+/// [`ColorTransformOp::Gamma`] -- not a bare `a:shade`/`a:tint`, which every
+/// ordinary gradient uses and which blends as plain sRGB. Either half of the
+/// wrapper is enough: no fixture separates them, and a stop that has one
+/// has the other in every real file.
+///
+/// `ref_color` is the referencing `p:bgRef`/`a:fillRef`'s own color, whose
+/// transforms are composed onto every `phClr` stop of a style-matrix
+/// gradient ([`compose_style_ref_gradient_stops`]), so a wrapper there marks
+/// the gradient too.
+///
+/// The whole gradient is marked, not just the wrapped stop: the title banner
+/// on `poi_45541`'s master (`bg1`, unwrapped, to a wrapped `bg1`) follows the
+/// gamma-sigma blend from its first stop. Measured in
+/// [`GradientInterpolation`]'s own doc comment; the corpus has no other
+/// gradient that carries the marker.
+fn gradient_interpolation_of(
+    raw_stops: &[GradientStop],
+    ref_color: Option<&FillRef>,
+) -> GradientInterpolation {
+    let wrapped = |ops: &[ColorTransformOp]| {
+        ops.iter()
+            .any(|op| matches!(op, ColorTransformOp::Gamma | ColorTransformOp::InvGamma))
+    };
+    if raw_stops.iter().any(|s| wrapped(&s.fill.transforms))
+        || ref_color.is_some_and(|r| wrapped(&r.transforms))
+    {
+        GradientInterpolation::GammaSigma
+    } else {
+        GradientInterpolation::Srgb
+    }
 }
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for an `a:effectLst/
@@ -6110,6 +6155,7 @@ fn collect_fill_overlay_gradients(
                             ResolvedGradient {
                                 stops,
                                 angle_60000ths: grad.angle_60000ths,
+                                interpolation: gradient_interpolation_of(&grad.stops, None),
                             },
                         ));
                     }
@@ -6327,6 +6373,7 @@ pub fn resolve_shape_gradient_fill_full(
         return Some(ResolvedGradient {
             stops,
             angle_60000ths: local_angle.unwrap_or(style_angle),
+            interpolation: gradient_interpolation_of(&raw_stops, Some(&style_ref.fill)),
         });
     }
     if shape_has_any_direct_fill(sp_pr_bag) {
@@ -6342,6 +6389,7 @@ pub fn resolve_shape_gradient_fill_full(
     Some(ResolvedGradient {
         stops,
         angle_60000ths,
+        interpolation: gradient_interpolation_of(&raw_stops, Some(&style_ref.fill)),
     })
 }
 
@@ -8585,6 +8633,111 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(resolve_shape_gradient_fill(&bag, &map, &scheme), None);
+    }
+
+    /// A stop whose color carries the legacy `a:gamma`/`a:invGamma` wrapper
+    /// marks its whole gradient for
+    /// [`GradientInterpolation::GammaSigma`] -- the shading PowerPoint
+    /// applies to the gradients its own `.ppt` -> `.pptx` converter writes
+    /// (the `poi_45541` family's master). The wrapped stop still resolves
+    /// to the colour the transform chain says: `0066CC` shaded by 46.275%
+    /// in gamma space is `002F5E`.
+    #[test]
+    fn resolve_shape_gradient_fill_marks_a_gamma_wrapped_stop_as_gamma_sigma() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill rotWithShape="0"><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="0066CC"><a:gamma/><a:shade val="46275"/><a:invGamma/></a:srgbClr></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = resolve_shape_gradient_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(grad.interpolation, GradientInterpolation::GammaSigma);
+        let end = grad.stops[1].color;
+        assert_eq!((end.r, end.g, end.b), (0x00, 0x2F, 0x5E));
+    }
+
+    /// The marker is the **wrapper**, not a bare `a:shade`: a gradient whose
+    /// stops use `shade`/`tint` on their own (the stock Office theme's
+    /// `fillStyleLst`, `poi_backgrounds`' three-stop ramp) matches plain
+    /// sRGB interpolation in PowerPoint's own export to within a code value
+    /// and must stay on it. Either half of the wrapper is enough to mark it.
+    #[test]
+    fn resolve_shape_gradient_fill_leaves_an_ordinary_gradient_on_plain_srgb() {
+        let (scheme, map) = scheme_and_map();
+        for stop in [
+            r#"<a:srgbClr val="0066CC"/>"#,
+            r#"<a:srgbClr val="0066CC"><a:shade val="46275"/></a:srgbClr>"#,
+            r#"<a:srgbClr val="0066CC"><a:tint val="45000"/><a:satMod val="160000"/></a:srgbClr>"#,
+        ] {
+            let xml = format!(
+                concat!(
+                    r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"<a:gs pos="100000">{}</a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+                ),
+                stop
+            );
+            let grad = resolve_shape_gradient_fill(&bag_with(xml.as_bytes()), &map, &scheme)
+                .expect("resolves");
+            assert_eq!(grad.interpolation, GradientInterpolation::Srgb, "{stop}");
+        }
+        for wrapper in [
+            r#"<a:gamma/>"#,
+            r#"<a:invGamma/>"#,
+            r#"<a:gamma/><a:shade val="50000"/>"#,
+        ] {
+            let xml = format!(
+                concat!(
+                    r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                    r#"<a:gs pos="100000"><a:srgbClr val="0066CC">{}</a:srgbClr></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+                ),
+                wrapper
+            );
+            let grad = resolve_shape_gradient_fill(&bag_with(xml.as_bytes()), &map, &scheme)
+                .expect("resolves");
+            assert_eq!(
+                grad.interpolation,
+                GradientInterpolation::GammaSigma,
+                "{wrapper}"
+            );
+        }
+    }
+
+    /// A slide **background** gradient takes the same marker: this is the
+    /// `poi_45541_Footer` master's `p:bg` verbatim, the largest single
+    /// surface the interpolation mode changes.
+    #[test]
+    fn resolve_slide_background_gradient_marks_the_45541_master_background_gamma_sigma() {
+        let (scheme, map) = scheme_and_map();
+        let master = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill rotWithShape="0"><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="0066CC"><a:gamma/><a:shade val="46275"/><a:invGamma/></a:srgbClr></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
+        )));
+        let ResolvedBgGradient::Linear(resolved) =
+            resolve_slide_background_gradient(&master, None, None, None, &map, &scheme)
+                .expect("a direct a:lin gradFill resolves")
+        else {
+            panic!("a direct a:lin gradFill resolves to the Linear variant");
+        };
+        assert_eq!(resolved.interpolation, GradientInterpolation::GammaSigma);
+        let plain = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="002F5E"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let ResolvedBgGradient::Linear(resolved) =
+            resolve_slide_background_gradient(&plain, None, None, None, &map, &scheme)
+                .expect("resolves")
+        else {
+            panic!("Linear");
+        };
+        assert_eq!(resolved.interpolation, GradientInterpolation::Srgb);
     }
 
     #[test]

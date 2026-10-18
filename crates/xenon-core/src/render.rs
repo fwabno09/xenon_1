@@ -43,7 +43,8 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{
-    apply_color_transforms, densify_gradient_stops, ColorTransformOp, ResolvedColor,
+    apply_color_transforms, densify_gradient_stops, densify_gradient_stops_with, ColorTransformOp,
+    ResolvedColor,
 };
 
 use crate::chart::{
@@ -1902,7 +1903,8 @@ fn densify_resolved_gradients(
 ) -> Vec<(ObjectId, LinearGradient)> {
     list.into_iter()
         .map(|(id, grad)| {
-            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+            let dense =
+                densify_gradient_stops_with(&grad.stops, GRADIENT_LUT_STEPS, grad.interpolation);
             let stops = dense
                 .into_iter()
                 .map(|s| GradientStop {
@@ -1935,7 +1937,7 @@ fn densify_resolved_gradients(
 /// so this takes and returns one bare [`ResolvedGradient`]/[`LinearGradient`]
 /// rather than a `Vec` of them.
 fn densify_resolved_background_gradient(grad: ResolvedGradient) -> LinearGradient {
-    let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+    let dense = densify_gradient_stops_with(&grad.stops, GRADIENT_LUT_STEPS, grad.interpolation);
     let stops = dense
         .into_iter()
         .map(|s| GradientStop {

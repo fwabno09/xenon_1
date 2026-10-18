@@ -693,6 +693,204 @@ pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8,
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// How a gradient's stops blend into one another.
+///
+/// [`Srgb`](Self::Srgb) is what every gradient in the corpus does but one
+/// family, and what [`lerp_srgb8_gamma`] implements: straight gamma-encoded
+/// channel values, linear in position.
+///
+/// [`GammaSigma`](Self::GammaSigma) is the shading PowerPoint applies to the
+/// legacy two-color gradients its own `.ppt` -> `.pptx` converter writes, which
+/// are recognisable by an `a:gamma`/`a:invGamma` wrapper inside a stop's color
+/// (`<a:gamma/><a:shade val="46275"/><a:invGamma/>` -- see
+/// [`ColorTransformOp::Gamma`]). It is [`lerp_gamma_sigma8`]: blend in a
+/// 2.2-power space, with the blend weight following an erf S-curve of the
+/// position instead of the position itself. Each pair of adjacent stops is
+/// eased on its own.
+///
+/// **The evidence** is the `poi_45541_Footer`/`_Header` and
+/// `poi_45545_Comment` family (33 ground-truth slides), whose shared master
+/// carries three such gradients of three different shapes. Against
+/// PowerPoint's own export, this model and plain [`Srgb`](Self::Srgb) give,
+/// as mean / max absolute error in code values:
+///
+/// | gradient | `GammaSigma` | `Srgb` |
+/// |---|---|---|
+/// | background, vertical, two stops (`0066CC` -> `002F5E`) | 0.27 / 0.8 | 8.5 / 17.8 |
+/// | title banner, horizontal, two stops (`0066CC` -> `00101F`) | 0.30 / 1.1 | 20.0 / 35.7 |
+/// | footer bar, horizontal, three stops | 0.30 / 0.8 | 9.7 / 19.3 |
+///
+/// (Each row is the gradient's widest-range channel -- blue, blue, red -- and
+/// the other channels agree.) No other fixture in the corpus
+/// carries `a:gamma` anywhere, and every ordinary gradient measured -- e.g.
+/// `poi_backgrounds` slide 3's three-stop `tint`/`satMod` ramp -- matches
+/// [`Srgb`](Self::Srgb) to within one code value, so this is a distinct mode,
+/// not a correction to the common one.
+///
+/// **Not applied to a translucent gradient**: the master's `Rectangle 2`
+/// (`bg1` at 50% alpha to the shaded `bg1`) carries the same marker but
+/// measures as plain sRGB with linearly interpolated alpha -- its upper rows
+/// are *darker* than the background beneath them, which an S-curve's slow
+/// start cannot produce. [`densify_gradient_stops_with`] therefore falls back
+/// to [`Srgb`](Self::Srgb) when any stop is not fully opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientInterpolation {
+    /// Plain gamma-encoded sRGB, linear in position.
+    Srgb,
+    /// Gamma-2.2-space blend with an erf S-curve weight.
+    GammaSigma,
+}
+
+/// `sigma(i / 256)` for `i = 0..=256`, Q16.16: the S-curve weight of
+/// [`GradientInterpolation::GammaSigma`],
+/// `(erf(2R*u - R) - erf(-R)) / (-2 * erf(-R))` with `R = 2/sqrt(2)` -- an erf
+/// over two standard deviations, normalised to run from 0 to 1 (GDI+'s
+/// "sigma bell" blend at focus 1, scale 1, which is what the measured ramps
+/// reproduce). Generated offline (no `erf`, no floating point at runtime --
+/// the same posture as [`LINEARIZE_LUT`]) and rounded half-away-from-zero to
+/// the nearest `1/65536`. Linear interpolation between adjacent entries is
+/// off by at most `(1/256)^2 / 8 * max|sigma''|` ~ 1e-5 of the range.
+const SIGMA_EASE_LUT: [i64; 257] = [
+    0, 59, 120, 182, 247, 313, 382, 452, 525, 600, 677, 756, 838, 922, 1008, 1097, 1188, 1282,
+    1379, 1478, 1579, 1684, 1791, 1901, 2014, 2130, 2248, 2370, 2495, 2623, 2754, 2888, 3025, 3166,
+    3309, 3457, 3607, 3761, 3919, 4080, 4244, 4412, 4584, 4759, 4938, 5121, 5308, 5498, 5692, 5890,
+    6091, 6297, 6507, 6720, 6937, 7159, 7384, 7613, 7847, 8084, 8325, 8571, 8820, 9074, 9331, 9593,
+    9859, 10128, 10402, 10680, 10962, 11248, 11537, 11831, 12129, 12431, 12737, 13046, 13360,
+    13677, 13998, 14323, 14652, 14984, 15320, 15660, 16003, 16350, 16701, 17054, 17411, 17772,
+    18136, 18503, 18873, 19246, 19622, 20001, 20383, 20768, 21156, 21546, 21939, 22334, 22732,
+    23132, 23534, 23939, 24345, 24754, 25165, 25577, 25991, 26406, 26824, 27242, 27662, 28083,
+    28505, 28929, 29353, 29778, 30204, 30630, 31057, 31484, 31912, 32340, 32768, 33196, 33624,
+    34052, 34479, 34906, 35332, 35758, 36183, 36607, 37031, 37453, 37874, 38294, 38712, 39130,
+    39545, 39959, 40371, 40782, 41191, 41597, 42002, 42404, 42804, 43202, 43597, 43990, 44380,
+    44768, 45153, 45535, 45914, 46290, 46663, 47033, 47400, 47764, 48125, 48482, 48835, 49186,
+    49533, 49876, 50216, 50552, 50884, 51213, 51538, 51859, 52176, 52490, 52799, 53105, 53407,
+    53705, 53999, 54288, 54574, 54856, 55134, 55408, 55677, 55943, 56205, 56462, 56716, 56965,
+    57211, 57452, 57689, 57923, 58152, 58377, 58599, 58816, 59029, 59239, 59445, 59646, 59844,
+    60038, 60228, 60415, 60598, 60777, 60952, 61124, 61292, 61456, 61617, 61775, 61929, 62079,
+    62227, 62370, 62511, 62648, 62782, 62913, 63041, 63166, 63288, 63406, 63522, 63635, 63745,
+    63852, 63957, 64058, 64157, 64254, 64348, 64439, 64528, 64614, 64698, 64780, 64859, 64936,
+    65011, 65084, 65154, 65223, 65289, 65354, 65416, 65477, 65536,
+];
+
+/// `(c / 255)^2.2` for `c = 0..=255`, **Q1.30**: the decode half of
+/// [`GradientInterpolation::GammaSigma`]'s blend space. A pure power law
+/// rather than the sRGB curve because that fit the measured ramps better
+/// (0.27 against 0.45 mean error on blue). Q1.30 rather than the Q16.16 the
+/// rest of this module uses because `(1/255)^2.2` is only `5e-6`: in Q16.16
+/// the two darkest codes would both round to 0 and the table would not be
+/// invertible. Generated offline, rounded to the nearest `2^-30`.
+const GAMMA22_LUT: [i64; 256] = [
+    0, 5451, 25048, 61119, 115092, 188038, 280830, 394210, 528822, 685244, 863995, 1065554,
+    1290358, 1538817, 1811312, 2108202, 2429827, 2776509, 3148553, 3546250, 3969881, 4419712,
+    4896000, 5398992, 5928928, 6486038, 7070544, 7682662, 8322602, 8990567, 9686753, 10411354,
+    11164555, 11946540, 12757486, 13597566, 14466950, 15365803, 16294288, 17252562, 18240782,
+    19259099, 20307661, 21386616, 22496107, 23636273, 24807255, 26009186, 27242201, 28506431,
+    29802005, 31129050, 32487690, 33878049, 35300247, 36754404, 38240638, 39759064, 41309797,
+    42892948, 44508630, 46156951, 47838019, 49551942, 51298825, 53078771, 54891883, 56738263,
+    58618011, 60531226, 62478006, 64458447, 66472646, 68520696, 70602691, 72718724, 74868887,
+    77053269, 79271960, 81525050, 83812625, 86134773, 88491580, 90883130, 93309509, 95770799,
+    98267083, 100798444, 103364963, 105966719, 108603793, 111276264, 113984210, 116727708,
+    119506837, 122321671, 125172287, 128058759, 130981162, 133939570, 136934056, 139964693,
+    143031552, 146134705, 149274223, 152450176, 155662635, 158911667, 162197343, 165519730,
+    168878896, 172274908, 175707833, 179177738, 182684687, 186228747, 189809983, 193428458,
+    197084236, 200777382, 204507959, 208276028, 212081653, 215924896, 219805816, 223724477,
+    227680938, 231675260, 235707502, 239777725, 243885987, 248032347, 252216864, 256439595,
+    260700599, 264999933, 269337653, 273713817, 278128480, 282581700, 287073531, 291604029,
+    296173250, 300781247, 305428075, 310113789, 314838443, 319602089, 324404782, 329246573,
+    334127517, 339047664, 344007069, 349005781, 354043853, 359121337, 364238282, 369394741,
+    374590763, 379826399, 385101699, 390416713, 395771489, 401166078, 406600528, 412074889,
+    417589208, 423143535, 428737916, 434372401, 440047036, 445761869, 451516948, 457312318,
+    463148028, 469024123, 474940650, 480897655, 486895183, 492933281, 499011994, 505131367,
+    511291445, 517492274, 523733898, 530016360, 536339707, 542703981, 549109227, 555555488,
+    562042808, 568571231, 575140799, 581751555, 588403543, 595096804, 601831382, 608607319,
+    615424656, 622283436, 629183701, 636125491, 643108850, 650133817, 657200434, 664308742,
+    671458781, 678650593, 685884218, 693159696, 700477067, 707836371, 715237649, 722680940,
+    730166283, 737693717, 745263283, 752875020, 760528965, 768225158, 775963638, 783744444,
+    791567613, 799433184, 807341195, 815291685, 823284690, 831320249, 839398399, 847519177,
+    855682622, 863888770, 872137659, 880429325, 888763804, 897141135, 905561353, 914024494,
+    922530596, 931079694, 939671824, 948307022, 956985325, 965706768, 974471385, 983279214,
+    992130289, 1001024646, 1009962319, 1018943344, 1027967755, 1037035588, 1046146876, 1055301656,
+    1064499960, 1073741824,
+];
+
+// sigma(0.25) = 0.14238361399454708  sigma(0.1) = 0.033576918399376925  sigma(0.75) = 0.8576163860054529
+// sum(sig) = 8421376  sum(gam) = 86101444509
+
+/// The S-curve weight for position `t_fx` (Q16.16, clamped to `[0, FX_ONE]`),
+/// by linear interpolation in [`SIGMA_EASE_LUT`].
+fn sigma_ease_fx(t_fx: i64) -> i64 {
+    let t_fx = clamp_fx(t_fx);
+    let scaled = t_fx * 256;
+    let i = (scaled / FX_ONE) as usize;
+    if i >= 256 {
+        return SIGMA_EASE_LUT[256];
+    }
+    let r = scaled - (i as i64) * FX_ONE;
+    round_emu(
+        i128::from(SIGMA_EASE_LUT[i]) * i128::from(FX_ONE)
+            + i128::from(SIGMA_EASE_LUT[i + 1] - SIGMA_EASE_LUT[i]) * i128::from(r),
+        i128::from(FX_ONE),
+    )
+}
+
+/// A Q1.30 power-space value back to the nearest 8-bit code: binary search of
+/// [`GAMMA22_LUT`] (strictly increasing) for the bracketing pair, then linear
+/// interpolation of the code between them -- the inverse approach
+/// [`delinearize_fx`] takes for the sRGB table. The chord under-reads the
+/// concave true curve by at most ~0.09 of a code (worst in the darkest
+/// bracket), well inside the final rounding.
+fn gamma22_encode8(lin: i64) -> u8 {
+    let lin = lin.clamp(0, 1 << 30);
+    let (mut lo, mut hi) = (0usize, 255usize);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if GAMMA22_LUT[mid] <= lin {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (l0, l1) = (GAMMA22_LUT[lo], GAMMA22_LUT[hi]);
+    let code = lo as i64 + round_emu(i128::from(lin - l0), i128::from(l1 - l0));
+    code.clamp(0, 255) as u8
+}
+
+/// [`lerp_srgb8_gamma`]'s counterpart for [`GradientInterpolation::GammaSigma`]:
+/// interpolate between two sRGB8 colors at position `t_fx` (Q16.16, clamped
+/// to `[0, FX_ONE]`) by decoding each channel through a 2.2 power law
+/// ([`GAMMA22_LUT`]), blending with the erf S-curve weight
+/// ([`SIGMA_EASE_LUT`]) of `t_fx` rather than `t_fx` itself, and encoding
+/// back. `t_fx = 0` returns `a` and `t_fx = FX_ONE` returns `b` exactly; a
+/// channel the two colors share is returned untouched (so a constant channel
+/// never drifts through the table round trip).
+///
+/// All integer: the tables are generated offline, so nothing here calls
+/// `erf` or `pow` and the result is bit-identical on every platform.
+#[must_use]
+pub fn lerp_gamma_sigma8(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    if t_fx == 0 {
+        return a;
+    }
+    if t_fx == FX_ONE {
+        return b;
+    }
+    let w = sigma_ease_fx(t_fx);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        if ca == cb {
+            return ca;
+        }
+        let la = i128::from(GAMMA22_LUT[usize::from(ca)]);
+        let lb = i128::from(GAMMA22_LUT[usize::from(cb)]);
+        let lin = round_emu(
+            la * i128::from(FX_ONE - w) + lb * i128::from(w),
+            i128::from(FX_ONE),
+        );
+        gamma22_encode8(lin as i64)
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
 /// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
 /// Pct1000, `0..=100000` in a conformant document) plus its own resolved
 /// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
@@ -755,8 +953,39 @@ pub fn densify_gradient_stops(
     stops: &[ResolvedGradientStop],
     steps: u32,
 ) -> Vec<ResolvedGradientStop> {
+    densify_gradient_stops_with(stops, steps, GradientInterpolation::Srgb)
+}
+
+/// [`densify_gradient_stops`] with the blend mode named
+/// ([`GradientInterpolation`]); the one-argument form is this with
+/// [`GradientInterpolation::Srgb`] and is byte-identical to what it has
+/// always produced.
+///
+/// [`GradientInterpolation::GammaSigma`] is honoured only for a fully opaque
+/// stop list: any stop with `a != 255` selects [`Srgb`] instead (see that
+/// variant's note -- PowerPoint's own export of a translucent legacy gradient
+/// is plain sRGB). Hard steps, the clamp outside the authored range and the
+/// alpha ramp are the same in both modes.
+///
+/// # Panics
+/// As [`densify_gradient_stops`].
+///
+/// [`Srgb`]: GradientInterpolation::Srgb
+#[must_use]
+pub fn densify_gradient_stops_with(
+    stops: &[ResolvedGradientStop],
+    steps: u32,
+    interpolation: GradientInterpolation,
+) -> Vec<ResolvedGradientStop> {
     assert!(stops.len() >= 2, "a gradient needs at least two stops");
     assert!(steps >= 1, "at least one step is required");
+    let interpolation = if interpolation == GradientInterpolation::GammaSigma
+        && stops.iter().any(|s| s.color.a != 255)
+    {
+        GradientInterpolation::Srgb
+    } else {
+        interpolation
+    };
     let runs = hard_steps(stops);
     let mut out = Vec::with_capacity(
         usize::try_from(steps)
@@ -779,7 +1008,7 @@ pub fn densify_gradient_stops(
             next_run += 1;
         }
         if !sample_is_redundant {
-            out.push(sample_gradient_at(stops, pos));
+            out.push(sample_gradient_at(stops, pos, interpolation));
         }
     }
     // Hard steps authored beyond `100000` (non-conformant, but real files
@@ -862,7 +1091,11 @@ fn push_hard_step(
     }
 }
 
-fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradientStop {
+fn sample_gradient_at(
+    stops: &[ResolvedGradientStop],
+    pos: u32,
+    interpolation: GradientInterpolation,
+) -> ResolvedGradientStop {
     // `densify_gradient_stops` asserts `stops.len() >= 2` before ever
     // calling this, so `first`/`last` always exist in practice; degrading
     // to a defined, harmless value on an (unreachable) empty slice avoids
@@ -918,11 +1151,14 @@ fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradi
     }
     let span = i128::from(b.pos - a.pos);
     let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
-    let (r, g, bl) = lerp_srgb8_gamma(
+    let (from, to) = (
         (a.color.r, a.color.g, a.color.b),
         (b.color.r, b.color.g, b.color.b),
-        t_fx,
     );
+    let (r, g, bl) = match interpolation {
+        GradientInterpolation::Srgb => lerp_srgb8_gamma(from, to, t_fx),
+        GradientInterpolation::GammaSigma => lerp_gamma_sigma8(from, to, t_fx),
+    };
     let alpha = round_emu(
         i128::from(a.color.a) * i128::from(b.pos - pos)
             + i128::from(b.color.a) * i128::from(pos - a.pos),
@@ -1785,4 +2021,251 @@ mod tests {
         assert_eq!(hex(c), "C9B5E8");
     }
 
+    // ---------------------------------------- gamma + sigma interpolation
+
+    /// Reference `erf` for the tests only (the Maclaurin series, which
+    /// converges fast for `|x| <= 2`). The engine never computes one at
+    /// runtime: it reads [`SIGMA_EASE_LUT`], generated offline.
+    fn erf_ref(x: f64) -> f64 {
+        let mut sum = 0.0;
+        let mut term = x;
+        for n in 0..60 {
+            sum += term / f64::from(2 * n + 1);
+            term *= -x * x / f64::from(n + 1);
+        }
+        sum * 2.0 / std::f64::consts::PI.sqrt()
+    }
+
+    /// GDI+'s sigma-bell blend at `focus = 1, scale = 1`: an erf over two
+    /// standard deviations, normalised to run from 0 to 1.
+    fn sigma_ref(u: f64) -> f64 {
+        let r = std::f64::consts::SQRT_2;
+        (erf_ref(2.0 * r * u - r) - erf_ref(-r)) / (-2.0 * erf_ref(-r))
+    }
+
+    /// The model the engine implements, in `f64`: blend in a pure 2.2
+    /// power space with the sigma weight.
+    fn gamma_sigma_ref(a: (u8, u8, u8), b: (u8, u8, u8), u: f64) -> [f64; 3] {
+        let w = sigma_ref(u);
+        let mix = |ca: u8, cb: u8| {
+            let la = (f64::from(ca) / 255.0).powf(2.2);
+            let lb = (f64::from(cb) / 255.0).powf(2.2);
+            255.0 * (la * (1.0 - w) + lb * w).powf(1.0 / 2.2)
+        };
+        [mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2)]
+    }
+
+    fn near(a: (u8, u8, u8), b: (u8, u8, u8), tol: i32) -> bool {
+        (i32::from(a.0) - i32::from(b.0)).abs() <= tol
+            && (i32::from(a.1) - i32::from(b.1)).abs() <= tol
+            && (i32::from(a.2) - i32::from(b.2)).abs() <= tol
+    }
+
+    fn rgb(c: ResolvedColor) -> (u8, u8, u8) {
+        (c.r, c.g, c.b)
+    }
+
+    /// **The measured ramp.** `poi_45541_Footer`'s master background is a
+    /// two-stop vertical `a:gradFill`, `bg1` (`0066CC`) to the legacy
+    /// `<a:gamma/><a:shade val="46275"/><a:invGamma/>` of the same color
+    /// (`002F5E`). Plain gamma-sRGB interpolation -- right for every other
+    /// gradient in the corpus -- is off from PowerPoint's own export of it by
+    /// up to 9 (green) and 18 (blue) code values, because PowerPoint draws
+    /// these legacy two-color gradients through GDI+'s gamma-corrected,
+    /// sigma-bell blend: interpolate in a 2.2-power space, with the blend
+    /// weight following an erf S-curve instead of the position. The five
+    /// samples below are that model's values, which agree with the export's
+    /// own rows at the same positions to within one code value (blue
+    /// 204/193/161/118/94 against the export's 204/192.5/161/118/94).
+    #[test]
+    fn gamma_sigma_reproduces_the_measured_poi_45541_background_ramp() {
+        let stops = [stop(0, 0, 102, 204), stop(100_000, 0, 47, 94)];
+        let dense = densify_gradient_stops_with(&stops, 4, GradientInterpolation::GammaSigma);
+        let want = [
+            (0, 102, 204),
+            (0, 96, 193),
+            (0, 80, 161),
+            (0, 59, 118),
+            (0, 47, 94),
+        ];
+        assert_eq!(dense.len(), want.len());
+        for (i, (got, want)) in dense.iter().zip(want).enumerate() {
+            assert!(
+                near(rgb(got.color), want, 1),
+                "sample {i} at pos {}: got {:?}, want {want:?}",
+                got.pos,
+                rgb(got.color)
+            );
+        }
+        // And the plain interpolation is demonstrably NOT this: its midpoint
+        // blue is 149, twelve code values under the export's 161.
+        let plain = densify_gradient_stops_with(&stops, 4, GradientInterpolation::Srgb);
+        assert_eq!(rgb(plain[2].color), (0, 75, 149));
+    }
+
+    #[test]
+    fn gamma_sigma_endpoints_are_exact() {
+        let a = (0x12, 0xAB, 0xF0);
+        let b = (0xE0, 0x05, 0x44);
+        assert_eq!(lerp_gamma_sigma8(a, b, 0), a);
+        assert_eq!(lerp_gamma_sigma8(a, b, FX_ONE), b);
+        assert_eq!(
+            lerp_gamma_sigma8(a, a, FX_ONE / 3),
+            a,
+            "a == b is a constant"
+        );
+        // Out-of-range parameters clamp, as `lerp_srgb8_gamma` does.
+        assert_eq!(lerp_gamma_sigma8(a, b, -5), a);
+        assert_eq!(lerp_gamma_sigma8(a, b, FX_ONE + 5), b);
+    }
+
+    /// The fixed-point implementation must agree with the `f64` model over
+    /// a grid wide enough to catch a bad table entry: five endpoint pairs
+    /// (including the real banner and bar stops and a black/white pair) at
+    /// 65 positions each. One code value of slack is the rounding of the
+    /// integer path against the real-valued one, nothing more.
+    #[test]
+    fn gamma_sigma_agrees_with_the_real_valued_model_everywhere() {
+        let pairs = [
+            ((0, 102, 204), (0, 47, 94)),
+            ((0, 102, 204), (0, 15, 31)),
+            ((255, 255, 255), (0, 0, 0)),
+            ((10, 200, 30), (240, 20, 200)),
+            ((118, 24, 0), (255, 51, 0)),
+        ];
+        for (a, b) in pairs {
+            for i in 0..=64 {
+                let u = f64::from(i) / 64.0;
+                let t_fx = i64::from(i) * (FX_ONE / 64);
+                let got = lerp_gamma_sigma8(a, b, t_fx);
+                let want = gamma_sigma_ref(a, b, u);
+                for (g, w) in [got.0, got.1, got.2].into_iter().zip(want) {
+                    assert!(
+                        (f64::from(g) - w).abs() <= 1.0,
+                        "{a:?}->{b:?} at u={u}: got {got:?}, model {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gamma_sigma_is_symmetric_under_endpoint_swap() {
+        let a = (0, 102, 204);
+        let b = (0, 15, 31);
+        for i in 0..=32 {
+            let t_fx = i64::from(i) * (FX_ONE / 32);
+            let fwd = lerp_gamma_sigma8(a, b, t_fx);
+            let rev = lerp_gamma_sigma8(b, a, FX_ONE - t_fx);
+            assert!(near(fwd, rev, 1), "t={i}/32: {fwd:?} vs {rev:?}");
+        }
+    }
+
+    /// With three stops the easing runs **per segment** -- the symmetric
+    /// bar on `poi_45541`'s master (`hlink` shaded / `hlink` / `hlink`
+    /// shaded) matches PowerPoint's export to 0.3 mean that way and is off
+    /// by 9.7 with a plain ramp. Positions 25000 and 75000 are the
+    /// midpoints of the two segments, so both must equal the two-stop
+    /// midpoint exactly.
+    #[test]
+    fn gamma_sigma_eases_each_segment_between_adjacent_stops() {
+        let ends = (118, 24, 0);
+        let mid = (255, 51, 0);
+        let stops = [
+            stop(0, ends.0, ends.1, ends.2),
+            stop(50_000, mid.0, mid.1, mid.2),
+            stop(100_000, ends.0, ends.1, ends.2),
+        ];
+        let dense = densify_gradient_stops_with(&stops, 4, GradientInterpolation::GammaSigma);
+        assert_eq!(dense.len(), 5);
+        assert_eq!(rgb(dense[2].color), mid, "the middle stop is hit exactly");
+        let seg_mid = lerp_gamma_sigma8(ends, mid, FX_ONE / 2);
+        assert_eq!(rgb(dense[1].color), seg_mid);
+        assert_eq!(rgb(dense[3].color), seg_mid);
+    }
+
+    /// The sigma weight is only ever applied between two stops that both
+    /// blend: a coincident pair is a hard step and stays one.
+    #[test]
+    fn gamma_sigma_keeps_hard_steps_hard() {
+        let stops = [
+            stop(0, 0, 0, 0),
+            stop(50_000, 10, 20, 30),
+            stop(50_000, 200, 210, 220),
+            stop(100_000, 255, 255, 255),
+        ];
+        let plain = densify_gradient_stops_with(&stops, 4, GradientInterpolation::Srgb);
+        let gs = densify_gradient_stops_with(&stops, 4, GradientInterpolation::GammaSigma);
+        assert_eq!(
+            plain.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            gs.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            "the same positions, including the spliced coincident pair"
+        );
+        let step: Vec<_> = gs.iter().filter(|s| s.pos == 50_000).collect();
+        assert_eq!(step.len(), 2);
+        assert_eq!(rgb(step[0].color), (10, 20, 30));
+        assert_eq!(rgb(step[1].color), (200, 210, 220));
+    }
+
+    /// Measured, not assumed: the master band on `poi_45541`
+    /// (`bg1` at 50% alpha to the shaded `bg1`) carries the same `a:gamma`
+    /// marker but is plain sRGB in PowerPoint's export -- its upper rows are
+    /// DARKER than the background under it, which an S-curve (slow start)
+    /// cannot produce. A gradient with any translucent stop therefore
+    /// falls back to the plain interpolation.
+    #[test]
+    fn gamma_sigma_is_not_applied_to_a_translucent_gradient() {
+        let translucent = ResolvedGradientStop {
+            pos: 0,
+            color: ResolvedColor {
+                r: 0,
+                g: 102,
+                b: 204,
+                a: 128,
+            },
+        };
+        let stops = [translucent, stop(100_000, 0, 63, 126)];
+        let plain = densify_gradient_stops_with(&stops, 8, GradientInterpolation::Srgb);
+        let gs = densify_gradient_stops_with(&stops, 8, GradientInterpolation::GammaSigma);
+        assert_eq!(gs, plain);
+    }
+
+    #[test]
+    fn srgb_mode_is_byte_identical_to_the_original_entry_point() {
+        let stops = [
+            stop(0, 0x44, 0x72, 0xC4),
+            stop(40_000, 1, 2, 3),
+            stop(100_000, 255, 255, 255),
+        ];
+        assert_eq!(
+            densify_gradient_stops_with(&stops, 16, GradientInterpolation::Srgb),
+            densify_gradient_stops(&stops, 16)
+        );
+    }
+
+    #[test]
+    fn the_sigma_and_gamma_tables_are_what_their_formulas_say() {
+        assert_eq!(SIGMA_EASE_LUT[0], 0);
+        assert_eq!(SIGMA_EASE_LUT[128], FX_ONE / 2);
+        assert_eq!(SIGMA_EASE_LUT[256], FX_ONE);
+        assert!(SIGMA_EASE_LUT.windows(2).all(|w| w[0] <= w[1]));
+        for i in 0..=256 {
+            assert!(
+                (SIGMA_EASE_LUT[i] + SIGMA_EASE_LUT[256 - i] - FX_ONE).abs() <= 1,
+                "the S-curve is point-symmetric about (1/2, 1/2): entry {i}"
+            );
+            let want = (sigma_ref(i as f64 / 256.0) * 65536.0).round() as i64;
+            assert!((SIGMA_EASE_LUT[i] - want).abs() <= 1, "entry {i}");
+        }
+        assert_eq!(GAMMA22_LUT[0], 0);
+        assert_eq!(GAMMA22_LUT[255], 1 << 30);
+        assert!(
+            GAMMA22_LUT.windows(2).all(|w| w[0] < w[1]),
+            "strictly increasing"
+        );
+        for c in [1usize, 7, 64, 128, 200, 254] {
+            let want = ((c as f64 / 255.0).powf(2.2) * f64::from(1u32 << 30)).round() as i64;
+            assert!((GAMMA22_LUT[c] - want).abs() <= 1, "entry {c}");
+        }
+    }
 }
