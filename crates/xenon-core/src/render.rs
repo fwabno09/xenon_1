@@ -11884,6 +11884,204 @@ fn trailing_blank_paragraph_advance_emu(
     total
 }
 
+/// One paragraph's own bullet mark: the size and face it resolves to, and
+/// the glyphs it shapes to.
+///
+/// **Two callers that must never disagree, which is the whole reason this
+/// is a function.** [`build_glyph_runs`]'s own first pass needs the
+/// mark's ADVANCE -- a paragraph that authors no `@indent` anywhere in
+/// its chain puts the mark ON the line start and begins its own first
+/// line exactly one mark-advance further right, so the advance is a
+/// layout input, not just a paint detail. The bullet pass needs the
+/// glyphs themselves. Resolving the face and size twice, in two places,
+/// is precisely how the two would come to place the mark and the text by
+/// different numbers.
+///
+/// `a:buFont@typeface`, or (absent) the paragraph's own reference run's
+/// already-resolved font bytes -- the same "inherit the paragraph's own
+/// first run" ECMA rule [`crate::text::ResolvedParagraphBullet::
+/// font_typeface`] names. `host_face` is tried first, same as
+/// [`run_font_bytes`] already does for ordinary text runs (LR-REQ-24's
+/// opt-in host tier): a bullet must be able to resolve a real installed
+/// face when a caller has explicitly opted in and the named face (a real
+/// `Wingdings.ttf`, say) is actually present. `None` in the
+/// overwhelmingly common default case, so the bundled path below resolves
+/// exactly as it always did.
+///
+/// `known_symbol_font_bullet_outline` / `known_symbol_font_bullet_glyph_
+/// substitute` are both gated on `host_bullet_font_bytes.is_none()`, and
+/// for the same reason: once a real symbol-encoded face genuinely is in
+/// hand, shaping the raw authored byte against its own real cmap already
+/// produces the correct glyph, and substituting a *different* codepoint
+/// there would instead ask a real legacy symbol font for a modern Unicode
+/// punctuation glyph it was never authored to contain.
+fn bullet_mark_glyphs(
+    font_typeface: Option<&str>,
+    size: Option<PctOrPts>,
+    mark_text: &str,
+    is_bu_char: bool,
+    mark_bold: bool,
+    mark_italic: bool,
+    reference_sz_centipt: i32,
+    reference_font_bytes: &'static [u8],
+) -> Option<(
+    i32,
+    &'static [u8],
+    Option<&'static xenon_raster::backend::SymbolBulletOutline>,
+    Vec<xenon_layout::shape::ShapedGlyphEmu>,
+)> {
+    // `a:buSzPct`/`a:buSzPts` against the paragraph's own reference run
+    // size -- `Pts` is already an absolute centipoint size (see
+    // `ResolvedParagraphBullet::size`'s own doc comment), unlike
+    // `spacing_to_emu`'s own `Pts` reading (an absolute *line height* in
+    // the spacing table's own different row); `Pct` scales the reference
+    // size the same way `spacing_to_emu` scales it for `a:spcBef`/
+    // `a:spcAft`. Absent -- the common case -- is exactly 100% of the
+    // reference run's own size, ECMA's own bullet-size default.
+    let bullet_sz_centipt = match size {
+        Some(PctOrPts::Pts(centipt)) => centipt,
+        Some(PctOrPts::Pct(pct1000)) => i32::try_from(round_emu(
+            i128::from(reference_sz_centipt) * i128::from(pct1000),
+            100_000,
+        ))
+        .unwrap_or(reference_sz_centipt),
+        None => reference_sz_centipt,
+    };
+    if bullet_sz_centipt <= 0 {
+        return None;
+    }
+    let bullet_sz_emu = i64::from(bullet_sz_centipt) * 127;
+    let host_bullet_font_bytes =
+        font_typeface.and_then(|tf| host_face(tf, mark_bold, mark_italic));
+    let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
+        font_typeface
+            .map(|tf| resolve_face(family_for_typeface(tf), mark_bold, mark_italic))
+            .unwrap_or(reference_font_bytes)
+    });
+    let bullet_outline = if is_bu_char && host_bullet_font_bytes.is_none() {
+        font_typeface.and_then(|tf| {
+            let mut chars = mark_text.chars();
+            // A multi-character `a:buChar` is not one mark, so it is not
+            // something a single drawn outline can stand in for.
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => known_symbol_font_bullet_outline(tf, ch),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    let glyphs = if let Some(outline) = bullet_outline {
+        // The drawn mark carries its own advance, so nothing is shaped
+        // for it -- there is no font to shape it against. `glyph_id` is
+        // never looked up when `symbol_bullet` is set
+        // (`xenon_raster::render::paint_glyph_run`), but one entry still
+        // exists so the pen bookkeeping there stays uniform with every
+        // other run.
+        vec![xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: round_emu(
+                i128::from(outline.advance) * i128::from(bullet_sz_emu),
+                i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        }]
+    } else {
+        let bullet_glyph_text = if is_bu_char && host_bullet_font_bytes.is_none() {
+            font_typeface.map_or_else(
+                || mark_text.to_owned(),
+                |tf| {
+                    mark_text
+                        .chars()
+                        .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
+                        .collect::<String>()
+                },
+            )
+        } else {
+            mark_text.to_owned()
+        };
+        reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)?
+    };
+    Some((
+        bullet_sz_centipt,
+        bullet_font_bytes,
+        bullet_outline,
+        glyphs,
+    ))
+}
+
+/// How far one paragraph's own `a:buChar` mark pushes its own FIRST line
+/// to the right, when nothing in its chain authors an `@indent`.
+///
+/// **Measured against PowerPoint's own export.**
+/// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=
+/// 5864.pptx` slide3 sets five bulleted paragraphs in 28pt Palatino
+/// Linotype inside a text box whose content left edge is 33.6px. Its
+/// `p:defaultTextStyle lvl1pPr` authors `marL="0"` and no `@indent` at
+/// all, and the export draws the mark's own pen at 33.6 -- ink from 38,
+/// which is Palatino's own 4.89px left side bearing on U+2022 -- with
+/// the following "F" pen at 56.2, where 33.6 + the mark's own 22.62px
+/// advance is 56.22. Every continuation line starts back at 33.6. So:
+/// the mark sits ON the line start, the first line begins one mark-
+/// advance past it, and the rest of the paragraph does not.
+///
+/// **It changes line breaking, not only placement**, which is why it is
+/// resolved here in the first pass and not in the bullet pass. That same
+/// slide's fourth paragraph reads "NAEP trends for 9-year olds show
+/// movement" + " toward" = 753.3 + 129.2 = 882.5px of Palatino against a
+/// 900.8px content box -- it fits, and PowerPoint still breaks before
+/// "toward", because the mark has already taken 22.62px of that first
+/// line. This engine, measuring the first line against the full box,
+/// kept "toward" and reflowed all three lines.
+///
+/// **`a:buAutoNum` is deliberately excluded.** A generated number's own
+/// text is not resolved until after layout (`auto_num_marks`), so its
+/// advance is not available here; an autonumbered paragraph with no
+/// authored indent keeps the one-em-to-the-left heuristic below, and the
+/// bullet pass keys off exactly the same `BulletKind::Char` test so the
+/// two can never place the mark and the text by different rules.
+fn zero_indent_bullet_advance_emu(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_bullets: &[ResolvedParagraphBullet],
+    reference_run: &ResolvedTextRun,
+    run_styles: &[ResolvedRunStyle],
+) -> i64 {
+    let Some(pb) = paragraph_bullets
+        .iter()
+        .find(|b| b.shape_id == shape_id && b.paragraph_index == paragraph_index)
+    else {
+        return 0;
+    };
+    let Some(BulletKind::Char(mark)) = pb.kind.as_ref() else {
+        return 0;
+    };
+    if mark.is_empty() {
+        return 0;
+    }
+    let Some(font) = resolve_run_font(reference_run, run_styles) else {
+        return 0;
+    };
+    let reference_font_bytes = font.5;
+    let Some((_, _, _, glyphs)) = bullet_mark_glyphs(
+        pb.font_typeface.as_deref(),
+        pb.size,
+        mark,
+        true,
+        false,
+        false,
+        reference_run.sz_centipt,
+        reference_font_bytes,
+    ) else {
+        return 0;
+    };
+    glyphs
+        .iter()
+        .fold(0i64, |a, g| a.saturating_add(g.x_advance))
+}
+
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
@@ -12176,7 +12374,30 @@ fn build_glyph_runs(
         // width) keeps reading one number.
         let para_first_line_indent_emu =
             if paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets) {
-                0
+                // **A hanging indent is what normally makes room for the
+                // mark.** When one is authored, the mark takes `marL +
+                // indent` and the text stays at `marL` on every line,
+                // first included -- so no first-line indent at all. When
+                // NOTHING in the chain authors an `@indent` there is no
+                // room, and PowerPoint does not invent any: it puts the
+                // mark on the line start and begins the first line one
+                // mark-advance past it, leaving every continuation line
+                // back at `marL`. That is a first-line indent in exactly
+                // the sense this variable means, and it is also what
+                // narrows the first line's own wrap width -- see
+                // `zero_indent_bullet_advance_emu` for the export this
+                // is measured against and for the line break it fixes.
+                if resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns) == 0 {
+                    zero_indent_bullet_advance_emu(
+                        shape_id,
+                        paragraph_index,
+                        paragraph_bullets,
+                        &text_runs[i],
+                        run_styles,
+                    )
+                } else {
+                    0
+                }
             } else {
                 let authored =
                     resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns);
@@ -13328,37 +13549,6 @@ fn build_glyph_runs(
         // `a:spcBef`/`a:spcAft`. Absent -- the common case -- is exactly
         // 100% of the reference run's own size, ECMA's own bullet-size
         // default.
-        let bullet_sz_centipt = match pb.size {
-            Some(PctOrPts::Pts(centipt)) => centipt,
-            Some(PctOrPts::Pct(pct1000)) => i32::try_from(round_emu(
-                i128::from(reference_sz_centipt) * i128::from(pct1000),
-                100_000,
-            ))
-            .unwrap_or(reference_sz_centipt),
-            None => reference_sz_centipt,
-        };
-        if bullet_sz_centipt <= 0 {
-            continue;
-        }
-        let bullet_sz_emu = i64::from(bullet_sz_centipt) * 127;
-        // `a:buFont@typeface`, or (absent) this paragraph's own reference
-        // run's already-resolved font bytes -- the same "inherit the
-        // paragraph's own first run" ECMA rule `ResolvedParagraphBullet::
-        // font_typeface`'s own doc comment names. Bullets carry no bold/
-        // italic authoring of their own (`a:buFont` has no such
-        // attribute), so this always resolves the plain regular weight of
-        // whichever family is selected.
-        //
-        // **`host_face` tried first, same as `run_font_bytes` already does
-        // for ordinary text runs** (LR-REQ-24's opt-in host tier,
-        // `crate::fonts::host_fonts_enabled`) -- previously this bullet
-        // path skipped straight to the bundled-only `resolve_face` call,
-        // an inconsistency with `run_font_bytes` that meant a bullet could
-        // never resolve a real installed face even when a caller had
-        // explicitly opted into `XENON_HOST_FONTS=1` and the named face
-        // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
-        // the overwhelmingly common default (host fonts disabled) case, so
-        // `bullet_font_bytes` still resolves exactly as before then.
         // **An auto-number inherits its paragraph's own first run's
         // weight and slant; an `a:buChar` does not.**
         //
@@ -13372,9 +13562,9 @@ fn build_glyph_runs(
         // `Test_Examples/pptx/
         // poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
         // slide22, whose list items each open with a bold-italic run
-        // ("**Caring** about students (…)"): the real PowerPoint export's
-        // "1." is visibly slanted and heavy, matching that run's own
-        // bold-italic "Ca" beside it, where this engine painted an
+        // ("**Caring** about students (...)"): the real PowerPoint
+        // export's "1." is visibly slanted and heavy, matching that run's
+        // own bold-italic "Ca" beside it, where this engine painted an
         // upright regular "1.".
         //
         // `reference` is this paragraph's own first line, so its already-
@@ -13389,86 +13579,24 @@ fn build_glyph_runs(
         } else {
             (reference_bold, reference_italic)
         };
-        let host_bullet_font_bytes = pb
-            .font_typeface
-            .as_deref()
-            .and_then(|tf| host_face(tf, mark_bold, mark_italic));
-        let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
-            pb.font_typeface
-                .as_deref()
-                .map(|tf| resolve_face(family_for_typeface(tf), mark_bold, mark_italic))
-                .unwrap_or(reference_font_bytes)
-        });
-        // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
-        // comment for the full account (SPEC-01 §16, this ticket's own
-        // `oxpt_PB001-Input2.pptx` root cause). Applied **only** when no
-        // real face was actually loaded for this bullet's own `a:buFont`
-        // typeface (`host_bullet_font_bytes.is_none()`): once a real
-        // symbol-encoded face genuinely is in hand, shaping the raw
-        // authored byte value against its own real cmap already produces
-        // the correct glyph with no substitution needed (confirmed
-        // empirically against a real `Wingdings.ttf`), and substituting a
-        // *different* codepoint at that point would instead risk asking a
-        // real legacy symbol font for a modern Unicode punctuation glyph
-        // (U+25AA) it was never authored to contain.
-        // A mark this engine can DRAW rather than fetch. Gated exactly
-        // like the substitution below, and for the same reason: once a
-        // real symbol-encoded face genuinely is in hand, that face's own
-        // glyph is the better answer than any reproduction of it.
-        // `crate::fonts::known_symbol_font_bullet_outline`'s own doc
-        // comment carries the measurement, and states plainly that it is
-        // a per-glyph table and not a symbol-font codepoint mapping.
-        let bullet_outline = if is_bu_char && host_bullet_font_bytes.is_none() {
-            pb.font_typeface.as_deref().and_then(|tf| {
-                let mut chars = glyph.chars();
-                // A multi-character `a:buChar` is not one mark, so it is
-                // not something a single drawn outline can stand in for.
-                match (chars.next(), chars.next()) {
-                    (Some(ch), None) => known_symbol_font_bullet_outline(tf, ch),
-                    _ => None,
-                }
-            })
-        } else {
-            None
+        // Size, face, drawn-outline substitution and shaping all live in
+        // `bullet_mark_glyphs`, which the first pass above also calls for
+        // this same mark's own advance. See its doc comment.
+        let Some((bullet_sz_centipt, bullet_font_bytes, bullet_outline, glyphs)) =
+            bullet_mark_glyphs(
+                pb.font_typeface.as_deref(),
+                pb.size,
+                &glyph,
+                is_bu_char,
+                mark_bold,
+                mark_italic,
+                reference_sz_centipt,
+                reference_font_bytes,
+            )
+        else {
+            continue;
         };
-        let glyphs = if let Some(outline) = bullet_outline {
-            // The drawn mark carries its own advance, so nothing is
-            // shaped for it -- there is no font to shape it against.
-            // `glyph_id` is never looked up when `symbol_bullet` is set
-            // (`xenon_raster::render::paint_glyph_run`), but one entry
-            // still exists so the pen bookkeeping there stays uniform
-            // with every other run.
-            vec![xenon_layout::shape::ShapedGlyphEmu {
-                glyph_id: 0,
-                x_advance: round_emu(
-                    i128::from(outline.advance) * i128::from(bullet_sz_emu),
-                    i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
-                ),
-                y_advance: 0,
-                x_offset: 0,
-                y_offset: 0,
-            }]
-        } else {
-            let bullet_glyph_text = if is_bu_char && host_bullet_font_bytes.is_none() {
-                pb.font_typeface.as_deref().map_or_else(
-                    || glyph.clone(),
-                    |tf| {
-                        glyph
-                            .chars()
-                            .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
-                            .collect::<String>()
-                    },
-                )
-            } else {
-                glyph.clone()
-            };
-            let Some(shaped) =
-                reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
-            else {
-                continue;
-            };
-            shaped
-        };
+        let bullet_sz_emu = i64::from(bullet_sz_centipt) * 127;
         // A `line_index` that cannot collide with any real entry already
         // in `out` for this shape, nor with an earlier bullet just
         // appended for the same shape -- recomputed fresh from `out`
@@ -13519,16 +13647,6 @@ fn build_glyph_runs(
         let bullet_top_offset_emu = target_baseline_emu.saturating_sub(
             (i64::from(next_bullet_line_index) + 1).saturating_mul(bullet_sz_emu),
         );
-        // A fixed, modest gap to the left of where this line's own text
-        // normally starts -- one full em of the bullet's own resolved
-        // size, a reasonable "bullet + a little breathing room" region in
-        // the absence of `a:pPr@marL`/`@indent` actually shifting the
-        // *text's* own start position (they are lifted onto `ParaProps`
-        // but not yet wired into any layout here -- see this function's
-        // own module-level scope notes -- so anchoring the bullet's own
-        // *text-relative* offset to them would place it somewhere
-        // uncorrelated with where the text the bullet marks actually
-        // starts, not somewhere more correct).
         // ECMA-376 §21.1.2.2.7's real hanging-indent model: the bullet
         // mark belongs at `marL + indent`, and the paragraph's own text
         // at `marL`. `reference_line_start_offset_emu` is already
@@ -13544,17 +13662,35 @@ fn build_glyph_runs(
         // (65.7px) and level-1 at `457200` (113.7px). The real PowerPoint
         // export has them at 67px and 114px.
         //
-        // With no authored `@indent` anywhere in the chain the old
-        // one-em-to-the-left heuristic still applies, unchanged -- it is
-        // a reasonable "bullet plus breathing room" guess precisely when
-        // the document says nothing, and every deck that authored no
-        // indent renders exactly as it did before.
+        // **With no authored `@indent` anywhere in the chain the mark
+        // goes ON the line start**, because that is where PowerPoint's
+        // own export puts it: nothing has made room to its left, and a
+        // text box at the slide's own left edge had this engine painting
+        // the mark outside the box (measured: pen at -2.4px on
+        // `poi_aascu...id=5864` slide3, ink clipped at column 0). The
+        // first pass has already moved this paragraph's own first line
+        // one mark-advance to the right, so subtracting that same
+        // advance here lands the mark exactly on the line start. It is
+        // subtracted rather than re-derived from `marL` so the two stay
+        // in step under centred and right alignment too, where the line
+        // start is not `marL` at all.
+        //
+        // `a:buAutoNum` keeps the old one-em-to-the-left guess: a
+        // generated number's own text is not resolved until after
+        // layout, so the first pass could not move anything for it and
+        // nothing here may assume it did. Both sides key off the same
+        // `is_bu_char`.
         let bullet_indent_emu =
             resolved_paragraph_indent(pb.shape_id, pb.paragraph_index, paragraph_aligns);
-        let bullet_line_start_offset_emu = if bullet_indent_emu == 0 {
-            reference_line_start_offset_emu - bullet_sz_emu
-        } else {
+        let mark_advance_emu = glyphs
+            .iter()
+            .fold(0i64, |a, g| a.saturating_add(g.x_advance));
+        let bullet_line_start_offset_emu = if bullet_indent_emu != 0 {
             reference_line_start_offset_emu + bullet_indent_emu
+        } else if is_bu_char {
+            reference_line_start_offset_emu - mark_advance_emu
+        } else {
+            reference_line_start_offset_emu - bullet_sz_emu
         };
         out.push((
             pb.shape_id,
@@ -20303,11 +20439,27 @@ mod build_glyph_runs_wrapping_tests {
             );
         }
     }
-    /// A zero `@indent` must reproduce the previous behaviour exactly --
-    /// including the bullet pass's own one-em-to-the-left heuristic, which
-    /// still applies precisely when the document authors no indent.
+    /// A zero `@indent` puts the mark ON the line start and begins the
+    /// paragraph's own first line one mark-advance to its right.
+    ///
+    /// **This test used to pin the opposite**, a one-em-to-the-left
+    /// guess made when `@marL`/`@indent` were lifted but not yet wired
+    /// into layout. PowerPoint's own export says otherwise.
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_id=
+    /// 5864.pptx` slide3 authors `marL="0"` and no `@indent` anywhere in
+    /// its chain, in a text box whose content left edge is 33.6px: the
+    /// export draws the mark's own pen at 33.6 and the following "F" at
+    /// 56.2, which is 33.6 plus Palatino's own 22.62px advance on
+    /// U+2022, with every continuation line back at 33.6. The guess put
+    /// the mark at -2.4px, outside the box, with its ink clipped at
+    /// column 0.
+    ///
+    /// Corpus A/B of exactly this change: **-39.250 over 22 points**, no
+    /// regression. Most of it is line BREAKING rather than placement --
+    /// see `zero_indent_bullet_advance_emu` for the paragraph that
+    /// proves the first line is wrapped in the narrower box.
     #[test]
-    fn build_glyph_runs_zero_indent_keeps_the_previous_bullet_heuristic() {
+    fn build_glyph_runs_zero_indent_puts_the_mark_on_the_line_start() {
         let shape_id = ObjectId::from_key("no_indent_heuristic#1");
         let run = run_with_text(shape_id, 0, 0, "Line", 1600);
         let scene = scene_with_shape_width(shape_id, 9_144_000);
@@ -20321,11 +20473,24 @@ mod build_glyph_runs_wrapping_tests {
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
-        let bullet = glyph_runs.iter().min_by_key(|(_, g)| g.glyphs.len()).expect("bullet");
+        let bullet = glyph_runs
+            .iter()
+            .min_by_key(|(_, g)| g.glyphs.len())
+            .expect("bullet");
+        let text_line = glyph_runs
+            .iter()
+            .max_by_key(|(_, g)| g.glyphs.len())
+            .expect("text");
+        let mark_advance =
+            total_advance(&shape_glyphs_emu("•", 1600, CARLITO_REGULAR));
+        assert!(mark_advance > 0, "the mark must have a real advance");
         assert_eq!(
-            bullet.1.line_start_offset_emu,
-            -(1600i64 * 127),
-            "with no authored indent the bullet keeps its one-em offset"
+            bullet.1.line_start_offset_emu, 0,
+            "with no authored indent the mark sits on the line start itself"
+        );
+        assert_eq!(
+            text_line.1.line_start_offset_emu, mark_advance,
+            "and the first line begins exactly one mark-advance past it"
         );
     }
 
