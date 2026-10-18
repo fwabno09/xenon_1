@@ -1552,15 +1552,26 @@ pub fn typeface_is_heavy(typeface: &str) -> bool {
 /// `+0.332`, `oxpt_PB001-Input2` `+0.059`, `poi_pptx2svg` `+0.013`,
 /// against nine `poi_4554*` slides worth `-0.002` each. The family arm
 /// is what costs -- it moves Wingdings TEXT runs as well as bullets,
-/// and those slides' marks are nearer in Carlito. A narrower change
-/// that routes only a substituted BULLET to DejaVu Sans is the version
-/// worth trying next; this one is recorded so the broad form is not
-/// re-derived as an improvement.
+/// and those slides' marks are nearer in Carlito.
 ///
-/// That A/B also showed the `'v'` row never firing on its own fixture
-/// (byte-identical there), so something upstream of this function
-/// decides that bullet's glyph -- a separate thread to pull before any
-/// of the above is worth a second attempt.
+/// **The narrower version was then measured too, and does not work
+/// either.** Keeping the `'v'` row but routing only a SUBSTITUTED
+/// bullet to DejaVu Sans -- and only when the substitute shapes to
+/// `.notdef` in the face the bullet would otherwise use, so
+/// `oxpt_PB001-Input2`'s `U+25AA` keeps the Carlito it already draws
+/// correctly -- measured **`+0.0059`**: `lo_sd_rightToLeftParagraph`
+/// `0.364 -> 0.366` and `cooper__s12` `2.231 -> 2.235`. The `-0.029`
+/// the broad arm earned on that fixture came from DejaVu Sans carrying
+/// the bullet's METRICS as well as its outline, not from the glyph
+/// alone, and the advance still comes from the face selected before any
+/// substitution. Drawing the right mark at the wrong advance is not
+/// worth a row.
+///
+/// What the fixture actually needs is the OTHER half of its gap, which
+/// no glyph table reaches: its `a:pPr` authors `algn="r" rtl="1"`, and
+/// PowerPoint puts the bullet at the RIGHT end of the line with the
+/// text to its left, where this engine puts it at the left in the
+/// ordinary hanging-indent position.
 ///
 /// poi_pptx2svg.pptx` slide1 (`a:buFont typeface="Wingdings"`/`a:buChar
 /// char="U+272D"` OUTLINED BLACK STAR) looks superficially similar (same
