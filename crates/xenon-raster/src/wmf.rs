@@ -49,7 +49,7 @@
 //! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_DIBBITBLT` | `SRCCOPY`(`0x00CC0020`) only, carrying an uncompressed bottom-up 24-bit `BI_RGB` `BITMAPINFOHEADER` DIB, blitted whole and 1:1 ([`read_dib`]/[`blit_dib`]). Every other raster op, header form, bit depth, compression and a partial source rectangle bail |
 //! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`), `SRCPAINT`(`0x00EE0086`) and `SRCINVERT`(`0x00660046`) -- the last three being the AND-mask/OR-or-XOR-image pair every Windows icon blit is made of ([`ROP_SRCAND`], [`ROP_SRCINVERT`]). The DIB is any form [`read_dib_parts`] admits; the source rectangle may select part of the bitmap, in top-down image coordinates ([`crop_dib`]), but must lie wholly inside it, and the destination may stretch it ([`blit_dib_rop`]). Onto an unpainted pixel an op paints only where its result is the same for every backdrop. Every other raster op and DIB form bails |
-//! | `META_EXTTEXTOUT` | `ETO_CLIPPED` only, with the per-character `Dx` advance array present and an all-ASCII string ([`paint_ext_text`]). The record's own advances place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
+//! | `META_EXTTEXTOUT` | `ETO_CLIPPED` or no options, with the per-character `Dx` advance array present or absent (absent: each glyph's own advance from the face, [`crate::glyph::glyph_advance_at`]), and a string of ASCII -- or, under `ANSI_CHARSET`/`DEFAULT_CHARSET`, Latin-1 bytes ([`latin1_char`]); `TA_LEFT`, or `TA_CENTER` for unrotated text with no `Dx` array ([`paint_ext_text`]). When the record states its advances they place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
 //! | `META_CREATEFONTINDIRECT` | the `LOGFONT`'s height/escapement/orientation/weight/italic/underline/face, resolved to real face bytes through [`WmfFaces`]. Nothing is refused here -- a font may be created and never drawn with -- so every refusal lives at [`paint_ext_text`] |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
 //!
@@ -74,7 +74,7 @@
 //! | Record | Why ignoring it is lossless |
 //! |---|---|
 //! | `META_SETBKCOLOR` | consumed only by opaque text backgrounds and hatch-brush gaps: [`paint_ext_text`] refuses the one background mode that would use it, and this module paints no hatch brushes |
-//! | `META_SETBKMODE` / `META_SETTEXTALIGN` | `TRANSPARENT`(1)/`OPAQUE`(2) and the alignment word are **tracked**, not discarded -- but they change no pixel by themselves; both are checked at [`paint_ext_text`], which paints only `TRANSPARENT` + `TA_LEFT | TA_TOP` and bails on anything else |
+//! | `META_SETBKMODE` / `META_SETTEXTALIGN` | `TRANSPARENT`(1)/`OPAQUE`(2) and the alignment word are **tracked**, not discarded -- but they change no pixel by themselves; both are checked at [`paint_ext_text`], which paints only `TRANSPARENT`, with `TA_LEFT`/`TA_CENTER` horizontally (`TA_CENTER` only in the form [`TA_CENTER`] states) and `TA_TOP`/`TA_BASELINE` vertically, and bails on anything else |
 //! | `META_SETSTRETCHBLTMODE` | the mode enum is range-checked and then ignored: it selects GDI's *downsampling* rule, and this module's own nearest-neighbor sampling already **is** `COLORONCOLOR`(3), the mode every corpus file sets before its blits |
 //!
 //! **Explicitly out of scope, bails on sight**: `META_TEXTOUT` (the
@@ -203,8 +203,10 @@
 //! # What this module does not attempt
 //!
 //! No text **shaping** (no ligatures, kerning, bidi or reordering): the
-//! one text record it paints carries its own per-character advances, and
-//! anything without them bails. No font *selection* either -- the caller
+//! one text record it paints either carries its own per-character
+//! advances or, when it carries none, takes each glyph's own advance from
+//! the face and sums them -- which is all GDI does for that record
+//! either. No font *selection* either -- the caller
 //! resolves a face name to bytes through [`WmfFaces`], and a family it
 //! cannot resolve declines the file rather than being substituted down
 //! here. No raster content beyond the single `META_DIBBITBLT` form above
@@ -411,18 +413,46 @@ const ETO_CLIPPED: u16 = 0x0004;
 /// `Rectangle` at all be painted exactly (see [`paint_ext_text`]).
 /// `poi_45541_Footer`'s preview sets it for all 136 of its text records.
 ///
-/// The horizontal bits (`TA_RIGHT` = 2, `TA_CENTER` = 6) and `TA_UPDATECP`
-/// (1) are still refused: each moves the point the record's `X` names, so
+/// `TA_CENTER` (`6`) puts the record's `X` at the middle of the text
+/// cell, so the pen starts half the string's extent to the left of it.
+/// It is accepted only for **unrotated** text whose advances come from the
+/// face itself -- the form all 13 corpus records take (`poi_bug64693`,
+/// `poi_bug62513`); the extent GDI centres on when the file states its own
+/// `Dx` advances has no record to be measured against.
+///
+/// `TA_RIGHT` (2) occurs nowhere in the corpus and `TA_UPDATECP` (1) makes
+/// `X` not the place the text goes at all, so both are still refused:
 /// honoring the value without implementing it would place every label in
 /// the wrong column.
 const TA_DEFAULT: u16 = 0;
 const TA_BASELINE: u16 = 0x0018;
+const TA_CENTER: u16 = 0x0006;
 
 /// The bits of a `META_SETTEXTALIGN` value that select the *vertical*
 /// reference point, isolated so the horizontal and update-CP bits are
 /// checked separately rather than by comparing the whole word against a
 /// short list of literals.
 const TA_VERTICAL_MASK: u16 = 0x0018;
+
+/// The bits that select the *horizontal* reference point (`TA_LEFT` 0,
+/// `TA_RIGHT` 2, `TA_CENTER` 6), and the update-current-position bit.
+const TA_HORIZONTAL_MASK: u16 = 0x0006;
+const TA_UPDATECP: u16 = 0x0001;
+
+/// `LOGFONT.CharSet` values that say how a byte above ASCII is read.
+///
+/// `ANSI_CHARSET` (0) is Windows' Western European code page, Windows-1252,
+/// on every host. `DEFAULT_CHARSET` (1) means "the playback system's own
+/// ANSI code page": on the Western host that produced the ground truth it
+/// is the same Windows-1252 (`poi_bug64693`'s GBK label, in a `DEFAULT_
+/// CHARSET` font, is painted by PowerPoint as `ÐÂ½¨ÎÄ±¾ÎÄµµ` -- Latin-1
+/// reading of the same bytes -- not as Chinese), and this engine adopts
+/// that as its fixed reading rather than depend on a host it cannot see.
+/// `SYMBOL_CHARSET` (2) is not a code page at all: its bytes index the
+/// face's own glyph table.
+const ANSI_CHARSET: u8 = 0;
+const DEFAULT_CHARSET: u8 = 1;
+const SYMBOL_CHARSET: u8 = 2;
 
 /// `BITMAPINFOHEADER.biSize`: the only DIB header this module reads.
 /// `BITMAPCOREHEADER` (12), `BITMAPV4HEADER` (108) and `BITMAPV5HEADER`
@@ -732,6 +762,12 @@ struct FontState {
     /// face name and charset exist; the per-byte lookup happens at paint
     /// time, where the bytes do.
     symbol_marks: Option<SymbolMarks>,
+    /// `LOGFONT.CharSet`. It decides how a byte above ASCII in a string
+    /// painted with this font is read ([`latin1_char`]), and whether a
+    /// record with no `Dx` array can take the face's own advances at all
+    /// ([`SYMBOL_CHARSET`] bytes index a glyph table the substituted face
+    /// does not have).
+    charset: u8,
 }
 
 /// Bounds-checked, panic-free forward-only byte cursor -- the same
@@ -1740,6 +1776,28 @@ fn result_on_unknown_backdrop(rop: u32, src: [u8; 3]) -> Option<[u8; 3]> {
 /// advances, so only the glyph *shapes* differ. The em size is the
 /// `LOGFONT`'s own `-Height`.
 ///
+/// **The one exception is a record with no `Dx` array**, which MS-WMF
+/// allows and 13 corpus records are (`poi_bug64693`, `poi_bug62513`). GDI
+/// then advances by the font's own character widths, so this does too:
+/// each glyph's own advance, in the substituted face's metrics
+/// ([`crate::glyph::glyph_advance_at`]), summed with no kerning -- GDI
+/// applies none here. That is the one place this function depends on the
+/// substitute's *widths* and not just its shapes, so a face whose widths
+/// differ from the authored one lengthens or shortens such a string
+/// (a centred one symmetrically).
+///
+/// **A string is bytes, read under the font's `CharSet`.** ASCII is the
+/// same in every code page this module could meet and is read as itself.
+/// Above it, `ANSI_CHARSET` and `DEFAULT_CHARSET` read a byte `0xA0..=0xFF`
+/// as the Unicode scalar of the same value ([`latin1_char`]): Windows-1252
+/// and Latin-1 agree there, and PowerPoint's own render of
+/// `poi_bug64693`'s GBK label in a `DEFAULT_CHARSET` font is exactly that
+/// reading -- `ÐÂ½¨ÎÄ±¾ÎÄµµ`, not Chinese. Every other byte/charset pair is
+/// refused for want of a code-page table.
+///
+/// **`TA_CENTER`** starts the pen half the string's extent left of `X`
+/// (see [`TA_CENTER`] for the scope it is accepted in).
+///
 /// The **baseline** is the one value the record does not state directly.
 /// It is derived from the record's own declared cell rectangle, split by
 /// the substituted face's own ascent:descent ratio:
@@ -1751,7 +1809,12 @@ fn result_on_unknown_backdrop(rop: u32, src: [u8; 3]) -> Option<[u8; 3]> {
 /// Rationale, and it was measured rather than assumed: GDI lays the text
 /// cell out with `tmAscent` above the baseline and `tmDescent` below, and
 /// these previews' `Rectangle` is exactly that cell (`Rectangle.Top`
-/// equals the record's own `Y` under `TA_TOP` in every corpus record).
+/// equals the record's own `Y` under `TA_TOP` in every control-preview
+/// record). **Only when it does.** A `Rectangle` whose top is not the
+/// record's `Y` is a pure clip -- `poi_bug64693`'s is the whole 120x104
+/// window around a label at `Y = 44` -- and splitting it would put the
+/// baseline wherever the window's own height says; that case takes the
+/// no-`Rectangle` rule below instead.
 /// Splitting the file's own cell by *our* face's ratio therefore puts the
 /// baseline where a font occupying that same cell belongs, and
 /// self-corrects for a substitute whose ascent:descent differs from the
@@ -1769,7 +1832,8 @@ fn result_on_unknown_backdrop(rop: u32, src: [u8; 3]) -> Option<[u8; 3]> {
 /// no `Rectangle` paintable, since the cell rectangle was the only thing
 /// the `TA_TOP` path needed it for.
 ///
-/// A **`TA_TOP` record with no `Rectangle`** has no declared cell to
+/// A **`TA_TOP` record with no `Rectangle`** (or whose `Rectangle` is only
+/// a clip, see above) has no declared cell to
 /// split, and takes GDI's own definition of `TA_TOP` instead: `Y` is the
 /// top of the cell, so the baseline is one ascent below it,
 /// `Y + ascent / ppem * em` in the substituted face's own metrics. It is
@@ -1801,10 +1865,14 @@ fn result_on_unknown_backdrop(rop: u32, src: [u8; 3]) -> Option<[u8; 3]> {
 /// paint faithfully: no selected font, a face the caller could not
 /// resolve, a positive or zero `LOGFONT.Height`, an escapement that
 /// disagrees with its orientation, an underlined/struck-out `LOGFONT`, a
-/// non-`TRANSPARENT` background mode, a horizontal or update-CP text
-/// alignment, a non-ASCII byte in the string, or a missing `Dx` array. Each is
-/// refused rather than approximated for the same reason as everywhere else
-/// in this module, and each is pinned by its own test.
+/// non-`TRANSPARENT` background mode, `TA_RIGHT`, `TA_UPDATECP` or
+/// `TA_CENTER` outside the scope [`TA_CENTER`] states, a byte the
+/// font's `CharSet` gives no reading for ([`latin1_char`]), a `Dx` array
+/// of the wrong length, or no `Dx` array on a symbol-encoded face (its bytes
+/// index a glyph table the substituted face does not have, so its widths
+/// say nothing). Each is refused rather than approximated for the same
+/// reason as everywhere else in this module, and each is pinned by its own
+/// test.
 #[allow(clippy::too_many_arguments)]
 fn paint_ext_text(
     pm: &mut Pixmap,
@@ -1826,12 +1894,23 @@ fn paint_ext_text(
     if dc.rop2 != R2_COPYPEN {
         return refuse_text("text under a non-COPYPEN raster op");
     }
-    // Only the vertical reference point varies; a horizontal alignment
-    // (`TA_RIGHT`/`TA_CENTER`) or `TA_UPDATECP` moves the point `start_x`
-    // names and is refused.
-    if dc.text_align & !TA_VERTICAL_MASK != 0 {
-        return refuse_text("horizontal or update-CP text alignment");
+    // The vertical reference point varies freely between the two forms
+    // handled below. The horizontal one is `TA_LEFT` (the pen starts at
+    // `start_x`) or `TA_CENTER` (it starts half the string's extent to the
+    // left, and is accepted only where [`TA_CENTER`] says); `TA_RIGHT` and
+    // `TA_UPDATECP` move the point `start_x` names in ways nothing in the
+    // corpus pins, and are refused.
+    if dc.text_align & TA_UPDATECP != 0 {
+        return refuse_text("TA_UPDATECP text alignment");
     }
+    if dc.text_align & !(TA_VERTICAL_MASK | TA_HORIZONTAL_MASK) != 0 {
+        return refuse_text("unrecognized text alignment bits");
+    }
+    let horizontal = dc.text_align & TA_HORIZONTAL_MASK;
+    if horizontal != TA_DEFAULT && horizontal != TA_CENTER {
+        return refuse_text("horizontal text alignment other than left or center");
+    }
+    let centered = horizontal == TA_CENTER;
     let vertical = dc.text_align & TA_VERTICAL_MASK;
     if vertical != TA_DEFAULT && vertical != TA_BASELINE {
         return refuse_text("unrecognized vertical text alignment");
@@ -1851,17 +1930,33 @@ fn paint_ext_text(
     let Some(face) = font.face else {
         return refuse_text("caller resolved no face for the LOGFONT");
     };
-    // Every byte must be plain ASCII. `LOGFONT.CharSet` names a Windows
-    // single- or double-byte code page this module has no tables for,
-    // but every one of them agrees with ASCII below 0x80 -- so an
-    // all-ASCII string is unambiguous *without* resolving the charset,
-    // and a string with any high byte is refused rather than guessed at
-    // under an assumed code page.
-    if !text.iter().all(|b| (0x20..0x7F).contains(b)) {
-        return refuse_text("non-ASCII byte in the string");
+    // Every byte is read under the font's own `CharSet`: ASCII as itself
+    // in any of them (every Windows code page agrees below 0x80), and a
+    // byte above it only where [`latin1_char`] has a reading. Any other
+    // byte is refused rather than guessed at under an assumed code page.
+    let mut chars = Vec::with_capacity(text.len());
+    for &byte in text {
+        let Some(c) = latin1_char(byte, font.charset) else {
+            return refuse_text("a byte the font's CharSet gives no reading for");
+        };
+        chars.push(c);
     }
-    if text.len() != dx.len() {
-        return refuse_text("Dx advance array missing or the wrong length");
+    // No `Dx` array is the face's own advances (below); an array that IS
+    // present must be one value per character.
+    if !dx.is_empty() && dx.len() != chars.len() {
+        return refuse_text("Dx advance array of the wrong length");
+    }
+    if dx.is_empty() && (font.charset == SYMBOL_CHARSET || font.symbol_marks.is_some()) {
+        // A symbol-encoded face's bytes index a glyph table the
+        // substituted face does not have, so the substitute's advance for
+        // that byte says nothing about the glyph GDI advanced by.
+        return refuse_text("no Dx array on a symbol-encoded face");
+    }
+    if centered && !dx.is_empty() {
+        return refuse_text("TA_CENTER with an explicit Dx array");
+    }
+    if centered && font.escapement != 0 {
+        return refuse_text("rotated TA_CENTER text");
     }
     // `ETO_CLIPPED` brought a rectangle; honor it as a real clip. A
     // record without one has nothing to clip against and none is
@@ -1908,13 +2003,16 @@ fn paint_ext_text(
             return None;
         }
         match rect {
-            Some((_, top, _, bottom)) => {
+            // The Rectangle is the text cell only when its top IS the
+            // record's own Y, as it is in every control-preview record.
+            Some((_, top, _, bottom)) if top == start_y => {
                 f64::from(top) + f64::from(bottom - top) * f64::from(ascent / cell)
             }
-            // No cell to split: GDI's own definition of `TA_TOP` -- the
-            // record's `Y` is the top of the cell, so the baseline sits
-            // one ascent below it (see the doc comment's measurement).
-            None => f64::from(start_y) + em_logical * f64::from(ascent / ppem),
+            // No cell to split -- no Rectangle, or one that is only a clip:
+            // GDI's own definition of `TA_TOP`. The record's `Y` is the
+            // top of the cell, so the baseline sits one ascent below it
+            // (see the doc comment's measurement).
+            _ => f64::from(start_y) + em_logical * f64::from(ascent / ppem),
         }
     };
 
@@ -1940,23 +2038,70 @@ fn paint_ext_text(
     // the way that byte asks for. Both halves share this one pen walk, so
     // a mark lands on exactly the origin the glyph it replaces would
     // have.
+    //
+    // With no `Dx` array the advance is the face's own for the glyph about
+    // to be painted, in logical units (`px / ppem` is the fraction of an
+    // em, and the em is `em_logical` units) -- a plain per-glyph sum with
+    // no kerning, which is what GDI applies to this record.
+    let advances: Vec<f64> = if dx.is_empty() {
+        let mut v = Vec::with_capacity(chars.len());
+        for &c in &chars {
+            let px = crate::glyph::glyph_advance_at(face, c, ppem)?;
+            if !px.is_finite() {
+                return None;
+            }
+            v.push(f64::from(px) / f64::from(ppem) * em_logical);
+        }
+        v
+    } else {
+        dx.iter().map(|&a| f64::from(a)).collect()
+    };
     let mut glyphs = Vec::with_capacity(text.len());
     let mut marks = Vec::new();
-    let mut pen = 0f64;
-    for (byte, advance) in text.iter().zip(dx.iter()) {
+    // `TA_CENTER` puts the record's `X` at the middle of the string's
+    // extent, which is the sum of the advances the pen walks by.
+    let mut pen = if centered {
+        -advances.iter().sum::<f64>() / 2.0
+    } else {
+        0.0
+    };
+    for ((byte, &c), advance) in text.iter().zip(chars.iter()).zip(advances.iter()) {
         let lx = f64::from(start_x) + pen * cos_a;
         let ly = baseline - pen * sin_a;
         let (ox, oy) = map_point_f64(dc, cw, ch, lx, ly);
         match font.symbol_marks.and_then(|t| symbol_mark_for(t, *byte)) {
             Some(mark) => marks.push((mark, ox, oy)),
-            None => glyphs.push((char::from(*byte), ox, oy)),
+            None => glyphs.push((c, ox, oy)),
         }
-        pen += f64::from(*advance);
+        pen += *advance;
     }
     let angle = if rotated { angle_deg } else { 0.0 };
     let paint = solid_paint(dc.text_color);
     paint_glyph_run(pm, face, ppem, &glyphs, angle, &paint, clip.as_ref())?;
     paint_symbol_marks(pm, ppem, &marks, angle, &paint, clip.as_ref())
+}
+
+/// How one string byte of a `META_EXTTEXTOUT` is read under a font's
+/// `LOGFONT.CharSet`, or `None` for a pairing this module has no reading
+/// for.
+///
+/// `0x20..=0x7E` is ASCII, the same in every Windows code page, so it is
+/// read as itself whatever the charset. `0xA0..=0xFF` is read as the
+/// Unicode scalar of the same value under [`ANSI_CHARSET`] and
+/// [`DEFAULT_CHARSET`] -- where Windows-1252 and Latin-1 agree, which is
+/// why a table is not needed -- and under no other charset: a double-byte,
+/// Cyrillic, Greek, ... code page gives those bytes a different meaning,
+/// and [`SYMBOL_CHARSET`] gives them none at all. `0x80..=0x9F` is where
+/// Windows-1252 (printable punctuation) and Latin-1 (C1 controls) part, so
+/// it stays unread, as do `0x7F` and the C0 controls.
+fn latin1_char(byte: u8, charset: u8) -> Option<char> {
+    match byte {
+        0x20..=0x7E => Some(char::from(byte)),
+        0xA0..=0xFF if charset == ANSI_CHARSET || charset == DEFAULT_CHARSET => {
+            Some(char::from(byte))
+        }
+        _ => None,
+    }
 }
 
 /// Fills a run of [`SymbolMark`]s, each at its own canvas-space baseline
@@ -3045,15 +3190,15 @@ fn decode_wmf_inner(
                 // they are font-mapper hints with no effect on the glyphs
                 // a *named* face resolves to.
                 //
-                // CharSet still decides nothing about how a byte is
-                // *decoded* here: the string this module paints is
-                // required to be ASCII, on which every Windows code page
-                // agrees, so no code-page table is needed or consulted.
-                // It is carried because `SYMBOL_CHARSET` is not a code
-                // page at all -- it is GDI's own declaration that the
-                // bytes index the named face's internal glyph table --
-                // and `WmfFaces::symbol_marks` is the caller's chance to
-                // say what that face draws for them.
+                // CharSet is stored on the font. It decides how a byte
+                // above ASCII is read (`latin1_char`: only the Western
+                // charsets are, every other one needs a code-page table
+                // this module does not carry), and it is the question
+                // `SYMBOL_CHARSET` answers differently from any code page
+                // -- GDI's own declaration that the bytes index the named
+                // face's internal glyph table -- for which
+                // `WmfFaces::symbol_marks` is the caller's chance to say
+                // what that face draws.
                 let charset = *pc.take(5)?.first()?;
                 // Facename is variable-length, null-terminated, at most
                 // 32 bytes -- never assumed to be exactly 32, so a
@@ -3077,6 +3222,7 @@ fn decode_wmf_inner(
                             weight >= FW_BOLD,
                             italic,
                         ),
+                        charset,
                     }),
                 );
             }
@@ -3232,9 +3378,20 @@ fn decode_wmf_inner(
                 if str_len % 2 == 1 {
                     pc.u8()?;
                 }
-                let mut dx = Vec::with_capacity(str_len);
-                for _ in 0..str_len {
-                    dx.push(pc.i16_le()?);
+                // The `Dx` array is OPTIONAL (MS-WMF 2.3.5.2). Absent --
+                // nothing follows the string -- it stays empty and
+                // `paint_ext_text` walks the pen by the face's own
+                // advances, as GDI does; 13 corpus records (the OLE icon
+                // previews of `poi_bug64693` and `poi_bug62513`) are that
+                // shape. Present, it must hold exactly one value per
+                // character: a short array is a malformed record, not
+                // "advance the rest naturally", and fails the read here.
+                let mut dx = Vec::new();
+                if pc.pos < params.len() {
+                    dx.reserve(str_len);
+                    for _ in 0..str_len {
+                        dx.push(pc.i16_le()?);
+                    }
                 }
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
                 paint_ext_text(pm, canvas_w, canvas_h, &dc, x, y, rect, &text, &dx)?;
@@ -5258,25 +5415,46 @@ mod tests {
                     ),
                 ],
             ),
+            // "No Dx advance array" and "a non-ASCII byte" used to be the
+            // second and third entries here. Neither is refused any more:
+            // a Dx-less record walks the face's own advances, and a byte
+            // `0xA0..=0xFF` under a Western charset is read as Latin-1 --
+            // pinned by `text_without_a_dx_array_advances_by_the_faces_own_
+            // widths` and `bytes_above_ascii_read_as_windows_1252_under_
+            // ansi_and_default_charsets`. What stays refused is in the
+            // entries below and in `the_latin1_reading_is_only_the_range_
+            // every_western_code_page_agrees_on`.
             (
-                "no Dx advance array",
+                "a Dx array shorter than the string",
+                vec![
+                    record(0x02FB, &pack_font("Arial")),
+                    record(0x012D, &(0u16).to_le_bytes()),
+                    record(0x0A32, &{
+                        let mut r = pack_exttextout(10, 10, "hi", ETO_CLIPPED, base_rect, Some(8));
+                        r.truncate(r.len() - 2);
+                        r
+                    }),
+                ],
+            ),
+            (
+                "a byte in 0x80..=0x9F, where Windows-1252 and Latin-1 disagree",
                 vec![
                     record(0x02FB, &pack_font("Arial")),
                     record(0x012D, &(0u16).to_le_bytes()),
                     record(
                         0x0A32,
-                        &pack_exttextout(10, 10, "hi", ETO_CLIPPED, base_rect, None),
+                        &pack_exttextout_bytes(10, 10, b"h\x85", ETO_CLIPPED, base_rect, Some(8)),
                     ),
                 ],
             ),
             (
-                "a non-ASCII byte, whose code page this module cannot resolve",
+                "a high byte under a double-byte charset (GB2312), whose table this module lacks",
                 vec![
-                    record(0x02FB, &pack_font("Arial")),
+                    record(0x02FB, &pack_font_charset("Arial", -19, 134)),
                     record(0x012D, &(0u16).to_le_bytes()),
                     record(
                         0x0A32,
-                        &pack_exttextout(10, 10, "h\u{00e9}", ETO_CLIPPED, base_rect, Some(8)),
+                        &pack_exttextout_bytes(10, 10, b"h\xD0", ETO_CLIPPED, base_rect, Some(8)),
                     ),
                 ],
             ),
@@ -5333,7 +5511,7 @@ mod tests {
                 ],
             ),
             (
-                "a non-default text alignment (TA_CENTER)",
+                "TA_CENTER with an explicit Dx array (only the face's own advances are evidenced)",
                 vec![
                     record(0x012E, &(6u16).to_le_bytes()),
                     record(0x02FB, &pack_font("Arial")),
@@ -5789,6 +5967,305 @@ mod tests {
         assert_eq!(px(&img, x, img.height * 55 / 100)[3], 255, "ink just below Y");
         assert_eq!(px(&img, x, img.height * 68 / 100)[3], 255, "ink down to the descent");
         assert_eq!(px(&img, x, img.height * 72 / 100)[3], 0, "nothing below the cell");
+    }
+
+    /// One `META_EXTTEXTOUT` on a 100x100 window in an Ahem `LOGFONT` of
+    /// em 20 and the given `CharSet` -- so one advance is 20 logical units
+    /// and a `TA_TOP` cell at `Y` inks `Y .. Y + 20` (Ahem's ascent is
+    /// 0.8 em, its descent 0.2). The string is raw **bytes**, which is what
+    /// the record really carries.
+    #[allow(clippy::too_many_arguments)]
+    fn text_record_wmf(
+        align: u16,
+        charset: u8,
+        bytes: &[u8],
+        x: i16,
+        y: i16,
+        opts: u16,
+        rect: Option<[i16; 4]>,
+        dx: Option<i16>,
+    ) -> Vec<u8> {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x012E, &align.to_le_bytes()),
+            record(0x02FB, &pack_font_charset("Arial", -20, charset)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0209, &0x0000_0000u32.to_le_bytes()),
+            record(0x0A32, &pack_exttextout_bytes(y, x, bytes, opts, rect, dx)),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    /// Whether logical `(lx, ly)` of a 100x100 window carries glyph ink.
+    fn inked(img: &ImagePaint, lx: u32, ly: u32) -> bool {
+        px_logical(img, lx, ly)[3] == 255
+    }
+
+    #[test]
+    fn text_without_a_dx_array_advances_by_the_faces_own_widths() {
+        // `poi_bug64693` and `poi_bug62513` (13 records) carry NO `Dx`
+        // array -- MS-WMF makes it optional -- so there is no file-stated
+        // advance to walk. GDI then advances by the font's own character
+        // widths, and this module now does the same, per glyph, with no
+        // kerning (GDI applies none here). Ahem's glyphs are all one em
+        // wide, so "AA" at em 20 starting at X=20 inks 20..60.
+        let img = decode_wmf(
+            &text_record_wmf(TA_DEFAULT, 0, b"AA", 20, 10, 0, None, None),
+            &AhemFaces,
+        )
+        .expect("a Dx-less record paints with the face's own advances");
+        assert!(inked(&img, 25, 20), "first glyph (20..40)");
+        assert!(
+            inked(&img, 45, 20),
+            "second glyph (40..60) -- the advance is one em"
+        );
+        assert!(!inked(&img, 65, 20), "nothing past the second glyph");
+        assert!(!inked(&img, 15, 20), "nothing before the pen start");
+    }
+
+    #[test]
+    fn a_dx_array_that_is_present_still_wins_over_the_faces_widths() {
+        // The same "AA", but the file states a 30-unit advance. The
+        // second glyph must land at 50..70, not at the face's own 40..60:
+        // x=45 is inside the gap between 40 (end of the first glyph) and
+        // 50.
+        let img = decode_wmf(
+            &text_record_wmf(TA_DEFAULT, 0, b"AA", 20, 10, 0, None, Some(30)),
+            &AhemFaces,
+        )
+        .expect("an explicit Dx decodes as it always did");
+        assert!(inked(&img, 25, 20), "first glyph (20..40)");
+        assert!(
+            !inked(&img, 45, 20),
+            "the file's 30-unit advance leaves a gap here"
+        );
+        assert!(inked(&img, 55, 20), "second glyph (50..70)");
+    }
+
+    #[test]
+    fn a_partial_dx_array_declines() {
+        // MS-WMF: when present the array holds one value per character.
+        // Two of three is a malformed record, not "advance the rest
+        // naturally".
+        let mut rec = pack_exttextout_bytes(10, 20, b"AAA", 0, None, Some(20));
+        rec.truncate(rec.len() - 2);
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+            record(0x02FB, &pack_font("Arial")),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0A32, &rec),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 1), &AhemFaces), None);
+    }
+
+    #[test]
+    fn a_centered_run_is_centered_on_the_records_x() {
+        // `TA_CENTER` (6) puts the record's X at the middle of the text
+        // cell, so a run's pen starts half its extent to the left of X.
+        // Four one-em glyphs at em 20 are 80 wide: centred on X=50 they
+        // ink 10..90, where the left-aligned reading would ink 50..130.
+        let img = decode_wmf(
+            &text_record_wmf(6, 0, b"AAAA", 50, 10, 0, None, None),
+            &AhemFaces,
+        )
+        .expect("TA_CENTER text with the face's own advances decodes");
+        assert!(!inked(&img, 8, 20), "nothing left of the centred extent");
+        assert!(inked(&img, 12, 20), "ink starts at X - extent / 2");
+        assert!(inked(&img, 88, 20), "ink runs to X + extent / 2");
+        assert!(!inked(&img, 92, 20), "nothing right of the centred extent");
+    }
+
+    #[test]
+    fn a_centered_run_takes_the_baseline_alignment_independently() {
+        // The vertical and horizontal reference points are independent
+        // bits of the one alignment word: TA_CENTER | TA_BASELINE centres
+        // on X and puts the baseline ON Y. Ahem inks 0.8 em above the
+        // baseline: at Y=50, em 20 that is 34..54.
+        let img = decode_wmf(
+            &text_record_wmf(6 | TA_BASELINE, 0, b"AA", 50, 50, 0, None, None),
+            &AhemFaces,
+        )
+        .expect("TA_CENTER | TA_BASELINE decodes");
+        assert!(inked(&img, 35, 40), "centred two-glyph extent is 30..70");
+        assert!(inked(&img, 65, 40));
+        assert!(!inked(&img, 25, 40), "left of the extent");
+        assert!(inked(&img, 50, 36), "ink reaches 0.8 em above the baseline");
+        assert!(!inked(&img, 50, 58), "and stops just below it");
+    }
+
+    #[test]
+    fn horizontal_alignment_forms_without_corpus_evidence_still_decline() {
+        // TA_CENTER is evidenced only with the face's own advances (all 13
+        // corpus records). The extent GDI centres on when the file states
+        // its OWN advances has no record to be measured against, and
+        // TA_RIGHT occurs nowhere; both stay refused, as does TA_UPDATECP
+        // (the record's X is then not where the text goes).
+        for (name, align, dx) in [
+            ("TA_CENTER with an explicit Dx array", 6u16, Some(20i16)),
+            ("TA_RIGHT", 2, None),
+            ("TA_RIGHT with an explicit Dx array", 2, Some(20)),
+            ("TA_UPDATECP", 1, None),
+            ("TA_CENTER | TA_UPDATECP", 7, None),
+        ] {
+            assert_eq!(
+                decode_wmf(
+                    &text_record_wmf(align, 0, b"AA", 50, 10, 0, None, dx),
+                    &AhemFaces
+                ),
+                None,
+                "{name} must decline"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_above_ascii_read_as_windows_1252_under_ansi_and_default_charsets() {
+        // `poi_bug64693`'s label is twelve GBK bytes ("新建文本文档")
+        // in a LOGFONT whose CharSet is DEFAULT_CHARSET (1). PowerPoint,
+        // on the Western host that produced the ground truth, painted
+        // them as Windows-1252 text -- the mojibake `ÐÂ½¨ÎÄ±¾ÎÄµµ` -- not
+        // as Chinese. From 0xA0 up Windows-1252 IS Latin-1, so a byte is
+        // the Unicode scalar of the same value. Ahem maps all of
+        // 0xA0..=0xFF, and "three glyphs, one em each" proves the three
+        // bytes were taken as three characters.
+        for charset in [0u8, 1] {
+            let img = decode_wmf(
+                &text_record_wmf(
+                    TA_DEFAULT,
+                    charset,
+                    &[0xD0, 0xC2, 0xB5],
+                    20,
+                    10,
+                    0,
+                    None,
+                    None,
+                ),
+                &AhemFaces,
+            )
+            .unwrap_or_else(|| panic!("charset {charset} high bytes must decode"));
+            assert!(inked(&img, 25, 20), "charset {charset}: first byte");
+            assert!(inked(&img, 45, 20), "charset {charset}: second byte");
+            assert!(
+                inked(&img, 65, 20),
+                "charset {charset}: third byte (60..80)"
+            );
+            assert!(
+                !inked(&img, 85, 20),
+                "charset {charset}: exactly three characters"
+            );
+        }
+    }
+
+    #[test]
+    fn the_latin1_reading_is_only_the_range_every_western_code_page_agrees_on() {
+        // Everything outside "0x20..0x7F, plus 0xA0..=0xFF under a Western
+        // charset" still declines, because each needs a table this module
+        // does not carry or a font the caller cannot resolve:
+        //  * 0x80..=0x9F are Windows-1252 punctuation (but C1 controls in
+        //    Latin-1), where the two readings differ;
+        //  * a double-byte or Cyrillic/Greek/... charset gives the same
+        //    bytes a different meaning entirely;
+        //  * SYMBOL_CHARSET bytes index the face's own glyph table.
+        for (name, charset, byte) in [
+            ("0x80 under ANSI", 0u8, 0x80u8),
+            ("0x85 (cp1252 ellipsis) under ANSI", 0, 0x85),
+            ("0x9F under DEFAULT", 1, 0x9F),
+            ("0x7F (DEL) under ANSI", 0, 0x7F),
+            ("0x1F (a control) under ANSI", 0, 0x1F),
+            ("a high byte under GB2312_CHARSET", 134, 0xD0),
+            ("a high byte under SHIFTJIS_CHARSET", 128, 0xD0),
+            ("a high byte under RUSSIAN_CHARSET", 204, 0xD0),
+            ("a high byte under SYMBOL_CHARSET", 2, 0xD0),
+        ] {
+            assert_eq!(
+                decode_wmf(
+                    &text_record_wmf(TA_DEFAULT, charset, &[byte], 20, 10, 0, None, Some(20)),
+                    &AhemFaces
+                ),
+                None,
+                "{name} must decline the whole file"
+            );
+        }
+        // The boundary itself decodes: 0xA0 is the first Latin-1 scalar.
+        assert!(decode_wmf(
+            &text_record_wmf(TA_DEFAULT, 0, &[0xA0], 20, 10, 0, None, Some(20)),
+            &AhemFaces
+        )
+        .is_some());
+        assert!(decode_wmf(
+            &text_record_wmf(TA_DEFAULT, 0, &[0xFF], 20, 10, 0, None, Some(20)),
+            &AhemFaces
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn a_clip_rectangle_that_is_not_the_text_cell_does_not_place_the_baseline() {
+        // The baseline rule splits the record's Rectangle by the face's
+        // ascent:descent ratio ONLY because, in every control preview,
+        // that Rectangle IS the text cell (its top equals the record's Y).
+        // `poi_bug64693`'s Rectangle is the whole 120x104 window with Y=44
+        // -- a pure clip -- and splitting it put the label 36 units too
+        // low. When Top != Y the Rectangle is a clip only, and TA_TOP
+        // takes GDI's own definition: Y is the top of the cell, the
+        // baseline one ascent below it.
+        //
+        // Ahem, em 20, Y=40: baseline 56, ink 40..60. The cell-split
+        // reading of a 0..100 rectangle would put the baseline at 80.
+        let img = decode_wmf(
+            &text_record_wmf(
+                TA_DEFAULT,
+                0,
+                b"A",
+                20,
+                40,
+                ETO_CLIPPED,
+                Some([0, 0, 100, 100]),
+                Some(20),
+            ),
+            &AhemFaces,
+        )
+        .expect("a clip rectangle that is not the cell decodes");
+        assert!(!inked(&img, 30, 35), "nothing above the cell top");
+        assert!(inked(&img, 30, 45), "ink just below Y");
+        assert!(inked(&img, 30, 58), "ink down to the descent");
+        assert!(!inked(&img, 30, 63), "nothing below the cell");
+    }
+
+    #[test]
+    fn a_rectangle_whose_top_is_the_records_y_is_still_the_text_cell() {
+        // The unchanged half of the rule, which every control preview
+        // depends on: Top == Y means the Rectangle IS the cell, and the
+        // baseline is its top plus its height times ascent/(ascent +
+        // descent). A 30-unit cell at Y=40 puts Ahem's 0.8 split at 64, so
+        // ink spans 48..68 -- where the Y + ascent reading (baseline 56,
+        // ink 40..60) would have y=44 inked and y=64 empty.
+        let img = decode_wmf(
+            &text_record_wmf(
+                TA_DEFAULT,
+                0,
+                b"A",
+                20,
+                40,
+                ETO_CLIPPED,
+                Some([20, 40, 80, 70]),
+                Some(20),
+            ),
+            &AhemFaces,
+        )
+        .expect("a cell rectangle decodes");
+        assert!(!inked(&img, 30, 44), "above the split cell's ink");
+        assert!(inked(&img, 30, 50), "ink from 48");
+        assert!(
+            inked(&img, 30, 66),
+            "ink to 68 -- past where Y + ascent would stop"
+        );
     }
 
     #[test]
