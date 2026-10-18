@@ -3941,6 +3941,36 @@ fn table_run_text(run: &crate::table::RawTableRun) -> std::borrow::Cow<'_, str> 
 /// exact for this fixture (Arial/Liberation Sans measure `0.99999` over
 /// this corpus) and a disclosed gap for a theme naming a family that is
 /// merely nearest.
+/// One table cell run's own substituted-face width correction
+/// (Pct1000), keyed on the SAME resolved family name [`table_run_face`]
+/// selects the face from -- the run's own `a:latin`, else the theme's
+/// minor latin -- and on the weight actually painted.
+///
+/// **Table text took no width correction at all.** Ordinary shape text
+/// has carried one since the ratios were first measured; a cell run is
+/// the same substitution with the same error, and the correction has to
+/// reach the MEASUREMENT as well as the painter or the cell wraps where
+/// the uncorrected width says rather than where the text is set.
+///
+/// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx`
+/// slide15 is the fixture: its table body cells author
+/// `<a:latin typeface="Cambria"/>`, which this engine substitutes with
+/// Caladea at a measured `1.03954`. Without that correction the text sat
+/// 4% narrow, so every body cell fitted one more word per line than
+/// PowerPoint's own export and wrapped in a different place.
+fn table_run_width_scale_pct1000(
+    run: &crate::table::RawTableRun,
+    theme_minor_latin: Option<&str>,
+    bold: bool,
+) -> i32 {
+    run.typeface
+        .as_deref()
+        .or(theme_minor_latin)
+        .map_or(100_000, |tf| {
+            crate::fonts::typeface_width_scale_pct1000(tf, bold)
+        })
+}
+
 fn table_run_face(
     run: &crate::table::RawTableRun,
     theme_minor_latin: Option<&str>,
@@ -4116,7 +4146,12 @@ fn layout_table_cell(
             // `crate::table::RawTableRun::typeface`.
             let face = table_run_face(run, theme_minor_latin, a.bold, a.italic);
             let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
-            faces.push((face, upem, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT)));
+            faces.push((
+                face,
+                upem,
+                run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT),
+                table_run_width_scale_pct1000(run, theme_minor_latin, a.bold),
+            ));
         }
 
         let measure = |range: std::ops::Range<usize>| -> i64 {
@@ -4125,14 +4160,25 @@ fn layout_table_cell(
                 let start = range.start.max(b.start);
                 let end = range.end.min(b.end);
                 if start < end {
-                    let (face, upem, sz) = faces[k];
+                    let (face, upem, sz, width_scale_pct1000) = faces[k];
                     // `.0` is the advance total; this helper's own
                     // callers do not track (a chart/table measure has no
                     // run to read `@spc` off), so the glyph count it now
                     // returns alongside is deliberately unused here.
-                    total = total.saturating_add(
-                        measure_substring_emu(&para_text[start..end], sz, face, upem).0,
-                    );
+                    let plain = measure_substring_emu(&para_text[start..end], sz, face, upem).0;
+                    // ...and then the substituted face's own width
+                    // correction, the same one the painter applies, so
+                    // the two cannot disagree about where this line ends
+                    // (see `table_run_width_scale_pct1000`).
+                    let scaled = if width_scale_pct1000 == 100_000 {
+                        plain
+                    } else {
+                        round_emu(
+                            i128::from(plain) * i128::from(width_scale_pct1000),
+                            100_000,
+                        )
+                    };
+                    total = total.saturating_add(scaled);
                 }
             }
             total
@@ -4641,7 +4687,15 @@ fn table_cell_paint_additions(
                         glyph_runs.push((
                             text_id,
                             GlyphRunPaint {
-                                width_scale_pct1000: 100_000,
+                                // The same correction the measurement
+                                // above applied, so the painted line is
+                                // the width the wrap was decided on
+                                // (`table_run_width_scale_pct1000`).
+                                width_scale_pct1000: table_run_width_scale_pct1000(
+                                    run,
+                                    theme_minor_latin,
+                                    appearance.bold,
+                                ),
                                 line_index,
                                 sz_centipt,
                                 color: appearance.color,
@@ -20883,6 +20937,58 @@ mod build_glyph_runs_wrapping_tests {
         assert!(
             is(table_run_face(&r, None, false, false), crate::fonts::CARLITO_REGULAR),
             "an unmapped family keeps the generic default"
+        );
+    }
+
+    /// **A table cell run takes its family's measured width ratio**, in
+    /// the measurement and in the painter alike. Table text took none at
+    /// all: a `GlyphRunPaint` built here was emitted with
+    /// `width_scale_pct1000: 100_000` whatever face it landed on, so a
+    /// substituted family set its lines at the substitute's own width.
+    ///
+    /// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_
+    /// .pptx` slide15 is the fixture: its body cells author
+    /// `<a:latin typeface="Cambria"/>`, substituted with Caladea at a
+    /// measured `1.03954`, so the text sat 4% narrow and every body cell
+    /// fitted one more word per line than PowerPoint's own export.
+    #[test]
+    fn table_run_width_scale_follows_the_resolved_family() {
+        let mut cell = table_cell("x", Some(1200), Default::default(), None);
+        let run = |tf: Option<&str>, cell: &mut crate::table::RawTableCell| {
+            cell.paragraphs[0].runs[0].typeface = tf.map(str::to_string);
+            cell.paragraphs[0].runs[0].clone()
+        };
+        let cambria = run(Some("Cambria"), &mut cell);
+        assert_eq!(
+            table_run_width_scale_pct1000(&cambria, None, false),
+            crate::fonts::typeface_width_scale_pct1000("Cambria", false),
+            "the run's own family decides the ratio"
+        );
+        assert_ne!(
+            table_run_width_scale_pct1000(&cambria, None, false),
+            100_000,
+            "and Cambria really does need one, or this test proves nothing"
+        );
+        assert_eq!(
+            table_run_width_scale_pct1000(&cambria, None, true),
+            crate::fonts::typeface_width_scale_pct1000("Cambria", true),
+            "weight-keyed, exactly as the table it reads is"
+        );
+        // A run naming no face takes the THEME's ratio, the same tier
+        // `table_run_face` takes its family from.
+        let bare = run(None, &mut cell);
+        assert_eq!(
+            table_run_width_scale_pct1000(&bare, Some("Verdana"), false),
+            crate::fonts::typeface_width_scale_pct1000("Verdana", false),
+            "no authored face -> the theme's minor latin"
+        );
+        // Nothing anywhere, and a metric-identical pairing, both leave
+        // the advances exactly as shaped.
+        assert_eq!(table_run_width_scale_pct1000(&bare, None, false), 100_000);
+        assert_eq!(
+            table_run_width_scale_pct1000(&run(Some("Arial"), &mut cell), None, false),
+            100_000,
+            "Arial/Liberation Sans is metric-identical and takes no correction"
         );
     }
 
