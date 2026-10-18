@@ -1007,69 +1007,67 @@ fn layout_children(
 
 /// One org-chart node's children, placed.
 ///
-/// `hierRoot` stacks its own box above each of its children's containers,
-/// the box centred over them; `hierChild` either spreads its sub-trees
-/// left to right or hangs them in an indented column
-/// ([`org_hangs`]). Every child is given exactly its own measured size,
-/// which is what makes [`org_scale`] exact one level down.
+/// `hierRoot` puts its own box on row 0 and each children container
+/// below it; `hierChild` hands each sub-tree the offset and row
+/// [`org_shape`] packed it at. Rows are a uniform pitch — one box plus
+/// one gap — which is what the export shows (124px rows with 85px
+/// boxes, every row) and what this slice claims.
 ///
-/// A `conn` child gets a zero box: this slice places the boxes, not the
-/// lines between them.
+/// A `conn` child gets a zero box: this places the boxes, not the lines
+/// between them.
 fn org_boxes(nodes: &[PresNode], parent: usize, parent_box: Box4) -> Vec<Box4> {
-    let (px, py, _, _) = parent_box;
-    let measured = org_measure(nodes, parent);
+    let (px, py, bw, bh) = parent_box;
+    let shape = org_shape(nodes, parent);
+    let rows = shape.rows.len().max(1) as i64;
+    let measured = (
+        shape.width().max(ORG_BOX_W),
+        rows * ORG_BOX_H + (rows - 1) * ORG_GAP,
+    );
     let (num, den) = org_scale(parent_box, measured);
     let s = |u: i64| u * num / den.max(1);
+    // Centred in the box it was given, which is a no-op everywhere but
+    // the root: every deeper container is handed exactly its own
+    // measured size, while the root is handed the whole frame. Without
+    // it the chart hangs off the frame's left edge — measured, 96px.
+    let ox = px + (bw - s(measured.0)).max(0) / 2 - s(shape.left());
+    let oy = py + (bh - s(measured.1)).max(0) / 2;
+    let row_y = |r: i64| oy + r * s(ORG_BOX_H + ORG_GAP);
     let kids = &nodes[parent].children;
     let mut out = vec![(0, 0, 0, 0); kids.len()];
     if nodes[parent].pres_name.starts_with("hierRoot") {
-        // The node's own box, centred over everything below it.
-        let bw = s(ORG_BOX_W);
-        let bh = s(ORG_BOX_H);
-        let total_w = s(measured.0);
-        let mut y = py + bh;
+        let mut row = 1i64;
         for (i, &k) in kids.iter().enumerate() {
             if nodes[k].pres_name.starts_with("rootComposite") {
-                out[i] = (px + (total_w - bw) / 2, py, bw, bh);
+                out[i] = (ox + s(shape.own_left), row_y(0), s(ORG_BOX_W), s(ORG_BOX_H));
             } else if nodes[k].pres_name.starts_with("hierChild") {
-                let m = org_measure(nodes, k);
-                if m.0 <= 0 {
+                let cs = org_shape(nodes, k);
+                if cs.rows.is_empty() {
                     continue; // an empty container takes no row
                 }
-                let cw = s(m.0);
-                let ch = s(m.1);
-                y += s(ORG_GAP);
-                out[i] = (px + (total_w - cw) / 2, y, cw, ch);
-                y += ch;
+                let n = cs.rows.len() as i64;
+                out[i] = (
+                    ox + s(cs.left()),
+                    row_y(row),
+                    s(cs.width().max(ORG_BOX_W)),
+                    n * s(ORG_BOX_H) + (n - 1) * s(ORG_GAP),
+                );
+                row += n;
             }
         }
         return out;
     }
-    // a `hierChild`. **Centred in the box it was given**, which is a
-    // no-op everywhere but the root: every deeper container is handed
-    // exactly its own measured size, while the root is handed the whole
-    // frame and the tree inside it is narrower than that. Without this
-    // the whole chart hangs off the frame's left edge -- measured, it
-    // put every box 96px left of PowerPoint's.
-    let hang = org_hangs(nodes, kids);
-    let (_, _, bw, bh) = parent_box;
-    let px = px + (bw - s(measured.0)).max(0) / 2;
-    let py = py + (bh - s(measured.1)).max(0) / 2;
-    let mut cx = px;
-    let mut cy = py;
     for (i, &k) in kids.iter().enumerate() {
-        if !nodes[k].pres_name.starts_with("hierRoot") {
-            continue; // `conn`: zero box, nothing painted
-        }
-        let m = org_measure(nodes, k);
-        let (w, h) = (s(m.0), s(m.1));
-        if hang {
-            out[i] = (px + s(ORG_HANG_INDENT), cy, w, h);
-            cy += h + s(ORG_GAP);
-        } else {
-            out[i] = (cx, py, w, h);
-            cx += w + s(ORG_GAP);
-        }
+        let (Some(x), Some(r)) = (shape.child_x[i], shape.child_row[i]) else {
+            continue; // a `conn`: zero box, nothing painted
+        };
+        let cs = org_shape(nodes, k);
+        let n = cs.rows.len() as i64;
+        out[i] = (
+            ox + s(x - cs.own_left + cs.left()),
+            row_y(r as i64),
+            s(cs.width().max(ORG_BOX_W)),
+            n * s(ORG_BOX_H) + (n - 1) * s(ORG_GAP),
+        );
     }
     out
 }
@@ -2065,44 +2063,144 @@ fn org_child_containers(nodes: &[PresNode], root: usize) -> Vec<usize> {
         .collect()
 }
 
-/// A sub-tree's own extent, in [`ORG_BOX_W`] units.
+/// A sub-tree's own occupied interval on every row it reaches, plus the
+/// node's own box position — all in [`ORG_BOX_W`] units, relative to the
+/// sub-tree's own origin.
+///
+/// **A bounding box is not enough, and the export says so.** PowerPoint
+/// packs sibling sub-trees against each other's ROW PROFILE, not their
+/// extents: in `lo_sd_smartart-org-chart2`, `B1`'s sub-tree reaches
+/// x=577 on its lowest rows while `B2`'s begins at 573, so the two
+/// overlap by 4px and the chart is 638px wide. Packing them disjointly
+/// makes it 678 and puts the worst box 31px out. Row by row, `B2`'s
+/// left edge is pinned by `B1`'s row-4 right edge plus one gap, and that
+/// single constraint predicts PowerPoint's own 573 to the pixel.
+#[derive(Debug, Clone, Default)]
+struct OrgShape {
+    /// `(left, right)` on each row this sub-tree reaches, first row first.
+    rows: Vec<(i64, i64)>,
+    /// This node's own box left edge.
+    own_left: i64,
+    /// Each `hierRoot` child's own x offset, in `children` order (other
+    /// children — the `conn` nodes — carry `None`).
+    child_x: Vec<Option<i64>>,
+    /// Each `hierRoot` child's own first row, same ordering.
+    child_row: Vec<Option<usize>>,
+}
+
+impl OrgShape {
+    fn width(&self) -> i64 {
+        let lo = self.rows.iter().map(|r| r.0).min().unwrap_or(0);
+        let hi = self.rows.iter().map(|r| r.1).max().unwrap_or(0);
+        hi - lo
+    }
+
+    fn left(&self) -> i64 {
+        self.rows.iter().map(|r| r.0).min().unwrap_or(0)
+    }
+
+    fn merge_at(&mut self, row: usize, seg: (i64, i64)) {
+        while self.rows.len() <= row {
+            self.rows.push((i64::MAX, i64::MIN));
+        }
+        self.rows[row] = (self.rows[row].0.min(seg.0), self.rows[row].1.max(seg.1));
+    }
+}
+
+/// [`OrgShape`] for one sub-tree root (`hierRoot`) or one children
+/// container (`hierChild`).
 ///
 /// This is why the org chart needs its own pass rather than
-/// [`layout_composite`]/[`layout_linear`]: a node's width is its own
-/// sub-tree's width, which no constraint against the parent box can
-/// state. Measure bottom-up here, then place top-down in
-/// [`layout_children`].
-fn org_measure(nodes: &[PresNode], node: usize) -> (i64, i64) {
+/// [`layout_composite`]/[`layout_linear`]: a node's position depends on
+/// its own sub-tree's shape, which no constraint against the parent box
+/// can state. Measure bottom-up here, then place top-down in
+/// [`org_boxes`].
+fn org_shape(nodes: &[PresNode], node: usize) -> OrgShape {
+    let mut out = OrgShape::default();
     if nodes[node].pres_name.starts_with("hierRoot") {
+        out.merge_at(0, (0, ORG_BOX_W));
         let containers = org_child_containers(nodes, node);
-        if containers.is_empty() {
-            return (ORG_BOX_W, ORG_BOX_H);
-        }
-        let mut w = ORG_BOX_W;
-        let mut h = ORG_BOX_H;
+        let mut row = 1usize;
+        let mut first_last: Option<(i64, i64)> = None;
         for c in containers {
-            let (cw, ch) = org_measure(nodes, c);
-            w = w.max(cw);
-            h += ORG_GAP + ch;
+            let shape = org_shape(nodes, c);
+            for (i, &(l, r)) in shape.rows.iter().enumerate() {
+                if l <= r {
+                    out.merge_at(row + i, (l, r));
+                }
+            }
+            // The first and last CHILD BOXES this container holds, which
+            // is what the node above centres on.
+            //
+            // **Only a spreading container centres its parent.** A
+            // hanging one does not: measured, `B2` sits at 573 with its
+            // hanging `C3`/`C4` at 617, so the parent stays at the
+            // column's left and the children are indented past it.
+            // Centring over them instead moves the parent right by the
+            // indent and drags the rest of the chart with it -- that was
+            // worth +0.432 on this fixture before it was caught.
+            let boxes: Vec<i64> = if org_hangs(nodes, &nodes[c].children) {
+                Vec::new()
+            } else {
+                shape.child_x.iter().flatten().copied().collect()
+            };
+            if let (Some(&f), Some(&l)) = (boxes.first(), boxes.last()) {
+                let e = first_last.get_or_insert((f, l));
+                e.0 = e.0.min(f);
+                e.1 = e.1.max(l);
+            }
+            row += shape.rows.len();
         }
-        return (w, h);
+        // **Centred over its first and last child BOX, not over the
+        // sub-tree's extent.** Measured: `B1` sits at 255 in the export,
+        // which is the midpoint of `C1`'s and `C2`'s own boxes (236 and
+        // 447) and not of the contour those two span -- `C2`'s hanging
+        // `D1`/`D2` reach 577, and centring on that puts `B1` 23px right
+        // of where PowerPoint draws it. `A` over `{B1, B2}` is the same
+        // story at 31px.
+        out.own_left = first_last.map_or(0, |(f, l)| (f + l) / 2);
+        out.merge_at(0, (out.own_left, out.own_left + ORG_BOX_W));
+        out.rows[0] = (out.own_left, out.own_left + ORG_BOX_W);
+        return out;
     }
-    // a `hierChild`
-    let subs = org_subtrees(nodes, &nodes[node].children);
-    if subs.is_empty() {
-        return (0, 0);
+    // a `hierChild`: pack its sub-trees, side by side or hanging
+    let kids = &nodes[node].children;
+    out.child_x = vec![None; kids.len()];
+    out.child_row = vec![None; kids.len()];
+    let hang = org_hangs(nodes, kids);
+    let mut row = 0usize;
+    for (i, &k) in kids.iter().enumerate() {
+        if !nodes[k].pres_name.starts_with("hierRoot") {
+            continue; // a `conn`: no space of its own
+        }
+        let shape = org_shape(nodes, k);
+        let (dx, at) = if hang {
+            (ORG_HANG_INDENT, row)
+        } else {
+            // Slide this sub-tree left until one of its rows would touch
+            // what is already placed, keeping one gap.
+            let mut dx = 0i64;
+            for (j, &(l, _)) in shape.rows.iter().enumerate() {
+                if let Some(&(_, prev_r)) = out.rows.get(j) {
+                    if prev_r > i64::MIN {
+                        dx = dx.max(prev_r + ORG_GAP - l);
+                    }
+                }
+            }
+            (dx, 0)
+        };
+        for (j, &(l, r)) in shape.rows.iter().enumerate() {
+            if l <= r {
+                out.merge_at(at + j, (l + dx, r + dx));
+            }
+        }
+        out.child_x[i] = Some(shape.own_left + dx);
+        out.child_row[i] = Some(at);
+        if hang {
+            row += shape.rows.len();
+        }
     }
-    let sizes: Vec<(i64, i64)> = subs.iter().map(|&s| org_measure(nodes, s)).collect();
-    if org_hangs(nodes, &nodes[node].children) {
-        let w = ORG_HANG_INDENT + sizes.iter().map(|s| s.0).max().unwrap_or(0);
-        let h = sizes.iter().map(|s| s.1).sum::<i64>()
-            + ORG_GAP * (sizes.len() as i64 - 1);
-        (w.max(ORG_BOX_W), h)
-    } else {
-        let w = sizes.iter().map(|s| s.0).sum::<i64>() + ORG_GAP * (sizes.len() as i64 - 1);
-        let h = sizes.iter().map(|s| s.1).max().unwrap_or(0);
-        (w.max(ORG_BOX_W), h)
-    }
+    out
 }
 
 /// Scale `units` by `box`'s own ratio to this node's measured size.
