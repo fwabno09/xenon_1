@@ -1537,6 +1537,31 @@ pub fn typeface_is_heavy(typeface: &str) -> bool {
 ///
 /// A structurally *different*-looking bug does **not** belong in this
 /// table: `fix/bullet-buFont-tofu`'s own diagnosis of `Test_Examples/pptx/
+/// **`Wingdings` on DejaVu Sans was measured and is not the answer**,
+/// though it is the obvious next thought and the reasoning for it is
+/// sound as far as it goes. DejaVu Sans is the one bundled family with
+/// real Dingbats coverage -- rendered at 64px it draws `U+2756` in 913
+/// px of ink, `U+25C6` in 1201 and `U+2727` in 313, every one distinct
+/// from its own 592-px `.notdef`, where Liberation Sans, Carlito,
+/// Tinos, Cousine and Caladea each draw their identical tofu box for
+/// all three. So a Wingdings bullet substituted to a real dingbat needs
+/// that family. Routing the name there (plus a `'v' -> U+2756` row for
+/// `lo_sd_rightToLeftParagraph`, whose `a:buChar char="v"` PowerPoint
+/// paints as that very mark) measured **`+0.3286`** over all 3 383
+/// ground-truth points: `poi_at.ecodesign..._elektronik` slide27
+/// `+0.332`, `oxpt_PB001-Input2` `+0.059`, `poi_pptx2svg` `+0.013`,
+/// against nine `poi_4554*` slides worth `-0.002` each. The family arm
+/// is what costs -- it moves Wingdings TEXT runs as well as bullets,
+/// and those slides' marks are nearer in Carlito. A narrower change
+/// that routes only a substituted BULLET to DejaVu Sans is the version
+/// worth trying next; this one is recorded so the broad form is not
+/// re-derived as an improvement.
+///
+/// That A/B also showed the `'v'` row never firing on its own fixture
+/// (byte-identical there), so something upstream of this function
+/// decides that bullet's glyph -- a separate thread to pull before any
+/// of the above is worth a second attempt.
+///
 /// poi_pptx2svg.pptx` slide1 (`a:buFont typeface="Wingdings"`/`a:buChar
 /// char="U+272D"` OUTLINED BLACK STAR) looks superficially similar (same
 /// `a:buFont` typeface, same dingbat-ish territory) but is mechanically
