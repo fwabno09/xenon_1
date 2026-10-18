@@ -4,6 +4,94 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A `path="circle"` gradient whose focus is off the tile's centre is a focal
+  gradient -- `GeomLec1` slides 2 and 3 fall from 15.1 blur to 1.3 and 2.2**
+  (branch `fidelity/gamma-sigma-gradient`, stacked on the sigma-blend commits;
+  not merged). `radial_gradient_shader` drew concentric rings about the middle
+  of `a:fillToRect`, out to the farthest corner. That is right when the focus
+  IS the middle of the tile and wrong when it is not, and `GeomLec1`'s layout
+  background (`p:bgRef idx="1002"` -> `<a:fillToRect l="65000" b="98000"/>`,
+  960x720, no `a:tileRect`) is the case that is not: at the slide's top-left
+  pixel the engine painted 69 where PowerPoint paints 0.
+
+  **What PowerPoint draws**, fitted to 447,000 clean pixels of the export with
+  every parameter free: focus `(959.94, 0.07)`, circle centre `(479.93,
+  360.01)`, radius `599.99`, **0.29 of a code value rms**. That is the
+  slide's TOP-RIGHT CORNER, the circle through its four corners
+  (`sqrt(480^2 + 360^2) = 600`), and, for each pixel, the fraction of the way
+  from the focus to that circle along the ray through the pixel. Everything
+  else tried is far off: the rectangle's middle `(792, 7.2)` as the focus
+  17.1 rms (the old model), the circle replaced by the ellipse through the
+  corners (679 x 509) 9.1, focus `(960, 14.4)` 1.28, radii 480 / 509 / 720
+  17.9 to 26.7. On the top edge the ray is the edge, so the parameter is
+  `(960 - x) / 960` and `pos=40000` (grey 160) sits at exactly `x = 576`.
+  tiny-skia's `RadialGradient::new` is already this shape (a two-point
+  conical, radius 0 at the focus), so the engine's change is geometry only.
+
+  **The one extrapolation, stated**: the focus is the `fillToRect` rectangle's
+  RIGHT edge and TOP edge, measured from the shape's box. For a rectangle
+  that is a point -- every other circle gradient in the corpus -- all the
+  corner conventions coincide, so `GeomLec1` is the only non-degenerate
+  rectangle with a measurement and the rule is fitted to that one sample.
+  Where there is nothing measured the old concentric arm is kept unchanged:
+  an INVERTED rectangle (`l > 1 - r`, five theme entries across a handful of
+  decks, none with a ground-truth slide) and a focus OUTSIDE the circle (the
+  stock Office 2007 background styles park it above the slide: 96 decks'
+  themes, no ground-truth slide).
+
+  **`a:tileRect` is why the older fixtures do not move.** The corner
+  gradients in the corpus (`poi_minimal` x3, `lo_sd_tdf114848` slides 1 and 4)
+  are authored as a corner POINT plus a tile grown outward until that corner
+  is the tile's own centre (`fillToRect l="100000" t="100000"` with `tileRect
+  r="-100000" b="-100000"`), so their focus is concentric. Without reading the
+  tile they cannot be told from a plain corner focus, which is the focal case.
+  `a:tileRect` now rides from the XML (`parse_tile_rect`, `TileRect`) through
+  `PathGradientFill` / `ResolvedPathGradient` / the raster `PathGradient`; the
+  circle is the one through the TILE's corners. The six per-shape circle
+  gradients and the two centred backgrounds in the corpus all put the focus
+  within half a pixel of the tile's centre and take the old arm, byte for
+  byte (the A/B below).
+
+  **Implementation**: a pure `focal_circle(bbox, gradient)` returning
+  `FocalCircle { focus, centre, radius }` or `None` (centred, outside,
+  inverted); the shader is a two-point conical gradient in device pixels. A
+  focus on the circle -- a tile corner is on it exactly -- or a hair past it
+  (0.5%) is pulled 0.25 px inside, moving no pixel's parameter by a thousandth
+  and keeping tiny-skia off its focal-on-circle special case.
+
+  **Full-corpus A/B, all 3,383 ground-truth points, `blur_abs` (sigma 2.0),
+  release builds**: 3,381 byte-identical, **2 changed -- exactly `GeomLec1`
+  slide 2 (14.887 -> 1.257) and slide 3 (15.266 -> 2.211)** -- no regression,
+  aggregate **-26.687 (1359.852 -> 1333.165)**.
+
+  **Tests**: six in `xenon-raster` (26 pixel pins read off the export at +-2;
+  the focal geometry for `GeomLec1`'s numbers; the three declining cases; all
+  four corner presets; the concentric hard-step radius with a grown tile still
+  101.8 px; translation invariance), three in `xenon-core::theme` (`tileRect`
+  absent / empty / verbatim from `tdf114848` slide 4, and both background
+  tiers), and `tests/render_path_gradient_e2e.rs` (26 pins per slide on slides
+  2 and 3, red before). One existing test pinned the OLD model: `real_world_
+  geom_lec1_layout_bg_ref_radial_slot_replaces_the_white_canvas` asserted
+  `(792, 7)` -- the old focus -- paints the first stop, 179; PowerPoint has
+  171 there and 179 at the corner, so it now asserts that.
+
+  **Found on the way, NOT fixed -- the next ticket.** `poi_themes` slide 3's
+  centred two-stop `path="circle"` background (`bgRef idx="1003"`) is
+  sigma-blended: solving each channel for the blend weight in gamma-2.2 space
+  gives the same weight on R, G and B to three decimals, and it matches the
+  erf bell of the `poi_45541` entry to 0.001 at twenty radii (t = d / 600:
+  0.119 / 0.171 / 0.230 / 0.376 / 0.542 / 0.699 / 0.831 / 0.953 against the
+  bell's 0.118 / 0.169 / 0.230 / 0.376 / 0.542 / 0.701 / 0.831 / 0.954). It
+  carries NO `a:gamma` wrapper -- so the marker rule in the entry below is not
+  the whole story -- while `GeomLec1`'s three-stop path gradient, the
+  three-stop `poi_backgrounds` ramp and `tdf114848` slide 4's three-stop
+  circle are plain sRGB. That slide's `real_world_bg_ref_path_gradient_slot_
+  paints_the_layouts_radial_background` has failed at the baseline for the
+  same reason: the corner pixel is `[144, 141, 127]` where PowerPoint has
+  `[143, 140, 127]`.
+
+  Workspace `--no-fail-fast`: the same 12 failures as `c0ff9d6`, no others.
+
 - **Legacy gamma-wrapped gradients blend through a sigma S-curve -- the
   `poi_45541` family's 193 blur drops by 96.4, the corpus by 6.6%** (branch
   `fidelity/gamma-sigma-gradient`, commit `f7fbba2`, cut from
