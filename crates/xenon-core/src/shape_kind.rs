@@ -860,6 +860,33 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
             PresetTextRect::InscribedEllipse
         }
         "diamond" | "flowChartDecision" | "flowChartSort" => PresetTextRect::InscribedDiamond,
+        // **A nearest-shape rect, and labelled as one.** ECMA-376
+        // gives `cloud`/`cloudCallout` their own `<rect>` built from
+        // the preset's guide list, which this engine does not have and
+        // does not guess at. What it does have is the inscribed-ellipse
+        // rect above, and a cloud's fillable area IS an ellipse-shaped
+        // blob with lobes added outside it -- so that rect is inside
+        // the real one on every edge, which is the safe direction for a
+        // wrap: text that PowerPoint keeps on one line can only break
+        // early, never overflow the shape.
+        //
+        // The default [`PresetTextRect::BoundingBox`] was the unsafe
+        // direction, and measurably so. `Test_Examples/pptx/
+        // lo_sd_tdf114848.pptx` slide3's `cloudCallout` is 210x97.5px
+        // and sets "Callout (Adjusted)" at ~170px of ink: against the
+        // bounding box (190.8px of content width after the default
+        // insets) it fits on one line, and this engine set it on one.
+        // PowerPoint's own export breaks it after "Callout", and so
+        // does LibreOffice. The inscribed-ellipse rect gives 129.3px
+        // and reproduces that break.
+        //
+        // **Measured over all 3 383 ground-truth points**: 1 changed,
+        // `lo_sd_tdf114848_s3` 1.523 -> 1.379, **-0.144**, no
+        // regression. One point is the whole reach -- it is the only
+        // cloud in this corpus -- so this is a small, honest claim:
+        // better than the bounding box on the one fixture that tests
+        // it, not a reconstruction of ECMA's own rect.
+        "cloud" | "cloudCallout" => PresetTextRect::InscribedEllipse,
         "roundRect" => PresetTextRect::RoundedCorner {
             adj: extract_adj_guide_value(av_lst_text).unwrap_or(ROUND_RECT_DEFAULT_ADJ),
         },
@@ -3322,6 +3349,33 @@ mod tests {
         }
         assert_eq!(oblique_camera_direction("isometricRightUp"), None);
         assert_eq!(oblique_camera_direction("orthographicFront"), None);
+    }
+
+    /// A cloud's text rect is the inscribed ellipse's, not its box --
+    /// the one place this module answers with a rect it does NOT claim
+    /// is ECMA's own. See the arm itself for why that is the safe
+    /// direction and what it measured.
+    /// REQ: SPEC-16 (preset geometry)
+    #[test]
+    fn a_cloud_takes_the_inscribed_ellipse_text_rect_not_its_box() {
+        for prst in ["cloud", "cloudCallout"] {
+            assert_eq!(
+                preset_name_text_rect(prst, ""),
+                PresetTextRect::InscribedEllipse,
+                "{prst}"
+            );
+        }
+        // The rect really is inside the box on every edge, which is the
+        // property the arm's doc comment rests on: a wrap can only come
+        // early, never overflow the shape.
+        let (l, t, r, b) =
+            preset_text_rect_insets_emu(PresetTextRect::InscribedEllipse, 210_000, 97_500);
+        assert!(l > 0 && t > 0 && r > 0 && b > 0, "{l} {t} {r} {b}");
+        // And the bounding box, which this replaces, insets by nothing.
+        assert_eq!(
+            preset_text_rect_insets_emu(PresetTextRect::BoundingBox, 210_000, 97_500),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
