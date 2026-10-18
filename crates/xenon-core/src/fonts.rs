@@ -19,15 +19,15 @@
 //! substitution-table gap this module doc comment has always named:
 //! given an authored `a:latin`/`a:ea`/`a:cs` typeface name,
 //! [`family_for_typeface`] resolves which of these six bundled families
-//! it substitutes to (twelve names — Calibri, Times New Roman, Times,
-//! Courier New, Courier, Cambria, Arial, Helvetica, Verdana, Lucida Sans
-//! Unicode, Arial Black, Tahoma — mapped across six families; anything
-//! else falls back to Carlito, honestly documented on
-//! [`family_for_typeface`] itself, not silently). The sixth family is
-//! DejaVu Sans (`docs/decisions/font-intake-005-dejavu-sans.md`), which
-//! `Lucida Sans Unicode` moved to from Liberation Sans; the count and
-//! the name list above were already one arm behind reality before that
-//! change and are corrected here rather than re-approximated.
+//! it substitutes to — twenty-one names mapped across six families,
+//! with anything else falling back to Carlito, honestly documented on
+//! [`family_for_typeface`] itself, not silently. That function's own doc
+//! comment carries the table. A second copy of the name list used to
+//! stand here and was one arm behind reality twice over, so this is a
+//! pointer now rather than a duplicate. The sixth family is DejaVu Sans
+//! (`docs/decisions/font-intake-005-dejavu-sans.md`), which `Lucida Sans
+//! Unicode`, `Arial Black` and `Verdana` have each moved to from
+//! Liberation Sans on their own measurement.
 //!
 //! **Wired into rendering, as of `font-intake-003`'s own follow-up
 //! landing**: `xenon_core::render`'s `run_font_bytes` and
@@ -558,9 +558,9 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Cambria` | Caladea | `1.0395` |
 /// | `Cambria` **bold** | Caladea Bold | `1.0197` |
 /// | `Lucida Sans Unicode` | DejaVu Sans | `0.9662` |
-/// | `Verdana` | Liberation Sans | `1.1409` |
-/// | `Verdana` **bold** | Liberation Sans Bold | `1.1879` |
-/// | `Arial Black` | Liberation Sans Bold | `1.1461` |
+/// | `Verdana` | DejaVu Sans | `0.99975` |
+/// | `Verdana` **bold** | DejaVu Sans Bold | `0.99184` |
+/// | `Arial Black` | DejaVu Sans Bold | `1.0155` |
 /// | `Garamond` | Tinos | `0.9527` |
 /// | `Calibri Light` | Carlito | `0.9869` |
 /// | `Arial Narrow` | Liberation Sans | `0.8202` |
@@ -573,9 +573,12 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Franklin Gothic Book` **bold** | Carlito Bold | `1.0032` |
 ///
 /// **The ratio depends on the WEIGHT whenever the two faces differ in
-/// it.** `Verdana` has a real bold, wider still than Liberation Sans
-/// Bold, so its bold runs need MORE correction than its regular ones --
-/// which is why this is keyed on weight and not on family alone.
+/// it.** `Tahoma`'s bold is a genuinely wider cut than its regular where
+/// Liberation Sans Bold is not, so its bold runs need MORE correction
+/// (`1.0583`) than its regular ones (`0.9968`) -- which is why this is
+/// keyed on weight and not on family alone. The key is not a one-way
+/// refinement either: `Verdana`'s two numbers straddle `1.0` the other
+/// way, `0.99975` regular against `0.99184` bold.
 /// `Lucida Sans Unicode` needs only one number because
 /// [`authored_face_has_no_bold`] keeps its bold runs on the regular
 /// substitute face: both weights are therefore measured against
@@ -909,10 +912,15 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
             99_678
         }
     } else if t.eq_ignore_ascii_case("Verdana") {
+        // Both weights measured over this corpus' own Verdana text, and
+        // both land within `1%` of no correction at all -- which is the
+        // point of the pairing rather than an accident of it. They are
+        // kept rather than rounded to `100_000`: they are what was
+        // measured, and a reader should see how close the pairing is.
         if bold {
-            118_790
+            99_184
         } else {
-            114_090
+            99_975
         }
     } else {
         100_000
@@ -930,19 +938,35 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// | Typeface name       | Resolves to                       |
 /// |----------------------|------------------------------------|
 /// | `Calibri`            | [`FontFamily::Carlito`]           |
+/// | `Calibri Light`      | [`FontFamily::Carlito`]           |
+/// | `Franklin Gothic Medium` | [`FontFamily::Carlito`]       |
+/// | `Franklin Gothic Book`   | [`FontFamily::Carlito`]       |
+/// | `Segoe UI`           | [`FontFamily::Carlito`]           |
+/// | `Trebuchet MS`       | [`FontFamily::Carlito`]           |
 /// | `Times New Roman`    | [`FontFamily::Tinos`]             |
 /// | `Times`              | [`FontFamily::Tinos`]             |
+/// | `Garamond`           | [`FontFamily::Tinos`]             |
 /// | `Courier New`        | [`FontFamily::Cousine`]           |
 /// | `Courier`            | [`FontFamily::Cousine`]           |
+/// | `Consolas`           | [`FontFamily::Cousine`]           |
 /// | `Cambria`            | [`FontFamily::Caladea`]           |
 /// | `Arial`              | [`FontFamily::LiberationSans`]    |
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
-/// | `Verdana`            | [`FontFamily::LiberationSans`]    |
-/// | `Lucida Sans Unicode`| [`FontFamily::DejaVuSans`]        |
-/// | `Arial Black`        | [`FontFamily::LiberationSans`]    |
 /// | `Tahoma`             | [`FontFamily::LiberationSans`]    |
+/// | `Century Gothic`     | [`FontFamily::LiberationSans`]    |
+/// | `Arial Narrow`       | [`FontFamily::LiberationSans`]    |
+/// | `Lucida Sans Unicode`| [`FontFamily::DejaVuSans`]        |
+/// | `Verdana`            | [`FontFamily::DejaVuSans`]        |
+/// | `Arial Black`        | [`FontFamily::DejaVuSans`]        |
 ///
-/// Anything else — empty, whitespace-only, `"Calibri Light"`, any other
+/// The Franklin Gothic, `Segoe UI` and `Trebuchet MS` rows resolve to the
+/// same family the fallback would have given them, and are named anyway
+/// for the reason the code says: a ratio in
+/// [`typeface_width_scale_pct1000`] has to be measured against the face
+/// that is actually selected, so the name has to resolve before the ratio
+/// can mean anything.
+///
+/// Anything else — empty, whitespace-only, `"Papyrus"`, any other
 /// unrecognized name — falls back to [`FontFamily::Carlito`], this
 /// engine's existing default family. This function never panics and
 /// never returns an error: REL-REQ-5's "never fabricate, never crash on
@@ -960,29 +984,37 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// TTFs. The variable-font gap is still open; an `Arimo` arm still must
 /// not be added before it is closed.
 ///
-/// **`"Verdana"` maps there as the nearest bundled face, and unlike the
-/// two arms above it this one IS a measured improvement, not a metric
-/// identity.** Liberation Sans is not a Verdana clone and this arm does
-/// not claim it is: Verdana is wider still. It is simply the closest of
-/// the five families this engine bundles, on every axis that shows up in
-/// a render. In PowerPoint's own 96-DPI export of
+/// **`"Verdana"` was the first arm chosen for nearness rather than
+/// identity, and the nearest face turned out to be a different one.** It
+/// pointed at Liberation Sans from `font-intake-004` until this change,
+/// on a reading that was true as far as it went: in PowerPoint's own
+/// 96-DPI export of
 /// `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slide 6 -- whose
 /// theme (`theme3`, "Aspect") names Verdana and whose chart authors no
 /// face of its own -- `Asian American` is 102px of ink against Verdana's
-/// own 102.2px at 10pt; Liberation Sans sets it 92.3px (10% narrow) and
-/// Carlito 83.1px (19% narrow). Cap height says the same: Verdana
-/// 0.727em, Liberation Sans 0.716em, Carlito 0.644em. **Measured over
-/// all 3 383 ground-truth points**: 7 changed, 6 improved, aggregate
-/// blur -2.357, largest single move `cooper__s6` 9.431 -> 7.655, largest
-/// regression +0.098. Verdana is named on the chain of few points in
-/// this corpus, so the arm is narrow in reach and decisive where it
-/// reaches.
+/// own 102.2px at 10pt, where Liberation Sans sets it 92.3px (10%
+/// narrow) and Carlito 83.1px (19% narrow). Of the five families bundled
+/// then that really was the closest, and the arm was worth -2.357 blur.
 ///
-/// **`"Lucida Sans Unicode"` is the one arm that does NOT point at
-/// Liberation Sans**, and `font-intake-005` is why. It sat there from
-/// `font-intake-004` until this change, on the same "nearest bundled
+/// What that reading could not weigh is the sixth: Verdana is a
+/// Bitstream-Vera-shaped design and DejaVu Sans, bundled since
+/// `font-intake-005`, descends from Bitstream Vera. Against it the
+/// advance ratio is `0.99975` regular and `0.99184` bold, against
+/// Liberation Sans' `1.10966` and `1.16441`; the cap height is `0.7290`
+/// em against Verdana's own `0.7271`, where Liberation Sans has `0.6880`;
+/// the mean filled glyph area is within `2.3%`/`1.8%`, against
+/// `11.9%`/`34.9%`. The arm itself carries why a near-`1.0` pairing is
+/// not merely tidier -- a large width correction is applied by stretching
+/// the glyph outline, so it thickens stems along with advances.
+/// **Measured over all 3 383 ground-truth points**: 7 changed, 6
+/// improved, aggregate blur -6.036, largest single move `cooper__s6`
+/// 7.654 -> 4.034, largest regression +0.099.
+///
+/// **`"Lucida Sans Unicode"` was the first arm to leave Liberation
+/// Sans**, and `font-intake-005` is why. It sat there from
+/// `font-intake-004` until that change, on the same "nearest bundled
 /// face, measured, no claim of metric identity" footing `"Verdana"`
-/// still holds -- and the paragraph that used to stand here named the
+/// stood on then -- and the paragraph that used to stand here named the
 /// way out: *"Closing it needs either a Lucida-metric face (no free one
 /// is known) or deliberate per-family advance compensation."* Both were
 /// then tried. The compensation went in first, as this family's row in
@@ -1023,12 +1055,14 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// **`"Tahoma"` is advance-identical to Liberation Sans and 8.9% off
 /// Carlito**, so it moves to the family it actually matches. Over every
 /// character of slide text in this corpus Tahoma measures `0.9968` of
-/// Liberation Sans Regular — closer than `Verdana`, `Lucida Sans
-/// Unicode` or `Arial Black`, and close enough that the residual would
+/// Liberation Sans Regular — nearer to it than any of the three
+/// names that have since left this family for DejaVu Sans, and close
+/// enough that the residual would
 /// be arguable if the alternative were not `1.0894` of the Carlito it
 /// reached as an unknown family. Its **bold** is a genuinely wider cut
 /// (`1.0583` of Liberation Sans Bold), so the two weights take different
-/// ratios in [`typeface_width_scale_pct1000`], as `Verdana`'s do.
+/// ratios in [`typeface_width_scale_pct1000`], as `Franklin Gothic
+/// Book`'s do.
 ///
 /// This arm was deliberately deferred when `Verdana`'s went in, with the
 /// note that a ratio measured against Liberation Sans would be the wrong
@@ -1039,14 +1073,17 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// `Tahoma Narrow`, and `Verdana`/`Segoe UI` keep their own arms or
 /// their own absence.
 ///
-/// **`"Arial Black"` is an Arial, and is substituted as one.** It
-/// reached the generic Carlito default before, which is the wrong
-/// family twice over: a Calibri-metric face standing in for an
-/// Arial-metric one, and a regular design standing in for a heavy one.
-/// [`typeface_is_heavy`] already selected the bold weight for it, so
-/// only the family was wrong. Against Liberation Sans Bold it is 14.6%
-/// wide; against Carlito Bold, 32.8%. Correcting the smaller of the two
-/// errors is both the safer arithmetic and the right family -- see
+/// **`"Arial Black"` is an Arial by name and a BLACK weight by design,
+/// and the weight is what picks its substitute.** It reached the generic
+/// Carlito default until `font-intake-004`, which was the wrong family
+/// twice over -- a Calibri-metric face standing in for an Arial-metric
+/// one, and a regular design standing in for a heavy one -- and that
+/// change put it on Liberation Sans Bold, which fixed the first half
+/// only. [`typeface_is_heavy`] already selected the bold weight, so what
+/// stayed wrong was how much ink that weight puts down: measured as mean
+/// filled glyph area, Arial Black is `1.469x` Liberation Sans Bold and
+/// `1.135x` DejaVu Sans Bold, the heaviest face bundled. The arm itself
+/// carries the fixture and the figures; see
 /// [`typeface_width_scale_pct1000`] for the residual.
 ///
 /// This is an exact arm, not a prefix one: `Arial Narrow` is a
@@ -1129,6 +1166,23 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         // again if that default ever moves.
         FontFamily::Carlito
     } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
+        // **`Verdana` is a Bitstream-Vera-shaped design, not an Arial
+        // one**, and DejaVu Sans descends from Bitstream Vera. Every
+        // metric says so: the advance ratio is `0.99975` regular and
+        // `0.99184` bold (against Liberation Sans' `1.10966`/`1.16441`),
+        // the mean filled glyph area is within `2.3%` regular and `1.8%`
+        // bold (against `11.9%`/`34.9%`), and the cap height is `0.7290`
+        // em against Verdana's own `0.7271` (Liberation Sans: `0.6880`).
+        //
+        // **The Liberation Sans arm was not merely further off, it was
+        // actively harmful at this size.** A `1.16441` correction is
+        // applied by stretching the glyph OUTLINE, which thickens every
+        // vertical stem by the same 16%, so `poi_aascu...id=5864.pptx`
+        // slide32's 54pt bold "M o v e m e n t" came out visibly
+        // heavier than PowerPoint's own export while matching its width
+        // to 3px. Here the correction is ~1.00 and the stems are the
+        // face's own.
+        || trimmed.eq_ignore_ascii_case("Verdana")
         // **`Arial Black` is a BLACK weight, and weight is what picks
         // its substitute.** It sat on the Arial arm because it is an
         // Arial by name; what it actually needs is the heaviest face
@@ -1150,7 +1204,6 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         FontFamily::DejaVuSans
     } else if trimmed.eq_ignore_ascii_case("Arial")
         || trimmed.eq_ignore_ascii_case("Helvetica")
-        || trimmed.eq_ignore_ascii_case("Verdana")
         || trimmed.eq_ignore_ascii_case("Tahoma")
         || trimmed.eq_ignore_ascii_case("Century Gothic")
         || trimmed.eq_ignore_ascii_case("Arial Narrow")
@@ -2795,21 +2848,25 @@ mod tests {
         assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
     }
 
-    /// Verdana is mapped, and mapped to the Arial-metric face rather
-    /// than left on the narrow default. **Measured**: in PowerPoint's own
-    /// 96-DPI export of `poi_aascu.org_hbcu_leadershipsummit_cooper_`
-    /// slide 6 -- whose theme names Verdana and whose chart authors no
-    /// face of its own -- `Asian American` is 102px of ink, against
-    /// Verdana's own 102.2px at 10pt. Carlito sets the same string
-    /// 83.1px (19% narrow) and Liberation Sans 92.3px (10% narrow), and
-    /// Liberation Sans is nearer on every other axis too: cap height
-    /// 0.716em against Verdana's 0.727em where Carlito has 0.644em.
+    /// **Verdana is a Bitstream-Vera-shaped design and resolves to the
+    /// Bitstream-Vera-descended face**, not to the Arial-metric one it
+    /// reached from `font-intake-004` until this change. The reading that
+    /// put it there was true as far as it went -- of the five families
+    /// bundled then, Liberation Sans set this corpus' Verdana text 10%
+    /// narrow where Carlito set it 19% narrow -- and DejaVu Sans, bundled
+    /// since `font-intake-005`, is nearer on every axis: advance ratio
+    /// `0.99975` regular and `0.99184` bold against `1.10966`/`1.16441`,
+    /// cap height `0.7290` em against Verdana's own `0.7271` where
+    /// Liberation Sans has `0.6880`, mean filled glyph area within
+    /// `2.3%`/`1.8%` against `11.9%`/`34.9%`. **Measured over all 3 383
+    /// ground-truth points**: 7 changed, 6 improved, aggregate blur
+    /// -6.036.
     /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
     #[test]
-    fn verdana_resolves_to_the_arial_metric_face_not_the_narrow_default() {
-        assert_eq!(family_for_typeface("Verdana"), FontFamily::LiberationSans);
-        assert_eq!(family_for_typeface("VERDANA"), FontFamily::LiberationSans);
-        assert_eq!(family_for_typeface("  verdana "), FontFamily::LiberationSans);
+    fn verdana_resolves_to_the_bitstream_vera_face_not_the_arial_metric_one() {
+        assert_eq!(family_for_typeface("Verdana"), FontFamily::DejaVuSans);
+        assert_eq!(family_for_typeface("VERDANA"), FontFamily::DejaVuSans);
+        assert_eq!(family_for_typeface("  verdana "), FontFamily::DejaVuSans);
         assert_eq!(
             family_for_typeface("Verdana Pro"),
             FontFamily::Carlito,
@@ -2916,8 +2973,12 @@ mod tests {
         // Same ratio for its bold: its bold runs stay on the regular
         // substitute face (`authored_face_has_no_bold`).
         assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true, false), 96_620);
-        assert_eq!(typeface_width_scale_pct1000("Verdana", false, false), 114_090);
-        assert_eq!(typeface_width_scale_pct1000("Verdana", true, false), 118_790);
+        // Both of Verdana's land within `1%` of no correction at all,
+        // which is the reason it changed families: these are the numbers
+        // of a face that genuinely matches, not of a correction that
+        // makes one fit.
+        assert_eq!(typeface_width_scale_pct1000("Verdana", false, false), 99_975);
+        assert_eq!(typeface_width_scale_pct1000("Verdana", true, false), 99_184);
     }
 
     /// **The weight is not a refinement, it is the difference between a
@@ -2927,18 +2988,29 @@ mod tests {
     /// Liberation Sans Bold that is already nearly as wide as Lucida's
     /// regular. Correcting a bold run by the regular ratio overshoots by
     /// about 7.4%; measured, that one mistake moved `GeomLec1_s13`
-    /// 15.169 -> 21.410 blur on its own. Verdana moves the other way --
-    /// it has a real bold, wider still -- so the two families' bold
-    /// ratios must be free to differ in direction.
+    /// 15.169 -> 21.410 blur on its own. `Tahoma` moves the other way --
+    /// it has a real bold, wider still than the substitute's -- so the
+    /// two families' bold ratios must be free to differ in direction.
     #[test]
     fn typeface_width_scale_depends_on_the_weight_where_the_faces_differ() {
-        // Verdana has a real bold, wider still than Liberation Sans
+        // Tahoma has a real bold, wider still than Liberation Sans
         // Bold, so its bold runs need MORE correction than its regular.
-        let verdana_regular = typeface_width_scale_pct1000("Verdana", false, false);
-        let verdana_bold = typeface_width_scale_pct1000("Verdana", true, false);
+        let tahoma_regular = typeface_width_scale_pct1000("Tahoma", false, false);
+        let tahoma_bold = typeface_width_scale_pct1000("Tahoma", true, false);
         assert!(
-            verdana_bold > verdana_regular,
+            tahoma_bold > tahoma_regular,
             "a real bold that is wider still needs more correction"
+        );
+        // `Verdana` carried this assertion until it moved to DejaVu Sans,
+        // and it now shows the other half of the same point: its two
+        // numbers differ by under a percent and in the opposite
+        // direction, the bold slightly NARROWER than DejaVu Sans Bold
+        // where the regular is a hair wider than DejaVu Sans Regular. A
+        // key that only ever refined upward would have to round one of
+        // them away.
+        assert!(
+            typeface_width_scale_pct1000("Verdana", true, false)
+                < typeface_width_scale_pct1000("Verdana", false, false)
         );
     }
 
@@ -3126,7 +3198,7 @@ mod tests {
             typeface_width_scale_pct1000("  lucida sans UNICODE  ", false, false),
             96_620
         );
-        assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 118_790);
+        assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 99_184);
     }
 
     /// **`Lucida Sans Unicode` is the one name that leaves the Liberation
@@ -3255,19 +3327,23 @@ mod tests {
             family_for_typeface("Lucida Sans Unicode"),
             FontFamily::DejaVuSans
         );
-        // The Arial block is unchanged by THIS intake. `Arial Black`
-        // has since joined DejaVu Sans on its own merits -- it is a
-        // black weight and this is the heaviest face bundled -- and that
-        // move has its own test and its own measurement; it is listed
-        // here so the two cannot silently disagree about where it went.
-        for arial_ish in ["Arial", "Helvetica", "Verdana", "Tahoma"] {
+        // The Arial block is unchanged by THIS intake. `Arial Black` and
+        // `Verdana` have since joined DejaVu Sans on their own merits --
+        // a black weight needing the heaviest face bundled, and a
+        // Bitstream-Vera design needing the Bitstream-Vera one -- and
+        // each move has its own test and its own measurement; both are
+        // named here so the tests cannot silently disagree about where
+        // they went.
+        for arial_ish in ["Arial", "Helvetica", "Tahoma"] {
             assert_eq!(
                 family_for_typeface(arial_ish),
                 FontFamily::LiberationSans,
                 "{arial_ish} must stay on Liberation Sans"
             );
         }
-        assert_eq!(family_for_typeface("Arial Black"), FontFamily::DejaVuSans);
+        for moved in ["Arial Black", "Verdana"] {
+            assert_eq!(family_for_typeface(moved), FontFamily::DejaVuSans, "{moved}");
+        }
         // Still an exact match and not a prefix one: the family's other
         // members are different designs and are not claimed here.
         assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
@@ -3329,21 +3405,30 @@ mod tests {
     }
 
     /// **This family's width correction points the other way**, and that
-    /// is load-bearing: every other row in [`typeface_width_scale_pct1000`]
-    /// grows advances because the substitute is narrower than the authored
-    /// face, while DejaVu Sans is slightly WIDER than Lucida Sans Unicode
-    /// and has to be shrunk. A later edit that "normalised" this row above
-    /// `100_000` would silently re-break every wrap this intake fixed.
+    /// is load-bearing: the Arial-metric rows in
+    /// [`typeface_width_scale_pct1000`] grow advances because the
+    /// substitute is narrower than the authored face, while DejaVu Sans
+    /// is slightly WIDER than Lucida Sans Unicode and has to be shrunk. A
+    /// later edit that "normalised" this row above `100_000` would
+    /// silently re-break every wrap this intake fixed.
     #[test]
-    fn the_lucida_correction_shrinks_where_every_other_one_grows() {
+    fn the_lucida_correction_shrinks_where_the_arial_metric_ones_grow() {
         let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false, false);
         assert!(lucida < 100_000, "DejaVu Sans is wider than Lucida: {lucida}");
-        for wider in ["Verdana", "Arial Black", "Tahoma"] {
+        for wider in ["Arial Black", "Tahoma", "Cambria", "Century Gothic"] {
             assert!(
                 typeface_width_scale_pct1000(wider, true, false) > 100_000,
                 "{wider} bold is corrected upward"
             );
         }
+        // `Verdana` stood in the list above until it joined this same
+        // family, and its direction changed with it: `0.99184` bold, below
+        // `1.0` like Lucida's. The two are not the same case -- Lucida's
+        // is a 3.4% shrink, Verdana's is under 1% in either weight -- but
+        // "every other one grows" stopped being true of the table, so the
+        // name comes out of the list rather than the list's assertion
+        // being loosened to accommodate it.
+        assert!(typeface_width_scale_pct1000("Verdana", true, false) < 100_000);
     }
 
     /// `Tahoma` is advance-identical to Liberation Sans (`0.9968` over
