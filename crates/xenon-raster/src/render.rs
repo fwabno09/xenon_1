@@ -1078,6 +1078,26 @@ fn paint_scene(
         // whole-pixel `quad` if any coordinate is out of f32's exact
         // range — the same defensive posture `quad_f32` itself takes,
         // never a silently imprecise stroke.
+        // **Strokes only, and that is measured, not conservatism.**
+        // Extending this quad to the ELLIPSE arm's own fills -- image,
+        // gradient, path-gradient and solid alike -- was A/B'd over all
+        // 3 383 ground-truth points and costs **`+1.7103`**: 306 points
+        // move, and the handful that improve are worth hundredths where
+        // the many that worsen are worth hundredths each as well.
+        // `lo_sd_crop-to-shape`, the fixture that motivated it, gains
+        // only `-0.054` of its `0.440`.
+        //
+        // The reading that motivated it is real and still is: that
+        // slide's ellipse box is `593.71px` tall and this whole-pixel
+        // quad makes it `594`, which at the ellipse's flat top and
+        // bottom moves the edge up to 3px sideways -- measured against
+        // that deck's own export, this engine's left edge sits `1.16px`
+        // outside PowerPoint's on average where LibreOffice's sits
+        // within `0.05px`. What the A/B says is that PowerPoint snaps a
+        // filled shape to the pixel grid far more often than it does
+        // not, so paying 3px on one slide's ellipse buys less than
+        // whole-pixel snapping earns everywhere else. A fix for that
+        // slide has to be narrower than "fills go subpixel".
         let subpixel_quad = quad_subpx_f32(quad_subpx).map_or(quad, |c| QuadPath { corners: c });
         // SPEC-17 OLE/embedded-object "framed placeholder": checked
         // before any of `fill`/`gradient`/`images`/`stroke`/`glyph_runs`
