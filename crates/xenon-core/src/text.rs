@@ -12259,11 +12259,11 @@ mod tests {
         // fn`, so the `include_bytes!` blob it hands back is free to be a
         // separately-materialized copy of the same bytes.
         assert!(
-            face.is_some_and(|f| f == crate::fonts::LIBERATION_SANS_BOLD),
-            "Arial Black must measure against the bold cut it paints with"
+            face.is_some_and(|f| f == crate::fonts::DEJAVU_SANS_BOLD),
+            "Arial Black must measure against the bold cut it paints with              -- DejaVu Sans Bold since the family moved there by weight"
         );
         assert!(
-            face.is_some_and(|f| f != crate::fonts::LIBERATION_SANS_REGULAR),
+            face.is_some_and(|f| f != crate::fonts::DEJAVU_SANS_REGULAR),
             "and specifically not the regular this module shaped it with"
         );
         assert!(

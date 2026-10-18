@@ -881,7 +881,27 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
     } else if t.eq_ignore_ascii_case("Arial Black") {
         // Always set in the bold substitute (`typeface_is_heavy`), so
         // one ratio covers it whatever `@b` the run authors.
-        114_610
+        //
+        // **Measured from the export's own rendered width, because an
+        // advance-only measurement misleads here.** Summing `hmtx`
+        // advances over this corpus' Arial Black text says `0.96674` of
+        // DejaVu Sans Bold -- i.e. narrower -- and rendering at that
+        // ratio is `+0.651` WORSE than the Liberation Sans arm it
+        // replaces, because `poi_themes` slide10's title stops wrapping
+        // and sets "TRADE SHOW" on one line where PowerPoint sets two.
+        // The export disagrees with the advance sum: PowerPoint paints
+        // "TRADE" in 327px where DejaVu Sans Bold's own uncorrected
+        // advances paint 322. Kerning is the difference the `hmtx` sum
+        // cannot see, and the rendered width is the thing being matched.
+        //
+        // `327/322` = **`1.0155`**, which is what this row carries.
+        //
+        // The blur optimum over the 31 points these six decks cover sits
+        // a little above it, at about `1.02` (`-1.832` against this
+        // row's `-1.719`). That `0.11` is not chased: it is a sweep
+        // minimum over five slides, not a measurement of anything, and
+        // this table's numbers are measurements.
+        101_553
     } else if t.eq_ignore_ascii_case("Tahoma") {
         if bold {
             105_829
@@ -1108,12 +1128,29 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         // reason this one must not quietly become the generic default
         // again if that default ever moves.
         FontFamily::Carlito
-    } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode") {
+    } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
+        // **`Arial Black` is a BLACK weight, and weight is what picks
+        // its substitute.** It sat on the Arial arm because it is an
+        // Arial by name; what it actually needs is the heaviest face
+        // bundled. Measured as mean filled glyph area over "TRADE SHOW",
+        // Arial Black is `1.135x` DejaVu Sans Bold and `1.469x`
+        // Liberation Sans Bold -- the Arial pairing left it 47% too
+        // light. Cap height agrees: Arial Black's own `0.7158` em against
+        // DejaVu Sans Bold's `0.7290` and Liberation Sans Bold's
+        // `0.6880`. So does the advance scatter: `5.23%` RMS against
+        // DejaVu Sans Bold, `6.31%` against Liberation Sans Bold.
+        //
+        // `Test_Examples/pptx/poi_themes.pptx` slide10 is the fixture --
+        // its "Trek"-family theme names Arial Black as the major latin
+        // and sets "TRADE SHOW" across the slide. PowerPoint's own
+        // export paints that word in 12,495 px of ink; the Liberation
+        // Sans Bold arm painted 9,613, a quarter of it missing.
+        || trimmed.eq_ignore_ascii_case("Arial Black")
+    {
         FontFamily::DejaVuSans
     } else if trimmed.eq_ignore_ascii_case("Arial")
         || trimmed.eq_ignore_ascii_case("Helvetica")
         || trimmed.eq_ignore_ascii_case("Verdana")
-        || trimmed.eq_ignore_ascii_case("Arial Black")
         || trimmed.eq_ignore_ascii_case("Tahoma")
         || trimmed.eq_ignore_ascii_case("Century Gothic")
         || trimmed.eq_ignore_ascii_case("Arial Narrow")
@@ -3218,15 +3255,19 @@ mod tests {
             family_for_typeface("Lucida Sans Unicode"),
             FontFamily::DejaVuSans
         );
-        // And it is the ONLY name that goes there -- the Arial block is
-        // unchanged by this intake.
-        for arial_ish in ["Arial", "Helvetica", "Verdana", "Arial Black", "Tahoma"] {
+        // The Arial block is unchanged by THIS intake. `Arial Black`
+        // has since joined DejaVu Sans on its own merits -- it is a
+        // black weight and this is the heaviest face bundled -- and that
+        // move has its own test and its own measurement; it is listed
+        // here so the two cannot silently disagree about where it went.
+        for arial_ish in ["Arial", "Helvetica", "Verdana", "Tahoma"] {
             assert_eq!(
                 family_for_typeface(arial_ish),
                 FontFamily::LiberationSans,
                 "{arial_ish} must stay on Liberation Sans"
             );
         }
+        assert_eq!(family_for_typeface("Arial Black"), FontFamily::DejaVuSans);
         // Still an exact match and not a prefix one: the family's other
         // members are different designs and are not claimed here.
         assert_eq!(family_for_typeface("Lucida Sans"), FontFamily::Carlito);
@@ -3431,17 +3472,22 @@ mod tests {
         assert!(!typeface_is_heavy("Segoe UI"));
     }
 
-    /// `Arial Black` is an Arial and is substituted as one. It reached
-    /// the generic Carlito default before -- a Calibri-metric face
-    /// standing in for an Arial-metric one, 32.8% narrow against the
-    /// real thing where Liberation Sans Bold is 14.6% narrow.
+    /// **`Arial Black` is substituted by WEIGHT, not by name.** It is
+    /// an Arial and sat on the Arial arm for that reason; what it
+    /// actually needs is the heaviest face bundled. Measured as mean
+    /// filled glyph area, it is `1.135x` DejaVu Sans Bold against
+    /// `1.469x` Liberation Sans Bold, and its cap height (`0.7158` em)
+    /// is DejaVu Sans Bold's (`0.7290`) rather than Liberation Sans
+    /// Bold's (`0.6880`). The arm itself carries the export measurement
+    /// and the A/B.
     #[test]
-    fn family_for_typeface_maps_arial_black_to_the_arial_substitute() {
-        assert_eq!(
-            family_for_typeface("Arial Black"),
-            FontFamily::LiberationSans
-        );
-        assert_eq!(family_for_typeface("arial black"), FontFamily::LiberationSans);
+    fn family_for_typeface_maps_arial_black_to_the_heaviest_bundled_face() {
+        assert_eq!(family_for_typeface("Arial Black"), FontFamily::DejaVuSans);
+        assert_eq!(family_for_typeface("arial black"), FontFamily::DejaVuSans);
+        assert_eq!(family_for_typeface("  ARIAL BLACK  "), FontFamily::DejaVuSans);
+        // Its plain-weight sibling is unaffected and stays on the Arial
+        // arm -- only the BLACK cut moved.
+        assert_eq!(family_for_typeface("Arial"), FontFamily::LiberationSans);
         // Still exact, not prefix -- `Arial Narrow` has an arm of its
         // own now (measured at 0.82016 of Liberation Sans with 0.04% RMS
         // residual), and it is reached by the whole name, never as a
@@ -3459,8 +3505,14 @@ mod tests {
     /// measure a second ratio against.
     #[test]
     fn typeface_width_scale_for_arial_black_is_weight_independent() {
-        assert_eq!(typeface_width_scale_pct1000("Arial Black", true, false), 114_610);
-        assert_eq!(typeface_width_scale_pct1000("Arial Black", false, false), 114_610);
+        // `1.0155` -- measured from PowerPoint's own rendered width, not
+        // from an `hmtx` sum, which disagrees here because of kerning.
+        // See the arm for the two numbers and why the sum loses.
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", true, false), 101_553);
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", false, false), 101_553);
+        // Measured over mixed-case text, so the capitals key leaves it
+        // alone -- one measurement, one answer.
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", false, true), 101_553);
         assert!(typeface_is_heavy("Arial Black"));
     }
 
