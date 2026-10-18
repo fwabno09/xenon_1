@@ -11598,6 +11598,87 @@ fn text_frame_insets(
 /// contributes nothing rather than a fabricated default: unlike the
 /// interior case, no paragraph-index jump proves a trailing paragraph
 /// exists, so absence here really is absence (REL-REQ-5).
+/// [`trailing_blank_paragraph_advance_emu`]'s mirror: the advance the
+/// run-less paragraphs BEFORE a shape's first emitted line occupy.
+///
+/// **An anchored block begins at the first paragraph, not at the first
+/// one with text in it.** The vertical anchor cancels `b_first`
+/// outright, so a leading blank's own advance -- which the first pass
+/// did fold into `ParaAdvance::cumulative_gap_emu` for positioning --
+/// was being thrown away: the block was measured and centred as though
+/// those lines did not exist.
+///
+/// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+/// id=5864.pptx` slide31's `Oval 37` is the fixture. Its `a:txBody` is
+/// an empty 36pt paragraph, then "Community" at 36pt, then three empty
+/// 20pt ones, `anchor="ctr"`. The three trailing blanks were already
+/// counted (`914400` EMU, one inch); the leading one was not, and that
+/// single 36pt line is `548640` EMU -- 57.6px -- of block height.
+/// Against that deck's own PowerPoint export the word sat **31px high**,
+/// and counting the leading line puts its baseline within a pixel of the
+/// export's.
+///
+/// Returns `0` when the shape's first emitted paragraph is its first
+/// paragraph, which is the overwhelmingly common case and leaves every
+/// such shape's anchor bit-for-bit as it was.
+fn leading_blank_paragraph_advance_emu(
+    shape_id: ObjectId,
+    first_emitted_paragraph_index: u32,
+    first_emitted_sz_centipt: i32,
+    paragraph_spacing: &[ResolvedParagraphSpacing],
+    insets: &TextInsets,
+) -> i64 {
+    let mut blanks: Vec<&ResolvedParagraphSpacing> = paragraph_spacing
+        .iter()
+        .filter(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index < first_emitted_paragraph_index
+                && s.empty_line_sz_centipt.is_some()
+        })
+        .collect();
+    if blanks.is_empty() {
+        return 0;
+    }
+    blanks.sort_by_key(|s| s.paragraph_index);
+
+    // Nothing precedes the first blank, so no `a:spcAft` bridges into
+    // it -- the chain starts at zero and each later step carries the
+    // previous paragraph's own, exactly as the trailing walk does.
+    let mut prev_space_after_emu = 0i64;
+    let mut total = 0i64;
+    for blank in &blanks {
+        let blank_sz = blank.empty_line_sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+        let space_before_emu = blank.space_before.map_or(0, |v| spacing_to_emu(v, blank_sz));
+        let reduction = blank.ln_spc_reduction_pct1000;
+        let pitch_emu = blank
+            .line_spacing
+            .map(|v| authored_line_advance_emu(v, blank_sz, reduction))
+            .unwrap_or_else(|| {
+                reduce_by_ln_spc_reduction(
+                    scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
+                    reduction,
+                )
+            });
+        total = total
+            .saturating_add(prev_space_after_emu)
+            .saturating_add(space_before_emu)
+            .saturating_add(pitch_emu);
+        prev_space_after_emu = blank.space_after.map_or(0, |v| spacing_to_emu(v, blank_sz));
+    }
+    // ...and the gap between the last blank and the line that does carry
+    // text: that blank's own `a:spcAft` summed with the emitted
+    // paragraph's own `a:spcBef`, the same pairing every other step
+    // above uses.
+    let first_space_before_emu = paragraph_spacing
+        .iter()
+        .find(|s| s.shape_id == shape_id && s.paragraph_index == first_emitted_paragraph_index)
+        .and_then(|s| s.space_before)
+        .map_or(0, |v| spacing_to_emu(v, first_emitted_sz_centipt));
+    total
+        .saturating_add(prev_space_after_emu)
+        .saturating_add(first_space_before_emu)
+}
+
 fn trailing_blank_paragraph_advance_emu(
     shape_id: ObjectId,
     last_emitted_paragraph_index: u32,
@@ -12706,18 +12787,42 @@ fn build_glyph_runs(
                         &insets,
                     )
                 });
+                // ...and the same at the other end: a LEADING run-less
+                // paragraph occupies a line too, and the block this
+                // anchor centres begins at it rather than at the first
+                // line that carries text. See
+                // [`leading_blank_paragraph_advance_emu`].
+                let first_emitted_pi = para_first_line
+                    .iter()
+                    .filter(|(sid, _, _)| *sid == shape_id)
+                    .map(|(_, pi, _)| *pi)
+                    .min();
+                let leading_blank_emu = first_emitted_pi.map_or(0, |pi| {
+                    leading_blank_paragraph_advance_emu(
+                        shape_id,
+                        pi,
+                        first.sz_centipt,
+                        paragraph_spacing,
+                        &insets,
+                    )
+                });
                 let block_h_emu = (b_last - b_first)
                     .saturating_add(ascent_emu)
                     .saturating_add(descent_emu)
+                    .saturating_add(leading_blank_emu)
                     .saturating_add(trailing_blank_emu);
                 let free_emu = inner_h_emu.saturating_sub(block_h_emu);
                 let block_top_emu = match insets.anchor {
                     AnchorKind::Center => round_emu(i128::from(free_emu), 2),
                     _ => free_emu,
                 };
+                // The first line of the block is now the leading
+                // blank, so the first line that carries text starts one
+                // whole leading run below the block's own top.
                 let delta_emu = insets
                     .t
                     .saturating_add(block_top_emu)
+                    .saturating_add(leading_blank_emu)
                     .saturating_add(ascent_emu)
                     .saturating_sub(b_first);
                 if delta_emu != 0 {
@@ -18941,6 +19046,62 @@ mod build_glyph_runs_wrapping_tests {
             got, want,
             "an empty 32pt run must leave the first baseline exactly where \
              the 18pt text alone puts it"
+        );
+    }
+
+    /// **A LEADING run-less paragraph counts toward a centred block**,
+    /// the mirror of the trailing one that already did.
+    ///
+    /// `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+    /// id=5864.pptx` slide31's `Oval 37` is the fixture: an empty 36pt
+    /// paragraph, then "Community" at 36pt, then three empty 20pt ones,
+    /// `anchor="ctr"`. The three trailing blanks were counted and the
+    /// leading one was not, so the word sat 31px above where that deck's
+    /// own PowerPoint export puts it.
+    #[test]
+    fn build_glyph_runs_counts_a_leading_blank_paragraph_in_a_centred_block() {
+        let sz = 3600;
+        let place = |runs: Vec<ResolvedTextRun>,
+                     spacing: Vec<ResolvedParagraphSpacing>| -> i64 {
+            let shape_id = runs[0].shape_id;
+            let scene = scene_with_shape_width(shape_id, 9_000_000);
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    anchor: AnchorKind::Center,
+                    ..TextInsets::default()
+                },
+            )];
+            let glyph_runs =
+                build_glyph_runs(runs, &[], &[], &insets, &spacing, &[], &scene);
+            baseline_emu(&glyph_runs[0].1)
+        };
+        let blank = |shape_id, paragraph_index, empty_sz| ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index,
+            line_spacing: None,
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: Some(empty_sz),
+            ln_spc_reduction_pct1000: None,
+        };
+        // Paragraph 0 is run-less; the text is paragraph 1.
+        let with_lead = ObjectId::from_key("lead_blank#1");
+        let got = place(
+            vec![run_with_text(with_lead, 1, 0, "Community", sz)],
+            vec![blank(with_lead, 0, sz)],
+        );
+        // The same shape with no leading blank at all.
+        let plain = ObjectId::from_key("no_lead_blank#1");
+        let want = place(vec![run_with_text(plain, 0, 0, "Community", sz)], vec![]);
+
+        // A centred block one line taller starts half a line higher, so
+        // the line that carries the text ends up half a line LOWER.
+        let half_line = default_line_pitch_emu(sz) / 2;
+        assert!(
+            (got - want - half_line).abs() <= 2,
+            "a leading 36pt blank must push the text down by half its own              line ({half_line} EMU): got {got}, no-blank {want},              difference {}",
+            got - want
         );
     }
 
