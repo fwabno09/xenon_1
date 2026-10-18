@@ -31,6 +31,7 @@ use xenon_raster::backend::{
     TextImageFill,
     TextWarpBand,
 };
+use xenon_raster::backend::TileRect as RasterTileRect;
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
     render_scene_png_with_fills_kinds_and_strokes,
@@ -2072,6 +2073,12 @@ fn densify_resolved_background_path_gradient(grad: ResolvedPathGradient) -> Path
         stops,
         path_kind,
         fill_to_rect: RasterFillToRect { l, t, r, b },
+        tile_rect: RasterTileRect {
+            l: grad.tile_rect.l,
+            t: grad.tile_rect.t,
+            r: grad.tile_rect.r,
+            b: grad.tile_rect.b,
+        },
     }
 }
 

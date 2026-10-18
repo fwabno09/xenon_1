@@ -4341,6 +4341,7 @@ pub fn bg_path_grad_fill(tree: &RawTree) -> Option<PathGradientFill> {
         stops,
         path_kind,
         fill_to_rect,
+        tile_rect: parse_tile_rect(text),
     })
 }
 
@@ -4697,6 +4698,7 @@ pub fn bg_style_slot_grad_fill(theme_tree: &RawTree, idx: u32) -> Option<BgStyle
             stops,
             path_kind,
             fill_to_rect,
+            tile_rect: parse_tile_rect(text),
         }));
     }
     // No `a:path`: the `a:lin` branch, its own `@ang` defaulting to
@@ -5125,6 +5127,7 @@ fn resolve_bg_path_gradient_full(
         stops,
         path_kind: grad.path_kind,
         fill_to_rect: grad.fill_to_rect,
+        tile_rect: grad.tile_rect,
     })
 }
 
@@ -5195,6 +5198,7 @@ fn resolve_bg_gradient_style_ref_full(
                 stops,
                 path_kind: grad.path_kind,
                 fill_to_rect: grad.fill_to_rect,
+                tile_rect: grad.tile_rect,
             }))
         }
     }
@@ -6636,6 +6640,28 @@ pub struct FillToRect {
     pub b: i64,
 }
 
+/// `a:gradFill/a:tileRect`, unresolved raw percentages -- the same
+/// `CT_RelativeRect` grammar, edge-**inset** convention and `.parse().ok()`
+/// handling as [`FillToRect`], every edge defaulting to `0` (ECMA's own
+/// default, and what an empty `<a:tileRect/>` means: the shape's own box). A
+/// **negative** inset grows the tile *outward* past that edge of the box.
+///
+/// What it is for: an `a:path path="circle"` gradient's last ring is the
+/// circle through the corners of this **tile**, not of the shape's own box.
+/// That is how PowerPoint -- and LibreOffice's exporter, which copies it --
+/// authors a gradient centred on a *corner* of a shape: a focus point at that
+/// corner plus a tile grown outward until the corner is the tile's own centre
+/// (`poi_minimal-gradient-fill-issue`: `fillToRect l="100000" t="100000"` with
+/// `tileRect r="-100000" b="-100000"`). Without the tile there is no telling
+/// "rings centred on the focus" from "rings off to one side of it".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
 /// Scan `text` (an `<a:gradFill>...</a:gradFill>` span) for its `a:path`
 /// child's `@path` kind plus its own `a:fillToRect` child (if any).
 /// `None` when there is no `a:path` at all (this shape's own choice is
@@ -6672,6 +6698,26 @@ fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRe
     Some((path_kind, fill_to_rect))
 }
 
+/// Scan `text` (an `<a:gradFill>...</a:gradFill>` span) for its `a:tileRect`
+/// child. Every edge `0` when there is none or it is the empty
+/// `<a:tileRect/>` -- ECMA's own default, the shape's own box.
+fn parse_tile_rect(text: &str) -> TileRect {
+    let Some(start) = find_tag_start(text, "tileRect") else {
+        return TileRect::default();
+    };
+    let edge = |name: &str| {
+        extract_own_attr(text, start, name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    TileRect {
+        l: edge("l"),
+        t: edge("t"),
+        r: edge("r"),
+        b: edge("b"),
+    }
+}
+
 /// A shape's own `p:spPr/a:gradFill` when it uses `a:path` (unresolved):
 /// its stop list (document order, sorted once resolved -- same posture as
 /// [`GradientFill`]) plus the path kind + `a:fillToRect`. Always
@@ -6685,6 +6731,8 @@ pub struct PathGradientFill {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:gradFill` child and
@@ -6711,6 +6759,7 @@ pub fn shape_path_grad_fill(sp_pr_bag: &UnknownBag) -> Option<PathGradientFill> 
         stops,
         path_kind,
         fill_to_rect,
+        tile_rect: parse_tile_rect(text),
     })
 }
 
@@ -6730,6 +6779,8 @@ pub struct ResolvedPathGradient {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// Fully resolve a shape's `path="circle"` gradient ([`shape_path_grad_fill`]):
@@ -6761,6 +6812,7 @@ pub fn resolve_shape_path_gradient_fill(
         stops,
         path_kind: grad.path_kind,
         fill_to_rect: grad.fill_to_rect,
+        tile_rect: grad.tile_rect,
     })
 }
 
@@ -12982,6 +13034,87 @@ mod tests {
             None,
             "the a:lin reader must stay blind to it -- EG_ShadeProperties \
              is a choice, so exactly one of the two may claim a p:bgPr"
+        );
+    }
+
+    /// `a:tileRect` rides along with the shade geometry. The verbatim
+    /// `lo_sd_tdf114848.pptx` slide4 "corner" gradient: the focus is the
+    /// shape's top-right corner (`fillToRect l="100000" b="100000"`) and the
+    /// tile grows up and to the right until that corner is the tile's own
+    /// centre (`tileRect t="-100000" r="-100000"`; `l`/`b` default to `0`).
+    #[test]
+    fn shape_path_grad_fill_reads_the_tile_rect_a_corner_gradient_authors() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill flip="none" rotWithShape="1"><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst>"#,
+                r#"<a:path path="circle"><a:fillToRect l="100000" b="100000"/></a:path>"#,
+                r#"<a:tileRect t="-100000" r="-100000"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = shape_path_grad_fill(&bag).expect("reads the a:path gradFill");
+        assert_eq!(
+            grad.tile_rect,
+            TileRect {
+                l: 0,
+                t: -100_000,
+                r: -100_000,
+                b: 0,
+            }
+        );
+        let (scheme, map) = scheme_and_map();
+        let resolved = resolve_shape_path_gradient_fill(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(
+            resolved.tile_rect, grad.tile_rect,
+            "resolution must carry the tile through"
+        );
+    }
+
+    /// No `a:tileRect` at all, and the empty `<a:tileRect/>` PowerPoint writes
+    /// for "the shape's own box", both mean every edge `0`.
+    #[test]
+    fn shape_path_grad_fill_tile_rect_defaults_to_the_shapes_own_box() {
+        let stops = concat!(
+            r#"<a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst>"#,
+            r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#,
+        );
+        for tail in ["", "<a:tileRect/>"] {
+            let bag = bag_with(format!("<a:gradFill>{stops}{tail}</a:gradFill>").as_bytes());
+            let grad = shape_path_grad_fill(&bag).expect("reads the a:path gradFill");
+            assert_eq!(grad.tile_rect, TileRect::default(), "tail {tail:?}");
+        }
+    }
+
+    /// The background tiers carry it too: the style-matrix entry GeomLec1's
+    /// layout points at authors none, and a direct `p:bgPr` gradient with an
+    /// explicit tile reads it.
+    #[test]
+    fn background_path_gradients_carry_their_tile_rect() {
+        let theme = bg_grad_style_theme_tree();
+        let Some(BgStyleSlotGradient::Path(grad)) = bg_style_slot_grad_fill(&theme, 1002) else {
+            panic!("bgFillStyleLst position 2 is an a:path path=\"circle\" gradFill");
+        };
+        assert_eq!(grad.tile_rect, TileRect::default());
+
+        let tree = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst>"#,
+            r#"<a:path path="circle"><a:fillToRect l="100000" t="100000"/></a:path>"#,
+            r#"<a:tileRect r="-100000" b="-100000"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let grad = bg_path_grad_fill(&tree).expect("reads the direct a:path gradFill");
+        assert_eq!(
+            grad.tile_rect,
+            TileRect {
+                l: 0,
+                t: 0,
+                r: -100_000,
+                b: -100_000,
+            }
         );
     }
 

@@ -1260,6 +1260,19 @@ pub struct FillToRect {
     pub b: i64,
 }
 
+/// `a:gradFill/a:tileRect`, backend-agnostic mirror of
+/// `xenon_core::theme::TileRect`: edge insets (`ST_Percentage`, Pct1000) of
+/// the **tile** the gradient is laid out on, from the shape's own bounding
+/// box on each side, every field defaulting to `0` (the shape's own box). A
+/// negative inset grows the tile outward past that edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
 /// A shape's resolved `a:gradFill`/`a:path` gradient fill --
 /// [`LinearGradient`]'s `a:path` sibling (App K's `EG_ShadeProperties`
 /// choice's other branch). Backend-agnostic, same posture as
@@ -1274,6 +1287,8 @@ pub struct PathGradient {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
@@ -3734,6 +3749,31 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
 ///   center-to-corner distance (`sqrt(480^2 + 360^2)`), not its
 ///   center-to-edge 480 or 360.
 ///
+/// **The focal case** ([`focal_circle`]) is the one fact the rings above do
+/// not cover: a focus that is *not* the centre of the last ring. That is what
+/// `fillToRect` authors whenever no `a:tileRect` has been grown to re-centre
+/// the tile on it, and PowerPoint's export of it is not rings around the
+/// focus rectangle's middle but **circles that all touch at the focus**:
+/// each pixel's parameter is the fraction of the way from the focus to the
+/// tile's circumscribed circle *along the ray through the pixel*.
+///
+/// * `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slides 2 and 3: the
+///   layout's `p:bgRef idx="1002"` is `<a:fillToRect l="65000" b="98000"/>`
+///   on a 960x720 slide with no `a:tileRect`. With every parameter left free
+///   a fit to the export's 447,000 clean pixels lands on focus
+///   `(959.94, 0.07)`, circle centre `(479.93, 360.01)`, radius `599.99`, at
+///   0.29 of a code value rms -- the slide's top-right corner, the circle
+///   through its four corners (radius `sqrt(480^2 + 360^2) = 600`), and
+///   nothing else. The concentric model it replaces is 17.1 levels rms.
+///   The focus is the rectangle's **right edge and top edge** `(960, 0)`, not
+///   its middle `(792, 7.2)`; the free fit lands within a tenth of a pixel
+///   of that corner.
+///
+/// Every other `path="circle"` gradient in the corpus either centres its
+/// focus (an exact point at the middle of the tile) or authors a corner point
+/// *plus* a grown `a:tileRect` that makes that corner the tile's centre, so
+/// the focus is concentric and the rings above, unchanged, apply.
+///
 /// Implementation technique: a unit circle (center `(0, 0)`, radius `1`)
 /// defined in the shader's own local space, scaled to the target radius
 /// via `tiny_skia::RadialGradient::new`'s
@@ -3742,7 +3782,9 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
 /// already uses elsewhere in this crate for true-rotated-ellipse geometry,
 /// applied here to the gradient *shader* itself (a plain scale + translate
 /// only, since this v1 slice's own AABB-anchored, non-rotation-aware scope
-/// never needs a shear/rotation term).
+/// never needs a shear/rotation term). The focal case is a two-point
+/// conical gradient (radius `0` at the focus, the tile's circle at the far
+/// end), placed directly in device pixels.
 fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Shader<'static>> {
     if gradient.stops.len() < 2 {
         return None;
@@ -3768,6 +3810,17 @@ fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Sh
             (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
         },
     );
+    if let Some(focal) = focal_circle((min_x, min_y, max_x, max_y), gradient) {
+        return tiny_skia::RadialGradient::new(
+            Point::from_xy(focal.focus.0, focal.focus.1),
+            0.0,
+            Point::from_xy(focal.centre.0, focal.centre.1),
+            focal.radius,
+            sk_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+    }
     let w = (max_x - min_x).max(1.0);
     let h = (max_y - min_y).max(1.0);
 
@@ -3803,6 +3856,87 @@ fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Sh
         SpreadMode::Pad,
         transform,
     )
+}
+
+/// An `a:path path="circle"` gradient laid out in device pixels as a **focal**
+/// two-point conical gradient: stop `pos=0` at `focus`, the last stop along
+/// the circle `(centre, radius)`, each pixel's parameter being its fraction of
+/// the way from the focus to that circle along the ray through it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FocalCircle {
+    /// Where `pos=0` sits.
+    focus: (f32, f32),
+    /// Centre of the circle `pos=100_000` runs along.
+    centre: (f32, f32),
+    /// Radius of that circle.
+    radius: f32,
+}
+
+/// How far *beyond* its circle a focus may sit, as a fraction of the radius,
+/// and still be read as lying on it. The corner of a tile is on the circle
+/// through the tile's corners exactly, and only rounding puts it outside.
+const FOCAL_RIM_SLACK: f32 = 0.005;
+
+/// [`FocalCircle`] for `gradient` over a shape whose axis-aligned device
+/// bounding box is `bbox` (`min_x, min_y, max_x, max_y`), or `None` when the
+/// gradient is not the focal case [`radial_gradient_shader`]'s own doc comment
+/// measures and the concentric arm applies instead:
+///
+/// * the focus is within half a device pixel of the tile's centre -- an
+///   exact centre point, or a corner point with a grown `a:tileRect` that
+///   re-centres the tile on it;
+/// * the focus lies outside the circle (the stock Office 2007 backgrounds
+///   park it above the slide), where no measurement says what PowerPoint
+///   draws;
+/// * `a:fillToRect` is inverted (a left edge right of its right edge, or a
+///   top below its bottom), so it names no right/top edge to take.
+///
+/// The tile is the bounding box moved outward by `a:tileRect`'s insets; the
+/// circle is the one through its corners. The focus is `a:fillToRect`'s right
+/// edge and top edge, measured from the bounding box: the one non-degenerate
+/// rectangle with a measurement (GeomLec1) lands there, and for every
+/// rectangle that is a point -- all the others -- the edges coincide.
+fn focal_circle(bbox: (f32, f32, f32, f32), gradient: &PathGradient) -> Option<FocalCircle> {
+    let (min_x, min_y, max_x, max_y) = bbox;
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    // The same generous clamp `radial_gradient_shader` applies to its insets.
+    let frac = |v: i64| (v as f32 / 100_000.0).clamp(-4.0, 4.0);
+    let rect = gradient.fill_to_rect;
+    let (left, top) = (frac(rect.l), frac(rect.t));
+    let (right, bottom) = (1.0 - frac(rect.r), 1.0 - frac(rect.b));
+    if left > right + 1e-4 || top > bottom + 1e-4 {
+        return None;
+    }
+    let tile = gradient.tile_rect;
+    let (tile_l, tile_r) = (min_x + frac(tile.l) * w, max_x - frac(tile.r) * w);
+    let (tile_t, tile_b) = (min_y + frac(tile.t) * h, max_y - frac(tile.b) * h);
+    if tile_r <= tile_l || tile_b <= tile_t {
+        return None;
+    }
+    let centre = ((tile_l + tile_r) / 2.0, (tile_t + tile_b) / 2.0);
+    let radius = 0.5 * (tile_r - tile_l).hypot(tile_b - tile_t);
+    let focus = (min_x + right * w, min_y + top * h);
+    let (dx, dy) = (focus.0 - centre.0, focus.1 - centre.1);
+    let dist = dx.hypot(dy);
+    if dist <= 0.5 || dist > radius * (1.0 + FOCAL_RIM_SLACK) + 0.5 {
+        return None;
+    }
+    // A focus on (or a hair past) the circle goes a quarter-pixel inside it:
+    // the shift moves no pixel's parameter by more than a thousandth, and the
+    // conical shader then never meets its focal-on-circle special case.
+    let rim = radius - 0.25f32.min(radius * 0.25);
+    let focus = if dist > rim {
+        let k = rim / dist;
+        (centre.0 + dx * k, centre.1 + dy * k)
+    } else {
+        focus
+    };
+    Some(FocalCircle {
+        focus,
+        centre,
+        radius,
+    })
 }
 
 /// One sample of an already-densified gradient stop ladder at gradient
@@ -6657,6 +6791,7 @@ mod tests {
                 r: 50_000,
                 b: 50_000,
             },
+            tile_rect: TileRect::default(),
         };
 
         let mut backend = TinySkiaBackend::default();
@@ -6744,6 +6879,7 @@ mod tests {
                 r: 50_000,
                 b: 50_000,
             },
+            tile_rect: TileRect::default(),
         };
         let mut backend = TinySkiaBackend::default();
         // A background no stop can produce, so "nothing was painted" is
@@ -6830,6 +6966,7 @@ mod tests {
                 r: 5_000,
                 b: 79_329,
             },
+            tile_rect: TileRect::default(),
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(960, 720, Rgba8::WHITE).expect("alloc ok");
@@ -6866,6 +7003,349 @@ mod tests {
             px(&got, 5, 360),
             px(&got, 480, 360),
             "row 360's does not -- its own plateau starts at x=31"
+        );
+    }
+
+    /// A grey [`Rgba8`] for the ladder fixtures below.
+    fn grey(v: u8) -> Rgba8 {
+        Rgba8 {
+            r: v,
+            g: v,
+            b: v,
+            a: 255,
+        }
+    }
+
+    /// The three-stop ladder `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1`
+    /// slides 2 and 3 resolve their background to: the theme's
+    /// `bgFillStyleLst` entry 2 (`tint 55%` / `tint 65%` / `shade 65%`, each
+    /// with `satMod 300%`) over the black `phClr` the layout's colour map
+    /// gives it -- 179, then 160 at `pos=40000`, then 0.
+    fn geomlec1_bg_stops() -> Vec<GradientStop> {
+        vec![
+            GradientStop {
+                pos: 0,
+                color: grey(179),
+            },
+            GradientStop {
+                pos: 40_000,
+                color: grey(160),
+            },
+            GradientStop {
+                pos: 100_000,
+                color: grey(0),
+            },
+        ]
+    }
+
+    /// Asserts every `(x, y, grey)` in `pins` is within `tol` of `want` on
+    /// all three channels of a neutral ramp.
+    fn assert_grey_pins(got: &RgbaBuf, pins: &[(u32, u32, u8)], tol: u8, what: &str) {
+        for &(x, y, want) in pins {
+            let c = px(got, x, y);
+            assert!(
+                c[0].abs_diff(want) <= tol && c[1].abs_diff(want) <= tol && c[2].abs_diff(want) <= tol,
+                "{what}: ({x}, {y}) is {c:?}, PowerPoint's export has grey {want} (tolerance {tol})"
+            );
+        }
+    }
+
+    /// An `a:path path="circle"` whose `a:fillToRect` is **not** centred on
+    /// the tile is a *focal* gradient, not concentric rings around the
+    /// rectangle's middle -- measured against PowerPoint's own export of
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slides 2 and 3
+    /// (identical backgrounds), whose layout `p:bgRef idx="1002"` resolves
+    /// to `<a:fillToRect l="65000" b="98000"/>` over a 960x720 slide with no
+    /// `a:tileRect`.
+    ///
+    /// The export's grey values (below, read straight off
+    /// `PPTX_PNG's/.../slide3.png`) fit **one** geometry to 0.29 of a code
+    /// value over 447,000 clean pixels, with every parameter left free: the
+    /// stop-0 point is the slide's **top-right corner** `(960, 0)` -- the
+    /// rectangle's right edge and top edge, not its centre `(792, 7.2)`
+    /// (17.1 levels rms, the old model) -- the last ring is the **circle
+    /// through the tile's corners** (centre `(480, 360)`, radius 600, the
+    /// half-diagonal), and each pixel's parameter is the fraction of the
+    /// way from that focus to the circle *along the ray through the pixel*.
+    /// Its signature on the top edge, where the ray is the edge itself: the
+    /// parameter is `(960 - x) / 960`, so `pos=40000` (grey 160) sits at
+    /// exactly `x = 576`.
+    #[test]
+    fn fill_quad_path_gradient_circle_with_an_off_centre_focus_follows_the_measured_export() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (960.0, 0.0), (960.0, 720.0), (0.0, 720.0)],
+        };
+        let gradient = PathGradient {
+            stops: geomlec1_bg_stops(),
+            path_kind: GradientPathKind::Circle,
+            fill_to_rect: FillToRect {
+                l: 65_000,
+                t: 0,
+                r: 0,
+                b: 98_000,
+            },
+            tile_rect: TileRect::default(),
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(960, 720, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_path_gradient(&quad, &gradient);
+        let got = backend.end().expect("end ok");
+
+        // (x, y, the export's grey): top edge, right edge, left edge, and the
+        // bottom-right of the bottom edge -- every sample clear of the slide's
+        // own content in the export.
+        assert_grey_pins(
+            &got,
+            &[
+                (0, 0, 0),
+                (60, 0, 17),
+                (120, 0, 34),
+                (240, 0, 67),
+                (360, 0, 100),
+                (480, 0, 134),
+                (576, 0, 160),
+                (700, 0, 166),
+                (800, 0, 171),
+                (959, 0, 179),
+                (940, 0, 178),
+                (940, 120, 172),
+                (940, 240, 165),
+                (940, 330, 153),
+                (940, 450, 109),
+                (940, 600, 53),
+                (940, 719, 9),
+                (10, 0, 3),
+                (10, 120, 22),
+                (10, 240, 31),
+                (10, 330, 32),
+                (10, 450, 28),
+                (10, 600, 16),
+                (720, 719, 62),
+                (900, 719, 25),
+                (959, 719, 0),
+            ],
+            2,
+            "off-centre circle focus",
+        );
+    }
+
+    /// A two-colour circle gradient over `fill_to_rect` and `tile_rect`.
+    fn two_stop_circle(fill_to_rect: FillToRect, tile_rect: TileRect) -> PathGradient {
+        PathGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8::WHITE,
+                },
+            ],
+            path_kind: GradientPathKind::Circle,
+            fill_to_rect,
+            tile_rect,
+        }
+    }
+
+    const fn rect(l: i64, t: i64, r: i64, b: i64) -> FillToRect {
+        FillToRect { l, t, r, b }
+    }
+
+    const fn tile(l: i64, t: i64, r: i64, b: i64) -> TileRect {
+        TileRect { l, t, r, b }
+    }
+
+    /// The focal arm's geometry for GeomLec1's own numbers: the circle through
+    /// the slide's four corners, and a focus at the top-right corner -- pulled
+    /// a quarter pixel in along the diagonal so the conical shader never sees a
+    /// focus exactly on its circle.
+    #[test]
+    fn focal_circle_puts_the_focus_at_the_rects_top_right_corner_on_the_tile_circle() {
+        let g = two_stop_circle(rect(65_000, 0, 0, 98_000), TileRect::default());
+        let f = focal_circle((0.0, 0.0, 960.0, 720.0), &g).expect("an off-centre focus is focal");
+        assert_eq!(f.centre, (480.0, 360.0));
+        assert_eq!(f.radius, 600.0);
+        let off_corner = (960.0 - f.focus.0).hypot(f.focus.1);
+        assert!(
+            (0.2..0.3).contains(&off_corner),
+            "focus {:?} is a quarter pixel in from the corner (960, 0), got {off_corner}",
+            f.focus
+        );
+        assert!(f.focus.0 < 960.0 && f.focus.1 > 0.0, "inside, not past");
+        let from_centre = (f.focus.0 - 480.0).hypot(f.focus.1 - 360.0);
+        assert!(
+            from_centre < 600.0,
+            "strictly inside the circle: {from_centre}"
+        );
+    }
+
+    /// The focal arm must decline every layout the concentric rings already
+    /// cover or that nothing has measured, or it would move gradients PowerPoint
+    /// is known to draw the old way.
+    #[test]
+    fn focal_circle_declines_centred_outside_and_inverted_foci() {
+        let slide = (0.0, 0.0, 960.0, 720.0);
+        let none = TileRect::default();
+        // An exact centre point.
+        assert_eq!(
+            focal_circle(
+                slide,
+                &two_stop_circle(rect(50_000, 50_000, 50_000, 50_000), none)
+            ),
+            None
+        );
+        // `poi_minimal-gradient-fill-issue`: a corner point (the box's
+        // bottom-right) plus a tile grown right and down until that corner is
+        // the tile's own centre -- concentric about the focus.
+        assert_eq!(
+            focal_circle(
+                (100.0, 100.0, 244.0, 244.0),
+                &two_stop_circle(rect(100_000, 100_000, 0, 0), tile(0, 0, -100_000, -100_000))
+            ),
+            None
+        );
+        // `lo_sd_tdf114848` slide4: the shape's top-right corner, tile grown up
+        // and right (a 435 x 38.8 px shape).
+        assert_eq!(
+            focal_circle(
+                (100.0, 300.0, 535.0, 338.8),
+                &two_stop_circle(rect(100_000, 0, 0, 100_000), tile(0, -100_000, -100_000, 0))
+            ),
+            None
+        );
+        // The stock Office 2007 style: a point 80% of the slide's height above
+        // it, well outside the circle through its corners.
+        assert_eq!(
+            focal_circle(
+                slide,
+                &two_stop_circle(rect(50_000, -80_000, 50_000, 180_000), none)
+            ),
+            None
+        );
+        // Inverted rectangles: a left edge right of the right one.
+        for inverted in [
+            rect(100_000, 100_000, 100_000, 100_000),
+            rect(45_000, 65_000, 125_000, 100_000),
+            rect(50_000, 50_000, 100_000, 100_000),
+        ] {
+            assert_eq!(
+                focal_circle(slide, &two_stop_circle(inverted, none)),
+                None,
+                "{inverted:?}"
+            );
+        }
+    }
+
+    /// A corner focus with *no* tile growth is focal (the focus is on the
+    /// circle through the box's corners), for any corner, any box size: the
+    /// four corner presets and a box that does not start at the origin.
+    #[test]
+    fn focal_circle_takes_every_plain_corner_focus() {
+        for (fill, corner) in [
+            (rect(0, 0, 100_000, 100_000), (40.0, 30.0)),
+            (rect(100_000, 0, 0, 100_000), (240.0, 30.0)),
+            (rect(0, 100_000, 100_000, 0), (40.0, 190.0)),
+            (rect(100_000, 100_000, 0, 0), (240.0, 190.0)),
+        ] {
+            let g = two_stop_circle(fill, TileRect::default());
+            let f = focal_circle((40.0, 30.0, 240.0, 190.0), &g)
+                .unwrap_or_else(|| panic!("{fill:?} is a corner focus"));
+            assert_eq!(f.centre, (140.0, 110.0));
+            assert!((f.radius - 128.062_48).abs() < 1e-3, "{}", f.radius);
+            assert!(
+                (f.focus.0 - corner.0).hypot(f.focus.1 - corner.1) < 0.3,
+                "{fill:?}: focus {:?} should be the corner {corner:?}",
+                f.focus
+            );
+        }
+    }
+
+    /// The concentric arm is untouched: `poi_minimal-gradient-fill-issue`'s
+    /// "radial @ .5" square (a hard step at `pos=50000`, focus the box's
+    /// bottom-right corner, tile grown right and down) still puts that step on
+    /// the circle of radius `144 * sqrt(2) / 2 = 101.8 px` about the corner, as
+    /// PowerPoint's own export measures it -- 101.91 px over 102 scanlines.
+    #[test]
+    fn fill_quad_path_gradient_concentric_corner_with_a_grown_tile_keeps_its_hard_step_radius() {
+        let quad = QuadPath {
+            corners: [
+                (100.0, 100.0),
+                (244.0, 100.0),
+                (244.0, 244.0),
+                (100.0, 244.0),
+            ],
+        };
+        let stop = |pos, color| GradientStop { pos, color };
+        let gradient = PathGradient {
+            stops: vec![
+                stop(0, Rgba8::BLACK),
+                stop(50_000, Rgba8::BLACK),
+                stop(50_000, Rgba8::WHITE),
+                stop(100_000, Rgba8::WHITE),
+            ],
+            path_kind: GradientPathKind::Circle,
+            fill_to_rect: rect(100_000, 100_000, 0, 0),
+            tile_rect: tile(0, 0, -100_000, -100_000),
+        };
+        let mut backend = TinySkiaBackend::default();
+        // A background no stop can produce, so "unpainted" is visible.
+        const RED: Rgba8 = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        backend.begin(300, 300, RED).expect("alloc ok");
+        backend.fill_quad_path_gradient(&quad, &gradient);
+        let got = backend.end().expect("end ok");
+        // On the diagonal from the focus (244, 244): the pixel centred at
+        // (176.5, 176.5) is 95.5 px out, the one at (168.5, 168.5) 106.8 px.
+        assert_eq!(px(&got, 176, 176), [0, 0, 0, 255], "inside the step radius");
+        assert_eq!(px(&got, 168, 168), [255, 255, 255, 255], "past it");
+        // And along the bottom row, 89.5 px and 109.5 px from the focus.
+        assert_eq!(px(&got, 154, 243), [0, 0, 0, 255], "89.5 px out");
+        assert_eq!(px(&got, 134, 243), [255, 255, 255, 255], "109.5 px out");
+    }
+
+    /// The focal geometry is anchored to the shape's own box, not the canvas:
+    /// the same gradient on a box moved by whole pixels paints the same pixels.
+    #[test]
+    fn fill_quad_path_gradient_focal_circle_follows_the_shape_box_not_the_canvas() {
+        let gradient = two_stop_circle(rect(65_000, 0, 0, 98_000), TileRect::default());
+        let paint = |x0: f32, y0: f32, w: u32, h: u32| {
+            let quad = QuadPath {
+                corners: [
+                    (x0, y0),
+                    (x0 + 96.0, y0),
+                    (x0 + 96.0, y0 + 72.0),
+                    (x0, y0 + 72.0),
+                ],
+            };
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(w, h, Rgba8::WHITE).expect("alloc ok");
+            backend.fill_quad_path_gradient(&quad, &gradient);
+            backend.end().expect("end ok")
+        };
+        let home = paint(0.0, 0.0, 96, 72);
+        let moved = paint(30.0, 20.0, 150, 110);
+        for (x, y) in [(0, 0), (95, 0), (48, 36), (10, 60), (90, 70), (60, 5)] {
+            // One level of slack: the focus is computed in f32 from different
+            // magnitudes of coordinate.
+            let (a, b) = (px(&home, x, y), px(&moved, x + 30, y + 20));
+            assert!(
+                a.iter().zip(b).all(|(&p, q)| p.abs_diff(q) <= 1),
+                "pixel ({x}, {y}) of the box: {a:?} at home, {b:?} moved"
+            );
+        }
+        // And it is a real gradient, bright at the focus corner, dark far from it.
+        assert!(
+            px(&home, 95, 0)[0] < 30,
+            "the focus end is the first stop, black"
+        );
+        assert!(
+            px(&home, 0, 71)[0] > 225,
+            "the far corner is the last, white"
         );
     }
 

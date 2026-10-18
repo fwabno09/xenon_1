@@ -4618,24 +4618,24 @@ fn real_world_bg_ref_path_gradient_slot_paints_the_layouts_radial_background() {
 /// these two slides rendered white-on-white.
 ///
 /// Asserted: the resolved stop colours and geometry (decidable from the
-/// XML alone), and the one pixel where this engine and PowerPoint agree
-/// exactly -- the focus point, where both paint the `pos=0` stop's
+/// XML alone), and the focus pixel -- the slide's top-right corner, where
+/// this engine and PowerPoint both paint the `pos=0` stop's
 /// `179,179,179`. That value is itself independently derivable: `tint`
 /// is a linear-light blend toward white (`xenon_layout::color`'s own
 /// documented, corpus-verified reading), so black at 55% tint is linear
 /// 0.45, sRGB-encoded to 179; `satMod` is a no-op on an achromatic
-/// colour. PowerPoint's own export peaks at exactly 179 in that same
-/// region.
+/// colour. PowerPoint's own export peaks at exactly 179 there.
 ///
-/// Not asserted: per-pixel agreement away from the focus. This slot's
-/// `a:fillToRect` is a real *rectangle* (35% x 2% of the canvas), and
-/// PowerPoint fills that whole rectangle with the `pos=0` colour before
-/// radiating outward, while `radial_gradient_shader` collapses it to its
-/// centre point -- on top of the ellipse-vs-rings difference documented on
-/// the slide3 test above. Measured deviation against PowerPoint's export:
-/// 2/255 near the canvas centre, up to 59/255 in the far bottom-left. The
-/// direction and the dynamic range are right (see the inequality below);
-/// the exact ring shape is the shared shader's own open ticket.
+/// Per-pixel agreement away from the focus is pinned where it belongs, in
+/// `render_path_gradient_e2e.rs` (26 samples per slide, read off the
+/// export). This slot's `a:fillToRect` is a real *rectangle* (35% x 2% of
+/// the canvas), but PowerPoint neither fills it with the `pos=0` colour nor
+/// radiates from its middle: the export is a **focal** gradient whose focus
+/// is the rectangle's top-right *corner*, ending on the circle through the
+/// slide's corners (`xenon_raster::backend::radial_gradient_shader`, fitted
+/// to 0.29 of a code value). The rectangle's own middle `(792, 7)` is
+/// therefore not the first stop -- the export has 171 there, eight levels
+/// below the peak -- and is asserted as such below.
 #[test]
 fn real_world_geom_lec1_layout_bg_ref_radial_slot_replaces_the_white_canvas() {
     let Some(bytes) =
@@ -4692,14 +4692,21 @@ fn real_world_geom_lec1_layout_bg_ref_radial_slot_replaces_the_white_canvas() {
             let i = ((y * w + x) * 4) as usize;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
         };
-        // The a:fillToRect centre (0.825w, 0.01h) -- the one point where
-        // this engine and PowerPoint agree exactly, both painting the
-        // pos-0 stop.
-        assert_eq!(
-            px(792, 7),
-            [179, 179, 179, 255],
-            "{slide_name}: focus point paints the pos-0 stop, matching \
-             PowerPoint's own peak value in this region"
+        // The focus: the a:fillToRect's right and top edges, the slide's
+        // top-right corner, paints the pos-0 stop -- PowerPoint's peak.
+        let corner = px(959, 0);
+        assert!(
+            corner[..3].iter().all(|&c| c.abs_diff(179) <= 1),
+            "{slide_name}: the focus corner paints the pos-0 stop, matching \
+             PowerPoint's own peak value: {corner:?}"
+        );
+        // ... and the rectangle's middle, the old model's focus, is NOT the
+        // first stop: the export has 171 there.
+        let middle = px(792, 7);
+        assert!(
+            middle[..3].iter().all(|&c| c.abs_diff(171) <= 2),
+            "{slide_name}: (792, 7) is 168 px along the top edge from the \
+             focus, not the focus: {middle:?} vs the export's 171"
         );
         // The whole-canvas white this slice removes.
         assert_ne!(
