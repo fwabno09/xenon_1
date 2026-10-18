@@ -4578,15 +4578,49 @@ fn collect_text_runs(
 /// of the element's own [`UnknownBag`], the same way every other
 /// unmodeled-property reader in this crate reaches its element.
 ///
-/// **`textNoShape` and `textPlain` deliberately resolve to `None`.**
+/// **`textNoShape` and `textPlain` deliberately resolve to `None`**, and
+/// for two different reasons.
+///
 /// `textNoShape` is ECMA's own "no warp", and PowerPoint writes it on
 /// essentially every ordinary text box (24 corpus fixtures author it,
-/// none of them WordArt). `textPlain` is a single flat band, i.e. the
-/// identity envelope — modeling it would change nothing about where its
-/// glyphs land but *would* opt its shape into the fit-to-shape sizing
-/// below, which is a much larger behavioural claim than this function has
-/// evidence for. Both therefore keep rendering exactly as they always
-/// have.
+/// none of them WordArt). Nothing about it is in question.
+///
+/// **`textPlain` is a different case: PowerPoint really does fit it, and
+/// reproducing that fit measures worse.** The evidence that it fits is
+/// not in doubt. `Test_Examples/pptx/
+/// lo_oox_tdf125085_WordArtFontTheme.pptx` puts its text box at `off
+/// 720000,720000` with `ext 2160000,2160000` — a rect of `75.6..302.4`
+/// on both axes at 96 DPI — and PowerPoint's own export paints its two
+/// Hebrew lines into an ink box of exactly `(75, 75)-(302, 302)`, flush
+/// on all four sides. LibreOffice renders the identical box. The deck
+/// authors `sz="3600"`; honouring it paints `120x86`, **17% of
+/// PowerPoint's own ink**, which makes this the second-emptiest point in
+/// this corpus.
+///
+/// Both ways of reproducing it were built and measured against that
+/// export, and **both are worse than painting the authored size**:
+///
+/// * fit, plus one flat band per paragraph: the ink box comes out
+///   `(75, 76)-(298, 301)` and the ink ratio `0.17 -> 1.04` — geometry
+///   essentially exact — and blur goes **3.447 -> 3.688**.
+/// * fit alone, no band, so the lines keep their natural spacing: ink
+///   ratio `0.58`, blur **3.447 -> 3.884**.
+///
+/// The reason is the substitute face, not the fit. This deck's theme
+/// names `Noto Serif`, which this engine does not bundle, so its Hebrew
+/// is painted by whichever bundled face covers the script — and that
+/// face is wider per unit height than PowerPoint's own fallback (the
+/// widest line fits the rect's width to 4px while coming out 17% short
+/// vertically). At the authored size that mismatch covers 17% of
+/// PowerPoint's ink and mostly misses; at the fitted size it covers all
+/// of it and lands in the wrong shape, which this metric scores worse.
+/// LibreOffice's 3.567 on the same point sits between the two, so
+/// shipping either version would hand it this slide.
+///
+/// Recorded rather than left as "no evidence": the evidence now exists
+/// and points the other way, and the thing to revisit is the **face**,
+/// not the fit. A bundled face whose Hebrew matches PowerPoint's own
+/// fallback aspect would make the fit the obvious win it looks like.
 fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
     let body_pr = shape.body.as_ref()?.body_pr.as_deref()?;
     let bytes = body_pr
