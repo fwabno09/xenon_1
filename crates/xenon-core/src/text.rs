@@ -3233,6 +3233,34 @@ fn placeholder_lst_style_caps(
 /// them instead would paint them at full height, a visibly wrong answer
 /// dressed as support. It is one single occurrence in the entire corpus,
 /// and stays honestly unimplemented.
+/// Whether a run's text, **as it will be set**, is all capitals --
+/// at least one cased letter and no lower-case one.
+///
+/// This is the key [`crate::fonts::typeface_width_scale_pct1000`] uses
+/// to choose between a family's capital and lower-case width ratios, and
+/// it deliberately asks about the painted glyphs rather than about
+/// `a:rPr@cap`: a run typed in capitals sets exactly the glyphs a
+/// capitalised one does, and wants exactly the same correction. By the
+/// time a [`ResolvedTextRun`] exists its `text` has already had
+/// [`apply_caps`] run over it, so this reads the final string.
+///
+/// An uncased run -- digits, punctuation, CJK -- answers `false`, which
+/// routes it to the lower-case ratio. That is the right default and not
+/// a guess: every family's single measured ratio was taken over
+/// mixed-case corpus text, so `false` is the number those rows already
+/// carry.
+#[must_use]
+pub fn text_is_all_caps(text: &str) -> bool {
+    let mut saw_cased = false;
+    for c in text.chars() {
+        if c.is_lowercase() {
+            return false;
+        }
+        saw_cased |= c.is_uppercase();
+    }
+    saw_cased
+}
+
 pub(crate) fn apply_caps(text: &str, caps: CapsKind) -> std::borrow::Cow<'_, str> {
     match caps {
         CapsKind::All => std::borrow::Cow::Owned(text.to_uppercase()),
@@ -4701,7 +4729,9 @@ fn word_art_run_advance_emu(
     // `100_000` is a no-op, which is every metric-identical
     // substitution and so almost every WordArt run.
     let scale = word_art_run_typeface(shape, run, font_scheme)
-        .map_or(100_000, |t| crate::fonts::typeface_width_scale_pct1000(&t, true));
+        .map_or(100_000, |t| {
+            crate::fonts::typeface_width_scale_pct1000(&t, true, text_is_all_caps(&run.text))
+        });
     if scale == 100_000 {
         return total;
     }
@@ -6904,6 +6934,28 @@ mod tests {
 
     /// A run's own `a:rPr@cap="all"` upper-cases the text this engine
     /// paints (ECMA-376 §21.1.2.3.13).
+    /// [`text_is_all_caps`] asks about the glyphs that will be painted,
+    /// not about `a:rPr@cap` -- a run typed in capitals sets the same
+    /// glyphs a capitalised one does.
+    #[test]
+    fn text_is_all_caps_reads_the_string_not_the_attribute() {
+        for yes in ["STRATEGY", "A", "SECTION HEADER 2010", "E-AUTH LEVEL 1"] {
+            assert!(text_is_all_caps(yes), "{yes}");
+        }
+        for no in ["Strategy", "strategy", "sTRATEGY", "Section Header"] {
+            assert!(!text_is_all_caps(no), "{no}");
+        }
+        // No cased letter at all -- digits, punctuation, an empty run,
+        // CJK -- answers `false`, which routes to the lower-case ratio
+        // every family's single measured number already carries.
+        for uncased in ["", "2010", "  ", "-", "\u{55c0}\u{55c0}"] {
+            assert!(
+                !text_is_all_caps(uncased),
+                "{uncased:?} has no cased letter and must not claim capitals"
+            );
+        }
+    }
+
     #[test]
     fn cap_all_on_the_runs_own_r_pr_uppercases_the_painted_text() {
         let (clr_map, scheme) = empty_clr_map_and_scheme();

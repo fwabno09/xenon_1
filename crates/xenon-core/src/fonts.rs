@@ -593,7 +593,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// 2048 px for the reason the note below gives — the regular cut's
 /// correction is a third of one percent.
 #[must_use]
-pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
+pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) -> i32 {
     let t = typeface.trim_ascii();
     if t.eq_ignore_ascii_case("Cambria") {
         // **The one pairing that was assumed metric-identical and is
@@ -791,12 +791,49 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool) -> i32 {
         // and there are two of them, which is exactly what the
         // size-weighting says.
         //
-        // **What this does NOT fix.** slide9's title is still 1.489 of
-        // its own 1.831 blur after this change, against LibreOffice's
-        // 0.446 for the same band: LibreOffice can open the real
-        // Franklin Gothic Medium installed on this machine, and a width
-        // ratio corrects the line, never the letterforms.
-        104_283
+        // **One scalar could not serve both cases, and now it does not
+        // have to.** The three runs disagree along one axis and only
+        // one: the two capitalised titles want `1.04721` and `1.05676`,
+        // the mixed-case sentence `1.02868`. That is not noise -- a
+        // capital and a lower-case letter are different glyphs, and
+        // Franklin Gothic's differ from Carlito Bold's by different
+        // amounts -- so the ratio is keyed on which of them a run
+        // actually sets.
+        //
+        // Measured by sweeping this one row against the three points it
+        // reaches, every other row held fixed:
+        //
+        // | ratio     | s11 (mixed) | themes s8 (caps) | themes s9 (caps) |
+        // |-----------|-------------|------------------|------------------|
+        // | `1.02975` | **3.294**   | 1.953            | 2.368            |
+        // | `1.04283` | 3.675       | 1.789            | 1.831            |
+        // | `1.05260` | 3.892       | **1.579**        | **1.623**        |
+        //
+        // Each case's own best is its own measured number, and taking
+        // both is worth `-0.799` against the single blended one.
+        //
+        // **Keyed on the text as SET, not on `@cap`**, which is the more
+        // general statement of the same thing: a run typed in capitals
+        // sets the same glyphs as one capitalised by `a:rPr@cap="all"`,
+        // and wants the same correction. See
+        // [`crate::text::text_is_all_caps`].
+        //
+        // **Three runs, two numbers, and that is stated rather than
+        // dressed up.** The caps figure has two independent runs behind
+        // it that agree to within 1%; the mixed-case one has a single
+        // run. A fourth run of either kind is the thing that would test
+        // this split rather than confirm it.
+        //
+        // **What this does NOT fix.** slide9's title is still the
+        // dominant share of its own blur against LibreOffice's for the
+        // same band: LibreOffice can open the real Franklin Gothic
+        // Medium installed on this machine, and a width ratio corrects
+        // the line, never the letterforms.
+        if all_caps {
+            105_260
+        } else {
+            102_975
+        }
     } else if t.eq_ignore_ascii_case("Franklin Gothic Book") {
         // A separate family name from `Medium`, not a weight of it, and
         // not heavy -- so this one really does take two numbers. The
@@ -2805,12 +2842,12 @@ mod tests {
     /// it occurs.
     #[test]
     fn typeface_width_scale_matches_the_measured_ratios() {
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false), 96_620);
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false, false), 96_620);
         // Same ratio for its bold: its bold runs stay on the regular
         // substitute face (`authored_face_has_no_bold`).
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true), 96_620);
-        assert_eq!(typeface_width_scale_pct1000("Verdana", false), 114_090);
-        assert_eq!(typeface_width_scale_pct1000("Verdana", true), 118_790);
+        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true, false), 96_620);
+        assert_eq!(typeface_width_scale_pct1000("Verdana", false, false), 114_090);
+        assert_eq!(typeface_width_scale_pct1000("Verdana", true, false), 118_790);
     }
 
     /// **The weight is not a refinement, it is the difference between a
@@ -2827,8 +2864,8 @@ mod tests {
     fn typeface_width_scale_depends_on_the_weight_where_the_faces_differ() {
         // Verdana has a real bold, wider still than Liberation Sans
         // Bold, so its bold runs need MORE correction than its regular.
-        let verdana_regular = typeface_width_scale_pct1000("Verdana", false);
-        let verdana_bold = typeface_width_scale_pct1000("Verdana", true);
+        let verdana_regular = typeface_width_scale_pct1000("Verdana", false, false);
+        let verdana_bold = typeface_width_scale_pct1000("Verdana", true, false);
         assert!(
             verdana_bold > verdana_regular,
             "a real bold that is wider still needs more correction"
@@ -2844,8 +2881,8 @@ mod tests {
         for name in ["Lucida Sans Unicode", "lucida sans unicode"] {
             assert!(authored_face_has_no_bold(name), "{name}");
             assert_eq!(
-                typeface_width_scale_pct1000(name, true),
-                typeface_width_scale_pct1000(name, false),
+                typeface_width_scale_pct1000(name, true, false),
+                typeface_width_scale_pct1000(name, false, false),
                 "{name}: both weights are set in the same substitute face"
             );
         }
@@ -2889,7 +2926,7 @@ mod tests {
         ] {
             for bold in [false, true] {
                 assert_eq!(
-                    typeface_width_scale_pct1000(name, bold),
+                    typeface_width_scale_pct1000(name, bold, false),
                     100_000,
                     "{name} (bold={bold}) must be left uncorrected"
                 );
@@ -2912,11 +2949,11 @@ mod tests {
     fn garamond_moves_to_a_serif_and_palatino_deliberately_does_not() {
         assert_eq!(family_for_typeface("Garamond"), FontFamily::Tinos);
         assert_eq!(family_for_typeface("  garamond  "), FontFamily::Tinos);
-        assert_eq!(typeface_width_scale_pct1000("Garamond", false), 95_274);
-        assert_eq!(typeface_width_scale_pct1000("Garamond", true), 95_274);
+        assert_eq!(typeface_width_scale_pct1000("Garamond", false, false), 95_274);
+        assert_eq!(typeface_width_scale_pct1000("Garamond", true, false), 95_274);
 
         assert_eq!(family_for_typeface("Palatino Linotype"), FontFamily::Carlito);
-        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false), 100_000);
+        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false, false), 100_000);
 
         // Exact, not prefix.
         assert_eq!(family_for_typeface("Garamond Premier Pro"), FontFamily::Carlito);
@@ -2942,22 +2979,22 @@ mod tests {
     #[test]
     fn the_three_near_exact_pairings_reach_their_own_families() {
         assert_eq!(family_for_typeface("Calibri Light"), FontFamily::Carlito);
-        assert_eq!(typeface_width_scale_pct1000("Calibri Light", false), 98_687);
-        assert_eq!(typeface_width_scale_pct1000("  calibri LIGHT  ", true), 98_687);
+        assert_eq!(typeface_width_scale_pct1000("Calibri Light", false, false), 98_687);
+        assert_eq!(typeface_width_scale_pct1000("  calibri LIGHT  ", true, false), 98_687);
 
         assert_eq!(family_for_typeface("Arial Narrow"), FontFamily::LiberationSans);
-        assert_eq!(typeface_width_scale_pct1000("Arial Narrow", false), 82_016);
-        assert_eq!(typeface_width_scale_pct1000("arial narrow", true), 82_016);
+        assert_eq!(typeface_width_scale_pct1000("Arial Narrow", false, false), 82_016);
+        assert_eq!(typeface_width_scale_pct1000("arial narrow", true, false), 82_016);
 
         assert_eq!(family_for_typeface("Consolas"), FontFamily::Cousine);
-        assert_eq!(typeface_width_scale_pct1000("Consolas", false), 91_619);
-        assert_eq!(typeface_width_scale_pct1000("CONSOLAS", true), 91_619);
+        assert_eq!(typeface_width_scale_pct1000("Consolas", false, false), 91_619);
+        assert_eq!(typeface_width_scale_pct1000("CONSOLAS", true, false), 91_619);
 
         // Exact, never a prefix: these three neighbours are different
         // designs and must stay unmeasured.
         for other in ["Calibri Light Italic", "Arial Narrow Bold", "Consolas Mono"] {
             assert_eq!(
-                typeface_width_scale_pct1000(other, false),
+                typeface_width_scale_pct1000(other, false, false),
                 100_000,
                 "{other} is unmeasured and must be left uncorrected"
             );
@@ -2993,8 +3030,8 @@ mod tests {
     /// weights take different numbers, as `Verdana`'s and `Tahoma`'s do.
     #[test]
     fn the_cambria_pairing_is_not_metric_identical() {
-        assert_eq!(typeface_width_scale_pct1000("Cambria", false), 103_954);
-        assert_eq!(typeface_width_scale_pct1000("Cambria", true), 101_968);
+        assert_eq!(typeface_width_scale_pct1000("Cambria", false, false), 103_954);
+        assert_eq!(typeface_width_scale_pct1000("Cambria", true, false), 101_968);
         assert_eq!(
             family_for_typeface("Cambria"),
             FontFamily::Caladea,
@@ -3004,7 +3041,7 @@ mod tests {
         // different family and must not pick this correction up.
         for other in ["Cambria Math", "Cambria Bold", "Cambrian"] {
             assert_eq!(
-                typeface_width_scale_pct1000(other, false),
+                typeface_width_scale_pct1000(other, false, false),
                 100_000,
                 "{other} is unmeasured and must be left uncorrected"
             );
@@ -3016,10 +3053,10 @@ mod tests {
     #[test]
     fn typeface_width_scale_trims_and_ignores_ascii_case() {
         assert_eq!(
-            typeface_width_scale_pct1000("  lucida sans UNICODE  ", false),
+            typeface_width_scale_pct1000("  lucida sans UNICODE  ", false, false),
             96_620
         );
-        assert_eq!(typeface_width_scale_pct1000("VERDANA", true), 118_790);
+        assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 118_790);
     }
 
     /// **`Lucida Sans Unicode` is the one name that leaves the Liberation
@@ -3042,14 +3079,14 @@ mod tests {
     fn century_gothic_reaches_liberation_sans_with_the_smallest_residual() {
         for name in ["Century Gothic", "  century gothic  "] {
             assert_eq!(family_for_typeface(name), FontFamily::LiberationSans, "{name}");
-            assert_eq!(typeface_width_scale_pct1000(name, false), 102_506, "{name}");
+            assert_eq!(typeface_width_scale_pct1000(name, false, false), 102_506, "{name}");
             // One number: no corpus run authors `@b` on this family, so
             // only the regular pairing is measured, and applying it to a
             // bold run is the smaller error than leaving it uncorrected.
-            assert_eq!(typeface_width_scale_pct1000(name, true), 102_506, "{name}");
+            assert_eq!(typeface_width_scale_pct1000(name, true, false), 102_506, "{name}");
         }
         // Exact, not prefix: a different family must not pick it up.
-        assert_eq!(typeface_width_scale_pct1000("Century Schoolbook", false), 100_000);
+        assert_eq!(typeface_width_scale_pct1000("Century Schoolbook", false, false), 100_000);
         assert_eq!(family_for_typeface("Century"), FontFamily::Carlito);
     }
 
@@ -3080,7 +3117,7 @@ mod tests {
         // different designs and this arm does not claim them.
         for other in ["Franklin Gothic", "Franklin Gothic Heavy", "Franklin Gothic Demi"] {
             assert_eq!(
-                typeface_width_scale_pct1000(other, false),
+                typeface_width_scale_pct1000(other, false, false),
                 100_000,
                 "{other} is unmeasured and must be left uncorrected"
             );
@@ -3105,15 +3142,41 @@ mod tests {
             typeface_is_heavy("Franklin Gothic Medium"),
             "the Medium cut always selects the bold substitute"
         );
-        // Measured on the text as SET -- `cap="all"` resolved -- over
-        // every corpus run that reaches this family, size-weighted. See
-        // the arm itself for the three runs and the A/B.
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", false), 104_283);
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Medium", true), 104_283);
+        // **Two numbers, keyed on the text as SET.** Franklin Gothic
+        // sets capitals relatively wider against Carlito Bold than it
+        // sets lower case, and the three corpus runs that reach this
+        // family split cleanly along exactly that line. The arm itself
+        // carries the sweep that measured both.
+        assert_eq!(
+            typeface_width_scale_pct1000("Franklin Gothic Medium", false, true),
+            105_260,
+            "capitals"
+        );
+        assert_eq!(
+            typeface_width_scale_pct1000("Franklin Gothic Medium", false, false),
+            102_975,
+            "anything else"
+        );
+        // The weight is not a second axis here: this name always lands
+        // in the bold face, so `@b` cannot change the answer.
+        assert_eq!(
+            typeface_width_scale_pct1000("Franklin Gothic Medium", true, true),
+            typeface_width_scale_pct1000("Franklin Gothic Medium", false, true)
+        );
+        // Every other family measured one number over mixed-case corpus
+        // text and still carries exactly that, whichever case it is
+        // handed -- the new key changes nothing it was not measured for.
+        for name in ["Cambria", "Verdana", "Tahoma", "Arial Narrow", "Garamond"] {
+            assert_eq!(
+                typeface_width_scale_pct1000(name, false, true),
+                typeface_width_scale_pct1000(name, false, false),
+                "{name} has one measured ratio and must answer with it either way"
+            );
+        }
 
         assert!(!typeface_is_heavy("Franklin Gothic Book"));
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", false), 102_888);
-        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", true), 100_317);
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", false, false), 102_888);
+        assert_eq!(typeface_width_scale_pct1000("Franklin Gothic Book", true, false), 100_317);
     }
 
     #[test]
@@ -3199,11 +3262,11 @@ mod tests {
     /// `100_000` would silently re-break every wrap this intake fixed.
     #[test]
     fn the_lucida_correction_shrinks_where_every_other_one_grows() {
-        let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false);
+        let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false, false);
         assert!(lucida < 100_000, "DejaVu Sans is wider than Lucida: {lucida}");
         for wider in ["Verdana", "Arial Black", "Tahoma"] {
             assert!(
-                typeface_width_scale_pct1000(wider, true) > 100_000,
+                typeface_width_scale_pct1000(wider, true, false) > 100_000,
                 "{wider} bold is corrected upward"
             );
         }
@@ -3229,11 +3292,11 @@ mod tests {
     /// is a genuinely wider design than Liberation Sans Bold.
     #[test]
     fn typeface_width_scale_for_tahoma_is_weight_keyed() {
-        assert_eq!(typeface_width_scale_pct1000("Tahoma", false), 99_678);
-        assert_eq!(typeface_width_scale_pct1000("Tahoma", true), 105_829);
-        assert_eq!(typeface_width_scale_pct1000("  tahoma ", false), 99_678);
+        assert_eq!(typeface_width_scale_pct1000("Tahoma", false, false), 99_678);
+        assert_eq!(typeface_width_scale_pct1000("Tahoma", true, false), 105_829);
+        assert_eq!(typeface_width_scale_pct1000("  tahoma ", false, false), 99_678);
         // A near name is not this family and takes no correction.
-        assert_eq!(typeface_width_scale_pct1000("Tahoma Negreta", false), 100_000);
+        assert_eq!(typeface_width_scale_pct1000("Tahoma Negreta", false, false), 100_000);
         // Not a heavy design, so it does not force the bold face.
         assert!(!typeface_is_heavy("Tahoma"));
     }
@@ -3264,7 +3327,7 @@ mod tests {
             "Segoe Print",
         ] {
             assert_eq!(
-                typeface_width_scale_pct1000(other, false),
+                typeface_width_scale_pct1000(other, false, false),
                 100_000,
                 "{other} is not Segoe UI and must take no correction"
             );
@@ -3282,14 +3345,14 @@ mod tests {
     /// because the metrics suggest it.
     #[test]
     fn typeface_width_scale_for_segoe_ui_is_measured() {
-        assert_eq!(typeface_width_scale_pct1000("Segoe UI", false), 107_577);
+        assert_eq!(typeface_width_scale_pct1000("Segoe UI", false, false), 107_577);
         // Case and surrounding space are not part of the key, exactly as
         // for every other family here.
-        assert_eq!(typeface_width_scale_pct1000("  segoe ui  ", false), 107_577);
+        assert_eq!(typeface_width_scale_pct1000("  segoe ui  ", false, false), 107_577);
         // Both weights take the one measured ratio while only one is
         // measured. Pinned so that adding the bold figure is a visible
         // change to this assertion rather than a silent one.
-        assert_eq!(typeface_width_scale_pct1000("Segoe UI", true), 107_577);
+        assert_eq!(typeface_width_scale_pct1000("Segoe UI", true, false), 107_577);
         // Not a heavy design, so it does not force the bold face.
         assert!(!typeface_is_heavy("Segoe UI"));
     }
@@ -3322,8 +3385,8 @@ mod tests {
     /// measure a second ratio against.
     #[test]
     fn typeface_width_scale_for_arial_black_is_weight_independent() {
-        assert_eq!(typeface_width_scale_pct1000("Arial Black", true), 114_610);
-        assert_eq!(typeface_width_scale_pct1000("Arial Black", false), 114_610);
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", true, false), 114_610);
+        assert_eq!(typeface_width_scale_pct1000("Arial Black", false, false), 114_610);
         assert!(typeface_is_heavy("Arial Black"));
     }
 

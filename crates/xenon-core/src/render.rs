@@ -3967,7 +3967,11 @@ fn table_run_width_scale_pct1000(
         .as_deref()
         .or(theme_minor_latin)
         .map_or(100_000, |tf| {
-            crate::fonts::typeface_width_scale_pct1000(tf, bold)
+            crate::fonts::typeface_width_scale_pct1000(
+                tf,
+                bold,
+                crate::text::text_is_all_caps(&table_run_text(run)),
+            )
         })
 }
 
@@ -14927,8 +14931,13 @@ fn resolve_run_font(
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
     let font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    let width_scale_pct1000 =
-        typeface.map_or(100_000, |t| crate::fonts::typeface_width_scale_pct1000(t, bold));
+    let width_scale_pct1000 = typeface.map_or(100_000, |t| {
+        crate::fonts::typeface_width_scale_pct1000(
+            t,
+            bold,
+            crate::text::text_is_all_caps(&run.text),
+        )
+    });
     Some((
         bold,
         italic,
@@ -15413,8 +15422,13 @@ fn text_run_to_glyph_run(
     // `width_scale_pct1000` carried on the emitted run: both halves move
     // together, because widening a letter without widening its advance
     // would overlap its neighbour.
-    let width_scale_pct1000 =
-        typeface.map_or(100_000, |t| crate::fonts::typeface_width_scale_pct1000(t, bold));
+    let width_scale_pct1000 = typeface.map_or(100_000, |t| {
+        crate::fonts::typeface_width_scale_pct1000(
+            t,
+            bold,
+            crate::text::text_is_all_caps(&run.text),
+        )
+    });
     let glyphs_emu = if selected_is_the_shaping_font
         && shaping_sz_centipt == run.sz_centipt
         && width_scale_pct1000 == 100_000
@@ -21122,7 +21136,7 @@ mod build_glyph_runs_wrapping_tests {
         let cambria = run(Some("Cambria"), &mut cell);
         assert_eq!(
             table_run_width_scale_pct1000(&cambria, None, false),
-            crate::fonts::typeface_width_scale_pct1000("Cambria", false),
+            crate::fonts::typeface_width_scale_pct1000("Cambria", false, false),
             "the run's own family decides the ratio"
         );
         assert_ne!(
@@ -21132,7 +21146,7 @@ mod build_glyph_runs_wrapping_tests {
         );
         assert_eq!(
             table_run_width_scale_pct1000(&cambria, None, true),
-            crate::fonts::typeface_width_scale_pct1000("Cambria", true),
+            crate::fonts::typeface_width_scale_pct1000("Cambria", true, false),
             "weight-keyed, exactly as the table it reads is"
         );
         // A run naming no face takes the THEME's ratio, the same tier
@@ -21140,7 +21154,7 @@ mod build_glyph_runs_wrapping_tests {
         let bare = run(None, &mut cell);
         assert_eq!(
             table_run_width_scale_pct1000(&bare, Some("Verdana"), false),
-            crate::fonts::typeface_width_scale_pct1000("Verdana", false),
+            crate::fonts::typeface_width_scale_pct1000("Verdana", false, false),
             "no authored face -> the theme's minor latin"
         );
         // Nothing anywhere, and a metric-identical pairing, both leave
