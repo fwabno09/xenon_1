@@ -4,6 +4,71 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Legacy gamma-wrapped gradients blend through a sigma S-curve -- the
+  `poi_45541` family's 193 blur drops by 96.4, the corpus by 6.6%** (branch
+  `fidelity/gamma-sigma-gradient`, commit `f7fbba2`, cut from
+  `fidelity/lucida-liberation` `c0ff9d6`; not merged). The earlier
+  investigation recorded this family's master background as "a sigmoid no
+  colour space linearises" and advised against fitting one to a single
+  fixture. It is not a fit: three independent gradients in that master
+  (vertical two-stop background, horizontal two-stop title banner, horizontal
+  three-stop footer bar) all follow one named blend -- **interpolate in a
+  2.2-power space, with the blend weight an erf S-curve of the position over
+  two standard deviations** (GDI+'s "sigma bell" at focus 1, scale 1, as Wine
+  reimplements it), eased per pair of adjacent stops. Mean / max absolute
+  error against PowerPoint's own export, in code values (widest-range
+  channel): background 0.27 / 0.8 (was 8.5 / 17.8), banner 0.30 / 1.1 (was
+  20.0 / 35.7), bar 0.30 / 0.8 (was 9.7 / 19.3).
+
+  **How it was found**, because the method generalises: sample a clean row of
+  the export, divide out the known endpoint colours to get the blend fraction
+  `F(t)`, then ask which scalar `t'` makes plain interpolation in each
+  candidate space reproduce it. In linear light `t'(t)` came out symmetric
+  about 1/2 and matching `erf(2*sqrt2*t - sqrt2)` normalised to `0..1` to
+  within 0.007 at twelve positions -- the signature of an erf, not of a
+  fitted polynomial. Candidate models were then scored per row, mean error in
+  code values on the blue channel: plain sRGB 8.5, linear light with a linear
+  weight 7.8, linear light with smoothstep 1.2, sRGB-curve space with the erf
+  weight 0.45, pure 2.2-power space with the erf weight 0.27.
+
+  **What marks a gradient**: an `a:gamma`/`a:invGamma` wrapper inside a stop's
+  colour (the `.ppt` -> `.pptx` converter's `<a:gamma/><a:shade/>
+  <a:invGamma/>` idiom, see `ColorTransformOp::Gamma`), not a bare
+  `a:shade`/`a:tint`: `poi_backgrounds`' ordinary three-stop ramp matches
+  plain sRGB to within a code value and is pinned as a control. The whole
+  gradient takes the mode. **One measured exception**: the master's
+  translucent band (`bg1` at 50% alpha to a wrapped `bg1`) is plain sRGB with
+  linear alpha in the export, so a gradient with any stop whose alpha is not
+  255 falls back. No other fixture carries `a:gamma` at all (census of every
+  part of every deck), so the reach is exactly these 3 decks.
+
+  **Implementation**, all inside the integer-only colour path:
+  `xenon_layout::color::{GradientInterpolation, lerp_gamma_sigma8,
+  densify_gradient_stops_with}` (the old entry point is the `Srgb` form,
+  byte-identical), a 257-entry Q16.16 sigma table and a 256-entry Q1.30
+  power-2.2 table generated offline (Q16.16 would round the two darkest codes
+  together). `ResolvedGradient.interpolation` is set from the authored stops
+  at all six construction sites (`gradient_interpolation_of`), and the two
+  linear densify calls in `render.rs` pass it on. Path gradients untouched.
+
+  **Full-corpus A/B, all 3,383 ground-truth points, the project's `blur_abs`
+  (sigma 2.0), release builds, 90 s to render**: 3,353 byte-identical, 30
+  changed -- exactly the family's 30 slides -- all improved by 2.9 to 3.6, no
+  regression over 0.5, **aggregate -96.399 (1456.251 -> 1359.852)**. Slide 3
+  went 4.19 -> 0.94, slide 5 7.41 -> 4.43. What remains on those slides is
+  text and the 2-level offset of the translucent band, not the gradients.
+
+  **Tests**: nine in `xenon-layout` (the measured ramp at five positions,
+  agreement with an `f64` model over 5 pairs x 65 positions, endpoints, swap
+  symmetry, per-segment easing, hard steps, translucent fallback, `Srgb`
+  byte-identity, both tables against their formulas), three in
+  `xenon-core::theme` (wrapper vs bare shade, either half, background), and
+  `tests/render_gamma_sigma_e2e.rs`, which reads 10 background rows and 11
+  banner columns of `poi_45541_Footer` slide 5 against values taken from the
+  export plus the `poi_backgrounds` control (baseline renders violate 17 of
+  those 21 pins). Workspace `--no-fail-fast`: 3,299 passed / 12 failed, the
+  same 12 as `c0ff9d6`.
+
 - **Liberation Sans vendored as the Arial/Helvetica substitute** (branch
   `fidelity/font-arial`, `docs/decisions/font-intake-004-liberation-sans.md`):
   Arial was the largest single block of this engine's remaining corpus
