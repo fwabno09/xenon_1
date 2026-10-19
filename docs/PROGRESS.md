@@ -4,6 +4,68 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's text is grid-fitted: glyph heights and the baseline land on
+  whole pixels** (branch `fidelity/vertical-glyph-fit`, stacked on
+  `fidelity/wingdings-circle-bullet` 08aeaaa; not merged). An 18 pt Calibri `L`
+  is exactly 15 rows tall with a crisp top and bottom in PowerPoint's export
+  (`gslides_002_text_heavy_4sl` slide 1, rows 232-246); this engine's Carlito
+  drew it 15.5 rows and soft, and every line sat a fraction of a row off the
+  export's. `xenon-core/src/glyph_zones.rs` now holds 14 measured tables
+  (Calibri regular/bold/light, Arial regular/bold/bold-italic, Times New Roman
+  four styles, Courier New regular/bold, Cambria regular/bold): the whole-pixel
+  height of a capital, x-height, ascender and descender at every integer em
+  size from 8 to 135 px, read from the REAL installed faces through skrifa's
+  TrueType interpreter (y-only), so no font is read at run time.
+  `GlyphRunPaint::glyph_zones` carries a run's table when its authored typeface
+  has one; `xenon-raster` then maps the substitute's own zone heights onto
+  those rows (`VerticalFit`, a piecewise-linear y map: descender, baseline,
+  x-height, capital, ascender; slope 1 beyond) and sets the line's baseline on a
+  whole pixel (`snap_hinted_baseline`: `floor(exact + 43/256)`, a master unit
+  rounded up to the engine's 1/256 px quantum). Only an upright, unwarped run
+  drawn from a real face at 8 px or more is touched; every other typeface draws
+  exactly as before.
+
+  **Measured over all 3,383 points against the bullet tip: 836
+  byte-identical, 2,547 changed, 2,336 better (-49.03 in all), 183 worse
+  (+16.86), net -32.15, corpus 1252.175 -> 1220.02.** By family: `gslides`
+  long_outline -10.7 (1,625 slides), mixed_alignment -7.4, text_heavy -6.3,
+  `Vertiefungsvortrag_elektronik` -3.4, `poi_60810` -2.8, `poi_customGeo` -2.7.
+  The worse ones are Arial decks where the baseline rule below is a stand-in:
+  `poi_ececapstonespring2012` +1.97, `poi_2411-Performance_Up` +1.65, the three
+  `poi_45541` decks +1.05 each, `poi_aptia` +0.87; three slides over 0.5
+  (`poi_customGeo_s25` +0.68). Four-bullets e2e tolerance moved to 1.5 px for
+  the 45541 second bullet, which is one row off for that reason.
+
+  **How it was established** (all in one session, 664-slide subset, base
+  494.846): fit alone +10.7, baseline floor alone +12.4, skrifa's own hinting of
+  the bundled fonts +4.8 / +1.3 (+30 with the floor: Carlito's hints are not
+  Calibri's), **fit plus floor -8.3 with heights rounded, -20.8 with the real
+  interpreter's heights**. Rounding the unhinted height agrees with the
+  interpreter in only 69-83% of (size, zone) cells; the tables are therefore
+  data, one character per size. Baseline bias scan with the fit on: 0 -8.3,
+  0.12 -9.9, 1/6 -15.1, 0.20 -14.2, 0.30 -14.6, **0.35 +9.6**, round +18.0 --
+  the optimum and the cliff are one master unit (1/6 px) and two.
+
+  **PowerPoint itself was driven as a calibration oracle** (it is installed;
+  hidden COM instance, 42 slides in 8 s): generated decks with text boxes whose
+  inset steps through 1/24 px, exported and read back against the engine's exact
+  baselines. Findings, none implemented yet: (1) FIRST baseline row =
+  `round(Y0) + round(a)` with `Y0` the whole-pixel shape top plus the inset
+  (the inset is rounded to whole pixels), `a = r * em_px` and
+  `r = 1.2 * winAscent / (winAscent + winDescent)` of the authored face (Arial
+  .9724, Times .9656, Courier New .8819, Cambria .9726, **Calibri .936 where
+  this engine keeps Carlito's raw .95215**); 14/14 sizes fit for Arial, Times
+  and Calibri bold. (2) Later lines at 100% spacing: `round(Y0) + round(a +
+  n*p)`, `p = 1.2 em` exact (84.7% over 288 lines; every line of a box shifts
+  together when `Y0` crosses x.5). (3) `a:spcPct` other than 100: the pitch is
+  `s * 1.2 em` and the FIRST baseline is `a - 0.1*(1.2 em)` at 90% but only
+  about `a + 0.1*(1.2 em)` at 120% (Calibri 0.12 em, Arial 0.11 em) -- this
+  engine scales the ascent by `s` instead, a 1-2 px layout error on every such
+  paragraph. (4) Anchored `ctr`/`b` text fits none of the simple rounding rules
+  (best 70% on one line). Splitting the rounding exactly (`round(Y0) + round(y -
+  Y0)` with a 4.8 px inset) scored +51.3 over the subset, and -16.8 with
+  Calibri's ascent corrected, against -21.0 for the empirical rule above:
+  insets, anchors and spacing have to be modelled before the exact rule pays.
 - **Bullet size is inherited, and Wingdings `l` is a disc** (branch
   `fidelity/wingdings-circle-bullet`, stacked on `fidelity/master-unit-
   advances` 6bf012d; not merged). Found chasing `poi_45541_Footer` slide 5,
