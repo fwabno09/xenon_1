@@ -4,6 +4,50 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A logical palette no longer turns a whole WMF into the hatch
+  placeholder: `poi_alterman_security` slide 16's clip-art decodes** (branch
+  `fidelity/wmf-palette-records`, one commit on top of
+  `fidelity/wmf-bug64693-decode`; not merged). `image5.wmf` is a 776-record
+  vector drawing (119 polygons, 18 ellipses, 3 polylines, 104 PALETTERGB
+  brushes). Every record was already understood except four, plus one pen
+  style, and the decoder declines a whole file on any record it has not
+  understood:
+
+  1. **`META_CREATEPALETTE` / `META_SELECTPALETTE` / `META_REALIZEPALETTE`**
+     are validated and otherwise ignored. The `LOGPALETTE` must be
+     well-formed (version 0x0300, 1..=256 entries, exactly that many bytes)
+     and **holds an object-table slot** (`GdiObject::Palette`) like a font
+     does, because the table is positional and a palette that took no slot
+     would renumber every brush after it; `SELECTPALETTE` must name that
+     slot; `REALIZEPALETTE` carries no parameters. Nothing here resolves a
+     colour through the palette -- `PALETTERGB` states its own RGB -- so
+     `PALETTEINDEX` and `DIB_PAL_COLORS` still decline, pinned.
+  2. **`META_SETTEXTJUSTIFICATION`**, the `(0, 0)` reset form only (what the
+     file writes once and draws no text after). Any extra space to spread
+     declines: `paint_ext_text` does not model it.
+  3. **`PS_INSIDEFRAME` (6) pens**, three of them, each used only for a
+     `META_POLYLINE`. For a figure with no bounding rectangle the style is a
+     plain solid pen. For a rectangle, ellipse or arc GDI shrinks the figure
+     by half the pen width, which is not modelled, so a pen wider than one
+     unit on those records declines (`pen_shrinks_bounding_figures`); a
+     hairline one is an ordinary solid pen.
+
+  **Measured against PowerPoint's COM export, corpus A/B over all 3,383
+  measurement points: 3,382 byte-identical, 1 changed** --
+  `poi_alterman_security_s16` blur 6.716 -> 3.721 (-2.995), no regression.
+  The picture now matches the export at flat-colour points *exactly* (the
+  drawing's own palette colours: skin `[255,127,127]`, jacket `[0,223,255]`,
+  hair `[127,63,0]`), which the new real-file test pins at ten points. 13
+  unit tests (create/select/realize, the held slot, malformed palettes, the
+  inside-frame rules, every pen style still declined). Workspace:
+  3,319 passed / 12 failed, the identical 12 failures `fidelity/lucida-
+  liberation` already has.
+
+  Stated narrowings, not hidden: a pen wider than one device pixel still
+  strokes with butt caps and mitre joins where GDI's geometric pens are
+  round (invisible here: the three polylines are 7 logical units, 0.7 px at
+  the size the slide shows the picture); `PALETTEINDEX` stays declined for
+  want of a palette to read.
 - **WMF OLE-icon previews decode: `poi_bug64693` slide 1 and seven
   `poi_bug62513` slides stop falling back to the grid placeholder** (branch
   `fidelity/wmf-bug64693-decode`, commits `b263d5f` + `9cfe363`, two ahead
