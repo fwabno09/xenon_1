@@ -865,6 +865,26 @@ pub enum EditOpKind {
     /// `rtl` set. Contract: an attribute add/change on `a:pPr@rtl`; OR a
     /// fresh `a:pPr`.
     ParagraphDirectionSet,
+    /// [`crate::edit::set_shape_gradient_and_reserialize_recording`].
+    /// Contract: the fresh `a:gradFill` under the target shape's own
+    /// `p:spPr`, everything inside it, and — when the shape already had a
+    /// replaceable fill — that fill's removal.
+    ///
+    /// **This is the first contract here with a PREFIX clause rather
+    /// than an enumerated path set**, and the reason is that a gradient's
+    /// shape is not fixed: it carries between two and
+    /// [`crate::edit::MAX_GRADIENT_STOPS`] `a:gs` children, so the row
+    /// paths run `…/a:gsLst#0/a:gs#0`, `#1`, … with no bound this enum
+    /// could write down. Enumerating a fixed set would make the contract
+    /// wrong for every gradient but the two-stop case.
+    ///
+    /// The prefix clause is sound for the same reason the enumerated
+    /// insertion contracts are: the whole subtree is FRESH. Nothing under
+    /// a node that did not exist in the before-document can be a loss,
+    /// because there was nothing there to lose. What bounds this op is
+    /// the node the prefix is anchored to — `p:spPr`'s own single fill
+    /// slot — not the shape of what was written into it.
+    ShapeGradientSet,
     /// [`crate::edit::set_body_props_and_reserialize_recording`].
     /// Contract: an attribute add/change on the target shape's own
     /// `p:txBody/a:bodyPr`, limited to the six scalar attributes
@@ -3010,6 +3030,9 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // a pre-existing value can ever be the REMOVED side of a replace -- see
     // is_replaceable_fill_choice_tag's own doc comment.
     let removed_replaceable_fill = || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_fill_choice_tag(tag));
+    // Shape fills only -- see is_replaceable_shape_fill_tag's own doc
+    // comment for why the background and line ops must NOT use this one.
+    let removed_replaceable_shape_fill = || matches!(&delta.kind, DeltaKind::ElementRemoved { tag } if is_replaceable_shape_fill_tag(tag));
     // ParagraphBulletSet's own case (c) (a kind-change replace, e.g.
     // a:buChar -> a:buNone) -- see is_bullet_choice_tag's own doc comment
     // for why a:buBlip can never legitimately appear here.
@@ -3081,7 +3104,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             (delta.path == sp_pr
                 && (inserted_tag("a:solidFill")
                     || inserted_tag("a:noFill")
-                    || removed_replaceable_fill()))
+                    || removed_replaceable_shape_fill()))
                 || (delta.path == fill_solid
                     && (inserted_tag("a:srgbClr") || removed_color_choice()))
                 || (delta.path == fill_srgb && attr_touch("val"))
@@ -3121,6 +3144,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::ParagraphDirectionSet => {
             (delta.path == target_path && inserted_tag("a:pPr"))
                 || (delta.path == p_pr && attr_touch("rtl"))
+        }
+        EditOpKind::ShapeGradientSet => {
+            let grad_fill = format!("{sp_pr}/a:gradFill#0");
+            (delta.path == sp_pr
+                && (inserted_tag("a:gradFill") || removed_replaceable_shape_fill()))
+                || delta.path == grad_fill
+                || delta.path.starts_with(&format!("{grad_fill}/"))
         }
         EditOpKind::BodyPropsSet => {
             delta.path == body_pr
@@ -3414,18 +3444,47 @@ fn is_color_choice_tag(tag: &str) -> bool {
 /// than the ECMA group**, which also admits
 /// `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`.
 ///
-/// Both primitives reject those four up front
+/// Both primitives reject what they cannot read up front
 /// (`EditError::UnsupportedExistingFill` /
 /// `EditError::UnsupportedExistingLineFill`, each checked before
 /// `emit_edited_part` is ever called — see the reject blocks in
-/// `crate::edit`), so no run of either op can produce a delta that REMOVES
-/// one. Listing them here anyway would hand a future silently-overwriting
-/// regression a ready-made excuse: a gradient fill vanishing from a
-/// `p:spPr` would be reported `explained` instead of caught. That is the
-/// whole reason this pair of ops is contractible at all — see
+/// `crate::edit`), so no run of either op can produce a delta that
+/// REMOVES one of those. Listing them here anyway would hand a future
+/// silently-overwriting regression a ready-made excuse: a fill vanishing
+/// from a `p:spPr` would be reported `explained` instead of caught. That
+/// is the whole reason this pair of ops is contractible at all — see
 /// [`EditOpKind`]'s own doc comment.
+///
+/// **`a:gradFill` is deliberately absent HERE even though shape fills
+/// can now replace one.** That exception belongs to the two shape-fill
+/// ops alone, which gate it on a content-aware guard; it lives in
+/// [`is_replaceable_shape_fill_tag`], and putting it in this shared list
+/// instead would quietly disarm the background op's only protection.
+/// `a:blipFill`/`a:pattFill`/`a:grpFill` are absent from both, because
+/// no primitive can replace them at all.
 fn is_replaceable_fill_choice_tag(tag: &str) -> bool {
     matches!(tag, "a:noFill" | "a:solidFill")
+}
+
+/// The same question for the two SHAPE-fill ops, which can replace one
+/// more thing than the others can.
+///
+/// **Why this is a second predicate and not a widening of the first.**
+/// The narrow list above is shared by `SlideBackgroundSet` and
+/// `ShapeLineColorSet`, and those two have no content-aware guard in
+/// front of them: `set_slide_background` will happily overwrite an
+/// authored `a:gradFill` background, and this detector reporting that as
+/// `unexplained` is the ONLY thing that catches it. Widening the shared
+/// list silently removed that net — `loss.rs`'s own
+/// `detects_an_unsupported_pre_existing_bg_fill_removal_as_unexplained`
+/// caught the regression, which is exactly what it is for.
+///
+/// The two shape-fill ops are different: each checks
+/// `crate::lift::fill_choice_is_replaceable` before emitting anything,
+/// so a gradient they remove is by construction one whose every part
+/// this crate can write. There, a removal IS explained.
+fn is_replaceable_shape_fill_tag(tag: &str) -> bool {
+    is_replaceable_fill_choice_tag(tag) || tag == "a:gradFill"
 }
 
 // ---------------------------------------------------- target-path resolution

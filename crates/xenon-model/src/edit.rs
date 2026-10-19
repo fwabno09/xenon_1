@@ -497,6 +497,10 @@ use crate::emit::clone_graphic_frame_with_new_id;
 // Own cluster, own line, same posture as the others: the `a:pPr` attribute
 // edit `set_paragraph_props_and_reserialize_recording` takes.
 pub use crate::emit::{AlignEdit, BodyPropsEdit, ChildEdit, ParaPropsEdit};
+// Own cluster, own line: the gradient write surface `ShapeGradientEdit`
+// converges onto. Re-exported because a caller composing a gradient needs
+// to name these, and `crate::emit` is not the door they come in through.
+pub use crate::emit::{GradientKindWrite, GradientStopWrite, GradientWrite};
 use crate::tree::GraphicFrame;
 // Own line, same posture as the cluster above: [`SpPr`] is
 // [`find_transform_container_mut`]'s own return type, this slice's addition
@@ -621,6 +625,18 @@ pub enum EditError {
         shape_id: ObjectId,
         paragraph_index: u32,
         level: u8,
+    },
+    /// [`ShapeGradientEdit`] described a gradient this primitive will not
+    /// write: too few or too many stops, or a stop position outside
+    /// ECMA's `ST_PositiveFixedPercentage`.
+    ///
+    /// Separate from [`EditError::InvalidFillColor`], which stays the
+    /// answer for a stop whose COLOUR is malformed -- the two are
+    /// different mistakes and a caller fixes them differently.
+    InvalidGradient {
+        shape_id: ObjectId,
+        /// What specifically was wrong, already phrased for a reader.
+        detail: String,
     },
     /// A slide-lifecycle primitive was handed an index past the end of
     /// `p:sldIdLst`. Carries the real count so a caller learns the bound
@@ -1497,6 +1513,11 @@ impl core::fmt::Display for EditError {
                 "shape {}: paragraph {paragraph_index}: outline level {level} out of range                  (0..=8)",
                 shape_id.to_hex()
             ),
+            EditError::InvalidGradient { shape_id, detail } => write!(
+                f,
+                "shape {}: {detail}",
+                shape_id.to_hex()
+            ),
             EditError::SlideIndexOutOfRange { index, count } => write!(
                 f,
                 "slide index {index} is out of range (deck has {count} slide(s), 0-based)"
@@ -1653,8 +1674,11 @@ impl core::fmt::Display for EditError {
             ),
             EditError::UnsupportedExistingFill { shape_id, kind } => write!(
                 f,
-                "shape {}: p:spPr already has a fill choice ({kind:?}) this primitive does not \
-                 recognize/replace in v1 -- only a:noFill/a:solidFill are supported",
+                "shape {}: p:spPr already has a fill choice ({kind:?}) this primitive will \
+                 not overwrite, because it cannot read all of it. a:noFill and a:solidFill \
+                 are always replaceable; an a:gradFill is replaceable only when every part \
+                 of it is one this engine itself writes (sRGB stops, a:lin or a:path); \
+                 a:blipFill/a:pattFill/a:grpFill never are",
                 shape_id.to_hex()
             ),
             EditError::NoLineChangeRequested { shape_id } => write!(
@@ -2338,7 +2362,7 @@ pub fn set_run_style_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::RunStyle {
+        &EditKind::RunStyle {
             paragraph_index,
             run_index,
             color_edit,
@@ -2785,7 +2809,7 @@ pub fn set_run_text_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::RunText {
+        &EditKind::RunText {
             paragraph_index,
             run_index,
             text_edit,
@@ -3058,7 +3082,7 @@ pub fn set_shape_transform_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::ShapeTransform { xfrm_edit },
+        &EditKind::ShapeTransform { xfrm_edit },
     )
     .ok_or_else(|| EditError::Internal {
         detail: format!(
@@ -5853,6 +5877,97 @@ pub enum ShapeFillEdit {
     None,
 }
 
+/// One shape's gradient-fill request for
+/// [`set_shape_gradient_and_reserialize_recording`].
+///
+/// **Deliberately narrower than ECMA.**
+/// `CT_GradientFillProperties` admits any `EG_ColorChoice` per stop, a
+/// `@flip`, a `a:tileRect`, and a `a:lin`/`a:path` choice with its own
+/// `a:fillToRect`. This describes sRGB stops and one of two shapes --
+/// the subset a caller can express, and the same subset
+/// [`crate::lift::fill_choice_is_replaceable`] can read back. Those two
+/// have to agree: a gradient this type can write but that recognizer
+/// cannot read would be a gradient nothing could ever replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeGradientEdit {
+    /// Two or more stops. Order is the caller's; ECMA does not require
+    /// `@pos` to ascend and neither does this, because a deck authored
+    /// with descending stops is legal and re-sorting one would change
+    /// what it renders.
+    pub stops: Vec<(i32, String)>,
+    /// Linear at this angle in 60000ths of a degree, or radial when
+    /// `None`.
+    pub angle_60kdeg: Option<i32>,
+}
+
+/// The widest stop list this primitive will write.
+///
+/// ECMA sets no upper bound. This one exists so a malformed or hostile
+/// request cannot turn a few bytes of JSON into an unbounded element --
+/// the same bounded-input posture every other limit in this crate takes.
+/// Sixteen is comfortably past what any authoring tool offers (PowerPoint
+/// stops at ten).
+pub const MAX_GRADIENT_STOPS: usize = 16;
+
+/// Write an `a:gradFill` into one shape's `p:spPr` fill slot.
+///
+/// The gradient counterpart of [`set_shape_fill_and_reserialize`], and it
+/// shares that primitive's whole discipline: the same fill slot, the same
+/// schema position, the same refusal to overwrite a fill it cannot read,
+/// and the same byte-level reassembly.
+///
+/// # Errors
+/// [`EditError::InvalidFillColor`] for a stop colour that is not six hex
+/// digits; [`EditError::InvalidGradient`] for fewer than two stops, more
+/// than [`MAX_GRADIENT_STOPS`], or a stop position outside ECMA's
+/// `ST_PositiveFixedPercentage` (0..=100000); plus every identity and
+/// existing-fill error [`set_shape_fill_and_reserialize`] documents.
+pub fn set_shape_gradient_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    edit: &ShapeGradientEdit,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    // Validated before the package is opened, the same order
+    // `set_shape_fill_and_reserialize` checks its own colour in: a
+    // request that cannot be written should not cost a parse.
+    if edit.stops.len() < 2 || edit.stops.len() > MAX_GRADIENT_STOPS {
+        return Err(EditError::InvalidGradient {
+            shape_id,
+            detail: format!(
+                "a gradient needs 2 to {MAX_GRADIENT_STOPS} stops, not {}",
+                edit.stops.len()
+            ),
+        });
+    }
+    let mut stops = Vec::with_capacity(edit.stops.len());
+    for (pos, rgb_hex) in &edit.stops {
+        if !(0..=100_000).contains(pos) {
+            return Err(EditError::InvalidGradient {
+                shape_id,
+                detail: format!("stop position {pos} is outside 0..=100000"),
+            });
+        }
+        let normalized = parse_rgb_hex(rgb_hex).ok_or_else(|| EditError::InvalidFillColor {
+            shape_id,
+            rgb_hex: rgb_hex.clone(),
+        })?;
+        stops.push(GradientStopWrite {
+            pos_pct1000: *pos,
+            rgb_hex: rgb_hex_bytes(&normalized),
+        });
+    }
+    let write = FillWrite::Gradient(GradientWrite {
+        stops,
+        kind: match edit.angle_60kdeg {
+            Some(angle_60kdeg) => GradientKindWrite::Linear { angle_60kdeg },
+            None => GradientKindWrite::Radial,
+        },
+    });
+
+    write_shape_fill(pptx_bytes, part_name, shape_id, write)
+}
+
 /// **First-slice proof-of-primitive** -- see this module's own doc
 /// comment for the general "mutate a value, then re-save" posture every
 /// entry point in this module shares. Targets `p:spPr`'s own DIRECT
@@ -5956,6 +6071,23 @@ pub fn set_shape_fill_and_reserialize_recording(
         ShapeFillEdit::None => FillWrite::NoFill,
     };
 
+    write_shape_fill(pptx_bytes, part_name, shape_id, write)
+}
+
+/// Everything a fill write does after deciding WHAT to write: open the
+/// package, resolve the shape, check the existing fill is one we may
+/// replace, re-emit that one part and reassemble.
+///
+/// Factored out when `a:gradFill` became writable and a second entry
+/// point needed the identical tail. Keeping one copy is what makes the
+/// replaceability rule, the ChangeSet record and the schema placement
+/// provably the same for every fill kind rather than similar.
+fn write_shape_fill(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    write: FillWrite,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
 
@@ -5994,20 +6126,25 @@ pub fn set_shape_fill_and_reserialize_recording(
         // (keeps EditKind free of a threaded scan result).
         let (existing_fill, _existing_ln) =
             crate::lift::scan_sp_pr_fill_and_ln(&tree, sp_pr.at.node);
+        // **"Could we have written this?", not "which tag is it?"**
+        // The rule has always been that this primitive refuses to
+        // overwrite a fill it cannot read. That used to mean exactly
+        // `a:noFill`/`a:solidFill`, because nothing else was writable.
+        // Now that an `a:gradFill` can be written, one whose every part
+        // is this crate's own vocabulary holds nothing a rewrite would
+        // lose -- and refusing it anyway would make a gradient permanent
+        // once applied. See `crate::lift::fill_choice_is_replaceable`.
         if let Some(existing) = existing_fill {
-            match existing.kind {
-                FillChoiceKind::NoFill | FillChoiceKind::Solid => {}
-                other => {
-                    return Err(EditError::UnsupportedExistingFill {
-                        shape_id,
-                        kind: other,
-                    });
-                }
+            if !crate::lift::fill_choice_is_replaceable(&tree, existing.at.node, existing.kind) {
+                return Err(EditError::UnsupportedExistingFill {
+                    shape_id,
+                    kind: existing.kind,
+                });
             }
         }
     };
 
-    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, EditKind::ShapeFill { write })
+    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, &EditKind::ShapeFill { write })
         .ok_or_else(|| EditError::Internal {
             detail: format!(
                 "{part_name}: shape identity resolved during lookup but not during re-emit"
@@ -6240,7 +6377,7 @@ pub fn set_shape_line_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::ShapeLine { write, w_touched },
+        &EditKind::ShapeLine { write, w_touched },
     )
     .ok_or_else(|| EditError::Internal {
         detail: format!(
@@ -6498,7 +6635,7 @@ pub fn set_paragraph_props_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::ParagraphProps {
+        &EditKind::ParagraphProps {
             paragraph_index,
             edit,
         },
@@ -6611,7 +6748,7 @@ pub fn set_body_props_and_reserialize_recording(
         return Err(EditError::ShapeHasNoBodyProps { shape_id });
     }
 
-    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, EditKind::BodyProps { edit })
+    let new_part_bytes = emit_edited_part(&tree, &lifted, shape_id, &EditKind::BodyProps { edit })
         .ok_or_else(|| EditError::Internal {
             detail: format!(
                 "{part_name}: shape identity resolved during validation but not during re-emit"
@@ -6901,7 +7038,7 @@ pub fn set_shape_shadow_and_reserialize_recording(
     };
 
     let new_part_bytes =
-        emit_edited_part(&tree, &lifted, shape_id, EditKind::ShapeShadow { write }).ok_or_else(
+        emit_edited_part(&tree, &lifted, shape_id, &EditKind::ShapeShadow { write }).ok_or_else(
             || EditError::Internal {
                 detail: format!(
                     "{part_name}: shape identity resolved during lookup but not during re-emit"
@@ -9285,7 +9422,7 @@ pub fn set_run_hyperlink_and_reserialize_recording(
         &tree,
         &lifted,
         shape_id,
-        EditKind::RunStyle {
+        &EditKind::RunStyle {
             paragraph_index,
             run_index,
             color_edit: ColorEdit::Untouched,

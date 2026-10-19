@@ -2093,6 +2093,182 @@ fn build_sppr(
     }
 }
 
+/// Can a fill choice of this kind, sitting at this node, be REPLACED
+/// without silently discarding authored detail?
+///
+/// **Why this exists at all.** The fill primitives refuse to overwrite a
+/// fill they cannot read -- see
+/// [`crate::edit::EditError::UnsupportedExistingFill`]. That rule is
+/// right, and it had a cheap implementation while the only writable
+/// fills were `a:noFill` and `a:solidFill`: anything else was by
+/// definition unreadable. Once this crate can WRITE an `a:gradFill`, the
+/// cheap version turns the rule into a trap -- a shape given a gradient
+/// could never be given anything else, by this crate or by the viewer on
+/// top of it, which is the same one-way corner `group_shapes`/
+/// `ungroup_shapes` had to be dug out of.
+///
+/// So the question is no longer "which tag is it" but "could we have
+/// written this": a gradient whose every element and attribute is one
+/// [`crate::emit::render_gradient_fill_bytes`] itself emits holds nothing
+/// this crate would lose. One carrying a scheme colour, a `a:tileRect`,
+/// an `@flip`, a gamma hint or any other authored detail does, and is
+/// refused exactly as before.
+pub(crate) fn fill_choice_is_replaceable(
+    tree: &RawTree,
+    node: usize,
+    kind: FillChoiceKind,
+) -> bool {
+    match kind {
+        // Nothing to lose: an explicit "paint nothing", or a flat colour
+        // this crate reads and rewrites wholesale.
+        FillChoiceKind::NoFill | FillChoiceKind::Solid => true,
+        FillChoiceKind::Gradient => gradient_is_recognized(tree, node),
+        // Not writable by this crate yet, so never replaceable by it.
+        FillChoiceKind::Picture | FillChoiceKind::Pattern | FillChoiceKind::Group => false,
+    }
+}
+
+/// True when every part of this `a:gradFill` is one this crate writes.
+///
+/// A whitelist, deliberately: an unknown attribute or an unexpected child
+/// makes the answer `false`, so a gradient richer than this crate's own
+/// vocabulary is preserved rather than flattened. See
+/// [`fill_choice_is_replaceable`] for why that matters.
+fn gradient_is_recognized(tree: &RawTree, node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    let Some((attrs, children)) = elem_parts(tree, node) else {
+        return false;
+    };
+    if !attrs_within(attrs, &[b"rotWithShape"]) {
+        return false;
+    }
+
+    let mut saw_stops = false;
+    let mut saw_shape = false;
+    for &child in children {
+        let Some((Family::Dml, local)) = ns.elem_name(tree, child) else {
+            return false;
+        };
+        match local {
+            b"gsLst" if !saw_stops => {
+                saw_stops = true;
+                if !stop_list_is_recognized(tree, &ns, child) {
+                    return false;
+                }
+            }
+            // The `a:lin`/`a:path` choice, at most one of either.
+            b"lin" if !saw_shape => {
+                saw_shape = true;
+                let Some((lin_attrs, lin_children)) = elem_parts(tree, child) else {
+                    return false;
+                };
+                if !lin_children.is_empty() || !attrs_within(lin_attrs, &[b"ang", b"scaled"]) {
+                    return false;
+                }
+            }
+            b"path" if !saw_shape => {
+                saw_shape = true;
+                if !radial_path_is_recognized(tree, &ns, child) {
+                    return false;
+                }
+            }
+            // `a:tileRect`, a second shape element, a repeated `a:gsLst`,
+            // or anything outside the DrawingML fill vocabulary.
+            _ => return false,
+        }
+    }
+    saw_stops && saw_shape
+}
+
+/// `a:gsLst`: nothing but `a:gs` stops, each `@pos` + one `a:srgbClr`.
+fn stop_list_is_recognized(tree: &RawTree, ns: &NsIndex, node: usize) -> bool {
+    let Some((attrs, children)) = elem_parts(tree, node) else {
+        return false;
+    };
+    if !attrs.is_empty() || children.is_empty() {
+        return false;
+    }
+    for &stop in children {
+        let Some((Family::Dml, b"gs")) = ns.elem_name(tree, stop) else {
+            return false;
+        };
+        let Some((stop_attrs, stop_children)) = elem_parts(tree, stop) else {
+            return false;
+        };
+        if !attrs_within(stop_attrs, &[b"pos"]) || stop_children.len() != 1 {
+            return false;
+        }
+        // Exactly one colour, and it must be the one kind this crate
+        // writes -- a scheme colour here is authored intent that a
+        // rewrite in sRGB would silently destroy.
+        let colour = stop_children[0];
+        let Some((Family::Dml, b"srgbClr")) = ns.elem_name(tree, colour) else {
+            return false;
+        };
+        let Some((colour_attrs, colour_children)) = elem_parts(tree, colour) else {
+            return false;
+        };
+        // A child here would be a modifier -- `a:alpha`, `a:lumMod`, … --
+        // which this crate neither reads nor rewrites.
+        if !colour_children.is_empty() || !attrs_within(colour_attrs, &[b"val"]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `a:path`: `@path` plus at most the one `a:fillToRect` this crate emits.
+fn radial_path_is_recognized(tree: &RawTree, ns: &NsIndex, node: usize) -> bool {
+    let Some((attrs, children)) = elem_parts(tree, node) else {
+        return false;
+    };
+    if !attrs_within(attrs, &[b"path"]) || children.len() > 1 {
+        return false;
+    }
+    match children.first() {
+        None => true,
+        Some(&rect) => {
+            let Some((Family::Dml, b"fillToRect")) = ns.elem_name(tree, rect) else {
+                return false;
+            };
+            let Some((rect_attrs, rect_children)) = elem_parts(tree, rect) else {
+                return false;
+            };
+            rect_children.is_empty()
+                && attrs_within(rect_attrs, &[b"l", b"t", b"r", b"b"])
+        }
+    }
+}
+
+/// An attribute or element name with any namespace prefix stripped.
+///
+/// A fourth private copy of a five-line helper that `crate::edit`,
+/// `crate::rels` and `crate::content_types` each already keep their own
+/// of -- the same "small fixed helper, independently duplicated per
+/// module" posture those three state, rather than promoting it to a
+/// shared home as a side effect of an unrelated feature.
+fn attr_local_name(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&b| b == b':') {
+        Some(colon) => name.get(colon + 1..).unwrap_or(b""),
+        None => name,
+    }
+}
+
+/// True when every attribute's LOCAL name is in `allowed`.
+///
+/// Namespace declarations are skipped: an `xmlns:a` on a nested element
+/// is a serialization detail, not authored styling, and rewriting the
+/// element reproduces the prefix from the document's own root anyway.
+fn attrs_within(attrs: &[RawAttr], allowed: &[&[u8]]) -> bool {
+    attrs.iter().all(|a| {
+        let name = a.name.as_slice();
+        if name == b"xmlns" || name.starts_with(b"xmlns:") {
+            return true;
+        }
+        allowed.contains(&attr_local_name(name))
+    })
+}
+
 /// **Not part of `lift_part`'s own permanent output** — a throwaway,
 /// on-demand scan of one already-lifted `p:spPr`'s DIRECT children for
 /// its own fill choice ([`FillChoice`]) and `a:ln` ([`LnProps`]),

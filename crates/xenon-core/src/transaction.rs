@@ -96,7 +96,7 @@ use xenon_model::tree::AlignKind;
 // caller-facing spellings onto.
 use xenon_model::tree::{CapsKind, StrikeKind};
 // The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
-use xenon_model::edit::{BodyPropsEdit, ParaPropsEdit};
+use xenon_model::edit::{BodyPropsEdit, ParaPropsEdit, ShapeGradientEdit};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{AnchorKind, WrapKind};
 
@@ -248,6 +248,8 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "delete_slide",
     "reorder_slide",
     "duplicate_slide",
+    // The fill choices beyond solid/none.
+    "set_shape_gradient",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -302,7 +304,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.8";
+pub(crate) const OP_SET_VERSION: &str = "0.9";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -441,6 +443,13 @@ pub(crate) enum TxnOp {
         shape_hex: String,
         paragraph: u32,
         edit: ParaPropsEdit,
+    },
+    /// `set_shape_gradient{target, stops, angle_60kdeg?}` — an
+    /// `a:gradFill` in the shape's own fill slot.
+    SetShapeGradient {
+        target: String,
+        shape_hex: String,
+        edit: ShapeGradientEdit,
     },
     /// `delete_slide{slide}` — a **slide-addressed** op, like `add_shape`
     /// and `set_slide_background`: it takes a 0-based index in
@@ -894,6 +903,7 @@ impl TxnOp {
             TxnOp::SetRunAttr { op, .. } => op.name(),
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
+            TxnOp::SetShapeGradient { .. } => "set_shape_gradient",
             TxnOp::DeleteSlide { .. } => "delete_slide",
             TxnOp::ReorderSlide { .. } => "reorder_slide",
             TxnOp::DuplicateSlide { .. } => "duplicate_slide",
@@ -928,6 +938,7 @@ impl TxnOp {
             | TxnOp::SetRunAttr { target, .. }
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
+            | TxnOp::SetShapeGradient { target, .. }
             | TxnOp::SetParagraphAlign { target, .. }
             | TxnOp::SetShapeFill { target, .. }
             | TxnOp::ReorderShapeZ { target, .. }
@@ -1031,6 +1042,7 @@ impl TxnOp {
             | TxnOp::SetRunAttr { shape_hex, .. }
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
+            | TxnOp::SetShapeGradient { shape_hex, .. }
             | TxnOp::SetParagraphAlign { shape_hex, .. }
             | TxnOp::SetShapeFill { shape_hex, .. }
             | TxnOp::ReorderShapeZ { shape_hex, .. }
@@ -1299,6 +1311,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_text_inset" => parse_set_body_attr(index, body, BodyAttrOp::Inset),
         "set_run_font" => parse_set_run_attr(index, body, RunAttrOp::Font),
         "set_run_highlight" => parse_set_run_attr(index, body, RunAttrOp::Highlight),
+        "set_shape_gradient" => parse_set_shape_gradient(index, body),
         "delete_slide" => parse_delete_slide(index, body),
         "reorder_slide" => parse_reorder_slide(index, body),
         "duplicate_slide" => parse_duplicate_slide(index, body),
@@ -1805,6 +1818,95 @@ fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp
         shape_hex,
         paragraph,
         edit,
+    })
+}
+
+/// `set_shape_gradient{target, stops:[{pos_pct1000, color_rgb}, …],
+/// angle_60kdeg?}`.
+///
+/// **`angle_60kdeg` absent means RADIAL, not "use a default angle".**
+/// The two gradient shapes ECMA offers here are a linear sweep and a
+/// radial burst, and a linear one is meaningless without an angle — so
+/// naming an angle picks linear and omitting one picks radial. A
+/// separate `kind` field would let a caller write `{"kind":"radial",
+/// "angle_60kdeg":5400000}` and be quietly ignored; this cannot be
+/// asked inconsistently.
+///
+/// `pos_pct1000` is ECMA's `ST_PositiveFixedPercentage`: 0..=100000,
+/// where 100000 is 100%. Stops are written in the order given; ECMA does
+/// not require them to ascend, and re-sorting a caller's list would
+/// change what it renders.
+fn parse_set_shape_gradient(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_gradient", body)?;
+    let target = required_string(index, "set_shape_gradient", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let raw = last_field(&fields, "stops").ok_or_else(|| {
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_gradient has no \"stops\" field"
+        ))
+    })?;
+    let elements = array_elements(raw).map_err(|e| {
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_gradient.stops must be an array: {e}"
+        ))
+    })?;
+
+    let mut stops: Vec<(i32, String)> = Vec::with_capacity(elements.len());
+    for (slot, element) in elements.iter().enumerate() {
+        let stop = object_fields(element).map_err(|e| {
+            invalid_arg(&format!(
+                "ops[{index}].set_shape_gradient.stops[{slot}] must be a JSON object: {e}"
+            ))
+        })?;
+        let pos = integer_field(index, "set_shape_gradient", &stop, "pos_pct1000")?
+            .ok_or_else(|| {
+                rejected(
+                    index,
+                    "set_shape_gradient",
+                    Some(&target),
+                    &format!("stops[{slot}] names no pos_pct1000"),
+                )
+            })?;
+        let pos = i32::try_from(pos).map_err(|_| {
+            rejected(
+                index,
+                "set_shape_gradient",
+                Some(&target),
+                &format!("stops[{slot}].pos_pct1000 {pos} is outside i32"),
+            )
+        })?;
+        let color = optional_string(index, "set_shape_gradient", &stop, "color_rgb")?
+            .ok_or_else(|| {
+                rejected(
+                    index,
+                    "set_shape_gradient",
+                    Some(&target),
+                    &format!("stops[{slot}] names no color_rgb"),
+                )
+            })?;
+        stops.push((pos, color));
+    }
+
+    let angle_60kdeg = match integer_field(index, "set_shape_gradient", &fields, "angle_60kdeg")? {
+        None => None,
+        Some(v) => Some(i32::try_from(v).map_err(|_| {
+            rejected(
+                index,
+                "set_shape_gradient",
+                Some(&target),
+                &format!("angle_60kdeg {v} is outside i32"),
+            )
+        })?),
+    };
+
+    Ok(TxnOp::SetShapeGradient {
+        target,
+        shape_hex,
+        edit: ShapeGradientEdit {
+            stops,
+            angle_60kdeg,
+        },
     })
 }
 
@@ -3161,6 +3263,7 @@ mod tests {
                 "delete_slide",
                 "reorder_slide",
                 "duplicate_slide",
+                "set_shape_gradient",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3215,7 +3318,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.8");
+        assert_eq!(OP_SET_VERSION, "0.9");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

@@ -617,6 +617,15 @@
       <h2>Appearance</h2>
       <div class="fieldGrid">
         <label for="fillHex">Fill</label><input id="fillHex" type="text" placeholder="RRGGBB">
+        <label for="gradTo">Gradient to</label><input id="gradTo" type="text" placeholder="RRGGBB">
+        <label for="gradAngle">Angle</label>
+        <select id="gradAngle">
+          <option value="5400000">Top to bottom</option>
+          <option value="0">Left to right</option>
+          <option value="2700000">Diagonal</option>
+          <option value="16200000">Bottom to top</option>
+          <option value="">Radial</option>
+        </select>
         <label for="align">Align</label>
         <select id="align">
           <option value="">(inherit)</option>
@@ -629,8 +638,14 @@
       <div class="btnRow">
         <button id="applyFill">Apply fill</button>
         <button id="clearFill">No fill</button>
+        <button id="applyGrad">Gradient</button>
         <button id="applyAlign">Apply align</button>
       </div>
+      <div class="hint">A gradient runs from <b>Fill</b> to <b>Gradient to</b>; pick
+        &ldquo;Radial&rdquo; for a burst from the centre instead of a sweep. A gradient can be
+        replaced later by another gradient or by a flat fill &mdash; but a gradient this
+        engine did not write (one using theme colours, say) is left alone rather than
+        flattened, and the engine says so when you try.</div>
       <div class="hint">&ldquo;No fill&rdquo; writes an explicit <code>a:noFill</code>, which is not
         the same as removing the fill &mdash; there is no op for returning a shape to inheriting
         one. &ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute.</div>
@@ -952,6 +967,7 @@
       <span>Add shapes</span>
       <span>Move, resize, rotate</span>
       <span>Fill &amp; outline</span>
+      <span>Gradients</span>
       <span>Drop shadow</span>
       <span>Layer order</span>
       <span>Group &amp; ungroup</span>
@@ -965,9 +981,8 @@
     </div>
 
     <div class="startFoot">
-      Thirty-eight editing operations, all of them the engine&rsquo;s own. Not yet possible:
-      gradient or picture fills &mdash; the engine has no building block for those.
-      Nothing leaves this machine.
+      Thirty-nine editing operations, all of them the engine&rsquo;s own. Not yet possible:
+      picture fills. Nothing leaves this machine.
     </div>
   </div>
 </div>
@@ -982,7 +997,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-eight ops) · save a copy · delete, duplicate and reorder slides — still no report export, no before/after compare, and no gradient or picture fills</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-nine ops) · save a copy · delete, duplicate and reorder slides · gradient fills — still no report export, no before/after compare, and no picture fills</span>
 </footer>
 
 <script>
@@ -2655,6 +2670,33 @@ async function toggleRunStyle(field) {
   await applyRunStyle({ [field]: !current });
 }
 
+/// Write a two-stop gradient from the Fill colour to the Gradient-to one.
+///
+/// Two stops rather than an editable list: the op takes up to sixteen,
+/// but a from/to pair is what a panel this size can ask for clearly, and
+/// a caller wanting more can compose the op directly.
+async function applyGradient() {
+  if (!selectedId) return;
+  const from = normHex("fillHex");
+  const to = normHex("gradTo");
+  if (!from || !to) {
+    logEdit("a gradient needs two colours: Fill and Gradient to, six hex digits each", "bad");
+    return;
+  }
+  const angle = $("gradAngle").value;
+  const op = {
+    target: selectedId,
+    stops: [
+      { pos_pct1000: 0, color_rgb: from },
+      { pos_pct1000: 100000, color_rgb: to },
+    ],
+  };
+  // An absent angle means radial -- see the op's own grammar. The empty
+  // option is how the panel says that, so it must NOT send the field.
+  if (angle !== "") op.angle_60kdeg = Number(angle);
+  await postEdit({ ops: [{ set_shape_gradient: op }] }, "set_shape_gradient");
+}
+
 async function applyFill(kind) {
   if (!selectedId) return;
   let fill;
@@ -3219,6 +3261,7 @@ $("applyStyle").addEventListener("click", () => applyRunStyle(null));
 $("styB").addEventListener("click", () => toggleRunStyle("bold"));
 $("styI").addEventListener("click", () => toggleRunStyle("italic"));
 $("styU").addEventListener("click", () => toggleRunStyle("underline"));
+$("applyGrad").addEventListener("click", applyGradient);
 $("applyFill").addEventListener("click", () => applyFill("solid"));
 $("clearFill").addEventListener("click", () => applyFill("none"));
 $("applyAlign").addEventListener("click", applyAlign);

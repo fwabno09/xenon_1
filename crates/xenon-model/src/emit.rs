@@ -710,13 +710,65 @@ pub struct XfrmEdit {
 /// [`crate::edit::rgb_hex_bytes`]'s own doc comment for the upstream
 /// validation guaranteeing every `Solid` payload is exactly six uppercase
 /// ASCII hex digits by construction, so this conversion is lossless.
-#[derive(Debug, Clone, Copy)]
+// NOT `Copy`: a gradient carries its stops. It was `Copy` while every
+// variant was a scalar; the enum is moved exactly once per edit, so the
+// marker bought nothing worth contorting the type to keep.
+#[derive(Debug, Clone)]
 pub enum FillWrite {
     /// Write an explicit `<a:noFill/>`.
     NoFill,
     /// Write `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` with this
     /// uppercase hex RGB value.
     Solid([u8; 6]),
+    /// Write an `<a:gradFill>` from this spec.
+    ///
+    /// Owned rather than borrowed: a borrow would put a lifetime on
+    /// [`EditKind`] and every signature that carries one, to save moving
+    /// a handful of stops exactly once.
+    Gradient(GradientWrite),
+}
+
+/// A gradient to write into a fill slot.
+///
+/// **Narrower than ECMA on purpose.** `CT_GradientFillProperties` allows
+/// any `EG_ColorChoice` per stop, a `@flip`, a `@rotWithShape`, a
+/// `a:tileRect`, and either `a:lin` or `a:path` with a `a:fillToRect`.
+/// This writes sRGB stops and one of two shapes, which is the subset a
+/// caller can describe through the op grammar — and, critically, the
+/// subset [`gradient_is_recognized`] can read back, which is what lets a
+/// gradient this crate wrote be REPLACED later instead of becoming
+/// permanent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradientWrite {
+    /// Two or more stops, in the order given.
+    pub stops: Vec<GradientStopWrite>,
+    /// Linear at an angle, or radial from the centre.
+    pub kind: GradientKindWrite,
+}
+
+/// One gradient stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradientStopWrite {
+    /// `a:gs@pos`, ECMA `ST_PositiveFixedPercentage` — 0..=100000, where
+    /// 100000 is 100%.
+    pub pos_pct1000: i32,
+    /// Six uppercase hex digits, already validated.
+    pub rgb_hex: [u8; 6],
+}
+
+/// Which of the two gradient shapes to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientKindWrite {
+    /// `<a:lin ang="..." scaled="0"/>` — a linear sweep. The angle is in
+    /// 60000ths of a degree, clockwise from "left to right", ECMA's own
+    /// `ST_PositiveFixedAngle`.
+    Linear {
+        /// `a:lin@ang`.
+        angle_60kdeg: i32,
+    },
+    /// `<a:path path="circle">` filling to the shape's centre — a radial
+    /// burst.
+    Radial,
 }
 
 /// New value for `a:ln`'s own two independently-settable fields
@@ -835,7 +887,10 @@ pub struct ShadowWrite {
 /// [`RunEdit`] already exists one level down as the leaf-level distinction
 /// [`emit_run`] itself needs — folding it up here too would just rename
 /// the same distinction twice.
-#[derive(Debug, Clone, Copy)]
+// NOT `Copy`, for the same reason [`FillWrite`] is not: one of its
+// variants now carries a gradient's stops. Every construction site moves
+// it straight into `emit_edited_part`.
+#[derive(Debug, Clone)]
 pub enum EditKind {
     /// Edit one run's own `a:rPr` — `paragraph_index`/`run_index` identify
     /// it within the target shape (unchanged meaning from every version of
@@ -2219,7 +2274,47 @@ fn render_fill_bytes(write: FillWrite) -> Vec<u8> {
     match write {
         FillWrite::NoFill => b"<a:noFill/>".to_vec(),
         FillWrite::Solid(hex) => render_solid_fill_bytes(hex),
+        FillWrite::Gradient(spec) => render_gradient_fill_bytes(&spec),
     }
+}
+
+/// `<a:gradFill>…</a:gradFill>` for [`FillWrite::Gradient`].
+///
+/// **The element order is the schema's, not a preference.**
+/// `CT_GradientFillProperties` is an `xsd:sequence`: `a:gsLst`, then the
+/// `a:lin`/`a:path` choice, then `a:tileRect`. Emitting the shape before
+/// the stop list produces a file PowerPoint refuses to open, so the order
+/// here is fixed rather than incidental.
+///
+/// `rotWithShape="1"` matches what PowerPoint itself authors and means
+/// the gradient turns with the shape; a caller has no way to ask for the
+/// other value, so it is stated once here rather than threaded through
+/// the op grammar as a field nobody would set.
+fn render_gradient_fill_bytes(spec: &GradientWrite) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + spec.stops.len() * 48);
+    out.extend_from_slice(br#"<a:gradFill rotWithShape="1"><a:gsLst>"#);
+    for stop in &spec.stops {
+        out.extend_from_slice(br#"<a:gs pos=""#);
+        out.extend_from_slice(stop.pos_pct1000.to_string().as_bytes());
+        out.extend_from_slice(br#""><a:srgbClr val=""#);
+        out.extend_from_slice(&stop.rgb_hex);
+        out.extend_from_slice(br#""/></a:gs>"#);
+    }
+    out.extend_from_slice(b"</a:gsLst>");
+    match spec.kind {
+        GradientKindWrite::Linear { angle_60kdeg } => {
+            out.extend_from_slice(br#"<a:lin ang=""#);
+            out.extend_from_slice(angle_60kdeg.to_string().as_bytes());
+            out.extend_from_slice(br#"" scaled="0"/>"#);
+        }
+        GradientKindWrite::Radial => {
+            out.extend_from_slice(
+                br#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#,
+            );
+        }
+    }
+    out.extend_from_slice(b"</a:gradFill>");
+    out
 }
 
 /// `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` — shared by
@@ -2765,7 +2860,7 @@ fn emit_shape_run_edit(
 /// resolve inside one, and this module's own scope excludes all three from
 /// the shape-transform path too — see this module's own doc comment) or,
 /// for a `RunStyle`/`RunText` edit, has no `p:txBody`.
-fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<Vec<u8>> {
+fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<Vec<u8>> {
     let shape = match node {
         ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
         ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
@@ -2781,13 +2876,13 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
         } => emit_shape_run_edit(
             tree,
             shape,
-            paragraph_index,
-            run_index,
+            *paragraph_index,
+            *run_index,
             RunEdit::Style {
-                color_edit,
-                hlink_edit,
-                highlight_edit,
-                latin_edit,
+                color_edit: *color_edit,
+                hlink_edit: *hlink_edit,
+                highlight_edit: *highlight_edit,
+                latin_edit: *latin_edit,
             },
         ),
         EditKind::RunText {
@@ -2797,13 +2892,15 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
         } => emit_shape_run_edit(
             tree,
             shape,
-            paragraph_index,
-            run_index,
-            RunEdit::Text { text_edit },
+            *paragraph_index,
+            *run_index,
+            RunEdit::Text {
+                text_edit: text_edit.clone(),
+            },
         ),
         EditKind::ShapeTransform { xfrm_edit } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, xfrm_edit)?;
+            let sp_pr_bytes = emit_sp_pr(tree, sp_pr, *xfrm_edit)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
@@ -2827,7 +2924,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
             let mut items = Vec::with_capacity(body.paragraphs.len() + 1);
             items.push(RawTypedChild {
                 ordinal: Some(body_pr.at.ordinal),
-                bytes: emit_body_pr(tree, body_pr, &edit),
+                bytes: emit_body_pr(tree, body_pr, edit),
             });
             for para in &body.paragraphs {
                 items.push(raw_typed(tree, para.at));
@@ -2854,7 +2951,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
         }
         EditKind::ShapeFill { write } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr.at.node, write)?;
+            let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr.at.node, write.clone())?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
@@ -2870,7 +2967,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
         }
         EditKind::ShapeLine { write, w_touched } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_ln(tree, sp_pr.at.node, write, w_touched)?;
+            let sp_pr_bytes = emit_sp_pr_ln(tree, sp_pr.at.node, *write, *w_touched)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
@@ -2886,7 +2983,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
         }
         EditKind::ShapeShadow { write } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_effect(tree, sp_pr.at.node, write)?;
+            let sp_pr_bytes = emit_sp_pr_effect(tree, sp_pr.at.node, *write)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,
@@ -2909,7 +3006,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: EditKind) -> Option<V
                 items.push(raw_typed(tree, sp_pr.at));
             }
             let body = shape.body.as_ref()?;
-            let body_bytes = emit_txbody_paragraph_align(tree, body, paragraph_index, &edit)?;
+            let body_bytes = emit_txbody_paragraph_align(tree, body, *paragraph_index, edit)?;
             items.push(RawTypedChild {
                 ordinal: Some(body.at.ordinal),
                 bytes: body_bytes,
@@ -2995,7 +3092,7 @@ fn emit_group(
     tree: &RawTree,
     group: &GroupShape,
     shape_id: ObjectId,
-    edit_kind: EditKind,
+    edit_kind: &EditKind,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(group.children.len() + 1);
     let mut found = false;
@@ -3021,7 +3118,7 @@ fn emit_group(
             };
             items.push(RawTypedChild {
                 ordinal: Some(grp_sp_pr.at.ordinal),
-                bytes: emit_sp_pr(tree, grp_sp_pr, xfrm_edit)?,
+                bytes: emit_sp_pr(tree, grp_sp_pr, *xfrm_edit)?,
             });
             found = true;
         } else {
@@ -3068,7 +3165,7 @@ fn emit_sp_tree(
     tree: &RawTree,
     shape_tree: &ShapeTree,
     shape_id: ObjectId,
-    edit_kind: EditKind,
+    edit_kind: &EditKind,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(shape_tree.shapes.len());
     let mut found = false;
@@ -3137,7 +3234,7 @@ pub fn emit_edited_part(
     tree: &RawTree,
     lifted: &LiftedPart,
     shape_id: ObjectId,
-    edit_kind: EditKind,
+    edit_kind: &EditKind,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree(tree, &lifted.tree, shape_id, edit_kind)?;
     let csld_items = vec![RawTypedChild {
