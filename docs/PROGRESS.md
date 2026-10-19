@@ -4,6 +4,81 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`lnSpcReduction` comes off an authored line-spacing percentage in
+  POINTS for the step between lines too -- `poi_customGeo` slide 38 falls from
+  10.6 blur to 2.4** (branch `fidelity/gamma-sigma-gradient`, on top of the
+  mirrored-paragraph commits; not merged). `a:normAutofit@lnSpcReduction`
+  (shrink-to-fit's tighter spacing) was applied two ways: the FIRST baseline
+  took the reduction off the authored percentage (`120% - 20% = 100%`, measured
+  on this very slide by an earlier run), but `authored_line_advance_emu` scaled
+  the percentage's advance by `1 - reduction` (`120% x 80% = 96%`) for every
+  step after it. The two agree only at 100% -- the default pitch, whose own
+  multiplicative reduction is therefore unchanged -- and drift everywhere else.
+
+  **The measurement**: the slide's body authors `<a:lnSpc><a:spcPct
+  val="120000"/>` under `<a:normAutofit fontScale="85000"
+  lnSpcReduction="20000"/>` (27pt after the scale, 36 px). PowerPoint's export
+  steps the wrapped lines of its longest paragraph by 43, 43, 43, 44 px
+  (ink tops at rows 454, 497, 540, 583, 627): 100% of the 1.2 em line, 43.95
+  px. This engine stepped 41, 42, 42, 40 -- 96%, 42.2 px -- so the paragraph's
+  last line sat 17 px above the export's and every paragraph below the first
+  inherited the offset. Text width, glyph size and the first row (206 in both)
+  were already right; only the pitch was off.
+
+  | line top, row | export | before | after |
+  |---|---|---|---|
+  | 1 | 206 | 206 | 206 |
+  | 3 | 316 | 312 | 316 |
+  | 6 | 454 | 445 | 454 |
+  | 10 | 627 | 610 | 626 |
+
+  All ten line tops land within one pixel of the export after the change
+  (206 248 316 350 394 454 496 540 584 626 against 206 249 316 351 395 454 497
+  540 583 627).
+
+  **The change** is one function: for `a:spcPct` the reduction's points are
+  subtracted from the percentage (floored at zero; a negative reduction never
+  lengthens a line) and the result converted at the line's own size. The exact
+  `a:spcPts` form stays unreduced (measured on `poi_pptx2svg`), and the default
+  pitch keeps its multiplicative reduction (equal to the subtractive one at
+  100%).
+
+  **Full-corpus A/B, all 3,383 ground-truth points, `blur_abs` (sigma 2.0),
+  release builds**: 3,379 byte-identical, **4 changed, none worse** --
+  `poi_customGeo` s38 10.587 -> 2.406, `elektronik` s18 3.127 -> 1.428 (also
+  a 90% paragraph under a 10% reduction: 80%, not 81%), `GeomLec1` s4 -0.033,
+  `poi_customGeo` s34 -0.032 -- aggregate **-9.945 (1314.540 -> 1304.595)**.
+
+  **Tests**: a unit test (two wrapped lines at 120% under a 20% reduction
+  step by exactly `spacing_to_emu(100%)`, not 96%),
+  `tests/render_ln_spc_reduction_e2e.rs` (the ten line tops of slide 38
+  within 3 px of the export, red before), and one older synthetic test
+  updated: the one for an explicit `a:lnSpc` under a reduction had pinned the
+  multiplicative reading for an invented 150% / 10% pair with no export
+  behind it.
+
+  **Measured and rejected on the way**: a global text-weight bias. The ink mass
+  (sum of 255 minus grey) of this engine's render over the export's, across 20
+  white-background text slides, totals 1.003 -- individual slides run 0.89 to
+  1.14 but with no sign, so there is no gamma or weight lever. The pair tool's
+  "dark pixels 1.04-1.08x, fringe pixels 0.75-0.97x" says only that PowerPoint's
+  anti-aliased edge is a little wider than ours.
+
+  **Leads, re-priced** (the tab-stop estimate of 15-25 blur was too high):
+  of the 18 ground-truth slides with a tab, 11 end their line with the tab or
+  put it where nothing follows, and `cooper` s11's error is its connectors.
+  What is left that a tab-stop change can reach is `poi_customGeo` s46
+  (`a:tabLst` at 3200400, ~3.5), `GeomLec1` s4 (leading tabs, `defTabSz=914400`,
+  ~4) and perhaps `ececapstone` s9: single digits in total. Seen on the way:
+  `poi_customGeo` s28's table cells lose their `1.`-`6.` auto-numbers
+  (`a:buAutoNum` in a table cell is not painted, ~2.9 on that slide), and
+  `poi_customGeo` s38's bullets paint in the hyperlink blue where the export's
+  are the text colour (a bullet follows the run's colour, but not the
+  hyperlink's override).
+
+  Workspace `--no-fail-fast`: 3,324 passed / 11 failed -- the same 11 as the
+  entries below, no new failure.
+
 - **A right-to-left paragraph is mirrored: `marL` insets the text from the
   RIGHT and the hanging bullet stands to the right of it** (branch
   `fidelity/gamma-sigma-gradient`, on top of the two-colour commits; not
