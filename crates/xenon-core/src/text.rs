@@ -3473,6 +3473,44 @@ fn lst_style_lvl_bullet_font(body_bag: &UnknownBag, level: u8) -> Option<String>
     extract_own_attr(lvl_text, bu_font, "typeface")
 }
 
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr` bullet-SIZE element at
+/// `level` -- `a:buSzPct`, `a:buSzPts` or `a:buSzTx` (ECMA's "exactly one of"
+/// choice group, first in document order) -- as the same unconverted
+/// [`PctOrPts`] a paragraph's own direct `a:buSzPct`/`a:buSzPts` resolves
+/// to. `a:buSzTx` ("the bullet follows the text") is an explicit 100%, and
+/// a CLOSER tier's must beat a further one's percentage rather than fall
+/// through to it, so it resolves `Some(Pct(100_000))`, not `None`.
+///
+/// [`lst_style_lvl_bullet_kind`]'s size sibling, walked independently of
+/// it exactly as [`lst_style_lvl_bullet_font`] and
+/// [`lst_style_lvl_bullet_color`] are.
+fn lst_style_lvl_bullet_size(body_bag: &UnknownBag, level: u8) -> Option<PctOrPts> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let pct = find_tag_start(lvl_text, "buSzPct");
+    let pts = find_tag_start(lvl_text, "buSzPts");
+    let tx = find_tag_start(lvl_text, "buSzTx");
+    let first = [
+        pct.map(|p| (p, 0u8)),
+        pts.map(|p| (p, 1u8)),
+        tx.map(|p| (p, 2u8)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(p, _)| p)?;
+    match first {
+        (p, 0) => extract_own_attr(lvl_text, p, "val")?
+            .parse()
+            .ok()
+            .map(PctOrPts::Pct),
+        (p, 1) => extract_own_attr(lvl_text, p, "val")?
+            .parse()
+            .ok()
+            .map(PctOrPts::Pts),
+        _ => Some(PctOrPts::Pct(100_000)),
+    }
+}
+
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:buClr` colour at
 /// `level` — [`lst_style_lvl_bullet_kind`]'s colour sibling, walked
 /// independently of it exactly as [`lst_style_lvl_bullet_font`] is.
@@ -3703,9 +3741,10 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
 /// walk — distinct from a tier with no bullet-kind element at all
 /// (`None`, keep walking).
 ///
-/// `a:buFont` resolves through the same tiers independently of which tier
-/// supplied `kind`; `a:buSzPct`/`a:buSzPts` stay direct-only — see
-/// [`master_tx_style_bullet`]'s own doc comment for why. Every `None`
+/// `a:buFont` and `a:buSzPct`/`a:buSzPts`/`a:buSzTx` resolve through the
+/// same tiers independently of which tier supplied `kind`
+/// ([`master_tx_style_bullet_size`] has the real fixture the size needed).
+/// Every `None`
 /// argument skips exactly that tier's lookup, so `(tree, None, None,
 /// None)` degrades to [`resolve_slide_paragraph_bullets`] plus the
 /// own-`a:lstStyle` tier (which reads the shape's own body, no chain
@@ -3793,7 +3832,35 @@ fn resolve_shape_paragraph_bullets_with_chain(
             let direct_font = props
                 .and_then(|p| p.bullet_font.as_ref())
                 .map(|f| f.typeface.clone());
-            let size = props.and_then(|p| p.bullet_size).map(|s| s.value);
+            // `a:buSzPct`/`a:buSzPts`/`a:buSzTx`, walked over the SAME
+            // tiers as `a:buClr` below and independently of `kind`:
+            // this paragraph's own, then the owning shape's own
+            // `a:lstStyle` level entry, then -- for a placeholder -- the
+            // layout's and then the master's matching placeholder, then
+            // the master `p:txStyles` tier. Direct-only before this, so
+            // a master that authors `buSzPct 80000` painted at 100%.
+            let size = props
+                .and_then(|p| p.bullet_size)
+                .map(|s| s.value)
+                .or_else(|| lst_style_lvl_bullet_size(&body.unknown, level))
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_bullet_size(&candidate.body.as_ref()?.unknown, level)
+                            },
+                        )
+                        .map(|(size, _level)| size)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_bullet_size(mt, ph.ph_type.as_deref(), level)
+                    })
+                });
             // `a:buClr`, walked over the SAME tiers as `a:buFont` and
             // independently of which one supplied `kind` -- ECMA makes
             // the three siblings of one `a:pPr`, not a package that
@@ -5821,12 +5888,12 @@ fn master_tx_style_attr_emu(
 /// Returns `(kind, font_typeface)` — `(None, None)` at any missing step
 /// (no `p:txStyles` at all, no matching style list, no entry at this exact
 /// level, or the level entry has neither a kind element nor a `a:buFont`)
-/// -- never fabricated. `a:buSzPct`/`a:buSzPts` are deliberately **not**
-/// read here -- [`ResolvedParagraphBullet::size`]'s own doc comment
-/// already treats an absent size as "100% of the paragraph's own
-/// reference run size", the correct ECMA inheritance regardless of which
-/// tier supplied the kind/font, so there is nothing this tier needs to add
-/// for that one field.
+/// -- never fabricated. `a:buSzPct`/`a:buSzPts` are read by
+/// [`master_tx_style_bullet_size`], walked separately like the colour: an
+/// absent size is "100% of the paragraph's own reference run size", the
+/// right default for a tier that authors none and wrong for a master that
+/// authors 80% -- this function used to be documented as leaving the size
+/// out on the first reading alone.
 fn master_tx_style_bullet(
     master_tree: &RawTree,
     ph_type: Option<&str>,
@@ -5881,6 +5948,56 @@ fn master_tx_style_bullet(
         }
     }
     (kind, font_typeface)
+}
+
+/// [`master_tx_style_bullet`]'s size sibling: the master `p:txStyles`
+/// level entry's own `a:buSzPct`/`a:buSzPts`/`a:buSzTx`, as the unconverted
+/// [`PctOrPts`] a paragraph's own direct size resolves to (`a:buSzTx` is an
+/// explicit 100%, see [`lst_style_lvl_bullet_size`]).
+///
+/// **The real fixture this tier closes**: `Test_Examples/pptx/
+/// poi_45541_Footer.pptx` (and its two sibling decks, 33 ground-truth
+/// slides) authors `<a:buSzPct val="80000"/>` in its master's `bodyStyle`
+/// `lvl1pPr` and nothing about bullet size anywhere closer. PowerPoint's
+/// export paints that deck's `Wingdings` `l` bullet as a disc 19.3 px
+/// across on a 32 pt line; this engine read no size from any tier but the
+/// paragraph's own, painted every bullet at 100%, and so drew it 24.1 px
+/// across. The same silent 100% sat under every master that authors a size:
+/// 29 decks of the corpus do.
+///
+/// Walked separately from the kind/font pair for the reason
+/// [`master_tx_style_bullet_color`] records: a paragraph can take its
+/// bullet KIND from this tier and its SIZE from a closer one, or the
+/// reverse. Same direct-children-only scan, same `None`-at-any-missing-step
+/// posture.
+fn master_tx_style_bullet_size(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<PctOrPts> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { children, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &master_tree.node(child).kind else {
+            continue;
+        };
+        let val = || {
+            attrs
+                .iter()
+                .find(|a| a.name.as_slice() == b"val")
+                .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                .and_then(|s| s.parse::<i32>().ok())
+        };
+        match local_tag(name) {
+            b"buSzPct" => return val().map(PctOrPts::Pct),
+            b"buSzPts" => return val().map(PctOrPts::Pts),
+            b"buSzTx" => return Some(PctOrPts::Pct(100_000)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// [`master_tx_style_bullet`]'s colour sibling: the master `p:txStyles`
@@ -11753,6 +11870,221 @@ mod tests {
         );
         let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master), &ClrMap::default(), &ColorScheme::default());
         assert_eq!(bullets[0].font_typeface, Some("Wingdings".to_string()));
+    }
+
+    // -- resolve_slide_paragraph_bullets_with_chain: `a:buSzPct`/`a:buSzPts`
+    // through every tier --
+    //
+    // `a:buSzPct` is a sibling of `a:buFont`/`a:buClr` and inherits exactly
+    // as they do. It used to be read from the paragraph's own `a:pPr` only,
+    // so a master that says `buSzPct 80000` painted its bullets at 100% --
+    // `poi_45541_Footer` slide 5's disc was 24 px across where PowerPoint's
+    // is 19.
+
+    fn bu_size_tree(extra_para_props: Option<ParaProps>) -> ShapeTree {
+        let mut para = para_with_runs(vec![run_with("Item", None)]);
+        para.props = extra_para_props;
+        shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para])),
+        )])
+    }
+
+    fn bu_size_chain(
+        tree: &ShapeTree,
+        layout: Option<&ShapeTree>,
+        master_tx_styles: Option<&str>,
+    ) -> Vec<ResolvedParagraphBullet> {
+        let master = master_tx_styles.map(master_tree_with_tx_styles);
+        resolve_slide_paragraph_bullets_with_chain(
+            tree,
+            layout,
+            None,
+            master.as_ref(),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        )
+    }
+
+    #[test]
+    fn bullet_size_is_inherited_from_the_master_tx_styles_body_style() {
+        // `poi_45541_Footer`'s own master: `<a:buSzPct val="80000"/>` before
+        // the Wingdings bullet it sizes.
+        let bullets = bu_size_chain(
+            &bu_size_tree(None),
+            None,
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="80000"/><a:buFont typeface="Wingdings"/><a:buChar char="l"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(80_000)));
+        // The kind and font still come from the same tier, untouched.
+        assert_eq!(bullets[0].kind, Some(BulletKind::Char("l".to_string())));
+        assert_eq!(bullets[0].font_typeface, Some("Wingdings".to_string()));
+    }
+
+    #[test]
+    fn bullet_size_in_points_is_inherited_too() {
+        let bullets = bu_size_chain(
+            &bu_size_tree(None),
+            None,
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPts val="1400"/><a:buChar char="x"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pts(1_400)));
+    }
+
+    #[test]
+    fn bullet_size_follows_the_closest_tier_layout_over_master() {
+        let layout = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "body",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:buSzPct val="60000"/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Item", None,
+            )])])),
+        )]);
+        let bullets = bu_size_chain(
+            &tree,
+            Some(&layout),
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="80000"/><a:buChar char="x"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(
+            bullets[0].size,
+            Some(PctOrPts::Pct(60_000)),
+            "the layout placeholder's own a:lstStyle is closer than the master's p:txStyles"
+        );
+    }
+
+    #[test]
+    fn bullet_size_a_shapes_own_lst_style_beats_the_layout_and_a_direct_size_beats_both() {
+        let layout = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "body",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:buSzPct val="60000"/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let own_lst = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "body",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![para_with_runs(vec![run_with("Item", None)])],
+                br#"<a:lstStyle><a:lvl1pPr><a:buSzPct val="90000"/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let bullets = bu_size_chain(&own_lst, Some(&layout), None);
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(90_000)));
+
+        let direct = bu_size_tree(Some(para_props_with_bullet(
+            None,
+            Some(BulletSize {
+                value: PctOrPts::Pct(70_000),
+                at: at(),
+            }),
+            None,
+        )));
+        let bullets = bu_size_chain(
+            &direct,
+            Some(&layout),
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="80000"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(70_000)));
+    }
+
+    #[test]
+    fn bullet_size_tx_at_a_closer_tier_resets_an_inherited_percentage_to_the_text_size() {
+        // `a:buSzTx` is "the bullet follows the text": an explicit 100%,
+        // which must beat a master that says 80%, not fall through to it.
+        let layout = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "body",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:buSzTx/><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Item", None,
+            )])])),
+        )]);
+        let bullets = bu_size_chain(
+            &tree,
+            Some(&layout),
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="80000"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(100_000)));
+    }
+
+    #[test]
+    fn bullet_size_is_inherited_even_when_the_paragraph_authors_its_own_bullet_kind() {
+        // Kind and size are siblings, not a package: a paragraph that picks
+        // its own glyph still takes its size from the list style.
+        let tree = bu_size_tree(Some(para_props_with_bullet(
+            Some(char_bullet("*")),
+            None,
+            None,
+        )));
+        let bullets = bu_size_chain(
+            &tree,
+            None,
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="75000"/><a:buChar char="x"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].kind, Some(BulletKind::Char("*".to_string())));
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(75_000)));
+    }
+
+    #[test]
+    fn bullet_size_reads_the_paragraphs_own_level_and_none_when_no_tier_authors_one() {
+        // A level-1 (second-level) paragraph reads `lvl2pPr`, never `lvl1pPr`.
+        let mut props = para_props_with_bullet(None, None, None);
+        props.level = Some(1);
+        let bullets = bu_size_chain(
+            &bu_size_tree(Some(props)),
+            None,
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buSzPct val="80000"/><a:defRPr/></a:lvl1pPr><a:lvl2pPr><a:buSzPct val="65000"/><a:defRPr/></a:lvl2pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, Some(PctOrPts::Pct(65_000)));
+
+        // Nothing authored anywhere: `None` ("100% of the reference run"),
+        // never a fabricated figure.
+        let bullets = bu_size_chain(
+            &bu_size_tree(None),
+            None,
+            Some(
+                r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char="x"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            ),
+        );
+        assert_eq!(bullets[0].size, None);
     }
 
     /// A paragraph's own direct bullet always wins, even when the master

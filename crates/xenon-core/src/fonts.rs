@@ -1714,39 +1714,45 @@ const WINGDINGS_RIGHT_ARROWHEAD_CONTOURS: &[&[(i32, i32)]] = &[
 /// two sizes so the em fractions are not one measurement's rounding.
 /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
 /// paints this bullet across its deck. Slide13 authors `sz="3600"` and
-/// slides 5/6 inherit the master's own `lvl1pPr defRPr sz="2700"`, so
-/// the reference ems are `48` px and `36` px at 96 DPI. PowerPoint's
-/// silhouette measures `12 x 23` px and `9 x 17` px respectively:
+/// slides 5/6 inherit the master's own `lvl1pPr defRPr sz="2700"`, and the
+/// master's `bodyStyle` sets `buSzPct val="68000"`, so the BULLET's own ems
+/// are `0.68 x 48 = 32.64` px and `0.68 x 36 = 24.48` px at 96 DPI.
+/// PowerPoint's silhouette measures `12 x 23` px and `9 x 17` px
+/// respectively:
 ///
-/// | em | ink w | ink h | w/em | h/em |
-/// |-----|-------|-------|--------|--------|
-/// | 48 px | 12 px | 23 px | `0.250` | `0.479` |
-/// | 36 px |  9 px | 17 px | `0.250` | `0.472` |
+/// | bullet em | ink w | ink h | w/em | h/em |
+/// |-----------|-------|-------|--------|--------|
+/// | 32.64 px | 12 px | 23 px | `0.368` | `0.705` |
+/// | 24.48 px |  9 px | 17 px | `0.368` | `0.694` |
 ///
 /// The width agrees **exactly** at both sizes, which is what makes
-/// `512/2048` a measurement rather than one slide's rounding; the two
-/// heights bracket `973/2048` (`0.475` em).
+/// `753/2048` a measurement rather than one slide's rounding; the two
+/// heights bracket `1432/2048` (`0.699` em).
 ///
-/// **The em is the REFERENCE RUN's, not the bullet's own.** This deck's
-/// master authors `buSzPct val="68000"`, and scaling the silhouette by
-/// that reduced em was the first estimate here — it rendered the mark
-/// `17 x 33` px against PowerPoint's `12 x 23`, i.e. `1.43x` too large,
-/// which is exactly `1/0.68`. A painted `SymbolBulletOutline` is scaled
-/// by the reference run's own size, so `buSzPct` must not be applied
-/// twice; the fractions above are against that em and the render now
-/// matches.
+/// **History, so nobody undoes it.** These numbers were first written
+/// against the REFERENCE run's em (`0.250` wide, `0.475` tall: every value
+/// here times `0.68`), under a doc comment saying a painted outline "is
+/// scaled by the reference run's own size, so `buSzPct` must not be applied
+/// twice". That was a misdiagnosis of a different defect: this engine read
+/// `a:buSzPct` from the paragraph's own `a:pPr` only and never from the
+/// master, so every bullet of the deck was painted at 100% of its reference
+/// size and the missing 68% had to be baked into this table. Inheriting the
+/// size ([`crate::text::ResolvedParagraphBullet::size`] now walks the same
+/// tiers as `a:buFont`) removed the cause, and the numbers are physical
+/// again: each is `1/0.68` of what it was, which paints the identical
+/// pixels at this deck's size and the right ones at any other.
 ///
 /// **The back edge and the baseline seat are calibrated, not fitted.** A
 /// glyph's left sidebearing and where it sits against the baseline are
 /// properties of the pen this engine places, not of the ink PowerPoint
 /// paints, so they were set by rendering this fixture and matching the
 /// painted ink box to PowerPoint's own: the first estimate landed `1` px
-/// right and `6` px low, and `131`/`256` are those corrections applied.
+/// right and `6` px low, and `193`/`377` are those corrections applied.
 const WINGDINGS3_RIGHT_TRIANGLE_CONTOURS: &[&[(i32, i32)]] = &[
     // The silhouette, counter-clockwise in this y-up frame: back-bottom
     // corner, tip, back-top corner. Three vertices and no notch is what
     // separates it from the dart above.
-    &[(131, 256), (643, 743), (131, 1230)],
+    &[(193, 377), (946, 1093), (193, 1809)],
 ];
 
 /// [`WINGDINGS3_RIGHT_TRIANGLE_CONTOURS`] as a paintable outline.
@@ -1754,7 +1760,7 @@ pub static WINGDINGS3_RIGHT_TRIANGLE: SymbolBulletOutline = SymbolBulletOutline 
     contours: WINGDINGS3_RIGHT_TRIANGLE_CONTOURS,
     // Ink width plus a matching right sidebearing, same convention and
     // same inertness as the dart's own.
-    advance: 774,
+    advance: 1138,
 };
 
 /// [`WINGDINGS_RIGHT_ARROWHEAD_CONTOURS`] as a paintable outline.
@@ -1764,6 +1770,68 @@ pub static WINGDINGS_RIGHT_ARROWHEAD: SymbolBulletOutline = SymbolBulletOutline 
     // mark is emitted on a synthetic line of its own with nothing after
     // it) — see [`SymbolBulletOutline::advance`].
     advance: 1628,
+};
+
+/// `Wingdings` raw byte `0x6C`'s own mark, as geometry: the solid disc
+/// PowerPoint paints for it -- the round bullet of every old Office master.
+///
+/// **Frame**: `1/`[`xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM`] of an
+/// em, `x` right from the pen origin, `y` up from the baseline, in the em of
+/// the *bullet's own run* (the reference size after `a:buSzPct`).
+///
+/// **Where these numbers come from**: PowerPoint's own pixels.
+/// `Test_Examples/pptx/poi_45541_Footer.pptx` (and the `_Header` and
+/// `poi_45545_Comment` decks, which share its eleven slides) authors the
+/// body bullet in its master as `buFont Wingdings`, `buChar l`,
+/// `buSzPct 80000` over `sz="3200"`, i.e. a 34.13 px bullet em. Its export
+/// paints 23 such bullets on slides 4 to 7, every one an aqua (`#00FFCC`)
+/// disc, and the coverage of each reads as follows (sub-pixel, from the
+/// green channel over the blue background):
+///
+/// | quantity | measured (px) | em of 34.13 px | units of 2048 |
+/// |---|---|---|---|
+/// | radius (from the 292-px area; sd 0.006 px over the 23) | `9.65` | `0.2827` | `579` |
+/// | centre, right of the pen origin | `12.79` | `0.3747` | `767` |
+/// | centre, above the baseline | `12.59` | `0.3689` | `755` |
+///
+/// The pen origin is the text area's left edge (the bullet hangs at
+/// `marL + indent = 0`) and the baseline is that of the paragraph's own
+/// first line, read off the flat bottom of its first capital letter.
+///
+/// **Independent cross-check, read only to confirm and never to source.**
+/// A real `wingding.ttf`'s `uniF06C` outline is a circle of radius `592`
+/// units centred on `(765, 740)`, advance `1529`. The measured centre
+/// agrees in `x` to `2` units; the measured disc is `2.2%` smaller in
+/// radius, which is what a bullet set at a whole `25` pt rather than at
+/// `0.8 x 32 = 25.6` pt would draw (`592 x 25 / 25.6 = 578`), and its centre
+/// sits `15` units (`0.26` px) higher than the font's own. Neither of those
+/// two is explained by anything measured here, so the table keeps what the
+/// pixels say and does not pretend to the glyph.
+///
+/// A regular 48-gon: the sagitta is `1.2` units (`0.02` px at this size).
+#[rustfmt::skip] // a 48-vertex table: four to a row is readable, one to a row is a page
+const WINGDINGS_BLACK_CIRCLE_CONTOURS: &[&[(i32, i32)]] = &[&[
+    (1346, 755), (1341, 831), (1326, 905), (1302, 977),
+    (1268, 1044), (1226, 1107), (1176, 1164), (1119, 1214),
+    (1056, 1256), (989, 1290), (917, 1314), (843, 1329),
+    (767, 1334), (691, 1329), (617, 1314), (545, 1290),
+    (478, 1256), (415, 1214), (358, 1164), (308, 1107),
+    (266, 1044), (232, 977), (208, 905), (193, 831),
+    (188, 755), (193, 679), (208, 605), (232, 533),
+    (266, 466), (308, 403), (358, 346), (415, 296),
+    (477, 254), (545, 220), (617, 196), (691, 181),
+    (767, 176), (843, 181), (917, 196), (989, 220),
+    (1056, 254), (1119, 296), (1176, 346), (1226, 403),
+    (1268, 465), (1302, 533), (1326, 605), (1341, 679),
+]];
+
+/// [`WINGDINGS_BLACK_CIRCLE_CONTOURS`] as a paintable outline.
+pub static WINGDINGS_BLACK_CIRCLE: SymbolBulletOutline = SymbolBulletOutline {
+    contours: WINGDINGS_BLACK_CIRCLE_CONTOURS,
+    // The real glyph's own advance (`0.7466` em). Inert today -- a bullet
+    // mark is emitted on a synthetic line of its own with nothing after
+    // it -- see [`SymbolBulletOutline::advance`].
+    advance: 1529,
 };
 
 /// One `a:buChar` bullet mark, drawn as **geometry** rather than fetched
@@ -1833,6 +1901,11 @@ pub fn known_symbol_font_bullet_outline(
         // occurrences across `lo_sd_tdf106638` and
         // `poi_aascu.org_workarea_downloadasset.aspx_id=5864`.
         '\u{00D8}' | '\u{F0D8}' => Some(&WINGDINGS_RIGHT_ARROWHEAD),
+        // Wingdings raw byte 0x6C (and its PUA twin, 217 occurrences in the
+        // corpus) -- the solid disc. `poi_45541_Footer` and its two sibling
+        // decks author it as the level-1 bullet of their master, so it
+        // paints on 33 ground-truth slides.
+        '\u{006C}' | '\u{F06C}' => Some(&WINGDINGS_BLACK_CIRCLE),
         _ => None,
     }
 }
@@ -4122,10 +4195,10 @@ mod tests {
 
     /// The silhouette's own measured proportions, pinned so a later edit
     /// cannot quietly reshape it: three vertices, a flat back edge at one
-    /// x, a tip on the horizontal midline, `512/2048` wide and
-    /// `974/2048` tall. PowerPoint's own export measures `0.250` em wide
-    /// at BOTH reference sizes this deck uses, which is what makes the
-    /// width exact rather than one slide's rounding.
+    /// x, a tip on the horizontal midline, `753/2048` wide and
+    /// `1432/2048` tall. PowerPoint's own export measures `0.368` of the
+    /// BULLET's em wide at BOTH sizes this deck uses, which is what makes
+    /// the width exact rather than one slide's rounding.
     #[test]
     fn wingdings_3_right_triangle_keeps_its_measured_proportions() {
         let [contour] = WINGDINGS3_RIGHT_TRIANGLE.contours else {
@@ -4140,8 +4213,8 @@ mod tests {
             &((by0 + by1) / 2),
             "the tip sits on the silhouette's own horizontal midline"
         );
-        assert_eq!(tipx - bx0, 512, "width, measured at 0.250 em");
-        assert_eq!(by1 - by0, 974, "height, measured at ~0.475 em");
+        assert_eq!(tipx - bx0, 753, "width, measured at 0.368 em");
+        assert_eq!(by1 - by0, 1432, "height, measured at ~0.699 em");
     }
 
     #[test]
@@ -4158,6 +4231,84 @@ mod tests {
     fn known_symbol_font_bullet_outline_is_case_and_whitespace_insensitive_like_its_sibling() {
         assert!(known_symbol_font_bullet_outline("WINGDINGS", '\u{00D8}').is_some());
         assert!(known_symbol_font_bullet_outline("  wingdings  ", '\u{00D8}').is_some());
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_outline_maps_wingdings_l_to_a_solid_disc() {
+        // Wingdings byte 0x6C, authored raw (`l`, the legacy GDI convention
+        // `poi_45541_Footer`'s master uses) or PUA-shifted (`U+F06C`, 217
+        // occurrences across the corpus): both name one glyph in one font,
+        // a filled circle, so both reach one mark.
+        for ch in ['l', '\u{F06C}'] {
+            let got = known_symbol_font_bullet_outline("Wingdings", ch)
+                .unwrap_or_else(|| panic!("Wingdings {ch:?} has no drawn mark"));
+            assert_eq!(got.contours.len(), 1, "a disc is one solid contour");
+        }
+        assert_eq!(
+            known_symbol_font_bullet_outline("Wingdings", 'l'),
+            known_symbol_font_bullet_outline("Wingdings", '\u{F06C}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_outline_does_not_draw_a_disc_for_an_ordinary_l() {
+        // `l` is just a letter outside a symbol font -- a bullet authored
+        // in any other face must keep painting what it asks for -- and
+        // inside Wingdings the row is that one byte, not its neighbours.
+        assert!(known_symbol_font_bullet_outline("Calibri", 'l').is_none());
+        assert!(known_symbol_font_bullet_outline("Arial", '\u{F06C}').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings 2", 'l').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings 3", 'l').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings", 'm').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings", 'k').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings", '\u{F06D}').is_none());
+        // The name matching is as lenient as its siblings'.
+        assert!(known_symbol_font_bullet_outline("  WINGDINGS ", 'l').is_some());
+    }
+
+    #[test]
+    fn the_drawn_wingdings_l_disc_is_round_and_the_size_powerpoint_paints() {
+        // Every expected number is read from PowerPoint's OWN render
+        // (`poi_45541_Footer` slides 4-7): 23 bullets fit a
+        // disc of radius 9.65 px (area 292 px, sd 0.01 px) whose centre
+        // sits 12.79 px right of the pen and 12.59 px above the baseline at
+        // that deck's 34.13 px bullet em -- 0.2827 em, 0.3747 em and 0.3689
+        // em, i.e. 579, 767 and 755 units of a 2048-unit em.
+        let outline = known_symbol_font_bullet_outline("Wingdings", 'l').unwrap();
+        let contour = outline.contours[0];
+        let n = contour.len() as f64;
+        let (mut cx, mut cy) = (0.0, 0.0);
+        for &(x, y) in contour {
+            cx += f64::from(x);
+            cy += f64::from(y);
+        }
+        cx /= n;
+        cy /= n;
+        let radii: Vec<f64> = contour
+            .iter()
+            .map(|&(x, y)| ((f64::from(x) - cx).powi(2) + (f64::from(y) - cy).powi(2)).sqrt())
+            .collect();
+        let mean = radii.iter().sum::<f64>() / n;
+        assert!(
+            radii.iter().all(|r| (r - mean).abs() <= 1.5),
+            "round to within a unit and a half of the mean radius: {radii:?}"
+        );
+        assert!(
+            (mean - 579.0).abs() <= 2.0,
+            "radius {mean:.1} units; PowerPoint's disc is 579"
+        );
+        assert!(
+            (cx - 767.0).abs() <= 2.0,
+            "centre x {cx:.1} units, measured 767"
+        );
+        assert!(
+            (cy - 755.0).abs() <= 2.0,
+            "centre y {cy:.1} units above the baseline, measured 755"
+        );
+        // Real Wingdings sets the glyph in 0.7466 em of advance (1529 of
+        // 2048), carried real although nothing visible depends on it: a
+        // bullet mark is emitted on a synthetic line of its own.
+        assert_eq!(outline.advance, 1529);
     }
 
     /// Looks `byte` up the same way `xenon_raster::wmf` does.
