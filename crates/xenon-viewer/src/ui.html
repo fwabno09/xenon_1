@@ -114,10 +114,18 @@
     background:
       radial-gradient(900px 500px at 50% -10%, #1d2740 0%, rgba(29,39,64,0) 70%),
       var(--bg);
-    display: flex; align-items: center; justify-content: center; padding: 40px 24px;
+    display: flex; justify-content: center; padding: 40px 24px;
   }
   #start[hidden] { display: none; }
-  .startInner { width: min(760px, 100%); }
+  /* Centred by an AUTO MARGIN, not by `align-items: center` on the
+     container. On a window shorter than this content, centring a flex
+     item overflows it equally in both directions -- and the half above
+     the top edge sits at a negative offset, which no amount of scrolling
+     reaches: `scrollTop` is already 0 there. The brand and tagline were
+     simply unreachable in a short window. An auto margin centres when
+     there is room and collapses to zero when there is not, so the
+     overflow all goes below, where the scrollbar can get to it. */
+  .startInner { width: min(760px, 100%); margin: auto 0; }
   .brand { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
   .brand h1 {
     margin: 0; font-size: 42px; font-weight: 300; letter-spacing: -0.5px; line-height: 1;
