@@ -2123,8 +2123,92 @@ pub(crate) fn fill_choice_is_replaceable(
         // this crate reads and rewrites wholesale.
         FillChoiceKind::NoFill | FillChoiceKind::Solid => true,
         FillChoiceKind::Gradient => gradient_is_recognized(tree, node),
-        // Not writable by this crate yet, so never replaceable by it.
-        FillChoiceKind::Picture | FillChoiceKind::Pattern | FillChoiceKind::Group => false,
+        FillChoiceKind::Picture => picture_is_recognized(tree, node),
+        // Not writable by this crate at all, so never replaceable by it.
+        FillChoiceKind::Pattern | FillChoiceKind::Group => false,
+    }
+}
+
+/// True when this `a:blipFill` is the plain stretched image this crate
+/// writes, and nothing more.
+///
+/// The same whitelist posture as [`gradient_is_recognized`], for the
+/// same reason — without it a picture fill would be a one-way door.
+///
+/// **What this rejects is worth naming**, because `a:blipFill` is where
+/// the interesting image properties live: a `a:srcRect` crop, a
+/// `a:tile` instead of `a:stretch`, and the whole `a:blip` effect list
+/// (`a:duotone`, `a:alphaModFix`, `a:biLevel`, …). Each is authored
+/// intent that replacing the fill in this crate's plainer vocabulary
+/// would throw away, so each makes the answer `false`.
+///
+/// Note the `r:embed` the `a:blip` carries is deliberately NOT checked
+/// against anything: whether it resolves is the package's business, and
+/// a fill being replaced is about to stop referencing it either way.
+fn picture_is_recognized(tree: &RawTree, node: usize) -> bool {
+    let ns = NsIndex::build(tree);
+    let Some((attrs, children)) = elem_parts(tree, node) else {
+        return false;
+    };
+    // `@rotWithShape` and `@dpi` are the two CT_BlipFillProperties
+    // attributes that carry no detail this crate would lose.
+    if !attrs_within(attrs, &[b"rotWithShape", b"dpi"]) {
+        return false;
+    }
+
+    let mut saw_blip = false;
+    let mut saw_stretch = false;
+    for &child in children {
+        let Some((Family::Dml, local)) = ns.elem_name(tree, child) else {
+            return false;
+        };
+        match local {
+            b"blip" if !saw_blip => {
+                saw_blip = true;
+                let Some((blip_attrs, blip_children)) = elem_parts(tree, child) else {
+                    return false;
+                };
+                // Any child here is an image effect.
+                if !blip_children.is_empty()
+                    || !attrs_within(blip_attrs, &[b"embed", b"link", b"cstate"])
+                {
+                    return false;
+                }
+            }
+            b"stretch" if !saw_stretch => {
+                saw_stretch = true;
+                if !stretch_is_recognized(tree, &ns, child) {
+                    return false;
+                }
+            }
+            // `a:srcRect`, `a:tile`, a second `a:blip`, anything else.
+            _ => return false,
+        }
+    }
+    saw_blip && saw_stretch
+}
+
+/// `a:stretch`: at most the one empty `a:fillRect` this crate emits.
+fn stretch_is_recognized(tree: &RawTree, ns: &NsIndex, node: usize) -> bool {
+    let Some((attrs, children)) = elem_parts(tree, node) else {
+        return false;
+    };
+    if !attrs.is_empty() || children.len() > 1 {
+        return false;
+    }
+    match children.first() {
+        None => true,
+        Some(&rect) => {
+            let Some((Family::Dml, b"fillRect")) = ns.elem_name(tree, rect) else {
+                return false;
+            };
+            let Some((rect_attrs, rect_children)) = elem_parts(tree, rect) else {
+                return false;
+            };
+            // Inset attributes on a:fillRect are a crop-to-fit, which
+            // this crate neither writes nor preserves through a rewrite.
+            rect_children.is_empty() && rect_attrs.is_empty()
+        }
     }
 }
 

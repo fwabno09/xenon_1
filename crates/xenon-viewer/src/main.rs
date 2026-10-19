@@ -2804,7 +2804,7 @@ mod tests {
             // enforcing. The claim that replaced it is checked below,
             // against the endpoints, the same way every other positive
             // claim in this line is.
-            "no picture fills",
+
         ] {
             assert!(
                 scope.contains(absent),
@@ -2923,7 +2923,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 39,
+            ops.len() >= 40,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -2946,10 +2946,11 @@ mod tests {
         // Both halves of what the scope line still denies -- "no gradient
         // or picture fills" -- rather than only the gradient half it
         // happened to list before.
-        // The fill kinds no primitive can write. `set_shape_gradient`
-        // left this list when it became real, and the list's own first
-        // assertion is what reported that.
-        for absent in ["set_shape_picture_fill", "set_shape_pattern_fill"] {
+        // The fill kinds no primitive can write. `set_shape_gradient` and
+        // then `set_shape_picture_fill` each left this list when they
+        // became real, and the list's own first assertion is what
+        // reported each one.
+        for absent in ["set_shape_pattern_fill", "set_shape_group_fill"] {
             assert!(
                 !ops.iter().any(|op| op == absent),
                 "{absent} is a real op now; move it out of this list and into the page"
@@ -2968,6 +2969,7 @@ mod tests {
             35 => "thirty-five",
             38 => "thirty-eight",
             39 => "thirty-nine",
+            40 => "forty",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         assert!(

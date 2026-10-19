@@ -612,3 +612,132 @@ mod tests {
         assert_eq!(skip_ws(&chars, 0), 0);
     }
 }
+
+/// Decode standard base64 (RFC 4648 §4) into bytes.
+///
+/// **Hand-written rather than a dependency.** This crate takes
+/// dependencies through a written intake decision
+/// (`docs/decisions/dep-intake-*.md`), and base64 is forty lines of
+/// table lookup with no hidden corners — not a judgement call worth
+/// spending that process on, and not something to add to the build
+/// unilaterally in the middle of a feature.
+///
+/// Strict on purpose: no whitespace, no URL-safe alphabet, no missing
+/// padding, no bytes after the padding. A caller sending an image has a
+/// real encoder on the other end, so anything outside the standard
+/// alphabet is a mistake to report rather than a dialect to guess at.
+///
+/// # Errors
+/// A message naming what was wrong, for an input whose length is not a
+/// multiple of four, that contains a character outside the alphabet, or
+/// whose padding is misplaced.
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    /// `A-Z a-z 0-9 + /` to their 6-bit values; 255 marks "not in the
+    /// alphabet", which includes `=` (handled separately as padding).
+    fn sextet(byte: u8) -> u8 {
+        match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 255,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "base64 length {} is not a multiple of 4",
+            bytes.len()
+        ));
+    }
+
+    // Padding is only ever the last one or two characters.
+    let pad = bytes
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|&&b| b == b'=')
+        .count();
+    let body = &bytes[..bytes.len() - pad];
+    if body.iter().any(|&b| b == b'=') {
+        return Err("base64 has '=' before the end of the input".to_string());
+    }
+
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (group, chunk) in body.chunks(4).enumerate() {
+        let mut accumulator: u32 = 0;
+        for (slot, &byte) in chunk.iter().enumerate() {
+            let value = sextet(byte);
+            if value == 255 {
+                return Err(format!(
+                    "base64 character {:?} at offset {} is not in the alphabet",
+                    byte as char,
+                    group * 4 + slot
+                ));
+            }
+            accumulator = (accumulator << 6) | u32::from(value);
+        }
+        // A final partial group carries 2 or 3 characters; shift the
+        // accumulator up so the real bytes land in the high positions.
+        let missing = 4 - chunk.len();
+        accumulator <<= 6 * missing;
+        let full = accumulator.to_be_bytes();
+        out.extend_from_slice(&full[1..4 - missing]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::decode_base64;
+
+    /// RFC 4648 §10's own test vectors, all three padding shapes.
+    #[test]
+    fn decodes_the_rfc_vectors() {
+        for (encoded, decoded) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(
+                decode_base64(encoded).as_deref(),
+                Ok(decoded.as_bytes()),
+                "{encoded:?}"
+            );
+        }
+    }
+
+    /// Real binary, including the high bytes a PNG header carries --
+    /// the case a text-only test would miss.
+    #[test]
+    fn decodes_bytes_outside_ascii() {
+        assert_eq!(
+            decode_base64("iVBORw0KGgo=").expect("valid"),
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            "the PNG signature round-trips"
+        );
+    }
+
+    /// Strict: a dialect is a mistake to report, not to accommodate.
+    #[test]
+    fn refuses_what_it_does_not_accept() {
+        for (input, why) in [
+            ("Zm9vYg", "missing padding"),
+            ("Zm9v YmFy", "embedded whitespace"),
+            ("Zm9=vYmFy", "padding before the end"),
+            ("Zm9-YmFy", "the URL-safe alphabet"),
+            ("Zm9vYmFy=", "a length that is not a multiple of 4"),
+        ] {
+            assert!(decode_base64(input).is_err(), "{why} must be refused");
+        }
+    }
+}

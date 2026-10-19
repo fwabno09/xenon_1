@@ -96,12 +96,12 @@ use xenon_model::tree::AlignKind;
 // caller-facing spellings onto.
 use xenon_model::tree::{CapsKind, StrikeKind};
 // The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
-use xenon_model::edit::{BodyPropsEdit, ParaPropsEdit, ShapeGradientEdit};
+use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradientEdit};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{AnchorKind, WrapKind};
 
 use crate::error::{json_string, XnCode, XnError};
-use crate::json::{array_elements, object_fields, parse_string};
+use crate::json::{array_elements, decode_base64, object_fields, parse_string};
 
 /// The op set this build accepts: DM-REQ-17's original three in the spec's
 /// own listing order, then the two this workspace added. Used both to build
@@ -250,6 +250,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "duplicate_slide",
     // The fill choices beyond solid/none.
     "set_shape_gradient",
+    "set_shape_picture_fill",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -304,7 +305,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.9";
+pub(crate) const OP_SET_VERSION: &str = "0.10";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -443,6 +444,19 @@ pub(crate) enum TxnOp {
         shape_hex: String,
         paragraph: u32,
         edit: ParaPropsEdit,
+    },
+    /// `set_shape_picture_fill{target, image_base64, format}` — an
+    /// `a:blipFill` plus the image part it references.
+    ///
+    /// The decoded bytes are carried here rather than the base64 text:
+    /// the decode is a parse step, and failing it is an
+    /// `E_INVALID_ARG` about the request's shape, not a mutation that
+    /// was attempted and rejected.
+    SetShapePictureFill {
+        target: String,
+        shape_hex: String,
+        image: Vec<u8>,
+        format: ImageFormat,
     },
     /// `set_shape_gradient{target, stops, angle_60kdeg?}` — an
     /// `a:gradFill` in the shape's own fill slot.
@@ -904,6 +918,7 @@ impl TxnOp {
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetShapeGradient { .. } => "set_shape_gradient",
+            TxnOp::SetShapePictureFill { .. } => "set_shape_picture_fill",
             TxnOp::DeleteSlide { .. } => "delete_slide",
             TxnOp::ReorderSlide { .. } => "reorder_slide",
             TxnOp::DuplicateSlide { .. } => "duplicate_slide",
@@ -939,6 +954,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetShapeGradient { target, .. }
+            | TxnOp::SetShapePictureFill { target, .. }
             | TxnOp::SetParagraphAlign { target, .. }
             | TxnOp::SetShapeFill { target, .. }
             | TxnOp::ReorderShapeZ { target, .. }
@@ -1043,6 +1059,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetShapeGradient { shape_hex, .. }
+            | TxnOp::SetShapePictureFill { shape_hex, .. }
             | TxnOp::SetParagraphAlign { shape_hex, .. }
             | TxnOp::SetShapeFill { shape_hex, .. }
             | TxnOp::ReorderShapeZ { shape_hex, .. }
@@ -1312,6 +1329,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_run_font" => parse_set_run_attr(index, body, RunAttrOp::Font),
         "set_run_highlight" => parse_set_run_attr(index, body, RunAttrOp::Highlight),
         "set_shape_gradient" => parse_set_shape_gradient(index, body),
+        "set_shape_picture_fill" => parse_set_shape_picture_fill(index, body),
         "delete_slide" => parse_delete_slide(index, body),
         "reorder_slide" => parse_reorder_slide(index, body),
         "duplicate_slide" => parse_duplicate_slide(index, body),
@@ -1818,6 +1836,66 @@ fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp
         shape_hex,
         paragraph,
         edit,
+    })
+}
+
+/// `set_shape_picture_fill{target, image_base64, format}`.
+///
+/// **The image travels base64-encoded inside the transaction**, rather
+/// than as a path the engine would read. `xenon-core` does no file IO by
+/// design — `Engine::open` takes blobs, not filenames — and giving one
+/// op a filesystem reach the rest of the engine does not have would be a
+/// larger change than this feature deserves. The caller reads the file;
+/// the engine embeds the bytes.
+///
+/// `format` names one of `png`/`jpeg`/`gif`/`bmp`/`tiff`. It picks both
+/// the part extension and the content type, as a pair, so the two
+/// cannot disagree. `jpg` is accepted as a spelling of `jpeg` because
+/// it is the one every user types; the part is written `.jpeg` either
+/// way.
+///
+/// **The bytes are not validated as an image of that format.** This
+/// engine does not decode images, and a corrupt PNG is a problem for
+/// whatever renders the deck rather than for the package it sits in --
+/// so the claim here is only that the bytes were embedded and declared
+/// as asked.
+fn parse_set_shape_picture_fill(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_picture_fill", body)?;
+    let target = required_string(index, "set_shape_picture_fill", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let format_word = required_string(index, "set_shape_picture_fill", &fields, "format")?;
+    let format = match format_word.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpeg" | "jpg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "bmp" => ImageFormat::Bmp,
+        "tiff" | "tif" => ImageFormat::Tiff,
+        other => {
+            return Err(rejected(
+                index,
+                "set_shape_picture_fill",
+                Some(&target),
+                &format!(
+                    "format {other:?} is not one of \"png\", \"jpeg\", \"gif\", \
+                     \"bmp\", \"tiff\""
+                ),
+            ))
+        }
+    };
+
+    let encoded = required_string(index, "set_shape_picture_fill", &fields, "image_base64")?;
+    let image = decode_base64(&encoded).map_err(|e| {
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_picture_fill.image_base64 is not valid base64: {e}"
+        ))
+    })?;
+
+    Ok(TxnOp::SetShapePictureFill {
+        target,
+        shape_hex,
+        image,
+        format,
     })
 }
 
@@ -3264,6 +3342,7 @@ mod tests {
                 "reorder_slide",
                 "duplicate_slide",
                 "set_shape_gradient",
+                "set_shape_picture_fill",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3318,7 +3397,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.9");
+        assert_eq!(OP_SET_VERSION, "0.10");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

@@ -88,6 +88,16 @@ impl ContentTypeMap {
     /// attribute or carrying non-UTF-8 values are skipped with an
     /// `invalid-value` diagnostic; unknown children are ignored for lookup
     /// (the part's bytes are the round-trip authority, not this map).
+    /// Is some `Default` row already claiming this extension?
+    ///
+    /// ASCII-case-insensitive, matching this map's own resolution rule.
+    #[must_use]
+    pub fn has_default_for(&self, extension: &str) -> bool {
+        self.defaults
+            .iter()
+            .any(|d| d.extension.eq_ignore_ascii_case(extension))
+    }
+
     /// Duplicate Defaults for one extension (the IO-A8 edge rule pins the
     /// case-differing form): first wins, both rows preserved, diagnostic.
     /// Duplicate Overrides resolve first-wins (same tie-break direction as
@@ -290,6 +300,31 @@ fn extension_of(part_name: &str) -> Option<&str> {
 /// row, not one crammed onto the closing tag's own line.
 pub fn append_override(tree: &RawTree, part_name: &str, content_type: &str) -> Vec<u8> {
     let elem = format!("\n  <Override PartName=\"{part_name}\" ContentType=\"{content_type}\"/>");
+    append_last_child(tree, tree.root_index(), elem.as_bytes())
+}
+
+/// Add a `Default` row for `extension`, unless one is already there.
+///
+/// Media parts are covered by extension rather than one Override each —
+/// that is what `Default` is for, and it is how every authoring tool
+/// writes images. Adding a second row for an extension already covered
+/// would be a `DuplicateDefault` diagnostic on the next read, so this
+/// checks first and returns the document unchanged when there is
+/// nothing to add.
+///
+/// The extension is matched ASCII-case-insensitively, the same rule
+/// [`ContentTypeMap`]'s own resolution uses.
+pub fn append_default_if_absent(
+    tree: &RawTree,
+    extension: &str,
+    content_type: &str,
+) -> Vec<u8> {
+    let (map, _diags) = ContentTypeMap::from_tree(tree);
+    if map.has_default_for(extension) {
+        return tree.src().to_vec();
+    }
+    let elem = format!(r#"
+  <Default Extension="{extension}" ContentType="{content_type}"/>"#);
     append_last_child(tree, tree.root_index(), elem.as_bytes())
 }
 

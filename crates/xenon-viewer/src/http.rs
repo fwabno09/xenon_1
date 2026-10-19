@@ -88,7 +88,19 @@ pub fn read_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
     // A hostile or buggy client could declare an enormous body; this
     // listener is loopback-only, but bounding it anyway costs one line and
     // keeps a typo from trying to allocate a gigabyte.
-    const MAX_BODY: usize = 8 * 1024 * 1024;
+    // Raised from 8 MiB when picture fills arrived. An image travels to
+    // the engine base64-encoded, which costs a third on top, so an 8 MiB
+    // body capped embeddable images at about 6 MiB -- a transport limit
+    // standing in front of the engine's own, deliberate 32 MiB ceiling
+    // (`xenon_model::edit::MAX_EMBEDDED_IMAGE_BYTES`). 48 MiB puts the
+    // engine's limit back in charge, which is where the decision belongs.
+    //
+    // This is an allocation sized from a client-supplied Content-Length,
+    // so the number matters: the listener binds loopback only (VV-INV-2)
+    // and is started by the person using it, which is the whole reason a
+    // figure this large is acceptable here and would not be on a socket
+    // anyone else can reach.
+    const MAX_BODY: usize = 48 * 1024 * 1024;
     let mut body = Vec::new();
     if content_length > 0 {
         if content_length > MAX_BODY {

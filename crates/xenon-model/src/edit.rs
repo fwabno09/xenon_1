@@ -638,6 +638,30 @@ pub enum EditError {
         /// What specifically was wrong, already phrased for a reader.
         detail: String,
     },
+    /// The bytes handed to
+    /// [`set_shape_picture_fill_and_reserialize_recording`] are not
+    /// something it will embed: empty, or past
+    /// [`MAX_EMBEDDED_IMAGE_BYTES`].
+    ///
+    /// Note this says nothing about whether the bytes are a valid image
+    /// of the format claimed — this crate does not decode images, and a
+    /// corrupt PNG is a problem for whatever renders the deck, not a
+    /// problem with the package it sits in.
+    InvalidImage {
+        shape_id: ObjectId,
+        /// What specifically was wrong, already phrased for a reader.
+        detail: String,
+    },
+    /// A part that must reference a relationship does not declare the
+    /// relationships namespace, so there is no prefix to write `r:embed`
+    /// with.
+    ///
+    /// The part-level counterpart of
+    /// [`EditError::PresentationMissingNamespaceDeclaration`], which
+    /// says the same thing about `presentation.xml` specifically.
+    PartMissingNamespaceDeclaration {
+        part_name: String,
+    },
     /// A slide-lifecycle primitive was handed an index past the end of
     /// `p:sldIdLst`. Carries the real count so a caller learns the bound
     /// rather than only that it missed.
@@ -1513,6 +1537,16 @@ impl core::fmt::Display for EditError {
                 "shape {}: paragraph {paragraph_index}: outline level {level} out of range                  (0..=8)",
                 shape_id.to_hex()
             ),
+            EditError::InvalidImage { shape_id, detail } => write!(
+                f,
+                "shape {}: {detail}",
+                shape_id.to_hex()
+            ),
+            EditError::PartMissingNamespaceDeclaration { part_name } => write!(
+                f,
+                "{part_name} does not declare the relationships namespace, so a picture \
+                 fill has no prefix to reference its image with"
+            ),
             EditError::InvalidGradient { shape_id, detail } => write!(
                 f,
                 "shape {}: {detail}",
@@ -1677,8 +1711,8 @@ impl core::fmt::Display for EditError {
                 "shape {}: p:spPr already has a fill choice ({kind:?}) this primitive will \
                  not overwrite, because it cannot read all of it. a:noFill and a:solidFill \
                  are always replaceable; an a:gradFill is replaceable only when every part \
-                 of it is one this engine itself writes (sRGB stops, a:lin or a:path); \
-                 a:blipFill/a:pattFill/a:grpFill never are",
+                 of it is one this engine itself writes (sRGB stops, a:lin or a:path), and                  an a:blipFill likewise (a plain stretched image, no crop, tile or effects); \
+                 a:pattFill/a:grpFill never are",
                 shape_id.to_hex()
             ),
             EditError::NoLineChangeRequested { shape_id } => write!(
@@ -5875,6 +5909,294 @@ pub enum ShapeFillEdit {
     /// not merely absence" distinction [`SlideBackgroundEdit::None`]'s
     /// own doc comment already draws for `p:bgPr`.
     None,
+}
+
+/// The image formats a picture fill may carry.
+///
+/// A closed set, because each member is really a pair — a file
+/// extension and the content type that must be declared for it — and a
+/// caller supplying both independently could supply a mismatched pair
+/// that produces a package no reader can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// `.png`, `image/png`.
+    Png,
+    /// `.jpeg`, `image/jpeg`.
+    Jpeg,
+    /// `.gif`, `image/gif`.
+    Gif,
+    /// `.bmp`, `image/bmp`.
+    Bmp,
+    /// `.tiff`, `image/tiff`.
+    Tiff,
+}
+
+impl ImageFormat {
+    /// The part-name extension, without a dot.
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+            ImageFormat::Gif => "gif",
+            ImageFormat::Bmp => "bmp",
+            ImageFormat::Tiff => "tiff",
+        }
+    }
+
+    /// The content type `[Content_Types].xml` must declare for it.
+    #[must_use]
+    pub fn content_type(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Gif => "image/gif",
+            ImageFormat::Bmp => "image/bmp",
+            ImageFormat::Tiff => "image/tiff",
+        }
+    }
+}
+
+/// The largest image a picture fill will embed, in bytes.
+///
+/// A bound rather than a judgement about what a deck should contain:
+/// the bytes arrive base64-encoded inside a transaction, are held in
+/// memory whole, and are written into a package held in memory whole.
+/// Without a ceiling, one op could ask the process for an unbounded
+/// allocation — the same reasoning behind every other limit in this
+/// crate.
+pub const MAX_EMBEDDED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Fill one shape with an image, embedding the image in the package.
+///
+/// Four things happen together, and a package missing any of them is
+/// broken: the image becomes a part under `/ppt/media`, the owning
+/// part's `_rels` gains a relationship to it,
+/// `[Content_Types].xml` gains a `Default` for the extension if it has
+/// none, and the shape's fill slot gets an `a:blipFill` naming the new
+/// relationship.
+///
+/// **Replacing a picture fill leaves its image in the package.** The
+/// relationship and the media part stay, unreferenced by that shape.
+/// They are not removed because another shape — or another slide — may
+/// reference the same image, and finding out costs a scan of every part
+/// that could. An unreferenced media part is valid OPC, and it is what
+/// PowerPoint itself leaves behind; it is waste, not corruption, and
+/// saying so is better than a sweep that could delete an image still in
+/// use.
+///
+/// # Errors
+/// [`EditError::InvalidImage`] for empty bytes or more than
+/// [`MAX_EMBEDDED_IMAGE_BYTES`]; [`EditError::PartMissingNamespaceDeclaration`]
+/// for an owning part that does not declare the relationships
+/// namespace; plus every identity and existing-fill error
+/// [`set_shape_fill_and_reserialize`] documents.
+pub fn set_shape_picture_fill_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    image: &[u8],
+    format: ImageFormat,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    if image.is_empty() {
+        return Err(EditError::InvalidImage {
+            shape_id,
+            detail: "the image is empty".to_string(),
+        });
+    }
+    if image.len() > MAX_EMBEDDED_IMAGE_BYTES {
+        return Err(EditError::InvalidImage {
+            shape_id,
+            detail: format!(
+                "the image is {} bytes, over the {MAX_EMBEDDED_IMAGE_BYTES}-byte ceiling",
+                image.len()
+            ),
+        });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let mut changeset = ChangeSet::new();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    // Same reject-check every fill write runs -- see `write_shape_fill`.
+    {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        let sp_pr = shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        let (existing_fill, _ln) = crate::lift::scan_sp_pr_fill_and_ln(&tree, sp_pr.at.node);
+        if let Some(existing) = existing_fill {
+            if !crate::lift::fill_choice_is_replaceable(&tree, existing.at.node, existing.kind) {
+                return Err(EditError::UnsupportedExistingFill {
+                    shape_id,
+                    kind: existing.kind,
+                });
+            }
+        }
+    }
+
+    // ---- 1. The new media part.
+    let image_num = mint_next_media_number(&inventory);
+    let extension = format.extension();
+    let media_part = format!("/ppt/media/image{image_num}.{extension}");
+    let media_member = format!("ppt/media/image{image_num}.{extension}");
+    if inventory.contains_member(&media_member) {
+        return Err(EditError::NewPartNameCollision { name: media_part });
+    }
+    changeset.record_part_added(media_part.clone())?;
+
+    // ---- 2. The owning part's own rels, and the `r:` prefix IT uses.
+    let rels_part = sibling_rels_part_name(part_name);
+    let rels_bytes = match find_part_entry(&inventory, &rels_part) {
+        Some(entry) => read_member_bytes(pptx_bytes, entry, &opc_limits)?.bytes,
+        None => EMPTY_RELS_XML.to_vec(),
+    };
+    let had_rels = find_part_entry(&inventory, &rels_part).is_some();
+    let rels_tree = RawTree::parse(&rels_bytes, &xml_limits)?;
+    let rels_rows = rels::parse_rels_tree(&rels_tree, part_name, &mut diags);
+    let new_rid = format!(
+        "rId{}",
+        max_numeric_rid(&rels_rows).map_or(1, |m| m.saturating_add(1))
+    );
+
+    // The `r:embed` attribute is spelled with whatever prefix THIS part
+    // binds to the relationships namespace -- `r` by overwhelming
+    // convention, but a document is free to choose another, and writing
+    // a prefix the part never declared produces XML no reader can
+    // resolve.
+    let r_prefix = root_ns_prefix(&tree, NS_REL).ok_or_else(|| {
+        EditError::PartMissingNamespaceDeclaration {
+            part_name: part_name.to_string(),
+        }
+    })?;
+    let embed_attr = if r_prefix.is_empty() {
+        "embed".to_string()
+    } else {
+        format!("{r_prefix}:embed")
+    };
+
+    // `../media/image1.png` -- relative to the owning part's own folder,
+    // which is how every authoring tool writes it.
+    let new_rels_xml = rels::append_relationship(
+        &rels_tree,
+        &new_rid,
+        rels::IMAGE_RELATIONSHIP_TYPE,
+        &format!("../media/image{image_num}.{extension}"),
+    );
+    changeset.record_rel_added(&rels_part, new_rid.clone())?;
+    if !had_rels {
+        changeset.record_part_added(rels_part.clone())?;
+    }
+
+    // ---- 3. The content-type Default, if the extension has none.
+    let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/[Content_Types].xml".to_string(),
+        }
+    })?;
+    let ct_bytes = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?.bytes;
+    let ct_tree = RawTree::parse(&ct_bytes, &xml_limits)?;
+    let new_ct_xml =
+        content_types::append_default_if_absent(&ct_tree, extension, format.content_type());
+    if new_ct_xml != ct_bytes {
+        changeset.record_content_type_changed(media_part.clone())?;
+    }
+
+    // ---- 4. The fill itself.
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        &EditKind::ShapeFill {
+            write: FillWrite::Picture {
+                embed_attr,
+                rid: new_rid,
+            },
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!("{part_name}: shape resolved during lookup but not during re-emit"),
+    })?;
+    changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/fill")))?;
+
+    // ---- 5. Reassemble: two or three parts replaced, one or two added.
+    let rels_member = rels_part.trim_start_matches('/').to_string();
+    let mut replaced: Vec<(&str, &[u8])> = vec![
+        (part_name, new_part_bytes.as_slice()),
+        ("/[Content_Types].xml", new_ct_xml.as_slice()),
+    ];
+    let mut appended: Vec<(&str, &[u8])> = vec![(media_member.as_str(), image)];
+    if had_rels {
+        replaced.push((rels_part.as_str(), new_rels_xml.as_slice()));
+    } else {
+        appended.push((rels_member.as_str(), new_rels_xml.as_slice()));
+    }
+
+    let final_bytes = reassemble_parts(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        &replaced,
+        &appended,
+        &[],
+    )?;
+    Ok((final_bytes, changeset))
+}
+
+
+/// `/ppt/slides/slide1.xml` -> `/ppt/slides/_rels/slide1.xml.rels`.
+///
+/// The same derivation [`slide_rels_part_name`] does, kept separate
+/// because that one is about slides specifically and this one is about
+/// whatever part a shape happens to live in.
+fn sibling_rels_part_name(part_name: &str) -> String {
+    match part_name.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_name}.rels"),
+    }
+}
+
+/// The next unused `/ppt/media/imageN.*` number: `max(N) + 1`.
+///
+/// Scans every media member whatever its extension, because the number
+/// is what must be unique -- `image3.png` and `image3.jpeg` would be two
+/// different parts with one confusingly shared ordinal. Same
+/// "gaps are real, count+1 could collide" reasoning as
+/// [`mint_next_slide_number`].
+fn mint_next_media_number(inventory: &PartInventory) -> u32 {
+    let mut max: Option<u32> = None;
+    for member in &inventory.members {
+        let Some(name) = member.part_name() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("/ppt/media/image") else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            max = Some(max.map_or(n, |m: u32| m.max(n)));
+        }
+    }
+    max.map_or(1, |m| m.saturating_add(1))
 }
 
 /// One shape's gradient-fill request for

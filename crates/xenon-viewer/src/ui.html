@@ -639,8 +639,15 @@
         <button id="applyFill">Apply fill</button>
         <button id="clearFill">No fill</button>
         <button id="applyGrad">Gradient</button>
+        <button id="applyPic">Picture&hellip;</button>
+        <input id="picFile" type="file" hidden
+               accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
         <button id="applyAlign">Apply align</button>
       </div>
+      <div class="hint"><b>Picture</b> embeds the image you choose into the deck itself,
+        so the saved file carries it and needs nothing else alongside. Replacing a picture
+        later leaves the old image in the package &mdash; unreferenced, but not deleted,
+        because another shape may still be using it.</div>
       <div class="hint">A gradient runs from <b>Fill</b> to <b>Gradient to</b>; pick
         &ldquo;Radial&rdquo; for a burst from the centre instead of a sweep. A gradient can be
         replaced later by another gradient or by a flat fill &mdash; but a gradient this
@@ -968,6 +975,7 @@
       <span>Move, resize, rotate</span>
       <span>Fill &amp; outline</span>
       <span>Gradients</span>
+      <span>Picture fills</span>
       <span>Drop shadow</span>
       <span>Layer order</span>
       <span>Group &amp; ungroup</span>
@@ -981,7 +989,7 @@
     </div>
 
     <div class="startFoot">
-      Thirty-nine editing operations, all of them the engine&rsquo;s own. Not yet possible:
+      Forty editing operations, all of them the engine&rsquo;s own, including gradient and
       picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -997,7 +1005,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s thirty-nine ops) · save a copy · delete, duplicate and reorder slides · gradient fills — still no report export, no before/after compare, and no picture fills</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s forty ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -2670,6 +2678,71 @@ async function toggleRunStyle(field) {
   await applyRunStyle({ [field]: !current });
 }
 
+/// The largest image this page will try to send.
+///
+/// The engine embeds up to 32 MiB and the server accepts a 48 MiB body;
+/// base64 costs a third on top of the file, so this is the figure that
+/// keeps a send inside both. Checked here so an oversized file gets a
+/// sentence rather than a failed request.
+const MAX_PICTURE_BYTES = 32 * 1024 * 1024;
+
+/// Fill the selected shape with an image the user picks.
+///
+/// The page reads the file and encodes it, rather than handing the
+/// server a path to read: a file input reaches anywhere the user can
+/// browse, and the op then goes through `/api/edit` like every other
+/// edit instead of needing a route of its own.
+async function pickPicture(file) {
+  if (!selectedId || !file) return;
+  if (file.size > MAX_PICTURE_BYTES) {
+    logEdit(`that image is ${(file.size / 1048576).toFixed(1)} MB; the limit is 32 MB`, "bad");
+    return;
+  }
+  const format = {
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+  }[file.type];
+  if (!format) {
+    logEdit(`${file.type || "that file"} is not an image format this engine embeds`, "bad");
+    return;
+  }
+
+  setStatus("reading image…");
+  let base64;
+  try {
+    base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      // readAsDataURL gives "data:<type>;base64,<payload>"; the op wants
+      // the payload alone.
+      reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+      reader.onerror = () => reject(reader.error || new Error("could not read the file"));
+      reader.readAsDataURL(file);
+    });
+  } catch (e) {
+    logEdit("could not read that image: " + e, "bad");
+    setStatus("");
+    return;
+  }
+
+  await postEdit(
+    {
+      ops: [
+        {
+          set_shape_picture_fill: {
+            target: selectedId,
+            format,
+            image_base64: base64,
+          },
+        },
+      ],
+    },
+    "set_shape_picture_fill"
+  );
+}
+
 /// Write a two-stop gradient from the Fill colour to the Gradient-to one.
 ///
 /// Two stops rather than an editable list: the op takes up to sixteen,
@@ -3262,6 +3335,16 @@ $("styB").addEventListener("click", () => toggleRunStyle("bold"));
 $("styI").addEventListener("click", () => toggleRunStyle("italic"));
 $("styU").addEventListener("click", () => toggleRunStyle("underline"));
 $("applyGrad").addEventListener("click", applyGradient);
+$("applyPic").addEventListener("click", () => {
+  if (!selectedId) { logEdit("select a shape first", "bad"); return; }
+  $("picFile").click();
+});
+$("picFile").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  // Cleared so choosing the SAME file twice in a row still fires.
+  e.target.value = "";
+  pickPicture(file);
+});
 $("applyFill").addEventListener("click", () => applyFill("solid"));
 $("clearFill").addEventListener("click", () => applyFill("none"));
 $("applyAlign").addEventListener("click", applyAlign);

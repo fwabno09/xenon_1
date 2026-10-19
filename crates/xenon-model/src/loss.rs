@@ -885,6 +885,17 @@ pub enum EditOpKind {
     /// the node the prefix is anchored to — `p:spPr`'s own single fill
     /// slot — not the shape of what was written into it.
     ShapeGradientSet,
+    /// [`crate::edit::set_shape_picture_fill_and_reserialize_recording`].
+    /// Contract, within the EDITED part: the fresh `a:blipFill` under
+    /// the target shape's own `p:spPr`, everything inside it, and the
+    /// removal of a replaceable fill it displaced.
+    ///
+    /// The media part, the relationship and the content-type `Default`
+    /// this op also writes are in OTHER parts, which this detector does
+    /// not see — it compares one part's before and after. They are
+    /// declared in the [`xenon_opc::changeset::ChangeSet`] instead, which
+    /// is the surface that covers cross-part structure.
+    ShapePictureSet,
     /// [`crate::edit::set_body_props_and_reserialize_recording`].
     /// Contract: an attribute add/change on the target shape's own
     /// `p:txBody/a:bodyPr`, limited to the six scalar attributes
@@ -3152,6 +3163,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || delta.path == grad_fill
                 || delta.path.starts_with(&format!("{grad_fill}/"))
         }
+        EditOpKind::ShapePictureSet => {
+            let blip_fill = format!("{sp_pr}/a:blipFill#0");
+            (delta.path == sp_pr
+                && (inserted_tag("a:blipFill") || removed_replaceable_shape_fill()))
+                || delta.path == blip_fill
+                || delta.path.starts_with(&format!("{blip_fill}/"))
+        }
         EditOpKind::BodyPropsSet => {
             delta.path == body_pr
                 && (attr_touch("anchor")
@@ -3484,7 +3502,10 @@ fn is_replaceable_fill_choice_tag(tag: &str) -> bool {
 /// so a gradient they remove is by construction one whose every part
 /// this crate can write. There, a removal IS explained.
 fn is_replaceable_shape_fill_tag(tag: &str) -> bool {
-    is_replaceable_fill_choice_tag(tag) || tag == "a:gradFill"
+    matches!(
+        tag,
+        "a:noFill" | "a:solidFill" | "a:gradFill" | "a:blipFill"
+    )
 }
 
 // ---------------------------------------------------- target-path resolution

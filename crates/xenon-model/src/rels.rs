@@ -68,6 +68,15 @@ pub const OFFICE_DOCUMENT_TYPE_STRICT: &str =
 /// the way [`OFFICE_DOCUMENT_TYPE_STRICT`]'s own read-side matching needs).
 pub const SLIDE_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+
+/// `…/relationships/image` — the type a part uses to reach a media part
+/// in `/ppt/media`.
+///
+/// Same `officeDocument/2006` family as [`SLIDE_RELATIONSHIP_TYPE`]; see
+/// that constant's own doc comment for the provenance note that applies
+/// to every URI in this module.
+pub const IMAGE_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 /// Transitional `hyperlink` relationship type (ECMA-376) — the `Type` URI
 /// [`append_relationship_external`]'s own one real call site
 /// (`xenon_model::edit::set_run_hyperlink_and_reserialize`) always writes

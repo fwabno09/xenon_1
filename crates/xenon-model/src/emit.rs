@@ -720,6 +720,16 @@ pub enum FillWrite {
     /// Write `<a:solidFill><a:srgbClr val="..."/></a:solidFill>` with this
     /// uppercase hex RGB value.
     Solid([u8; 6]),
+    /// Write an `<a:blipFill>` referencing an already-added image part
+    /// through this relationship id, using this `r:embed` attribute
+    /// spelling (the owning part's own prefix for the relationships
+    /// namespace — which is not guaranteed to be `r`).
+    Picture {
+        /// e.g. `r:embed`.
+        embed_attr: String,
+        /// e.g. `rId3`.
+        rid: String,
+    },
     /// Write an `<a:gradFill>` from this spec.
     ///
     /// Owned rather than borrowed: a borrow would put a lifetime on
@@ -2275,6 +2285,19 @@ fn render_fill_bytes(write: FillWrite) -> Vec<u8> {
         FillWrite::NoFill => b"<a:noFill/>".to_vec(),
         FillWrite::Solid(hex) => render_solid_fill_bytes(hex),
         FillWrite::Gradient(spec) => render_gradient_fill_bytes(&spec),
+        FillWrite::Picture { embed_attr, rid } => {
+            // `<a:stretch><a:fillRect/></a:stretch>` is "scale the image
+            // to the shape's box", which is what "fill this shape with
+            // this picture" means. The alternative, `a:tile`, repeats it
+            // -- a different request, and one nothing here can ask for.
+            let mut out = Vec::with_capacity(96);
+            out.extend_from_slice(b"<a:blipFill><a:blip ");
+            out.extend_from_slice(embed_attr.as_bytes());
+            out.extend_from_slice(b"=\"");
+            out.extend_from_slice(rid.as_bytes());
+            out.extend_from_slice(b"\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>");
+            out
+        }
     }
 }
 
