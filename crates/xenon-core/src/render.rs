@@ -13934,20 +13934,37 @@ fn reduce_by_ln_spc_reduction(advance_emu: i64, reduction_pct1000: Option<i32>) 
 /// 36/36 before this change — exactly 90%, the reduced reading — which
 /// drifted that shape's fourth paragraph 57px up the slide.
 ///
-/// The percentage form and the no-`a:lnSpc` default pitch are
-/// deliberately left alone: this fixture authors an exact `a:lnSpc` on
-/// every one of its paragraphs and so carries no evidence either way
-/// about them, and "absent evidence" must not be read as "evidence of
-/// absence". Their behaviour keeps its own two tests.
+/// **The percentage form composes SUBTRACTIVELY: the reduction's points
+/// come off the authored percentage.** That fixture carried no evidence
+/// about it (it authors an exact `a:lnSpc` everywhere), and this function
+/// used to scale the percentage's advance by `1 - reduction` instead --
+/// which agrees with the subtractive reading only where the authored
+/// percentage is 100% (the default pitch, whose own reduction below
+/// still multiplies, is exactly that case) and drifts everywhere else.
+/// `Test_Examples/pptx/poi_customGeo.pptx` slide38 is the measurement:
+/// `<a:lnSpc><a:spcPct val="120000"/>` under `<a:normAutofit fontScale="85000"
+/// lnSpcReduction="20000"/>`, 27pt after the scale. PowerPoint's export
+/// steps its wrapped lines by 43px to 44px (tops at rows 454, 497, 540, 583,
+/// 627), i.e. `120% - 20% = 100%` of the 1.2em line, 43.95px. The
+/// multiplicative `120% x 80% = 96%` stepped them 42.2px, so the
+/// paragraph's last line sat 17px above the export's. The first baseline of
+/// that shape was already placed the subtractive way (see
+/// `build_glyph_runs_composes_ln_spc_reduction_with_an_authored_pct_
+/// subtractively`); this brings the step between lines into agreement with
+/// it. A reduction larger than the percentage collapses the advance to zero,
+/// never below it, and a negative reduction never lengthens a line.
 fn authored_line_advance_emu(
     spec: PctOrPts,
     reference_sz_centipt: i32,
     reduction_pct1000: Option<i32>,
 ) -> i64 {
-    let advance_emu = spacing_to_emu(spec, reference_sz_centipt);
     match spec {
-        PctOrPts::Pts(_) => advance_emu,
-        PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
+        PctOrPts::Pts(_) => spacing_to_emu(spec, reference_sz_centipt),
+        PctOrPts::Pct(pct1000) => {
+            let reduction = reduction_pct1000.unwrap_or(0).max(0);
+            let reduced = pct1000.saturating_sub(reduction).max(0);
+            spacing_to_emu(PctOrPts::Pct(reduced), reference_sz_centipt)
+        }
     }
 }
 
@@ -19254,6 +19271,61 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// The same composition holds for the **step between lines**, not only
+    /// the first baseline: `poi_customGeo.pptx` slide38 (`spcPct 120000`
+    /// under `lnSpcReduction="20000"`, 27pt after its `fontScale`) steps its
+    /// wrapped lines by 100% of the 1.2em box in PowerPoint's export --
+    /// 43.95px, tops at 454 / 497 / 540 / 583 / 627 -- where the
+    /// multiplicative `120% x 80% = 96%` stepped them 1.8px short each and
+    /// drifted the paragraph's last line 17px up the slide.
+    #[test]
+    fn build_glyph_runs_steps_wrapped_lines_by_an_authored_pct_less_the_ln_spc_reduction() {
+        let shape_id = ObjectId::from_key("lnspc_pct_reduced_pitch#1");
+        let sz_centipt = 2700;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let scene = scene_with_shape_width(shape_id, first_word_emu + 10);
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pct(120_000)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: Some(20_000),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        let advance = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        let at = |pct1000: i32| {
+            crate::text::spacing_to_emu(xenon_model::tree::PctOrPts::Pct(pct1000), sz_centipt)
+        };
+        assert_eq!(
+            advance,
+            at(100_000),
+            "120% less 20 points is 100% of the 1.2em line: {glyph_runs:?}"
+        );
+        assert_ne!(
+            advance,
+            at(96_000),
+            "the multiplicative reading is the measurably wrong one"
+        );
+    }
+
     /// Regression-safety companion to the two tests above: an *absent*
     /// `a:lnSpc` (the overwhelming common case -- every fixture without
     /// an authored value) advances a wrapped paragraph's own consecutive
@@ -19812,12 +19884,16 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
-    /// `lnSpcReduction` combines multiplicatively with an explicit
-    /// **percentage** `a:lnSpc` (`a:spcPct`) on the same paragraph,
-    /// rather than being ignored in its presence. Its exact `a:spcPts`
-    /// sibling behaves the other way — see the test below and
-    /// [`authored_line_advance_emu`] for the measurement that separates
-    /// them.
+    /// `lnSpcReduction` combines with an explicit **percentage** `a:lnSpc`
+    /// (`a:spcPct`) on the same paragraph -- subtractively, its points
+    /// coming off the percentage -- rather than being ignored in its
+    /// presence. (This test originally pinned a multiplicative reading, with
+    /// no ground-truth fixture behind it; `poi_customGeo` slide38 measured
+    /// the subtractive one, see
+    /// [`build_glyph_runs_steps_wrapped_lines_by_an_authored_pct_less_the_ln_spc_reduction`].)
+    /// Its exact `a:spcPts` sibling behaves the other way -- see the test
+    /// below and [`authored_line_advance_emu`] for the measurement that
+    /// separates them.
     #[test]
     fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
     ) {
@@ -19850,20 +19926,19 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of the 1.2em LINE HEIGHT = 1.8em (see
-        // `crate::text::spacing_to_emu` for the two pixel measurements
-        // that settled that base); lnSpcReduction=10% knocks it to 90%
-        // of that = 1.62em -- so the per-line delta beyond the raster's
-        // flat 1.0em stacking is 0.62em. The pre-fix expectation was 35%
-        // (from a 1.5em base); this test's multiplicative-combination
-        // INTENT is unchanged.
-        let expected_extra_per_line_emu = (sz_emu * 62) / 100;
+        // The authored 150% less the reduction's 10 points is 140% of the
+        // 1.2em LINE HEIGHT (see `crate::text::spacing_to_emu` for the two
+        // pixel measurements that settled that base) = 1.68em -- so the
+        // per-line delta beyond the raster's flat 1.0em stacking is 0.68em.
+        // (The multiplicative reading, 90% of 1.8em = 1.62em, is the one
+        // `poi_customGeo` slide38 measured wrong.)
+        let expected_extra_per_line_emu = (sz_emu * 68) / 100;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
-             to 135% of one flat line (90% of the 150% base), not leave \
-             the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+            "lnSpcReduction=10% must take 10 points off an explicit \
+             a:lnSpc=150%, leaving 140% of the 1.2em line, not leave \
+             the un-reduced 150%/+80%-delta untouched: {glyph_runs:?}"
         );
     }
 
