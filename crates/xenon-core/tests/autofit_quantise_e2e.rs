@@ -29,9 +29,9 @@
 //! re-assert (1). `ResolvedTextRun::sz_centipt` only reports the size the
 //! resolver *chose*; the advance sum is evidence the shaper actually
 //! *used* it. `xenon_layout::shape::ShapedGlyph::to_emu` scales every
-//! advance by `sz_centipt` through a pure integer multiply
-//! (`advance_to_emu`, LR-A3 step 3 -- no `ppem` rounding step anywhere),
-//! so the advance total must move by exactly the size ratio. Each
+//! advance by `sz_centipt` and rounds it to a whole master unit (1/8 pt,
+//! `advance_to_master_units`), so the advance total moves with the size
+//! to within that rounding. Each
 //! `assert_ne!` below names the total the same text shapes to at the
 //! **un-quantised** size: if the quantisation were reported but not
 //! applied to the shaping, the total would land on that value and the
@@ -45,8 +45,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+use xenon_core::fonts::CARLITO_REGULAR;
 use xenon_core::render::resolve_slide_scene_with_theme;
 use xenon_core::text::ResolvedTextRun;
+use xenon_layout::shape::{shapeable_text, RustybuzzShaper, Shaper};
 use xenon_model::object_id::ObjectId;
 
 /// `Test_Examples/pptx/{name}` -- this repo's own untracked, ad hoc,
@@ -96,6 +98,29 @@ fn advance_sum_emu(runs: &[&ResolvedTextRun]) -> i64 {
     runs.iter()
         .flat_map(|r| r.glyphs_emu.iter())
         .map(|g| g.x_advance)
+        .sum()
+}
+
+/// What `text` shapes to at `sz_centipt` -- computed here rather than
+/// pinned as a literal, through the same shaper and the same
+/// `ShapedGlyph::to_emu` the engine uses. `ResolvedTextRun::glyphs_emu` is
+/// always shaped against Carlito Regular (`upem` 2048), so this is the
+/// total the run's own glyphs must land on at the size the resolver
+/// *claims* it chose; the totals at the **un-quantised** sizes are the
+/// ones that must not be.
+fn carlito_total_emu(text: &str, sz_centipt: i64) -> i64 {
+    RustybuzzShaper
+        .shape(CARLITO_REGULAR, &shapeable_text(text))
+        .expect("Carlito shapes the fixture text")
+        .glyphs
+        .iter()
+        .map(|g| g.to_emu(sz_centipt, 2048).x_advance)
+        .sum()
+}
+
+fn runs_total_emu(runs: &[&ResolvedTextRun], sz_centipt: i64) -> i64 {
+    runs.iter()
+        .map(|r| carlito_total_emu(&r.text, sz_centipt))
         .sum()
 }
 
@@ -163,32 +188,28 @@ fn poi_pptx2svg_content_placeholder_quantises_three_sizes_and_leaves_the_whole_o
         );
     }
 
-    // The shaper genuinely shaped at 14pt, not merely reported it. 1400 /
-    // 1360 = 1.0294118; these two measured totals give 21709561 /
-    // 21089295 = 1.0294117, i.e. they agree to 7 parts in 100 million,
-    // which is per-glyph integer rounding and nothing else.
-    const PARA2_ADVANCE_AT_1400: i64 = 21_709_561;
-    const PARA2_ADVANCE_AT_1360: i64 = 21_089_295;
+    // The shaper genuinely shaped at 14pt, not merely reported it.
     let para2_adv = advance_sum_emu(&para2);
+    let para2_at_1400 = runs_total_emu(&para2, 1400);
+    let para2_at_1360 = runs_total_emu(&para2, 1360);
     assert_eq!(
-        para2_adv, PARA2_ADVANCE_AT_1400,
+        para2_adv, para2_at_1400,
         "paragraph 2's shaped advance total must be the 14pt one"
     );
     assert_ne!(
-        para2_adv, PARA2_ADVANCE_AT_1360,
+        para2_adv, para2_at_1360,
         "regression: the resolver reported 14pt but the shaper still shaped the \
          glyphs at 13.60pt -- the size never reached the advances"
     );
-    // The ratio itself, as an integer cross-multiplication, so a future
-    // font/shaper change that moved BOTH totals proportionally would
-    // still be recognised as correct behaviour rather than silently
-    // re-pinning a wrong one. Slack is 2 EMU per glyph over para 2's 297
-    // glyphs; the real cross-multiplied residual is 10_040, and a size
-    // wrong by even one centipoint would miss by about 20 million.
+    // The two totals are 1400/1360 apart to within the grid rounding: each of
+    // para 2's 297 glyphs is off by at most half a master unit (794 EMU) at
+    // either size. Cross-multiplied, that bounds the residual at
+    // (1360 + 1400) * 794 * 297 = 6.5e8, against the ~8.4e8 a total at the
+    // wrong size would miss by.
     assert!(
-        (para2_adv * 1360 - PARA2_ADVANCE_AT_1360 * 1400).abs() <= 1360 * 2 * 297,
-        "paragraph 2 must be exactly 1400/1360 wider at the quantised size; \
-         got {para2_adv} against {PARA2_ADVANCE_AT_1360} at 13.60pt"
+        (para2_adv * 1360 - para2_at_1360 * 1400).abs() <= (1360 + 1400) * 794 * 297,
+        "paragraph 2 must be 1400/1360 wider at the quantised size, to within the \
+         master-unit rounding; got {para2_adv} against {para2_at_1360} at 13.60pt"
     );
 
     // --- para 3: 2800 x 85% = 23.80 -> 24pt, and one 4700 run:
@@ -209,12 +230,12 @@ fn poi_pptx2svg_content_placeholder_quantises_three_sizes_and_leaves_the_whole_o
     );
     assert_eq!(
         a_run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
-        176_361,
+        carlito_total_emu("A", 2400),
         "the single \"A\" glyph must be shaped at 24pt"
     );
     assert_ne!(
         a_run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
-        174_892,
+        carlito_total_emu("A", 2380),
         "regression: \"A\" was still shaped at the un-quantised 23.80pt"
     );
 
@@ -233,12 +254,12 @@ fn poi_pptx2svg_content_placeholder_quantises_three_sizes_and_leaves_the_whole_o
     );
     assert_eq!(
         fox.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
-        622_350,
+        carlito_total_emu("fox", 4000),
         "\"fox\" must be shaped at 40pt"
     );
     assert_ne!(
         fox.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
-        621_572,
+        carlito_total_emu("fox", 3995),
         "regression: \"fox\" was still shaped at the un-quantised 39.95pt"
     );
 }
@@ -280,19 +301,21 @@ fn poi_aptia_rectangle_quantises_arial_bold_and_does_not_leak_to_a_sibling_shape
         );
     }
 
-    // Same shaper-actually-used-it check as the sibling test. 2800 /
-    // 2750 = 1.0181818; 1815330 / 1782913 = 1.0181819.
-    const RECT_ADVANCE_AT_2800: i64 = 1_815_330;
-    const RECT_ADVANCE_AT_2750: i64 = 1_782_913;
+    // Same shaper-actually-used-it check as the sibling test.
     let run0 = para0[0];
     assert_eq!(
         run0.text, "Role of the F",
         "sanity: run 0 is the run the advance totals were measured against"
     );
     let adv = run0.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>();
-    assert_eq!(adv, RECT_ADVANCE_AT_2800, "run 0 must be shaped at 28pt");
+    assert_eq!(
+        adv,
+        carlito_total_emu(&run0.text, 2800),
+        "run 0 must be shaped at 28pt"
+    );
     assert_ne!(
-        adv, RECT_ADVANCE_AT_2750,
+        adv,
+        carlito_total_emu(&run0.text, 2750),
         "regression: the resolver reported 28pt but the shaper still shaped the \
          glyphs at 27.50pt"
     );

@@ -81,6 +81,19 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
+/// What the engine sets for one glyph advance: PowerPoint lays text out in
+/// whole master units (1/8 pt = 1587.5 EMU), so the exact advance is rounded
+/// to the nearest unit first. Plain integer arithmetic written out here rather
+/// than a call into `xenon_layout::shape`, so the expectation stays
+/// independent of the code it checks. Positive inputs only, which is every
+/// glyph this fixture shapes.
+fn master_grid_advance_emu(units: i64, sz_centipt: i64, upem: u16) -> i64 {
+    let num = i128::from(units) * i128::from(sz_centipt) * 8;
+    let den = i128::from(upem) * 100;
+    let master_units = (num + den / 2).div_euclid(den);
+    i64::try_from((master_units * 3175 + 1).div_euclid(2)).expect("fits")
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -322,7 +335,8 @@ fn resolved_glyph_stream_matches_the_independent_cmap_hmtx_expectation_in_order(
             "this test's own pinned advance constant must itself agree with a live skrifa hmtx \
              read at position {i} (char {ch:?})"
         );
-        let expected_advance_emu = advance_to_emu(expected_advance_units, FIXTURE_SZ_CENTIPT, upem);
+        let expected_advance_emu =
+            master_grid_advance_emu(expected_advance_units, FIXTURE_SZ_CENTIPT, upem);
 
         let got = &run.glyphs_emu[i];
         assert_eq!(

@@ -289,11 +289,88 @@ pub fn advance_to_emu(advance_units: i64, sz_centipt: i64, upem: u16) -> i64 {
     )
 }
 
+/// EMU in one PowerPoint **master unit** -- 1/576 inch, 1/8 pt -- doubled,
+/// because one master unit is 1587.5 EMU and this engine counts in whole
+/// EMU. [`master_units_to_emu`] halves it again through
+/// [`crate::math::round_emu`].
+pub const MASTER_UNIT_EMU_X2: i128 = 3175;
+
+/// A glyph advance in whole **master units** (1/8 pt): `advance_units`
+/// design units at `sz_centipt` hundredths of a point, `upem` units to the
+/// em, rounded half away from zero to the nearest unit.
+///
+/// **This is the unit PowerPoint lays text out in, and it is measured, not
+/// assumed.** Rounding every glyph's advance to a whole 1/8 pt reproduces,
+/// on the corpus's own PowerPoint exports:
+///
+/// * *which side of the box edge a near-edge line falls on.* The exact
+///   measure agrees with PowerPoint on 103 of the 122 decidable line-fit
+///   decisions that fall within 3 px of their limit; rounding to 1/8 pt
+///   flips 13 of them, 9 toward PowerPoint's choice and 4 away. The
+///   slides it fixes include `poi_customGeo` slide 5 (a line that fits by
+///   0.014 px exactly and that PowerPoint wraps) and
+///   `poi_2411-Performance_Up` slide 35 and `poi_60810` slide 19 (lines
+///   that overflow by a fraction of a pixel exactly and that PowerPoint
+///   keeps whole);
+/// * *where the words of an ordinary line sit.* Across 10,451 words,
+///   PowerPoint's drift from the exact layout, relative to the first word
+///   of the line, follows the drift this rounding predicts with slope 0.86
+///   (correlation 0.38). The same test with a grid of 1/16, 1/12, 1/10, 1/6
+///   or 3/20 pt finds none (correlations -0.07 to 0.09): the unit is
+///   specific, not "some coarse rounding";
+/// * the corpus's total difference from PowerPoint, `blur_abs`, fell by
+///   34.8 over 2,717 changed slides.
+///
+/// What it deliberately does **not** do: round a mark's offset or a
+/// vertical advance ([`ShapedGlyph::to_emu`] keeps those exact), or round
+/// the box limit the line is tested against (rounding it to a master unit
+/// as well changed one more decision and did not improve the agreement).
+#[must_use]
+pub fn advance_to_master_units(advance_units: i64, sz_centipt: i64, upem: u16) -> i64 {
+    if upem == 0 {
+        return 0;
+    }
+    // sz_centipt / 100 pt, at 8 master units to the point.
+    crate::math::round_emu(
+        i128::from(advance_units) * i128::from(sz_centipt) * 8,
+        i128::from(upem) * 100,
+    )
+}
+
+/// `units` master units as EMU: 1587.5 EMU each, so an odd count lands on a
+/// half EMU, which [`crate::math::round_emu`] takes half away from zero --
+/// the one rounding site, applied once per advance.
+#[must_use]
+pub fn master_units_to_emu(units: i64) -> i64 {
+    crate::math::round_emu(i128::from(units) * MASTER_UNIT_EMU_X2, 2)
+}
+
 impl ShapedGlyph {
-    /// Convert this glyph's font-unit advance/offset fields to EMU via
-    /// [`advance_to_emu`], at the given run size and font `upem`.
+    /// Convert this glyph's font-unit advance/offset fields to EMU at the
+    /// given run size and font `upem`.
+    ///
+    /// `x_advance`, the advance along the line, is set in **whole master
+    /// units** ([`advance_to_master_units`]) because that is how PowerPoint
+    /// measures it; the other three fields are exact conversions through
+    /// [`advance_to_emu`].
     #[must_use]
     pub fn to_emu(&self, sz_centipt: i64, upem: u16) -> ShapedGlyphEmu {
+        ShapedGlyphEmu {
+            x_advance: master_units_to_emu(advance_to_master_units(
+                self.x_advance,
+                sz_centipt,
+                upem,
+            )),
+            ..self.to_emu_exact(sz_centipt, upem)
+        }
+    }
+
+    /// [`ShapedGlyph::to_emu`] with every field -- the advance too -- converted
+    /// exactly through [`advance_to_emu`], for text PowerPoint does not lay
+    /// out in master units (this engine's chart text: see the chart call
+    /// sites in `xenon-core`).
+    #[must_use]
+    pub fn to_emu_exact(&self, sz_centipt: i64, upem: u16) -> ShapedGlyphEmu {
         ShapedGlyphEmu {
             glyph_id: self.glyph_id,
             x_advance: advance_to_emu(self.x_advance, sz_centipt, upem),
@@ -573,6 +650,112 @@ mod tests {
                 panic!("a tab-containing string must return an owned, filtered copy")
             }
         }
+    }
+
+    // ---------------------------------------------------------------
+    // PowerPoint lays text out in whole *master units* (1/576 inch =
+    // 1/8 pt = 1587.5 EMU): every glyph's advance is a whole number of
+    // them. The evidence is in `docs/PROGRESS.md`; the pins below are the
+    // arithmetic of the rule, on the real Carlito advances the corpus
+    // measured it with.
+    // ---------------------------------------------------------------
+
+    fn glyph_with_advance(x_advance: i64) -> ShapedGlyph {
+        ShapedGlyph {
+            glyph_id: 7,
+            x_advance,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        }
+    }
+
+    #[test]
+    fn to_emu_puts_a_glyph_advance_on_the_master_unit_grid() {
+        // Carlito 'e' is 1019/2048 em. At 18pt an em is 144 master units,
+        // so the advance is 71.648 of them and PowerPoint sets 72:
+        // 72 x 1587.5 EMU = 114,300 EMU exactly. Unrounded it would be
+        // 113,742.
+        assert_eq!(
+            glyph_with_advance(1019).to_emu(1800, 2048).x_advance,
+            114_300
+        );
+        // The space, 463/2048 em, is 32.555 master units -> 33, i.e.
+        // 52,387.5 EMU, which `round_emu` takes half away from zero.
+        assert_eq!(glyph_with_advance(463).to_emu(1800, 2048).x_advance, 52_388);
+        // An advance already on the grid does not move: Ahem's em at
+        // 18pt is exactly 144 master units.
+        assert_eq!(
+            glyph_with_advance(2048).to_emu(1800, 2048).x_advance,
+            228_600
+        );
+    }
+
+    #[test]
+    fn to_emu_leaves_offsets_and_the_vertical_advance_in_exact_emu() {
+        // Only the advance along the line is a layout quantity PowerPoint
+        // rounds; a mark's offset and a vertical advance keep the exact
+        // conversion.
+        let g = ShapedGlyph {
+            glyph_id: 7,
+            x_advance: 1019,
+            y_advance: 500,
+            x_offset: 100,
+            y_offset: -50,
+        };
+        let e = g.to_emu(1800, 2048);
+        assert_eq!(e.y_advance, advance_to_emu(500, 1800, 2048));
+        assert_eq!(e.x_offset, advance_to_emu(100, 1800, 2048));
+        assert_eq!(e.y_offset, advance_to_emu(-50, 1800, 2048));
+        assert_ne!(e.x_advance, advance_to_emu(1019, 1800, 2048));
+    }
+
+    #[test]
+    fn to_emu_x_advance_is_symmetric_and_degenerate_safe() {
+        assert_eq!(
+            glyph_with_advance(-1019).to_emu(1800, 2048).x_advance,
+            -glyph_with_advance(1019).to_emu(1800, 2048).x_advance
+        );
+        assert_eq!(glyph_with_advance(1019).to_emu(1800, 0).x_advance, 0);
+        assert_eq!(glyph_with_advance(0).to_emu(1800, 2048).x_advance, 0);
+    }
+
+    #[test]
+    fn a_master_unit_is_one_576th_of_an_inch() {
+        // 914,400 EMU to the inch; 576 master units to the inch.
+        assert_eq!(MASTER_UNIT_EMU_X2 * 576, 914_400 * 2);
+        assert_eq!(master_units_to_emu(576), 914_400);
+        assert_eq!(
+            master_units_to_emu(8),
+            12_700,
+            "8 master units are one point"
+        );
+    }
+
+    #[test]
+    fn advance_to_master_units_rounds_to_the_nearest_unit_half_away_from_zero() {
+        // 1019/2048 em at 18pt (144 units to the em) = 71.648 -> 72.
+        assert_eq!(advance_to_master_units(1019, 1800, 2048), 72);
+        // An exact half: 105/1000 em at 12.5pt (100 units to the em) is
+        // 10.5 units, taken away from zero in both directions.
+        assert_eq!(advance_to_master_units(105, 1250, 1000), 11);
+        assert_eq!(advance_to_master_units(-105, 1250, 1000), -11);
+        // Just under a half stays down.
+        assert_eq!(advance_to_master_units(104, 1250, 1000), 10);
+        assert_eq!(advance_to_master_units(0, 1800, 2048), 0);
+        assert_eq!(
+            advance_to_master_units(1000, 1800, 0),
+            0,
+            "upem 0 never divides"
+        );
+    }
+
+    #[test]
+    fn master_units_to_emu_takes_an_odd_count_half_away_from_zero() {
+        assert_eq!(master_units_to_emu(1), 1_588); // 1587.5
+        assert_eq!(master_units_to_emu(2), 3_175);
+        assert_eq!(master_units_to_emu(-1), -1_588);
+        assert_eq!(master_units_to_emu(0), 0);
     }
 }
 

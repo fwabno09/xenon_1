@@ -73,6 +73,19 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
+/// What the engine sets for one glyph advance: PowerPoint lays text out in
+/// whole master units (1/8 pt = 1587.5 EMU), so the exact advance is rounded
+/// to the nearest unit first. Plain integer arithmetic written out here rather
+/// than a call into `xenon_layout::shape`, so the expectation stays
+/// independent of the code it checks. Positive inputs only, which is every
+/// glyph this fixture shapes.
+fn master_grid_advance_emu(units: i64, sz_centipt: i64, upem: u16) -> i64 {
+    let num = i128::from(units) * i128::from(sz_centipt) * 8;
+    let den = i128::from(upem) * 100;
+    let master_units = (num + den / 2).div_euclid(den);
+    i64::try_from((master_units * 3175 + 1).div_euclid(2)).expect("fits")
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -368,10 +381,12 @@ fn resolved_glyph_stream_matches_the_independent_cmap_hmtx_expectation_in_order(
              must match the independent cmap-derived expectation"
         );
         assert_eq!(
-            got.x_advance, expected_advance_emu,
+            got.x_advance,
+            master_grid_advance_emu(expected_advance_units, FIXTURE_SZ_CENTIPT, upem),
             "x_advance (EMU) mismatch at position {i} (char {ch:?}): the real engine's shaped-\
-             and-converted output must match the independent hmtx-derived expectation -- and, \
-             critically, this glyph's own distinct advance, not some other position's"
+             and-converted output must match the independent hmtx-derived expectation (on the \
+             master-unit grid) -- and, critically, this glyph's own distinct advance, not some \
+             other position's"
         );
         assert_eq!(
             got.y_advance, 0,
@@ -474,8 +489,12 @@ fn resolving_the_cyrillic_fixture_into_an_already_populated_digits_binding_fully
         "the overwritten result's glyph ids must be exactly the Cyrillic fixture's own, in order"
     );
     let advances: Vec<i64> = runs[0].glyphs_emu.iter().map(|g| g.x_advance).collect();
+    let expected_on_the_grid: Vec<i64> = EXPECTED_ADVANCE_DESIGN_UNITS
+        .iter()
+        .map(|&units| master_grid_advance_emu(units, FIXTURE_SZ_CENTIPT, 2048))
+        .collect();
     assert_eq!(
-        advances, EXPECTED_ADVANCE_EMU,
+        advances, expected_on_the_grid,
         "the overwritten result's advances must be exactly the Cyrillic fixture's own \
          non-uniform sequence, in order -- not the digits fixture's stale uniform value"
     );

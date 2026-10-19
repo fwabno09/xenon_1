@@ -4,6 +4,62 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Text is laid out in PowerPoint's own unit: every glyph advance is a
+  whole master unit (1/576 in = 1/8 pt = 1587.5 EMU)** (branch
+  `fidelity/master-unit-advances`, stacked on `fidelity/gamma-sigma-gradient`
+  `85c9a16`; not merged). `ShapedGlyph::to_emu` rounds `x_advance` to the
+  nearest unit (`advance_to_master_units`, `master_units_to_emu`; offsets and
+  vertical advances stay exact) so the wrap measure, the pen and the
+  alignment all see PowerPoint's widths. **Chart text stays exact**
+  (`to_emu_exact`, `reshape_glyphs_exact`): its wrap thresholds were
+  calibrated on exact widths, and the five-line category label PowerPoint
+  draws on `aascu` 5864 slide 16 wraps to four lines when rounded.
+
+  Found chasing `poi_customGeo` slide 5: "the state board of education shall
+  adopt" fits by 129 EMU (0.014 px) measured exactly, and PowerPoint wraps
+  it. Three independent measurements fix both the unit and the rule:
+  1. **Grid sweep, whole corpus, blur against the exports:** 1/16, 1/12,
+     1/10, 1/6 and 3/20 pt give +1.2, +1.4, -3.6, -6.3, +11.6; **1/8 pt
+     gives -17.2** on line breaks alone and -34.8 once glyph positions use
+     it too. Neighbouring grids are net harm: the exact measure is mostly
+     right, so a wrong grid only adds noise.
+  2. **Position-level test** (`word_shift_test.py`): the ink centroid of each
+     word relative to the first word of its line, export against engine, over
+     10,451 words. The 1/8-pt rounding predicts PowerPoint's drift with slope
+     0.86 (correlation +0.38). The same test with floor at 1/8 pt gives
+     -0.11, ceil +0.12, and 1/16, 1/12, 1/10, 1/6, 1/4 pt give -0.07 to
+     0.09. **Nearest, at 1/8 pt, is the only rule that works.**
+  3. **144 near-edge line-fit decisions** (within 3 px of the box), each
+     labelled by flipping it alone and scoring the slide against the export;
+     122 are decidable. The exact measure is right on 103; the rounding flips
+     13, 9 toward PowerPoint's choice and 4 away.
+
+  Stale pins repaired, none of them a regression: `font_conformance*.rs`
+  compare the engine's advances with an independent expectation, now written
+  as plain integer master-unit arithmetic rather than a call into the code
+  under test; `autofit_quantise_e2e.rs` computes its quantised and
+  un-quantised totals through the same conversion instead of pinning literals;
+  `render_rtl_e2e.rs` allows 5 px on the one line the rounding moved a pixel
+  further from a pre-existing 3 px deficit. New `render_wrap_master_unit_e2e.rs`
+  pins three slides' row right-edges to the export (red first: 877 against
+  747, 796 against 899, a stray wrapped word).
+
+  **Measured against the committed tip over all 3,383 points**, on the
+  experiment build that preceded the chart exclusion (which moves only chart
+  slides): 666 byte-identical, 2,717 changed, 480 improve, 481 get worse, net
+  **-36.39**. Two regressions past 0.5: `aascu` 5864 slide 17 (+1.14, a line
+  that rounding alone pulls onto the wrong side of the box edge -- the
+  ligature change in the next commit repairs it) and `poi_2411-Performance_Up`
+  slide 34 (+0.70, a stand-in face). The largest gains `poi_customGeo` s5
+  -7.8, `poi_2411-Performance_Up` s35 -6.8, `poi_60810` s19 -2.5. Workspace:
+  3,333 passed / 11 failed, the identical 11 failures the tip already has.
+
+  Stated narrowings: the box limit the line is tested against is not rounded
+  (rounding it changed one more decision and did not improve the agreement);
+  insets, indents and the vertical metrics are not rounded (not measured);
+  the 24 slides set in stand-in faces whose widths are not PowerPoint's own
+  are rounded too (net +0.35 on them, noise); what still separates a line
+  from the export by up to 1.9 px is not rounding.
 - **`lnSpcReduction` comes off an authored line-spacing percentage in
   POINTS for the step between lines too -- `poi_customGeo` slide 38 falls from
   10.6 blur to 2.4** (branch `fidelity/gamma-sigma-gradient`, on top of the

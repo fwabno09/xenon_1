@@ -6647,7 +6647,7 @@ fn chart_text_family(
 /// which is 19% of the string for a Verdana chart measured in Carlito.
 /// Callers pass the face [`chart_text_family`] resolved for that text.
 fn chart_text_width_emu(text: &str, sz_centipt: i32, face: &'static [u8]) -> i64 {
-    reshape_glyphs(text, sz_centipt, face)
+    reshape_glyphs_exact(text, sz_centipt, face)
         .map(|glyphs| glyphs.iter().map(|g| g.x_advance).sum())
         .unwrap_or(0)
 }
@@ -7096,7 +7096,7 @@ impl ChartPaintCtx<'_> {
     ) -> ObjectId {
         let id = self.next_id();
         let face = self.label_face();
-        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
+        let glyphs = reshape_glyphs_exact(s, sz_centipt, face).unwrap_or_default();
         let em = chart_text_line_emu(sz_centipt);
         let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
         let h = em * 2;
@@ -7174,7 +7174,7 @@ impl ChartPaintCtx<'_> {
         const ROT_60K: i32 = -2_700_000;
         let id = self.next_id();
         let face = self.label_face_weighted(bold);
-        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
+        let glyphs = reshape_glyphs_exact(s, sz_centipt, face).unwrap_or_default();
         let em = chart_text_line_emu(sz_centipt);
         let w = glyphs.iter().map(|g| g.x_advance).sum::<i64>().max(em);
         let h = em * 2;
@@ -7304,7 +7304,7 @@ impl ChartPaintCtx<'_> {
         face: &'static [u8],
     ) -> ObjectId {
         let id = self.next_id();
-        let glyphs = reshape_glyphs(s, sz_centipt, face).unwrap_or_default();
+        let glyphs = reshape_glyphs_exact(s, sz_centipt, face).unwrap_or_default();
         // The carrier shape's own box must be a real, non-degenerate size:
         // `xenon_raster::backend::glyph_frame_transform` derives its own
         // rotation-aware pen-space basis from *this shape's own device-
@@ -15926,6 +15926,35 @@ fn reshape_glyphs(
             .glyphs
             .iter()
             .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+            .collect(),
+    )
+}
+
+/// [`reshape_glyphs`] with every advance converted exactly, not rounded to a
+/// master unit ([`xenon_layout::shape::ShapedGlyph::to_emu_exact`]).
+///
+/// **Chart text only.** Shape text is laid out in whole master units
+/// (`xenon_layout::shape::advance_to_master_units` has the evidence); a
+/// chart is drawn by a different part of PowerPoint, nothing measured says its
+/// labels are on that grid, and this renderer's chart wrap thresholds
+/// ([`CHART_TITLE_WRAP_PCT`] and the category-label slot tests) were
+/// calibrated against exact widths -- one of them, the five-line category
+/// label of `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide
+/// 16, wraps to four lines when its advances are rounded. Left exact until a
+/// chart measurement says otherwise.
+fn reshape_glyphs_exact(
+    text: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
+    let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
+    let shaped = xenon_layout::shape::RustybuzzShaper
+        .shape(font_bytes, &xenon_layout::shape::shapeable_text(text))?;
+    Some(
+        shaped
+            .glyphs
+            .iter()
+            .map(|g| g.to_emu_exact(i64::from(sz_centipt), upem))
             .collect(),
     )
 }

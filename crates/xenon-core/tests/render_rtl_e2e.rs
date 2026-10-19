@@ -111,14 +111,19 @@ fn real_world_geomlec1_slide11_rtl_paragraphs_hang_their_bullets_off_the_right_e
     // (band, what, the export's rightmost ink column, tolerance). The level-2
     // bullet is U+25E6 in `Verdana`, which this engine draws from another
     // face: the mark's right EDGE is placed exactly (865.6) but its ink ends a
-    // few pixels short of PowerPoint's, so that one pin allows six.
+    // few pixels short of PowerPoint's, so that one pin allows six. The last
+    // pin's line is 350 px wide where the export's is 355: the exact advances
+    // left it 3 px short (836) and setting them in master units moves it one
+    // more (835), so it allows five. The pin is about where the line HANGS
+    // from the right edge, which the mirror fixes; the line's own width is
+    // the part this slide does not explain.
     for ((y0, y1), what, want, tol) in [
         ((158, 205), "level 1, first line: the bullet", 887, 3),
         ((205, 250), "level 1, second line: the text", 860, 3),
         ((338, 384), "level 1, underlined line: the bullet", 887, 3),
         ((405, 451), "level 2, first line: the bullet", 863, 6),
         ((452, 497), "level 2, second line: the text", 840, 3),
-        ((497, 542), "level 2, third line: the text", 839, 3),
+        ((497, 542), "level 2, third line: the text", 839, 5),
     ] {
         let (_, right) =
             ink_extent(&img, y0, y1).unwrap_or_else(|| panic!("{what}: no ink in rows {y0}..{y1}"));
