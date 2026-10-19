@@ -166,6 +166,71 @@ pub enum TextDecoration {
     Double,
 }
 
+/// The **hinted vertical zones** of the typeface a run was authored in: the whole-
+/// pixel heights PowerPoint's grid-fitted text rendering reaches for a flat-topped
+/// capital (`H`), a lower-case `x`, an ascender stem (`l`) and a descender tail (`p`),
+/// at every integer em size from [`Self::FIRST_PPEM`] for [`Self::PPEMS`] sizes.
+///
+/// PowerPoint exports text rendered with the font's own TrueType hinting, so at an
+/// integer em size in pixels each of those four heights is a whole number of rows with
+/// a crisp edge, and the baseline sits on a pixel row. This engine draws unhinted
+/// outlines of a *substitute* face whose own heights differ by a few percent (Carlito's
+/// capitals are 0.6417 em against Calibri's 0.6347), so on an 18 pt line the capitals
+/// come out 15.5 rows tall and soft where PowerPoint's are 15 rows and crisp.
+///
+/// Carried on a run, and only when the authored typeface is one whose zones were
+/// measured (`xenon_core::glyph_zones`' own table); `None` leaves the run exactly as it
+/// was drawn before this existed. When present, [`crate::glyph::vertical_fit`] maps the
+/// substitute's own zones onto these heights and [`crate::render`] sets the line's
+/// baseline on a whole pixel -- the two only pay together: either alone measured worse
+/// over the corpus (the baseline alone moves the bottom edge toward the export and the
+/// top edge away).
+///
+/// **Encoding**, which is data measured once from the real face's own hinting and
+/// recorded here so no font is read at run time: `units` is each zone's unhinted
+/// height in `1/2048` em, exact; `deltas[zone]` has one byte per integer size, and the
+/// byte is `b'3'` plus the difference between the hinted whole-pixel height and
+/// `floor(units * size / 2048)` (`b'3'` is "the floor", `b'4'` "one row more").
+/// Outside the covered sizes the height is the unhinted one rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphZones {
+    /// `[cap height, x-height, ascender, descender depth]`, each in `1/2048` em.
+    pub units: [u16; 4],
+    /// Per zone, one byte per integer em size from [`Self::FIRST_PPEM`]: `b'3'` plus
+    /// the hinted height's difference from `floor(units * size / 2048)`.
+    pub deltas: [&'static str; 4],
+}
+
+impl GlyphZones {
+    /// The smallest em size, in device pixels, the tables cover. Below it the
+    /// authored fonts' own hinting is off and PowerPoint's heights are not whole
+    /// numbers, so a run that small is neither fitted nor snapped.
+    pub const FIRST_PPEM: u32 = 8;
+    /// How many consecutive integer em sizes the tables cover.
+    pub const PPEMS: u32 = 128;
+
+    /// The whole-pixel height of `zone` (`0` cap height, `1` x-height, `2` ascender,
+    /// `3` descender depth) at an integer em size of `ppem` pixels.
+    ///
+    /// # Panics
+    ///
+    /// If `zone` is not in `0..4`.
+    #[must_use]
+    pub fn height_px(&self, zone: usize, ppem: u32) -> f32 {
+        let scaled = u64::from(self.units[zone]) * u64::from(ppem);
+        let floor = i64::try_from(scaled / 2048).unwrap_or(i64::MAX);
+        let hinted = ppem
+            .checked_sub(Self::FIRST_PPEM)
+            .filter(|&i| i < Self::PPEMS)
+            .and_then(|i| self.deltas[zone].as_bytes().get(i as usize))
+            .map(|&b| floor + i64::from(b) - i64::from(b'3'));
+        let rows = hinted.unwrap_or(floor + i64::from(scaled % 2048 >= 1024));
+        #[allow(clippy::cast_precision_loss)] // whole pixels, far below 2^24
+        let rows = rows as f32;
+        rows
+    }
+}
+
 /// One shape's resolved text run, **still in EMU space** (unlike
 /// [`GlyphPath`], which is already device px) — `xenon_core::text::
 /// ResolvedTextRun`'s own posture carried one layer further down: shaped
@@ -194,6 +259,13 @@ pub struct GlyphRunPaint {
     /// natural tracking. See `xenon_core::fonts::
     /// typeface_width_scale_pct1000` for where the ratios come from.
     pub width_scale_pct1000: i32,
+    /// The authored typeface's own hinted vertical zones, or `None` when it has none
+    /// measured (every typeface but Calibri, Arial, Times New Roman, Courier New and
+    /// Cambria today, and every synthetic run). See [`GlyphZones`] for what `Some`
+    /// changes: the substitute's glyph heights and the line's baseline both land on
+    /// whole pixels, as PowerPoint's do. Applies only to an upright, unwarped run
+    /// drawn from a real face at least [`GlyphZones::FIRST_PPEM`] pixels to the em.
+    pub glyph_zones: Option<&'static GlyphZones>,
     /// This run's own 0-based line position within its owning shape
     /// (`xenon_core::text::ResolvedTextRun::paragraph_index`, carried
     /// through unchanged — this crate has no paragraph concept of its
@@ -8446,5 +8518,77 @@ mod tests {
             }),
             None
         );
+    }
+
+    // -- GlyphZones ---------------------------------------------------------
+
+    /// One delta byte for every covered size: a table that rounds every size
+    /// the same way.
+    fn flat_deltas(byte: char) -> &'static str {
+        Box::leak(
+            byte.to_string()
+                .repeat(GlyphZones::PPEMS as usize)
+                .into_boxed_str(),
+        )
+    }
+
+    fn zones_of(delta: [char; 4]) -> GlyphZones {
+        GlyphZones {
+            // 1300/2048 em is a Calibri capital: 15.23 rows at 24 px.
+            units: [1300, 956, 1393, 364],
+            deltas: [
+                flat_deltas(delta[0]),
+                flat_deltas(delta[1]),
+                flat_deltas(delta[2]),
+                flat_deltas(delta[3]),
+            ],
+        }
+    }
+
+    /// The stored byte is `b'3'` plus the hinted height's distance from
+    /// `floor(units * size / 2048)`: `'3'` is the floor itself.
+    #[test]
+    fn glyph_zone_height_is_the_floor_plus_the_stored_delta() {
+        let zones = zones_of(['3', '4', '2', '5']);
+        // 1300 * 24 / 2048 = 15.23, 956 * 24 / 2048 = 11.2,
+        // 1393 * 24 / 2048 = 16.3, 364 * 24 / 2048 = 4.27.
+        assert_eq!(zones.height_px(0, 24), 15.0, "'3' is the floor");
+        assert_eq!(zones.height_px(1, 24), 12.0, "'4' is one row more: 11 + 1");
+        assert_eq!(zones.height_px(2, 24), 15.0, "'2' is one row less: 16 - 1");
+        assert_eq!(zones.height_px(3, 24), 6.0, "'5' is two rows more: 4 + 2");
+    }
+
+    /// Outside the covered sizes -- below the fonts' own hinting, or past the
+    /// table -- the height is the unhinted one, rounded half up, which is also
+    /// what a table that is too short for the size falls back to.
+    #[test]
+    fn glyph_zone_height_outside_the_table_is_the_unhinted_height_rounded() {
+        let zones = zones_of(['3'; 4]);
+        for ppem in [1u32, 7, 136, 400] {
+            for zone in 0..4 {
+                let want = (u32::from(zones.units[zone]) * ppem + 1024) / 2048;
+                #[allow(clippy::cast_precision_loss)]
+                let want = want as f32;
+                assert_eq!(
+                    zones.height_px(zone, ppem),
+                    want,
+                    "zone {zone} at {ppem} px"
+                );
+            }
+        }
+        // A string shorter than the table reads as "not covered" at the sizes
+        // it does not reach, never as a panic.
+        let short = GlyphZones {
+            units: [1300, 956, 1393, 364],
+            deltas: ["3", "3", "3", "3"],
+        };
+        assert_eq!(short.height_px(0, 20), 13.0, "1300 * 20 / 2048 = 12.7");
+    }
+
+    #[test]
+    fn glyph_zone_height_does_not_overflow_for_an_absurd_size() {
+        let zones = zones_of(['3'; 4]);
+        let huge = zones.height_px(0, u32::MAX);
+        assert!(huge.is_finite() && huge > 2.0e9);
     }
 }

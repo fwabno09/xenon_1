@@ -4733,6 +4733,7 @@ fn table_cell_paint_additions(
                         glyph_runs.push((
                             text_id,
                             GlyphRunPaint {
+                                glyph_zones: None,
                                 // The same correction the measurement
                                 // above applied, so the painted line is
                                 // the width the wrap was decided on
@@ -4897,6 +4898,7 @@ fn table_cell_paint_additions(
                         glyph_runs.push((
                             text_id,
                             GlyphRunPaint {
+                                glyph_zones: None,
                                 width_scale_pct1000: 100_000,
                                 line_index: bullet_line_index,
                                 sz_centipt,
@@ -7126,6 +7128,7 @@ impl ChartPaintCtx<'_> {
         self.glyph_runs.push((
             id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -7203,6 +7206,7 @@ impl ChartPaintCtx<'_> {
         self.glyph_runs.push((
             id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -7337,6 +7341,7 @@ impl ChartPaintCtx<'_> {
         self.glyph_runs.push((
             id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -11144,6 +11149,7 @@ fn diagram_shape_glyph_runs(
                 out.push((
                     id,
                     GlyphRunPaint {
+                        glyph_zones: None,
                         width_scale_pct1000: 100_000,
                         line_index: line_no,
                         sz_centipt,
@@ -11236,6 +11242,7 @@ fn diagram_shape_glyph_runs(
         out.push((
             id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: bullet_line_index,
                 sz_centipt,
@@ -13737,6 +13744,7 @@ fn build_glyph_runs(
         out.push((
             pb.shape_id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
@@ -15173,8 +15181,17 @@ fn wrap_single_run_paragraph(
     // unwrapped. Re-measuring the whole run's own text against its real
     // selected weight, the same way each wrapped token already is below,
     // is the only correct fit-check.
-    let (bold, italic, underline, strike, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000) =
-        resolve_run_font(run, run_styles)?;
+    let (
+        bold,
+        italic,
+        underline,
+        strike,
+        baseline_shift_pct1000,
+        font_bytes,
+        upem,
+        width_scale_pct1000,
+        glyph_zones,
+    ) = resolve_run_font(run, run_styles)?;
 
     // A super/subscripted run is shaped, measured and painted at
     // `crate::text::SUPER_SUB_SIZE_PCT1000` of its authored size (that
@@ -15267,6 +15284,7 @@ fn wrap_single_run_paragraph(
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
+                    glyph_zones,
                     width_scale_pct1000,
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: shaping_sz_centipt,
@@ -15312,6 +15330,9 @@ type ResolvedRunFont = (
     // hand; `100_000` for every metric-identical substitution, which is
     // almost every run.
     i32,
+    // The authored typeface's hinted vertical zones (`crate::glyph_zones`),
+    // resolved here for the same reason: the authored name is in hand.
+    Option<&'static xenon_raster::backend::GlyphZones>,
 );
 
 /// Resolve one run's own bold/italic/underline/strike/baseline-shift plus
@@ -15344,6 +15365,8 @@ fn resolve_run_font(
             crate::text::text_is_all_caps(&run.text),
         )
     });
+    let glyph_zones =
+        typeface.and_then(|t| crate::glyph_zones::typeface_glyph_zones(t, bold, italic));
     Some((
         bold,
         italic,
@@ -15353,6 +15376,7 @@ fn resolve_run_font(
         font_bytes,
         upem,
         width_scale_pct1000,
+        glyph_zones,
     ))
 }
 
@@ -15458,19 +15482,24 @@ fn wrap_multi_run_paragraph(
     let unwrapped_width_emu: i64 = runs
         .iter()
         .zip(&resolved)
-        .map(|(run, &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000))| {
-            let (shaping_sz_centipt, _) =
-                crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-            measure_substring_tabbed_emu(
-                &run.text,
-                shaping_sz_centipt,
-                font_bytes,
-                upem,
-                mar_l_emu,
-                width_scale_pct1000,
-                tracking_emu(run.tracking_centipt),
-            )
-        })
+        .map(
+            |(
+                run,
+                &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _),
+            )| {
+                let (shaping_sz_centipt, _) =
+                    crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+                measure_substring_tabbed_emu(
+                    &run.text,
+                    shaping_sz_centipt,
+                    font_bytes,
+                    upem,
+                    mar_l_emu,
+                    width_scale_pct1000,
+                    tracking_emu(run.tracking_centipt),
+                )
+            },
+        )
         .sum();
     if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
@@ -15535,6 +15564,7 @@ fn wrap_multi_run_paragraph(
                     font_bytes,
                     _,
                     width_scale_pct1000,
+                    glyph_zones,
                 ) = &resolved[k];
                 let (shaping_sz_centipt, baseline_shift_pct1000) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
@@ -15550,6 +15580,7 @@ fn wrap_multi_run_paragraph(
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
+                        glyph_zones,
                         width_scale_pct1000,
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: shaping_sz_centipt,
@@ -15613,7 +15644,7 @@ fn measure_paragraph_range_emu(
         let end = range.end.min(bounds.end);
         if start < end {
             let run = &runs[k];
-            let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000) =
+            let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _) =
                 &resolved[k];
             let (shaping_sz_centipt, _) =
                 crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
@@ -15835,6 +15866,8 @@ fn text_run_to_glyph_run(
             crate::text::text_is_all_caps(&run.text),
         )
     });
+    let glyph_zones =
+        typeface.and_then(|t| crate::glyph_zones::typeface_glyph_zones(t, bold, italic));
     let glyphs_emu = if selected_is_the_shaping_font
         && shaping_sz_centipt == run.sz_centipt
         && width_scale_pct1000 == 100_000
@@ -15864,6 +15897,7 @@ fn text_run_to_glyph_run(
     (
         run.shape_id,
         GlyphRunPaint {
+            glyph_zones,
             width_scale_pct1000,
             line_index: run.paragraph_index,
             sz_centipt: shaping_sz_centipt,
@@ -22235,6 +22269,7 @@ mod justify_line_tests {
         (
             shape_id,
             GlyphRunPaint {
+                glyph_zones: None,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt: 1800,

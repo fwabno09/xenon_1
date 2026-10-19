@@ -147,6 +147,7 @@ mod diagram_layout;
 pub mod engine;
 pub mod error;
 pub mod fonts;
+pub mod glyph_zones;
 pub mod image;
 pub mod inspect;
 pub(crate) mod json;

@@ -13,7 +13,7 @@
 //! conversion belongs to `backend.rs`'s own `glyph_sk_path` helper,
 //! same layering split `RectPath`/`QuadPath` already use.
 
-use crate::backend::{GlyphPath, GlyphPathCommand};
+use crate::backend::{GlyphPath, GlyphPathCommand, GlyphZones};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -213,6 +213,10 @@ struct PathPen {
     origin_x: f32,
     origin_y: f32,
     skew_kx: f32,
+    /// This run's vertical zone fit, or `None` (every outline unchanged).
+    /// Applied to each point's height above the baseline BEFORE the faux-
+    /// italic shear reads it, so a fitted glyph keeps the same slant.
+    fit: Option<VerticalFit>,
     /// Horizontal stretch of the glyph about its own origin (`1.0` =
     /// none). Applied to the outline`s own `x` only, never to the faux-
     /// italic shear term: the shear is a function of `y` and models a
@@ -224,10 +228,15 @@ impl PathPen {
     fn sheared_x(&self, x: f32, y: f32) -> f32 {
         self.origin_x + x * self.x_scale + self.skew_kx * y
     }
+
+    fn fitted_y(&self, y: f32) -> f32 {
+        self.fit.map_or(y, |fit| fit.map(y))
+    }
 }
 
 impl OutlinePen for PathPen {
     fn move_to(&mut self, x: f32, y: f32) {
+        let y = self.fitted_y(y);
         self.commands.push(GlyphPathCommand::MoveTo(
             self.sheared_x(x, y),
             self.origin_y - y,
@@ -235,6 +244,7 @@ impl OutlinePen for PathPen {
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
+        let y = self.fitted_y(y);
         self.commands.push(GlyphPathCommand::LineTo(
             self.sheared_x(x, y),
             self.origin_y - y,
@@ -242,6 +252,7 @@ impl OutlinePen for PathPen {
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (cy0, y) = (self.fitted_y(cy0), self.fitted_y(y));
         self.commands.push(GlyphPathCommand::QuadTo(
             self.sheared_x(cx0, cy0),
             self.origin_y - cy0,
@@ -251,6 +262,7 @@ impl OutlinePen for PathPen {
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let (cy0, cy1, y) = (self.fitted_y(cy0), self.fitted_y(cy1), self.fitted_y(y));
         self.commands.push(GlyphPathCommand::CurveTo(
             self.sheared_x(cx0, cy0),
             self.origin_y - cy0,
@@ -296,6 +308,26 @@ pub fn glyph_path_at(
     italic: bool,
     x_scale: f32,
 ) -> Option<GlyphPath> {
+    glyph_path_at_fit(
+        font_bytes, glyph_id, ppem, origin_x, origin_y, italic, x_scale, None,
+    )
+}
+
+/// [`glyph_path_at`] with the run's [`VerticalFit`] applied: every point's
+/// height above the baseline is mapped through it before the outline is
+/// placed. `None` is exactly [`glyph_path_at`], byte for byte.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // `glyph_path_at`'s seven plus the fit
+pub fn glyph_path_at_fit(
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    italic: bool,
+    x_scale: f32,
+    fit: Option<&VerticalFit>,
+) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
     let Some(outline) = outlines.get(GlyphId::from(glyph_id)) else {
@@ -306,6 +338,7 @@ pub fn glyph_path_at(
         origin_x,
         origin_y,
         skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 },
+        fit: fit.copied(),
         x_scale: if x_scale > 0.0 { x_scale } else { 1.0 },
     };
     outline
@@ -317,6 +350,194 @@ pub fn glyph_path_at(
     Some(GlyphPath {
         commands: pen.commands,
     })
+}
+
+/// A run's **vertical zone fit**: a piecewise-linear map of a glyph's height
+/// above its baseline, in device pixels, that carries the substitute face's
+/// own five landmark heights onto the whole-pixel heights PowerPoint's
+/// grid-fitted rendering of the *authored* face reaches.
+///
+/// The five knots, ascending, are the descender depth, the baseline, the
+/// x-height, the cap height and the ascender height. Between two knots the
+/// map is linear, so a round letter's overshoot, a parenthesis and a diacritic
+/// all keep their proportions and simply ride along; outside the outer two it
+/// has slope 1, so nothing is clipped. Two knots may share one target (Arial's
+/// ascender is exactly its cap height): the sliver of outline between them
+/// then collapses onto one row, which is what a hinted rendering does too.
+///
+/// Built once per run by [`vertical_fit`]; applied point by point in
+/// [`glyph_path_at_fit`]. A 5-element `Copy` array, so carrying it through the
+/// pen costs nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VerticalFit {
+    /// `(source, target)` pairs: heights above the baseline in device px,
+    /// strictly ascending in `source`, non-decreasing in `target`.
+    knots: [(f32, f32); 5],
+}
+
+impl VerticalFit {
+    /// Build a fit from the substitute face's own zones (`own`: cap height,
+    /// x-height, ascender, descender, as fractions of an em) and the authored
+    /// face's [`GlyphZones`], at an integer `ppem`: the authored face's whole-pixel
+    /// heights at that size are the targets. `None` when the substitute's own
+    /// zones are degenerate (not strictly ascending, or non-finite), in which case
+    /// the caller draws the face unfitted rather than inventing a map.
+    #[must_use]
+    pub fn from_zones(own: [f32; 4], zones: &GlyphZones, ppem: u32) -> Option<Self> {
+        #[allow(clippy::cast_precision_loss)] // an em size in pixels, far below 2^24
+        let em = ppem as f32;
+        let src = [-own[3] * em, 0.0, own[1] * em, own[0] * em, own[2] * em];
+        if src.iter().any(|v| !v.is_finite()) || src.windows(2).any(|w| w[1] <= w[0]) {
+            return None;
+        }
+        let mut dst = [
+            -zones.height_px(3, ppem),
+            0.0,
+            zones.height_px(1, ppem),
+            zones.height_px(0, ppem),
+            zones.height_px(2, ppem),
+        ];
+        // Hinting never inverts the order of two zones; a rounding tie must
+        // not either.
+        for i in 1..dst.len() {
+            if dst[i] < dst[i - 1] {
+                dst[i] = dst[i - 1];
+            }
+        }
+        Some(Self {
+            knots: [
+                (src[0], dst[0]),
+                (src[1], dst[1]),
+                (src[2], dst[2]),
+                (src[3], dst[3]),
+                (src[4], dst[4]),
+            ],
+        })
+    }
+
+    /// Map one height above the baseline (device px, up positive).
+    #[must_use]
+    pub fn map(&self, y: f32) -> f32 {
+        let k = &self.knots;
+        if y <= k[0].0 {
+            return k[0].1 + (y - k[0].0);
+        }
+        for pair in k.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if y <= b.0 {
+                return a.1 + (y - a.0) * (b.1 - a.1) / (b.0 - a.0);
+            }
+        }
+        k[4].1 + (y - k[4].0)
+    }
+}
+
+/// The substitute face's own zones as fractions of an em: cap height (`H`),
+/// x-height (`x`), ascender (`l`), descender (`p`, positive) -- measured from
+/// the face's outlines, never from a table, so any bundled face reads true.
+/// Cached per font slice (these are `'static` bundled bytes), because a page
+/// asks once per run and a face never changes. A linear scan of a short `Vec`,
+/// not a map: there are two dozen faces at most, and the workspace bars
+/// `HashMap` (App K B.2) for the iteration order it would carry.
+fn face_zones(font_bytes: &[u8]) -> Option<[f32; 4]> {
+    type Entry = ((usize, usize), Option<[f32; 4]>);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = (font_bytes.as_ptr() as usize, font_bytes.len());
+    if let Some((_, hit)) = CACHE.with(|c| c.borrow().iter().find(|(k, _)| *k == key).copied()) {
+        return hit;
+    }
+    let measured = measure_face_zones(font_bytes);
+    CACHE.with(|c| c.borrow_mut().push((key, measured)));
+    measured
+}
+
+/// Vertical extent of one outline: the lowest and highest `y` any point of it
+/// reaches. Flat-topped, flat-bottomed glyphs (`H`, `x`, `l`, `p`) have no
+/// control point beyond their ink, so the extreme points ARE the ink.
+struct ExtentPen {
+    min_y: f32,
+    max_y: f32,
+    any: bool,
+}
+
+impl ExtentPen {
+    fn add(&mut self, y: f32) {
+        if self.any {
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        } else {
+            (self.min_y, self.max_y, self.any) = (y, y, true);
+        }
+    }
+}
+
+impl OutlinePen for ExtentPen {
+    fn move_to(&mut self, _x: f32, y: f32) {
+        self.add(y);
+    }
+    fn line_to(&mut self, _x: f32, y: f32) {
+        self.add(y);
+    }
+    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) {
+        self.add(cy0);
+        self.add(y);
+    }
+    fn curve_to(&mut self, _cx0: f32, cy0: f32, _cx1: f32, cy1: f32, _x: f32, y: f32) {
+        self.add(cy0);
+        self.add(cy1);
+        self.add(y);
+    }
+    fn close(&mut self) {}
+}
+
+fn measure_face_zones(font_bytes: &[u8]) -> Option<[f32; 4]> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let upem = font
+        .metrics(Size::unscaled(), LocationRef::default())
+        .units_per_em;
+    if upem == 0 {
+        return None;
+    }
+    let upem = f32::from(upem);
+    let charmap = font.charmap();
+    let outlines = font.outline_glyphs();
+    let extent = |ch: char| -> Option<(f32, f32)> {
+        let glyph = outlines.get(charmap.map(ch)?)?;
+        let mut pen = ExtentPen {
+            min_y: 0.0,
+            max_y: 0.0,
+            any: false,
+        };
+        glyph
+            .draw(
+                DrawSettings::unhinted(Size::new(upem), LocationRef::default()),
+                &mut pen,
+            )
+            .ok()?;
+        pen.any.then_some((pen.min_y / upem, pen.max_y / upem))
+    };
+    let cap = extent('H')?.1;
+    let x_height = extent('x')?.1;
+    let ascender = extent('l')?.1;
+    let descender = -extent('p')?.0;
+    Some([cap, x_height, ascender, descender])
+}
+
+/// The [`VerticalFit`] for one run: the face's own zones (measured, cached)
+/// against the authored typeface's `zones` at `ppem`. `None` when the face
+/// cannot be read or its zones are degenerate, or `ppem` is below
+/// [`GlyphZones::FIRST_PPEM`], under which the authored fonts' own hinting is off.
+#[must_use]
+pub fn vertical_fit(font_bytes: &[u8], ppem: f32, zones: &GlyphZones) -> Option<VerticalFit> {
+    #[allow(clippy::cast_precision_loss)] // 8, far below 2^24
+    if ppem < GlyphZones::FIRST_PPEM as f32 || !ppem.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked above
+    let whole = ppem.round() as u32;
+    VerticalFit::from_zones(face_zones(font_bytes)?, zones, whole)
 }
 
 #[cfg(test)]
@@ -762,5 +983,170 @@ mod tests {
         // posture `decoration_metrics_returns_none_for_unparseable_font_
         // bytes` already pins for this module's other metrics reader.
         assert!(vertical_metrics(b"not a font at all", 100.0).is_none());
+    }
+
+    // -- VerticalFit ----------------------------------------------------------
+
+    /// A zones table whose four heights at 16 px are exactly `heights` (cap
+    /// height, x-height, ascender, descender): `units = rows * 2048 / 16`.
+    fn zones_at_16(heights: [u16; 4]) -> GlyphZones {
+        let flat = |c: char| -> &'static str {
+            Box::leak(
+                c.to_string()
+                    .repeat(GlyphZones::PPEMS as usize)
+                    .into_boxed_str(),
+            )
+        };
+        GlyphZones {
+            units: heights.map(|h| h * 128),
+            deltas: [flat('3'), flat('3'), flat('3'), flat('3')],
+        }
+    }
+
+    /// The fit carries the substitute's own landmarks onto the authored
+    /// face's whole-pixel heights, and nothing in between jumps.
+    #[test]
+    fn vertical_fit_maps_the_substitutes_own_zones_onto_the_whole_pixel_heights() {
+        // A substitute whose capitals are 0.70 em (11.2 rows at 16 px), x-height
+        // 0.50 (8), ascender 0.75 (12), descender 0.20 (3.2); the authored face
+        // is hinted to 11 / 8 / 12 / 3 rows.
+        let fit =
+            VerticalFit::from_zones([0.70, 0.50, 0.75, 0.20], &zones_at_16([11, 8, 12, 3]), 16)
+                .expect("strictly ascending zones fit");
+        assert!((fit.map(11.2) - 11.0).abs() < 1e-4, "capital lands on 11");
+        assert!((fit.map(8.0) - 8.0).abs() < 1e-4, "x-height stays 8");
+        assert!((fit.map(12.0) - 12.0).abs() < 1e-4, "ascender stays 12");
+        assert!((fit.map(-3.2) - -3.0).abs() < 1e-4, "descender lands on -3");
+        assert!(fit.map(0.0).abs() < 1e-6, "the baseline never moves");
+        // Between two landmarks the map is linear: halfway from the x-height
+        // (8 -> 8) to the capital (11.2 -> 11) is halfway between 8 and 11.
+        assert!((fit.map(9.6) - 9.5).abs() < 1e-4);
+        // Past the outer landmarks the slope is 1: nothing is clipped.
+        assert!((fit.map(14.0) - 14.0).abs() < 1e-4);
+        assert!((fit.map(-4.2) - -4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn vertical_fit_to_a_faces_own_whole_pixel_zones_is_the_identity() {
+        // Zones that are already whole rows at 16 px: 11, 8, 12, 3.
+        let fit = VerticalFit::from_zones(
+            [0.6875, 0.5, 0.75, 0.1875],
+            &zones_at_16([11, 8, 12, 3]),
+            16,
+        )
+        .expect("fits");
+        for step in -80..=240 {
+            let y = step as f32 * 0.1;
+            assert!((fit.map(y) - y).abs() < 1e-4, "y = {y}");
+        }
+    }
+
+    #[test]
+    fn vertical_fit_never_reorders_heights() {
+        let fit =
+            VerticalFit::from_zones([0.70, 0.50, 0.75, 0.20], &zones_at_16([11, 8, 12, 3]), 16)
+                .expect("fits");
+        let mut last = f32::NEG_INFINITY;
+        for step in -100..=300 {
+            let mapped = fit.map(step as f32 * 0.1);
+            assert!(mapped >= last, "monotone at {step}");
+            last = mapped;
+        }
+    }
+
+    /// Arial's ascender is exactly its cap height: two landmarks share one
+    /// target, and the sliver of outline between them collapses onto one row
+    /// rather than the map inverting.
+    #[test]
+    fn vertical_fit_collapses_two_landmarks_that_share_a_target() {
+        let fit =
+            VerticalFit::from_zones([0.69, 0.53, 0.72, 0.21], &zones_at_16([11, 8, 11, 3]), 16)
+                .expect("fits");
+        assert!((fit.map(11.04) - 11.0).abs() < 1e-4);
+        assert!(
+            (fit.map(11.52) - 11.0).abs() < 1e-4,
+            "the ascender lands on the capital's row"
+        );
+        assert!(
+            fit.map(12.5) > fit.map(11.52),
+            "outside the sliver it keeps rising"
+        );
+    }
+
+    #[test]
+    fn vertical_fit_refuses_a_substitute_whose_zones_are_not_strictly_ascending() {
+        let zones = zones_at_16([11, 8, 12, 3]);
+        // capital == ascender (Ahem-like), and NaN.
+        assert_eq!(
+            VerticalFit::from_zones([0.7, 0.5, 0.7, 0.2], &zones, 16),
+            None
+        );
+        assert_eq!(
+            VerticalFit::from_zones([0.7, f32::NAN, 0.75, 0.2], &zones, 16),
+            None
+        );
+        assert_eq!(
+            VerticalFit::from_zones([0.7, 0.8, 0.75, 0.2], &zones, 16),
+            None
+        );
+    }
+
+    #[test]
+    fn vertical_fit_is_none_below_the_first_covered_size_and_for_an_unreadable_face() {
+        let zones = zones_at_16([11, 8, 12, 3]);
+        assert_eq!(vertical_fit(font_test_data::AHEM, 7.0, &zones), None);
+        assert_eq!(vertical_fit(&[], 16.0, &zones), None);
+        assert_eq!(vertical_fit(font_test_data::AHEM, f32::NAN, &zones), None);
+        // Ahem is a box face: capital, x-height and ascender are one height, so
+        // there is nothing to fit even at a covered size.
+        assert_eq!(vertical_fit(font_test_data::AHEM, 16.0, &zones), None);
+    }
+
+    #[test]
+    fn glyph_path_at_fit_without_a_fit_is_glyph_path_at_byte_for_byte() {
+        let plain = glyph_path_at(font_test_data::AHEM, 0, 16.0, 3.0, 40.0, false, 1.0).unwrap();
+        let none =
+            glyph_path_at_fit(font_test_data::AHEM, 0, 16.0, 3.0, 40.0, false, 1.0, None).unwrap();
+        assert_eq!(plain, none);
+    }
+
+    /// A fit changes heights and only heights: every x is the unfitted x, and
+    /// every y is the unfitted height above the baseline put through the map.
+    #[test]
+    fn glyph_path_at_fit_moves_only_y_through_the_map() {
+        let fit =
+            VerticalFit::from_zones([0.70, 0.50, 0.75, 0.20], &zones_at_16([11, 8, 12, 3]), 16)
+                .expect("fits");
+        let (ox, oy) = (3.0f32, 40.0f32);
+        let plain = glyph_path_at(font_test_data::AHEM, 0, 16.0, ox, oy, false, 1.0).unwrap();
+        let fitted = glyph_path_at_fit(
+            font_test_data::AHEM,
+            0,
+            16.0,
+            ox,
+            oy,
+            false,
+            1.0,
+            Some(&fit),
+        )
+        .unwrap();
+        assert_eq!(plain.commands.len(), fitted.commands.len());
+        let mut checked = 0;
+        for (a, b) in plain.commands.iter().zip(&fitted.commands) {
+            match (a, b) {
+                (GlyphPathCommand::MoveTo(ax, ay), GlyphPathCommand::MoveTo(bx, by))
+                | (GlyphPathCommand::LineTo(ax, ay), GlyphPathCommand::LineTo(bx, by)) => {
+                    assert_eq!(ax, bx, "x is untouched");
+                    assert!(
+                        (by - (oy - fit.map(oy - ay))).abs() < 1e-3,
+                        "y goes through the map"
+                    );
+                    checked += 1;
+                }
+                (GlyphPathCommand::Close, GlyphPathCommand::Close) => {}
+                other => panic!("unexpected command pair {other:?}"),
+            }
+        }
+        assert!(checked > 0, "the glyph has outline points to compare");
     }
 }

@@ -1,0 +1,552 @@
+//! The **hinted vertical zones** of the typefaces PowerPoint draws, as measured data
+//! (`xenon_raster::backend::GlyphZones`), and the table that says which authored
+//! typeface has one.
+//!
+//! PowerPoint's exported text is grid-fitted: at an integer em size in pixels `p`, a
+//! flat-topped capital is a whole number of rows tall, so is a lower-case `x`, an
+//! ascender stem and a descender tail, each with a crisp edge, and the baseline sits on
+//! a pixel row. A substitute face drawn unhinted (this engine's Carlito for Calibri,
+//! Liberation Sans for Arial, ...) has the same advance widths but heights a few percent
+//! off, and soft edges. `xenon_raster` maps the substitute's own heights onto the ones
+//! recorded here (`xenon_raster::glyph::vertical_fit`) and puts the baseline on a whole
+//! pixel; this module is where those heights come from.
+//!
+//! **Where the numbers come from.** The real faces installed on the measurement machine
+//! (Calibri 6.27, Arial 7.06, Times New Roman 7.12, Courier New 6.95, Cambria 6.99), read
+//! through `skrifa` 0.45.1's TrueType interpreter with the settings that reproduce the
+//! export: a smooth target, symmetric rendering, `preserve_linear_metrics` (vertical
+//! hinting only; advances and x positions are not touched). Each table is the
+//! height the hinted outline of `H`, `x`, `l` and `p` reaches at every integer em size
+//! from 8 to 135 px -- below 8 px the fonts' own hinting switches off and the heights
+//! are fractional, so no fit is made there. The fonts were read only to derive these
+//! numbers; nothing is copied, embedded or shipped, the same measure-once-and-record
+//! pattern `fonts::typeface_width_scale_pct1000` already uses.
+//!
+//! **Why the interpreter's answer is the right one.** `gslides_002_text_heavy_4sl`
+//! slide 1's 18 pt Calibri line is 24 px per em; PowerPoint's export draws its `L` exactly
+//! 15 rows tall with a crisp top and bottom (this engine's Carlito drew it 15.5 and
+//! soft) and its lower-case stems 11 rows, its ascenders 16 -- and `skrifa` run on the
+//! real `calibri.ttf` at 24 px says cap 15, x-height 11, ascender 16. Plain rounding of
+//! the unhinted height (`0.6348 * 24 = 15.2`, `0.4668 * 24 = 11.2`) agrees with the
+//! interpreter on only 69 to 83% of the (size, zone) cells from 8 to 72 px over these
+//! faces, and the corpus agrees with the interpreter: in a Calibri-only prototype over a
+//! 664-slide subset, fitting to the interpreter's heights scored -20.8 against -15.1 for
+//! fitting to rounded ones.
+//!
+//! **Encoding.** A table stores, for each zone, the real face's own height in
+//! `1/2048` em (`units`, exact -- every one of these faces is a 2048-unit face) and, for
+//! each integer size from 8 to 135, the difference between the hinted whole-pixel height
+//! and `floor(units * size / 2048)`, one character per size: `'0'`..`'6'` mean `-3`..`+3`
+//! (`'3'` is "the floor", `'4'` "one row more"). Outside 8..=135 the height is the
+//! rounded unhinted one. Rust has no per-size literal that reads better, and a string
+//! diffs, greps and reviews where an array of 512 integers does not.
+//!
+//! An italic shares its upright face's table where the interpreter's heights differ in
+//! at most 8 of the 512 (size, zone) cells -- Calibri and Cambria none, Arial regular
+//! one, Courier New none and eight. Arial bold italic (74 cells), Times New Roman italic
+//! (67) and Times New Roman bold italic (202) have tables of their own.
+use xenon_raster::backend::GlyphZones;
+
+/// Calibri regular and italic.
+pub static CALIBRI: GlyphZones = GlyphZones {
+    units: [1300, 956, 1393, 364],
+    deltas: [
+        // cap height `H`
+        "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
+        // x-height `x`
+        "43434343343434343434333343434343434333343434343433333343434343433333343434343333333343434343333333343434333333333343434333333333",
+        // ascender `l`
+        "33433443443443443343343343343343343344344334334334334334334334334433433433433433433433433433343343343343343343343343333333334334",
+        // descender `p`
+        "44443344433344433344433444333334333334333333333344444434444434444444444344444344444344443344443344433344433344433344333344333344",
+    ],
+};
+
+/// Calibri bold and bold italic.
+pub static CALIBRI_BOLD: GlyphZones = GlyphZones {
+    units: [1300, 966, 1392, 363],
+    deltas: [
+        // cap height `H`
+        "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
+        // x-height `x`
+        "43434343333434343434343433334343434343434333343434343434333333334343434343333333343434343333333333434343433333333333343433333333",
+        // ascender `l`
+        "33433443443443443443343343343343343344344344334334334334334334334434433433433433433433433433443343343343343343343343343333334334",
+        // descender `p`
+        "44443344433344433344433444333334333334444444444444444444444434444434444334444334444334443334443334443334433334433334433334333444",
+    ],
+};
+
+/// Calibri Light and Light Italic.
+pub static CALIBRI_LIGHT: GlyphZones = GlyphZones {
+    units: [1300, 951, 1394, 365],
+    deltas: [
+        // cap height `H`
+        "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
+        // x-height `x`
+        "43434344343434343434334343434343434434343434333333434343433333343434343333333343434333333334343433333333334343333333333434333333",
+        // ascender `l`
+        "33433443443443443343343343343343343344344334434434434434434434433443443443443443443443444344344344344344344444444434434434434434",
+        // descender `p`
+        "44443344433344433344433444333334333333333333333333333323333323344344444344444344443344443344433344433344433344333344333344333343",
+    ],
+};
+
+/// Arial regular and italic.
+pub static ARIAL: GlyphZones = GlyphZones {
+    units: [1466, 1062, 1466, 407],
+    deltas: [
+        // cap height `H`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // x-height `x`
+        "44344444444444454444434344434444444443445444444434443444444444344544444543444344444344544444444454444434344434444444443445444444",
+        // ascender `l`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // descender `p`
+        "44433444334443344433444334443344433444334443344433444334443344433444334443344433344333443334433344333443334433344333443334433344",
+    ],
+};
+
+/// Arial bold.
+pub static ARIAL_BOLD: GlyphZones = GlyphZones {
+    units: [1466, 1062, 1466, 404],
+    deltas: [
+        // cap height `H`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // x-height `x`
+        "44344444444544444544444344545444444443445444444434443444444444344544444543444344444344544444444454444434344434444444443445444444",
+        // ascender `l`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // descender `p`
+        "44433444334443344433444334443344433444334443344433444334443344433444434444344443344433444334443344433444334443344433444334443344",
+    ],
+};
+
+/// Arial bold italic.
+pub static ARIAL_BOLD_ITALIC: GlyphZones = GlyphZones {
+    units: [1466, 1062, 1466, 405],
+    deltas: [
+        // cap height `H`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // x-height `x`
+        "44344444444544444544444344545444444443445444444434443444444444344544444543444344444344544444444454444434344434444444443445444444",
+        // ascender `l`
+        "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
+        // descender `p`
+        "44433444334443344433444334443344433444334443334434455444554445544455444554445544455544555445554455544555445554455544555445554566",
+    ],
+};
+
+/// Times New Roman regular.
+pub static TIMES_NEW_ROMAN: GlyphZones = GlyphZones {
+    units: [1356, 916, 1422, 438],
+    deltas: [
+        // cap height `H`
+        "45445444434334434434434434444444444445434334334334434434434434444454443343344344344344444444444444454343343343344344344344444444",
+        // x-height `x`
+        "44444444343444544443444434443454444444444444344434544444434544443444444443444345444434444444434444454444444443444344444444444444",
+        // ascender `l`
+        "44444344344344444434434434444443443444444344344344444434434434444443443443444344344344444434434434444443443443444344344344444434",
+        // descender `p`
+        "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
+    ],
+};
+
+/// Times New Roman bold.
+pub static TIMES_NEW_ROMAN_BOLD: GlyphZones = GlyphZones {
+    units: [1356, 935, 1356, 438],
+    deltas: [
+        // cap height `H`
+        "45445444434334434434434434444444444445434334334334434434434434444454443343344344344344444444444444454343343343344344344344444444",
+        // x-height `x`
+        "44434444343434444443434333443444343433233232223223343434333433433343333333343334333323433333323333343333332332333233323333333323",
+        // ascender `l`
+        "45445444434334434434434434444444444445434334334334434434434434444454443343344344344344444444444444454343343343344344344344444444",
+        // descender `p`
+        "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
+    ],
+};
+
+/// Times New Roman italic.
+pub static TIMES_NEW_ROMAN_ITALIC: GlyphZones = GlyphZones {
+    units: [1356, 905, 1422, 438],
+    deltas: [
+        // cap height `H`
+        "35445444434334434434434434444444444445434345444334434434434434444454443343344344344344444444444444454343343343344344344344444444",
+        // x-height `x`
+        "45444444344444434334443434344343434445454445545444544545444434544443444444444434444344444434443443444343443433343344434333443434",
+        // ascender `l`
+        "44444344344344444434434434444443443444444344344344444434434434444443443443444344344344444434434434444443443443444344344344444434",
+        // descender `p`
+        "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
+    ],
+};
+
+/// Times New Roman bold italic.
+pub static TIMES_NEW_ROMAN_BOLD_ITALIC: GlyphZones = GlyphZones {
+    units: [1356, 927, 1387, 438],
+    deltas: [
+        // cap height `H`
+        "45445444434334434434434434444444444445434345444334434434434434444454443343344344344344444444444444454343343343344344344344444444",
+        // x-height `x`
+        "44444444343434544443434334443444343444444343344435554545545554544455454544454455545444544545444544555454544444454445444454545555",
+        // ascender `l`
+        "44444443433333433433444544454454454455444355454344444444434434444444433333334334334334433433433433443332332343444444444344444444",
+        // descender `p`
+        "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
+    ],
+};
+
+/// Courier New regular and italic.
+pub static COURIER_NEW: GlyphZones = GlyphZones {
+    units: [1170, 866, 1255, 386],
+    deltas: [
+        // cap height `H`
+        "44445443343444434444444444454343434434344444444454444434334344443444444444544334343443434444444445444343443434444344444444454433",
+        // x-height `x`
+        "34344443444444444444444344443444544444444444444443444434345444444444444444434445443454434444444444444344454434544344443444444444",
+        // ascender `l`
+        "44344443443444434444344443443444434444344344443444434444344344443444434434444344443444434434444344443443444434444344443443444434",
+        // descender `p`
+        "44433344333444334443334433344433444333443334443344433444333443334443344433344333444334443334433344433444333443334443344433444333",
+    ],
+};
+
+/// Courier New bold and bold italic.
+pub static COURIER_NEW_BOLD: GlyphZones = GlyphZones {
+    units: [1213, 908, 1297, 428],
+    deltas: [
+        // cap height `H`
+        "44444433334343343434334343343332323323233233333333333222222223222232222323322122121221212212222122222111121111211112111121221101",
+        // x-height `x`
+        "44344433344443434344444434334343433334333333233332323223233323233232322223222223222232212222222212222121222212221112211121111212",
+        // ascender `l`
+        "34344343343343433433334333333333333333233233332332323323223223232232222222322222222222212212222122121121221211212112111111121111",
+        // descender `p`
+        "44333343333433333333323333233332333322332223322233222332222222222222222222122221222112221112211122111221111111111111111111111100",
+    ],
+};
+
+/// Cambria regular and italic.
+pub static CAMBRIA: GlyphZones = GlyphZones {
+    units: [1365, 956, 1431, 430],
+    deltas: [
+        // cap height `H`
+        "35434444334434434434434434444444444444444444444444444444434434434434434434434434434434434434434434434434434434434434434434434434",
+        // x-height `x`
+        "44434343344434343434343444444454444344444444444444443443434343434343343434343434343343434343434343343434343434343343434343434343",
+        // ascender `l`
+        "44444343344344434434434433443443443343344344334334434433433443443343344344344334434434433433444444444444444434444444443444444444",
+        // descender `p`
+        "44334443344433443334433444334443344333443344433444334433344333443344433443334433344334443344433443334433444334443344333443344433",
+    ],
+};
+
+/// Cambria bold and bold italic.
+pub static CAMBRIA_BOLD: GlyphZones = GlyphZones {
+    units: [1365, 992, 1432, 430],
+    deltas: [
+        // cap height `H`
+        "35434444334434434434434434444444444444444444444444444444434434434434434434434434434434434434434434434434434434434434434434434434",
+        // x-height `x`
+        "44434343334343434343434344444444454445444444444444444444334343434343434343434343434343434434343434343434343434343434343433434343",
+        // ascender `l`
+        "44444343344344434434434433443443443343344344334334434433433443444444444444434444444443443444444344344344434434434433443443443443",
+        // descender `p`
+        "44334443344433443334433444334443344333443344433444334433344333443344433443334433344334443344433443334433444334443344333443344433",
+    ],
+};
+
+/// The hinted zones of the typeface a run is authored in, or `None` when none were
+/// measured (every other typeface, which keeps drawing exactly as before).
+///
+/// `typeface` is the run's resolved `a:latin` name, matched ignoring ASCII case and
+/// surrounding space and **exactly** -- `Arial Narrow`, `Arial Black` and `Calibri Light`
+/// are different faces with different zones, and `Cambria Math` is not Cambria.
+#[must_use]
+pub fn typeface_glyph_zones(
+    typeface: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<&'static GlyphZones> {
+    let t = typeface.trim_ascii();
+    let is = |name: &str| t.eq_ignore_ascii_case(name);
+    Some(if is("Calibri") {
+        if bold {
+            &CALIBRI_BOLD
+        } else {
+            &CALIBRI
+        }
+    } else if is("Calibri Light") {
+        &CALIBRI_LIGHT
+    } else if is("Arial") {
+        match (bold, italic) {
+            (false, _) => &ARIAL,
+            (true, false) => &ARIAL_BOLD,
+            (true, true) => &ARIAL_BOLD_ITALIC,
+        }
+    } else if is("Times New Roman") {
+        match (bold, italic) {
+            (false, false) => &TIMES_NEW_ROMAN,
+            (true, false) => &TIMES_NEW_ROMAN_BOLD,
+            (false, true) => &TIMES_NEW_ROMAN_ITALIC,
+            (true, true) => &TIMES_NEW_ROMAN_BOLD_ITALIC,
+        }
+    } else if is("Courier New") {
+        if bold {
+            &COURIER_NEW_BOLD
+        } else {
+            &COURIER_NEW
+        }
+    } else if is("Cambria") {
+        if bold {
+            &CAMBRIA_BOLD
+        } else {
+            &CAMBRIA
+        }
+    } else {
+        return None;
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::fonts::CARLITO_REGULAR;
+
+    const ALL: [(&str, &GlyphZones); 14] = [
+        ("CALIBRI", &CALIBRI),
+        ("CALIBRI_BOLD", &CALIBRI_BOLD),
+        ("CALIBRI_LIGHT", &CALIBRI_LIGHT),
+        ("ARIAL", &ARIAL),
+        ("ARIAL_BOLD", &ARIAL_BOLD),
+        ("ARIAL_BOLD_ITALIC", &ARIAL_BOLD_ITALIC),
+        ("TIMES_NEW_ROMAN", &TIMES_NEW_ROMAN),
+        ("TIMES_NEW_ROMAN_BOLD", &TIMES_NEW_ROMAN_BOLD),
+        ("TIMES_NEW_ROMAN_ITALIC", &TIMES_NEW_ROMAN_ITALIC),
+        ("TIMES_NEW_ROMAN_BOLD_ITALIC", &TIMES_NEW_ROMAN_BOLD_ITALIC),
+        ("COURIER_NEW", &COURIER_NEW),
+        ("COURIER_NEW_BOLD", &COURIER_NEW_BOLD),
+        ("CAMBRIA", &CAMBRIA),
+        ("CAMBRIA_BOLD", &CAMBRIA_BOLD),
+    ];
+
+    /// Highest and lowest point of an outline made of straight edges (the `H`
+    /// has no curves, so its control points ARE its ink), device y, down positive.
+    fn vertical_extent(path: &xenon_raster::backend::GlyphPath) -> (f32, f32) {
+        use xenon_raster::backend::GlyphPathCommand as C;
+        let mut ys = Vec::new();
+        for command in &path.commands {
+            match *command {
+                C::MoveTo(_, y) | C::LineTo(_, y) => ys.push(y),
+                C::QuadTo(_, cy, _, y) => ys.extend([cy, y]),
+                C::CurveTo(_, c0y, _, c1y, _, y) => ys.extend([c0y, c1y, y]),
+                C::Close => {}
+            }
+        }
+        let top = ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let bottom = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        (top, bottom)
+    }
+
+    /// The one size where PowerPoint's export and the interpreter are both
+    /// pinned: `gslides_002_text_heavy_4sl` slide 1's 18 pt Calibri line is 24 px
+    /// to the em, and the export draws its `L` exactly 15 rows with a crisp top
+    /// and bottom, its lower-case stems 11 rows and its ascenders 16.
+    #[test]
+    fn calibri_at_24_px_is_the_heights_powerpoints_export_draws() {
+        assert_eq!(CALIBRI.height_px(0, 24), 15.0, "capital");
+        assert_eq!(CALIBRI.height_px(1, 24), 11.0, "x-height");
+        assert_eq!(CALIBRI.height_px(2, 24), 16.0, "ascender");
+        assert_eq!(CALIBRI.height_px(3, 24), 4.0, "descender");
+    }
+
+    /// Plain rounding of the unhinted heights is NOT the answer: at 15 px
+    /// Calibri's capital is `9.52` unhinted, which rounds to 10, and PowerPoint
+    /// (and the interpreter) draw 9; at 53 px it is `33.64` and they draw 33.
+    #[test]
+    fn calibri_capitals_are_hinted_where_plain_rounding_would_differ() {
+        assert_eq!(CALIBRI.height_px(0, 15), 9.0);
+        assert_eq!(CALIBRI.height_px(0, 53), 33.0);
+        assert_eq!(CALIBRI.height_px(0, 64), 40.0);
+    }
+
+    #[test]
+    fn every_table_has_one_delta_byte_per_covered_size_and_only_valid_ones() {
+        for (name, zones) in ALL {
+            for (zone, deltas) in zones.deltas.iter().enumerate() {
+                assert_eq!(
+                    deltas.len(),
+                    GlyphZones::PPEMS as usize,
+                    "{name} zone {zone}: one byte per size"
+                );
+                assert!(
+                    deltas.bytes().all(|b| (b'0'..=b'6').contains(&b)),
+                    "{name} zone {zone}: bytes are '0'..='6' (-3..=+3 rows)"
+                );
+            }
+        }
+    }
+
+    /// A hinted height never shrinks as the em grows -- the tables are
+    /// measurements, and a single mis-keyed byte would show up here.
+    #[test]
+    fn hinted_heights_never_shrink_as_the_size_grows() {
+        for (name, zones) in ALL {
+            for zone in 0..4 {
+                for ppem in GlyphZones::FIRST_PPEM..GlyphZones::FIRST_PPEM + GlyphZones::PPEMS - 1 {
+                    let (a, b) = (zones.height_px(zone, ppem), zones.height_px(zone, ppem + 1));
+                    assert!(
+                        b >= a,
+                        "{name} zone {zone}: {a} rows at {ppem} px, {b} at {}",
+                        ppem + 1
+                    );
+                    assert!(
+                        b - a <= 2.0,
+                        "{name} zone {zone}: a jump of {} rows at {ppem} px",
+                        b - a
+                    );
+                }
+            }
+        }
+    }
+
+    /// Zones are ordered: descender depth below the baseline, then x-height,
+    /// capital and ascender above it -- except that Arial's ascender IS its
+    /// capital, so the last two may be equal but never inverted.
+    #[test]
+    fn a_tables_heights_are_ordered_at_every_covered_size() {
+        for (name, zones) in ALL {
+            for ppem in GlyphZones::FIRST_PPEM..GlyphZones::FIRST_PPEM + GlyphZones::PPEMS {
+                let (cap, xh, asc) = (
+                    zones.height_px(0, ppem),
+                    zones.height_px(1, ppem),
+                    zones.height_px(2, ppem),
+                );
+                assert!(
+                    xh < cap,
+                    "{name} at {ppem} px: x-height {xh} under capital {cap}"
+                );
+                assert!(
+                    asc >= cap - 1.0,
+                    "{name} at {ppem} px: ascender {asc} far under capital {cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_typeface_table_matches_name_weight_and_slant() {
+        let same = |a: &'static GlyphZones, b: &'static GlyphZones| std::ptr::eq(a, b);
+        assert!(same(
+            typeface_glyph_zones("Calibri", false, false).unwrap(),
+            &CALIBRI
+        ));
+        assert!(
+            same(
+                typeface_glyph_zones("calibri", false, true).unwrap(),
+                &CALIBRI
+            ),
+            "italic shares upright"
+        );
+        assert!(same(
+            typeface_glyph_zones("  Calibri ", true, false).unwrap(),
+            &CALIBRI_BOLD
+        ));
+        assert!(same(
+            typeface_glyph_zones("Calibri", true, true).unwrap(),
+            &CALIBRI_BOLD
+        ));
+        assert!(same(
+            typeface_glyph_zones("Calibri Light", false, false).unwrap(),
+            &CALIBRI_LIGHT
+        ));
+        assert!(same(
+            typeface_glyph_zones("ARIAL", true, true).unwrap(),
+            &ARIAL_BOLD_ITALIC
+        ));
+        assert!(same(
+            typeface_glyph_zones("Arial", false, true).unwrap(),
+            &ARIAL
+        ));
+        assert!(same(
+            typeface_glyph_zones("Times New Roman", false, true).unwrap(),
+            &TIMES_NEW_ROMAN_ITALIC
+        ));
+        assert!(same(
+            typeface_glyph_zones("Courier New", true, true).unwrap(),
+            &COURIER_NEW_BOLD
+        ));
+        assert!(same(
+            typeface_glyph_zones("Cambria", true, false).unwrap(),
+            &CAMBRIA_BOLD
+        ));
+    }
+
+    /// Different faces with similar names are different faces with different
+    /// zones: none of these may borrow a neighbour's.
+    #[test]
+    fn the_typeface_table_is_exact_not_a_prefix_match() {
+        for name in [
+            "Arial Narrow",
+            "Arial Black",
+            "Arial Unicode MS",
+            "Cambria Math",
+            "Calibri Display",
+            "Times",
+            "Courier",
+            "Courier New CE",
+            "Verdana",
+            "Tahoma",
+            "",
+        ] {
+            assert!(
+                typeface_glyph_zones(name, false, false).is_none(),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// The substitute really lands on the authored heights: Carlito's capital
+    /// is 15.40 rows at 24 px (0.6417 em) against Calibri's hinted 15, and the
+    /// fit draws it 15 -- not 15.4 and not 15.5.
+    #[test]
+    fn carlito_under_calibris_zones_draws_a_capital_exactly_15_rows_tall_at_24_px() {
+        let fit = xenon_raster::glyph::vertical_fit(CARLITO_REGULAR, 24.0, &CALIBRI)
+            .expect("Carlito's zones are strictly ascending and 24 px is covered");
+        let gid =
+            xenon_raster::glyph::glyph_id_for_char(CARLITO_REGULAR, 'H').expect("Carlito has H");
+        let path = xenon_raster::glyph::glyph_path_at_fit(
+            CARLITO_REGULAR,
+            gid,
+            24.0,
+            0.0,
+            0.0,
+            false,
+            1.0,
+            Some(&fit),
+        )
+        .expect("outline");
+        let (top, bottom) = vertical_extent(&path);
+        assert!(
+            (bottom - 0.0).abs() < 1e-3,
+            "the capital stands on the baseline: {bottom}"
+        );
+        // skrifa hands outlines back on a 1/64 px grid, so a landmark that maps
+        // to 15.0 exactly comes out within a hundredth of it.
+        assert!(
+            (top - -15.0).abs() < 0.02,
+            "and is 15 rows tall, not 15.4: {top}"
+        );
+        // The unfitted outline is the soft 15.4 this replaces.
+        let plain =
+            xenon_raster::glyph::glyph_path_at(CARLITO_REGULAR, gid, 24.0, 0.0, 0.0, false, 1.0)
+                .expect("outline");
+        let (plain_top, _) = vertical_extent(&plain);
+        assert!(
+            (plain_top - -15.4).abs() < 0.05,
+            "Carlito alone: {plain_top}"
+        );
+    }
+}

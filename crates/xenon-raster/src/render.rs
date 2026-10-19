@@ -17,10 +17,10 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlowPaint, GlyphPath,
-    GlyphPathCommand, GlyphRunPaint, GradientStop, ImageCrop, ImagePaint, ImageTilePx,
-    LineEndArrows, LinearGradient,
-    PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
-    StrokeStyle, SymbolBulletOutline, TextDecoration, TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
+    GlyphPathCommand, GlyphRunPaint, GlyphZones, GradientStop, ImageCrop, ImagePaint, ImageTilePx,
+    LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
+    ShadowPaint, SoftEdgePaint, StrokeStyle, SymbolBulletOutline, TextDecoration, TinySkiaBackend,
+    SYMBOL_BULLET_UNITS_PER_EM,
 };
 use crate::image::ImageDensity;
 use crate::raster::RasterError;
@@ -4544,6 +4544,7 @@ fn paint_glyph_shadow(
     origin_x: f32,
     origin_y: f32,
     italic: bool,
+    fit: Option<&crate::glyph::VerticalFit>,
     shadow: &ShadowPaint,
     scale_fx: i64,
     warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
@@ -4564,7 +4565,7 @@ fn paint_glyph_shadow(
     let skewed = shadow.algn_bottom
         && (shadow.sy_pct1000 != 100_000 || shadow.kx_60000ths != 0)
         && shadow.sy_pct1000 > 0;
-    let Some(local_path) = crate::glyph::glyph_path_at(
+    let Some(local_path) = crate::glyph::glyph_path_at_fit(
         font_bytes,
         glyph_id,
         ppem,
@@ -4572,6 +4573,7 @@ fn paint_glyph_shadow(
         if skewed { origin_y } else { origin_y + dy },
         italic,
         1.0,
+        fit,
     ) else {
         return;
     };
@@ -4734,6 +4736,49 @@ fn paint_one_glyph_outline(
     }
 }
 
+/// Where PowerPoint's grid-fitted text puts a line's baseline relative to the
+/// exact position this engine computes: the whole pixel at or below
+/// `exact + BASELINE_SNAP_BIAS`.
+///
+/// **Measured, and the bias is one master unit.** On 730 text lines of
+/// controlled single-box slides, `floor` of this engine's own baseline is
+/// PowerPoint's baseline row 98.8% of the time, but it is not the whole story:
+/// over a 664-slide subset with the glyph heights fitted, a bias of `0` scored
+/// -8.3, `0.12` -9.9, `1/6` -15.1, `0.20` -14.2, `0.30` -14.6, `0.35` **+9.6**
+/// and `0.5` (round to nearest) +18.0. The cliff at a third and the optimum at
+/// a sixth are the two ends of the same thing: PowerPoint lays text out in
+/// master units of `1/6` px, and its baseline row is `floor((m + 1) / 6)` for a
+/// baseline of `m` units -- one unit lower than the engine's before the floor.
+/// Anything from `1/6` up to just under `1/3` snaps every whole-unit baseline
+/// the same way.
+///
+/// `43/256` is `1/6` rounded UP to the `1/256` px quantum the engine's baselines
+/// are computed on, so a baseline that lands exactly on a sixth (`213/256` is the
+/// nearest the quantum gets to `5/6`) still reaches the next row, and the sum is
+/// exact in `f32`. Whole device pixels at the run's own render scale, so a render
+/// at scale 2 snaps to the 2x grid exactly as a 2x export would.
+const BASELINE_SNAP_BIAS: f32 = 43.0 / 256.0;
+
+/// [`BASELINE_SNAP_BIAS`]'s snap, in the shape's own local frame. An upright
+/// quad's top-left corner is a whole device pixel (`quad_px` is whole pixels),
+/// so a whole local row IS a whole device row.
+fn snap_hinted_baseline(exact: f32) -> f32 {
+    (exact + BASELINE_SNAP_BIAS).floor()
+}
+
+/// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
+/// describe an unrotated, unflipped rectangle -- the one orientation PowerPoint
+/// hints text in.
+fn quad_is_upright(corners: &[(f32, f32); 4]) -> bool {
+    const EPS: f32 = 1e-3;
+    (corners[0].1 - corners[1].1).abs() < EPS
+        && (corners[3].1 - corners[2].1).abs() < EPS
+        && (corners[0].0 - corners[3].0).abs() < EPS
+        && (corners[1].0 - corners[2].0).abs() < EPS
+        && corners[1].0 > corners[0].0
+        && corners[3].1 > corners[0].1
+}
+
 #[allow(clippy::too_many_arguments)] // one more than the base 7: the decoder resolver a run's own `a:rPr/a:blipFill` needs, threaded from `paint_scene` exactly as every shape-level picture fill's already is
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
@@ -4854,6 +4899,22 @@ fn paint_glyph_run(
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
     let apply_faux_italic = !has_font_override && run.italic;
+    // **PowerPoint's grid-fitted text** (`GlyphRunPaint::glyph_zones`): the
+    // substitute's glyph heights land on the whole-pixel heights the authored
+    // face's hinting reaches, and the line's baseline lands on a whole pixel.
+    // Only an upright run -- a quad whose top edge runs along `x` and whose
+    // left edge down `y` -- from a real face with no warp: a rotated or
+    // warped run is drawn through a transform PowerPoint does not hint.
+    #[allow(clippy::cast_precision_loss)] // 8, far below 2^24
+    let hinted_run = run.glyph_zones.is_some()
+        && has_font_override
+        && run.warp.is_none()
+        && ppem >= GlyphZones::FIRST_PPEM as f32
+        && quad_is_upright(&corners);
+    let glyph_fit = run
+        .glyph_zones
+        .filter(|_| hinted_run)
+        .and_then(|zones| crate::glyph::vertical_fit(resolved_font_bytes, ppem, zones));
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
         let line_number = run.line_index.saturating_add(1) as f32;
@@ -4872,7 +4933,12 @@ fn paint_glyph_run(
         #[allow(clippy::cast_precision_loss)]
         let top_offset_px = emu_to_subpx_scaled(run.line_top_offset_emu, scale_fx) as f32
             / SUBPX_UNITS_PER_PX as f32;
-        line_number * ppem_step + top_offset_px
+        let exact = line_number * ppem_step + top_offset_px;
+        if hinted_run {
+            snap_hinted_baseline(exact)
+        } else {
+            exact
+        }
     });
     // This run's own private vertical paint offset (superscript/subscript)
     // -- applied to glyphs/decorations below, never to the `baseline_y`
@@ -5052,6 +5118,7 @@ fn paint_glyph_run(
                     pen_x + x_offset_px,
                     glyph_baseline_y - y_offset_px,
                     apply_faux_italic,
+                    glyph_fit.as_ref(),
                     shadow,
                     scale_fx,
                     warp,
@@ -5059,7 +5126,7 @@ fn paint_glyph_run(
                     frame_h,
                 );
             }
-            if let Some(local_path) = crate::glyph::glyph_path_at(
+            if let Some(local_path) = crate::glyph::glyph_path_at_fit(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
@@ -5067,6 +5134,7 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
                 glyph_x_scale,
+                glyph_fit.as_ref(),
             ) {
                 let warped_path = warped(&local_path, warp, frame_w, frame_h);
                 let local_path = warped_path.as_ref().unwrap_or(&local_path);
@@ -7043,6 +7111,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7187,6 +7256,7 @@ mod tests {
         };
         let run_with = |symbol_bullet| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7367,6 +7437,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7492,6 +7563,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7589,6 +7661,7 @@ mod tests {
         };
         let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7691,6 +7764,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7808,6 +7882,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7891,6 +7966,7 @@ mod tests {
         };
         let one_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7995,6 +8071,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8113,6 +8190,7 @@ mod tests {
         );
         let run_of = |n: usize| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8233,6 +8311,7 @@ mod tests {
         };
         let small_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 2,
             sz_centipt: small_sz_centipt,
             color: Rgba8::BLACK,
@@ -8254,6 +8333,7 @@ mod tests {
         };
         let large_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 2,
             sz_centipt: large_sz_centipt,
             color: Rgba8::BLACK,
@@ -8411,6 +8491,7 @@ mod tests {
                    line_top_offset_emu: i64,
                    baseline_from_line_index: Option<u32>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index,
             sz_centipt: SZ_CENTIPT,
             color: Rgba8::BLACK,
@@ -8619,6 +8700,7 @@ mod tests {
         };
         let run_with = |bold: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8727,6 +8809,7 @@ mod tests {
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8840,6 +8923,7 @@ mod tests {
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8960,6 +9044,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8 {
@@ -9063,6 +9148,7 @@ mod tests {
         };
         let run_with = |italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9217,6 +9303,7 @@ mod tests {
         };
         let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9348,6 +9435,7 @@ mod tests {
         };
         let run_with = |bold: bool, italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9450,6 +9538,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9531,6 +9620,7 @@ mod tests {
         };
         let run_with = |strike: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9636,6 +9726,7 @@ mod tests {
         };
         let run_with = |highlight: Option<Rgba8>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9777,6 +9868,7 @@ mod tests {
                 id,
                 GlyphRunPaint {
                     width_scale_pct1000: 100_000,
+                    glyph_zones: None,
                     line_index: 0,
                     sz_centipt,
                     color: Rgba8::BLACK,
@@ -9863,6 +9955,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9996,6 +10089,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -10117,6 +10211,7 @@ mod tests {
         };
         let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
             color: Rgba8::BLACK,
@@ -10222,6 +10317,7 @@ mod tests {
         };
         let plain_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
+            glyph_zones: None,
             line_index: 1,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -12367,5 +12463,45 @@ mod tests {
              grid placeholder as having no images entry at all -- never \
              blank, and never a crash"
         );
+    }
+
+    // -- PowerPoint's grid-fitted baseline ----------------------------------
+
+    #[test]
+    fn a_hinted_baseline_snaps_down_to_a_whole_row_after_one_master_unit() {
+        // One master unit is a sixth of a pixel: a baseline that is exactly on
+        // a sixth below the next row has reached it, one a hair short has not.
+        assert_eq!(snap_hinted_baseline(100.0), 100.0);
+        assert_eq!(snap_hinted_baseline(100.5), 100.0);
+        assert_eq!(
+            snap_hinted_baseline(100.8),
+            100.0,
+            "4/6 of the way is still the row above"
+        );
+        assert_eq!(
+            snap_hinted_baseline(213.0 / 256.0 + 100.0),
+            101.0,
+            "5/6 as the 1/256 quantum has it"
+        );
+        assert_eq!(snap_hinted_baseline(100.99), 101.0);
+        assert_eq!(snap_hinted_baseline(101.0), 101.0);
+    }
+
+    #[test]
+    fn only_an_upright_unflipped_quad_is_hinted() {
+        let upright = [(10.0, 20.0), (110.0, 20.0), (110.0, 70.0), (10.0, 70.0)];
+        assert!(quad_is_upright(&upright));
+        // Rotated a quarter turn.
+        let turned = [(110.0, 20.0), (110.0, 120.0), (60.0, 120.0), (60.0, 20.0)];
+        assert!(!quad_is_upright(&turned));
+        // Rotated a few degrees.
+        let tilted = [(10.0, 20.0), (110.0, 24.0), (110.0, 74.0), (10.0, 70.0)];
+        assert!(!quad_is_upright(&tilted));
+        // Flipped vertically: the "top" corners are the bottom ones.
+        let flipped = [(10.0, 70.0), (110.0, 70.0), (110.0, 20.0), (10.0, 20.0)];
+        assert!(!quad_is_upright(&flipped));
+        // Mirrored horizontally.
+        let mirrored = [(110.0, 20.0), (10.0, 20.0), (10.0, 70.0), (110.0, 70.0)];
+        assert!(!quad_is_upright(&mirrored));
     }
 }
