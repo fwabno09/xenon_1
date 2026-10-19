@@ -41,7 +41,7 @@
 //! | `META_RECTANGLE` / `META_ELLIPSE` | axis-aligned bounding-box fill+stroke |
 //! | `META_ARC` | an open elliptical arc on the same ellipse `META_ELLIPSE` draws, stroked with the current pen, counter-clockwise from the start radial to the end radial ([`arc_path`]) -- GDI's default direction, the only one reachable since `META_SETARCDIRECTION` bails. A window extent that flips exactly one axis (which reverses what counter-clockwise means on the page) bails too |
 //! | `META_POLYGON` / `META_POLYLINE` / `META_POLYPOLYGON` | closed fill+stroke / open stroke-only / multi-contour fill+stroke |
-//! | `META_CREATEPENINDIRECT` | `PS_SOLID`(0) or `PS_NULL`(5) only -- dashed/dotted styles bail |
+//! | `META_CREATEPENINDIRECT` | `PS_SOLID`(0), `PS_NULL`(5) or `PS_INSIDEFRAME`(6) only -- dashed/dotted styles bail. `PS_INSIDEFRAME` strokes exactly like `PS_SOLID` on a polyline, polygon or line; on a rectangle, ellipse or arc it bails when the pen is wider than one unit, because GDI would shrink the figure by half the pen width ([`pen_shrinks_bounding_figures`]) |
 //! | `META_CREATEBRUSHINDIRECT` | `BS_SOLID`(0) or `BS_NULL`(1) only -- hatch/pattern/DIB-pattern brushes bail (the ticket's own "solid-color brush fills only -- no hatch/pattern brushes") |
 //! | `META_SELECTOBJECT` / `META_DELETEOBJECT` | the GDI object table (pens/brushes/fonts; index reuse follows GDI's documented "smallest free slot" rule) |
 //! | `META_INTERSECTCLIPRECT` | intersects the DC's rectangular clip region with the record's rectangle; every painting record is clipped to it while it is active ([`apply_clip`]) |
@@ -51,6 +51,8 @@
 //! | `META_DIBSTRETCHBLT` | `SRCCOPY`, `SRCAND`(`0x008800C6`), `SRCPAINT`(`0x00EE0086`) and `SRCINVERT`(`0x00660046`) -- the last three being the AND-mask/OR-or-XOR-image pair every Windows icon blit is made of ([`ROP_SRCAND`], [`ROP_SRCINVERT`]). The DIB is any form [`read_dib_parts`] admits; the source rectangle may select part of the bitmap, in top-down image coordinates ([`crop_dib`]), but must lie wholly inside it, and the destination may stretch it ([`blit_dib_rop`]). Onto an unpainted pixel an op paints only where its result is the same for every backdrop. Every other raster op and DIB form bails |
 //! | `META_EXTTEXTOUT` | `ETO_CLIPPED` or no options, with the per-character `Dx` advance array present or absent (absent: each glyph's own advance from the face, [`crate::glyph::glyph_advance_at`]), and a string of ASCII -- or, under `ANSI_CHARSET`/`DEFAULT_CHARSET`, Latin-1 bytes ([`latin1_char`]); `TA_LEFT`, or `TA_CENTER` for unrotated text with no `Dx` array ([`paint_ext_text`]). When the record states its advances they place every character, so no shaper is involved; the caller supplies the face bytes ([`WmfFaces`]) |
 //! | `META_CREATEFONTINDIRECT` | the `LOGFONT`'s height/escapement/orientation/weight/italic/underline/face, resolved to real face bytes through [`WmfFaces`]. Nothing is refused here -- a font may be created and never drawn with -- so every refusal lives at [`paint_ext_text`] |
+//! | `META_CREATEPALETTE` / `META_SELECTPALETTE` / `META_REALIZEPALETTE` | the logical-palette trio, **validated and otherwise ignored**: the `LOGPALETTE` must be well-formed ([`check_log_palette`]) and holds an object-table slot ([`GdiObject::Palette`]); `SELECTPALETTE` must name that slot; `REALIZEPALETTE` takes no parameters. Nothing here resolves a colour through a palette -- `PALETTERGB` states its own RGB -- so `PALETTEINDEX` and `DIB_PAL_COLORS` still decline |
+//! | `META_SETTEXTJUSTIFICATION` | the `(0, 0)` reset form only -- any extra space to spread declines, because [`paint_ext_text`] does not model it |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
 //!
 //! The DIB reader ([`read_dib_parts`], reached through [`read_dib`] here
@@ -85,8 +87,9 @@
 //! (`META_STRETCHDIB`/`META_BITBLT`/
 //! `META_STRETCHBLT`/`META_SETDIBTODEV`/`META_DIBCREATEPATTERNBRUSH`),
 //! every clip-region record other than the two above
-//! (`META_EXCLUDECLIPRECT`/`META_OFFSETCLIPRGN`/`META_CREATEREGION`), the
-//! whole palette family, `META_SETARCDIRECTION`,
+//! (`META_EXCLUDECLIPRECT`/`META_OFFSETCLIPRGN`/`META_CREATEREGION`),
+//! the rest of the palette family (`META_SETPALENTRIES`,
+//! `META_RESIZEPALETTE`, `META_ANIMATEPALETTE`), `META_SETARCDIRECTION`,
 //! pies/chords/round-rects/flood-fills/
 //! set-pixel, viewport records (`META_SETVIEWPORTORG`/`EXT`,
 //! `META_OFFSETWINDOWORG`/`VIEWPORTORG`, `META_SCALEWINDOWEXT`/
@@ -381,6 +384,9 @@ const POLYFILLMODE_ALTERNATE: u16 = 1;
 const POLYFILLMODE_WINDING: u16 = 2;
 const PS_SOLID: u16 = 0;
 const PS_NULL: u16 = 5;
+/// `PS_INSIDEFRAME`: a solid pen that, on a figure with a bounding
+/// rectangle, is kept wholly inside it. See [`PenState::Solid::inside_frame`].
+const PS_INSIDEFRAME: u16 = 6;
 const BS_SOLID: u16 = 0;
 const BS_NULL: u16 = 1;
 const META_EOF: u16 = 0x0000;
@@ -881,6 +887,15 @@ enum PenState {
         hairline: bool,
         width_logical: i32,
         rgb: [u8; 3],
+        /// `PS_INSIDEFRAME` rather than `PS_SOLID`. The two strokes are
+        /// identical for everything with no bounding rectangle (a
+        /// polyline, a polygon, a line). For a rectangle, ellipse or arc
+        /// GDI additionally shrinks the figure by half the pen width so
+        /// the stroke stays inside the rectangle -- which this module does
+        /// not model, so [`pen_shrinks_bounding_figures`] makes those
+        /// records decline instead of drawing the outline half a pen
+        /// width too far out.
+        inside_frame: bool,
     },
 }
 
@@ -959,6 +974,16 @@ enum GdiObject {
     /// omitting the slot would renumber every later object and silently
     /// select the wrong brush.
     Font(FontState),
+    /// A `META_CREATEPALETTE` logical palette. Only the object-table
+    /// slot is kept, for the same reason a font keeps its own: the
+    /// table is shared and positional, so a palette that took no slot
+    /// would renumber every pen, brush and font created after it.
+    ///
+    /// The entries are checked ([`check_log_palette`]) and then dropped.
+    /// Nothing this module draws consults them: a `PALETTERGB` colour
+    /// states its own RGB, `PALETTEINDEX` and `DIB_PAL_COLORS` still
+    /// decline because there is nothing here to resolve them against.
+    Palette,
 }
 
 /// The subset of a WMF playback device context this module's own record
@@ -1082,6 +1107,7 @@ impl Default for DcState {
                 hairline: true,
                 width_logical: 0,
                 rgb: [0, 0, 0],
+                inside_frame: false,
             },
             brush: BrushState::Solid { rgb: [255, 255, 255] },
             poly_fill_mode: POLYFILLMODE_ALTERNATE,
@@ -1253,6 +1279,24 @@ fn composite_rop2(
         }
     }
     Some(())
+}
+
+/// Whether the selected pen is a geometric `PS_INSIDEFRAME` pen, i.e. one
+/// for which GDI draws a rectangle, ellipse or arc *smaller* than its
+/// bounding rectangle. A hairline (width 0) or one-unit pen is cosmetic and
+/// shrinks nothing, so only a wider one counts. [`paint_box`] and
+/// [`stroke_arc`] decline when this holds; a polyline or polygon with the
+/// same pen is an ordinary solid stroke and does not ask.
+fn pen_shrinks_bounding_figures(dc: &DcState) -> bool {
+    matches!(
+        dc.pen,
+        PenState::Solid {
+            inside_frame: true,
+            hairline: false,
+            width_logical,
+            ..
+        } if width_logical > 1
+    )
 }
 
 /// The current pen's stroke width in raster pixels, or `None` for
@@ -1500,6 +1544,9 @@ fn paint_box(pm: &mut Pixmap, cw: u32, dc: &DcState, rect: Rect, ellipse: bool) 
     // operation, exactly.
     if dc.rop2 == R2_NOP {
         return Some(());
+    }
+    if pen_shrinks_bounding_figures(dc) {
+        return None;
     }
     if needs_rop_composite(dc) {
         if let Some(src) = brush_src(dc) {
@@ -2681,6 +2728,9 @@ fn stroke_arc(
     if dc.rop2 != R2_COPYPEN {
         return None;
     }
+    if pen_shrinks_bounding_figures(dc) {
+        return None;
+    }
     let (Some(rgb), Some(width)) = (pen_rgb(dc), pen_width_px(dc, cw)) else {
         return Some(());
     };
@@ -2929,6 +2979,33 @@ fn push_object(objects: &mut Vec<Option<GdiObject>>, obj: GdiObject) {
     }
 }
 
+/// `LOGPALETTE`'s own `palVersion`, which MS-WMF 2.2.2.13 says MUST be
+/// this value.
+const LOGPALETTE_VERSION: u16 = 0x0300;
+
+/// Validates a `META_CREATEPALETTE` record's `LOGPALETTE` -- `palVersion`,
+/// `palNumEntries`, then exactly that many four-byte `PALETTEENTRY`s --
+/// without keeping a single entry ([`GdiObject::Palette`] says why).
+///
+/// Strict on purpose, because the validation is the only thing the
+/// record is asked for: a wrong version, no entries, more than
+/// [`DIB_PALETTE_MAX`] entries (a palette larger than the 256-colour
+/// device palette it is realized into), or a byte count that disagrees
+/// with the declared entry count is a file this module has not
+/// understood, so the whole decode declines.
+fn check_log_palette(params: &[u8]) -> Option<()> {
+    let mut pc = WmfCursor::new(params);
+    let version = pc.u16_le()?;
+    let entries = usize::from(pc.u16_le()?);
+    if version != LOGPALETTE_VERSION || entries == 0 || entries > DIB_PALETTE_MAX {
+        return None;
+    }
+    if params.len() != 4 + entries * 4 {
+        return None;
+    }
+    Some(())
+}
+
 /// A `COLORREF`'s `(R, G, B)` bytes, for the two of its four forms whose
 /// color this module can know exactly.
 ///
@@ -2947,8 +3024,9 @@ fn push_object(objects: &mut Vec<Option<GdiObject>>, obj: GdiObject) {
 ///
 /// `PALETTEINDEX` (`0x01000000 | index`) still returns `None`, and the
 /// distinction is the point: it carries an *index* into a palette table,
-/// not a color. This module has no palette (`META_CREATEPALETTE` is
-/// unimplemented), so there is nothing to resolve the index against, and
+/// not a color. This module keeps no palette entries (the palette
+/// records are validated and dropped, [`GdiObject::Palette`]), so there
+/// is nothing to resolve the index against, and
 /// reading its low bytes as if they were RGB would paint a confidently
 /// wrong color -- the exact failure the module doc comment's own
 /// "confidently wrong, worse than the honest hatch" section describes.
@@ -3444,12 +3522,13 @@ fn decode_wmf_inner(
                 let width_x = pc.i16_le()?;
                 let _width_y = pc.i16_le()?;
                 let colorref = pc.u32_le()?;
-                let pen = if style == PS_SOLID {
+                let pen = if style == PS_SOLID || style == PS_INSIDEFRAME {
                     let rgb = colorref_to_rgb(colorref)?;
                     PenState::Solid {
                         hairline: width_x == 0,
                         width_logical: i32::from(width_x).abs(),
                         rgb,
+                        inside_frame: style == PS_INSIDEFRAME,
                     }
                 } else if style == PS_NULL {
                     PenState::Null
@@ -4016,6 +4095,49 @@ fn decode_wmf_inner(
                     y_dest + dest_height,
                 )?;
                 blit_dib_rop(pm, &dib, rect, rop)?;
+            }
+            0x00F7 => {
+                // META_CREATEPALETTE: a LOGPALETTE, held as an object
+                // slot and nothing else -- see [`GdiObject::Palette`].
+                check_log_palette(params)?;
+                push_object(&mut objects, GdiObject::Palette);
+            }
+            0x0234 => {
+                // META_SELECTPALETTE: an object-table index, which must
+                // name a palette (GDI selects a palette only through
+                // SelectPalette, and only a palette through it). There
+                // is no DC state to set: no colour this module resolves
+                // goes through the selected palette.
+                let idx = usize::from(WmfCursor::new(params).u16_le()?);
+                match objects.get(idx) {
+                    Some(Some(GdiObject::Palette)) => {}
+                    _ => return None,
+                }
+            }
+            0x0035 => {
+                // META_REALIZEPALETTE: no parameters. It maps the selected
+                // palette onto the device's system palette, which only
+                // changes how a palettized display resolves colours; this
+                // surface is true-colour, as is PowerPoint's own.
+                if !params.is_empty() {
+                    return None;
+                }
+            }
+            0x020A => {
+                // META_SETTEXTJUSTIFICATION: BreakCount, BreakExtra (the
+                // API's two arguments, stored in reverse). Spreading
+                // extra space over a line's break characters would move
+                // every later glyph, which `paint_ext_text` does not
+                // model, so only the no-op form is accepted -- (0, 0),
+                // GDI's own reset, which is what a metafile writes when
+                // it draws no justified text at all. Anything else
+                // declines rather than place text wrongly.
+                let mut pc = WmfCursor::new(params);
+                let break_count = pc.i16_le()?;
+                let break_extra = pc.i16_le()?;
+                if break_count != 0 || break_extra != 0 {
+                    return None;
+                }
             }
             0x012D => {
                 // META_SELECTOBJECT
@@ -8065,5 +8187,378 @@ mod tests {
             (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE),
             "a flipped one keeps the fixed canvas"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // The logical-palette records -- `META_CREATEPALETTE`,
+    // `META_SELECTPALETTE`, `META_REALIZEPALETTE` -- and the inert
+    // form of `META_SETTEXTJUSTIFICATION`.
+    //
+    // Shapes below mirror `poi_alterman_security.pptx`'s `image5.wmf`, a
+    // 776-record vector drawing (polygons and ellipses in PALETTERGB
+    // brushes) whose only records outside the allowlist were these four:
+    // it opens SAVEDC, a run of ESCAPEs, SETWINDOWORG/EXT, then a
+    // 52-entry CREATEPALETTE, SELECTPALETTE 0 and REALIZEPALETTE.
+    // ---------------------------------------------------------------
+
+    /// `META_CREATEPALETTE` params: a `LOGPALETTE` -- `palVersion`,
+    /// `palNumEntries`, then that many `PALETTEENTRY` (`peRed`,
+    /// `peGreen`, `peBlue`, `peFlags`) -- MS-WMF 2.2.2.13.
+    fn pack_logpalette(version: u16, entries: &[[u8; 3]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&version.to_le_bytes());
+        v.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for e in entries {
+            v.extend_from_slice(&[e[0], e[1], e[2], 0]);
+        }
+        v
+    }
+
+    /// `META_CREATEBRUSHINDIRECT` params for a solid brush whose
+    /// `COLORREF` is stated whole -- `pack_brush` only builds the plain
+    /// `0x00BBGGRR` form, and these tests are about the other forms.
+    fn pack_brush_colorref(colorref: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes()); // BS_SOLID
+        v.extend_from_slice(&colorref.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes()); // hatch, unused
+        v
+    }
+
+    /// A palette-using drawing in `image5.wmf`'s shape: a palette is
+    /// created (object slot 0), selected and realized, then one solid
+    /// brush from `brush_colorref` (slot 1) and a `PS_NULL` pen (slot 2)
+    /// draw a rectangle. `select_palette` is the slot `SELECTPALETTE`
+    /// names.
+    fn build_palette_rect_wmf(
+        palette: Vec<u8>,
+        select_palette: u16,
+        brush_colorref: u32,
+    ) -> Vec<u8> {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x00F7, &palette), // CREATEPALETTE -> slot 0
+            record(0x0234, &select_palette.to_le_bytes()), // SELECTPALETTE
+            record(0x0035, &[]),      // REALIZEPALETTE
+            record(0x02FC, &pack_brush_colorref(brush_colorref)), // brush -> slot 1
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])), // PS_NULL pen -> slot 2
+            record(0x012D, &(2u16).to_le_bytes()),
+            record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 3)
+    }
+
+    /// `PALETTERGB(200, 100, 50)`.
+    const PALETTE_RGB_200_100_50: u32 = 0x0232_64C8;
+
+    fn some_palette() -> Vec<u8> {
+        pack_logpalette(
+            0x0300,
+            &[[0, 0, 0], [127, 0, 0], [200, 100, 50], [255, 255, 255]],
+        )
+    }
+
+    #[test]
+    fn a_logical_palette_is_created_selected_and_realized_without_declining() {
+        let img = decode_wmf(
+            &build_palette_rect_wmf(some_palette(), 0, PALETTE_RGB_200_100_50),
+            &NoFaces,
+        )
+        .expect(
+            "image5.wmf declined at CREATEPALETTE and fell to the hatch placeholder; a \
+             palette this module never consults must not be what decides that",
+        );
+        // The brush is a PALETTERGB, which carries its literal RGB; the
+        // palette changes nothing about it on a true-colour surface.
+        assert_eq!(px(&img, img.width / 2, img.height / 2), [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn a_palette_holds_its_object_table_slot_so_the_brush_after_it_is_slot_one() {
+        // If CREATEPALETTE took no slot, the brush would land in slot 0
+        // and `SELECTOBJECT 1` would find the pen instead of it, or
+        // nothing. The decode succeeding with the brush's own colour is
+        // the proof the slot was held.
+        let img = decode_wmf(
+            &build_palette_rect_wmf(some_palette(), 0, PALETTE_RGB_200_100_50),
+            &NoFaces,
+        )
+        .expect("palette + brush + pen must decode");
+        assert_eq!(px(&img, img.width / 2, img.height / 2)[..3], [200, 100, 50]);
+    }
+
+    #[test]
+    fn select_palette_on_a_slot_that_is_not_a_palette_declines() {
+        // Slot 1 is the brush here, not the palette.
+        assert_eq!(
+            decode_wmf(
+                &build_palette_rect_wmf(some_palette(), 1, PALETTE_RGB_200_100_50),
+                &NoFaces
+            ),
+            None,
+            "SELECTPALETTE naming a brush is a malformed file, not a no-op"
+        );
+        // And a slot that does not exist at all.
+        assert_eq!(
+            decode_wmf(
+                &build_palette_rect_wmf(some_palette(), 9, PALETTE_RGB_200_100_50),
+                &NoFaces
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_object_on_the_palette_slot_declines() {
+        // GDI selects a palette with SelectPalette, never SelectObject;
+        // a SELECTOBJECT that names one is not a pen/brush/font and the
+        // module must not pretend it selected something.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x00F7, &some_palette()),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 1), &NoFaces), None);
+    }
+
+    #[test]
+    fn a_palette_relative_colorref_still_declines_with_a_palette_selected() {
+        // PALETTEINDEX(2): an index into the realized palette. This
+        // module reads the palette's *shape*, not its entries, so it has
+        // nothing to resolve the index against -- reading the low bytes
+        // as RGB would paint a confidently wrong colour.
+        assert_eq!(
+            decode_wmf(
+                &build_palette_rect_wmf(some_palette(), 0, 0x0100_0002),
+                &NoFaces
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_malformed_logpalette_declines() {
+        for (why, bad) in [
+            ("wrong palVersion", pack_logpalette(0x0200, &[[1, 2, 3]])),
+            ("no entries", pack_logpalette(0x0300, &[])),
+            ("truncated header", vec![0x00, 0x03]),
+        ] {
+            assert_eq!(
+                decode_wmf(
+                    &build_palette_rect_wmf(bad, 0, PALETTE_RGB_200_100_50),
+                    &NoFaces
+                ),
+                None,
+                "{why}"
+            );
+        }
+        // Declared 4 entries, carries 3.
+        let mut short = pack_logpalette(0x0300, &[[1, 2, 3], [4, 5, 6], [7, 8, 9]]);
+        short[2] = 4;
+        assert_eq!(
+            decode_wmf(
+                &build_palette_rect_wmf(short, 0, PALETTE_RGB_200_100_50),
+                &NoFaces
+            ),
+            None,
+            "palNumEntries larger than the bytes present"
+        );
+        // More entries than a palette can hold.
+        let big = pack_logpalette(0x0300, &vec![[1, 2, 3]; 257]);
+        assert_eq!(
+            decode_wmf(
+                &build_palette_rect_wmf(big, 0, PALETTE_RGB_200_100_50),
+                &NoFaces
+            ),
+            None,
+            "257 entries"
+        );
+    }
+
+    #[test]
+    fn realize_palette_carrying_parameters_declines() {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0035, &[0, 0]),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 0), &NoFaces), None);
+    }
+
+    /// `META_SETTEXTJUSTIFICATION` params: `BreakCount`, `BreakExtra`
+    /// (MS-WMF stores the API's arguments in reverse).
+    fn pack_text_justification(break_count: i16, break_extra: i16) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&break_count.to_le_bytes());
+        v.extend_from_slice(&break_extra.to_le_bytes());
+        v
+    }
+
+    fn rect_wmf_with_justification(params: &[u8]) -> Vec<u8> {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x020A, params),
+            record(0x02FC, &pack_brush(0, [9, 8, 7], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x02FA, &pack_pen(5, 0, [0, 0, 0])),
+            record(0x012D, &(1u16).to_le_bytes()),
+            record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 2)
+    }
+
+    #[test]
+    fn text_justification_that_spreads_nothing_is_inert() {
+        // `image5.wmf` writes (0, 0) -- the documented reset -- once, and
+        // draws no text at all. With no extra space to distribute there
+        // is nothing for it to change.
+        let img = decode_wmf(
+            &rect_wmf_with_justification(&pack_text_justification(0, 0)),
+            &NoFaces,
+        )
+        .expect("a zero justification must not decline the file");
+        assert_eq!(px(&img, img.width / 2, img.height / 2), [9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn text_justification_that_spreads_space_declines() {
+        // Extra space on break characters would move every later glyph;
+        // this module's text path does not model it, so a file that
+        // asks for it falls back rather than draw text in the wrong place.
+        for (count, extra) in [(3, 12), (0, 5), (4, -2)] {
+            assert_eq!(
+                decode_wmf(
+                    &rect_wmf_with_justification(&pack_text_justification(count, extra)),
+                    &NoFaces
+                ),
+                None,
+                "BreakCount {count}, BreakExtra {extra}"
+            );
+        }
+        // And a record too short to say.
+        assert_eq!(
+            decode_wmf(&rect_wmf_with_justification(&[0, 0]), &NoFaces),
+            None
+        );
+    }
+
+    // ---------------------------------------------------------------
+    // `PS_INSIDEFRAME` pens. `image5.wmf` draws three polylines with one
+    // (style 6, width 7, a PALETTERGB black) and nothing else in it
+    // uses a style outside `PS_SOLID`/`PS_NULL`.
+    //
+    // For a figure with no bounding rectangle -- a polyline, a polygon,
+    // a line -- the style is a plain solid pen. For a figure *with* one
+    // (rectangle, ellipse, arc) GDI shrinks the figure so the pen's own
+    // width stays inside the rectangle; this module does not model
+    // that, so those combinations decline.
+    // ---------------------------------------------------------------
+
+    const PS_INSIDEFRAME_STYLE: u16 = 6;
+
+    /// One horizontal polyline across the middle of a 100x100 window,
+    /// drawn with a pen of the given style and logical width.
+    fn polyline_wmf_with_pen(style: u16, width: i16) -> Vec<u8> {
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&2i16.to_le_bytes()); // NumberOfPoints
+        for (x, y) in [(10i16, 50i16), (90, 50)] {
+            pts.extend_from_slice(&x.to_le_bytes());
+            pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FA, &pack_pen(style, width, [20, 40, 60])),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0325, &pts), // META_POLYLINE
+            record(0x0000, &[]),
+        ];
+        wrap(&recs, 1)
+    }
+
+    #[test]
+    fn an_inside_frame_pen_strokes_a_polyline_exactly_as_a_solid_pen_does() {
+        let inside = decode_wmf(&polyline_wmf_with_pen(PS_INSIDEFRAME_STYLE, 7), &NoFaces).expect(
+            "image5.wmf declined at its first PS_INSIDEFRAME pen, so the whole drawing fell \
+                 back to the hatch placeholder over a style that changes nothing for a polyline",
+        );
+        let solid = decode_wmf(&polyline_wmf_with_pen(0, 7), &NoFaces).unwrap();
+        assert_eq!(
+            inside.premultiplied_rgba, solid.premultiplied_rgba,
+            "no bounding rectangle, so the frame the pen sits inside is not a thing"
+        );
+        // And it really did stroke: the line's own centre carries the pen colour.
+        assert_eq!(
+            px(&inside, inside.width / 2, inside.height / 2)[..3],
+            [20, 40, 60]
+        );
+    }
+
+    #[test]
+    fn an_inside_frame_pen_declines_a_rectangle_because_gdi_would_shrink_the_figure() {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FA, &pack_pen(PS_INSIDEFRAME_STYLE, 7, [0, 0, 0])),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+            record(0x0000, &[]),
+        ];
+        assert_eq!(
+            decode_wmf(&wrap(&recs, 1), &NoFaces),
+            None,
+            "a 7-unit inside-frame pen on a rectangle moves the outline in by half its width"
+        );
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FA, &pack_pen(PS_INSIDEFRAME_STYLE, 7, [0, 0, 0])),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x0418, &pack_i16_quad(90, 90, 10, 10)), // META_ELLIPSE
+            record(0x0000, &[]),
+        ];
+        assert_eq!(decode_wmf(&wrap(&recs, 1), &NoFaces), None, "ellipse");
+    }
+
+    #[test]
+    fn a_hairline_inside_frame_pen_has_nothing_to_shrink_by() {
+        // Width 0 is GDI's one-device-pixel cosmetic pen; the inside-frame
+        // rule applies to geometric pens only, so a rectangle drawn with
+        // it is the ordinary solid-pen rectangle.
+        let recs = |style: u16| {
+            vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+                record(0x02FA, &pack_pen(style, 0, [0, 0, 0])),
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x041B, &pack_i16_quad(90, 90, 10, 10)),
+                record(0x0000, &[]),
+            ]
+        };
+        let inside = decode_wmf(&wrap(&recs(PS_INSIDEFRAME_STYLE), 1), &NoFaces)
+            .expect("a hairline inside-frame pen must decode");
+        let solid = decode_wmf(&wrap(&recs(0), 1), &NoFaces).unwrap();
+        assert_eq!(inside.premultiplied_rgba, solid.premultiplied_rgba);
+    }
+
+    #[test]
+    fn pen_styles_beyond_solid_null_and_inside_frame_still_decline() {
+        // PS_DASH (1), PS_DOT (2), PS_DASHDOT (3), PS_DASHDOTDOT (4) and
+        // PS_ALTERNATE (8), which this module still draws no pattern for.
+        for style in [1u16, 2, 3, 4, 7, 8] {
+            assert_eq!(
+                decode_wmf(&polyline_wmf_with_pen(style, 0), &NoFaces),
+                None,
+                "pen style {style}"
+            );
+        }
     }
 }
