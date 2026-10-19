@@ -4,6 +4,63 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Bullet size is inherited, and Wingdings `l` is a disc** (branch
+  `fidelity/wingdings-circle-bullet`, stacked on `fidelity/master-unit-
+  advances` 6bf012d; not merged). Found chasing `poi_45541_Footer` slide 5,
+  whose bullets are 3 px bars here and 19 px discs in PowerPoint's export.
+  Two separate defects stood behind it:
+  1. `a:buSzPct`/`a:buSzPts`/`a:buSzTx` were read from the paragraph's own
+     `a:pPr` only, so a master that says `buSzPct 80000` painted every
+     bullet at 100% (29 decks of the corpus author a size). They now walk
+     the same tiers as `a:buFont`/`a:buClr` -- the paragraph, the shape's
+     `a:lstStyle`, the layout and master placeholders, the master
+     `p:txStyles` -- independently of which tier supplied the glyph;
+     `a:buSzTx` is an explicit 100% that beats a farther percentage. Seven
+     `bullet_size_*` tests (red first).
+  2. `Wingdings` `l` (U+006C and its PUA twin U+F06C, 217 corpus uses) had
+     no outline -- the engine bundles no Wingdings -- so it painted the
+     letter `l` from Carlito. It is now one measured geometry entry in the
+     per-(typeface, codepoint) table, never a general table: a 48-gon of
+     radius 579 centred (767, 755) in 2048 units of the bullet's own em,
+     read off 23 discs in the export (292 px each, sd 0.006 px of radius).
+     A real `wingding.ttf` (radius 592, centre (765, 740)) was read only as
+     a cross-check: 2.2% bigger, centre 15 units lower, unexplained, so
+     the table keeps what the pixels say.
+  The Wingdings 3 triangle (`GeomLec1`) had the missing 68% baked into its
+  numbers under a doc comment that called the engine right and the percentage
+  wrong; with the size inherited it is re-expressed by 1/0.68 (identical
+  pixels at that deck's sizes, correct at any other). New
+  `render_wingdings_circle_bullet_e2e.rs` pins the disc against the export.
+
+  **Measured over all 3,383 points against the stack tip: 3,352
+  byte-identical, 31 changed, 26 better (-2.12 in all), 4 worse by at most
+  0.001, net -2.12, corpus 1254.296 -> 1252.175.** The gain is the three
+  `poi_45541`/`_45545` decks (18 slides, -0.10 to -0.19 each; the rest of
+  their ~4 blur is not the bullets) plus `GeomLec1`. Workspace: the same 11
+  failures the tip already has.
+
+  **Measured and rejected, so nobody repeats it: snapping text baselines to
+  whole pixels.** The third bullet sits 0.64 px off its export row, which
+  led to the observation that PowerPoint's flat-bottomed stems end exactly
+  on a pixel row while this engine's baselines are fractional. Snapping the
+  engine's baseline to a whole device pixel over the whole corpus (2,723
+  slides change each time): to nearest +39.4 (158 better, 2,532 worse),
+  down +36.6 (291 / 2,389, 16 over 0.5), up +137.3. Every one is worse than
+  leaving it exact. Why, from controlled `gslides_*` text-box slides (730
+  lines): `floor(round(shape top) + local offset)` IS PowerPoint's baseline
+  row on 98.8% of them (the unrounded top only 42.6%), but PowerPoint's
+  glyphs are also grid-fitted vertically -- an 18 pt `L` is exactly 15 px
+  tall with a crisp top and bottom, Carlito's is 15.5 px and soft (cap
+  height 0.6416 em against Calibri's 0.6318) -- so moving the baseline alone
+  brings the bottom edge toward the export and the top edge away. Ink
+  centroid per line, 4,532 lines: the exact engine sits -0.07 px (median
+  -0.005) from the export, 66% within 0.25 px; floor-snapped +0.34 px, 20%.
+  The same test finds `gslides` text_heavy / mixed_alignment lines a steady
+  0.3 px above ours while `long_outline` lines match to 0.03 px. skrifa's own
+  hinting of the bundled fonts (TrueType interpreter, autohinter), y-only, on
+  a 664-slide subset: +4.8 and +1.3 alone, +30.6 and +30.2 with the floor
+  snap -- Carlito's and Liberation's hints are not Calibri's and Arial's, so
+  crisp-but-wrong rows lose to soft-but-average ones.
 - **PowerPoint sets no standard ligatures, so the shaper no longer does**
   (branch `fidelity/master-unit-advances`, on top of the master-unit commit
   below; not merged). Carlito ligates `ti`, `tt`, `ff`, `fi`, `fl`, `ffi`,
