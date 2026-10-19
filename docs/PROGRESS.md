@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint sets no standard ligatures, so the shaper no longer does**
+  (branch `fidelity/master-unit-advances`, on top of the master-unit commit
+  below; not merged). Carlito ligates `ti`, `tt`, `ff`, `fi`, `fl`, `ffi`,
+  `ffl`, `Th` and more, and `rustybuzz` applies those by default.
+  PowerPoint's export of `poi_customGeo` slide 5 draws "education" with a
+  plain `t` and `i`; this engine drew the joined `ti` glyph, which is 14 to
+  15 font units narrower than the pair -- 0.35 px on that slide's line, which
+  is the whole margin that kept "the state board of education shall adopt" on
+  one line when PowerPoint wraps it. `RustybuzzShaper::shape` now passes
+  `-liga -clig`; `kern`, `ccmp`, `locl`, `rlig` (Arabic needs the required
+  ligatures) and everything else are as they were. **`calt` off changes
+  nothing in the corpus** (3,383 of 3,383 byte-identical), so it is left on.
+  New `shape_no_ligatures.rs` (two tests, red first: "education" shaped to 8
+  glyphs for 9 letters).
+
+  **Measured on its own against the committed tip** (3,383 points): 775
+  slides change, 447 improve (-24.9 in all), 60 get worse (+1.4 in all, none
+  by more than 0.17), net **-23.89**, nothing regressed past 0.5. Layered on
+  the master-unit rounding of the commit below it is still -15.06 and turns
+  that commit's one large regression (`aascu` 5864 slide 17, +1.14: a line
+  the rounding alone pulled onto the wrong side of the box edge) into an
+  improvement of 0.28.
+
+  **The two together, against the tip `85c9a16` over all 3,383 points: 672
+  byte-identical, 2,711 changed, 675 improve (-60.5), 457 get worse (+7.2),
+  net -50.30.** The largest regression is +0.70 (`poi_2411-Performance_Up`
+  slide 34, a stand-in face); the largest gains `poi_customGeo` s5 -7.8,
+  `poi_2411-Performance_Up` s35 -6.8, `poi_60810` s19 -2.5. Corpus total
+  1304.595 -> **1254.296**. Of the 113 labelled near-edge line-fit decisions
+  that survive in both runs, the exact measure agrees with the export on
+  97 (85.8%) and this stack on 106 (93.8%). Workspace: 3,335 passed / 11
+  failed, the identical 11 failures the tip already has.
+
+  **Measured and left out**, so nobody re-derives them: `calt` off (no pixel
+  moves); kerning off below 12pt, which is what PowerPoint's default
+  `kern="1200"` means (39 slides, net -1.44, none worse -- real but small,
+  and it needs `a:rPr@kern` lifted and resolved through the style chain plus
+  a kerning flag through every shaping call); a kerning-strength factor of
+  0.5 to 0.95 (no change in agreement with the export).
 - **Text is laid out in PowerPoint's own unit: every glyph advance is a
   whole master unit (1/576 in = 1/8 pt = 1587.5 EMU)** (branch
   `fidelity/master-unit-advances`, stacked on `fidelity/gamma-sigma-gradient`

@@ -134,6 +134,38 @@ pub fn shaping_direction_is_rtl(text: &str) -> bool {
     unicode_bidi::get_base_direction_full(text) == unicode_bidi::Direction::Rtl
 }
 
+/// The OpenType features this engine switches **off**, against
+/// `rustybuzz`'s defaults: the standard ligatures, `liga` and `clig`.
+///
+/// **PowerPoint does not set them.** Carlito (the bundled, Calibri-
+/// compatible face) ligates `ti`, `tt`, `ff`, `fi`, `fl`, `ffi`, `ffl`,
+/// `Th` and more, and `rustybuzz` applies those substitutions unasked.
+/// PowerPoint's export of the same text draws the letters apart --
+/// `Test_Examples/pptx/poi_customGeo.pptx` slide 5's "education" is a plain
+/// `t` and `i` in the export and the joined `ti` glyph here -- and the
+/// ligature glyph is 14 to 15 font units narrower than the pair it
+/// replaces, so a line holding one comes out a fraction of a pixel short
+/// of PowerPoint's. That fraction decides where near-edge lines break:
+/// it alone keeps "the state board of education shall adopt" on one line
+/// when PowerPoint wraps it.
+///
+/// **Measured over the whole corpus on its own** (`blur_abs` against
+/// PowerPoint's exports): 775 slides change, 447 improve (-24.9 in all), 60
+/// get worse (+1.4 in all, none by more than 0.17), net **-23.9**.
+///
+/// Only `liga` and `clig` go: `kern`, `ccmp`, `locl`, `rlig` (the *required*
+/// ligatures Arabic shaping depends on) and everything else stay as
+/// `rustybuzz` has them.
+fn ligatures_off() -> &'static [rustybuzz::Feature] {
+    static OFF: std::sync::OnceLock<Vec<rustybuzz::Feature>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        ["-liga", "-clig"]
+            .iter()
+            .filter_map(|f| f.parse::<rustybuzz::Feature>().ok())
+            .collect()
+    })
+}
+
 /// The [`Shaper`] this engine actually has (dep-intake-004): a thin
 /// wrapper over `rustybuzz::{Face, UnicodeBuffer, shape}`. Zero fields —
 /// rustybuzz's own shaping call is already a pure function of
@@ -153,7 +185,7 @@ impl Shaper for RustybuzzShaper {
         } else {
             rustybuzz::Direction::LeftToRight
         });
-        let output = rustybuzz::shape(&face, &[], buffer);
+        let output = rustybuzz::shape(&face, ligatures_off(), buffer);
         let glyphs = output
             .glyph_infos()
             .iter()
