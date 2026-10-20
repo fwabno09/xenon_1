@@ -4,6 +4,60 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's own baseline rule replaces the epsilon, and Calibri gets its
+  authored ascent** (branch `fidelity/vertical-glyph-fit`, on the grid-fitted
+  text entry below; not merged). That entry's snap, `floor(exact + 43/256)`, was
+  an empirical stand-in; the calibration decks had already shown the real rule
+  (its findings 1 and 2). `snap_hinted_baseline(exact, text_top)` in
+  `xenon-raster` is now `round(text_top) + round(exact - text_top)`: the inset
+  and the rest of the way down to the baseline are rounded SEPARATELY. The
+  block's top rides on a new `GlyphRunPaint::text_top_emu` -- the top inset for
+  top-anchored text, 0 for `ctr`/`b`, whose block top depends on the box height
+  and which no simple rule fits (the rule there is `round(exact)`). The other
+  half is a row: `Calibri`/`Calibri Light` in
+  `typeface_win_ascent_descent_ratios_pct1000` (1950/550 of 2048, identical in
+  all four installed files). The authored pair is renormalised onto the 1.2 em
+  box (.936) where the substitute Carlito keeps its raw .95215, 0.4 px low at
+  24 px. That function's doc said a Calibri row must never exist (+57.64 and
+  +51.27, measured under the old baseline model); PowerPoint's pixels say .936
+  is real, and the old epsilon was absorbing the difference. **Neither half pays
+  alone** (664-slide subset, base 494.846): the epsilon rule -21.18, the exact
+  snap alone +46.31, the row with the epsilon +9.42, both **-28.71**.
+
+  **Measured over all 3,383 points against the vertical-fit tip: 3,156
+  byte-identical, 227 changed, 146 better, 63 worse (18 within 0.005), net
+  -10.94, corpus 1220.02 -> 1209.077** (the final release build is
+  byte-identical to the experiment build the numbers came from). The gain is
+  `poi` decks: `poi_2411-Performance_Up` -5.08 (34 of 36 better),
+  `Vertiefungsvortrag_elektronik` -1.84, `poi_aptia` -1.41,
+  `poi_ececapstonespring2012` -1.24 (19 of 19), the three `poi_45541`/`_45545`
+  decks -0.85 each. The `gslides` decks do not move: the exact rule and the
+  epsilon agree on them. The 45541 four-bullets e2e is back to half a pixel (its
+  second bullet, a row high under the epsilon, is on the export's row).
+
+  **The 63 that got worse are slides whose EXACT baseline is itself off, which
+  the epsilon used to hide.** Six regress by more than 0.5: `poi_customGeo_s5`
+  +1.22 (`lnSpc` 90%, normAutofit), `_s24` +1.15 (exact 33 pt spacing,
+  normAutofit), `poi_alterman_security_s14` +1.01 and `_s11` +0.87 (`lnSpc`
+  80%), `_s21` +0.56 (80%, spAutoFit), `poi_aascu...5864_s32` +0.61 (`ctr`,
+  spAutoFit). By family: `poi_customGeo` +1.09, `poi_alterman_security` +0.74,
+  `lo_sd_tdf114848` +0.56, `poi_pptx2svg` +0.39, `lo_sd_group` +0.36,
+  `lo_sd_slide-sections` +0.26. Worked case, `alterman_security` slide 14: the
+  24 pt body at `lnSpc` 80% has the engine's exact baseline at 197.69 and the
+  export's row at 196. This engine scales the first ascent by 0.8 (-6.2 px);
+  finding 3 of the entry below, `a + (s-1)*1.2 em` (-7.7 px), lands on 196. The
+  epsilon left that line one row low and the exact rule leaves it two. So the
+  fix is the first-baseline model for `a:lnSpc`, not another rounding.
+
+  **Next, in order:** (1) the `a:lnSpc` first-baseline model -- calibrate
+  50-80% and 110-200% (only 90% and 120% were sampled: 90% is exactly
+  `a + (s-1)*1.2 em`, 120% only about half of that) and replace the engine's
+  ascent scaling; exact-point `a:spcPts` and normAutofit's `lnSpcReduction` are
+  the same family (customGeo s24/s27). (2) The shape's FRACTIONAL top: the
+  calibration decks sat on whole pixels, so `round(top + inset)` against
+  `top + round(inset)` is untested. (3) Anchored text. (4) More typeface tables
+  (Verdana, Tahoma, Georgia, Consolas, Segoe UI, Century Gothic, Franklin
+  Gothic, Palatino, Arial Narrow/Black), each a cheap one-table step.
 - **PowerPoint's text is grid-fitted: glyph heights and the baseline land on
   whole pixels** (branch `fidelity/vertical-glyph-fit`, stacked on
   `fidelity/wingdings-circle-bullet` 08aeaaa; not merged). An 18 pt Calibri `L`
