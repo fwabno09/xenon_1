@@ -8020,8 +8020,8 @@ mod tests {
             line_box_ascent_descent_ratios_pct1000(crate::fonts::DEJAVU_SANS_REGULAR)
         );
         // And Carlito still reaches 1.2em on its own and keeps its raw
-        // pair -- the arm this override deliberately steps around, and
-        // the reason `Calibri` must never acquire a row of its own.
+        // pair -- the arm this override deliberately steps around, which
+        // is why a `Calibri` row renormalises where its substitute does not.
         let (carlito_asc, carlito_desc) =
             line_box_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
                 .expect("Carlito parses");
@@ -8029,6 +8029,37 @@ mod tests {
             carlito_asc + carlito_desc,
             122_070,
             "Carlito's own extent, kept rather than renormalised"
+        );
+    }
+
+    /// **`Calibri` is renormalised though its substitute is not.** Carlito
+    /// reads the same `1950`/`550` and reaches 1.2em on its own, so as the
+    /// selected face it keeps its raw `0.95215`; as an authored pair the
+    /// same numbers come out at `0.93600`, which is where PowerPoint's own
+    /// export puts a Calibri line (14 of 14 sizes of bold, measured with
+    /// `tools/ppt-calibration`). See
+    /// [`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`].
+    /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+    #[test]
+    fn an_authored_calibri_pair_is_renormalised_where_carlitos_own_is_kept() {
+        let calibri = crate::fonts::typeface_win_ascent_descent_ratios_pct1000("Calibri")
+            .expect("Calibri has a measured row");
+        assert_eq!(
+            crate::fonts::typeface_win_ascent_descent_ratios_pct1000("Calibri Light"),
+            Some(calibri)
+        );
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000_for(
+                Some(calibri),
+                crate::fonts::CARLITO_REGULAR
+            ),
+            Some((93_600, 26_400)),
+            "the authored pair, on the 1.2em box"
+        );
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000_for(None, crate::fonts::CARLITO_REGULAR),
+            Some((95_215, 26_855)),
+            "the substitute's own pair, kept raw"
         );
     }
 

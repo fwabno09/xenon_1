@@ -1211,6 +1211,7 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// | `Lucida Sans Unicode` | `1.09668`/`0.43994` | `0.85644` | DejaVu Sans `0.95688` | `-41.240` |
 /// | `Verdana` | `1.00537`/`0.20996` | `0.99269` | DejaVu Sans `0.95688` | `-0.516` |
 /// | `Arial Black` | `1.10059`/`0.30957` | `0.93657` | DejaVu Sans `0.95688` | `-0.071` |
+/// | `Calibri` | `0.95215`/`0.26855` | `0.93600` | Carlito `0.95215` | `-10.94`, with the exact snap |
 ///
 /// **The fixture.** `Test_Examples/pptx/poi_aascu.org_workarea_
 /// downloadasset.aspx_id=5864.pptx` slide34 is a `spAutoFit` text box
@@ -1240,17 +1241,28 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// `1.53662em` and the raw `1.09668` ascent it would then keep is
 /// `0.14em` BELOW PowerPoint's own placement rather than above it.
 ///
-/// **The honest consequence of that asymmetry**: a metric-identical
-/// pairing is a no-op through this table only while the substitute also
-/// takes the renormalising arm. `Calibri`/Carlito is the counter-
-/// example, and the reason this function must never acquire a row for
-/// it: the two faces read `1950`/`550` at 2048 upem on BOTH sides, yet
-/// Carlito's own extent is `1.2207em`, so it keeps `0.95215` while a
-/// `Calibri` row would renormalise the identical pair to `0.93600` and
-/// move every one of the ~2 500 Carlito slides in this corpus.
+/// **The asymmetry bites exactly where a metric-identical pairing does not
+/// fit the renormalised box, and `Calibri`/Carlito is that case -- it now has
+/// a row.** The two faces read `1950`/`550` at 2048 upem on BOTH sides, yet
+/// Carlito's own extent is `1.2207em`, so the substitute keeps `0.95215`
+/// while the authored pair is renormalised to `0.93600`. For a long time that
+/// was the reason this function must not have a Calibri row: with the
+/// baseline snapped by a sixth-of-a-pixel bias the row moved the ~2 500
+/// Carlito slides of this corpus the wrong way (`+30.6` over a 664-slide
+/// subset). **PowerPoint's own pixels say `0.93600` is the real value.** On
+/// controlled decks exported through PowerPoint (`tools/ppt-calibration`) a
+/// Calibri line's first baseline is `round(Y0) + round(0.936 em)` at all 14
+/// sizes measured, and `0.95215` is 0.4 px too low at 24 px; the bias was
+/// absorbing exactly that. The two have to change together -- on that subset
+/// the bias rule scored `-21.18`, the exact snap alone `+46.31`, the row
+/// alone `+9.42` against the unfitted baseline (`+30.6` against the bias),
+/// and both together `-28.71` -- and over all 3 383 points the pair is
+/// `-10.94`, 146 slides better and 63 worse. The slides that got worse
+/// are the ones this engine mis-places for other reasons (`a:lnSpc` under
+/// 100%, exact-point spacing, autofit); see `docs/PROGRESS.md`.
 /// `Arial`/Liberation Sans, `Times New Roman`/Tinos and `Courier New`/
 /// Cousine are identical on both sides AND below 1.2em, so they are
-/// true no-ops -- but they get no row either, on the same "a row is a
+/// true no-ops -- and get no row, on the same "a row is a
 /// measurement, not a tidy-up" rule.
 ///
 /// **The other three nearest-match families were each A/B'd on their
@@ -1281,7 +1293,11 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 #[must_use]
 pub fn typeface_win_ascent_descent_ratios_pct1000(typeface: &str) -> Option<(i64, i64)> {
     let t = typeface.trim_ascii();
-    if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
+    if t.eq_ignore_ascii_case("Calibri") || t.eq_ignore_ascii_case("Calibri Light") {
+        // `1950/2048` and `550/2048`, read from `calibri.ttf`, `calibrib.ttf`,
+        // `calibril.ttf` and `calibrii.ttf`, which all carry the identical pair.
+        Some((95_215, 26_855))
+    } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
         // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
         Some((109_668, 43_994))
     } else if t.eq_ignore_ascii_case("Verdana") {
@@ -3138,7 +3154,7 @@ mod tests {
         assert_eq!(family_for_typeface("helvetica"), FontFamily::LiberationSans);
     }
 
-    /// The authored-metric table is three rows and a `None`, and both
+    /// The authored-metric table is a handful of rows and a `None`, and both
     /// halves carry weight: each row is a measurement, and the `None` is
     /// what keeps every other family placing its first baseline exactly
     /// where it always has.
@@ -3152,6 +3168,9 @@ mod tests {
             ("Lucida Sans Unicode", (109_668, 43_994)),
             ("Verdana", (100_537, 20_996)),
             ("Arial Black", (110_059, 30_957)),
+            // All four Calibri files read `1950`/`550` at 2048 upem.
+            ("Calibri", (95_215, 26_855)),
+            ("Calibri Light", (95_215, 26_855)),
         ] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(name),
@@ -3167,20 +3186,21 @@ mod tests {
                 "{spelling}"
             );
         }
-        // **`Calibri` must never appear here**, and not because the
-        // pairing is poor -- it is exact. Carlito reads the same
-        // `1950`/`550` that Calibri does, but its own extent reaches
-        // 1.2em so it keeps that pair raw, while this table's value is
-        // always renormalised. A row would therefore move every Carlito
-        // slide in the corpus by `0.016em` for no measured reason. The
-        // arm's own doc comment carries the full account.
+        // `Calibri` has a row and Arial does not, for the same reason that
+        // makes the pair a measurement: Carlito reads the identical
+        // `1950`/`550` but its own extent reaches 1.2em, so the substitute
+        // keeps `0.95215` while this table's value is always renormalised
+        // to `0.93600`, which is where PowerPoint puts a Calibri baseline.
+        // Liberation Sans, Tinos and Cousine sit below 1.2em and take the
+        // renormalising arm on their own, so a row for them would be a
+        // no-op. The arm's own doc comment carries the full account.
         //
         // `Segoe UI` and `Tahoma` DO differ from their substitutes
         // vertically and are still absent on purpose: the first measured
         // `+0.149` blur with a row and the second `-0.009`, which is a
         // gain by arithmetic and not a measurement. Both figures are in
         // the arm's own doc comment so neither is re-opened as untested.
-        for unmapped in ["Calibri", "Arial", "Segoe UI", "Tahoma", "Times New Roman", ""] {
+        for unmapped in ["Arial", "Segoe UI", "Tahoma", "Times New Roman", ""] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(unmapped),
                 None,

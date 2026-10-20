@@ -4734,6 +4734,7 @@ fn table_cell_paint_additions(
                             text_id,
                             GlyphRunPaint {
                                 glyph_zones: None,
+                                text_top_emu: 0,
                                 // The same correction the measurement
                                 // above applied, so the painted line is
                                 // the width the wrap was decided on
@@ -4899,6 +4900,7 @@ fn table_cell_paint_additions(
                             text_id,
                             GlyphRunPaint {
                                 glyph_zones: None,
+                                text_top_emu: 0,
                                 width_scale_pct1000: 100_000,
                                 line_index: bullet_line_index,
                                 sz_centipt,
@@ -7129,6 +7131,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -7207,6 +7210,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -7342,6 +7346,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt,
@@ -11150,6 +11155,7 @@ fn diagram_shape_glyph_runs(
                     id,
                     GlyphRunPaint {
                         glyph_zones: None,
+                        text_top_emu: 0,
                         width_scale_pct1000: 100_000,
                         line_index: line_no,
                         sz_centipt,
@@ -11243,6 +11249,7 @@ fn diagram_shape_glyph_runs(
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: bullet_line_index,
                 sz_centipt,
@@ -13012,6 +13019,14 @@ fn build_glyph_runs(
                 shape_ln_spc_reduction,
             ),
         };
+        // Where this shape's text block starts below the shape's top edge
+        // (`GlyphRunPaint::text_top_emu`): its top inset when the text is
+        // top-anchored, nothing for a centred or bottom-anchored block.
+        let text_top_emu = if matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
+            0
+        } else {
+            insets.t
+        };
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
         let mut current_authored_ln_spc: Option<PctOrPts> = None;
@@ -13145,6 +13160,7 @@ fn build_glyph_runs(
                 .saturating_add(current_gap_emu)
                 .saturating_add(running_baseline_emu)
                 .saturating_sub(own_index_advance_emu);
+            g.text_top_emu = text_top_emu;
         }
         // **Vertical anchor** (`a:bodyPr@anchor`, `TextInsets::anchor`'s
         // own doc comment has the chain and the real fixture bug): with
@@ -13745,6 +13761,7 @@ fn build_glyph_runs(
             pb.shape_id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
@@ -15285,6 +15302,7 @@ fn wrap_single_run_paragraph(
                 run.shape_id,
                 GlyphRunPaint {
                     glyph_zones,
+                    text_top_emu: 0,
                     width_scale_pct1000,
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: shaping_sz_centipt,
@@ -15581,6 +15599,7 @@ fn wrap_multi_run_paragraph(
                     run.shape_id,
                     GlyphRunPaint {
                         glyph_zones,
+                        text_top_emu: 0,
                         width_scale_pct1000,
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: shaping_sz_centipt,
@@ -15898,6 +15917,7 @@ fn text_run_to_glyph_run(
         run.shape_id,
         GlyphRunPaint {
             glyph_zones,
+            text_top_emu: 0,
             width_scale_pct1000,
             line_index: run.paragraph_index,
             sz_centipt: shaping_sz_centipt,
@@ -22270,6 +22290,7 @@ mod justify_line_tests {
             shape_id,
             GlyphRunPaint {
                 glyph_zones: None,
+                text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
                 sz_centipt: 1800,

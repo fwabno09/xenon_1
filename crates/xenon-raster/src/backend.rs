@@ -266,6 +266,15 @@ pub struct GlyphRunPaint {
     /// whole pixels, as PowerPoint's do. Applies only to an upright, unwarped run
     /// drawn from a real face at least [`GlyphZones::FIRST_PPEM`] pixels to the em.
     pub glyph_zones: Option<&'static GlyphZones>,
+    /// Where the shape's text BLOCK starts, in EMU below the shape's own top edge: the top inset
+    /// when the text is top-anchored (the first line's top is then at `shape top + this`), `0`
+    /// for centre- and bottom-anchored text, whose block top depends on the box height.
+    ///
+    /// Only read for a run with [`Self::glyph_zones`]. PowerPoint places a hinted line on
+    /// `round(block top) + round(offset of the baseline within the block)`: the two are rounded
+    /// separately, so the painter needs the block's top apart from the baseline it already has
+    /// (see `crate::render`'s `snap_hinted_baseline`). `0` makes the rule `round(baseline)`.
+    pub text_top_emu: i64,
     /// This run's own 0-based line position within its owning shape
     /// (`xenon_core::text::ResolvedTextRun::paragraph_index`, carried
     /// through unchanged — this crate has no paragraph concept of its

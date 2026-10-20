@@ -4736,34 +4736,48 @@ fn paint_one_glyph_outline(
     }
 }
 
-/// Where PowerPoint's grid-fitted text puts a line's baseline relative to the
-/// exact position this engine computes: the whole pixel at or below
-/// `exact + BASELINE_SNAP_BIAS`.
+/// Where PowerPoint's grid-fitted text puts a line's baseline, in the shape's own
+/// local frame, from the baseline this engine computes (`exact`) and where the
+/// text block starts (`text_top`; both in device px below the shape's top):
+/// `round(text_top) + round(exact - text_top)`.
 ///
-/// **Measured, and the bias is one master unit.** On 730 text lines of
-/// controlled single-box slides, `floor` of this engine's own baseline is
-/// PowerPoint's baseline row 98.8% of the time, but it is not the whole story:
-/// over a 664-slide subset with the glyph heights fitted, a bias of `0` scored
-/// -8.3, `0.12` -9.9, `1/6` -15.1, `0.20` -14.2, `0.30` -14.6, `0.35` **+9.6**
-/// and `0.5` (round to nearest) +18.0. The cliff at a third and the optimum at
-/// a sixth are the two ends of the same thing: PowerPoint lays text out in
-/// master units of `1/6` px, and its baseline row is `floor((m + 1) / 6)` for a
-/// baseline of `m` units -- one unit lower than the engine's before the floor.
-/// Anything from `1/6` up to just under `1/3` snaps every whole-unit baseline
-/// the same way.
+/// **Measured against PowerPoint itself, not fitted to this engine's output.**
+/// `tools/ppt-calibration` generates decks whose text boxes sit at 24 sub-pixel
+/// phases of the top inset and exports them through PowerPoint's own COM
+/// exporter. For Arial, Times New Roman and bold Calibri (14 sizes each) and
+/// Courier New (8) the first baseline's row is `round(Y0) + round(a)`, with `Y0`
+/// the shape's whole-pixel top plus its inset and `a` the first line's ascent: a
+/// pure threshold at `x.5` of `Y0`, found to within 0.02 px. Later lines of a
+/// 100%-spaced box follow `round(Y0) + round(a + n * pitch)` (84.7% of 288
+/// lines; rounding the baseline alone gets 72.9%). The inset and the rest of the
+/// way down to the baseline are rounded separately, which is why this takes the
+/// block's top apart from the baseline instead of rounding the baseline alone.
 ///
-/// `43/256` is `1/6` rounded UP to the `1/256` px quantum the engine's baselines
-/// are computed on, so a baseline that lands exactly on a sixth (`213/256` is the
-/// nearest the quantum gets to `5/6`) still reaches the next row, and the sum is
-/// exact in `f32`. Whole device pixels at the run's own render scale, so a render
-/// at scale 2 snaps to the 2x grid exactly as a 2x export would.
-const BASELINE_SNAP_BIAS: f32 = 43.0 / 256.0;
-
-/// [`BASELINE_SNAP_BIAS`]'s snap, in the shape's own local frame. An upright
-/// quad's top-left corner is a whole device pixel (`quad_px` is whole pixels),
-/// so a whole local row IS a whole device row.
-fn snap_hinted_baseline(exact: f32) -> f32 {
-    (exact + BASELINE_SNAP_BIAS).floor()
+/// **Why it replaced a bias.** This snap began as an empirical one: the whole
+/// pixel at or below `exact + 43/256`, a sixth of a pixel, PowerPoint's own
+/// layout unit. That was the best one-number rule over a 664-slide subset (-15.1
+/// against -8.3 for no bias and +18.0 for rounding to nearest), and what it was
+/// absorbing was this engine's Calibri ascent, 0.016 em too high:
+/// `xenon_core::fonts::typeface_win_ascent_descent_ratios_pct1000`'s Calibri row
+/// is the other half of this change, and neither half pays alone. Against the
+/// bias rule's -21.18 on that subset, this rule alone scored +46.31 and with the
+/// row -28.71; over all 3 383 measurement points the pair moves blur by -10.94,
+/// 146 slides better and 63 worse, 3 156 untouched.
+///
+/// **What it does not model.** `text_top` is the top inset for top-anchored text
+/// and zero for centred and bottom-anchored text, whose block top depends on the
+/// box height, so the rule there is plain `round(exact)` -- which is not what
+/// PowerPoint does either, no simple rule fitting anchored text. The slides it
+/// makes worse are the ones whose `exact` is itself off: `a:lnSpc` under 100%
+/// (this engine scales the first ascent by the factor, PowerPoint does not),
+/// exact-point spacing, autofit and centred boxes. Rounding is half-up.
+///
+/// Whole device pixels at the run's own render scale, so a render at scale 2
+/// snaps to the 2x grid exactly as a 2x export would. An upright quad's top-left
+/// corner is a whole device pixel (`quad_px` is whole pixels), so a whole local
+/// row IS a whole device row.
+fn snap_hinted_baseline(exact: f32, text_top: f32) -> f32 {
+    (text_top + 0.5).floor() + ((exact - text_top) + 0.5).floor()
 }
 
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
@@ -4935,7 +4949,10 @@ fn paint_glyph_run(
             / SUBPX_UNITS_PER_PX as f32;
         let exact = line_number * ppem_step + top_offset_px;
         if hinted_run {
-            snap_hinted_baseline(exact)
+            #[allow(clippy::cast_precision_loss)]
+            let text_top_px =
+                emu_to_subpx_scaled(run.text_top_emu, scale_fx) as f32 / SUBPX_UNITS_PER_PX as f32;
+            snap_hinted_baseline(exact, text_top_px)
         } else {
             exact
         }
@@ -7112,6 +7129,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7257,6 +7275,7 @@ mod tests {
         let run_with = |symbol_bullet| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7438,6 +7457,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7564,6 +7584,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7662,6 +7683,7 @@ mod tests {
         let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7765,6 +7787,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7883,6 +7906,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7967,6 +7991,7 @@ mod tests {
         let one_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8072,6 +8097,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8191,6 +8217,7 @@ mod tests {
         let run_of = |n: usize| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8312,6 +8339,7 @@ mod tests {
         let small_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 2,
             sz_centipt: small_sz_centipt,
             color: Rgba8::BLACK,
@@ -8334,6 +8362,7 @@ mod tests {
         let large_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 2,
             sz_centipt: large_sz_centipt,
             color: Rgba8::BLACK,
@@ -8492,6 +8521,7 @@ mod tests {
                    baseline_from_line_index: Option<u32>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index,
             sz_centipt: SZ_CENTIPT,
             color: Rgba8::BLACK,
@@ -8701,6 +8731,7 @@ mod tests {
         let run_with = |bold: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8810,6 +8841,7 @@ mod tests {
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -8924,6 +8956,7 @@ mod tests {
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9045,6 +9078,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8 {
@@ -9149,6 +9183,7 @@ mod tests {
         let run_with = |italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9304,6 +9339,7 @@ mod tests {
         let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9436,6 +9472,7 @@ mod tests {
         let run_with = |bold: bool, italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9539,6 +9576,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9621,6 +9659,7 @@ mod tests {
         let run_with = |strike: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9727,6 +9766,7 @@ mod tests {
         let run_with = |highlight: Option<Rgba8>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -9869,6 +9909,7 @@ mod tests {
                 GlyphRunPaint {
                     width_scale_pct1000: 100_000,
                     glyph_zones: None,
+                    text_top_emu: 0,
                     line_index: 0,
                     sz_centipt,
                     color: Rgba8::BLACK,
@@ -9956,6 +9997,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -10090,6 +10132,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -10212,6 +10255,7 @@ mod tests {
         let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
             color: Rgba8::BLACK,
@@ -10318,6 +10362,7 @@ mod tests {
         let plain_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            text_top_emu: 0,
             line_index: 1,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -12468,23 +12513,42 @@ mod tests {
     // -- PowerPoint's grid-fitted baseline ----------------------------------
 
     #[test]
-    fn a_hinted_baseline_snaps_down_to_a_whole_row_after_one_master_unit() {
-        // One master unit is a sixth of a pixel: a baseline that is exactly on
-        // a sixth below the next row has reached it, one a hair short has not.
-        assert_eq!(snap_hinted_baseline(100.0), 100.0);
-        assert_eq!(snap_hinted_baseline(100.5), 100.0);
-        assert_eq!(
-            snap_hinted_baseline(100.8),
-            100.0,
-            "4/6 of the way is still the row above"
-        );
-        assert_eq!(
-            snap_hinted_baseline(213.0 / 256.0 + 100.0),
-            101.0,
-            "5/6 as the 1/256 quantum has it"
-        );
-        assert_eq!(snap_hinted_baseline(100.99), 101.0);
-        assert_eq!(snap_hinted_baseline(101.0), 101.0);
+    fn a_hinted_baseline_with_no_block_top_rounds_half_up_to_a_whole_row() {
+        assert_eq!(snap_hinted_baseline(100.0, 0.0), 100.0);
+        assert_eq!(snap_hinted_baseline(100.49, 0.0), 100.0);
+        assert_eq!(snap_hinted_baseline(100.5, 0.0), 101.0);
+        assert_eq!(snap_hinted_baseline(100.99, 0.0), 101.0);
+        assert_eq!(snap_hinted_baseline(101.0, 0.0), 101.0);
+    }
+
+    #[test]
+    fn the_blocks_top_and_the_baseline_below_it_are_rounded_separately() {
+        // An inset of 4.4 px with the baseline 24.4 px below it is 4 + 24; the
+        // sum, 28.8, would round to 29.
+        assert_eq!(snap_hinted_baseline(28.8, 4.4), 28.0);
+        // 4.6 + 24.6 is 5 + 25, where the sum, 29.2, would round to 29.
+        assert_eq!(snap_hinted_baseline(29.2, 4.6), 30.0);
+        // A whole inset leaves nothing to split.
+        assert_eq!(snap_hinted_baseline(29.2, 5.0), 29.0);
+        // The measured case: PowerPoint's 24 pt Arial line in a box whose text
+        // starts 4.8 px down, baseline 29.69 px below the box top, is row 30.
+        assert_eq!(snap_hinted_baseline(29.69141, 4.8), 30.0);
+    }
+
+    #[test]
+    fn a_hinted_baseline_is_always_a_whole_row_within_a_pixel_of_the_exact_one() {
+        for i in 0..4000 {
+            #[allow(clippy::cast_precision_loss)]
+            let exact = i as f32 / 37.0;
+            for top in [0.0, 3.6, 4.8, 7.2] {
+                let row = snap_hinted_baseline(exact, top);
+                assert_eq!(row, row.floor(), "exact {exact}, top {top}");
+                assert!(
+                    (row - exact).abs() <= 1.0,
+                    "exact {exact}, top {top}: row {row}"
+                );
+            }
+        }
     }
 
     #[test]
