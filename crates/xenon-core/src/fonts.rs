@@ -2277,7 +2277,7 @@ pub fn host_face(typeface: &str, bold: bool, italic: bool) -> Option<&'static [u
 
 use std::borrow::Cow;
 
-use xenon_raster::backend::SymbolBulletOutline;
+use xenon_raster::backend::{ItalicCorrection, SymbolBulletOutline};
 
 use sha2::{Digest, Sha256};
 
@@ -2895,10 +2895,119 @@ pub fn face_covering_text(
     preferred
 }
 
+/// The outline correction ([`ItalicCorrection`]) that carries a bundled ITALIC face's glyphs onto where the authored face's own italic draws
+/// them, for the authored typefaces whose real italic was measured; `None` for the rest (and the caller applies it to an italic run only).
+///
+/// **Measured, not assumed.** The bundled italics are metric-compatible with the faces they stand in for, not outline-identical, and they are drawn
+/// about a different slant origin: Liberation Sans Italic's ink sits 24 thousandths of an em left of Arial Italic's, Cousine's 66 left of Courier
+/// New's, and Carlito and Caladea lean 4 and 3.4 degrees less than Calibri and Cambria. Per face, the real italic installed on the measurement
+/// machine and the substitute were both rasterised at 1000 px to the em and, for every Latin letter and digit and every 1/50 em band of its height,
+/// the ink's x-centroid compared: `shift_milli_em` is the weighted mean offset left after taking out the slant difference, `shear_milli`
+/// that difference from the two faces' declared `post.italicAngle` (tan of the real minus tan of the substitute's, thousandths). The fonts were
+/// read only to derive these numbers; nothing of them is copied or shipped.
+///
+/// **What it was checked against**: `poi_alterman_security.pptx` slide 7's 28 pt Arial italic run -- every glyph of it 0.9 px (24.3 thousandths) left
+/// of PowerPoint's export, the same number the table's Arial row says. Upright and bold faces agree to a few thousandths (Arial +2, Times +1,
+/// Calibri +1) and need nothing.
+#[must_use]
+pub fn typeface_italic_correction(typeface: &str, bold: bool) -> Option<ItalicCorrection> {
+    let t = typeface.trim_ascii();
+    // (shift thousandths of an em, shear thousandths): regular italic, then bold italic.
+    let (regular, bold_italic): ((i16, i16), (i16, i16)) = if t.eq_ignore_ascii_case("Arial") {
+        ((24, 0), (29, 0))
+    } else if t.eq_ignore_ascii_case("Times New Roman") {
+        ((5, 0), (11, 0))
+    } else if t.eq_ignore_ascii_case("Calibri") {
+        ((-17, 72), (-18, 72))
+    } else if t.eq_ignore_ascii_case("Cambria") {
+        ((2, 62), (-5, 62))
+    } else if t.eq_ignore_ascii_case("Courier New") {
+        ((66, 0), (62, 0))
+    } else if t.eq_ignore_ascii_case("Consolas") {
+        ((-17, -18), (-17, -18))
+    } else if t.eq_ignore_ascii_case("Verdana") {
+        ((5, 37), (7, 37))
+    } else if t.eq_ignore_ascii_case("Georgia") {
+        ((51, -62), (88, -62))
+    } else if t.eq_ignore_ascii_case("Trebuchet MS") {
+        ((4, 54), (12, 54))
+    } else if t.eq_ignore_ascii_case("Segoe UI") {
+        ((-8, 90), (10, 90))
+    } else if t.eq_ignore_ascii_case("Palatino Linotype") {
+        ((42, -117), (58, -117))
+    } else {
+        return None;
+    };
+    let (shift_milli_em, shear_milli) = if bold { bold_italic } else { regular };
+    Some(ItalicCorrection {
+        shift_milli_em,
+        shear_milli,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Each bundled italic face draws its glyphs off where the authored face's italic does -- Liberation Sans Italic 24 thousandths of an
+    /// em LEFT of Arial Italic's (the 1 px at 28 pt that `poi_alterman_security` slide 7's italic run sat from the export, every glyph of it),
+    /// Cousine 66 left of Courier New's -- and the table carries what carries each one back (`shift_milli_em` right, plus `shear_milli`
+    /// thousandths of a glyph point's height above the baseline where the two faces' slants differ). Measured from the real faces' ink, band by band.
+    #[test]
+    fn typeface_italic_correction_carries_the_measured_offsets_of_each_substitute() {
+        let c = |t: &str, bold: bool| typeface_italic_correction(t, bold);
+        assert_eq!(
+            c("Arial", false),
+            Some(ItalicCorrection {
+                shift_milli_em: 24,
+                shear_milli: 0
+            })
+        );
+        assert_eq!(
+            c("Arial", true),
+            Some(ItalicCorrection {
+                shift_milli_em: 29,
+                shear_milli: 0
+            })
+        );
+        assert_eq!(
+            c("  arial ", false),
+            c("Arial", false),
+            "trimmed and case-blind"
+        );
+        assert_eq!(
+            c("Calibri", false),
+            Some(ItalicCorrection {
+                shift_milli_em: -17,
+                shear_milli: 72
+            })
+        );
+        assert_eq!(
+            c("Courier New", false),
+            Some(ItalicCorrection {
+                shift_milli_em: 66,
+                shear_milli: 0
+            })
+        );
+        assert_eq!(
+            c("Courier New", true),
+            Some(ItalicCorrection {
+                shift_milli_em: 62,
+                shear_milli: 0
+            })
+        );
+        // Not measured (no real italic to measure against): no correction.
+        for name in [
+            "Tahoma",
+            "Arial Narrow",
+            "Lucida Sans Unicode",
+            "Wingdings",
+            "",
+        ] {
+            assert_eq!(c(name, false), None, "{name:?}");
+        }
+    }
 
     /// Not a parse-correctness test (that's `xenon_layout::shape`'s and
     /// `xenon_raster::glyph`'s own job, proven against `font-test-data`)

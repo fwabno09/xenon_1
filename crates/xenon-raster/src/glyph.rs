@@ -13,7 +13,7 @@
 //! conversion belongs to `backend.rs`'s own `glyph_sk_path` helper,
 //! same layering split `RectPath`/`QuadPath` already use.
 
-use crate::backend::{GlyphPath, GlyphPathCommand, GlyphZones};
+use crate::backend::{GlyphPath, GlyphPathCommand, GlyphZones, ItalicCorrection};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -328,16 +328,43 @@ pub fn glyph_path_at_fit(
     x_scale: f32,
     fit: Option<&VerticalFit>,
 ) -> Option<GlyphPath> {
+    glyph_path_at_corrected(
+        font_bytes, glyph_id, ppem, origin_x, origin_y, italic, x_scale, fit, None,
+    )
+}
+
+/// [`glyph_path_at_fit`] with a bundled italic face's [`ItalicCorrection`] applied: every point moves right by `shift_milli_em` of an em and by
+/// `shear_milli` of its (fitted) height above the baseline, on top of whatever faux slant `italic` asks for. `None` is exactly
+/// [`glyph_path_at_fit`], byte for byte.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // `glyph_path_at_fit`'s eight plus the correction
+pub fn glyph_path_at_corrected(
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    italic: bool,
+    x_scale: f32,
+    fit: Option<&VerticalFit>,
+    correction: Option<&ItalicCorrection>,
+) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
     let Some(outline) = outlines.get(GlyphId::from(glyph_id)) else {
         return Some(GlyphPath::default());
     };
+    let (shift_px, shear) = correction.map_or((0.0, 0.0), |c| {
+        (
+            f32::from(c.shift_milli_em) / 1000.0 * ppem,
+            f32::from(c.shear_milli) / 1000.0,
+        )
+    });
     let mut pen = PathPen {
         commands: Vec::new(),
-        origin_x,
+        origin_x: origin_x + shift_px,
         origin_y,
-        skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 },
+        skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 } + shear,
         fit: fit.copied(),
         x_scale: if x_scale > 0.0 { x_scale } else { 1.0 },
     };
@@ -1032,6 +1059,82 @@ mod tests {
         // posture `decoration_metrics_returns_none_for_unparseable_font_
         // bytes` already pins for this module's other metrics reader.
         assert!(vertical_metrics(b"not a font at all", 100.0).is_none());
+    }
+
+    /// The italic correction moves a substitute italic face's outlines onto where the authored face draws them: every point right by `shift`
+    /// thousandths of an em, and by `shear` thousandths of its height above the baseline on top of that. Ahem's `X` is a one-em square from 0.8 em
+    /// above the baseline to 0.2 em below it.
+    #[test]
+    fn an_italic_correction_translates_and_leans_the_outline() {
+        let gid = glyph_id_for_char(font_test_data::AHEM, 'X').expect("Ahem has X");
+        let bounds = |c: Option<&ItalicCorrection>| {
+            let path = glyph_path_at_corrected(
+                font_test_data::AHEM,
+                gid,
+                100.0,
+                0.0,
+                100.0,
+                false,
+                1.0,
+                None,
+                c,
+            )
+            .expect("outlines");
+            let xs: Vec<f32> = path
+                .commands
+                .iter()
+                .flat_map(|cmd| match *cmd {
+                    GlyphPathCommand::MoveTo(x, _) | GlyphPathCommand::LineTo(x, _) => vec![x],
+                    GlyphPathCommand::QuadTo(a, _, x, _) => vec![a, x],
+                    GlyphPathCommand::CurveTo(a, _, b, _, x, _) => vec![a, b, x],
+                    GlyphPathCommand::Close => vec![],
+                })
+                .collect();
+            (
+                xs.iter().copied().fold(f32::INFINITY, f32::min),
+                xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            )
+        };
+        let (min0, max0) = bounds(None);
+        assert!(
+            min0.abs() < 1e-3 && (max0 - 100.0).abs() < 1e-3,
+            "Ahem's X is the em square: {min0} {max0}"
+        );
+        // Shift alone: 0.1 em at 100 px to the em is 10 px.
+        let shift = ItalicCorrection {
+            shift_milli_em: 100,
+            shear_milli: 0,
+        };
+        let (min1, max1) = bounds(Some(&shift));
+        assert!(
+            (min1 - 10.0).abs() < 1e-3 && (max1 - 110.0).abs() < 1e-3,
+            "{min1} {max1}"
+        );
+        // Shear: a point 0.8 em up moves 0.5 * 80 = 40 px, one 0.2 em below the baseline 0.5 * -20 = -10 px.
+        let lean = ItalicCorrection {
+            shift_milli_em: 0,
+            shear_milli: 500,
+        };
+        let (min2, max2) = bounds(Some(&lean));
+        assert!(
+            (min2 + 10.0).abs() < 1e-3 && (max2 - 140.0).abs() < 1e-3,
+            "{min2} {max2}"
+        );
+        // `None` is exactly the uncorrected outline.
+        assert_eq!(
+            glyph_path_at_corrected(
+                font_test_data::AHEM,
+                gid,
+                100.0,
+                0.0,
+                100.0,
+                false,
+                1.0,
+                None,
+                None
+            ),
+            glyph_path_at(font_test_data::AHEM, gid, 100.0, 0.0, 100.0, false, 1.0)
+        );
     }
 
     // -- VerticalFit ----------------------------------------------------------

@@ -360,6 +360,7 @@ fn wrap_single_run_paragraph_for_test(
             GlyphRunPaint {
                 width_scale_pct1000: 100_000,
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 line_index: 0, // overwritten by every caller
                 sz_centipt,
@@ -589,6 +590,7 @@ fn wrap_multi_run_paragraph_for_test(
                 GlyphRunPaint {
                     width_scale_pct1000: 100_000,
                     glyph_zones: None,
+                    italic_correction: None,
                     text_top_emu: 0,
                     line_index: 0, // overwritten by every caller
                     sz_centipt: r.sz_centipt,
@@ -706,6 +708,7 @@ fn table_cell_paint_additions_for_test(
                             GlyphRunPaint {
                                 width_scale_pct1000: 100_000,
                                 glyph_zones: None,
+                                italic_correction: None,
                                 text_top_emu: 0,
                                 line_index,
                                 sz_centipt,
@@ -6106,6 +6109,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,
@@ -6773,6 +6777,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                 GlyphRunPaint {
                     width_scale_pct1000: 100_000,
                     glyph_zones: None,
+                    italic_correction: None,
                     text_top_emu: 0,
                     line_index: 0, // every call site below overwrites this
                     sz_centipt: run.sz_centipt,
@@ -7793,6 +7798,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,

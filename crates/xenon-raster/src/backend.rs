@@ -296,6 +296,22 @@ impl GlyphZones {
     }
 }
 
+/// Where a bundled ITALIC face's glyphs have to move to sit where the authored face's own italic draws them.
+///
+/// The substitutes are metric-compatible, not outline-identical, and their italics are drawn about a different slant origin:
+/// Liberation Sans Italic's ink sits 24 thousandths of an em LEFT of Arial Italic's (28 pt: a whole pixel, on every glyph of an italic run --
+/// `poi_alterman_security` slide 7's italic body run is 0.9 px left of PowerPoint's from the first letter on), Cousine's 66 left of Courier New's,
+/// Carlito's slant is 4 degrees short of Calibri's. Upright and bold faces agree to a few thousandths. Measured from the real faces' ink, band by band
+/// (`xenon_core::fonts::typeface_italic_correction`, which also names the table's source); a run carries one when its authored face is one measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItalicCorrection {
+    /// Move every point right by this many thousandths of an em (negative: left).
+    pub shift_milli_em: i16,
+    /// Additionally move every point right by this many thousandths of its height above the baseline: the difference of the two faces' slants
+    /// (tan of the real italic angle minus tan of the substitute's).
+    pub shear_milli: i16,
+}
+
 /// `units / 2048` em at `ppem` pixels to the em, rounded half up: a decoration stroke's position or thickness in whole rows.
 fn decoration_rows(units: u16, ppem: u32) -> u32 {
     let rows = (u64::from(units) * u64::from(ppem) + 1024) / 2048;
@@ -341,6 +357,9 @@ pub struct GlyphRunPaint {
     /// em of [`GlyphZones::HINTED_BELOW_PPEM`] and more is applied to such a run whether
     /// or not it has zones: it is the renderer's, not the typeface's.)
     pub glyph_zones: Option<&'static GlyphZones>,
+    /// The outline correction of an ITALIC run of an authored face whose bundled italic draws off position ([`ItalicCorrection`]); `None` for an
+    /// upright run, an unmeasured face and every synthetic run, which are drawn exactly as before.
+    pub italic_correction: Option<ItalicCorrection>,
     /// Where the shape's text BLOCK starts, in EMU below the shape's own top edge: the top inset
     /// for top-anchored text (the first line's top is then at `shape top + this`), the inset plus
     /// the free space above the block for centre- and bottom-anchored text.

@@ -4573,6 +4573,7 @@ fn paint_glyph_shadow(
     origin_y: f32,
     italic: bool,
     fit: Option<&crate::glyph::VerticalFit>,
+    italic_correction: Option<&crate::backend::ItalicCorrection>,
     shadow: &ShadowPaint,
     scale_fx: i64,
     warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
@@ -4593,7 +4594,7 @@ fn paint_glyph_shadow(
     let skewed = shadow.algn_bottom
         && (shadow.sy_pct1000 != 100_000 || shadow.kx_60000ths != 0)
         && shadow.sy_pct1000 > 0;
-    let Some(local_path) = crate::glyph::glyph_path_at_fit(
+    let Some(local_path) = crate::glyph::glyph_path_at_corrected(
         font_bytes,
         glyph_id,
         ppem,
@@ -4602,6 +4603,7 @@ fn paint_glyph_shadow(
         italic,
         1.0,
         fit,
+        italic_correction,
     ) else {
         return;
     };
@@ -5335,6 +5337,7 @@ fn paint_glyph_run(
                     glyph_baseline_y - y_offset_px,
                     apply_faux_italic,
                     glyph_fit.as_ref(),
+                    run.italic_correction.as_ref(),
                     shadow,
                     scale_fx,
                     warp,
@@ -5342,7 +5345,7 @@ fn paint_glyph_run(
                     frame_h,
                 );
             }
-            if let Some(local_path) = crate::glyph::glyph_path_at_fit(
+            if let Some(local_path) = crate::glyph::glyph_path_at_corrected(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
@@ -5351,6 +5354,7 @@ fn paint_glyph_run(
                 apply_faux_italic,
                 glyph_x_scale,
                 glyph_fit.as_ref(),
+                run.italic_correction.as_ref(),
             ) {
                 let warped_path = warped(&local_path, warp, frame_w, frame_h);
                 let local_path = warped_path.as_ref().unwrap_or(&local_path);
@@ -7400,6 +7404,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7546,6 +7551,7 @@ mod tests {
         let run_with = |symbol_bullet| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7728,6 +7734,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7855,6 +7862,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -7954,6 +7962,7 @@ mod tests {
         let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8058,6 +8067,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8177,6 +8187,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8262,6 +8273,7 @@ mod tests {
         let one_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8368,6 +8380,7 @@ mod tests {
         let run_at = |line_index: u32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8488,6 +8501,7 @@ mod tests {
         let run_of = |n: usize| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8610,6 +8624,7 @@ mod tests {
         let small_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 2,
             sz_centipt: small_sz_centipt,
@@ -8633,6 +8648,7 @@ mod tests {
         let large_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 2,
             sz_centipt: large_sz_centipt,
@@ -8792,6 +8808,7 @@ mod tests {
                    baseline_from_line_index: Option<u32>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index,
             sz_centipt: SZ_CENTIPT,
@@ -9002,6 +9019,7 @@ mod tests {
         let run_with = |bold: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9112,6 +9130,7 @@ mod tests {
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9227,6 +9246,7 @@ mod tests {
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9349,6 +9369,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9454,6 +9475,7 @@ mod tests {
         let run_with = |italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9610,6 +9632,7 @@ mod tests {
         let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9743,6 +9766,7 @@ mod tests {
         let run_with = |bold: bool, italic: bool| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9847,6 +9871,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9943,6 +9968,7 @@ mod tests {
             let run = GlyphRunPaint {
                 width_scale_pct1000: 100_000,
                 glyph_zones: Some(&ARIAL_STROKES),
+                italic_correction: None,
                 text_top_emu: 0,
                 line_index: 0,
                 sz_centipt,
@@ -10064,6 +10090,7 @@ mod tests {
         let run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: Some(&ARIAL_STROKES),
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10163,6 +10190,7 @@ mod tests {
         let run_with = |strike: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10270,6 +10298,7 @@ mod tests {
         let run_with = |highlight: Option<Rgba8>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10413,6 +10442,7 @@ mod tests {
                 GlyphRunPaint {
                     width_scale_pct1000: 100_000,
                     glyph_zones: None,
+                    italic_correction: None,
                     text_top_emu: 0,
                     line_index: 0,
                     sz_centipt,
@@ -10501,6 +10531,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10636,6 +10667,7 @@ mod tests {
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10759,6 +10791,7 @@ mod tests {
         let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
@@ -10866,6 +10899,7 @@ mod tests {
         let plain_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
+            italic_correction: None,
             text_top_emu: 0,
             line_index: 1,
             sz_centipt,

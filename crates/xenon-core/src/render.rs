@@ -4749,6 +4749,7 @@ fn table_cell_paint_additions(
                             text_id,
                             GlyphRunPaint {
                                 glyph_zones: None,
+                                italic_correction: None,
                                 text_top_emu: 0,
                                 // The same correction the measurement
                                 // above applied, so the painted line is
@@ -4915,6 +4916,7 @@ fn table_cell_paint_additions(
                             text_id,
                             GlyphRunPaint {
                                 glyph_zones: None,
+                                italic_correction: None,
                                 text_top_emu: 0,
                                 width_scale_pct1000: 100_000,
                                 line_index: bullet_line_index,
@@ -7146,6 +7148,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -7225,6 +7228,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -7361,6 +7365,7 @@ impl ChartPaintCtx<'_> {
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -11170,6 +11175,7 @@ fn diagram_shape_glyph_runs(
                     id,
                     GlyphRunPaint {
                         glyph_zones: None,
+                        italic_correction: None,
                         text_top_emu: 0,
                         width_scale_pct1000: 100_000,
                         line_index: line_no,
@@ -11264,6 +11270,7 @@ fn diagram_shape_glyph_runs(
             id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: bullet_line_index,
@@ -13838,6 +13845,7 @@ fn build_glyph_runs(
             pb.shape_id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: next_bullet_line_index,
@@ -15395,6 +15403,7 @@ fn wrap_single_run_paragraph(
         upem,
         width_scale_pct1000,
         glyph_zones,
+        italic_correction,
     ) = resolve_run_font(run, run_styles)?;
 
     // A super/subscripted run is shaped, measured and painted at
@@ -15491,6 +15500,7 @@ fn wrap_single_run_paragraph(
                 run.shape_id,
                 GlyphRunPaint {
                     glyph_zones,
+                    italic_correction,
                     text_top_emu: 0,
                     width_scale_pct1000,
                     line_index: 0, // overwritten by build_glyph_runs
@@ -15540,6 +15550,9 @@ type ResolvedRunFont = (
     // The authored typeface's hinted vertical zones (`crate::glyph_zones`),
     // resolved here for the same reason: the authored name is in hand.
     Option<&'static xenon_raster::backend::GlyphZones>,
+    // An italic run's outline correction (`crate::fonts::typeface_italic_correction`): the bundled italic draws its glyphs off the authored
+    // italic's position. Resolved here for the same reason.
+    Option<xenon_raster::backend::ItalicCorrection>,
 );
 
 /// Resolve one run's own bold/italic/underline/strike/baseline-shift plus
@@ -15574,6 +15587,9 @@ fn resolve_run_font(
     });
     let glyph_zones =
         typeface.and_then(|t| crate::glyph_zones::typeface_glyph_zones(t, bold, italic));
+    let italic_correction = typeface
+        .filter(|_| italic)
+        .and_then(|t| crate::fonts::typeface_italic_correction(t, bold));
     Some((
         bold,
         italic,
@@ -15584,6 +15600,7 @@ fn resolve_run_font(
         upem,
         width_scale_pct1000,
         glyph_zones,
+        italic_correction,
     ))
 }
 
@@ -15692,7 +15709,7 @@ fn wrap_multi_run_paragraph(
         .map(
             |(
                 run,
-                &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _),
+                &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _, _),
             )| {
                 let (shaping_sz_centipt, _) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
@@ -15773,6 +15790,7 @@ fn wrap_multi_run_paragraph(
                     _,
                     width_scale_pct1000,
                     glyph_zones,
+                    italic_correction,
                 ) = &resolved[k];
                 let (shaping_sz_centipt, baseline_shift_pct1000) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
@@ -15789,6 +15807,7 @@ fn wrap_multi_run_paragraph(
                     run.shape_id,
                     GlyphRunPaint {
                         glyph_zones,
+                        italic_correction,
                         text_top_emu: 0,
                         width_scale_pct1000,
                         line_index: 0, // overwritten by build_glyph_runs
@@ -15853,7 +15872,7 @@ fn measure_paragraph_range_emu(
         let end = range.end.min(bounds.end);
         if start < end {
             let run = &runs[k];
-            let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _) =
+            let &(_, _, _, _, baseline_shift_pct1000, font_bytes, upem, width_scale_pct1000, _, _) =
                 &resolved[k];
             let (shaping_sz_centipt, _) =
                 crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
@@ -16085,6 +16104,9 @@ fn text_run_to_glyph_run(
     });
     let glyph_zones =
         typeface.and_then(|t| crate::glyph_zones::typeface_glyph_zones(t, bold, italic));
+    let italic_correction = typeface
+        .filter(|_| italic)
+        .and_then(|t| crate::fonts::typeface_italic_correction(t, bold));
     let glyphs_emu = if selected_is_the_shaping_font
         && shaping_sz_centipt == run.sz_centipt
         && width_scale_pct1000 == 100_000
@@ -16120,6 +16142,7 @@ fn text_run_to_glyph_run(
         run.shape_id,
         GlyphRunPaint {
             glyph_zones,
+            italic_correction,
             text_top_emu: 0,
             width_scale_pct1000,
             line_index: run.paragraph_index,
@@ -16260,6 +16283,33 @@ mod glyph_run_conversion_tests {
             shadow: None,
             highlight: None,
         }
+    }
+
+    /// An italic run of an authored face whose substitute draws its italic off position carries the measured outline correction
+    /// (`fonts::typeface_italic_correction`); an upright run, an unmeasured face and a run with no typeface carry none.
+    #[test]
+    fn an_italic_run_of_a_measured_face_carries_its_outline_correction() {
+        let id = ObjectId::from_key("a#1");
+        let with = |typeface: Option<&str>, italic: bool| {
+            let mut s = style(id, 0, false, italic);
+            s.typeface = typeface.map(str::to_string);
+            let (_, glyph_run) = text_run_to_glyph_run(run(0, 2400), &[s]);
+            glyph_run.italic_correction
+        };
+        assert_eq!(
+            with(Some("Arial"), true),
+            Some(xenon_raster::backend::ItalicCorrection {
+                shift_milli_em: 24,
+                shear_milli: 0
+            })
+        );
+        assert_eq!(
+            with(Some("Arial"), false),
+            None,
+            "an upright run is not corrected"
+        );
+        assert_eq!(with(Some("Tahoma"), true), None, "not measured");
+        assert_eq!(with(None, true), None, "no authored typeface");
     }
 
     /// A run whose kerning is off is painted with its kern pairs at their plain advances: bold Carlito sets "AVAVAV" narrower kerned than not,
@@ -22812,6 +22862,7 @@ mod justify_line_tests {
             shape_id,
             GlyphRunPaint {
                 glyph_zones: None,
+                italic_correction: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
