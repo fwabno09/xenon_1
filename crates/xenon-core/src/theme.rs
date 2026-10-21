@@ -2138,6 +2138,20 @@ fn shape_has_any_real_line(shape_bag: &UnknownBag, sp_pr_bag: &UnknownBag) -> bo
     if direct_ln.is_some_and(|ln| !ln_element_is_bare(ln)) {
         return true;
     }
+    style_line_ref_names_a_line(shape_bag)
+}
+
+/// Whether a shape's `p:style/a:lnRef` names a line at all: its `idx` is non-zero. `idx == 0` is ECMA's "no line" slot
+/// ([`find_ln_style_entry`]), so a style that carries it states no line colour, and the colourless `a:ln` above it (a width, a dash,
+/// a join, line ends) has nothing to draw.
+///
+/// **Measured against PowerPoint**: `tools/ppt-calibration/gen_line_ref_decks.py` draws twelve rectangles under no style,
+/// `lnRef idx="0"`, `"1"` and `"2"`; every `idx="0"` box has no outline in the export whatever its `a:ln` states, and the
+/// green `idx="1"`/`"2"` boxes have theirs at the authored width. In the corpus `poi_customGeo.pptx` slide 15's three
+/// translucent overlay rectangles (`<a:ln><a:headEnd/><a:tailEnd/></a:ln>` under `lnRef idx="0"`) are drawn without an
+/// outline, where this engine painted [`IMPLICIT_LINE_COLOR`] along their top and bottom edges.
+#[must_use]
+fn style_line_ref_names_a_line(shape_bag: &UnknownBag) -> bool {
     shape_style_line_ref(shape_bag).is_some_and(|r| r.idx != 0)
 }
 
@@ -5468,7 +5482,7 @@ fn collect_strokes_with_chain(
                     .sp_pr
                     .as_ref()
                     .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown))
-                    || shape_style_line_ref(&s.unknown).is_some();
+                    || style_line_ref_names_a_line(&s.unknown);
                 let inherited = own
                     .or_else(|| {
                         (has_own_real_line
@@ -5563,7 +5577,7 @@ fn collect_strokes_with_chain(
                     .sp_pr
                     .as_ref()
                     .is_some_and(|sp_pr| shape_ln_has_any_direct_fill(&sp_pr.unknown))
-                    || shape_style_line_ref(&p.unknown).is_some();
+                    || style_line_ref_names_a_line(&p.unknown);
                 let inherited = own
                     .or_else(|| {
                         (has_own_real_line
@@ -15192,6 +15206,79 @@ mod tests {
                 IMPLICIT_LINE_COLOR.b,
                 IMPLICIT_LINE_COLOR.a
             )
+        );
+    }
+
+    /// `Test_Examples/pptx/poi_customGeo.pptx` slide 15's "Rectangle 7", "8" and "9": translucent rectangles laid over a
+    /// screenshot, each authoring `<a:ln><a:headEnd .../><a:tailEnd .../></a:ln>` (geometry only, no colour) under a
+    /// `p:style` whose `a:lnRef idx="0"` is ECMA's "no line" slot. PowerPoint draws no outline on them; this engine
+    /// painted a 1 px pure black one along every top and bottom edge (rows 237, 253, 254, 270, 371, ... of the
+    /// export, each a full-width black row against the export's picture pixels).
+    ///
+    /// Probed against PowerPoint with `tools/ppt-calibration/gen_line_ref_decks.py` (twelve rectangles, `a:ln`
+    /// carrying a width, a dash, a join or only line ends, under no style, `lnRef idx="0"`, `"1"` and `"2"`): every
+    /// `idx="0"` box has no outline in the export, whatever the `a:ln` states about geometry, while a green `idx="1"`
+    /// or `"2"` box has its green outline at the authored width.
+    #[test]
+    fn a_style_line_ref_of_index_zero_names_no_colour_so_a_colourless_ln_paints_nothing() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+        let shape_with = |key: &str, style_idx: u32, ln_xml: &[u8]| {
+            let style = format!(
+                r#"<p:style><a:lnRef idx="{style_idx}"><a:schemeClr val="accent2"/></a:lnRef></p:style>"#
+            );
+            let mut sp_pr = UnknownBag::new();
+            sp_pr.push(Anchor::AtStart, ln_xml.to_vec());
+            ShapeNode::Shape(Shape {
+                id: ObjectId::from_key(key),
+                cnvpr_id: 1,
+                name: String::new(),
+                ph: None,
+                sp_pr: Some(SpPr {
+                    xfrm: None,
+                    unknown_attrs: vec![],
+                    unknown: sp_pr,
+                    at: cr(),
+                }),
+                body: None,
+                unknown_attrs: vec![],
+                unknown: bag_with(style.as_bytes()),
+                at: cr(),
+            })
+        };
+        let ends: &[u8] = br#"<a:ln><a:headEnd type="none" w="med" len="med"/><a:tailEnd type="none" w="med" len="med"/></a:ln>"#;
+        let colourless_lines: [(&str, &[u8]); 4] = [
+            ("line ends only", ends),
+            ("width only", br#"<a:ln w="38100"/>"#),
+            (
+                "width and dash",
+                br#"<a:ln w="38100"><a:prstDash val="dash"/></a:ln>"#,
+            ),
+            ("width and join", br#"<a:ln w="38100"><a:round/></a:ln>"#),
+        ];
+        for (label, ln) in colourless_lines {
+            let tree = tree_of_shapes(vec![shape_with("slide#no-line-slot", 0, ln)]);
+            let strokes =
+                resolve_slide_strokes_with_chain(&tree, None, None, Some(&theme), &map, &scheme);
+            assert!(
+                strokes.is_empty(),
+                "{label}: `lnRef idx=\"0\"` is the \"no line\" slot, so a colourless a:ln has \
+                 nothing to draw -- got {strokes:?}"
+            );
+        }
+
+        // The sibling that must survive: a style slot that DOES name a line, whose colour this engine cannot read
+        // (the fixture's idx 2 is a fixed accent3 solid, not a `phClr` one), still takes the implicit fallback.
+        let tree = tree_of_shapes(vec![shape_with("slide#unreadable-slot", 2, ends)]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&tree, None, None, Some(&theme), &map, &scheme);
+        assert_eq!(
+            strokes,
+            vec![(
+                ObjectId::from_key("slide#unreadable-slot"),
+                IMPLICIT_LINE_COLOR
+            )],
+            "a non-zero style slot names a real line even when its colour cannot be read"
         );
     }
 
