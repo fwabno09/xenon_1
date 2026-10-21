@@ -4,6 +4,73 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Outer shadows: a Gaussian of sigma = blurRad / 3 over the silhouette of
+  fill AND line** (branch `fidelity/vertical-glyph-fit`, on the entry below;
+  not merged). The oracle (`tools/ppt-calibration/gen_shadow_decks.py`: filled
+  rectangles and text with `a:outerShdw` of blur 0-24 px, dist 0-12 px, four
+  directions, alpha 50-100%, and eight fractional radii) shows the shadow
+  beyond an edge is a step blurred by a Gaussian, fitted to 0.002 (half a
+  grey level) with sigma = blurRad / 3 exactly (4, 8, 16, 24 px: 1.34, 2.65,
+  5.28, 7.98; 4.2, 4.8, 5.3, 6.0, 6.5, 7.3, 8.7, 10 px: 1.37, 1.54, 1.71,
+  2.02, 2.05, 2.49, 2.82, 3.24). The engine used blurRad / 2.5 and a coarse
+  eight-ring stack: plateaus three pixels wide where the export is smooth.
+  **The silhouette is the shape's fill plus its line**: a SmartArt box with a
+  4 px white line, blur 4.2 px, dist 2.1 px, has its shadow's edge 2.2 px
+  past the line's OUTER edge (the profile below it, 0.34 0.27 0.16 0.07 0.02,
+  fits sigma 1.4 about an edge 6.2 px past the geometry's) -- ours 2 px short.
+  Half the line's width now dilates a drop shadow's silhouette
+  (`paint_outer_shadow`'s `dilate_px`), and `shadow_sigma_px` is the one place
+  sigma is derived (rings, glyph shadows; the glow keeps rad / 6).
+
+  **Scored over all 3,383 points against the entry below's tip (blur delta):**
+  sigma / 3 alone **+1.04** (132 slides, 68 worse: the missing line was what
+  the old 2.5 absorbed -- it had been fitted to a picture's shadow); the
+  line's half width alone, sigma kept, -9.55 (57 slides); both **-10.30**
+  (133 slides, none worse by 0.5); 24 rings instead of eight over +-3 sigma
+  was no better on the rectangles. Final: 3,250 byte-identical, 133 changed,
+  corpus 1058.49 -> 1048.19. The controlled rectangles' shadow error falls
+  7.51 -> 3.13 (text shadows 17.2 -> 15.3: glyph shapes dominate those).
+
+  **Open:** a glow's silhouette (fill plus line too?) and `a:softEdge`'s
+  radius-to-sigma ratio are unmeasured; the shadow of a translucent fill;
+  perspective shadows (`sx`/`sy`/`kx` in `tdf114848`); the corner of a ring
+  stack is an L-infinity square where the export's is a rounded Gaussian
+  corner; shadows of SmartArt bevelled boxes.
+- **An exact a:lnSpc is the percentage of the 1.2 em box it is** (branch
+  `fidelity/vertical-glyph-fit`, on the entry below; not merged). The engine
+  seated the first baseline of an exact `a:spcPts` line at `S - typoDescent *
+  size` (read from the eight corpus shapes that author one, all COMPRESSED: `S`
+  under 1.2 em) and stepped into the next paragraph by that paragraph's own flat
+  height. The oracle (`gen_line_spacing_decks.py exact`: Arial, Calibri, Times
+  New Roman at 12/18/24/36 pt on exact lines of 10 to 50 pt, four lines a box,
+  84 slides) shows PowerPoint treats the two forms alike. The pitch is `S`; the
+  first baseline is exactly where the same line box puts it as a percentage, `s
+  = S / (1.2 size)` through the percentage rule of the entries below: **0.75 S**
+  (S in px) once the line is past the type's own box -- 50, 38 and 30 pt lines
+  put it 50, 38 and 30 px down on every face and size, where the old rule put it
+  62, 46 and 35 (Arial 18 pt) -- the face's own descent below the baseline just
+  under it (Arial 18 pt on a 20 pt line: row 21, not 20; Arial 36 pt on a 38 pt
+  line: 40; Calibri none), 0.75 S again for a very tight line. The step between
+  lines of two exact heights goes through their boxes, `(H_above - A_above) +
+  A_own`: `poi_pptx2svg` slide 1, a 20 pt line then a 30 pt one on 17 pt type,
+  has the baselines 68 px apart where the flat `S` step put them 72 apart.
+  `text::exact_spacing_as_pct1000` replaces
+  `exact_line_spacing_line_top_offset_emu` and `typo_descent_ratio_pct1000`;
+  `line_box_for_step` and the anchor pass take an exact line as that percentage;
+  an exact measure is still not reduced by `@lnSpcReduction`. Compressed lines
+  agree with the old rule (the eight corpus shapes: 0.36 px rms against 0.32).
+
+  **Measured over all 3,383 points against the entry below's tip: 3,370
+  byte-identical, 13 changed, 13 better, none worse, net -10.18; corpus 1068.669
+  -> 1058.49.** `poi_customGeo` s25 -2.46, `poi_pptx2svg` -2.11, s24 -1.08, s19
+  -0.82. A paragraph with no `a:lnSpc` after an exact line now steps through the
+  exact line's box too (a test that pinned the flat 1.2 em there encoded the old
+  rule; restated).
+
+  **Measured, nothing to change:** `a:normAutofit fontScale` -- over eight
+  scales and eight base sizes in Calibri and Arial the export's cap heights and
+  ink widths equal this engine's, fractional effective sizes included
+  (`gen_fontscale_decks.py`).
 - **PowerPoint's horizontal text grid: where a line starts and every glyph on a
   whole pixel** (branch `fidelity/vertical-glyph-fit`, on the entry below; not
   merged). The engine drew each glyph at its exact fractional position from
