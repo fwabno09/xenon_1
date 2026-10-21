@@ -159,6 +159,14 @@ at 28 pt on every glyph of an italic run), Cousine 66 left of Courier New's, Car
 Cambria. The tool rasterises both faces of each pair at 1000 px to the em and compares the ink's x-centroid per glyph and per 1/50 em band; its rows
 are `xenon_core::fonts::typeface_italic_correction`. Upright and bold agree to a few thousandths.
 
+Text shadows (`gen_text_shadow_decks.py`, `report_text_shadow.py`, `fit_text_shadow_law.py`): a bold black "I" per box, the run's `a:outerShdw`
+stepped through blur, distance, direction and alpha, at one size per slide; box 0 is the unshadowed ink. The report fits the shadow of the stem as that
+ink shifted by dx, blurred by a Gaussian of sigma and darkened by alpha (along a row through the stem and down a column through it), and the sweep
+(`XENON_TSHADOW_SIZES`, `XENON_TSHADOW_SETTINGS`, `XENON_TSHADOW_FACE`, `_BOLD`, `_PLACE=sppr` for an effect on the shape) shows one thing: a run's
+shadow distance and blur are not the authored EMU but `0.9847 * (size / 72 pt)^(2/3)` of them (about half at 28 pt, 1.38x at 120 pt), the same for every
+face tried; a shadow on the SHAPE (a no-fill text box casting the glyphs') is unscaled and is `blurRad / 3` at every size. It is the law
+`xenon_core::render::text_effect_scale_ppm` carries.
+
 Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
 last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
 box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the
