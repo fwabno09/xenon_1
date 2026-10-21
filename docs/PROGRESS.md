@@ -4,6 +4,32 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A style line reference of index 0 names no line, so a colourless
+  `a:ln` under it paints nothing** (branch `fidelity/vertical-glyph-fit`, on
+  the entries below; not merged). `p:style/a:lnRef idx="0"` is ECMA's "no
+  line" slot, but the implicit-colour fallback took ANY style line reference
+  as proof that a line exists, so an `a:ln` stating only geometry (a width, a
+  dash, a join, line ends) under it was drawn in opaque black. Found on
+  `poi_customGeo` slide 15: three translucent overlay rectangles authoring
+  `<a:ln><a:headEnd/><a:tailEnd/></a:ln>` under `idx="0"` carried a black
+  row along every top and bottom edge, over a picture the export leaves
+  untouched (rows 237, 253, 254, 270, 371, ...: full-width means of 0.1
+  against 150-190 in the export).
+  Probed against PowerPoint (`tools/ppt-calibration/gen_line_ref_decks.py`:
+  twelve rectangles under no style, `idx` 0, 1 and 2, with an `a:ln` stating
+  a width, a dash, a join or only line ends): every box without a style or
+  with `idx="0"` has NO outline in the export, whatever its `a:ln` states
+  about geometry; the green `idx="1"`/`"2"` boxes keep theirs at the
+  authored width. `style_line_ref_names_a_line` (`idx != 0`) replaces "any
+  `lnRef`" in both arms of `collect_strokes_with_chain`; a non-zero slot
+  whose colour the engine cannot read still takes the implicit colour.
+
+  **Measured over all 3,383 points: one slide changes, `poi_customGeo_s15`
+  3.499 -> 1.501, net -2.00; corpus 971.28 -> 969.28.** Of the 124 shapes in
+  the corpus's slide, layout and master parts whose `a:ln` names no colour,
+  only these 9 (one deck) sit under `idx="0"`; the other 115 were already
+  right (45 under no style, 70 under `idx` 1-3).
+
 - **A bundled italic face's outlines are carried onto where the authored
   face's own italic draws them** (branch `fidelity/vertical-glyph-fit`, on the
   entries below; not merged). The substitutes are metric-compatible, not
