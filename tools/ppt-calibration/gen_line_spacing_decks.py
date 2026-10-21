@@ -6,8 +6,9 @@ line the flat-stemmed word "HEIL"). The boxes' top insets differ by a fraction o
 (the shape's whole-pixel top plus its inset) crosses a half pixel inside every slide and the rounding of `Y0` is observable
 apart from the rounding of the baseline below it. The text boxes are `wrap="none"`, top-anchored, `bIns=0`.
 
-usage: python -I gen_line_spacing_decks.py OUT_DIR [core|extra|fine]
+usage: python -I gen_line_spacing_decks.py OUT_DIR [core|extra|fine|exact]
 
+`exact`: a:lnSpc/a:spcPts of 10-50 pt (written as negative hundredths in the meta) at 12-36 pt, Arial/Calibri/Times.
 `core` (default): Arial, Calibri, Times New Roman over ten sizes and eleven spacings. `extra`: the typefaces whose
 ascent differs most (Courier New, Cambria, Verdana, Georgia, Tahoma, Segoe UI) over five sizes and seven spacings.
 """
@@ -34,6 +35,10 @@ elif MODE == "extra":
               ("georgia_r", "Georgia", 0, 0), ("tahoma_r", "Tahoma", 0, 0), ("segoeui_r", "Segoe UI", 0, 0)]
     SIZES_PT = [12, 16, 20, 24, 32]
     SPACINGS = [70000, 80000, 90000, None, 110000, 120000, 150000]
+elif MODE == "exact":  # EXACT spacing: `a:lnSpc/a:spcPts`, written as the NEGATIVE of its hundredths of a point (meta spacing -2000 = 20 pt)
+    STYLES = [("arial_r", "Arial", 0, 0), ("calibri_r", "Calibri", 0, 0), ("times_r", "Times New Roman", 0, 0)]
+    SIZES_PT = [12, 18, 24, 36]
+    SPACINGS = [-1000, -1400, -2000, -3000, -3800, -5000, None]
 else:  # fine: the neighbourhood of 100%, and an EXPLICIT 100% (meta spacing 100001) against none (100000)
     STYLES = [("arial_r", "Arial", 0, 0), ("calibri_r", "Calibri", 0, 0), ("courier_r", "Courier New", 0, 0),
               ("tahoma_r", "Tahoma", 0, 0)]
@@ -96,7 +101,12 @@ def build(key, face, bold, italic):
             for j, phase in enumerate(PHASES_PX):
                 tins = 45720 + round(phase * EMU_PER_PX)
                 xml_val = 100000 if sp == "explicit100" else sp
-                ppr = "<a:pPr/>" if xml_val is None else f'<a:pPr><a:lnSpc><a:spcPct val="{xml_val}"/></a:lnSpc></a:pPr>'
+                if xml_val is None:
+                    ppr = "<a:pPr/>"
+                elif xml_val < 0:
+                    ppr = f'<a:pPr><a:lnSpc><a:spcPts val="{-xml_val}"/></a:lnSpc></a:pPr>'
+                else:
+                    ppr = f'<a:pPr><a:lnSpc><a:spcPct val="{xml_val}"/></a:lnSpc></a:pPr>'
                 runs = ""
                 for ln in range(LINES):
                     runs += RUN.format(sz=sz * 100, b=bold, i=italic, face=face)

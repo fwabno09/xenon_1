@@ -113,6 +113,19 @@ engine is within +-1.5 px of the export on strings up to 800 px, kerning agrees,
 `report_rect_edges.py` (the edges of a filled rectangle at a fractional position land on WHOLE pixels in the export, exactly where this
 engine's whole-pixel quads put them: fills are not drawn from the exact quad).
 
+Exact line spacing (`a:lnSpc/a:spcPts`) -- `python gen_line_spacing_decks.py lnx exact` writes spacings as NEGATIVE hundredths of a point
+(meta spacing -2000 = 20 pt) and the same joiner reads them. Result: an exact line is the percentage of the 1.2 em box it is,
+`S / (1.2 size)` (`text::exact_spacing_as_pct1000`), pitch `S`, first baseline where that percentage puts it (`0.75 S` past the type's own
+box on every face and size), the step between two paragraphs through their boxes.
+
+`a:normAutofit fontScale` (`gen_fontscale_decks.py`, `report_fontscale.py`): a NEGATIVE result -- over eight scales and eight base sizes in
+Calibri and Arial the export's cap heights (hinted rows) and ink widths match this engine's, so the effective size, fractional ones
+included, is right.
+
+Outer shadows (`gen_shadow_decks.py`, `report_shadow_edges.py`; `XENON_SHADOW_RADII=... XENON_SHADOW_NAME=shadow2` for fractional radii):
+the shadow is a Gaussian-blurred silhouette with sigma = blurRad / 3 (the edge fits to 0.002 at 4, 8, 16 and 24 px and at six fractional radii);
+a shape with an outline casts the shadow of fill plus line.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
