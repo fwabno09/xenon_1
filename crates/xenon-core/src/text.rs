@@ -2244,7 +2244,8 @@ fn resolve_shape_paragraph_aligns_with_chain(
             // `a:pPr`, then this shape's own `a:lstStyle/a:lvlNpPr`, then
             // the matching layout/master placeholder shape's own
             // `a:lstStyle`, then the master `p:txStyles` entry for this
-            // placeholder type, then `p:defaultTextStyle`. Each attribute
+            // placeholder type, then -- for a NON-placeholder only --
+            // `p:defaultTextStyle`. Each attribute
             // falls through independently (an `a:lvlNpPr` that exists but
             // says nothing about `@marL` must not pin it) -- see
             // [`lst_style_lvl_attr_emu`]. They resolve one-by-one rather
@@ -2277,8 +2278,19 @@ fn resolve_shape_paragraph_aligns_with_chain(
                             master_tx_style_attr_emu(mt, ph.ph_type.as_deref(), level, attr_bytes)
                         })
                     })
+                    // **A placeholder's margin chain ends at the master's text
+                    // style; `p:defaultTextStyle` is a non-placeholder's**, the
+                    // gate `@b`, `@i` and `@kern` already carry. Measured on
+                    // `poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides
+                    // 13-16: a title placeholder of `lvl="1"` paragraphs, centred by
+                    // the master's `p:titleStyle` whose `lvl2pPr` authors no
+                    // `marL`, under a `p:defaultTextStyle` `lvl2pPr marL="457200"`.
+                    // The export centres each of the three title lines on the
+                    // shape's centre (585, 585 and 587.5 px against 587.7); the
+                    // default text style's 48 px margin put them 24 px right.
                     .or_else(|| {
                         presentation_tree
+                            .filter(|_| shape.ph.is_none())
                             .and_then(|pt| default_text_style_attr_emu(pt, level, attr_bytes))
                     })
                     .unwrap_or(0)
@@ -11548,6 +11560,68 @@ mod tests {
             Some(&presentation),
         );
         assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides 13-16: a title placeholder whose paragraphs are `lvl="1"`,
+    /// centred by the master's `p:titleStyle` (whose `lvl2pPr` authors no `marL`), under a presentation whose `p:defaultTextStyle` `lvl2pPr` says
+    /// `marL="457200"`. PowerPoint centres every line of such a title on the shape's centre (the export's three lines sit at 585, 585 and 587.5 px
+    /// against the shape's 587.7); the engine took the default text style's 48 px margin and sat 24 px to the right on all four slides. A
+    /// placeholder's margins end at the master's text style -- the default text style is a non-placeholder's, as it already is for `@b`, `@i` and
+    /// `@kern`.
+    #[test]
+    fn a_placeholders_margins_do_not_fall_through_to_the_presentations_default_text_style() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr><a:lvl2pPr algn="ctr"><a:defRPr/></a:lvl2pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl2pPr marL="457200" indent="-114300" algn="l"><a:defRPr/></a:lvl2pPr></p:defaultTextStyle>"#,
+        );
+        let level_one_paragraph = || {
+            let mut props = para_props_with_align(None);
+            props.level = Some(1);
+            text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])
+        };
+        let title = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(level_one_paragraph()),
+        )]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &title,
+            None,
+            None,
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(aligns[0].align, AlignKind::Center);
+        assert_eq!(
+            (aligns[0].margin_l_emu, aligns[0].indent_emu),
+            (0, 0),
+            "a placeholder's margin chain ends at the master's title style"
+        );
+
+        // A text box is not a placeholder: it takes the default text style's level-2 margin and hanging indent.
+        let plain = shape_tree_of(vec![shape_with_body(
+            "a#2",
+            Some(level_one_paragraph()),
+        )]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &plain,
+            None,
+            None,
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(
+            (aligns[0].margin_l_emu, aligns[0].indent_emu),
+            (457_200, -114_300)
+        );
     }
 
     // -- the placeholder-`a:lstStyle` alignment/size/bullet/anchor tiers
