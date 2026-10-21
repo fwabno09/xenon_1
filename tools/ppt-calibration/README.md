@@ -126,6 +126,20 @@ Outer shadows (`gen_shadow_decks.py`, `report_shadow_edges.py`; `XENON_SHADOW_RA
 the shadow is a Gaussian-blurred silhouette with sigma = blurRad / 3 (the edge fits to 0.002 at 4, 8, 16 and 24 px and at six fractional radii);
 a shape with an outline casts the shadow of fill plus line.
 
+Hyperlinks (`gen_hyperlink_decks.py`, `report_hyperlinks.py`): eight 44 pt bold boxes, each a hyperlink with a different mix of an empty or a real
+relationship id, an authored fill, `u="none"` and the Office 2019 `hlinkClr val="tx"` extension (order matters in the XML: `a:latin` before
+`a:hlinkClick`). Result: every link is the theme's `hlink` colour whatever fill it authors and is underlined even with `u="none"`; only the
+extension lets the run's own colour through (`text::run_is_hyperlink`).
+
+Underline, strikethrough, double and heavy underline (`gen_underline_decks.py`, `report_underline.py`, `fit_underline_model.py`,
+`gdi_underline_metrics.ps1`): one slide per size, a plain "HI" box above boxes with each decoration and a tail of no-break spaces (so the stroke
+is read where there is no glyph ink); `XENON_UL_PPEMS="8-80"` makes one slide per whole pixel em (size = em * 0.75 pt). Result: both strokes
+are WHOLE rows -- the real face's `post`/OS/2 value scaled to the integer em and rounded half up, at least one row -- hung on the floor of the
+baseline, with whole-pixel ends; PowerPoint's rows equal GDI's `otmsUnderscorePosition`/`Size` at all 150 (face, weight, em) points and the plain
+model at all but Arial Bold (ems 15 and 24) and Courier New (11, and one row high over most of the bold). `GlyphZones::decoration` carries the
+numbers. Not modelled: `dbl` and `heavy` (their rows are in the same report). Cambria's decks also show the engine's baseline one row low at hinted
+sizes and its no-break space too wide (right ends up to 9 px long).
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
