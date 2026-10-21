@@ -90,6 +90,29 @@ the true baseline is the shape's exact top plus the text top plus `round(ascent)
 taken UP to a quarter. `GlyphZones::HINTED_BELOW_PPEM`, `vertical_fit`'s natural heights and
 `render::unhinted_baseline` are those findings.
 
+Where does a line of text START horizontally, and where does each glyph go? (the export side needs no engine build; render the same
+decks with `xenon render DECK.pptx --slide N --scale 1.0 -o OURS/xph_<key>/slide<N>.png`):
+
+```
+python gen_xphase_decks.py xph                         # "HEIL", 8 boxes whose left edge steps through a pixel in eighths
+XENON_XPH_TEXT=llllllllll XENON_XPH_SIZES=10,12,14,18,24,32,44 XENON_XPH_STYLES=arial_r,calibri_r python gen_xphase_decks.py xph2
+powershell -File export_slides.ps1 -DeckDir xph -OutDir pp_xph -Filter "xph_*.pptx"     # and xph2 -> pp_xph2
+python report_xphase.py xph pp_xph OURS                # first-stem edge by phase, export vs ours
+python report_xphase.py xph2 pp_xph2 OURS2 --run       # ten stems, one per glyph: left edges and the spacings between them
+```
+
+Result (`render::text_origin_x`, `render::glyph_offset_px`): the first glyph of a hinted line sits on a WHOLE pixel,
+`round_half_up(exact shape left + line start on the master-unit grid)` (12 pt: 36, 267, 499, 730, 37, 268, 499, 730 for the eight
+boxes), an unhinted one on the nearest eighth of the exact position (the export's coverage across is in eighths), and every glyph
+after it a whole pixel on: `round_half_up(cumulative advance in master units / 6)`, never each advance rounded and summed (Arial
+18 pt, 32 units: stems 5 6 5 5 6 5 5 6 5 apart; 24 pt, 43 units: 7 7 8 7 7 7 7 7 8; 32 pt, 57 units: 10 9 10 9 ...). The export has no
+horizontal hinting: a stem sits at its exact left bearing from the whole-pixel origin.
+
+Negative results, kept so they are not re-run: `gen_width_decks.py` + `report_widths.py` (string widths, kerning pairs, spaces: the
+engine is within +-1.5 px of the export on strings up to 800 px, kerning agrees, nothing to change) and `gen_rect_edge_decks.py` +
+`report_rect_edges.py` (the edges of a filled rectangle at a fractional position land on WHOLE pixels in the export, exactly where this
+engine's whole-pixel quads put them: fills are not drawn from the exact quad).
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
