@@ -11,7 +11,8 @@
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 use xenon_layout::math::{
-    emu_to_px_scaled, emu_to_subpx_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE, SUBPX_UNITS_PER_PX,
+    emu_to_px_scaled, emu_to_subpx_scaled, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE,
+    SUBPX_UNITS_PER_PX,
 };
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
@@ -2745,6 +2746,7 @@ fn paint_scene(
         // never different.
         let mut line_baselines: Vec<(u32, f32)> = Vec::new();
         let top_frac_sub = shape_top_frac_sub(quad_px, quad_subpx);
+        let left_frac_sub = shape_left_frac_sub(quad_px, quad_subpx);
         for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
             let same_line = current_line == Some(run.line_index);
             let start_pen_x = if same_line { pen_x } else { None };
@@ -2777,6 +2779,7 @@ fn paint_scene(
                 shared_baseline_y,
                 metafile_faces,
                 top_frac_sub,
+                left_frac_sub,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -4747,6 +4750,12 @@ fn shape_top_frac_sub(quad_px: &[(i64, i64); 4], quad_subpx: &[(i64, i64); 4]) -
     quad_subpx[0].1 - quad_px[0].1 * SUBPX_UNITS_PER_PX
 }
 
+/// A shape's EXACT left relative to the whole-pixel left its quad is drawn at, in 1/256 px -- the horizontal
+/// twin of [`shape_top_frac_sub`].
+fn shape_left_frac_sub(quad_px: &[(i64, i64); 4], quad_subpx: &[(i64, i64); 4]) -> i64 {
+    quad_subpx[0].0 - quad_px[0].0 * SUBPX_UNITS_PER_PX
+}
+
 /// Where PowerPoint's grid-fitted text puts a line's baseline, in the shape's own local frame,
 /// from the baseline this engine computes (`exact`, device px below the whole-pixel top of the
 /// shape's quad), where the text block starts (`text_top_sub`, 1/256 px below the shape's top)
@@ -4846,6 +4855,60 @@ fn unhinted_baseline(exact: f32, text_top_sub: i64, top_frac_sub: i64) -> f32 {
     baseline
 }
 
+/// A master unit in EMU, doubled (1/576 inch = 1587.5 EMU): the divisor that turns a glyph's advance in EMU
+/// back into whole master units through `round_emu(advance * 2, EMU_PER_MASTER_UNIT_X2)`.
+const EMU_PER_MASTER_UNIT_X2: i128 = 3175;
+
+/// Where a line of text STARTS horizontally, in device px right of the shape's whole-pixel quad left, from the
+/// line's own start inside the shape (`line_start_sub`, 1/256 px: the inset, the indent and any alignment shift)
+/// and the shape's exact left (`left_frac_sub`, 1/256 px from the quad's whole-pixel left).
+///
+/// Read from PowerPoint's own export of `gen_xphase_decks.py` (eight "HEIL" boxes whose left edge steps through
+/// a pixel in eighths, Arial and Calibri, 10-44 pt), where the engine took `round(shape left) + round(line
+/// start)` and was a pixel out in about one box in six and half a pixel on average:
+///
+/// * **Hinted (an em under [`GlyphZones::HINTED_BELOW_PPEM`])** the first glyph sits on a WHOLE pixel,
+///   `round_half_up(exact left + line start on the master-unit grid)` -- the line start (an inset of 4.8 px is
+///   28.8 units, 29) is a whole number of units before it meets the shape's exact left, as the baseline's text
+///   top is (`snap_hinted_baseline`). At 12 pt the eight boxes land on 36, 267, 499, 730, 37, 268, 499, 730.
+/// * **Unhinted** it sits at the NEAREST EIGHTH of a pixel of the exact position: the export's coverage across
+///   comes in eighths, and a stem's left edge steps by 1/8 px as the box does.
+///
+/// Whole pixels at the run's own render scale, summed in integers.
+fn text_origin_x(line_start_sub: i64, left_frac_sub: i64, hinted: bool) -> f32 {
+    if hinted {
+        let units = (line_start_sub * MASTER_UNITS_PER_PX + SUBPX_UNITS_PER_PX / 2)
+            .div_euclid(SUBPX_UNITS_PER_PX);
+        let sum = units * SUBPX_UNITS_PER_PX + left_frac_sub * MASTER_UNITS_PER_PX;
+        let per_px = SUBPX_UNITS_PER_PX * MASTER_UNITS_PER_PX;
+        #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
+        let whole = (sum + per_px / 2).div_euclid(per_px) as f32;
+        whole
+    } else {
+        let eighth = SUBPX_UNITS_PER_PX / 8;
+        let sum = left_frac_sub + line_start_sub;
+        let nearest = (sum + eighth / 2).div_euclid(eighth) * eighth;
+        #[allow(clippy::cast_precision_loss)] // a 1/256 px count, far below 2^24
+        let px = nearest as f32 / SUBPX_UNITS_PER_PX as f32;
+        px
+    }
+}
+
+/// How many WHOLE device pixels from its line's origin a glyph's own origin sits, given the master units the
+/// line has advanced before it (`cum_mu`): `round_half_up(cum_mu / 6)` at scale one.
+///
+/// Read from ten-stem runs ("llllllllll") in PowerPoint's export: Arial 18 pt (24 px to the em, an advance of 32
+/// units) has its stems 5, 6, 5, 5, 6, 5, 5, 6, 5 px apart, 24 pt (43 units) 7, 7, 8, 7, 7, 7, 7, 7, 8, 32 pt
+/// (57 units) 10, 9, 10, 9, 10, 9, 10, 9, 10 -- every spacing a whole number, in the hinted regime and the
+/// unhinted one, and each the cumulative advance rounded, never each advance rounded and summed (that would be
+/// 5 or 6 every time). The line's own origin is whole (hinted) or an eighth (unhinted) and the glyphs follow it
+/// in whole pixels.
+fn glyph_offset_px(cum_mu: i64, scale_fx: i64) -> i64 {
+    let num = i128::from(cum_mu) * i128::from(scale_fx) + 3 * i128::from(SCALE_FX_ONE);
+    let den = 6 * i128::from(SCALE_FX_ONE);
+    i64::try_from(num.div_euclid(den)).unwrap_or(i64::MAX)
+}
+
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
 /// describe an unrotated, unflipped rectangle -- the one orientation PowerPoint
 /// hints text in.
@@ -4870,6 +4933,7 @@ fn paint_glyph_run(
     shared_baseline_y: Option<f32>,
     metafile_faces: &dyn crate::wmf::WmfFaces,
     top_frac_sub: i64,
+    left_frac_sub: i64,
 ) -> (f32, f32) {
     // This run own horizontal glyph stretch (`GlyphRunPaint::
     // width_scale_pct1000`): `1.0` for every metric-identical
@@ -5051,7 +5115,18 @@ fn paint_glyph_run(
     // already carries the shift forward via its own `start_pen_x`, so
     // re-applying it here would double-count it (see `GlyphRunPaint::
     // line_start_offset_emu`'s own doc comment).
-    let run_start_x = start_pen_x.unwrap_or(line_start_x);
+    // The line's origin on PowerPoint's horizontal grid (`text_origin_x`): the shape's exact left and the line's
+    // own start, not the whole-pixel quad and a whole-pixel start. A rotated or warped run keeps the old one.
+    let line_origin_x = if upright_real_run {
+        text_origin_x(
+            emu_to_subpx_scaled(run.line_start_offset_emu, scale_fx),
+            left_frac_sub,
+            ppem < GlyphZones::HINTED_BELOW_PPEM,
+        )
+    } else {
+        line_start_x
+    };
+    let run_start_x = start_pen_x.unwrap_or(line_origin_x);
     // `a:rPr/a:highlight` (`GlyphRunPaint::highlight`) sits BEHIND this
     // run's own glyphs, so it has to be painted before the loop that
     // draws them -- which means its own right edge cannot come from
@@ -5167,7 +5242,29 @@ fn paint_glyph_run(
     });
     let mut pen_x = run_start_x;
     let mut pen_advance_emu: i64 = 0;
+    // Every glyph of an upright run from a real face sits a whole number of pixels from the line's origin
+    // (`glyph_offset_px`). `walked_mu` is the master units advanced on this line before the run (a continuing
+    // run starts where the previous one ended: its exact end, so the units come back by rounding) and
+    // `pen_mu` those walked inside it.
+    let snap_glyphs = upright_real_run && ppem >= GlyphZones::FIRST_PPEM as f32;
+    let walked_mu: i64 = if snap_glyphs && start_pen_x.is_some() {
+        #[allow(clippy::cast_possible_truncation)] // a 1/256 px count, far below 2^63
+        let walked_sub = ((run_start_x - line_origin_x) * SUBPX_UNITS_PER_PX as f32).round() as i64;
+        round_emu(
+            i128::from(walked_sub) * i128::from(MASTER_UNITS_PER_PX) * i128::from(SCALE_FX_ONE),
+            i128::from(SUBPX_UNITS_PER_PX) * i128::from(scale_fx),
+        )
+    } else {
+        0
+    };
+    let mut pen_mu: i64 = 0;
     for glyph in &run.glyphs {
+        #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
+        let glyph_pen_x = if snap_glyphs {
+            line_origin_x + glyph_offset_px(walked_mu + pen_mu, scale_fx) as f32
+        } else {
+            pen_x
+        };
         #[allow(clippy::cast_precision_loss)]
         let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
         #[allow(clippy::cast_precision_loss)]
@@ -5183,7 +5280,7 @@ fn paint_glyph_run(
             let local_path = symbol_bullet_path_at(
                 outline,
                 ppem,
-                pen_x + x_offset_px,
+                glyph_pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
             );
             let warped_path = warped(&local_path, warp, frame_w, frame_h);
@@ -5212,7 +5309,7 @@ fn paint_glyph_run(
                     resolved_font_bytes,
                     glyph_id,
                     ppem,
-                    pen_x + x_offset_px,
+                    glyph_pen_x + x_offset_px,
                     glyph_baseline_y - y_offset_px,
                     apply_faux_italic,
                     glyph_fit.as_ref(),
@@ -5227,7 +5324,7 @@ fn paint_glyph_run(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
-                pen_x + x_offset_px,
+                glyph_pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
                 glyph_x_scale,
@@ -5255,6 +5352,7 @@ fn paint_glyph_run(
         // [`advance_subpx_to_px`] for the measurement.
         pen_advance_emu = pen_advance_emu.saturating_add(glyph.x_advance);
         pen_x = run_start_x + advance_subpx_to_px(pen_advance_emu, scale_fx);
+        pen_mu += round_emu(i128::from(glyph.x_advance) * 2, EMU_PER_MASTER_UNIT_X2);
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
         if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
@@ -12742,6 +12840,98 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // -- PowerPoint's horizontal text grid ------------------------------------
+
+    /// The left edges, in EMU, of the eight "HEIL" boxes of `gen_xphase_decks.py`: a column step of
+    /// 2,200,000 EMU plus the box's own eighth of a pixel (`j * 9525 / 8`), a 4.8 px (45,720 EMU)
+    /// left inset, 960 px to 9,144,000 EMU.
+    const XPHASE_LEFTS_EMU: [i64; 8] = [
+        300_000, 2_501_191, 4_702_381, 6_903_572, 304_762, 2_505_953, 4_707_144, 6_908_334,
+    ];
+
+    /// A shape's whole-pixel quad left and its exact left's fraction of that, as the painter takes them.
+    fn xphase_left(emu: i64) -> (i64, i64) {
+        let quad = emu_to_px_scaled(emu, SCALE_FX_ONE);
+        (
+            quad,
+            emu_to_subpx_scaled(emu, SCALE_FX_ONE) - quad * SUBPX_UNITS_PER_PX,
+        )
+    }
+
+    /// The 12 pt Arial boxes of the x-phase deck, read in PowerPoint's own export: the first stem of "HEIL"
+    /// sits at a whole pixel plus the face's own left bearing, and the whole pixel is 36, 267, 499, 730, 37,
+    /// 268, 499, 730 -- NOT `round(shape left) + round(inset)` (36, 268, 499, 730, 37, 268, 499, 730: box 1
+    /// is a pixel out). Both terms enter: the exact left, and the inset on the master-unit grid
+    /// (4.8 px = 28.8 units, 29).
+    #[test]
+    fn a_hinted_line_starts_on_the_whole_pixel_the_exact_left_and_the_rounded_inset_reach() {
+        let inset = emu_to_subpx_scaled(45_720, SCALE_FX_ONE);
+        for (emu, want) in XPHASE_LEFTS_EMU
+            .into_iter()
+            .zip([36, 267, 499, 730, 37, 268, 499, 730])
+        {
+            let (quad, frac) = xphase_left(emu);
+            #[allow(clippy::cast_precision_loss)]
+            let origin = quad as f32 + text_origin_x(inset, frac, true);
+            assert_eq!(origin, want as f32, "left {emu} EMU");
+        }
+    }
+
+    /// The same boxes at 24 pt (an em of 32 px, unhinted): the stem's left edge in the export is the exact
+    /// position plus the face's bearing, quantised to an eighth of a pixel (the export's coverage across is
+    /// in eighths) -- so the line starts on the nearest eighth of the exact position.
+    #[test]
+    fn an_unhinted_line_starts_on_the_nearest_eighth_of_its_exact_position() {
+        let inset = emu_to_subpx_scaled(45_720, SCALE_FX_ONE);
+        for (emu, want) in XPHASE_LEFTS_EMU.into_iter().zip([
+            36.25, 267.375, 498.5, 729.625, 36.75, 267.875, 499.0, 730.125,
+        ]) {
+            let (quad, frac) = xphase_left(emu);
+            #[allow(clippy::cast_precision_loss)]
+            let origin = quad as f32 + text_origin_x(inset, frac, false);
+            assert_eq!(origin, want, "left {emu} EMU");
+        }
+    }
+
+    /// A glyph sits a WHOLE number of pixels from its line's origin: the cumulative advance in master units
+    /// over six, rounded half up. Read from ten-stem runs ("llllllllll") in PowerPoint's export: Arial 18 pt
+    /// (24 px to the em, an advance of 32 units) puts its stems 5, 6, 5, 5, 6, 5, 5, 6, 5 px apart; 24 pt
+    /// (43 units) 7, 7, 8, 7, 7, 7, 7, 7, 8; 32 pt (57 units) 10, 9, 10, 9, 10, 9, 10, 9, 10 -- the hinted
+    /// and the unhinted regime alike.
+    #[test]
+    fn glyph_origins_are_the_rounded_cumulative_advance_in_whole_pixels() {
+        let walk = |units: i64| -> Vec<i64> {
+            (0..10)
+                .map(|k| glyph_offset_px(k * units, SCALE_FX_ONE))
+                .collect()
+        };
+        assert_eq!(walk(32), [0, 5, 11, 16, 21, 27, 32, 37, 43, 48]);
+        assert_eq!(walk(43), [0, 7, 14, 22, 29, 36, 43, 50, 57, 65]);
+        assert_eq!(walk(57), [0, 10, 19, 29, 38, 48, 57, 67, 76, 86]);
+        // Exactly half a pixel rounds up: 3 units of 1/6 px.
+        assert_eq!(glyph_offset_px(3, SCALE_FX_ONE), 1);
+        assert_eq!(glyph_offset_px(2, SCALE_FX_ONE), 0);
+        assert_eq!(glyph_offset_px(0, SCALE_FX_ONE), 0);
+    }
+
+    /// At a render scale of 2 a master unit is a third of a DEVICE pixel, and the glyph still lands on a whole
+    /// device pixel, as the export of a 2x deck would.
+    #[test]
+    fn glyph_origins_snap_to_whole_device_pixels_at_any_render_scale() {
+        let two = 2 * SCALE_FX_ONE;
+        assert_eq!(glyph_offset_px(1, two), 0, "a third of a pixel");
+        assert_eq!(glyph_offset_px(2, two), 1, "two thirds");
+        assert_eq!(glyph_offset_px(3, two), 1, "one pixel");
+        assert_eq!(glyph_offset_px(5, two), 2, "one and two thirds");
+        // And the unscaled rule is the scale-one case.
+        for units in 0..200 {
+            assert_eq!(
+                glyph_offset_px(units, SCALE_FX_ONE),
+                (units + 3).div_euclid(6)
+            );
         }
     }
 

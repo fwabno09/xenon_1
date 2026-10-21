@@ -425,11 +425,13 @@ pub struct GlyphRunPaint {
     /// scope than real PowerPoint's own UI convenience default — see that
     /// function's own doc comment).
     pub baseline_shift_pct1000: i32,
-    /// This **line's** own resolved `a:pPr@algn` horizontal start offset,
-    /// in EMU, relative to the shape's own left edge (`xenon_core::text::
-    /// ResolvedParagraphAlign`/`xenon_core::render::apply_paragraph_
-    /// alignment`) — `0` for left-aligned/unaligned text (byte-identical
-    /// to this type's pre-alignment behavior). **Only meaningful on the
+    /// This **line's** own horizontal start inside its shape, in EMU from the
+    /// shape's own left edge: the left inset, the indent and the resolved
+    /// `a:pPr@algn` shift (`xenon_core::text::ResolvedParagraphAlign`/
+    /// `xenon_core::render::apply_paragraph_alignment`); the first glyph's
+    /// origin is this plus the shape's EXACT left, on PowerPoint's horizontal
+    /// grid (`crate::render`'s `text_origin_x`, then every glyph a whole pixel
+    /// on from there: `glyph_offset_px`). **Only meaningful on the
     /// first [`GlyphRunPaint`] entry of a given [`Self::line_index`]**:
     /// `crate::render::paint_glyph_run` only ever reads it when starting a
     /// *new* line (`start_pen_x.is_none()`) — a later same-line entry
