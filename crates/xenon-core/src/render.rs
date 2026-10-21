@@ -77,15 +77,16 @@ use crate::table_style::{
     StyleMatrixLists,
 };
 use crate::text::{
-    default_line_pitch_emu,
+    default_line_pitch_emu, default_text_kern_centipt,
     resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
-    resolve_slide_text_insets_with_chain, resolve_slide_text_insets_with_chain_and_master_tx_styles,
-    resolve_slide_text_runs_with_chain_and_fonts,
-    shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
-    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
-    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
+    resolve_slide_text_insets_with_chain,
+    resolve_slide_text_insets_with_chain_and_master_tx_styles,
+    resolve_slide_text_runs_with_chain_and_fonts, shape_line_top_offset_emu, spacing_to_emu,
+    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
+    DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     effective_clr_map_chained, read_clr_map, read_color_scheme, read_font_scheme,
@@ -1783,6 +1784,20 @@ pub fn resolve_slide_scene_with_theme(
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
     let style_matrix = theme_raw.map(read_style_matrix).unwrap_or_default();
+    // Every table run's `kern` size: its own `a:rPr@kern`, else the document's default text style's (a table cell is not a placeholder),
+    // so measurement and painting both read it off the run (`table_run_kerning`).
+    let table_default_kern_centipt = default_text_kern_centipt(presentation_raw, 0);
+    for (_, table) in &mut tables {
+        for run in table
+            .rows
+            .iter_mut()
+            .flat_map(|row| row.cells.iter_mut())
+            .flat_map(|cell| cell.paragraphs.iter_mut())
+            .flat_map(|para| para.runs.iter_mut())
+        {
+            run.kern_centipt.get_or_insert(table_default_kern_centipt);
+        }
+    }
     let table_cell_fills = resolve_table_cell_fills(
         &tables,
         &package,
@@ -3943,6 +3958,14 @@ fn table_run_text(run: &crate::table::RawTableRun) -> std::borrow::Cow<'_, str> 
     }
 }
 
+/// Whether a table-cell run is shaped with its kern pairs: its resolved `kern` size ([`crate::table::RawTableRun::kern_centipt`]) is above
+/// zero and the run's size reaches it -- the rule a text box's run follows ([`ResolvedTextRun::kerning`]). A run no kern size reached is the
+/// historical kerned one. One function for the measurement and the painter, so the wrap and the painted line agree.
+fn table_run_kerning(run: &crate::table::RawTableRun) -> bool {
+    run.kern_centipt
+        .is_none_or(|kern| kern > 0 && run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT) >= kern)
+}
+
 /// The bundled face one table cell run is shaped and painted in: the
 /// family its own `a:rPr/a:latin` names, else **the theme's own minor
 /// latin**, else Carlito.
@@ -4200,6 +4223,7 @@ fn layout_table_cell(
                 upem,
                 run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT),
                 table_run_width_scale_pct1000(run, theme_minor_latin, a.bold),
+                table_run_kerning(run),
             ));
         }
 
@@ -4209,12 +4233,19 @@ fn layout_table_cell(
                 let start = range.start.max(b.start);
                 let end = range.end.min(b.end);
                 if start < end {
-                    let (face, upem, sz, width_scale_pct1000) = faces[k];
+                    let (face, upem, sz, width_scale_pct1000, kerning) = faces[k];
                     // `.0` is the advance total; this helper's own
                     // callers do not track (a chart/table measure has no
                     // run to read `@spc` off), so the glyph count it now
                     // returns alongside is deliberately unused here.
-                    let plain = measure_substring_emu(&para_text[start..end], sz, face, upem).0;
+                    let plain = measure_substring_emu_kerned(
+                        &para_text[start..end],
+                        sz,
+                        face,
+                        upem,
+                        kerning,
+                    )
+                    .0;
                     // ...and then the substituted face's own width
                     // correction, the same one the painter applies, so
                     // the two cannot disagree about where this line ends
@@ -4735,7 +4766,9 @@ fn table_cell_paint_additions(
                         // the advances match the outlines.
                         let face =
                             table_run_face(run, theme_minor_latin, appearance.bold, appearance.italic);
-                        let glyphs = reshape_glyphs(text, sz_centipt, face).unwrap_or_default();
+                        let glyphs =
+                            reshape_glyphs_kerned(text, sz_centipt, face, table_run_kerning(run))
+                                .unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
                             TextInsets {
                                 t: cell.margins.t,
@@ -22192,6 +22225,7 @@ mod build_glyph_runs_wrapping_tests {
                     bold: None,
                     italic: None,
                     highlight: None,
+                    kern_centipt: None,
                 }],
                 line_spacing_pct1000,
                 space_before: None,
@@ -22219,6 +22253,51 @@ mod build_glyph_runs_wrapping_tests {
         DEFAULT_TABLE_RUN_APPEARANCE
     }
 
+    /// PowerPoint kerns a table cell's text by the rule it kerns a text box's: from the size the run's `kern` names, the document's default
+    /// text style supplying one when the run names none. "AVATAR WAVE" at 11 pt under the default `kern="1200"` is set 7.5 px WIDER in the
+    /// export than the engine's kerned line (Arial 106.3 px against 98.9), at 12 pt it is kerned to within a pixel, and `kern="0"` is wider
+    /// still at every size (`tools/ppt-calibration/gen_table_width_decks.py`). A cell kerned when it should not be wraps one word late.
+    #[test]
+    fn a_table_run_is_kerned_only_from_the_size_its_kern_names() {
+        let margins = crate::table::RawTableCellMargins {
+            l: 0,
+            r: 0,
+            t: 0,
+            b: 0,
+        };
+        let text = "AVATAR WAVE AVATAR WAVE";
+        let face = carlito_face(false, false);
+        let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
+        let kerned = measure_substring_emu_kerned(text, 1100, face, upem, true).0;
+        let plain = measure_substring_emu_kerned(text, 1100, face, upem, false).0;
+        assert!(kerned < plain, "{kerned} against {plain}");
+        // A width the kerned line fits and the plain one does not.
+        let width = (kerned + plain) / 2;
+        let lines = |kern: Option<i32>| {
+            let mut cell = table_cell(text, Some(1100), margins, None);
+            cell.paragraphs[0].runs[0].kern_centipt = kern;
+            layout_table_cell(&cell, &plain_appearance, width, None)
+                .lines
+                .len()
+        };
+        assert_eq!(
+            lines(Some(1200)),
+            2,
+            "11 pt is below a 12 pt kern size: set plain, wider, wrapped"
+        );
+        assert_eq!(
+            lines(Some(1000)),
+            1,
+            "a kern size of 10 pt kerns an 11 pt run"
+        );
+        assert_eq!(lines(Some(0)), 2, "kern=0 never kerns");
+        assert_eq!(
+            lines(None),
+            1,
+            "a run no document default reached keeps the historical kerned measure"
+        );
+    }
+
     fn table_run_naming(typeface: Option<&str>) -> crate::table::RawTableRun {
         crate::table::RawTableRun {
             caps: None,
@@ -22229,6 +22308,7 @@ mod build_glyph_runs_wrapping_tests {
             bold: None,
             italic: None,
             highlight: None,
+            kern_centipt: None,
         }
     }
 

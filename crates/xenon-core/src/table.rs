@@ -507,6 +507,15 @@ pub struct RawTableRun {
     /// one paragraph carries a green-highlighted span and a
     /// navy-highlighted span among three unhighlighted ones.
     pub highlight: Option<FillRef>,
+    /// The `kern` size of this run in hundredths of a point -- kerning from that size up, `0` = never. As LIFTED it is this run's own
+    /// `a:rPr@kern`, `None` when it authors none; `crate::render` then fills every `None` with the document's default text style's value
+    /// ([`crate::text::default_text_kern_centipt`]) before anything is measured, so a run no default has reached (a unit test's) is the
+    /// historical always-kerned one.
+    ///
+    /// **Table text is kerned by the rule text boxes are** (`tools/ppt-calibration/gen_table_width_decks.py`): "AVATAR WAVE" at 11 pt
+    /// under `kern="1200"` -- or none, in a document whose default is 1200 -- is set 7.5 px wider in PowerPoint's export than the kerned
+    /// line (Arial 106.3 px against 98.9), at 12 pt it is kerned to within a pixel, and `kern="0"` is plain at every size.
+    pub kern_centipt: Option<i32>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -1124,6 +1133,9 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             .and_then(|v| crate::text::caps_kind_from_attr(&v));
         let color = rpr_start.and_then(|start| rpr_direct_solid_fill(r_text, start));
         let highlight = rpr_start.and_then(|start| rpr_direct_highlight(r_text, start));
+        let kern_centipt = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "kern"))
+            .and_then(|v| v.parse().ok());
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
@@ -1136,6 +1148,7 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             bold,
             italic,
             highlight,
+            kern_centipt,
         });
         rest = &rest[r_end..];
     }

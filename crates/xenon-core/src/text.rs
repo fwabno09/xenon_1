@@ -3242,6 +3242,26 @@ fn master_tx_style_def_rpr_attr(
 /// template with no `p:defaultTextStyle` and no `p:txStyles` (`ResolvedTextRun::kerning`'s doc has the numbers).
 const DEFAULT_KERN_CENTIPT: i32 = 1200;
 
+/// The `kern` size a run with none authored gets in text that is NOT a placeholder (a text box, a table cell), in hundredths of a point: the
+/// presentation's default text style's own `kern` at `level`; none (`0`) where that style defines the level and says nothing about `kern`;
+/// PowerPoint's own 12 pt ([`DEFAULT_KERN_CENTIPT`]) where it defines no such style or the deck has no presentation part to read -- the
+/// non-placeholder arm of [`ResolvedTextRun::kerning`]'s chain, shared with a table cell's runs.
+#[must_use]
+pub fn default_text_kern_centipt(presentation_tree: Option<&RawTree>, level: u8) -> i32 {
+    let Some(pt) = presentation_tree else {
+        return DEFAULT_KERN_CENTIPT;
+    };
+    default_text_style_def_rpr_attr(pt, level, b"kern")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            if default_text_style_defines_level(pt, level) {
+                0
+            } else {
+                DEFAULT_KERN_CENTIPT
+            }
+        })
+}
+
 /// Whether `ppt/presentation.xml`'s `p:defaultTextStyle` defines an `a:lvlNpPr` entry at `level` at all (it does, in every deck PowerPoint wrote).
 fn default_text_style_defines_level(presentation_tree: &RawTree, level: u8) -> bool {
     let root = presentation_tree.root_index();
@@ -11560,6 +11580,38 @@ mod tests {
             Some(&presentation),
         );
         assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// The `kern` size of a run with none authored in text that is not a placeholder (a text box, a table cell): the default text style's own,
+    /// none where that style defines the level and names no `kern`, PowerPoint's 12 pt where it defines no such style or there is no
+    /// presentation part.
+    #[test]
+    fn the_default_text_kern_is_the_default_text_styles_else_none_else_twelve_points() {
+        let with = |xml: &str| {
+            let presentation = presentation_tree_with_default_text_style(xml);
+            default_text_kern_centipt(Some(&presentation), 0)
+        };
+        assert_eq!(
+            with(
+                r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr kern="1400"/></a:lvl1pPr></p:defaultTextStyle>"#
+            ),
+            1400
+        );
+        assert_eq!(
+            with(
+                r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:defaultTextStyle>"#
+            ),
+            0,
+            "the style defines the level and says nothing about kern: none"
+        );
+        assert_eq!(
+            with(
+                r#"<p:defaultTextStyle><a:lvl2pPr><a:defRPr kern="1200"/></a:lvl2pPr></p:defaultTextStyle>"#
+            ),
+            1200,
+            "no level-1 entry at all: PowerPoint's own default"
+        );
+        assert_eq!(default_text_kern_centipt(None, 0), 1200);
     }
 
     /// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_.pptx` slides 13-16: a title placeholder whose paragraphs are `lvl="1"`,
