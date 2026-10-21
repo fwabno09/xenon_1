@@ -18,9 +18,15 @@ TEMPLATE = os.environ.get(
 OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
 STYLES = [("arial_r", "Arial", 0, 0), ("arial_bi", "Arial", 1, 1), ("calibri_r", "Calibri", 0, 0), ("times_r", "Times New Roman", 0, 0)]
-SIZES_PT = [12, 20, 40]
-STRINGS = ["AVATAR WAVE", "To Wave Type", "Summary of Lower-Level Identity", "office fifth affix", "Typography Yo.", "LTLTLT P. V. Y.",
-           "the quick brown fox", "1234567890 $%&"]
+SIZES_PT = [int(v) for v in os.environ["XENON_WID_SIZES"].split(",")] if os.environ.get("XENON_WID_SIZES") else [12, 20, 40]
+STRINGS = (os.environ["XENON_WID_STRINGS"].split("|") if os.environ.get("XENON_WID_STRINGS") else
+           ["AVATAR WAVE", "To Wave Type", "Summary of Lower-Level Identity", "office fifth affix", "Typography Yo.", "LTLTLT P. V. Y.",
+            "the quick brown fox", "1234567890 $%&"])  # XENON_WID_STRINGS="a|b|c" and XENON_WID_SIZES="12,24" override (set the same for the report); XENON_WID_FACES="Arial,Verdana" any typefaces; XENON_WID_KERN=none|0|1200|... the run's kern attribute (default 1200)
+KERN = "" if os.environ.get("XENON_WID_KERN") == "none" else ' kern="%s"' % os.environ.get("XENON_WID_KERN", "1200")  # the run's kern attribute; "none" leaves it out
+if os.environ.get("XENON_WID_FACES"):  # e.g. "Arial,Verdana": one regular style per typeface name (the key is the lower-cased name)
+    STYLES = [(f.strip().lower().replace(" ", "_"), f.strip(), 0, 0) for f in os.environ["XENON_WID_FACES"].split(",")]
+if os.environ.get("XENON_WID_STYLES"):  # e.g. "arial_r,times_r"
+    STYLES = [st for st in STYLES if st[0] in os.environ["XENON_WID_STYLES"].split(",")]
 SLIDE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree>
@@ -32,7 +38,7 @@ SLIDE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 SHAPE = """    <p:sp><p:nvSpPr><p:cNvPr id="{id}" name="TextBox {id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
 <p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="8000000" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-<p:txBody><a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"/><a:p><a:r><a:rPr lang="en-US" sz="{sz}" b="{b}" i="{i}" kern="1200"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>
+<p:txBody><a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"/><a:p><a:r><a:rPr lang="en-US" sz="{sz}" b="{b}" i="{i}"{kern}><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>
 """
 
 
@@ -73,7 +79,7 @@ def build(key, face, bold, italic):
         for i, sz in enumerate(slides):
             shapes = ""
             for j, text in enumerate(STRINGS):
-                shapes += SHAPE.format(id=2 + j, x=300000, y=box_y(sz, j), cy=int(sz * 12700 * 1.4), sz=sz * 100, b=bold, i=italic, face=face, text=escape(text))
+                shapes += SHAPE.format(id=2 + j, x=300000, y=box_y(sz, j), cy=int(sz * 12700 * 1.4), sz=sz * 100, b=bold, i=italic, face=face, text=escape(text), kern=KERN)
             out.writestr(f"ppt/slides/slide{i + 1}.xml", SLIDE.format(shapes=shapes))
             out.writestr(f"ppt/slides/_rels/slide{i + 1}.xml.rels", slide_rels)
     path = os.path.join(OUT, f"wid_{key}.pptx")

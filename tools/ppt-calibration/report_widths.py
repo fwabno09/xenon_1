@@ -13,8 +13,9 @@ from PIL import Image
 
 deck_dir, export_dir, ours_dir = sys.argv[1:4]
 meta = list(csv.DictReader(open(os.path.join(deck_dir, "meta.csv"), encoding="utf-8")))
-STRINGS = ["AVATAR WAVE", "To Wave Type", "Summary of Lower-Level Identity", "office fifth affix", "Typography Yo.", "LTLTLT P. V. Y.",
-           "the quick brown fox", "1234567890 $%&"]
+STRINGS = (os.environ["XENON_WID_STRINGS"].split("|") if os.environ.get("XENON_WID_STRINGS") else
+           ["AVATAR WAVE", "To Wave Type", "Summary of Lower-Level Identity", "office fifth affix", "Typography Yo.", "LTLTLT P. V. Y.",
+            "the quick brown fox", "1234567890 $%&"])  # the same XENON_WID_STRINGS the decks were made with
 EMU = 9525
 
 

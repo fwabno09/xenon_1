@@ -140,6 +140,19 @@ model at all but Arial Bold (ems 15 and 24) and Courier New (11, and one row hig
 numbers. Not modelled: `dbl` and `heavy` (their rows are in the same report). Cambria's decks also show the engine's baseline one row low at hinted
 sizes and its no-break space too wide (right ends up to 9 px long).
 
+Kerning (`gen_width_decks.py` with `XENON_WID_KERN=none|0|1200|1400`, `XENON_WID_FACES="Arial,Verdana,..."`, `XENON_WID_SIZES`, `XENON_WID_STRINGS`;
+`report_widths.py` reads the ink widths, the engine's kerned and unkerned widths come from two builds): PowerPoint kerns a run from the size its `kern`
+names up (`kern="1200"`: from 12 pt, `"1400"`: from 14 pt, `"0"`: never) and, with `kern` absent in a document that defines no text style, exactly as
+`kern="1200"` does -- for every face tried. A document that defines the style at the run's level (the master's title/body style of a placeholder,
+the presentation's default text style of a text box) without a `kern` has none (`alterman_security`'s title placeholder is unkerned while a text box
+is kerned: `gen_title_kern_probe.py` on the real package, letters and spaces alike). This is `ResolvedTextRun::kerning`.
+
+Wrap thresholds (`gen_wrap_threshold_decks.py`, `report_wrap_threshold.py`; `XENON_WRAP_STRINGS`, `_SIZE`, `_STYLES`, `_RANGE`, `_COMPAT`, `_INS`, `_ALGN`,
+`_WARP`): boxes whose widths step one master unit (1/6 px) around a string's advance width A, one line or wrapped per box, read as a threshold offset
+from A. PowerPoint keeps the last word in a box one master unit wider than A in most cases (the engine, at A, is within 1-2 units of it either way);
+an italic overhang, `compatLnSpc`, centred text, insets and `prstTxWarp` do not move it. It is what found the kerning rule: the one title that
+wrapped in the export while the same run in a text box did not.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
