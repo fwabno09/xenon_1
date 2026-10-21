@@ -6997,6 +6997,18 @@ pub fn set_paragraph_props_and_reserialize_recording(
     if edit.rtl.is_some() {
         changeset.record_touch(part_name, path("@rtl"))?;
     }
+    // The three spacing CHILDREN. Named with a leading slash, the way
+    // every other child-element touch in this module is, so a reader of
+    // the log can tell an attribute from an element at a glance.
+    if edit.line_spacing.is_some() {
+        changeset.record_touch(part_name, path("/lnSpc"))?;
+    }
+    if edit.space_before.is_some() {
+        changeset.record_touch(part_name, path("/spcBef"))?;
+    }
+    if edit.space_after.is_some() {
+        changeset.record_touch(part_name, path("/spcAft"))?;
+    }
     Ok((final_bytes, changeset))
 }
 
@@ -7104,6 +7116,12 @@ pub fn set_body_props_and_reserialize_recording(
     }
     if edit.inset_b.is_some() {
         changeset.record_touch(part_name, path("@bIns"))?;
+    }
+    if edit.vert.is_some() {
+        changeset.record_touch(part_name, path("@vert"))?;
+    }
+    if edit.autofit.is_some() {
+        changeset.record_touch(part_name, path("/autofit"))?;
     }
     Ok((final_bytes, changeset))
 }

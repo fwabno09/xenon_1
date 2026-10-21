@@ -860,12 +860,33 @@
           <button id="applyIndent">Indent</button>
           <button id="applyRtl">Direction</button>
         </div>
+        <div class="fieldGrid">
+          <label for="pLine">Line spacing</label>
+          <select id="pLine">
+            <option value="100">Single</option>
+            <option value="115">1.15</option>
+            <option value="150">1&frac12;</option>
+            <option value="200">Double</option>
+            <option value="250">2&frac12;</option>
+            <option value="300">Triple</option>
+          </select>
+          <label for="pBefore">Space before</label><input id="pBefore" type="number" min="0" step="3" placeholder="pt">
+          <label for="pAfter">Space after</label><input id="pAfter" type="number" min="0" step="3" placeholder="pt">
+        </div>
+        <div class="btnRow">
+          <button id="applyLine2">Line spacing</button>
+          <button id="applyBefore">Space before</button>
+          <button id="applyAfter">Space after</button>
+        </div>
         <div class="btnRow">
           <button id="bulNone">No bullet</button>
           <button id="bulDot">&bull; Bullet</button>
           <button id="bulNum">1. Numbered</button>
         </div>
-        <details class="why"><summary>About alignment, indents and bullets</summary>
+        <details class="why"><summary>About alignment, spacing, indents and bullets</summary>
+          <p>Line spacing is a multiple of the line&rsquo;s own height; space before and after
+          are whole points between paragraphs. All three are per-paragraph, so a document-wide
+          change means applying them to each one.</p>
           <p>A negative indent is a hanging indent, the usual shape for a bulleted list.
           Level is the outline depth, 0&ndash;8.</p>
           <p>&ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute. &ldquo;No
@@ -888,6 +909,19 @@
             <option value="true">Wrap at the edge</option>
             <option value="false">No wrapping</option>
           </select>
+          <label for="bVert">Direction</label>
+          <select id="bVert">
+            <option value="horizontal">Horizontal</option>
+            <option value="rotate90">Rotated 90&deg;</option>
+            <option value="rotate270">Rotated 270&deg;</option>
+            <option value="stacked">Stacked</option>
+          </select>
+          <label for="bAutofit">If it overflows</label>
+          <select id="bAutofit">
+            <option value="none">Let it overflow</option>
+            <option value="shrink">Shrink the text</option>
+            <option value="resize">Grow the shape</option>
+          </select>
           <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
           <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
           <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
@@ -897,13 +931,17 @@
           <button id="applyAnchor">Anchor</button>
           <button id="applyWrap">Wrap</button>
           <button id="applyInset">Insets</button>
+          <button id="applyVert">Direction</button>
+          <button id="applyAutofit">Overflow</button>
         </div>
         <div class="hint warn" id="previewGap"><b>Not all of these change the preview.</b>
           The engine writes every one of them into the file, and PowerPoint and
           LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
           small/all caps, letter spacing, highlight, outline level, indents, right-to-left
-          direction, or wrap. Those edits are real and they are saved; this page just
-          cannot show them to you yet.</div>
+          direction, wrap, rotated text, or shrink-to-fit. Those edits are real and they are
+          saved; this page just cannot show them to you yet. (Shrink-to-fit in particular is
+          a request, not a measurement: the file records &ldquo;shrink if needed&rdquo; and
+          leaves the scale to whatever lays the text out.)</div>
 
         <h2>Add &amp; remove</h2>
         <div class="fieldGrid">
@@ -1076,6 +1114,7 @@
       <span>Letter spacing</span>
       <span>Super &amp; subscript</span>
       <span>Outline levels &amp; indents</span>
+      <span>Line &amp; paragraph spacing</span>
       <span>Text anchor, wrap &amp; insets</span>
       <span>Alignment</span>
       <span>Bullets</span>
@@ -1100,8 +1139,8 @@
     </div>
 
     <div class="startFoot">
-      Forty editing operations, all of them the engine&rsquo;s own, including gradient and
-      picture fills. Nothing leaves this machine.
+      Forty-five editing operations, all of them the engine&rsquo;s own, including gradient
+      and picture fills. Nothing leaves this machine.
     </div>
   </div>
 </div>
@@ -1116,7 +1155,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · add slides, titles and slide backgrounds (the engine’s forty ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · add slides, titles and slide backgrounds (the engine’s forty-five ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -2982,6 +3021,23 @@ async function runOp(op, fields) {
   await postEdit({ ops: [{ [op]: { target: runTarget(), ...fields } }] }, op);
 }
 
+/// Post one paragraph-spacing op, whose value is percent OR points.
+///
+/// The two are a choice in the document and a choice here: the op
+/// refuses a request naming both, so the caller picks one field.
+async function spacingOp(op, field, raw) {
+  if (!selectedId) return;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || String(raw).trim() === "") {
+    logEdit(`type a ${field} first`, "bad");
+    return;
+  }
+  await postEdit(
+    { ops: [{ [op]: { target: paraTarget(), [field]: n } }] },
+    op
+  );
+}
+
 /// Post one op against the selected PARAGRAPH or the shape itself.
 async function shapeOp(op, target, fields) {
   if (!selectedId) return;
@@ -3412,6 +3468,16 @@ $("applyAnchor").addEventListener("click", () =>
 $("applyWrap").addEventListener("click", () =>
   shapeOp("set_shape_text_wrap", selectedId, { wrap: $("bWrap").value === "true" }));
 $("applyInset").addEventListener("click", applyInset);
+$("applyLine2").addEventListener("click", () =>
+  spacingOp("set_paragraph_line_spacing", "percent", $("pLine").value));
+$("applyBefore").addEventListener("click", () =>
+  spacingOp("set_paragraph_space_before", "points", $("pBefore").value));
+$("applyAfter").addEventListener("click", () =>
+  spacingOp("set_paragraph_space_after", "points", $("pAfter").value));
+$("applyVert").addEventListener("click", () =>
+  shapeOp("set_shape_text_vertical", selectedId, { vert: $("bVert").value }));
+$("applyAutofit").addEventListener("click", () =>
+  shapeOp("set_shape_autofit", selectedId, { autofit: $("bAutofit").value }));
 $("homeBtn").addEventListener("click", goHome);
 $("startOpen").addEventListener("click", openPicker);
 $("startNew").addEventListener("click", newDeck);

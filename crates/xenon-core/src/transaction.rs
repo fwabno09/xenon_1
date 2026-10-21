@@ -98,7 +98,7 @@ use xenon_model::tree::{CapsKind, StrikeKind};
 // The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
 use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradientEdit};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
-use xenon_model::tree::{AnchorKind, WrapKind};
+use xenon_model::tree::{AnchorKind, AutofitKind, PctOrPts, VertKind, WrapKind};
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{array_elements, decode_base64, object_fields, parse_string};
@@ -162,6 +162,13 @@ pub(crate) enum ParaAttrOp {
     Indent,
     /// `set_paragraph_direction{target, rtl}` — right-to-left.
     Direction,
+    /// `set_paragraph_line_spacing{target, percent?|points?}` — how much
+    /// room one line takes.
+    LineSpacing,
+    /// `set_paragraph_space_before{target, percent?|points?}`.
+    SpaceBefore,
+    /// `set_paragraph_space_after{target, percent?|points?}`.
+    SpaceAfter,
 }
 
 impl ParaAttrOp {
@@ -171,6 +178,9 @@ impl ParaAttrOp {
             ParaAttrOp::Level => "set_paragraph_level",
             ParaAttrOp::Indent => "set_paragraph_indent",
             ParaAttrOp::Direction => "set_paragraph_direction",
+            ParaAttrOp::LineSpacing => "set_paragraph_line_spacing",
+            ParaAttrOp::SpaceBefore => "set_paragraph_space_before",
+            ParaAttrOp::SpaceAfter => "set_paragraph_space_after",
         }
     }
 }
@@ -190,6 +200,11 @@ pub(crate) enum BodyAttrOp {
     /// optional individually, at least one required: they are one concept
     /// and a caller usually sets some but not all.
     Inset,
+    /// `set_shape_text_vertical{target, vert}` — which way the text runs.
+    Vertical,
+    /// `set_shape_autofit{target, autofit}` — what happens when the text
+    /// does not fit.
+    Autofit,
 }
 
 impl BodyAttrOp {
@@ -199,6 +214,8 @@ impl BodyAttrOp {
             BodyAttrOp::Anchor => "set_shape_text_anchor",
             BodyAttrOp::Wrap => "set_shape_text_wrap",
             BodyAttrOp::Inset => "set_shape_text_inset",
+            BodyAttrOp::Vertical => "set_shape_text_vertical",
+            BodyAttrOp::Autofit => "set_shape_autofit",
         }
     }
 }
@@ -251,6 +268,13 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     // The fill choices beyond solid/none.
     "set_shape_gradient",
     "set_shape_picture_fill",
+    // Paragraph spacing -- the three `a:pPr` spacing children.
+    "set_paragraph_line_spacing",
+    "set_paragraph_space_before",
+    "set_paragraph_space_after",
+    // The rest of `a:bodyPr`.
+    "set_shape_text_vertical",
+    "set_shape_autofit",
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -305,7 +329,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.10";
+pub(crate) const OP_SET_VERSION: &str = "0.11";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -1330,6 +1354,11 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_run_highlight" => parse_set_run_attr(index, body, RunAttrOp::Highlight),
         "set_shape_gradient" => parse_set_shape_gradient(index, body),
         "set_shape_picture_fill" => parse_set_shape_picture_fill(index, body),
+        "set_paragraph_line_spacing" => parse_set_para_attr(index, body, ParaAttrOp::LineSpacing),
+        "set_paragraph_space_before" => parse_set_para_attr(index, body, ParaAttrOp::SpaceBefore),
+        "set_paragraph_space_after" => parse_set_para_attr(index, body, ParaAttrOp::SpaceAfter),
+        "set_shape_text_vertical" => parse_set_body_attr(index, body, BodyAttrOp::Vertical),
+        "set_shape_autofit" => parse_set_body_attr(index, body, BodyAttrOp::Autofit),
         "delete_slide" => parse_delete_slide(index, body),
         "reorder_slide" => parse_reorder_slide(index, body),
         "duplicate_slide" => parse_duplicate_slide(index, body),
@@ -1828,6 +1857,15 @@ fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp
                 )
             })?);
         }
+        ParaAttrOp::LineSpacing => {
+            edit.line_spacing = Some(parse_spacing_value(index, name, &target, &fields)?);
+        }
+        ParaAttrOp::SpaceBefore => {
+            edit.space_before = Some(parse_spacing_value(index, name, &target, &fields)?);
+        }
+        ParaAttrOp::SpaceAfter => {
+            edit.space_after = Some(parse_spacing_value(index, name, &target, &fields)?);
+        }
     }
 
     Ok(TxnOp::SetParaAttr {
@@ -2110,6 +2148,54 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
             })?;
             edit.wrap = Some(if on { WrapKind::Square } else { WrapKind::None });
         }
+        BodyAttrOp::Vertical => {
+            let word = required_string(index, name, &fields, "vert")?;
+            edit.vert = Some(match word.as_str() {
+                "horizontal" | "horz" => VertKind::Horz,
+                "rotate90" | "vert" => VertKind::Vert,
+                "rotate270" | "vert270" => VertKind::Vert270,
+                "stacked" | "wordArtVert" => VertKind::WordArtVert,
+                "eaVert" => VertKind::EaVert,
+                "mongolianVert" => VertKind::MongolianVert,
+                "wordArtVertRtl" => VertKind::WordArtVertRtl,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "vert {other:?} is not one of \"horizontal\", \"rotate90\", \
+                             \"rotate270\", \"stacked\" (or an ECMA spelling: horz, vert, \
+                             vert270, wordArtVert, eaVert, mongolianVert, wordArtVertRtl)"
+                        ),
+                    ))
+                }
+            });
+        }
+        BodyAttrOp::Autofit => {
+            let word = required_string(index, name, &fields, "autofit")?;
+            edit.autofit = Some(match word.as_str() {
+                "none" => AutofitKind::None,
+                "shrink" => AutofitKind::Normal {
+                    // Written bare -- see `render_autofit_xml` for why
+                    // this engine does not invent a scale.
+                    font_scale_pct1000: 100_000,
+                    ln_spc_reduction_pct1000: 0,
+                },
+                "resize" => AutofitKind::Shape,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "autofit {other:?} is not one of \"none\" (let it overflow), \
+                             \"shrink\" (shrink the text), \"resize\" (grow the shape)"
+                        ),
+                    ))
+                }
+            });
+        }
         BodyAttrOp::Inset => {
             edit.inset_l = integer_field(index, name, &fields, "left_emu")?;
             edit.inset_t = integer_field(index, name, &fields, "top_emu")?;
@@ -2133,6 +2219,66 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
         shape_hex,
         edit,
     })
+}
+
+/// One spacing value: `percent` OR `points`, exactly one.
+///
+/// **ECMA makes this a choice, so the grammar does too.**
+/// `CT_TextSpacing` holds either an `a:spcPct` or an `a:spcPts`, never
+/// both, and a caller that named both would have to be told which one
+/// won. Naming neither is just as ambiguous. Both cases are refused
+/// rather than resolved by a precedence rule nobody would remember.
+///
+/// `percent` is whole percent: `100` is single spacing, `150` is one and
+/// a half. `points` is whole points. Both are the units a person
+/// actually thinks in, converted here to the Pct1000 and centipoints the
+/// document stores -- unlike the run ops, whose own fields are named for
+/// their stored units because they have no familiar equivalent.
+fn parse_spacing_value(
+    index: usize,
+    op: &str,
+    target: &str,
+    fields: &[(String, String)],
+) -> Result<PctOrPts, XnError> {
+    let percent = integer_field(index, op, fields, "percent")?;
+    let points = integer_field(index, op, fields, "points")?;
+
+    match (percent, points) {
+        (Some(_), Some(_)) => Err(rejected(
+            index,
+            op,
+            Some(target),
+            "names both percent and points; spacing is one or the other",
+        )),
+        (None, None) => Err(rejected(
+            index,
+            op,
+            Some(target),
+            "names neither percent nor points; exactly one is required",
+        )),
+        (Some(percent), None) => {
+            if !(0..=1000).contains(&percent) {
+                return Err(XnError::new(
+                    XnCode::Range,
+                    op,
+                    format!("E_RANGE: {op} target {target}: percent {percent} is outside 0..=1000"),
+                ));
+            }
+            // Whole percent -> ECMA's Pct1000.
+            Ok(PctOrPts::Pct(percent as i32 * 1000))
+        }
+        (None, Some(points)) => {
+            if !(0..=4000).contains(&points) {
+                return Err(XnError::new(
+                    XnCode::Range,
+                    op,
+                    format!("E_RANGE: {op} target {target}: points {points} is outside 0..=4000"),
+                ));
+            }
+            // Whole points -> centipoints.
+            Ok(PctOrPts::Pts(points as i32 * 100))
+        }
+    }
 }
 
 /// `set_paragraph_align{target:"<hex>:p<N>", align}`.
@@ -3343,6 +3489,11 @@ mod tests {
                 "duplicate_slide",
                 "set_shape_gradient",
                 "set_shape_picture_fill",
+                "set_paragraph_line_spacing",
+                "set_paragraph_space_before",
+                "set_paragraph_space_after",
+                "set_shape_text_vertical",
+                "set_shape_autofit",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3397,7 +3548,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.10");
+        assert_eq!(OP_SET_VERSION, "0.11");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

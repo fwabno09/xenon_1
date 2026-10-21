@@ -865,6 +865,17 @@ pub enum EditOpKind {
     /// `rtl` set. Contract: an attribute add/change on `a:pPr@rtl`; OR a
     /// fresh `a:pPr`.
     ParagraphDirectionSet,
+    /// [`crate::edit::set_paragraph_props_and_reserialize_recording`] with
+    /// one of the three spacing CHILDREN set. Contract: the fresh
+    /// `a:lnSpc`/`a:spcBef`/`a:spcAft` under the target paragraph's own
+    /// `a:pPr`, everything inside it, the removal of the one it replaced,
+    /// and -- when the paragraph had no `a:pPr` -- a fresh one.
+    ///
+    /// A PREFIX clause like [`EditOpKind::ShapeGradientSet`]'s, and for
+    /// the same reason: the wrapper's one child (`a:spcPct` or
+    /// `a:spcPts`) and its `@val` are rows beneath a node that is itself
+    /// fresh, so nothing under it can be a loss.
+    ParagraphSpacingSet,
     /// [`crate::edit::set_shape_gradient_and_reserialize_recording`].
     /// Contract: the fresh `a:gradFill` under the target shape's own
     /// `p:spPr`, everything inside it, and — when the shape already had a
@@ -3170,14 +3181,35 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || delta.path == blip_fill
                 || delta.path.starts_with(&format!("{blip_fill}/"))
         }
+        EditOpKind::ParagraphSpacingSet => {
+            let spacing_tags = ["a:lnSpc", "a:spcBef", "a:spcAft"];
+            let under_spacing = spacing_tags
+                .iter()
+                .any(|tag| delta.path.starts_with(&format!("{p_pr}/{tag}#0")));
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr
+                    && spacing_tags
+                        .iter()
+                        .any(|tag| inserted_tag(tag) || removed_tag(tag)))
+                || under_spacing
+        }
         EditOpKind::BodyPropsSet => {
-            delta.path == body_pr
+            // The six insets/anchor/wrap attributes and `@vert`, plus the
+            // autofit CHILD -- one of three tags, replacing whichever of
+            // the three was there.
+            let autofit_tags = ["a:noAutofit", "a:spAutoFit", "a:normAutofit"];
+            (delta.path == body_pr
                 && (attr_touch("anchor")
                     || attr_touch("wrap")
+                    || attr_touch("vert")
                     || attr_touch("lIns")
                     || attr_touch("tIns")
                     || attr_touch("rIns")
-                    || attr_touch("bIns"))
+                    || attr_touch("bIns")))
+                || (delta.path == body_pr
+                    && autofit_tags
+                        .iter()
+                        .any(|tag| inserted_tag(tag) || removed_tag(tag)))
         }
         EditOpKind::ParagraphBulletSet => {
             (delta.path == target_path && inserted_tag("a:pPr"))

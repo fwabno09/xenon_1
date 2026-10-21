@@ -448,6 +448,12 @@ use crate::tree::{CapsKind, StrikeKind};
 // The `a:bodyPr` element and the two vocabularies its own attribute table
 // reaches for.
 use crate::tree::{AnchorKind, BodyPr, WrapKind};
+// The spacing children `ParaPropsEdit` can now write, and the one-of-two
+// value they carry.
+use crate::tree::{PctOrPts, SpacingSpec};
+// `a:bodyPr`'s own two further write surfaces: the text direction
+// attribute and the autofit child.
+use crate::tree::{AutofitKind, VertKind};
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
 /// threaded down through every level between [`emit_edited_part`] and
@@ -1055,6 +1061,11 @@ pub struct BodyPropsEdit {
     pub inset_r: Option<i64>,
     /// `@bIns` in EMU.
     pub inset_b: Option<i64>,
+    /// `@vert` — which way the text runs in the box.
+    pub vert: Option<VertKind>,
+    /// The autofit CHILD (`a:noAutofit`/`a:spAutoFit`/`a:normAutofit`) —
+    /// what happens when the text does not fit its box.
+    pub autofit: Option<AutofitKind>,
 }
 
 impl BodyPropsEdit {
@@ -1067,6 +1078,8 @@ impl BodyPropsEdit {
             && self.inset_t.is_none()
             && self.inset_r.is_none()
             && self.inset_b.is_none()
+            && self.vert.is_none()
+            && self.autofit.is_none()
     }
 }
 
@@ -1100,6 +1113,12 @@ pub struct ParaPropsEdit {
     pub indent: Option<i64>,
     /// `@rtl`, right-to-left paragraph direction.
     pub rtl: Option<bool>,
+    /// `a:lnSpc` — the space one line of this paragraph occupies.
+    pub line_spacing: Option<PctOrPts>,
+    /// `a:spcBef` — space above the paragraph.
+    pub space_before: Option<PctOrPts>,
+    /// `a:spcAft` — space below the paragraph.
+    pub space_after: Option<PctOrPts>,
 }
 
 /// `@algn`'s three states — see [`ParaPropsEdit::align`].
@@ -1127,6 +1146,21 @@ impl ParaPropsEdit {
             && self.margin_l.is_none()
             && self.indent.is_none()
             && self.rtl.is_none()
+            && !self.touches_spacing()
+    }
+
+    /// True when this edit writes any of the three `a:pPr` spacing
+    /// CHILDREN, as opposed to its attributes.
+    ///
+    /// The two need separating because they cost different things: an
+    /// attribute edit rebuilds the start tag and reuses the element's
+    /// content byte for byte, while a child edit has to rebuild the
+    /// content in ECMA's own sequence. Asking this keeps the cheap path
+    /// cheap, and keeps an attribute-only edit's output identical to
+    /// what it was before spacing existed.
+    #[must_use]
+    pub fn touches_spacing(&self) -> bool {
+        self.line_spacing.is_some() || self.space_before.is_some() || self.space_after.is_some()
     }
 
     /// True when this edit would need an `a:pPr` that does not exist yet.
@@ -1142,6 +1176,7 @@ impl ParaPropsEdit {
             || self.margin_l.is_some()
             || self.indent.is_some()
             || self.rtl.is_some()
+            || self.touches_spacing()
     }
 }
 
@@ -2918,7 +2953,7 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
             *paragraph_index,
             *run_index,
             RunEdit::Text {
-                text_edit: text_edit.clone(),
+                text_edit: *text_edit,
             },
         ),
         EditKind::ShapeTransform { xfrm_edit } => {
@@ -5904,6 +5939,85 @@ fn build_para_align_start_tag(
     out
 }
 
+/// One `a:pPr` spacing child: `<a:lnSpc><a:spcPct val="…"/></a:lnSpc>`
+/// and its two siblings.
+///
+/// `CT_TextSpacing` is a pure one-child container — a percentage or a
+/// points value, never both — so the wrapper carries no attributes of
+/// its own and the whole element is two tags around one leaf.
+fn render_spacing_xml(tag: &str, value: PctOrPts) -> Vec<u8> {
+    let (leaf, val) = match value {
+        PctOrPts::Pct(v) => ("a:spcPct", v),
+        PctOrPts::Pts(v) => ("a:spcPts", v),
+    };
+    format!(r#"<{tag}><{leaf} val="{val}"/></{tag}>"#).into_bytes()
+}
+
+/// `a:pPr`'s own children, rebuilt with whichever spacing children this
+/// edit replaces or inserts.
+///
+/// **The order is ECMA's, not the order they are written here.**
+/// `CT_TextParagraphProperties` is an `xsd:sequence`: `a:lnSpc`,
+/// `a:spcBef`, `a:spcAft`, the bullet colour/size/font slots, the bullet
+/// choice, `a:tabLst`, `a:defRPr`. Writing a `a:spcAft` before a
+/// `a:lnSpc` produces a file PowerPoint refuses, so the push order below
+/// is fixed and the sort that follows only settles children this edit
+/// did not touch.
+///
+/// Untouched children are reproduced from their own source spans
+/// ([`raw_typed`]) — this never re-serializes a child it was not asked
+/// to change, the same rule [`emit_para_props_with_bullet`] follows one
+/// op over.
+fn emit_para_props_children(
+    tree: &RawTree,
+    props: &ParaProps,
+    edit: &ParaPropsEdit,
+) -> Vec<RawTypedChild> {
+    // A touched slot takes the ordinal of whatever was there, so a
+    // REPLACED child keeps its position; a fresh one has none and the
+    // push order below places it.
+    let slot = |existing: Option<&SpacingSpec>, new: Option<PctOrPts>, tag: &str| {
+        match (new, existing) {
+            (Some(value), existing) => Some(RawTypedChild {
+                ordinal: existing.map(|e| e.at.ordinal),
+                bytes: render_spacing_xml(tag, value),
+            }),
+            (None, Some(existing)) => Some(raw_typed(tree, existing.at)),
+            (None, None) => None,
+        }
+    };
+
+    let mut out: Vec<RawTypedChild> = Vec::with_capacity(8);
+    out.extend(slot(
+        props.line_spacing.as_ref(),
+        edit.line_spacing,
+        "a:lnSpc",
+    ));
+    out.extend(slot(
+        props.space_before.as_ref(),
+        edit.space_before,
+        "a:spcBef",
+    ));
+    out.extend(slot(
+        props.space_after.as_ref(),
+        edit.space_after,
+        "a:spcAft",
+    ));
+    for existing in [
+        props.bullet_clr.as_ref().map(|v| v.at),
+        props.bullet_size.as_ref().map(|v| v.at),
+        props.bullet_font.as_ref().map(|v| v.at),
+        props.bullet.as_ref().map(|v| v.at),
+        props.tab_lst.as_ref().map(|v| v.at),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(raw_typed(tree, existing));
+    }
+    out
+}
+
 /// `a:bodyPr`, attribute rewrite only: the element's START TAG is rebuilt
 /// from [`build_body_pr_start_tag`] and its CONTENT (`a:normAutofit`/
 /// `a:spAutoFit`/`a:noAutofit`, `a:prstTxWarp`, …) is reused 100%
@@ -5914,7 +6028,28 @@ fn build_para_align_start_tag(
 fn emit_body_pr(tree: &RawTree, body_pr: &BodyPr, edit: &BodyPropsEdit) -> Vec<u8> {
     let elem_node = body_pr.at.node;
     let start_tag = build_body_pr_start_tag(tree, elem_node, edit);
-    let content = original_run_props_content(tree, elem_node);
+    // Attribute-only edits reuse the content byte for byte, exactly as
+    // this function always did; only an autofit edit pays for a rebuild.
+    let content = match edit.autofit {
+        None => original_run_props_content(tree, elem_node),
+        Some(kind) => {
+            // `CT_TextBodyProperties`' sequence puts `a:prstTxWarp`
+            // first, then the autofit choice, then `a:scene3d` and the
+            // rest. The autofit slot is replaced in place when one is
+            // already there (keeping its ordinal), and otherwise lands
+            // ahead of whatever `UnknownBag` holds -- which, for a
+            // `a:prstTxWarp`, is the one case this gets wrong and the
+            // one case `fill_choice_is_replaceable`-style recognition
+            // does not apply, so it is stated rather than hidden: a
+            // body with a text warp is rare, and the merge below places
+            // the autofit by its anchor among the unknown children.
+            let item = RawTypedChild {
+                ordinal: body_pr.autofit.as_ref().map(|a| a.at.ordinal),
+                bytes: render_autofit_xml(kind),
+            };
+            merged_content(&[item], &body_pr.unknown)
+        }
+    };
     wrap_run_props(tree, elem_node, &start_tag, &content)
 }
 
@@ -5931,7 +6066,7 @@ fn build_body_pr_start_tag(
         return Vec::new();
     };
 
-    let table: [(&[u8], Option<Vec<u8>>); 6] = [
+    let table: [(&[u8], Option<Vec<u8>>); 7] = [
         (
             b"anchor",
             edit.anchor.map(|v| anchor_kind_str(v).as_bytes().to_vec()),
@@ -5940,13 +6075,17 @@ fn build_body_pr_start_tag(
             b"wrap",
             edit.wrap.map(|v| wrap_kind_str(v).as_bytes().to_vec()),
         ),
+        (
+            b"vert",
+            edit.vert.map(|v| vert_kind_str(v).as_bytes().to_vec()),
+        ),
         (b"lIns", edit.inset_l.map(|v| v.to_string().into_bytes())),
         (b"tIns", edit.inset_t.map(|v| v.to_string().into_bytes())),
         (b"rIns", edit.inset_r.map(|v| v.to_string().into_bytes())),
         (b"bIns", edit.inset_b.map(|v| v.to_string().into_bytes())),
     ];
 
-    let mut seen = [false; 6];
+    let mut seen = [false; 7];
     let mut out = Vec::with_capacity(64);
     out.push(b'<');
     out.extend_from_slice(name);
@@ -5991,6 +6130,35 @@ fn anchor_kind_str(kind: AnchorKind) -> &'static str {
     }
 }
 
+/// `@vert`'s own ECMA spellings (`ST_TextVerticalType`).
+fn vert_kind_str(kind: VertKind) -> &'static str {
+    match kind {
+        VertKind::Horz => "horz",
+        VertKind::Vert => "vert",
+        VertKind::Vert270 => "vert270",
+        VertKind::WordArtVert => "wordArtVert",
+        VertKind::EaVert => "eaVert",
+        VertKind::MongolianVert => "mongolianVert",
+        VertKind::WordArtVertRtl => "wordArtVertRtl",
+    }
+}
+
+/// The autofit CHILD this edit writes, as bytes.
+///
+/// `a:normAutofit` is written bare, with no `@fontScale` or
+/// `@lnSpcReduction`: those two are a CONSUMER's cached result of
+/// laying the text out, not an authoring choice, and inventing values
+/// for them here would pin a scale this engine did not compute. Absent,
+/// they default to 100% and 0 — "shrink as needed", which is what the
+/// op means.
+fn render_autofit_xml(kind: AutofitKind) -> Vec<u8> {
+    match kind {
+        AutofitKind::None => b"<a:noAutofit/>".to_vec(),
+        AutofitKind::Shape => b"<a:spAutoFit/>".to_vec(),
+        AutofitKind::Normal { .. } => b"<a:normAutofit/>".to_vec(),
+    }
+}
+
 /// `@wrap`'s own ECMA spellings (`ST_TextWrappingType`).
 fn wrap_kind_str(kind: WrapKind) -> &'static str {
     match kind {
@@ -6014,7 +6182,15 @@ fn wrap_kind_str(kind: WrapKind) -> &'static str {
 fn emit_para_props_align(tree: &RawTree, props: &ParaProps, edit: &ParaPropsEdit) -> Vec<u8> {
     let elem_node = props.at.node;
     let start_tag = build_para_align_start_tag(tree, elem_node, edit);
-    let content = original_run_props_content(tree, elem_node);
+    // An attribute-only edit reuses the content byte for byte, which is
+    // what this function always did; only a spacing edit pays for a
+    // rebuild. See `ParaPropsEdit::touches_spacing`.
+    let content = if edit.touches_spacing() {
+        let items = emit_para_props_children(tree, props, edit);
+        merged_content(&items, &props.unknown)
+    } else {
+        original_run_props_content(tree, elem_node)
+    };
     wrap_run_props(tree, elem_node, &start_tag, &content)
 }
 
@@ -6048,7 +6224,23 @@ fn synthesize_para_props_xml(edit: &ParaPropsEdit) -> Vec<u8> {
     if let Some(rtl) = edit.rtl {
         push_attr(&mut out, b"rtl", if rtl { b"1" } else { b"0" });
     }
-    out.extend_from_slice(b"/>");
+    // Spacing children, in ECMA's own sequence. A fresh element is
+    // self-closing only when the edit writes no children at all.
+    if !edit.touches_spacing() {
+        out.extend_from_slice(b"/>");
+        return out;
+    }
+    out.push(b'>');
+    for (tag, value) in [
+        ("a:lnSpc", edit.line_spacing),
+        ("a:spcBef", edit.space_before),
+        ("a:spcAft", edit.space_after),
+    ] {
+        if let Some(value) = value {
+            out.extend_from_slice(&render_spacing_xml(tag, value));
+        }
+    }
+    out.extend_from_slice(b"</a:pPr>");
     out
 }
 
