@@ -159,6 +159,18 @@ at 28 pt on every glyph of an italic run), Cousine 66 left of Courier New's, Car
 Cambria. The tool rasterises both faces of each pair at 1000 px to the em and compares the ink's x-centroid per glyph and per 1/50 em band; its rows
 are `xenon_core::fonts::typeface_italic_correction`. Upright and bold agree to a few thousandths.
 
+Margins (`gen_margin_decks.py`, `report_margins.py`): a line of 20 pt Calibri bold in a `wrap="none"` and a `wrap="square"` text box, aligned left / centre / right, under
+`marL` 0 / 48 px, a hanging indent and a first-line indent. The engine matches the export to 0.4 px in every one of the 24 cells -- the margins of an ordinary text box are right
+under both wrap modes -- which is what located the cooper_ title shift elsewhere: in the INHERITANCE of a placeholder's `marL` (the presentation's default text style leaked into it).
+
+Table text widths (`gen_table_width_decks.py`, `report_table_widths.py`): single-column tables, one kerning-sensitive string per row, no fill and no borders, cell margins 0, the run's `kern`
+1200 / absent / 0, at 10-20 pt in Arial and Calibri. Table text is kerned by the rule text boxes are: from the size `kern` names (12 pt by default); at 10 and 11 pt the export sets "AVATAR
+WAVE" 5-7 px wider than a kerned line, from 12 pt it is kerned, `kern="0"` is plain at every size.
+
+Line breaks (`gen_break_decks.py`, `report_breaks.py`): one box per character C holding "xx nnnnnnCnnnnnnnn" in a box one word wide (Calibri 20 pt, widths read from the installed face);
+a break after C puts "xx nnnnnnC" on line 1, none leaves "xx" alone. Of 67 characters PowerPoint breaks after only the hyphen-minus, the en and em dashes and the soft hyphen (and at
+spaces); the engine's UAX #14 also broke after `/ ! ? } |`, an ellipsis and U+2010, which `xenon_layout::linebreak::NO_BREAK_AFTER` now forbids.
+
 Text shadows (`gen_text_shadow_decks.py`, `report_text_shadow.py`, `fit_text_shadow_law.py`): a bold black "I" per box, the run's `a:outerShdw`
 stepped through blur, distance, direction and alpha, at one size per slide; box 0 is the unshadowed ink. The report fits the shadow of the stem as that
 ink shifted by dx, blurred by a Gaussian of sigma and darkened by alpha (along a row through the stem and down a column through it), and the sweep
