@@ -5377,6 +5377,18 @@ fn paint_glyph_run(
         pen_mu += round_emu(i128::from(glyph.x_advance) * 2, EMU_PER_MASTER_UNIT_X2);
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
+        // The stroke is a rectangle whose ENDS PowerPoint puts on whole pixels: where the run's first and last glyph positions land on
+        // its grid (`glyph_offset_px`), rounded half up -- not the run's exact start (an unhinted origin sits on an eighth of a pixel)
+        // and exact pen end. Measured on the half-pixel box phases of `gen_underline_decks.py`: both ends are whole in the export at
+        // every size, hinted or not.
+        let (stroke_x0, stroke_x1) = if snap_glyphs {
+            #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
+            let at =
+                |mu: i64| ((line_origin_x + glyph_offset_px(mu, scale_fx) as f32) + 0.5).floor();
+            (at(walked_mu), at(walked_mu + pen_mu))
+        } else {
+            (run_start_x, pen_x)
+        };
         if let Some(rows) = run
             .glyph_zones
             .filter(|_| fitted_run)
@@ -5389,8 +5401,8 @@ fn paint_glyph_run(
                 backend,
                 &quad,
                 run.underline,
-                run_start_x,
-                pen_x,
+                stroke_x0,
+                stroke_x1,
                 rows.baseline_row,
                 underline_offset,
                 underline_thickness,
@@ -5400,8 +5412,8 @@ fn paint_glyph_run(
                 backend,
                 &quad,
                 run.strike,
-                run_start_x,
-                pen_x,
+                stroke_x0,
+                stroke_x1,
                 rows.baseline_row,
                 strike_offset,
                 strike_thickness,
@@ -5412,8 +5424,8 @@ fn paint_glyph_run(
                 backend,
                 &quad,
                 run.underline,
-                run_start_x,
-                pen_x,
+                stroke_x0,
+                stroke_x1,
                 glyph_baseline_y,
                 metrics.underline_offset,
                 metrics.underline_thickness,
@@ -5423,8 +5435,8 @@ fn paint_glyph_run(
                 backend,
                 &quad,
                 run.strike,
-                run_start_x,
-                pen_x,
+                stroke_x0,
+                stroke_x1,
                 glyph_baseline_y,
                 metrics.strikeout_offset,
                 metrics.strikeout_thickness,
@@ -10010,6 +10022,114 @@ mod tests {
                 rows[rows.len() - 1] + 1 - rows[strike_rows],
                 underline_rows,
                 "{sz_centipt}: the underline is one band: {rows:?}"
+            );
+        }
+    }
+
+    /// The stroke is a rectangle whose ENDS are whole pixels, like PowerPoint's export, not the run's exact fractional start and pen end.
+    /// 44 pt (58.67 px) is unhinted, so the line's origin sits on the nearest eighth of a pixel -- 4.8 px in is 4.75 -- and the two
+    /// 352 master-unit glyphs end 704 mu = 117.33 px later, which the glyph grid rounds to 117. The export's underline starts on column
+    /// 5 and ends on column 122 (no soft column on either side); the engine drew it from 4.75 to 122.08.
+    #[test]
+    fn an_unhinted_runs_stroke_ends_on_whole_pixels_the_way_its_glyph_positions_do() {
+        static ARIAL_STROKES: GlyphZones = GlyphZones {
+            units: [1466, 1062, 1466, 407],
+            decoration: [217, 150, 530, 102],
+            deltas: ["", "", "", ""],
+        };
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let space =
+            crate::glyph::glyph_id_for_char(font_test_data::AHEM, ' ').expect("Ahem has a space");
+        let sz_centipt = 4400i32;
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: u32::from(space),
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run = GlyphRunPaint {
+            width_scale_pct1000: 100_000,
+            glyph_zones: Some(&ARIAL_STROKES),
+            text_top_emu: 0,
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: Some(font_test_data::AHEM),
+            underline: TextDecoration::Single,
+            strike: TextDecoration::Single,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 45_720, // 4.8 px
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs: vec![glyph, glyph],
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: None,
+            text_image: None,
+        };
+        let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE,
+            Rgba8::WHITE,
+            &[],
+            &[(id, run)],
+            font_test_data::AHEM,
+        )
+        .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes[..]));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 200 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        };
+        let rows: Vec<usize> = (0..200)
+            .filter(|&y| (10..110).any(|x| px(x, y) != [255, 255, 255]))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            7,
+            "a three-row strike and a four-row underline: {rows:?}"
+        );
+        for &y in &rows {
+            assert_eq!(
+                px(4, y),
+                [255, 255, 255],
+                "row {y}: nothing before column 5"
+            );
+            assert_eq!(
+                px(5, y),
+                [0, 0, 0],
+                "row {y}: the stroke starts on column 5"
+            );
+            assert_eq!(px(121, y), [0, 0, 0], "row {y}: and runs to column 121");
+            assert_eq!(
+                px(122, y),
+                [255, 255, 255],
+                "row {y}: nothing from column 122"
             );
         }
     }
