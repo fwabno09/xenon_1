@@ -7,8 +7,11 @@ rendering rule can be read off the pixels instead of guessed from the corpus. Wi
 a licensed PowerPoint (`POWERPNT.EXE`).
 
 What it established, and what is still open, is in `docs/PROGRESS.md` ("PowerPoint's text is
-grid-fitted ..."). In short: PowerPoint's text is hinted vertically (heights are whole rows) and its
-line positions are whole pixels: `round(shape top + inset) + round(a + n*p)`.
+grid-fitted ...", "PowerPoint's own baseline rule ...", "a:lnSpc ..."). In short: PowerPoint's text
+is hinted vertically (heights are whole rows) and its line positions are whole pixels:
+`round(shape top + inset) + round(alpha*em + n*pitch*em)`, with the pitch exactly `1.2 s` em for a
+percentage line spacing `s` and the first baseline `alpha(s)` as written out in
+`crates/xenon-core/src/text.rs` (`first_baseline_ascent_at_spacing_pct1000`).
 
 ## Safety
 
@@ -32,6 +35,25 @@ python join_first_line.py    # -> calib_rows.csv
 python join_multi_line.py    # -> calib2_rows.csv
 python join_anchored.py      # -> calib3_rows.csv
 ```
+
+The line-spacing sweep needs NO engine build: its boxes sit at known positions, so `Y0` is exact and
+the joiner reads each line's baseline straight off the export.
+
+```
+python gen_line_spacing_decks.py lnspc core     # a:lnSpc 50-200%: Arial, Calibri, Times New Roman x 10 sizes
+python gen_line_spacing_decks.py lnspc_x extra  # Courier New, Cambria, Verdana, Georgia, Tahoma, Segoe UI
+python gen_line_spacing_decks.py lnspc_f fine   # 92-108%, and an explicit 100% against none
+powershell -File export_slides.ps1 -DeckDir lnspc -OutDir pp_lnspc -Filter "lnspc_*.pptx"
+python join_line_spacing.py lnspc pp_lnspc lnspc_rows.csv
+python fit_line_spacing.py lnspc_rows.csv        # best (pitch, first baseline) per typeface and spacing
+python fit_alpha_intervals.py lnspc_rows.csv     # the feasible first-baseline interval at pitch 1.2 s
+```
+
+`fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
+own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
+fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
+round(alpha*em + n*pitch*em)`, so each one bounds `alpha` to a half-open interval and the answer is
+their intersection -- empty means the model class is wrong, not noisy data.
 
 The decks are built on the corpus's `gslides_002_text_heavy_4sl.pptx` package (override with
 `XENON_CALIB_TEMPLATE`) with the slide set to 4:3 so an export is exactly 960 x 720.
