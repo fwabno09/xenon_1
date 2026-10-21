@@ -96,6 +96,17 @@ pub trait Shaper {
     /// Shape one run, in whichever direction its own text calls for —
     /// see [`shaping_direction_is_rtl`].
     fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun>;
+
+    /// [`Self::shape`] with the font's pair kerning switched ON (`true`, what
+    /// `shape` does) or OFF (`false`). PowerPoint kerns a run only when a
+    /// `kern` size is authored in its chain and the run's size reaches it
+    /// (`xenon_core::text::ResolvedTextRun::kerning` has the measurement); a
+    /// shaper that cannot switch it off shapes the same either way, which is
+    /// this default.
+    fn shape_kerned(&self, font_bytes: &[u8], text: &str, kerning: bool) -> Option<ShapedRun> {
+        let _ = kerning;
+        self.shape(font_bytes, text)
+    }
 }
 
 /// Whether `text` should be shaped right-to-left: UAX #9 rules P2/P3 —
@@ -166,6 +177,17 @@ fn ligatures_off() -> &'static [rustybuzz::Feature] {
     })
 }
 
+/// [`ligatures_off`] and pair kerning off too (`kern`): the features of a run PowerPoint does not kern.
+fn ligatures_and_kerning_off() -> &'static [rustybuzz::Feature] {
+    static OFF: std::sync::OnceLock<Vec<rustybuzz::Feature>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        ["-liga", "-clig", "-kern"]
+            .iter()
+            .filter_map(|f| f.parse::<rustybuzz::Feature>().ok())
+            .collect()
+    })
+}
+
 /// The [`Shaper`] this engine actually has (dep-intake-004): a thin
 /// wrapper over `rustybuzz::{Face, UnicodeBuffer, shape}`. Zero fields —
 /// rustybuzz's own shaping call is already a pure function of
@@ -177,6 +199,10 @@ pub struct RustybuzzShaper;
 
 impl Shaper for RustybuzzShaper {
     fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun> {
+        self.shape_kerned(font_bytes, text, true)
+    }
+
+    fn shape_kerned(&self, font_bytes: &[u8], text: &str, kerning: bool) -> Option<ShapedRun> {
         let face = rustybuzz::Face::from_slice(font_bytes, 0)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
@@ -185,7 +211,12 @@ impl Shaper for RustybuzzShaper {
         } else {
             rustybuzz::Direction::LeftToRight
         });
-        let output = rustybuzz::shape(&face, ligatures_off(), buffer);
+        let features = if kerning {
+            ligatures_off()
+        } else {
+            ligatures_and_kerning_off()
+        };
+        let output = rustybuzz::shape(&face, features, buffer);
         let glyphs = output
             .glyph_infos()
             .iter()
@@ -457,6 +488,42 @@ mod tests {
             tabbed_total > plain_total,
             "the Tab must move the pen: {tabbed_total} vs {plain_total}"
         );
+    }
+
+    /// `shape_kerned(.., true)` is `shape`, and a shaper that cannot switch kerning off (the trait's default) shapes the same either way: the
+    /// property that keeps every caller that never heard of kerning byte-identical.
+    #[test]
+    fn shape_kerned_with_kerning_on_is_plain_shape_and_the_default_ignores_the_flag() {
+        for text in ["AV", "Hello", "To Wave", ""] {
+            let plain = RustybuzzShaper
+                .shape(font_test_data::AHEM, text)
+                .expect("Ahem shapes");
+            let on = RustybuzzShaper
+                .shape_kerned(font_test_data::AHEM, text, true)
+                .expect("Ahem shapes");
+            assert_eq!(on, plain, "{text:?}");
+            // Ahem has no kern pairs: off is the same too.
+            let off = RustybuzzShaper
+                .shape_kerned(font_test_data::AHEM, text, false)
+                .expect("Ahem shapes");
+            assert_eq!(off, plain, "{text:?} has nothing to kern in Ahem");
+        }
+        struct Fixed;
+        impl Shaper for Fixed {
+            fn shape(&self, _font_bytes: &[u8], _text: &str) -> Option<ShapedRun> {
+                Some(ShapedRun {
+                    glyphs: vec![ShapedGlyph {
+                        glyph_id: 7,
+                        x_advance: 11,
+                        y_advance: 0,
+                        x_offset: 0,
+                        y_offset: 0,
+                    }],
+                })
+            }
+        }
+        assert_eq!(Fixed.shape_kerned(&[], "x", false), Fixed.shape(&[], "x"));
+        assert_eq!(Fixed.shape_kerned(&[], "x", true), Fixed.shape(&[], "x"));
     }
 
     /// A Tab reaching no stop contributes no glyph and no advance, so a
@@ -865,10 +932,23 @@ pub fn shape_emu_with_tabs(
     upem: u16,
     mar_l_emu: i64,
 ) -> Option<Vec<ShapedGlyphEmu>> {
+    shape_emu_with_tabs_kerned(font_bytes, text, sz_centipt, upem, mar_l_emu, true)
+}
+
+/// [`shape_emu_with_tabs`] with the run's own kerning decision ([`Shaper::shape_kerned`]).
+#[must_use]
+pub fn shape_emu_with_tabs_kerned(
+    font_bytes: &[u8],
+    text: &str,
+    sz_centipt: i32,
+    upem: u16,
+    mar_l_emu: i64,
+    kerning: bool,
+) -> Option<Vec<ShapedGlyphEmu>> {
     let shape_segment = |s: &str| -> Option<Vec<ShapedGlyphEmu>> {
         Some(
             RustybuzzShaper
-                .shape(font_bytes, &shapeable_text(s))?
+                .shape_kerned(font_bytes, &shapeable_text(s), kerning)?
                 .glyphs
                 .iter()
                 .map(|g| g.to_emu(i64::from(sz_centipt), upem))

@@ -345,6 +345,26 @@ pub struct ResolvedTextRun {
     /// exactly the tiers `@sz` is, and `poi_KEY02`'s own value sits at the
     /// master tier where a direct-properties-only reading would miss it.
     pub tracking_centipt: i32,
+    /// Whether PowerPoint kerns this run: **a run is kerned from the size its `kern` names up (`a:rPr@kern`, hundredths of a point), and
+    /// `kern="0"` is no kerning**. What it does when NO `kern` is authored anywhere in the run's chain depends on the document: with no
+    /// style defined at the run's level PowerPoint's own default applies, kerning from 12 pt ([`DEFAULT_KERN_CENTIPT`]); where the document
+    /// defines the style (the master's title/body style of a placeholder's level, the presentation's default text style of a text box's
+    /// level) and it authors no `kern`, there is none.
+    ///
+    /// Read from PowerPoint's export of `tools/ppt-calibration/gen_width_decks.py` (`XENON_WID_KERN`) in a template with no style
+    /// anywhere: "AVAVAVAV TATATATA" in Arial at 10 to 14 pt is the UNKERNED width (143 to 181 px, 16 to 20 px wider than kerned) with
+    /// `kern="0"`, with `kern="1200"` unkerned at 10 and 11 pt and kerned from 12 pt up, with `kern="1400"` kerned from 14 pt only -- and
+    /// with `kern` ABSENT identical to `kern="1200"`, in every face tried (Arial, Times New Roman, Calibri, Verdana, Tahoma, Georgia, ...).
+    /// In `poi_alterman_security` (a master `titleStyle`/`bodyStyle` that author no `kern`, a `defaultTextStyle` and an `otherStyle` that
+    /// author `kern="1200"`) a title placeholder with `kern` absent is unkerned (letters and spaces alike) while a text box with it absent
+    /// is kerned, so its slide 6's 28 pt title wraps "of" (A-space pair, 8.3 master units) where this engine kept it on the first line.
+    /// Over the corpus: the decks with `kern` in the default/other style only (127 slides) gain 45, the 2,875 slides of decks with no style
+    /// at all lose 87 if kerning is switched off for them, and a deck authoring `kern` in its title/body styles is kerned as before.
+    ///
+    /// **Resolved on the closest-wins chain of the other run properties** -- the run's own `a:rPr`, its paragraph's `a:pPr/a:defRPr`, the
+    /// shape's own `a:lstStyle`, the layout/master placeholder candidates', the master's `p:txStyles` -- **with one difference from `@spc`:
+    /// `p:defaultTextStyle` is reached only by a shape that is NOT a placeholder**, as for `@i` (`placeholder_chain_bool`).
+    pub kerning: bool,
     /// This run's own resolved `a:effectLst/a:outerShdw` text shadow, or
     /// `None` when nothing in the chain resolves one -- unlike
     /// [`Self::color`], there is no fabricated default here: "no shadow"
@@ -3206,6 +3226,18 @@ fn master_tx_style_def_rpr_attr(
     tree_lvl_def_rpr_attr(master_tree, lvl_node, attr)
 }
 
+/// The `kern` PowerPoint applies when the document authors none and defines no style at the run's level: kerning from 12 pt up. Measured on a
+/// template with no `p:defaultTextStyle` and no `p:txStyles` (`ResolvedTextRun::kerning`'s doc has the numbers).
+const DEFAULT_KERN_CENTIPT: i32 = 1200;
+
+/// Whether `ppt/presentation.xml`'s `p:defaultTextStyle` defines an `a:lvlNpPr` entry at `level` at all (it does, in every deck PowerPoint wrote).
+fn default_text_style_defines_level(presentation_tree: &RawTree, level: u8) -> bool {
+    let root = presentation_tree.root_index();
+    find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")
+        .and_then(|dts| find_first_by_local_name(presentation_tree, dts, &lvl_ppr_tag(level)))
+        .is_some()
+}
+
 /// `ppt/presentation.xml`'s own `p:defaultTextStyle/a:lvlNpPr/a:defRPr@`
 /// *attr* at `level` — the terminal tier, not gated on `shape.ph`, same
 /// posture as [`default_text_style_sz_centipt`].
@@ -4883,7 +4915,8 @@ fn word_art_run_advance_emu(
     let Some((upem, _glyph_count)) = font_summary(face) else {
         return shaped_total();
     };
-    let Some(shaped) = RustybuzzShaper.shape(face, &shapeable_text(&run.text)) else {
+    let Some(shaped) = RustybuzzShaper.shape_kerned(face, &shapeable_text(&run.text), run.kerning)
+    else {
         return shaped_total();
     };
     let total: i64 = shaped
@@ -5489,6 +5522,66 @@ fn resolve_shape_text_runs(
                         caps_kind_from_attr(&default_text_style_def_rpr_attr(pt, level, b"cap")?)
                     })
                 });
+            // The `@kern` tier of the same walk -- see [`ResolvedTextRun::kerning`] for the measurement. The shape's own `a:lstStyle`,
+            // then the layout/master candidates', then the master's `p:txStyles`; `p:defaultTextStyle` only for a shape that is not a
+            // placeholder (a placeholder's chain ends at its master: `poi_alterman_security`'s title is unkerned although its
+            // `defaultTextStyle` authors `kern="1200"`).
+            let authored_kern_centipt: Option<i32> = shape
+                .body
+                .as_ref()
+                .and_then(|b| lst_style_lvl_def_rpr_attr(&b.unknown, level, "kern"))
+                .and_then(|v| v.parse().ok())
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_def_rpr_attr(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    "kern",
+                                )?
+                                .parse()
+                                .ok()
+                            },
+                        )
+                        .map(|(kern, _level)| kern)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_def_rpr_attr(mt, ph.ph_type.as_deref(), level, b"kern")
+                            .and_then(|v| v.parse().ok())
+                    })
+                })
+                .or_else(|| {
+                    if shape.ph.is_some() {
+                        return None;
+                    }
+                    presentation_tree.and_then(|pt| {
+                        default_text_style_def_rpr_attr(pt, level, b"kern")
+                            .and_then(|v| v.parse().ok())
+                    })
+                });
+            // Nothing authored anywhere in the chain: where the document DEFINES the style at this level (the master's title/body style of a
+            // placeholder, the presentation's default text style of a text box) and it says nothing about `kern`, there is none; where it
+            // defines no such style, PowerPoint's own default (12 pt) applies. See [`ResolvedTextRun::kerning`].
+            let placeholder_kern_centipt: i32 = authored_kern_centipt.unwrap_or_else(|| {
+                let style_defined = match shape.ph.as_ref() {
+                    Some(ph) => master_tree
+                        .and_then(|mt| master_tx_style_lvl_node(mt, ph.ph_type.as_deref(), level))
+                        .is_some(),
+                    None => presentation_tree
+                        .is_some_and(|pt| default_text_style_defines_level(pt, level)),
+                };
+                if style_defined {
+                    0
+                } else {
+                    DEFAULT_KERN_CENTIPT
+                }
+            });
             resolve_paragraph_text_runs(
                 shape,
                 slide_tree,
@@ -5504,6 +5597,7 @@ fn resolve_shape_text_runs(
                 placeholder_color,
                 placeholder_shadow,
                 placeholder_caps,
+                placeholder_kern_centipt,
             )
         })
             .collect()
@@ -6242,6 +6336,7 @@ fn resolve_paragraph_text_runs(
     placeholder_color: Option<ResolvedColor>,
     placeholder_shadow: Option<ResolvedOuterShadow>,
     placeholder_caps: Option<CapsKind>,
+    placeholder_kern_centipt: i32,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -6438,7 +6533,30 @@ fn resolve_paragraph_text_runs(
             // its own doc comment) -- `display_text` itself, stored on
             // `ResolvedTextRun::text` below, stays the real, unfiltered
             // decoded text; only what reaches the shaper is narrowed.
-            let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &shapeable_text(&display_text))?;
+            // Kerning: the `kern` size in the run's chain (or the document's default) and whether this run's size reaches it (see
+            // [`ResolvedTextRun::kerning`]).
+            let kern_centipt: i32 = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| {
+                    p.unknown_attrs
+                        .iter()
+                        .find(|a| a.name.as_slice() == b"kern")
+                })
+                .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                .and_then(|v| v.parse().ok())
+                .or_else(|| {
+                    para_def_rpr_text(para)
+                        .and_then(|text| extract_own_attr(text, 0, "kern"))
+                        .and_then(|v| v.parse().ok())
+                })
+                .unwrap_or(placeholder_kern_centipt);
+            let kerning = kern_centipt > 0 && sz_centipt >= kern_centipt;
+            let shaped = RustybuzzShaper.shape_kerned(
+                CARLITO_REGULAR,
+                &shapeable_text(&display_text),
+                kerning,
+            )?;
             let glyphs_emu = shaped
                 .glyphs
                 .iter()
@@ -6454,6 +6572,7 @@ fn resolve_paragraph_text_runs(
                 color,
                 glyphs_emu,
                 tracking_centipt,
+                kerning,
                 shadow,
                 highlight,
             })
@@ -6848,6 +6967,238 @@ mod tests {
             runs[0].tracking_centipt, 50,
             "a non-placeholder shape must still reach the \
              presentation's own defaultTextStyle spc: {runs:?}"
+        );
+    }
+
+    fn kern_attr(value: &str) -> xenon_xml::rawtree::RawAttr {
+        xenon_xml::rawtree::RawAttr {
+            name: b"kern".to_vec(),
+            value_raw: value.as_bytes().to_vec(),
+        }
+    }
+
+    /// **PowerPoint kerns a run only when a `kern` size is authored somewhere in its chain and the run's size reaches it.** Read from its export
+    /// of `tools/ppt-calibration/gen_width_decks.py` (`XENON_WID_KERN`): "AVAVAVAV TATATATA" in Arial at 10 to 14 pt is 143 to 181 px wide with
+    /// `kern` ABSENT and with `kern="0"` -- the unkerned widths, 16 to 20 px wider than the kerned ones -- the same at 10 and 11 pt with
+    /// `kern="1200"` and kerned (155 px at 12 pt) from 12 pt up, and with `kern="1400"` kerned from 14 pt only.
+    #[test]
+    fn a_run_kerns_only_when_its_authored_kern_size_is_reached() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let cases: [(Option<&str>, i32, bool); 9] = [
+            (Some("1200"), 1200, true),
+            (Some("1200"), 1100, false),
+            (Some("1400"), 1300, false),
+            (Some("1400"), 1400, true),
+            (Some("100"), 800, true),
+            (Some("0"), 2400, false),
+            // A document with no style at all: PowerPoint's own default, kerning from 12 pt.
+            (None, 2400, true),
+            (None, 1200, true),
+            (None, 1100, false),
+        ];
+        for (kern, sz, want) in cases {
+            let mut own = r_pr_with_sz_and_color(Some(sz), None);
+            if let Some(k) = kern {
+                own.unknown_attrs.push(kern_attr(k));
+            }
+            let tree = shape_tree_of(vec![shape_with_body(
+                "s#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "AVAVAV",
+                    Some(own),
+                )])])),
+            )]);
+            let runs = resolve_slide_text_runs_with_chain(
+                &tree, None, None, None, None, None, &clr_map, &scheme,
+            );
+            assert_eq!(runs[0].kerning, want, "kern {kern:?} at {sz}: {runs:?}");
+        }
+    }
+
+    /// The width the run is shaped to follows the flag: an unkerned "AVAVAV" is wider than the kerned one (Carlito pairs A with V).
+    #[test]
+    fn a_run_without_kerning_is_shaped_wider_than_the_same_run_with_it() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let width_of = |kern: Option<&str>| -> i64 {
+            let mut own = r_pr_with_sz_and_color(Some(2400), None);
+            if let Some(k) = kern {
+                own.unknown_attrs.push(kern_attr(k));
+            }
+            let tree = shape_tree_of(vec![shape_with_body(
+                "s#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "AVAVAV",
+                    Some(own),
+                )])])),
+            )]);
+            let runs = resolve_slide_text_runs_with_chain(
+                &tree, None, None, None, None, None, &clr_map, &scheme,
+            );
+            runs[0].glyphs_emu.iter().map(|g| g.x_advance).sum()
+        };
+        let kerned = width_of(Some("1200"));
+        let plain = width_of(Some("0"));
+        assert!(kerned < plain, "kerned {kerned} against unkerned {plain}");
+    }
+
+    /// **A placeholder's chain ends at its master**, as for `@i` (`placeholder_chain_bool`): `poi_alterman_security.pptx` slide 6's title
+    /// (28 pt bold italic Arial) sits in a master whose `titleStyle` authors no `kern` while the presentation's `defaultTextStyle` and the
+    /// master's `otherStyle` author `kern="1200"` -- and PowerPoint sets the title UNKERNED (the A-space pair before "of" would have kept
+    /// "of" on the first line by 8 master units; PowerPoint wraps it, a plain text box with the same run does not).
+    #[test]
+    fn a_placeholder_kerns_from_its_masters_style_and_a_text_box_from_the_default_text_style() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr kern="1200"/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let silent_master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let kerning_master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" kern="1200"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let title = || {
+            shape_tree_of(vec![shape_with_body_and_ph_type(
+                "t#1",
+                "title",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "Determining LOA of",
+                    Some(r_pr_with_sz_and_color(Some(2800), None)),
+                )])])),
+            )])
+        };
+        let runs = resolve_slide_text_runs_with_chain(
+            &title(),
+            None,
+            None,
+            Some(&silent_master),
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert!(
+            !runs[0].kerning,
+            "the title does not reach defaultTextStyle: {runs:?}"
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &title(),
+            None,
+            None,
+            Some(&kerning_master),
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert!(
+            runs[0].kerning,
+            "the master's own kern reaches the title: {runs:?}"
+        );
+        // A text box (no placeholder) is where defaultTextStyle applies: 18 pt reaches kern 1200, not kern 2400.
+        let text_box = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "X",
+                Some(r_pr_with_sz_and_color(Some(1800), None)),
+            )])])),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &text_box,
+            None,
+            None,
+            Some(&silent_master),
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert!(
+            runs[0].kerning,
+            "a text box kerns from the presentation's default text style: {runs:?}"
+        );
+        let big = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr kern="2400"/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &text_box,
+            None,
+            None,
+            Some(&silent_master),
+            None,
+            Some(&big),
+            &clr_map,
+            &scheme,
+        );
+        assert!(!runs[0].kerning, "18 pt is below kern 2400: {runs:?}");
+    }
+
+    /// With NO `kern` authored anywhere, the document decides: a master that defines no text styles and a presentation with no default text
+    /// style leave PowerPoint's own default (kerning from 12 pt -- every `gslides_*` deck, 2,875 slides, is kerned); a title placeholder
+    /// whose master `titleStyle` defines its level without a `kern`, or a text box whose presentation `defaultTextStyle` defines its level
+    /// without one, is not kerned at all.
+    #[test]
+    fn with_no_kern_authored_the_document_decides_between_the_default_and_none() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let title = || {
+            shape_tree_of(vec![shape_with_body_and_ph_type(
+                "t#1",
+                "title",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "AVAV",
+                    Some(r_pr_with_sz_and_color(Some(2800), None)),
+                )])])),
+            )])
+        };
+        let text_box = || {
+            shape_tree_of(vec![shape_with_body(
+                "s#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "AVAV",
+                    Some(r_pr_with_sz_and_color(Some(1800), None)),
+                )])])),
+            )])
+        };
+        let defined_master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let bare_master = master_tree_with_tx_styles("");
+        let defined_presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let kerning_of =
+            |tree: &ShapeTree, master: Option<&RawTree>, presentation: Option<&RawTree>| {
+                resolve_slide_text_runs_with_chain(
+                    tree,
+                    None,
+                    None,
+                    master,
+                    None,
+                    presentation,
+                    &clr_map,
+                    &scheme,
+                )[0]
+                .kerning
+            };
+        assert!(
+            !kerning_of(&title(), Some(&defined_master), None),
+            "a title style that defines the level without kern: none"
+        );
+        assert!(
+            kerning_of(&title(), Some(&bare_master), None),
+            "a master with no text styles: PowerPoint's own default"
+        );
+        assert!(
+            kerning_of(&title(), None, None),
+            "no master at all: the default"
+        );
+        assert!(
+            !kerning_of(&text_box(), None, Some(&defined_presentation)),
+            "a default text style that defines the level without kern: none"
+        );
+        assert!(
+            kerning_of(&text_box(), None, None),
+            "no default text style: the default"
         );
     }
 
@@ -12876,6 +13227,7 @@ mod tests {
             // These test fixtures predate `a:rPr@spc`; nothing they
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
+            kerning: true,
             shadow: None,
             highlight: None,
         }

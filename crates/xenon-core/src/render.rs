@@ -15311,14 +15311,17 @@ fn reshape_glyphs_tabbed(
     mar_l_emu: i64,
     width_scale_pct1000: i32,
     tracking_emu: i64,
+    kerning: bool,
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     if !text.contains('\t') {
-        return reshape_glyphs(text, sz_centipt, font_bytes)
+        return reshape_glyphs_kerned(text, sz_centipt, font_bytes, kerning)
             .map(|g| scaled_advances(g, width_scale_pct1000, tracking_emu));
     }
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    xenon_layout::shape::shape_emu_with_tabs(font_bytes, text, sz_centipt, upem, mar_l_emu)
-        .map(|g| scaled_advances(g, width_scale_pct1000, tracking_emu))
+    xenon_layout::shape::shape_emu_with_tabs_kerned(
+        font_bytes, text, sz_centipt, upem, mar_l_emu, kerning,
+    )
+    .map(|g| scaled_advances(g, width_scale_pct1000, tracking_emu))
 }
 
 /// [`measure_substring_emu`], counting a Tab's own advance so the line
@@ -15332,6 +15335,7 @@ fn measure_substring_tabbed_emu(
     mar_l_emu: i64,
     width_scale_pct1000: i32,
     tracking_emu: i64,
+    kerning: bool,
 ) -> i64 {
     if !s.contains('\t') {
         // The measure has to count the tracking the painter will add, or
@@ -15341,7 +15345,8 @@ fn measure_substring_tabbed_emu(
         // count is the SHAPER's, not `s.chars().count()`, so a cluster
         // that shapes to one glyph is tracked once as PowerPoint tracks
         // it.
-        let (plain, glyph_count) = measure_substring_emu(s, sz_centipt, font_bytes, upem);
+        let (plain, glyph_count) =
+            measure_substring_emu_kerned(s, sz_centipt, font_bytes, upem, kerning);
         let scaled = if width_scale_pct1000 == 100_000 {
             plain
         } else {
@@ -15352,8 +15357,10 @@ fn measure_substring_tabbed_emu(
         };
         return scaled.saturating_add(tracking_emu.saturating_mul(glyph_count));
     }
-    xenon_layout::shape::shape_emu_with_tabs(font_bytes, s, sz_centipt, upem, mar_l_emu)
-        .map_or(0, |glyphs| {
+    xenon_layout::shape::shape_emu_with_tabs_kerned(
+        font_bytes, s, sz_centipt, upem, mar_l_emu, kerning,
+    )
+    .map_or(0, |glyphs| {
             scaled_advances(glyphs, width_scale_pct1000, tracking_emu)
                 .iter()
                 .map(|g| g.x_advance)
@@ -15397,16 +15404,16 @@ fn wrap_single_run_paragraph(
     // would wrap on widths nothing ever draws at.
     let (shaping_sz_centipt, baseline_shift_pct1000) =
         crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-    let unwrapped_width_emu =
-        measure_substring_tabbed_emu(
-            &run.text,
-            shaping_sz_centipt,
-            font_bytes,
-            upem,
-            mar_l_emu,
-            width_scale_pct1000,
-            tracking_emu(run.tracking_centipt),
-        );
+    let unwrapped_width_emu = measure_substring_tabbed_emu(
+        &run.text,
+        shaping_sz_centipt,
+        font_bytes,
+        upem,
+        mar_l_emu,
+        width_scale_pct1000,
+        tracking_emu(run.tracking_centipt),
+        run.kerning,
+    );
     if unwrapped_width_emu <= first_line_wrap_width_emu {
         return None;
     }
@@ -15421,6 +15428,7 @@ fn wrap_single_run_paragraph(
             mar_l_emu,
             width_scale_pct1000,
             tracking_emu(run.tracking_centipt),
+            run.kerning,
         )
     });
     if tokens.is_empty() {
@@ -15454,6 +15462,7 @@ fn wrap_single_run_paragraph(
                 mar_l_emu,
                 width_scale_pct1000,
                 tracking_emu(run.tracking_centipt),
+                run.kerning,
             )
         },
     );
@@ -15469,15 +15478,15 @@ fn wrap_single_run_paragraph(
         for token_range in visual_line_token_runs(&tokens, line) {
             let start = tokens[token_range.start].range.start;
             let end = tokens[token_range.end - 1].range.end;
-            let glyphs_emu =
-                reshape_glyphs_tabbed(
-                    &run.text[start..end],
-                    shaping_sz_centipt,
-                    font_bytes,
-                    mar_l_emu,
-                    width_scale_pct1000,
-                    tracking_emu(run.tracking_centipt),
-                )?;
+            let glyphs_emu = reshape_glyphs_tabbed(
+                &run.text[start..end],
+                shaping_sz_centipt,
+                font_bytes,
+                mar_l_emu,
+                width_scale_pct1000,
+                tracking_emu(run.tracking_centipt),
+                run.kerning,
+            )?;
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
@@ -15695,6 +15704,7 @@ fn wrap_multi_run_paragraph(
                     mar_l_emu,
                     width_scale_pct1000,
                     tracking_emu(run.tracking_centipt),
+                    run.kerning,
                 )
             },
         )
@@ -15766,15 +15776,15 @@ fn wrap_multi_run_paragraph(
                 ) = &resolved[k];
                 let (shaping_sz_centipt, baseline_shift_pct1000) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-                let glyphs_emu =
-                    reshape_glyphs_tabbed(
-                        &para_text[start..end],
-                        shaping_sz_centipt,
-                        font_bytes,
-                        mar_l_emu,
-                        width_scale_pct1000,
-                        tracking_emu(run.tracking_centipt),
-                    )?;
+                let glyphs_emu = reshape_glyphs_tabbed(
+                    &para_text[start..end],
+                    shaping_sz_centipt,
+                    font_bytes,
+                    mar_l_emu,
+                    width_scale_pct1000,
+                    tracking_emu(run.tracking_centipt),
+                    run.kerning,
+                )?;
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
@@ -15855,6 +15865,7 @@ fn measure_paragraph_range_emu(
                 mar_l_emu,
                 width_scale_pct1000,
                 tracking_emu(run.tracking_centipt),
+                run.kerning,
             );
         }
     }
@@ -15932,14 +15943,21 @@ fn measure_paragraph_tokens(
 /// own advance, so a stray zero here cannot corrupt any other token's own
 /// placement, only (in the unreachable failure case) under-measure this
 /// one token.
-fn measure_substring_emu(
+fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16) -> (i64, i64) {
+    measure_substring_emu_kerned(s, sz_centipt, font_bytes, upem, true)
+}
+
+/// [`measure_substring_emu`] with the run's own kerning decision (`ResolvedTextRun::kerning`: PowerPoint kerns a run only when a `kern`
+/// size is authored in its chain and the run's size reaches it). The non-text measures (charts, tables, SmartArt) keep kerning on.
+fn measure_substring_emu_kerned(
     s: &str,
     sz_centipt: i32,
     font_bytes: &[u8],
     upem: u16,
+    kerning: bool,
 ) -> (i64, i64) {
     xenon_layout::shape::RustybuzzShaper
-        .shape(font_bytes, &xenon_layout::shape::shapeable_text(s))
+        .shape_kerned(font_bytes, &xenon_layout::shape::shapeable_text(s), kerning)
         .map(|shaped| {
             let total = shaped
                 .glyphs
@@ -16087,8 +16105,13 @@ fn text_run_to_glyph_run(
         )
     } else {
         scaled_advances(
-            reshape_glyphs(&run.text, shaping_sz_centipt, selected_font_bytes)
-                .unwrap_or_else(|| run.glyphs_emu.clone()),
+            reshape_glyphs_kerned(
+                &run.text,
+                shaping_sz_centipt,
+                selected_font_bytes,
+                run.kerning,
+            )
+            .unwrap_or_else(|| run.glyphs_emu.clone()),
             width_scale_pct1000,
             tracking_emu(run.tracking_centipt),
         )
@@ -16152,9 +16175,22 @@ fn reshape_glyphs(
     sz_centipt: i32,
     font_bytes: &[u8],
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
+    reshape_glyphs_kerned(text, sz_centipt, font_bytes, true)
+}
+
+/// [`reshape_glyphs`] with the run's own kerning decision (`ResolvedTextRun::kerning`).
+fn reshape_glyphs_kerned(
+    text: &str,
+    sz_centipt: i32,
+    font_bytes: &[u8],
+    kerning: bool,
+) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    let shaped = xenon_layout::shape::RustybuzzShaper
-        .shape(font_bytes, &xenon_layout::shape::shapeable_text(text))?;
+    let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned(
+        font_bytes,
+        &xenon_layout::shape::shapeable_text(text),
+        kerning,
+    )?;
     Some(
         shaped
             .glyphs
@@ -16220,9 +16256,30 @@ mod glyph_run_conversion_tests {
             // These test fixtures predate `a:rPr@spc`; nothing they
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
+            kerning: true,
             shadow: None,
             highlight: None,
         }
+    }
+
+    /// A run whose kerning is off is painted with its kern pairs at their plain advances: bold Carlito sets "AVAVAV" narrower kerned than not,
+    /// and `ResolvedTextRun::kerning` picks which one the painted glyphs are (the same flag the wrap measure reads).
+    #[test]
+    fn a_run_whose_kerning_is_off_is_painted_without_pair_kerning() {
+        let styles = [style(ObjectId::from_key("a#1"), 0, true, false)];
+        let width = |kerning: bool| -> i64 {
+            let mut r = run(0, 2400);
+            r.text = "AVAVAV".to_string();
+            r.kerning = kerning;
+            let (_, glyph_run) = text_run_to_glyph_run(r, &styles);
+            glyph_run.glyphs.iter().map(|g| g.x_advance).sum()
+        };
+        assert!(
+            width(true) < width(false),
+            "kerned {} against plain {}",
+            width(true),
+            width(false)
+        );
     }
 
     fn style(
@@ -16792,6 +16849,7 @@ mod build_glyph_runs_wrapping_tests {
             // These test fixtures predate `a:rPr@spc`; nothing they
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
+            kerning: true,
             shadow: None,
             highlight: None,
         }
@@ -16826,6 +16884,7 @@ mod build_glyph_runs_wrapping_tests {
             // These test fixtures predate `a:rPr@spc`; nothing they
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
+            kerning: true,
             shadow: None,
             highlight: None,
         }
