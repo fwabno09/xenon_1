@@ -4,6 +4,62 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's horizontal text grid: where a line starts and every glyph on a
+  whole pixel** (branch `fidelity/vertical-glyph-fit`, on the entry below; not
+  merged). The engine drew each glyph at its exact fractional position from
+  `round(shape left) + round(line start)`. The oracle
+  (`tools/ppt-calibration/gen_xphase_decks.py`: "HEIL" in eight boxes whose left
+  edge steps through a pixel in eighths, then ten-stem runs "llllllllll"; Arial,
+  Calibri, Times, 10-44 pt) gives two rules, read from raw stem edges. **(1) The
+  line's origin.** Hinted (under 29.5 px to the em): the first glyph sits on a
+  WHOLE pixel, `round_half_up(exact shape left + the line start on the
+  master-unit grid)` (a 4.8 px inset is 28.8 units, 29): at 12 pt the eight
+  boxes land on 36, 267, 499, 730, 37, 268, 499, 730 where the old rule has box
+  1 on 268. Unhinted: the NEAREST EIGHTH of the exact position (raw coverage
+  across the stem edges is in multiples of 32/255). **(2) Every glyph is a whole
+  pixel from the origin**, by the cumulative advance in master units over six,
+  rounded half up -- never each advance rounded and summed. Arial 18 pt (advance
+  32 units) has its stems 5 6 5 5 6 5 5 6 5 px apart, 24 pt (43) 7 7 8 7 7 7 7 7
+  8, 32 pt (57) 10 9 10 9 10 9 10 9 10, in the hinted and the unhinted regime
+  alike. The export has no horizontal hinting: a stem is at its exact left
+  bearing from the whole-pixel origin, and stems are not crisp.
+  `render::text_origin_x`, `glyph_offset_px`, `shape_left_frac_sub`; a
+  continuing run of a line recovers the master units already walked from its
+  exact start. After the change the 12 pt stems of all eight boxes are -0.055 px
+  from the export (the face's bearing), the 18/24/32 pt `l` runs have its
+  spacings exactly.
+
+  **Scored over all 3,383 points against the entry below's tip (blur delta, - is
+  better):** the hinted origin for measured faces only -2.48, for every face
+  -3.14; with the unhinted origin exact -29.74, on the nearest eighth **-30.42**
+  (with the line start on the master-unit grid -30.63); glyph rounding alone,
+  hinted runs only, -1.21; hinted origin + hinted glyphs -4.67; + the unhinted
+  origin -31.94; and with the unhinted glyphs too **-59.35** (the line start on
+  the master-unit grid: -59.03). Drawing the unhinted outlines at the exact
+  fractional em instead of the rounded one: -55.22 (4.1 worse -- the export's
+  heights at 34.7 px are those of 35: Arial capitals 25.0-25.25 rows, `0.7158 *
+  35`). **Final: 665 byte-identical, 2,718 changed, 2,307 better, 161 worse, net
+  -59.35; one slide worse by more than 0.5 (`poi_alterman_security` slide 7,
+  +0.506); corpus 1128.018 -> 1068.669.** By deck: the five Google Slides
+  outline decks -5.75/-5.05/-4.66/-4.05/-3.69 (about a fifth of their error),
+  `Vertiefungsvortrag_elektronik` -3.74, `poi_customGeo` -3.57, `Performance_Up`
+  -2.54; `GeomLec1` (Lucida, substituted) +1.03 is the only deck worse by more
+  than 0.5. The workspace suite fails the 11 tests that already failed.
+
+  **Measured, nothing to change** (tools kept): string widths, kerning pairs and
+  spaces (`gen_width_decks.py`: within +-1.5 px of the export on strings up to
+  800 px, Arial/Calibri/Times, 12-40 pt); the edges of a filled rectangle at a
+  fractional position (`gen_rect_edge_decks.py`: whole pixels in the export, as
+  the engine draws them).
+
+  **Open, in order:** (1) the unhinted heights' top edge (entry below) and
+  eighth-pixel edges across; (2) exact `a:spcPts`: `poi_pptx2svg`'s body
+  paragraphs after the first are 4 px low (p1 exact 20 pt, p2 exact 30 pt,
+  spcBef 18 pt, autofit 85%/10%: the gap between the two differs by 3 pt, the
+  next gaps match); (3) prstTxWarp presets (3 slides, 26 blur), SmartArt
+  bevel/translucent materials (13 slides, 43), perspective shadows; (4)
+  `normAutofit` slides (88, 160 blur) and kerning/x offsets through the
+  cumulative units.
 - **PowerPoint stops hinting at 29.5 px to the em: natural heights and a
   quarter-pixel baseline above it** (branch `fidelity/vertical-glyph-fit`, on
   the entry below; not merged). The engine fitted every run of a measured
