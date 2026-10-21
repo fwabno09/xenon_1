@@ -4,6 +4,44 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A run's own outer shadow is the authored distance and blur times 0.9847 x
+  (size / 72 pt)^(2/3)** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). The engine painted an `a:rPr/a:effectLst/a:outerShdw` at
+  its authored EMU at every size, so the usual 3 pt / 3 pt text shadow of a 28
+  pt line sat 0.7 px too far from its glyphs (2.83 px against 2.1) and was 1.8
+  times too wide (sigma 1.33 px against 0.75). Found on `poi_45541_Footer`
+  slide 6, where the body text is 89% of the residual: the profile of the
+  shadow beside the first "F" stem, 35 112 166 179 in the export and 27 55
+  105 149 173 here.
+  The oracle (`tools/ppt-calibration/gen_text_shadow_decks.py`, one bold black
+  "I" per box, blur 0-16 px, distance 0-16 px, directions 0/45/90 degrees,
+  10-120 pt; the stem's shadow fitted as its ink shifted, Gaussian-blurred and
+  darkened) shows ONE factor per size on the offset and on sigma (`blurRad /
+  3`, the shape rule): 0.26 at 10 pt, 0.47 at 24, 0.61 at 36, 0.81 at 54, 0.985
+  at 72, 1.19 at 96, 1.38 at 120. It is the same for Arial, Times New Roman,
+  Calibri and Verdana, regular and bold, for 2, 8 and 16 px distances and 8 and
+  16 px blurs, and for the pure-offset and pure-blur boxes alike; the power law
+  fits 14-96 pt to 0.08 px rms (exponent 0.665-0.673 over every range, 0.5 is
+  4x worse; an affine or square-root form 2x worse). A shadow authored on the
+  SHAPE (a text box with no fill and no line, `spPr/a:effectLst`) is NOT scaled:
+  it measures the authored distance and `blurRad / 3` at 28, 44 and 72 pt.
+  `text_effect_scale_ppm` is integer arithmetic (an integer cube root) so the
+  factor is bit-identical everywhere; `resolved_text_shadow_to_paint` scales
+  dx, dy and blur through `round_emu` at the run's shaping size.
+
+  **Measured over all 3,383 points: 72 slides change, net -10.05; corpus
+  969.28 -> 959.23.** The 45541/45545 decks -0.1 to -0.56 on each shadowed
+  slide (s5 2.908 -> 2.352, s6 2.999 -> 2.467), `poi_alterman_security` 20
+  slides, `poi_customGeo` s41 -0.37; three move the other way by 0.08-0.22
+  (`5864` s34 and `GeomLec1` s14, Lucida text whose glyph shapes dominate,
+  and `tdf114848`'s perspective shadow).
+  **Open:** a shape-level shadow on a no-fill, no-line text box is cast by the
+  GLYPHS in the export (unscaled) and by nothing here (7 direct cases in the
+  corpus, more through `effectRef`); the scale of a perspective (`sy`/`kx`)
+  text shadow, of a text glow (1 run), inner shadow (12) and reflection (1);
+  the size a sub- or superscript run's shadow scales by (taken as its shaping
+  size).
+
 - **A style line reference of index 0 names no line, so a colourless
   `a:ln` under it paints nothing** (branch `fidelity/vertical-glyph-fit`, on
   the entries below; not merged). `p:style/a:lnRef idx="0"` is ECMA's "no
