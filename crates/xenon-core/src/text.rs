@@ -11607,10 +11607,7 @@ mod tests {
         );
 
         // A text box is not a placeholder: it takes the default text style's level-2 margin and hanging indent.
-        let plain = shape_tree_of(vec![shape_with_body(
-            "a#2",
-            Some(level_one_paragraph()),
-        )]);
+        let plain = shape_tree_of(vec![shape_with_body("a#2", Some(level_one_paragraph()))]);
         let aligns = resolve_slide_paragraph_aligns_with_chain(
             &plain,
             None,
