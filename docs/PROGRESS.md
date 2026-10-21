@@ -4,6 +4,68 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **An underline and a strikethrough are whole pixel rows from the authored
+  face's own table, with whole-pixel ends** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The engine
+  drew both strokes from the bundled SUBSTITUTE's `post`/OS/2 numbers at a
+  fractional position, and the substitutes' are far from the real faces'
+  (Liberation Sans' underline is 0.033 em below the baseline against Arial's
+  0.106, Liberation Sans Bold's is at 0; Carlito's is 0.095 em thick against
+  Calibri's 0.065), so a decorated Arial or Calibri line had a soft stripe two
+  rows too high. The oracle (`tools/ppt-calibration/gen_underline_decks.py`:
+  every whole em from 8 to 80 px in Arial, Calibri, Times New Roman, Courier
+  New and Cambria, regular and bold, two box phases; an underline, a strike, a
+  double and a heavy underline per box, read past the text where a tail of
+  no-break spaces leaves no ink) shows both strokes are WHOLE rows: the real
+  face's table value scaled to the INTEGER em and rounded half up, at least
+  one row -- the underline's top `round(post.underlinePosition * em / 2048)`
+  rows below the baseline row, `round(post.underlineThickness * em / 2048)`
+  thick; the strike's top `round(yStrikeoutPosition * em / 2048)` above it,
+  `round(yStrikeoutSize * em / 2048)` thick -- hung on the FLOOR of the
+  (quarter-pixel) baseline. That equals Windows' own GDI metrics
+  (`otmsUnderscorePosition`/`Size`, `gdi_underline_metrics.ps1`) at all 150
+  (face, weight, em) points, and the export at all of Calibri, Times New
+  Roman, Cambria and Arial regular, except Arial Bold ems 15 and 24 (one row
+  higher), Courier New em 11 and most of Courier New Bold (one row higher, 96
+  of 146 points) -- not modelled. Both ENDS are whole pixels too, at the run's
+  first and last glyph positions on its grid (the decks agree to the pixel for
+  Arial, Calibri, Times New Roman and Courier New).
+  `GlyphZones::decoration` carries the real faces' `[underline position,
+  underline thickness, strike position, strike size]` (1/2048 em) in every
+  zone table; `underline_rows`/`strikeout_rows` are the rule and a fitted run
+  paints them through the existing decoration rect
+  (`decoration_stroke_rows`). A run of a face with no table is drawn as before.
+
+  **Measured over all 3,383 points: the rows change 19 slides, none worse, net
+  -7.04** (`poi_customGeo` s32 3.726 -> 2.210, s31 -1.07, s44 -0.83;
+  `poi_alterman_security` s22 -0.98; `poi_aascu` s22 -0.94); the whole-pixel
+  ends change 24 slides by 0.003 or less, net -0.0075 (the edge columns are
+  too thin to move the blur; kept as the exact geometry). **Corpus 1048.19 ->
+  1039.38 with the two tickets below.**
+
+  **Open, measured:** `dbl` and `heavy` strokes are not modelled (the corpus has
+  two `heavy` runs, no `dbl`); the bold anomalies above; Cambria's decks show
+  the engine's baseline ONE ROW LOW at hinted sizes (5 corpus slides,
+  `lo_sd_tdf114848`) and its no-break space too wide (the underline's right
+  end up to 9 px long -- Caladea's advance against Cambria's).
+
+- **A hyperlink run is always the theme's `hlink` colour and always
+  underlined** (same branch). Eight controlled 44 pt boxes
+  (`gen_hyperlink_decks.py`) show every link drawn in the theme's colour
+  whatever fill the run authors (empty or real relationship id alike), and
+  underlined even with `u="none"`; only the Office 2019 `hlinkClr val="tx"`
+  extension (not in the corpus) lets the run's own colour through. The engine
+  had both the other way round (20 of the corpus's 49 hyperlink runs author a
+  fill). 5 slides change, none worse, net -0.55 (`poi_customGeo` s37 -0.23,
+  s27 -0.19).
+
+- **A table run that names the theme's minor font takes the theme's font**
+  (same branch). `<a:latin typeface="+mn-lt"/>` reached `family_for_typeface`
+  as if it were a family name, matched nothing and fell to Carlito, so a deck
+  whose theme minor font is Arial (`poi_2411-Performance_Up`, 46 table slides)
+  set its cells 8% narrow; `table_run_typeface` dereferences the slot token as
+  ordinary text always has. `poi_2411-Performance_Up` s17 3.186 -> 1.971, net
+  -1.22, none worse.
 - **Outer shadows: a Gaussian of sigma = blurRad / 3 over the silhouette of
   fill AND line** (branch `fidelity/vertical-glyph-fit`, on the entry below;
   not merged). The oracle (`tools/ppt-calibration/gen_shadow_decks.py`: filled
