@@ -1288,8 +1288,15 @@ fn paint_scene(
                     scale_fx,
                     src.local_ext,
                     custom_paths,
-                    // A drop shadow is the silhouette blurred in place.
-                    0.0,
+                    // A drop shadow is the silhouette blurred in place -- the silhouette of
+                    // the fill AND its line: PowerPoint's shadow of a SmartArt box with a
+                    // 4 px white line has its edge `dist` past the line's OUTER edge, so
+                    // the silhouette grows by half the line's width.
+                    if stroke.is_some() {
+                        width_px / 2.0
+                    } else {
+                        0.0
+                    },
                 );
             }
         }
@@ -2808,6 +2815,18 @@ fn paint_scene(
 /// pass.
 const SHADOW_RING_COUNT: usize = 8;
 
+/// The Gaussian sigma, in device px, of an `a:outerShdw` of blur radius `blur_px`: **a third of it**.
+///
+/// Read from PowerPoint's own export of `tools/ppt-calibration/gen_shadow_decks.py`: the shadow of a filled rectangle beyond
+/// its edge is a step edge blurred by a Gaussian, `alpha * (1 - Phi((x - e) / sigma))`, and the fits (to 0.002, half a grey
+/// level) give sigma 1.34, 2.65, 5.28 and 7.98 px for blurRad 4, 8, 16 and 24 px, and 1.37 / 1.54 / 1.71 / 2.02 / 2.05 /
+/// 2.49 / 2.82 / 3.24 for 4.2 / 4.8 / 5.3 / 6.0 / 6.5 / 7.3 / 8.7 / 10.0 px -- `blurRad / 3` throughout. (The `/ 2.5` this
+/// replaces was fitted to a picture's shadow whose outline the fit did not know about: see [`paint_outer_shadow`]'s
+/// silhouette.)
+fn shadow_sigma_px(blur_px: f32) -> f32 {
+    blur_px / 3.0
+}
+
 /// [`paint_outer_shadow`]'s per-ring cumulative coverage table: entry `k`
 /// is the *fraction of the shadow's own peak alpha* that must have
 /// accumulated once rings `0..=k` have painted — the gaussian CDF
@@ -2847,13 +2866,12 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
 /// chained increment `a_k = (c_k − c_{k−1})/(1 − c_{k−1})`,
 /// [`SHADOW_RING_CUMULATIVE`]).
 ///
-/// **σ = blur_px / 2.5 is a measured relation, not a guess**: PowerPoint's
-/// own 960x720 export of `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`
-/// (theme `a:outerShdw blurRad="40000" dist="23000" dir="5400000"`, 35%
-/// black) shows an edge falloff fitting `A(s) = 0.35·Φ(−s/σ)` with
-/// σ ≈ 1.6–1.68px at blurRad = 4.199px — within 0.02 alpha at all nine
-/// sampled edge offsets; this ring reconstruction reproduces that
-/// measured profile to within 0.013 alpha (~3 gray levels on white).
+/// **σ = blur_px / 3** ([`shadow_sigma_px`]), measured on PowerPoint's own export of
+/// `tools/ppt-calibration/gen_shadow_decks.py` (rectangles at blurRad 4 to 24 px and at fractional radii: the edge fits a
+/// Gaussian to 0.002), and **the silhouette is the shape's fill AND its line**: a shape with an outline casts the shadow of both,
+/// so `dilate_px` is half the line's width for a drop shadow (a SmartArt box with a 4 px white line, blur 4.2 px, dist 2.1 px:
+/// PowerPoint's shadow edge is 2.2 px past the line's outer edge, 2 px further than the fill's silhouette put it). The ring
+/// reconstruction here reproduces the Gaussian edge to a few grey levels.
 ///
 /// **Disclosed scope** (v1's axis-aligned-only limit removed — rotated/
 /// skewed quads now paint true parallelogram rings): every polygon
@@ -2936,8 +2954,8 @@ fn paint_glow(
         return; // below this render scale's own pixel resolution
     }
     // `sigma = rad/6`, expressed in the units `paint_outer_shadow`'s own
-    // stack reads (`sigma = blur_px / 2.5`).
-    let blur_emu = (glow.rad_emu * 5) / 12;
+    // stack reads (`sigma = blur_px / 3`, [`shadow_sigma_px`]).
+    let blur_emu = glow.rad_emu / 2;
     paint_outer_shadow(
         backend,
         quad,
@@ -3100,7 +3118,7 @@ fn paint_outer_shadow(
         fill_ring(backend, dilate_px, shadow.color);
         return;
     }
-    let sigma = blur_px / 2.5;
+    let sigma = shadow_sigma_px(blur_px);
     let peak = f32::from(shadow.color.a) / 255.0;
     let mut prev_cum = 0.0f32;
     for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
@@ -4642,10 +4660,9 @@ fn paint_glyph_shadow(
     // 7768 -- a soft halo rendered as a hard black offset copy of the
     // text. See `crate::backend::fill_glyph_path_blurred`.
     //
-    // `blur_px / 2.5` is kept verbatim as the radius-to-sigma conversion,
-    // unchanged from the ring model, so this commit changes the blur's
-    // SHAPE without also moving its width.
-    let sigma = blur_px / 2.5;
+    // The radius-to-sigma conversion is the same one a shape's shadow uses
+    // ([`shadow_sigma_px`]: a third of the blur radius).
+    let sigma = shadow_sigma_px(blur_px);
     backend.fill_glyph_path_blurred_shadow(&device_path, shadow.color, sigma);
 }
 
@@ -11057,6 +11074,124 @@ mod tests {
                  at all: {degenerate:?}"
             );
         }
+    }
+
+    /// A shape's shadow is the shadow of its fill AND its outline: a 20x20 px box at (10,10) with a 4 px line (the line
+    /// straddles the edge, 2 px each side) and a hard shadow 3 px straight down reaches y = 30 + 2 + 3 = 35, not 33.
+    /// PowerPoint's export of a SmartArt box with a 4 px white line, blur 4.2 px and dist 2.1 px has its shadow's edge
+    /// 2.2 px past the line's OUTER edge; the silhouette without the line put it 2 px short.
+    #[test]
+    fn a_shapes_shadow_includes_half_the_width_of_its_outline() {
+        let id = ObjectId::from_key("shadowed_outlined#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape(
+                "shadowed_outlined#1",
+                (95_250, 95_250),
+                (190_500, 190_500),
+            )],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let fill = Rgba8 {
+            r: 51,
+            g: 51,
+            b: 204,
+            a: 255,
+        };
+        let line = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 0,
+            dy_emu: 28_575, // 3 px
+            blur_emu: 0,
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
+        };
+        let render = |strokes: &[(ObjectId, Rgba8)], widths: &[(ObjectId, i64)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                &resolved,
+                &[(id, fill)],
+                &[],
+                &[],
+                strokes,
+                widths,
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                None, None, None,
+                &[],
+                &[(id, shadow)],
+                &[],
+                &[],
+                &[],
+                None,
+                &crate::wmf::NoFaces,
+                None,
+            )
+            .expect("renders")
+        };
+        let decode = |bytes: &[u8]| -> Vec<u8> {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * 40 + x) * 4) as usize;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        };
+        let outlined = decode(&render(&[(id, line)], &[(id, 4 * 9_525)]));
+        // The line paints rows 28..32 at the box's bottom; the shadow shows below it, out to row 35.
+        assert_eq!(
+            px(&outlined, 20, 33),
+            [0, 0, 0],
+            "inside the shadow of fill + line"
+        );
+        assert_eq!(
+            px(&outlined, 20, 34),
+            [0, 0, 0],
+            "inside the shadow of fill + line"
+        );
+        assert_eq!(px(&outlined, 20, 35), [255, 255, 255], "past it");
+        // With no outline the shadow stops where the fill's own offset silhouette does: row 33.
+        let plain = decode(&render(&[], &[]));
+        assert_eq!(px(&plain, 20, 32), [0, 0, 0]);
+        assert_eq!(
+            px(&plain, 20, 33),
+            [255, 255, 255],
+            "no line, no extra reach"
+        );
+    }
+
+    /// PowerPoint's blur is a Gaussian of sigma = blurRad / 3 (a rectangle's shadow edge, fitted at blurRad 4, 8, 16 and 24 px
+    /// and at six fractional radii in the export: 1.34, 2.65, 5.28, 7.98 px).
+    #[test]
+    fn a_shadows_gaussian_sigma_is_a_third_of_its_blur_radius() {
+        for (blur_px, want) in [(4.0_f32, 1.333), (8.0, 2.667), (16.0, 5.333), (24.0, 8.0)] {
+            assert!((shadow_sigma_px(blur_px) - want).abs() < 0.01, "{blur_px}");
+        }
+        assert_eq!(shadow_sigma_px(0.0), 0.0);
     }
 
     #[test]
