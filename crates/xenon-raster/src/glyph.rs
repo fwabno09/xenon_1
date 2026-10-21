@@ -355,7 +355,9 @@ pub fn glyph_path_at_fit(
 /// A run's **vertical zone fit**: a piecewise-linear map of a glyph's height
 /// above its baseline, in device pixels, that carries the substitute face's
 /// own five landmark heights onto the whole-pixel heights PowerPoint's
-/// grid-fitted rendering of the *authored* face reaches.
+/// grid-fitted rendering of the *authored* face reaches -- or, from
+/// [`GlyphZones::HINTED_BELOW_PPEM`] up, where PowerPoint draws the real outlines
+/// unhinted, onto that face's natural heights at the exact em size.
 ///
 /// The five knots, ascending, are the descender depth, the baseline, the
 /// x-height, the cap height and the ascender height. Between two knots the
@@ -386,17 +388,48 @@ impl VerticalFit {
     pub fn from_zones(own: [f32; 4], zones: &GlyphZones, ppem: u32) -> Option<Self> {
         #[allow(clippy::cast_precision_loss)] // an em size in pixels, far below 2^24
         let em = ppem as f32;
+        Self::from_targets(
+            own,
+            em,
+            [
+                zones.height_px(0, ppem),
+                zones.height_px(1, ppem),
+                zones.height_px(2, ppem),
+                zones.height_px(3, ppem),
+            ],
+        )
+    }
+
+    /// The fit of an em size PowerPoint does NOT hint
+    /// ([`GlyphZones::HINTED_BELOW_PPEM`] and over): the same map, aimed at the
+    /// authored face's own **unrounded** heights at the exact em size `ppem`
+    /// (`units * ppem / 2048`), with the substitute's zones taken at that same em.
+    /// There the export draws the real face's outlines as they are, so the only
+    /// difference left between the two faces is the proportions this map removes.
+    /// `None` for degenerate substitute zones, as [`Self::from_zones`].
+    #[must_use]
+    pub fn from_zones_natural(own: [f32; 4], zones: &GlyphZones, ppem: f32) -> Option<Self> {
+        Self::from_targets(
+            own,
+            ppem,
+            [
+                zones.natural_height_px(0, ppem),
+                zones.natural_height_px(1, ppem),
+                zones.natural_height_px(2, ppem),
+                zones.natural_height_px(3, ppem),
+            ],
+        )
+    }
+
+    /// The map from the substitute's zones at the em size `em` onto `target`, the
+    /// authored face's heights in zone order (cap height, x-height, ascender,
+    /// descender depth), all in device pixels.
+    fn from_targets(own: [f32; 4], em: f32, target: [f32; 4]) -> Option<Self> {
         let src = [-own[3] * em, 0.0, own[1] * em, own[0] * em, own[2] * em];
         if src.iter().any(|v| !v.is_finite()) || src.windows(2).any(|w| w[1] <= w[0]) {
             return None;
         }
-        let mut dst = [
-            -zones.height_px(3, ppem),
-            0.0,
-            zones.height_px(1, ppem),
-            zones.height_px(0, ppem),
-            zones.height_px(2, ppem),
-        ];
+        let mut dst = [-target[3], 0.0, target[1], target[0], target[2]];
         // Hinting never inverts the order of two zones; a rounding tie must
         // not either.
         for i in 1..dst.len() {
@@ -529,15 +562,31 @@ fn measure_face_zones(font_bytes: &[u8]) -> Option<[f32; 4]> {
 /// against the authored typeface's `zones` at `ppem`. `None` when the face
 /// cannot be read or its zones are degenerate, or `ppem` is below
 /// [`GlyphZones::FIRST_PPEM`], under which the authored fonts' own hinting is off.
+///
+/// Below [`GlyphZones::HINTED_BELOW_PPEM`] the targets are the whole-pixel heights
+/// PowerPoint's hinting reaches at the rounded em; from there up PowerPoint draws
+/// the real outlines unhinted and the targets are the authored face's natural
+/// heights at the exact em ([`fit_for`]).
 #[must_use]
 pub fn vertical_fit(font_bytes: &[u8], ppem: f32, zones: &GlyphZones) -> Option<VerticalFit> {
     #[allow(clippy::cast_precision_loss)] // 8, far below 2^24
     if ppem < GlyphZones::FIRST_PPEM as f32 || !ppem.is_finite() {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked above
+    fit_for(face_zones(font_bytes)?, ppem, zones)
+}
+
+/// [`vertical_fit`] for a substitute whose zones (`own`: cap height, x-height,
+/// ascender, descender, as fractions of an em) are already measured, and a finite
+/// `ppem` of at least [`GlyphZones::FIRST_PPEM`]. The one place where the hinted
+/// and the unhinted regime are told apart.
+fn fit_for(own: [f32; 4], ppem: f32, zones: &GlyphZones) -> Option<VerticalFit> {
+    if ppem >= GlyphZones::HINTED_BELOW_PPEM {
+        return VerticalFit::from_zones_natural(own, zones, ppem);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // checked by the caller
     let whole = ppem.round() as u32;
-    VerticalFit::from_zones(face_zones(font_bytes)?, zones, whole)
+    VerticalFit::from_zones(own, zones, whole)
 }
 
 #[cfg(test)]
@@ -1100,6 +1149,84 @@ mod tests {
         // Ahem is a box face: capital, x-height and ascender are one height, so
         // there is nothing to fit even at a covered size.
         assert_eq!(vertical_fit(font_test_data::AHEM, 16.0, &zones), None);
+    }
+
+    /// PowerPoint draws an em of 29.6 px (22.2 pt) and more with the real face's
+    /// UNHINTED outlines: the targets are the authored face's own heights at the exact
+    /// em size, not whole rows.
+    #[test]
+    fn natural_fit_aims_at_the_authored_faces_unrounded_heights_at_the_exact_em() {
+        // `zones_at_16([11, 8, 12, 3])` is 11/16, 8/16, 12/16 and 3/16 em.
+        let zones = zones_at_16([11, 8, 12, 3]);
+        let fit = VerticalFit::from_zones_natural([0.70, 0.50, 0.75, 0.20], &zones, 40.5)
+            .expect("strictly ascending zones fit");
+        // Each landmark of the substitute (a fraction of the exact em) lands on the
+        // authored face's fraction of the same em -- 27.84375, 20.25, 30.375, 7.59375.
+        assert!((fit.map(0.70 * 40.5) - 27.843_75).abs() < 1e-4, "capital");
+        assert!((fit.map(0.50 * 40.5) - 20.25).abs() < 1e-4, "x-height");
+        assert!((fit.map(0.75 * 40.5) - 30.375).abs() < 1e-4, "ascender");
+        assert!(
+            (fit.map(-0.20 * 40.5) - -7.593_75).abs() < 1e-4,
+            "descender"
+        );
+        assert!(fit.map(0.0).abs() < 1e-6, "the baseline never moves");
+    }
+
+    #[test]
+    fn natural_fit_of_a_face_that_already_has_the_authored_proportions_is_the_identity() {
+        let fit = VerticalFit::from_zones_natural(
+            [0.6875, 0.5, 0.75, 0.1875],
+            &zones_at_16([11, 8, 12, 3]),
+            47.25,
+        )
+        .expect("fits");
+        for step in -200..=600 {
+            let y = step as f32 * 0.1;
+            assert!((fit.map(y) - y).abs() < 1e-3, "y = {y}");
+        }
+    }
+
+    #[test]
+    fn natural_fit_refuses_degenerate_substitute_zones_like_the_hinted_one() {
+        let zones = zones_at_16([11, 8, 12, 3]);
+        assert_eq!(
+            VerticalFit::from_zones_natural([0.7, 0.5, 0.7, 0.2], &zones, 40.0),
+            None
+        );
+        assert_eq!(
+            VerticalFit::from_zones_natural([0.7, f32::NAN, 0.75, 0.2], &zones, 40.0),
+            None
+        );
+    }
+
+    /// PowerPoint hints an em of 29.47 px (22.1 pt) and draws 29.60 px (22.2 pt) with
+    /// unhinted outlines (measured: whole-row baselines and crisp heights on one side,
+    /// quarter-pixel positions on the other). `fit_for` is the one place that choice
+    /// is made.
+    #[test]
+    fn the_fit_switches_from_whole_pixel_to_natural_heights_at_the_hinting_threshold() {
+        // Hinted heights are the table's whole rows (the cap height of 11/16 em is
+        // 11.0 at 16 px); the unrounded ones scale with the em.
+        let own = [0.70, 0.50, 0.75, 0.20];
+        let mut zones = zones_at_16([11, 8, 12, 3]);
+        zones.units = [1000, 700, 1100, 300];
+        // 29.4 px: still hinted -- the fit is exactly `from_zones` at 29.
+        let hinted = fit_for(own, 29.4, &zones).expect("fits");
+        assert_eq!(Some(hinted), VerticalFit::from_zones(own, &zones, 29));
+        // 29.5 px and over: natural, at the exact em.
+        let natural = fit_for(own, 29.5, &zones).expect("fits");
+        assert_eq!(
+            Some(natural),
+            VerticalFit::from_zones_natural(own, &zones, 29.5)
+        );
+        let natural_big = fit_for(own, 57.3, &zones).expect("fits");
+        assert_eq!(
+            Some(natural_big),
+            VerticalFit::from_zones_natural(own, &zones, 57.3)
+        );
+        // The natural cap height at 57.3 px is 1000/2048 em, not a whole row.
+        let cap = natural_big.map(0.70 * 57.3);
+        assert!((cap - 1000.0 * 57.3 / 2048.0).abs() < 1e-3, "{cap}");
     }
 
     #[test]

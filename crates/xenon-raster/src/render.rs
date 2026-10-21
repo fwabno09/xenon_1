@@ -4808,6 +4808,44 @@ fn snap_hinted_baseline(exact: f32, text_top_sub: i64, top_frac_sub: i64) -> f32
     top_row + ((exact - text_top) + 0.5).floor()
 }
 
+/// The baseline of a line PowerPoint does NOT hint -- an em of at least
+/// [`GlyphZones::HINTED_BELOW_PPEM`] pixels -- in pixels below the quad's whole-pixel top, on the
+/// quarter-pixel lattice its export draws on.
+///
+/// From that size up PowerPoint draws the real face's unhinted outlines and the baseline is no
+/// longer a pixel row. The export shows two things, measured on the 26 pt Times New Roman "HEIL"
+/// boxes of the hint-threshold deck (`gen_hint_threshold_decks.py`; Arial and Times at 24-44 pt
+/// and the anchored decks agree):
+///
+/// **The position.** The true baseline is the shape's EXACT top plus the text top (inset, and
+/// the free space above an anchored block) plus the rows below the text top, rounded like the
+/// hinted line's -- `round(exact - text_top)`. Nothing is put on the master-unit grid or on a row;
+/// the sum of the two exact terms is what matters (8 of 8 boxes of that deck, and about nine
+/// lines in ten of the anchored decks).
+///
+/// **The lattice.** The export's coverage comes in quarter-pixel steps vertically (and eighths
+/// across), and every edge of a flat stem sits out at the quarter beyond the true one: the
+/// bottom edge is the true baseline taken UP to a quarter (a stem bottom 0.03 to 0.24 px past
+/// it), the top edge the true height taken to the quarter ABOVE it (8 of 8 boxes). This function
+/// returns the bottom edge; the glyphs are then drawn with their natural heights above it, so
+/// the top edge is a quarter lower than the export's about as often as not -- the one part of
+/// the lattice not reproduced.
+///
+/// Whole device pixels at the run's own render scale, like [`snap_hinted_baseline`]; the sum is
+/// done in 1/256 px so an exact quarter cannot flip on float noise.
+fn unhinted_baseline(exact: f32, text_top_sub: i64, top_frac_sub: i64) -> f32 {
+    #[allow(clippy::cast_precision_loss)] // a 1/256 px count, far below 2^24
+    let text_top = text_top_sub as f32 / SUBPX_UNITS_PER_PX as f32;
+    #[allow(clippy::cast_possible_truncation)] // a row count, far below 2^31
+    let rows = ((exact - text_top) + 0.5).floor() as i64;
+    let sum = top_frac_sub + text_top_sub + rows * SUBPX_UNITS_PER_PX;
+    let quarter = SUBPX_UNITS_PER_PX / 4;
+    let up = (sum + quarter - 1).div_euclid(quarter) * quarter;
+    #[allow(clippy::cast_precision_loss)] // a 1/256 px count, far below 2^24
+    let baseline = up as f32 / SUBPX_UNITS_PER_PX as f32;
+    baseline
+}
+
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
 /// describe an unrotated, unflipped rectangle -- the one orientation PowerPoint
 /// hints text in.
@@ -4942,21 +4980,27 @@ fn paint_glyph_run(
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
     let apply_faux_italic = !has_font_override && run.italic;
-    // **PowerPoint's grid-fitted text** (`GlyphRunPaint::glyph_zones`): the
-    // substitute's glyph heights land on the whole-pixel heights the authored
-    // face's hinting reaches, and the line's baseline lands on a whole pixel.
+    // **PowerPoint's fitted text** (`GlyphRunPaint::glyph_zones`): the
+    // substitute's glyph heights land on the heights the authored face reaches,
+    // and the line's baseline lands where PowerPoint puts it. Below
+    // `GlyphZones::HINTED_BELOW_PPEM` that is grid-fitted -- whole-pixel heights
+    // on a baseline that is a pixel row; from there up PowerPoint draws the real
+    // outlines unhinted, so the heights are the face's natural ones and the
+    // baseline sits on a quarter pixel (`unhinted_baseline`).
     // Only an upright run -- a quad whose top edge runs along `x` and whose
     // left edge down `y` -- from a real face with no warp: a rotated or
-    // warped run is drawn through a transform PowerPoint does not hint.
+    // warped run is drawn through a transform PowerPoint does not fit.
+    let upright_real_run = has_font_override && run.warp.is_none() && quad_is_upright(&corners);
     #[allow(clippy::cast_precision_loss)] // 8, far below 2^24
-    let hinted_run = run.glyph_zones.is_some()
-        && has_font_override
-        && run.warp.is_none()
-        && ppem >= GlyphZones::FIRST_PPEM as f32
-        && quad_is_upright(&corners);
+    let fitted_run =
+        run.glyph_zones.is_some() && upright_real_run && ppem >= GlyphZones::FIRST_PPEM as f32;
+    let hinted_run = fitted_run && ppem < GlyphZones::HINTED_BELOW_PPEM;
+    // The quarter-pixel baseline is PowerPoint's renderer at that size, not a property of a
+    // typeface: it holds for a face whose heights were never measured too.
+    let unhinted_run = upright_real_run && ppem >= GlyphZones::HINTED_BELOW_PPEM;
     let glyph_fit = run
         .glyph_zones
-        .filter(|_| hinted_run)
+        .filter(|_| fitted_run)
         .and_then(|zones| crate::glyph::vertical_fit(resolved_font_bytes, ppem, zones));
     let baseline_y = shared_baseline_y.unwrap_or_else(|| {
         #[allow(clippy::cast_precision_loss)]
@@ -4979,6 +5023,12 @@ fn paint_glyph_run(
         let exact = line_number * ppem_step + top_offset_px;
         if hinted_run {
             snap_hinted_baseline(
+                exact,
+                emu_to_subpx_scaled(run.text_top_emu, scale_fx),
+                top_frac_sub,
+            )
+        } else if unhinted_run {
+            unhinted_baseline(
                 exact,
                 emu_to_subpx_scaled(run.text_top_emu, scale_fx),
                 top_frac_sub,
@@ -12618,6 +12668,77 @@ mod tests {
                     assert!(
                         (row - exact).abs() <= 2.0,
                         "exact {exact}, top {top}, frac {frac}: row {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first four boxes of the 26 pt Times New Roman "HEIL" line in the hint-threshold deck
+    /// (`gen_hint_threshold_decks.py`), measured in PowerPoint's own export: a text box 31.496 px
+    /// down (drawn at 31), its text top 4.8, 4.925, 5.05 and 5.175 px below it, the baseline
+    /// 33.48 px below the text top (rounded, 33). The stems end on 69.50, 69.50, 69.75, 69.75;
+    /// the same four boxes in the row of boxes 167.979 px down (drawn at 168) end on 206.50,
+    /// 206.50, 206.75, 206.75.
+    #[test]
+    fn an_unhinted_baseline_is_the_exact_top_and_the_rounded_ascent_taken_up_to_a_quarter() {
+        let frac_of = |exact_px: f32, drawn_px: i64| {
+            let quad_px = [(0, drawn_px); 4];
+            let quad_subpx = [(0, sub_px(exact_px)); 4];
+            shape_top_frac_sub(&quad_px, &quad_subpx)
+        };
+        let insets = [4.8_f32, 4.925, 5.05, 5.175];
+        let top_row = frac_of(31.496, 31);
+        for (inset, want) in insets.into_iter().zip([69.5, 69.5, 69.75, 69.75]) {
+            let y = unhinted_baseline(inset + 33.48, sub_px(inset), top_row);
+            assert_eq!(31.0 + y, want, "inset {inset}");
+        }
+        let second_row = frac_of(167.979, 168);
+        for (inset, want) in [5.3_f32, 5.425, 5.55, 5.675]
+            .into_iter()
+            .zip([206.5, 206.5, 206.75, 206.75])
+        {
+            let y = unhinted_baseline(inset + 33.48, sub_px(inset), second_row);
+            assert_eq!(168.0 + y, want, "inset {inset}");
+        }
+    }
+
+    #[test]
+    fn an_unhinted_baseline_on_a_quarter_stays_and_just_past_it_goes_to_the_next() {
+        // No block top, a whole shape top: round(exact) rows, already on a quarter.
+        assert_eq!(unhinted_baseline(10.25, 0, 0), 10.0);
+        // The shape's top 0.25 px below its drawn pixel: exactly the quarter.
+        assert_eq!(unhinted_baseline(10.25, 0, 64), 10.25);
+        // One sub-pixel (1/256 px) more is past it: up to the next quarter.
+        assert_eq!(unhinted_baseline(10.25, 0, 65), 10.5);
+        // A shape top above its drawn pixel pulls the baseline up the same way.
+        assert_eq!(unhinted_baseline(10.25, 0, -64), 9.75);
+        assert_eq!(unhinted_baseline(10.25, 0, -65), 9.75);
+        assert_eq!(unhinted_baseline(10.25, 0, -63), 10.0);
+    }
+
+    /// The block top and the baseline below it are rounded apart, as for a hinted line, but the
+    /// block top itself is NOT put on the master-unit grid and nothing is rounded to a row.
+    #[test]
+    fn an_unhinted_baseline_keeps_the_text_top_exact_and_rounds_only_the_distance_below_it() {
+        // Text top 4.4 px, baseline 24.4 px below it: 4.4 + 24 = 28.4 -> 28.5.
+        assert_eq!(unhinted_baseline(28.8, sub_px(4.4), 0), 28.5);
+        // 4.6 + 25 = 29.6 -> 29.75.
+        assert_eq!(unhinted_baseline(29.2, sub_px(4.6), 0), 29.75);
+    }
+
+    #[test]
+    fn an_unhinted_baseline_is_always_on_a_quarter_within_a_pixel_and_a_half_of_the_exact_one() {
+        for i in 0..4000 {
+            #[allow(clippy::cast_precision_loss)]
+            let exact = i as f32 / 37.0;
+            for top in [0.0, 3.6, 4.8, 7.2] {
+                for frac in [-128, -37, 0, 64, 128] {
+                    let y = unhinted_baseline(exact, sub_px(top), frac);
+                    assert_eq!(y * 4.0, (y * 4.0).round(), "exact {exact}, top {top}");
+                    assert!(
+                        (y - exact).abs() <= 1.5,
+                        "exact {exact}, top {top}, frac {frac}: baseline {y}"
                     );
                 }
             }

@@ -166,17 +166,21 @@ pub enum TextDecoration {
     Double,
 }
 
-/// The **hinted vertical zones** of the typeface a run was authored in: the whole-
-/// pixel heights PowerPoint's grid-fitted text rendering reaches for a flat-topped
-/// capital (`H`), a lower-case `x`, an ascender stem (`l`) and a descender tail (`p`),
-/// at every integer em size from [`Self::FIRST_PPEM`] for [`Self::PPEMS`] sizes.
+/// The **vertical zones** of the typeface a run was authored in: the whole-pixel heights
+/// PowerPoint's grid-fitted text rendering reaches for a flat-topped capital (`H`), a
+/// lower-case `x`, an ascender stem (`l`) and a descender tail (`p`) at every integer em
+/// size from [`Self::FIRST_PPEM`] to [`Self::HINTED_BELOW_PPEM`], and the face's natural
+/// heights, in `1/2048` em, for every size above it.
 ///
-/// PowerPoint exports text rendered with the font's own TrueType hinting, so at an
-/// integer em size in pixels each of those four heights is a whole number of rows with
-/// a crisp edge, and the baseline sits on a pixel row. This engine draws unhinted
-/// outlines of a *substitute* face whose own heights differ by a few percent (Carlito's
-/// capitals are 0.6417 em against Calibri's 0.6347), so on an 18 pt line the capitals
-/// come out 15.5 rows tall and soft where PowerPoint's are 15 rows and crisp.
+/// Below [`Self::HINTED_BELOW_PPEM`] PowerPoint exports text rendered with the font's own
+/// TrueType hinting, so at an integer em size in pixels each of those four heights is a
+/// whole number of rows with a crisp edge, and the baseline sits on a pixel row. This
+/// engine draws unhinted outlines of a *substitute* face whose own heights differ by a few
+/// percent (Carlito's capitals are 0.6417 em against Calibri's 0.6347), so on an 18 pt
+/// line the capitals come out 15.5 rows tall and soft where PowerPoint's are 15 rows and
+/// crisp. From that size up PowerPoint stops hinting: the real face's outlines are drawn
+/// as they are, at the baseline's quarter-pixel position, so the heights to aim for are
+/// the unrounded ones (`units * ppem / 2048`, [`Self::natural_height_px`]).
 ///
 /// Carried on a run, and only when the authored typeface is one whose zones were
 /// measured (`xenon_core::glyph_zones`' own table); `None` leaves the run exactly as it
@@ -191,7 +195,9 @@ pub enum TextDecoration {
 /// height in `1/2048` em, exact; `deltas[zone]` has one byte per integer size, and the
 /// byte is `b'3'` plus the difference between the hinted whole-pixel height and
 /// `floor(units * size / 2048)` (`b'3'` is "the floor", `b'4'` "one row more").
-/// Outside the covered sizes the height is the unhinted one rounded.
+/// Outside the covered sizes the height is the unhinted one rounded. (The table was
+/// measured up to 135 px to the em, before it was known that PowerPoint hints only below
+/// [`Self::HINTED_BELOW_PPEM`]; the bytes above that size are kept but not consulted.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlyphZones {
     /// `[cap height, x-height, ascender, descender depth]`, each in `1/2048` em.
@@ -208,9 +214,30 @@ impl GlyphZones {
     pub const FIRST_PPEM: u32 = 8;
     /// How many consecutive integer em sizes the tables cover.
     pub const PPEMS: u32 = 128;
+    /// The em size, in device pixels, from which PowerPoint no longer hints. Measured over
+    /// 22.0 to 22.5 pt in tenths of a point, in Arial, Times New Roman and Calibri alike: an
+    /// em of 29.47 px (22.1 pt) still has its baseline on a pixel row and whole-pixel heights,
+    /// one of 29.60 px (22.2 pt) has its baseline on a quarter pixel and the real face's
+    /// unrounded heights -- the rounded em, 30, is where the switch is. At and above it a run
+    /// is aimed at [`Self::natural_height_px`] at its exact em and its baseline is not
+    /// snapped to a row.
+    pub const HINTED_BELOW_PPEM: f32 = 29.5;
+
+    /// The authored face's UNHINTED height of `zone` (`0` cap height, `1` x-height, `2`
+    /// ascender, `3` descender depth) at an em of `ppem` pixels, any real size: `units *
+    /// ppem / 2048`, not rounded. What PowerPoint draws from [`Self::HINTED_BELOW_PPEM`] up.
+    ///
+    /// # Panics
+    ///
+    /// If `zone` is not in `0..4`.
+    #[must_use]
+    pub fn natural_height_px(&self, zone: usize, ppem: f32) -> f32 {
+        f32::from(self.units[zone]) * ppem / 2048.0
+    }
 
     /// The whole-pixel height of `zone` (`0` cap height, `1` x-height, `2` ascender,
-    /// `3` descender depth) at an integer em size of `ppem` pixels.
+    /// `3` descender depth) at an integer em size of `ppem` pixels, where PowerPoint
+    /// hints (below [`Self::HINTED_BELOW_PPEM`]).
     ///
     /// # Panics
     ///
@@ -259,22 +286,29 @@ pub struct GlyphRunPaint {
     /// natural tracking. See `xenon_core::fonts::
     /// typeface_width_scale_pct1000` for where the ratios come from.
     pub width_scale_pct1000: i32,
-    /// The authored typeface's own hinted vertical zones, or `None` when it has none
+    /// The authored typeface's own vertical zones, or `None` when it has none
     /// measured (every typeface but Calibri, Arial, Times New Roman, Courier New and
     /// Cambria today, and every synthetic run). See [`GlyphZones`] for what `Some`
-    /// changes: the substitute's glyph heights and the line's baseline both land on
-    /// whole pixels, as PowerPoint's do. Applies only to an upright, unwarped run
-    /// drawn from a real face at least [`GlyphZones::FIRST_PPEM`] pixels to the em.
+    /// changes: the substitute's glyph heights and the line's baseline both land where
+    /// PowerPoint's do -- on whole pixels below [`GlyphZones::HINTED_BELOW_PPEM`], at the
+    /// face's natural heights and a quarter-pixel baseline from there up. Applies only to
+    /// an upright, unwarped run drawn from a real face at least
+    /// [`GlyphZones::FIRST_PPEM`] pixels to the em. (The quarter-pixel baseline of an
+    /// em of [`GlyphZones::HINTED_BELOW_PPEM`] and more is applied to such a run whether
+    /// or not it has zones: it is the renderer's, not the typeface's.)
     pub glyph_zones: Option<&'static GlyphZones>,
     /// Where the shape's text BLOCK starts, in EMU below the shape's own top edge: the top inset
     /// for top-anchored text (the first line's top is then at `shape top + this`), the inset plus
     /// the free space above the block for centre- and bottom-anchored text.
     ///
-    /// Only read for a run with [`Self::glyph_zones`]. PowerPoint places a hinted line on
-    /// `round(block top) + round(offset of the baseline within the block)`, the block's top taken
-    /// on its master-unit grid from the shape's EXACT top: the two are rounded separately, so the
-    /// painter needs the block's top apart from the baseline it already has (see
-    /// `crate::render`'s `snap_hinted_baseline`). `0` makes the rule `round(baseline)`.
+    /// Only read for an upright run from a real face that PowerPoint fits: a run with
+    /// [`Self::glyph_zones`] below [`GlyphZones::HINTED_BELOW_PPEM`], any run from there up.
+    /// PowerPoint places a hinted line on `round(block top) + round(offset of the baseline within
+    /// the block)`, the block's top taken on its master-unit grid from the shape's EXACT top: the
+    /// two are rounded separately, so the painter needs the block's top apart from the baseline
+    /// it already has (see `crate::render`'s `snap_hinted_baseline`; an unhinted line takes the
+    /// block's exact top and a quarter pixel, `unhinted_baseline`). `0` makes the rule
+    /// `round(baseline)`.
     pub text_top_emu: i64,
     /// This run's own 0-based line position within its owning shape
     /// (`xenon_core::text::ResolvedTextRun::paragraph_index`, carried
@@ -8600,5 +8634,36 @@ mod tests {
         let zones = zones_of(['3'; 4]);
         let huge = zones.height_px(0, u32::MAX);
         assert!(huge.is_finite() && huge > 2.0e9);
+    }
+
+    /// Above the hinting threshold nothing is rounded and nothing is looked up: the
+    /// height is `units * ppem / 2048` at the exact, fractional em.
+    #[test]
+    fn natural_zone_heights_are_the_units_at_the_exact_em_and_not_rounded() {
+        let zones = zones_of(['3'; 4]);
+        // Calibri's capital, 1300 units: 25.390625 at 40 px, 21.1567 at 33.33.
+        assert!((zones.natural_height_px(0, 40.0) - 25.390_625).abs() < 1e-5);
+        assert!((zones.natural_height_px(0, 33.33) - 21.156_74).abs() < 1e-4);
+        // The four zones are their own units.
+        assert!((zones.natural_height_px(1, 64.0) - 956.0 / 32.0).abs() < 1e-4);
+        assert!((zones.natural_height_px(2, 64.0) - 1393.0 / 32.0).abs() < 1e-4);
+        assert!((zones.natural_height_px(3, 64.0) - 364.0 / 32.0).abs() < 1e-4);
+        // The table's hinted bytes play no part in it.
+        let other = zones_of(['9'; 4]);
+        assert_eq!(
+            zones.natural_height_px(0, 41.7),
+            other.natural_height_px(0, 41.7)
+        );
+    }
+
+    /// The measured edge of PowerPoint's hinting: a 22.1 pt em (29.47 px) is still on
+    /// whole rows, a 22.2 pt one (29.60 px) is not.
+    #[test]
+    fn the_hinting_threshold_sits_between_the_last_hinted_and_first_unhinted_measured_sizes() {
+        let px = |pt: f32| pt * 96.0 / 72.0;
+        assert!(px(22.1) < GlyphZones::HINTED_BELOW_PPEM);
+        assert!(px(22.2) >= GlyphZones::HINTED_BELOW_PPEM);
+        // Sizes the rounded em decides the same way.
+        assert_eq!(GlyphZones::HINTED_BELOW_PPEM.round(), 30.0);
     }
 }
