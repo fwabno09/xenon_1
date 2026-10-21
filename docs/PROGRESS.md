@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint stops hinting at 29.5 px to the em: natural heights and a
+  quarter-pixel baseline above it** (branch `fidelity/vertical-glyph-fit`, on
+  the entry below; not merged). The engine fitted every run of a measured
+  typeface to whole-pixel heights on a whole-row baseline, at every size up to
+  135 px to the em. The oracle
+  (`tools/ppt-calibration/gen_hint_threshold_decks.py`: "HEIL" in Arial, Times
+  New Roman, Calibri and Courier New, eight boxes per slide whose inset steps
+  through a pixel, 18-26 pt, then 22.0-22.5 pt in tenths) says hinting ENDS:
+  29.47 px (22.1 pt) has every baseline on a whole row and whole-pixel heights,
+  29.60 px (22.2 pt) has none, in all three faces tested at that step. Above it
+  the export is drawn unhinted: coverage comes in quarter-pixel steps down the
+  page and eighths across (raw edge values 64/128/191 vertically, multiples of
+  32 across), a stem's two edges sit out at the quarter BEYOND the true ones,
+  and the heights are the real face's own, not whole rows (Arial at 34.7 px
+  draws 25.0-25.25 rows against the hinted 25; Times 26 pt 23.25 against 23).
+  **Baseline:** the true baseline is the shape's EXACT top + the text top +
+  `round(ascent)` (8 of 8 boxes; the engine's `exact - text_top` rounded as for
+  a hinted line, nothing on the master-unit grid) and the bottom edge the
+  export shows is that taken UP to a quarter (0.03-0.24 px past it); the top
+  edge is the true height taken down to the quarter above it. **Heights:** the
+  authored face's natural `units * ppem / 2048` at the exact em, no table
+  lookup (`GlyphZones::natural_height_px`, `VerticalFit::from_zones_natural`;
+  the table's bytes above 29 px are kept and no longer read).
+
+  **Seven variants were scored over all 3,383 points** against the previous
+  tip (+ is worse): drawing large text exactly with no fit **+93.36**, adding
+  the baseline rule **+36.16** (without the quarter **+75.44**); fitting to the
+  natural heights with the rule **-25.08**, without the quarter **-2.84**,
+  without the rule (exact baseline) **+13.72**; and the same as the first of
+  those with the quarter baseline applied to EVERY typeface, not just the
+  measured ones, **-26.45**. Reading: the fit is what the large text needs
+  (Carlito's and Liberation's proportions are a few percent off the authored
+  faces', as at small sizes), the rule is worth ~39 points on its own, and the
+  quarter is not optional. The quarter-pixel baseline is the renderer's, not
+  the typeface's, so it is applied to any upright, unwarped run drawn from a
+  real face (`unhinted_run`); the fit still needs a measured table
+  (`fitted_run`).
+
+  **Measured over all 3,383 points against the entry below's tip: 960
+  byte-identical, 2,423 changed, 532 better, 31 worse by at most 0.154, net
+  -26.45, none worse by 0.5; corpus 1154.468 -> 1128.018.** The largest wins
+  are the three `poi_45541`/`_45545` decks and `poi_alterman_security` slide 6
+  (-0.4 each); `poi_customGeo` slide 5 is the worst (+0.154). Edges against
+  the export over 500 sampled slides (stems of 20+ rows, quarter-pixel
+  matches): bottom edge within 1/8 px 65% -> 68%, top edge 39% -> 73%, stem
+  height 35% -> 65%; mean absolute error bottom 0.183 -> 0.132, top 0.249 ->
+  0.126, height 0.316 -> 0.160. The full workspace suite fails exactly the 11
+  tests that already failed.
+
+  **Open, in order:** (1) the top edge: the export's flat top sits at the
+  quarter ABOVE the true height and ours at the natural one, so about a
+  quarter of the tops are still a quarter low; it needs the line's unrounded
+  baseline in the fit (the targets depend on its fraction). (2) The text-top
+  convention in the unhinted regime (exact here, the master-unit grid below
+  29.5 px) was not scored against the grid. (3) Hinted text of a typeface
+  without a table still keeps the exact baseline (Verdana 7.5% of corpus
+  characters, Lucida 4.8%, Corbel, Gill Sans). (4) The eighth-pixel
+  horizontal levels are not reproduced.
 - **Anchored text and the shape's exact top follow PowerPoint's master-unit
   grid** (branch `fidelity/vertical-glyph-fit`, on the entry below; not
   merged). Two gaps in the baseline snap, one calibration sweep for both. (1)
