@@ -13026,7 +13026,8 @@ fn build_glyph_runs(
         };
         // Where this shape's text block starts below the shape's top edge
         // (`GlyphRunPaint::text_top_emu`): its top inset when the text is
-        // top-anchored, nothing for a centred or bottom-anchored block.
+        // top-anchored; a centred or bottom-anchored block gets its own top
+        // from the anchor pass below, which overwrites this.
         let text_top_emu = if matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
             0
         } else {
@@ -13189,21 +13190,32 @@ fn build_glyph_runs(
         // every baseline of this shape now final, re-anchor the whole
         // line stack for `ctr`/`b` by one uniform delta. The text block's
         // own extent is measured off the finalized baselines themselves
-        // -- top = first baseline minus the first line's full (unscaled)
-        // winAscent, bottom = last baseline plus the last line's full
-        // (unscaled) winDescent -- and the block is placed at
+        // -- top = first baseline minus the first line's own
+        // first-baseline ascent (`first_baseline_ascent_at_spacing_pct1000`
+        // of ITS spacing), bottom = last baseline plus the last line's
+        // full (unscaled) line-box descent -- and the block is placed at
         // `(inner_h - block_h) * f` below the top inset (f = 1/2 for
         // `ctr`, 1 for `b`; inner_h = shape height minus both vertical
-        // insets). **Unscaled deliberately, including for a title's own
-        // 85% `line_spacing_pct1000`**: measured against the real
-        // PowerPoint export of `Test_Examples/pptx/
-        // poi_bug58144-headers-footers-2007.pptx` slide1 (960x720), the
-        // full-metric block predicts the ctr-anchored 44pt title's ink
-        // within ~1px (+44.9px computed vs +44 measured) where the
-        // 85%-scaled block lands ~2px high (+41.9px) -- PowerPoint's own
-        // anchoring measures the line cell, not the squeezed first-
-        // baseline placement. `Top` (and `Justify`/`Distribute`, both
-        // top-anchored in effect for this narrow slice) shifts nothing --
+        // insets).
+        //
+        // **Measured against PowerPoint** (`tools/ppt-calibration/
+        // gen_anchored_spacing_decks.py`: centre- and bottom-anchored boxes
+        // of 1 and 3 lines at `a:lnSpc` 80/90/100/120% in Arial, Calibri and
+        // Times New Roman, 6 912 lines): the block is `(n-1)*H + alpha(s) +
+        // d` -- `H = 1.2 s` em a line box, `alpha` the first baseline, `d` the
+        // face's own descent -- and every baseline row is `round(block top)
+        // + round(alpha + k*H)`. At 100% that is the `n * 1.2` em this pass
+        // always used, so single-spaced text does not move; an `a:lnSpc`
+        // other than 100% did (the block was 0.1 em short at 120%, and the
+        // model it replaces needed `n * H` to fit at all: 0.1% of the 120%
+        // cells against 94.3%). Every entry's `GlyphRunPaint::text_top_emu`
+        // becomes this block's own top, which is what the baseline snap
+        // rounds. (The previous reading was "unscaled deliberately",
+        // measured on `poi_bug58144-headers-footers-2007.pptx` slide1
+        // against a first-baseline model that was itself 0.04-0.11 em out
+        // under any spacing; that slide's single-spaced title is
+        // unchanged.) `Top` (and `Justify`/`Distribute`, both top-anchored
+        // in effect for this narrow slice) shifts nothing --
         // byte-identical to every render before this pass existed. A
         // shape missing from the scene, or font bytes without usable
         // OS/2 metrics, skips the shift entirely (REL-REQ-5: degrade to
@@ -13233,8 +13245,28 @@ fn build_glyph_runs(
             {
                 let b_first = baseline_of(first);
                 let b_last = baseline_of(last);
+                // The block starts one first-baseline ascent above the first
+                // baseline: PowerPoint's own, at this line's spacing -- the
+                // face's unscaled one for an exact `a:spcPts` line, whose box
+                // has its own rule.
+                let first_spacing_pct1000 = first_line_spacing_pct1000
+                    .saturating_sub(i64::from(shape_ln_spc_reduction.unwrap_or(0).max(0)))
+                    .max(0);
+                let block_ascent_pct1000 = if gaps
+                    .first()
+                    .and_then(|g| g.authored_exact_ln_spc_emu)
+                    .is_some()
+                {
+                    asc_pct1000
+                } else {
+                    crate::text::first_baseline_ascent_at_spacing_pct1000(
+                        asc_pct1000,
+                        first_spacing_pct1000,
+                    )
+                };
                 let ascent_emu = round_emu(
-                    i128::from(i64::from(first.sz_centipt) * 127) * i128::from(asc_pct1000),
+                    i128::from(i64::from(first.sz_centipt) * 127)
+                        * i128::from(block_ascent_pct1000),
                     100_000,
                 );
                 let descent_emu = round_emu(
@@ -13294,6 +13326,12 @@ fn build_glyph_runs(
                     AnchorKind::Center => round_emu(i128::from(free_emu), 2),
                     _ => free_emu,
                 };
+                // The block's own top, below the shape's top edge: what the
+                // baseline snap rounds (`GlyphRunPaint::text_top_emu`).
+                let block_text_top_emu = insets.t.saturating_add(block_top_emu);
+                for (_, g) in &mut out[k..end] {
+                    g.text_top_emu = block_text_top_emu;
+                }
                 // The first line of the block is now the leading
                 // blank, so the first line that carries text starts one
                 // whole leading run below the block's own top.
@@ -18767,6 +18805,94 @@ mod build_glyph_runs_wrapping_tests {
     // -- vertical anchor (`TextInsets::anchor`, the end-of-vertical-pass
     // re-anchor -- see `build_glyph_runs`'s own doc comment for the
     // `poi_bug58144-headers-footers-2007.pptx` fixture evidence) --
+
+    /// The anchored block's own top reaches the baseline snap: the top inset for
+    /// top-anchored text, the inset plus the free space above the block for centred
+    /// and bottom-anchored text -- the value `snap_hinted_baseline` rounds, on the
+    /// master-unit grid, from the shape's exact top.
+    #[test]
+    fn build_glyph_runs_carries_the_anchored_blocks_own_top_for_the_baseline_snap() {
+        let shape_id = ObjectId::from_key("anchor_text_top#1");
+        let sz_centipt = 1800;
+        let shape_h_emu = 914_400i64;
+        let (t, b) = (45_720i64, 91_440i64);
+        let render = |anchor| {
+            let run = run_with_text(shape_id, 0, 0, "Hello world", sz_centipt);
+            let width = total_advance(&run.glyphs_emu) + 1_000_000;
+            let scene = scene_with_shape_width(shape_id, width);
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    t,
+                    b,
+                    line_spacing_pct1000: 100_000,
+                    anchor,
+                    ..TextInsets::ZERO
+                },
+            )];
+            build_glyph_runs(vec![run], &[], &[], &insets, &[], &[], &scene)
+        };
+        let (asc_pct1000, desc_pct1000) =
+            crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+                .expect("bundled font has OS/2");
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)
+            + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        let free_emu = shape_h_emu - t - b - block_h_emu;
+        assert_eq!(render(AnchorKind::Top)[0].1.text_top_emu, t);
+        assert_eq!(
+            render(AnchorKind::Center)[0].1.text_top_emu,
+            t + round_emu(i128::from(free_emu), 2)
+        );
+        assert_eq!(render(AnchorKind::Bottom)[0].1.text_top_emu, t + free_emu);
+    }
+
+    /// An anchored block under a line spacing other than 100% starts one
+    /// first-baseline ascent -- PowerPoint's own, at that spacing -- above its
+    /// first baseline, not one unscaled line-box ascent: the block is
+    /// `(n-1)*H + alpha(s) + d`, measured on 6 912 anchored lines. At 120% that
+    /// is 0.1 em more than the unscaled block this pass used.
+    #[test]
+    fn build_glyph_runs_sizes_an_anchored_block_by_the_spacing_aware_first_baseline() {
+        let shape_id = ObjectId::from_key("anchor_spacing_block#1");
+        let sz_centipt = 1800;
+        let shape_h_emu = 914_400i64;
+        let render = |anchor| {
+            let run = run_with_text(shape_id, 0, 0, "Hello world", sz_centipt);
+            let width = total_advance(&run.glyphs_emu) + 1_000_000;
+            let scene = scene_with_shape_width(shape_id, width);
+            let insets = [(
+                shape_id,
+                TextInsets {
+                    line_spacing_pct1000: 120_000,
+                    anchor,
+                    ..TextInsets::ZERO
+                },
+            )];
+            build_glyph_runs(vec![run], &[], &[], &insets, &[], &[], &scene)
+        };
+        let (asc_pct1000, desc_pct1000) =
+            crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+                .expect("bundled font has OS/2");
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let alpha_pct1000 =
+            crate::text::first_baseline_ascent_at_spacing_pct1000(asc_pct1000, 120_000);
+        let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(alpha_pct1000), 100_000)
+            + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        let top = render(AnchorKind::Top);
+        let ctr = render(AnchorKind::Center);
+        assert_eq!(
+            ctr[0].1.line_top_offset_emu - top[0].1.line_top_offset_emu,
+            round_emu(i128::from(shape_h_emu - block_h_emu), 2),
+            "the free space is the shape less the spacing-aware block"
+        );
+        let unscaled_block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)
+            + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        assert_ne!(
+            block_h_emu, unscaled_block_h_emu,
+            "at 120% the two blocks differ"
+        );
+    }
 
     /// A ctr-anchored single-line shape shifts down by exactly
     /// `(inner_h - block_h)/2` past its top-anchored placement, and a

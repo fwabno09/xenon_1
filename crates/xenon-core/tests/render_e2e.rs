@@ -2714,7 +2714,11 @@ fn real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_with_no_ops
         .expect("the filled shape is also geometry-resolved");
     let (min_x, min_y, max_x, max_y) = shape.device_aabb();
     let cx = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
-    let cy = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+    // A quarter of the way down, not the exact centre: this shape's own text is
+    // centred, so its middle rows are ink and the geometric centre is a coin flip
+    // between the fill and a glyph -- which row the text lands on moved by one when
+    // the baseline snap started following PowerPoint's own rule.
+    let cy = xenon_layout::math::emu_to_px(min_y + (max_y - min_y) / 4) as u32;
 
     let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
@@ -2723,9 +2727,9 @@ fn real_world_style_ref_only_fillref_resolves_through_the_phclr_slot_with_no_ops
     assert_eq!(
         &pixels[idx..idx + 4],
         &[0x70, 0xAD, 0x47, 0xFF],
-        "the rendered PNG's actual pixel color at the shape's center \
-         (well inside the stroke outline, unlike the edge samples the \
-         lnRef tests above use)"
+        "the rendered PNG's actual pixel color a quarter of the way down the \
+         shape, centred across it (well inside the stroke outline and clear of \
+         its text, unlike the edge samples the lnRef tests above use)"
     );
 }
 

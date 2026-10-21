@@ -2744,6 +2744,7 @@ fn paint_scene(
         // recorded for that line, so re-recording it would be redundant,
         // never different.
         let mut line_baselines: Vec<(u32, f32)> = Vec::new();
+        let top_frac_sub = shape_top_frac_sub(quad_px, quad_subpx);
         for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
             let same_line = current_line == Some(run.line_index);
             let start_pen_x = if same_line { pen_x } else { None };
@@ -2775,6 +2776,7 @@ fn paint_scene(
                 start_pen_x,
                 shared_baseline_y,
                 metafile_faces,
+                top_frac_sub,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -4736,48 +4738,74 @@ fn paint_one_glyph_outline(
     }
 }
 
-/// Where PowerPoint's grid-fitted text puts a line's baseline, in the shape's own
-/// local frame, from the baseline this engine computes (`exact`) and where the
-/// text block starts (`text_top`; both in device px below the shape's top):
-/// `round(text_top) + round(exact - text_top)`.
+/// PowerPoint's layout unit: 1/576 inch, a sixth of a pixel at 96 DPI (a point is eight).
+const MASTER_UNITS_PER_PX: i64 = 6;
+
+/// A shape's EXACT top relative to the whole-pixel top its quad is drawn at, in 1/256 px --
+/// `-81` for a shape at 193.6822 px whose quad sits at 194 (`-0.316`).
+fn shape_top_frac_sub(quad_px: &[(i64, i64); 4], quad_subpx: &[(i64, i64); 4]) -> i64 {
+    quad_subpx[0].1 - quad_px[0].1 * SUBPX_UNITS_PER_PX
+}
+
+/// Where PowerPoint's grid-fitted text puts a line's baseline, in the shape's own local frame,
+/// from the baseline this engine computes (`exact`, device px below the whole-pixel top of the
+/// shape's quad), where the text block starts (`text_top_sub`, 1/256 px below the shape's top)
+/// and the shape's exact top (`top_frac_sub`, see [`shape_top_frac_sub`]):
+/// `round(shape top + round(text top to whole master units)) + round(exact - text top)`.
 ///
 /// **Measured against PowerPoint itself, not fitted to this engine's output.**
-/// `tools/ppt-calibration` generates decks whose text boxes sit at 24 sub-pixel
-/// phases of the top inset and exports them through PowerPoint's own COM
-/// exporter. For Arial, Times New Roman and bold Calibri (14 sizes each) and
-/// Courier New (8) the first baseline's row is `round(Y0) + round(a)`, with `Y0`
-/// the shape's whole-pixel top plus its inset and `a` the first line's ascent: a
-/// pure threshold at `x.5` of `Y0`, found to within 0.02 px. Later lines of a
-/// 100%-spaced box follow `round(Y0) + round(a + n * pitch)` (84.7% of 288
-/// lines; rounding the baseline alone gets 72.9%). The inset and the rest of the
-/// way down to the baseline are rounded separately, which is why this takes the
-/// block's top apart from the baseline instead of rounding the baseline alone.
+/// `tools/ppt-calibration` generates decks whose text boxes sit at 24 sub-pixel phases of the top
+/// inset and exports them through PowerPoint's own COM exporter. For Arial, Times New Roman and
+/// bold Calibri (14 sizes each) and Courier New (8) the first baseline's row of a top-anchored
+/// box is `round(Y0) + round(a)`, with `Y0` the shape's top plus its inset and `a` the first
+/// line's ascent: a pure threshold at `x.5` of `Y0`, found to within 0.02 px. Later lines of a
+/// 100%-spaced box follow `round(Y0) + round(a + n * pitch)` (84.7% of 288 lines; rounding the
+/// baseline alone gets 72.9%). The block's top and the rest of the way down to the baseline are
+/// rounded separately, which is why this takes the block's top apart from the baseline.
 ///
-/// **Why it replaced a bias.** This snap began as an empirical one: the whole
-/// pixel at or below `exact + 43/256`, a sixth of a pixel, PowerPoint's own
-/// layout unit. That was the best one-number rule over a 664-slide subset (-15.1
-/// against -8.3 for no bias and +18.0 for rounding to nearest), and what it was
-/// absorbing was this engine's Calibri ascent, 0.016 em too high:
-/// `xenon_core::fonts::typeface_win_ascent_descent_ratios_pct1000`'s Calibri row
-/// is the other half of this change, and neither half pays alone. Against the
-/// bias rule's -21.18 on that subset, this rule alone scored +46.31 and with the
-/// row -28.71; over all 3 383 measurement points the pair moves blur by -10.94,
-/// 146 slides better and 63 worse, 3 156 untouched.
+/// **Anchored text follows the same rule with the block's own top.** Centre- and
+/// bottom-anchored boxes of 1 and 3 lines at `a:lnSpc` 80/90/100/120% in three typefaces
+/// (`gen_anchored_spacing_decks.py`, 6 912 measured lines) fit
+/// `round(block top) + round(alpha + k * H)` on 94.2% of lines (98% at 14 and 18pt, 87% at
+/// 24pt, every miss one row low), the block top being the shape's EXACT top plus inset plus the
+/// free space above the block. The rule needs `text_top` to be that block top for them -- and it
+/// needs the shape's exact top for every shape: with the usual 4.8 px inset it moves the row of
+/// the roughly one text box in six whose top sits more than a third of a pixel above its
+/// whole-pixel quad.
 ///
-/// **What it does not model.** `text_top` is the top inset for top-anchored text
-/// and zero for centred and bottom-anchored text, whose block top depends on the
-/// box height, so the rule there is plain `round(exact)` -- which is not what
-/// PowerPoint does either, no simple rule fitting anchored text. The slides it
-/// makes worse are the ones whose `exact` is itself off: `a:lnSpc` under 100%
-/// (this engine scales the first ascent by the factor, PowerPoint does not),
-/// exact-point spacing, autofit and centred boxes. Rounding is half-up.
+/// **The grid.** The text top (an inset of 4.8 px is 28.8 master units) is a whole number of
+/// master units before PowerPoint adds it to the shape's top and rounds the sum to a pixel; the
+/// shape's top is not. Seven conventions for the pair were scored over all 3 383 points against
+/// the continuous sum (-16.20): quantising only the text top **-16.85**, quantising both -12.73
+/// (round) or -10.83 / -8.09 (ceil / floor), rounding the top alone -16.24. The slides that
+/// decide it sit on an exact half: `poi_aptia` slide 4's body, top 193.68 px (1162.09 units) +
+/// 29 = 198.52 px, has the export's baseline on row 199 (up); `poi_60810` slides 15 and 17,
+/// 88.63 px (531.80 units) + 29 = 93.47 px, on 93 (down) -- a sum of two quantised terms is
+/// exactly 93.5 in both and cannot tell them apart. Truncating the top and rounding the text
+/// top is the same rule (the threshold is the same whole unit).
 ///
-/// Whole device pixels at the run's own render scale, so a render at scale 2
-/// snaps to the 2x grid exactly as a 2x export would. An upright quad's top-left
-/// corner is a whole device pixel (`quad_px` is whole pixels), so a whole local
-/// row IS a whole device row.
-fn snap_hinted_baseline(exact: f32, text_top: f32) -> f32 {
-    (text_top + 0.5).floor() + ((exact - text_top) + 0.5).floor()
+/// **Why it replaced a bias.** This snap began as an empirical one: the whole pixel at or below
+/// `exact + 43/256`, a sixth of a pixel. That was the best one-number rule over a 664-slide
+/// subset, and what it was absorbing was this engine's Calibri ascent, 0.016 em too high:
+/// `xenon_core::fonts::typeface_win_ascent_descent_ratios_pct1000`'s Calibri row is the other
+/// half of that change, and neither half paid alone.
+///
+/// Whole device pixels at the run's own render scale, so a render at scale 2 snaps to the 2x grid
+/// exactly as a 2x export would. Rounding is half-up. The sum is done in integers, in
+/// 1/1536 px (a master unit is 256 of them, a sub-pixel 6), so an exact half cannot flip on float
+/// noise.
+fn snap_hinted_baseline(exact: f32, text_top_sub: i64, top_frac_sub: i64) -> f32 {
+    // The text top on the master-unit grid (whole units, half-up), in 1/1536 px.
+    let text_top_mu = (text_top_sub * MASTER_UNITS_PER_PX + SUBPX_UNITS_PER_PX / 2)
+        .div_euclid(SUBPX_UNITS_PER_PX);
+    let sum = text_top_mu * SUBPX_UNITS_PER_PX + top_frac_sub * MASTER_UNITS_PER_PX;
+    let per_px = SUBPX_UNITS_PER_PX * MASTER_UNITS_PER_PX;
+    let top_row = (sum + per_px / 2).div_euclid(per_px);
+    #[allow(clippy::cast_precision_loss)] // device rows, far below 2^24
+    let top_row = top_row as f32;
+    #[allow(clippy::cast_precision_loss)] // a 1/256 px count, far below 2^24
+    let text_top = text_top_sub as f32 / SUBPX_UNITS_PER_PX as f32;
+    top_row + ((exact - text_top) + 0.5).floor()
 }
 
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
@@ -4803,6 +4831,7 @@ fn paint_glyph_run(
     start_pen_x: Option<f32>,
     shared_baseline_y: Option<f32>,
     metafile_faces: &dyn crate::wmf::WmfFaces,
+    top_frac_sub: i64,
 ) -> (f32, f32) {
     // This run own horizontal glyph stretch (`GlyphRunPaint::
     // width_scale_pct1000`): `1.0` for every metric-identical
@@ -4949,10 +4978,11 @@ fn paint_glyph_run(
             / SUBPX_UNITS_PER_PX as f32;
         let exact = line_number * ppem_step + top_offset_px;
         if hinted_run {
-            #[allow(clippy::cast_precision_loss)]
-            let text_top_px =
-                emu_to_subpx_scaled(run.text_top_emu, scale_fx) as f32 / SUBPX_UNITS_PER_PX as f32;
-            snap_hinted_baseline(exact, text_top_px)
+            snap_hinted_baseline(
+                exact,
+                emu_to_subpx_scaled(run.text_top_emu, scale_fx),
+                top_frac_sub,
+            )
         } else {
             exact
         }
@@ -12512,41 +12542,84 @@ mod tests {
 
     // -- PowerPoint's grid-fitted baseline ----------------------------------
 
+    /// 1/256 px units of a device-pixel length, for the tests below.
+    fn sub_px(px: f32) -> i64 {
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = (px * 256.0).round() as i64;
+        sub
+    }
+
     #[test]
     fn a_hinted_baseline_with_no_block_top_rounds_half_up_to_a_whole_row() {
-        assert_eq!(snap_hinted_baseline(100.0, 0.0), 100.0);
-        assert_eq!(snap_hinted_baseline(100.49, 0.0), 100.0);
-        assert_eq!(snap_hinted_baseline(100.5, 0.0), 101.0);
-        assert_eq!(snap_hinted_baseline(100.99, 0.0), 101.0);
-        assert_eq!(snap_hinted_baseline(101.0, 0.0), 101.0);
+        assert_eq!(snap_hinted_baseline(100.0, 0, 0), 100.0);
+        assert_eq!(snap_hinted_baseline(100.49, 0, 0), 100.0);
+        assert_eq!(snap_hinted_baseline(100.5, 0, 0), 101.0);
+        assert_eq!(snap_hinted_baseline(100.99, 0, 0), 101.0);
+        assert_eq!(snap_hinted_baseline(101.0, 0, 0), 101.0);
     }
 
     #[test]
     fn the_blocks_top_and_the_baseline_below_it_are_rounded_separately() {
         // An inset of 4.4 px with the baseline 24.4 px below it is 4 + 24; the
         // sum, 28.8, would round to 29.
-        assert_eq!(snap_hinted_baseline(28.8, 4.4), 28.0);
+        assert_eq!(snap_hinted_baseline(28.8, sub_px(4.4), 0), 28.0);
         // 4.6 + 24.6 is 5 + 25, where the sum, 29.2, would round to 29.
-        assert_eq!(snap_hinted_baseline(29.2, 4.6), 30.0);
+        assert_eq!(snap_hinted_baseline(29.2, sub_px(4.6), 0), 30.0);
         // A whole inset leaves nothing to split.
-        assert_eq!(snap_hinted_baseline(29.2, 5.0), 29.0);
+        assert_eq!(snap_hinted_baseline(29.2, sub_px(5.0), 0), 29.0);
         // The measured case: PowerPoint's 24 pt Arial line in a box whose text
         // starts 4.8 px down, baseline 29.69 px below the box top, is row 30.
-        assert_eq!(snap_hinted_baseline(29.69141, 4.8), 30.0);
+        assert_eq!(snap_hinted_baseline(29.69141, sub_px(4.8), 0), 30.0);
+    }
+
+    /// The two slides that decide how the shape's top and the text top meet, both
+    /// top-anchored with a 4.8 px inset (28.8 master units, 29 on the grid).
+    ///
+    /// `poi_aptia` slide 4's body: top 193.6822 px, its quad drawn at 194, so the
+    /// exact top is 0.316 px above the quad. 193.68 + 4.83 = 198.52 px: row 5 below
+    /// the quad, 199 absolute, which is where PowerPoint's export has the baseline.
+    ///
+    /// `poi_60810` slides 15 and 17's body: top 88.6327 px, quad at 89. 88.63 + 4.83
+    /// = 93.47 px: row 4 below the quad, 93 absolute, which is where the export has
+    /// it. Rounding the TOP to a master unit as well would put both on exactly .5
+    /// and send both up -- one of them is wrong.
+    #[test]
+    fn the_shapes_exact_top_and_the_rounded_text_top_decide_the_row() {
+        let sub = |px: f32| sub_px(px);
+        let frac_of = |exact_px: f32, drawn_px: i64| {
+            let quad_px = [(0, drawn_px); 4];
+            let quad_subpx = [(0, sub(exact_px)); 4];
+            shape_top_frac_sub(&quad_px, &quad_subpx)
+        };
+        let aptia = frac_of(193.6822, 194);
+        assert_eq!(aptia, -81, "0.316 px above its quad");
+        // Baseline 24.89 px below a text top 4.8 px down: row 5 + 25.
+        assert_eq!(snap_hinted_baseline(29.69141, sub(4.8), aptia), 30.0);
+        let sixty_eight_ten = frac_of(88.6327, 89);
+        assert_eq!(sixty_eight_ten, -94);
+        assert_eq!(
+            snap_hinted_baseline(29.69141, sub(4.8), sixty_eight_ten),
+            29.0
+        );
+        // A top that is a whole pixel has no fraction to add.
+        assert_eq!(frac_of(194.0, 194), 0);
+        assert_eq!(snap_hinted_baseline(29.69141, sub(4.8), 0), 30.0);
     }
 
     #[test]
-    fn a_hinted_baseline_is_always_a_whole_row_within_a_pixel_of_the_exact_one() {
+    fn a_hinted_baseline_is_always_a_whole_row_within_two_pixels_of_the_exact_one() {
         for i in 0..4000 {
             #[allow(clippy::cast_precision_loss)]
             let exact = i as f32 / 37.0;
             for top in [0.0, 3.6, 4.8, 7.2] {
-                let row = snap_hinted_baseline(exact, top);
-                assert_eq!(row, row.floor(), "exact {exact}, top {top}");
-                assert!(
-                    (row - exact).abs() <= 1.0,
-                    "exact {exact}, top {top}: row {row}"
-                );
+                for frac in [-128, 0, 128] {
+                    let row = snap_hinted_baseline(exact, sub_px(top), frac);
+                    assert_eq!(row, row.floor(), "exact {exact}, top {top}");
+                    assert!(
+                        (row - exact).abs() <= 2.0,
+                        "exact {exact}, top {top}, frac {frac}: row {row}"
+                    );
+                }
             }
         }
     }
