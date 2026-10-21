@@ -1048,6 +1048,7 @@ mod tests {
         };
         GlyphZones {
             units: heights.map(|h| h * 128),
+            decoration: [217, 150, 530, 102],
             deltas: [flat('3'), flat('3'), flat('3'), flat('3')],
         }
     }

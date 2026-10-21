@@ -202,6 +202,14 @@ pub enum TextDecoration {
 pub struct GlyphZones {
     /// `[cap height, x-height, ascender, descender depth]`, each in `1/2048` em.
     pub units: [u16; 4],
+    /// The face's own underline and strikethrough strokes, `[underline position, underline thickness,
+    /// strikeout position, strikeout size]`, each in `1/2048` em: `post.underlinePosition` (as a distance BELOW the
+    /// baseline to the stroke's top), `post.underlineThickness`, OS/2 `yStrikeoutPosition` (ABOVE the baseline, to the
+    /// stroke's top) and `yStrikeoutSize`. PowerPoint draws both strokes as whole pixel rows from them
+    /// ([`Self::underline_rows`], [`Self::strikeout_rows`]); the bundled substitutes' own tables differ a good deal
+    /// (Liberation Sans' underline sits 0.033 em below the baseline where Arial's is 0.106, Carlito's is 0.095 em thick
+    /// where Calibri's is 0.065), which is why the real faces' numbers are carried here.
+    pub decoration: [u16; 4],
     /// Per zone, one byte per integer em size from [`Self::FIRST_PPEM`]: `b'3'` plus
     /// the hinted height's difference from `floor(units * size / 2048)`.
     pub deltas: [&'static str; 4],
@@ -235,6 +243,36 @@ impl GlyphZones {
         f32::from(self.units[zone]) * ppem / 2048.0
     }
 
+    /// An underline's whole-pixel geometry at an integer em of `ppem` pixels: `(rows from the baseline row down to its
+    /// top, rows thick)`. The face's own table value scaled to the em and rounded half up, at least one row thick -- what
+    /// PowerPoint draws at every size, hinted or not.
+    ///
+    /// Read from its export of `tools/ppt-calibration/gen_underline_decks.py` (every whole em from 8 to 80 px in Arial,
+    /// Calibri, Times New Roman, Courier New and Cambria, regular and bold, two vertical phases): the bands are whole rows
+    /// at all of the sizes and equal Windows' own GDI-compatible metrics (`otmsUnderscorePosition` and `Size`) at all 150
+    /// (face, weight, em) points compared. They deviate in 2 em sizes of Arial Bold (15 and 24 px, one row higher), one of
+    /// Courier New regular (11 px) and most of Courier New Bold (one row higher, 96 of 146 points), which this does not model.
+    ///
+    /// The em is the ROUNDED one (a 44 pt run is 58.67 px and draws as 59), like the unhinted heights.
+    #[must_use]
+    pub fn underline_rows(&self, ppem: u32) -> (u32, u32) {
+        (
+            decoration_rows(self.decoration[0], ppem),
+            decoration_rows(self.decoration[1], ppem).max(1),
+        )
+    }
+
+    /// A strikethrough's whole-pixel geometry at an integer em of `ppem` pixels: `(rows from the baseline row UP to its top,
+    /// rows thick)`, by the same rule as [`Self::underline_rows`] from the OS/2 strikeout position and size (all 150
+    /// points compared agree with the export).
+    #[must_use]
+    pub fn strikeout_rows(&self, ppem: u32) -> (u32, u32) {
+        (
+            decoration_rows(self.decoration[2], ppem),
+            decoration_rows(self.decoration[3], ppem).max(1),
+        )
+    }
+
     /// The whole-pixel height of `zone` (`0` cap height, `1` x-height, `2` ascender,
     /// `3` descender depth) at an integer em size of `ppem` pixels, where PowerPoint
     /// hints (below [`Self::HINTED_BELOW_PPEM`]).
@@ -256,6 +294,12 @@ impl GlyphZones {
         let rows = rows as f32;
         rows
     }
+}
+
+/// `units / 2048` em at `ppem` pixels to the em, rounded half up: a decoration stroke's position or thickness in whole rows.
+fn decoration_rows(units: u16, ppem: u32) -> u32 {
+    let rows = (u64::from(units) * u64::from(ppem) + 1024) / 2048;
+    u32::try_from(rows).unwrap_or(u32::MAX)
 }
 
 /// One shape's resolved text run, **still in EMU space** (unlike
@@ -8582,6 +8626,7 @@ mod tests {
         GlyphZones {
             // 1300/2048 em is a Calibri capital: 15.23 rows at 24 px.
             units: [1300, 956, 1393, 364],
+            decoration: [232, 134, 512, 134],
             deltas: [
                 flat_deltas(delta[0]),
                 flat_deltas(delta[1]),
@@ -8626,9 +8671,49 @@ mod tests {
         // it does not reach, never as a panic.
         let short = GlyphZones {
             units: [1300, 956, 1393, 364],
+            decoration: [232, 134, 512, 134],
             deltas: ["3", "3", "3", "3"],
         };
         assert_eq!(short.height_px(0, 20), 13.0, "1300 * 20 / 2048 = 12.7");
+    }
+
+    fn strokes_of(decoration: [u16; 4]) -> GlyphZones {
+        GlyphZones {
+            decoration,
+            ..zones_of(['3'; 4])
+        }
+    }
+
+    /// PowerPoint draws an underline and a strikethrough as WHOLE rows: the face's own table value scaled to the INTEGER em and
+    /// rounded half up, never less than one row thick. Read from its export of `tools/ppt-calibration/gen_underline_decks.py`
+    /// (every whole em from 8 to 80 px in Arial, Calibri, Times New Roman, Courier New and Cambria, regular and bold), where it
+    /// equals Windows' own GDI-compatible metrics (`otmsUnderscorePosition`/`Size`) at all 150 (face, weight, em) points tried.
+    /// Arial: underline 217 below the baseline and 150 thick, strike 530 above and 102 thick (units of 1/2048 em).
+    #[test]
+    fn a_decoration_stroke_is_the_faces_table_scaled_to_the_integer_em_and_rounded_half_up() {
+        let arial = strokes_of([217, 150, 530, 102]);
+        // 11 pt is an em of 15 px: the underline's top 1.59 -> 2 rows down, 1.10 -> 1 row thick.
+        assert_eq!(arial.underline_rows(15), (2, 1));
+        // 18 pt, 24 px: 2.54 -> 3 and 1.76 -> 2; the strike 6.21 -> 6 above, 1.19 -> 1 thick.
+        assert_eq!(arial.underline_rows(24), (3, 2));
+        assert_eq!(arial.strikeout_rows(24), (6, 1));
+        // 44 pt, 59 px (58.67 rounded): 6.25 -> 6 and 4.32 -> 4; the strike 15.27 -> 15, 2.94 -> 3.
+        assert_eq!(arial.underline_rows(59), (6, 4));
+        assert_eq!(arial.strikeout_rows(59), (15, 3));
+        // 54 pt, 72 px: 7.63 -> 8 and 5.27 -> 5; strike 18.63 -> 19 and 3.59 -> 4.
+        assert_eq!(arial.underline_rows(72), (8, 5));
+        assert_eq!(arial.strikeout_rows(72), (19, 4));
+        // Arial Bold's thicker stroke (215): 6.16 -> 6 rows at 59 px.
+        assert_eq!(strokes_of([217, 215, 530, 102]).underline_rows(59), (6, 6));
+        // A stroke that rounds to nothing is still a row (Times New Roman's 100 at 8 px is 0.39).
+        assert_eq!(strokes_of([223, 100, 530, 102]).underline_rows(8), (1, 1));
+        assert_eq!(strokes_of([223, 100, 530, 102]).strikeout_rows(8), (2, 1));
+    }
+
+    #[test]
+    fn a_decoration_stroke_does_not_overflow_for_an_absurd_size() {
+        let rows = strokes_of([217, 150, 530, 102]).underline_rows(u32::MAX);
+        assert!(rows.0 > 400_000_000 && rows.1 > 300_000_000, "{rows:?}");
     }
 
     #[test]

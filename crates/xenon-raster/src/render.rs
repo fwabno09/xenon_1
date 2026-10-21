@@ -4480,7 +4480,12 @@ fn shadow_skew_path(
 /// documented as this function's own narrower, honest scope.
 ///
 /// **Underline/strikethrough** (`GlyphRunPaint::underline`/`::strike`,
-/// `a:rPr@u`/`@strike`): painted as plain rects, positioned/sized from the
+/// `a:rPr@u`/`@strike`): painted as plain rects. A FITTED run (one with the
+/// authored face's table, [`GlyphRunPaint::glyph_zones`]) draws them as whole
+/// pixel rows from that face's own numbers, rounded at the integer em and hung
+/// on the floor of the baseline (`GlyphZones::underline_rows`,
+/// [`decoration_stroke_rows`]) -- PowerPoint's own. Any other run is
+/// positioned/sized from the
 /// bundled font's own real `post`/`OS/2`-table metrics
 /// (`crate::glyph::decoration_metrics`, read once per run at this run's
 /// own `ppem` — `spec05.tex`'s own "thickness/position from post tables"
@@ -5372,7 +5377,37 @@ fn paint_glyph_run(
         pen_mu += round_emu(i128::from(glyph.x_advance) * 2, EMU_PER_MASTER_UNIT_X2);
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
-        if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
+        if let Some(rows) = run
+            .glyph_zones
+            .filter(|_| fitted_run)
+            .map(|zones| decoration_stroke_rows(zones, ppem, glyph_baseline_y))
+        {
+            // PowerPoint's own strokes: whole rows from the authored face's table, not the substitute's.
+            let [(underline_offset, underline_thickness), (strike_offset, strike_thickness)] =
+                rows.strokes;
+            paint_text_decoration(
+                backend,
+                &quad,
+                run.underline,
+                run_start_x,
+                pen_x,
+                rows.baseline_row,
+                underline_offset,
+                underline_thickness,
+                run.color,
+            );
+            paint_text_decoration(
+                backend,
+                &quad,
+                run.strike,
+                run_start_x,
+                pen_x,
+                rows.baseline_row,
+                strike_offset,
+                strike_thickness,
+                run.color,
+            );
+        } else if let Some(metrics) = crate::glyph::decoration_metrics(resolved_font_bytes, ppem) {
             paint_text_decoration(
                 backend,
                 &quad,
@@ -5440,6 +5475,35 @@ fn advance_subpx_to_px(advance_emu: i64, scale_fx: i64) -> f32 {
     #[allow(clippy::cast_precision_loss)]
     let subpx = emu_to_subpx_scaled(advance_emu, scale_fx) as f32;
     subpx / unit
+}
+
+/// Where PowerPoint draws a fitted run's underline and strikethrough: the row they hang from and each stroke as
+/// `(offset above that row to its top, thickness)` in the form [`paint_text_decoration`] reads (an underline's offset is
+/// negative: it sits below).
+struct DecorationRows {
+    /// `floor` of the baseline -- a hinted run's baseline is already a row, an unhinted one's sits on a quarter pixel and the
+    /// rows stay where its whole part puts them (measured on the half-pixel box phases of the export).
+    baseline_row: f32,
+    /// `[underline, strikethrough]`.
+    strokes: [(f32, f32); 2],
+}
+
+/// [`GlyphZones::underline_rows`] and [`GlyphZones::strikeout_rows`] at this run's rounded em, hung on `floor(baseline_y)`.
+fn decoration_stroke_rows(zones: &GlyphZones, ppem: f32, baseline_y: f32) -> DecorationRows {
+    // The em is a handful of hundred pixels at most and positive here (`ppem > 0` was checked on entry).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let em = ppem.round() as u32;
+    let (underline_top, underline_rows) = zones.underline_rows(em);
+    let (strike_top, strike_rows) = zones.strikeout_rows(em);
+    #[allow(clippy::cast_precision_loss)] // whole rows, far below 2^24
+    let strokes = [
+        (-(underline_top as f32), underline_rows as f32),
+        (strike_top as f32, strike_rows as f32),
+    ];
+    DecorationRows {
+        baseline_row: baseline_y.floor(),
+        strokes,
+    }
 }
 
 /// Minimum decoration stroke thickness, device px — guards against a
@@ -9823,6 +9887,131 @@ mod tests {
              the identical run with underline == None: plain={plain} \
              underlined={underlined}"
         );
+    }
+
+    /// A FITTED run (one with the authored face's table, `GlyphRunPaint::glyph_zones`) draws its underline and its strikethrough
+    /// as whole, crisp pixel rows from that table at the integer em, anchored on the floor of the baseline -- what PowerPoint's
+    /// export does (`GlyphZones::underline_rows`). Run of blank glyphs, so the only ink is the two strokes: at 18 pt (24 px) the
+    /// strike is one row 6 above the baseline and the underline two rows 3 below, 9 rows apart top to top; at 44 pt (59 px) three
+    /// rows 15 above and four rows 6 below, 21 apart. Every row is pure black across the run, not a soft edge.
+    #[test]
+    fn a_fitted_run_draws_its_underline_and_strike_as_whole_crisp_rows() {
+        static ARIAL_STROKES: GlyphZones = GlyphZones {
+            units: [1466, 1062, 1466, 407],
+            decoration: [217, 150, 530, 102],
+            deltas: ["", "", "", ""],
+        };
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let space =
+            crate::glyph::glyph_id_for_char(font_test_data::AHEM, ' ').expect("Ahem has a space");
+        for (sz_centipt, ppem, top_to_top, underline_rows, strike_rows) in [
+            (1800i32, 24usize, 9usize, 2usize, 1usize),
+            (4400, 59, 21, 4, 3),
+        ] {
+            let glyph = xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: u32::from(space),
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            };
+            let run = GlyphRunPaint {
+                width_scale_pct1000: 100_000,
+                glyph_zones: Some(&ARIAL_STROKES),
+                text_top_emu: 0,
+                line_index: 0,
+                sz_centipt,
+                color: Rgba8::BLACK,
+                bold: false,
+                italic: false,
+                font_bytes: Some(font_test_data::AHEM),
+                underline: TextDecoration::Single,
+                strike: TextDecoration::Single,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                line_top_offset_emu: 0,
+                baseline_from_line_index: None,
+                glyphs: vec![glyph, glyph],
+                shadow: None,
+                highlight: None,
+                symbol_bullet: None,
+                warp: None,
+                text_image: None,
+            };
+            let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes[..]));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            let px = |x: usize, y: usize| -> [u8; 3] {
+                let i = (y * 200 + x) * 4;
+                [buf[i], buf[i + 1], buf[i + 2]]
+            };
+            // The run is two blank glyphs of one em: 2 * ppem px wide. Interior columns only, clear of the ends.
+            let rows: Vec<usize> = (0..200)
+                .filter(|&y| (4..2 * ppem - 4).any(|x| px(x, y) != [255, 255, 255]))
+                .collect();
+            for &y in &rows {
+                for x in 4..2 * ppem - 4 {
+                    assert_eq!(
+                        px(x, y),
+                        [0, 0, 0],
+                        "{sz_centipt}: row {y} col {x} is a crisp black row"
+                    );
+                }
+            }
+            assert_eq!(
+                rows.len(),
+                strike_rows + underline_rows,
+                "{sz_centipt}: the dark rows are {rows:?}"
+            );
+            assert_eq!(
+                rows[strike_rows - 1] + 1 - rows[0],
+                strike_rows,
+                "{sz_centipt}: the strike is one band: {rows:?}"
+            );
+            assert_eq!(
+                rows[strike_rows..].len(),
+                underline_rows,
+                "{sz_centipt}: {rows:?}"
+            );
+            assert_eq!(
+                rows[strike_rows] - rows[0],
+                top_to_top,
+                "{sz_centipt}: strike top to underline top: {rows:?}"
+            );
+            assert_eq!(
+                rows[rows.len() - 1] + 1 - rows[strike_rows],
+                underline_rows,
+                "{sz_centipt}: the underline is one band: {rows:?}"
+            );
+        }
     }
 
     /// [`GlyphRunPaint::strike`]'s own sibling of the underline test above

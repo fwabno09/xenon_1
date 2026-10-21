@@ -41,6 +41,13 @@
 //! rounded unhinted one. Rust has no per-size literal that reads better, and a string
 //! diffs, greps and reviews where an array of 512 integers does not.
 //!
+//! **Decoration strokes.** Each table also carries its real face's underline and strikethrough strokes
+//! (`GlyphZones::decoration`: `post.underlinePosition` and `underlineThickness`, OS/2 `yStrikeoutPosition` and
+//! `yStrikeoutSize`, in `1/2048` em), because PowerPoint draws both as whole pixel rows from the authored face's own
+//! numbers and the bundled substitutes' differ (Liberation Sans' underline is 0.033 em below the baseline against Arial's
+//! 0.106; Carlito's is 0.095 em thick against Calibri's 0.065). Read from the same real faces by the same
+//! measure-once-and-record rule; an italic has its upright face's strokes in all five families.
+//!
 //! An italic shares its upright face's table where the interpreter's heights differ in
 //! at most 8 of the 512 (size, zone) cells -- Calibri and Cambria none, Arial regular
 //! one, Courier New none and eight. Arial bold italic (74 cells), Times New Roman italic
@@ -50,6 +57,7 @@ use xenon_raster::backend::GlyphZones;
 /// Calibri regular and italic.
 pub static CALIBRI: GlyphZones = GlyphZones {
     units: [1300, 956, 1393, 364],
+    decoration: [232, 134, 512, 134],
     deltas: [
         // cap height `H`
         "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
@@ -65,6 +73,7 @@ pub static CALIBRI: GlyphZones = GlyphZones {
 /// Calibri bold and bold italic.
 pub static CALIBRI_BOLD: GlyphZones = GlyphZones {
     units: [1300, 966, 1392, 363],
+    decoration: [232, 134, 512, 186],
     deltas: [
         // cap height `H`
         "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
@@ -80,6 +89,7 @@ pub static CALIBRI_BOLD: GlyphZones = GlyphZones {
 /// Calibri Light and Light Italic.
 pub static CALIBRI_LIGHT: GlyphZones = GlyphZones {
     units: [1300, 951, 1394, 365],
+    decoration: [261, 104, 512, 134],
     deltas: [
         // cap height `H`
         "34344343343343443433433434334334334343343343333433433434334334334343343343333433433433334334333333343343333433433333334334333333",
@@ -95,6 +105,7 @@ pub static CALIBRI_LIGHT: GlyphZones = GlyphZones {
 /// Arial regular and italic.
 pub static ARIAL: GlyphZones = GlyphZones {
     units: [1466, 1062, 1466, 407],
+    decoration: [217, 150, 530, 102],
     deltas: [
         // cap height `H`
         "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
@@ -110,6 +121,7 @@ pub static ARIAL: GlyphZones = GlyphZones {
 /// Arial bold.
 pub static ARIAL_BOLD: GlyphZones = GlyphZones {
     units: [1466, 1062, 1466, 404],
+    decoration: [217, 215, 530, 102],
     deltas: [
         // cap height `H`
         "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
@@ -125,6 +137,7 @@ pub static ARIAL_BOLD: GlyphZones = GlyphZones {
 /// Arial bold italic.
 pub static ARIAL_BOLD_ITALIC: GlyphZones = GlyphZones {
     units: [1466, 1062, 1466, 405],
+    decoration: [217, 215, 530, 102],
     deltas: [
         // cap height `H`
         "44344434434443443444344344434434443443444344344434434443444444344444434444443444444344434434443443444344344434434443443444344344",
@@ -140,6 +153,7 @@ pub static ARIAL_BOLD_ITALIC: GlyphZones = GlyphZones {
 /// Times New Roman regular.
 pub static TIMES_NEW_ROMAN: GlyphZones = GlyphZones {
     units: [1356, 916, 1422, 438],
+    decoration: [223, 100, 530, 102],
     deltas: [
         // cap height `H`
         "45445444434334434434434434444444444445434334334334434434434434444454443343344344344344444444444444454343343343344344344344444444",
@@ -155,6 +169,7 @@ pub static TIMES_NEW_ROMAN: GlyphZones = GlyphZones {
 /// Times New Roman bold.
 pub static TIMES_NEW_ROMAN_BOLD: GlyphZones = GlyphZones {
     units: [1356, 935, 1356, 438],
+    decoration: [223, 195, 530, 102],
     deltas: [
         // cap height `H`
         "45445444434334434434434434444444444445434334334334434434434434444454443343344344344344444444444444454343343343344344344344444444",
@@ -170,6 +185,7 @@ pub static TIMES_NEW_ROMAN_BOLD: GlyphZones = GlyphZones {
 /// Times New Roman italic.
 pub static TIMES_NEW_ROMAN_ITALIC: GlyphZones = GlyphZones {
     units: [1356, 905, 1422, 438],
+    decoration: [223, 100, 530, 102],
     deltas: [
         // cap height `H`
         "35445444434334434434434434444444444445434345444334434434434434444454443343344344344344444444444444454343343343344344344344444444",
@@ -185,6 +201,7 @@ pub static TIMES_NEW_ROMAN_ITALIC: GlyphZones = GlyphZones {
 /// Times New Roman bold italic.
 pub static TIMES_NEW_ROMAN_BOLD_ITALIC: GlyphZones = GlyphZones {
     units: [1356, 927, 1387, 438],
+    decoration: [223, 195, 530, 102],
     deltas: [
         // cap height `H`
         "45445444434334434434434434444444444445434345444334434434434434444454443343344344344344444444444444454343343343344344344344444444",
@@ -200,6 +217,7 @@ pub static TIMES_NEW_ROMAN_BOLD_ITALIC: GlyphZones = GlyphZones {
 /// Courier New regular and italic.
 pub static COURIER_NEW: GlyphZones = GlyphZones {
     units: [1170, 866, 1255, 386],
+    decoration: [477, 84, 530, 102],
     deltas: [
         // cap height `H`
         "44445443343444434444444444454343434434344444444454444434334344443444444444544334343443434444444445444343443434444344444444454433",
@@ -215,6 +233,7 @@ pub static COURIER_NEW: GlyphZones = GlyphZones {
 /// Courier New bold and bold italic.
 pub static COURIER_NEW_BOLD: GlyphZones = GlyphZones {
     units: [1213, 908, 1297, 428],
+    decoration: [477, 205, 530, 102],
     deltas: [
         // cap height `H`
         "44444433334343343434334343343332323323233233333333333222222223222232222323322122121221212212222122222111121111211112111121221101",
@@ -230,6 +249,7 @@ pub static COURIER_NEW_BOLD: GlyphZones = GlyphZones {
 /// Cambria regular and italic.
 pub static CAMBRIA: GlyphZones = GlyphZones {
     units: [1365, 956, 1431, 430],
+    decoration: [125, 116, 510, 102],
     deltas: [
         // cap height `H`
         "35434444334434434434434434444444444444444444444444444444434434434434434434434434434434434434434434434434434434434434434434434434",
@@ -245,6 +265,7 @@ pub static CAMBRIA: GlyphZones = GlyphZones {
 /// Cambria bold and bold italic.
 pub static CAMBRIA_BOLD: GlyphZones = GlyphZones {
     units: [1365, 992, 1432, 430],
+    decoration: [105, 156, 510, 102],
     deltas: [
         // cap height `H`
         "35434444334434434434434434444444444444444444444444444444434434434434434434434434434434434434434434434434434434434434434434434434",
@@ -482,6 +503,27 @@ mod tests {
             typeface_glyph_zones("Cambria", true, false).unwrap(),
             &CAMBRIA_BOLD
         ));
+    }
+
+    /// Each table's decoration strokes are its real face's own: `post.underlinePosition` (as a distance below the baseline),
+    /// `post.underlineThickness`, OS/2 `yStrikeoutPosition` and `yStrikeoutSize`, in 1/2048 em. An italic has its upright face's
+    /// numbers in every one of these families; Calibri Light has its own, and so do Cambria's bold and Calibri's bold strike.
+    #[test]
+    fn every_table_carries_its_real_faces_underline_and_strike_strokes() {
+        assert_eq!(CALIBRI.decoration, [232, 134, 512, 134]);
+        assert_eq!(CALIBRI_BOLD.decoration, [232, 134, 512, 186]);
+        assert_eq!(CALIBRI_LIGHT.decoration, [261, 104, 512, 134]);
+        assert_eq!(ARIAL.decoration, [217, 150, 530, 102]);
+        assert_eq!(ARIAL_BOLD.decoration, [217, 215, 530, 102]);
+        assert_eq!(ARIAL_BOLD_ITALIC.decoration, [217, 215, 530, 102]);
+        assert_eq!(TIMES_NEW_ROMAN.decoration, [223, 100, 530, 102]);
+        assert_eq!(TIMES_NEW_ROMAN_BOLD.decoration, [223, 195, 530, 102]);
+        assert_eq!(TIMES_NEW_ROMAN_ITALIC.decoration, [223, 100, 530, 102]);
+        assert_eq!(TIMES_NEW_ROMAN_BOLD_ITALIC.decoration, [223, 195, 530, 102]);
+        assert_eq!(COURIER_NEW.decoration, [477, 84, 530, 102]);
+        assert_eq!(COURIER_NEW_BOLD.decoration, [477, 205, 530, 102]);
+        assert_eq!(CAMBRIA.decoration, [125, 116, 510, 102]);
+        assert_eq!(CAMBRIA_BOLD.decoration, [105, 156, 510, 102]);
     }
 
     /// Different faces with similar names are different faces with different
