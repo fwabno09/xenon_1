@@ -1279,35 +1279,39 @@ pub fn shape_line_top_offset_emu(
 }
 
 /// [`shape_line_top_offset_emu`] with the owning shape's own
-/// `a:bodyPr/a:normAutofit/@lnSpcReduction` (Pct1000) applied to the
-/// ascent term — `None` is exactly [`shape_line_top_offset_emu`], so a
-/// shape with no autofit reduction places its first baseline
-/// bit-for-bit where it always has.
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` (Pct1000) taken off the line
+/// spacing before the first baseline is placed -- `None` is exactly
+/// [`shape_line_top_offset_emu`], so a shape with no autofit reduction
+/// places its first baseline bit-for-bit where it always has.
 ///
-/// **Autofit's line-spacing reduction shrinks the FIRST line's own box
-/// too, not only the gaps between lines.** ECMA-376 states
-/// `@lnSpcReduction` as a reduction of line spacing, and this engine
-/// already applies it to every advance *between* lines
-/// (`crate::render::reduce_by_ln_spc_reduction`); the first line's
-/// distance from the text-box top was left at its full, unreduced
-/// ascent, so a shape that autofits sat several px too low as a whole.
+/// **Autofit's reduction comes off the spacing in percentage points, and the
+/// FIRST line's own box shrinks with it, not only the gaps between lines.**
+/// ECMA-376 states `@lnSpcReduction` as a reduction of line spacing; this
+/// engine applies it to every advance *between* lines
+/// (`crate::render::reduce_by_ln_spc_reduction`) and, here, to the spacing
+/// [`line_box_ascent_ratio_at_spacing_pct1000`] places the first baseline
+/// by: `100% - 20%` is the 80% line, whose first baseline is that function's
+/// 80% value (Calibri: `0.7200` em, against `0.9360` unreduced).
 ///
-/// Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide48's body
-/// placeholder (960x720, `<a:normAutofit fontScale="62500"
-/// lnSpcReduction="20000"/>`, `off.y=1905000` = 200px, default
-/// `tIns=45720` = 4.8px, resolved ~32.8px em): PowerPoint's first text
-/// row is 6px above this engine's. `ascent x (1 - reduction)` predicts
-/// exactly that 6.2px; the alternative reading — reduce the whole line
-/// box and subtract the descent — predicts 8.0px and is measurably
-/// wrong here. The same prediction holds at a different reduction on
-/// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik`
-/// slide14 (`lnSpcReduction="10000"`): 4.1px predicted, 5px measured
-/// band-to-band.
+/// **Two readings, measured.** The first was `ascent x (1 - reduction)`,
+/// which `Test_Examples/pptx/poi_customGeo.pptx` slide48's body
+/// (960x720, `<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>`,
+/// `off.y=1905000` = 200px, default `tIns=45720` = 4.8px, ~32.8px em) put
+/// 6.2px above the unreduced baseline against a measured 6px, and
+/// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik` slide14
+/// (`lnSpcReduction="10000"`) 4.1px against 5px. That reading was fitted to
+/// two slides before the line-spacing rule was measured. Over all 3 383
+/// ground-truth points, with the measured first-baseline rule behind both,
+/// the subtractive reading is **17.18 blur better** (-31.34 against -14.16
+/// for the same rule with the multiplicative reduction, 20 more slides
+/// moved), and it is the reading the step between lines
+/// (`reduce_by_ln_spc_reduction`) and the authored-percentage composition
+/// (`120% - 20% = 100%`, `poi_customGeo` slide38) already used.
 ///
 /// Clamped exactly as `crate::render::reduce_by_ln_spc_reduction` clamps
 /// (REL-REQ-5): a pathological `> 100%` authored reduction collapses the
-/// ascent to zero, never past it, and `saturating_sub` keeps a
-/// preserved-as-authored value near `i32::MIN` from overflowing.
+/// spacing, and the ascent with it, to zero, never past it, and a negative
+/// reduction never lengthens the spacing.
 #[must_use]
 pub fn shape_line_top_offset_emu_with_ln_spc_reduction(
     insets: TextInsets,
@@ -1337,78 +1341,33 @@ pub fn shape_line_top_offset_emu_for(
     ln_spc_reduction_pct1000: Option<i32>,
 ) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
+    // The reduction comes off the spacing in percentage points (`.max(0)` on
+    // both terms: never lengthen, never go below zero).
+    let spacing_pct1000 = insets
+        .line_spacing_pct1000
+        .saturating_sub(i64::from(ln_spc_reduction_pct1000.unwrap_or(0).max(0)))
+        .max(0);
     let ascent_minus_em = font_bytes
         .and_then(|bytes| {
-            line_box_ascent_ratio_at_spacing_pct1000(
-                authored_win_pct1000,
-                bytes,
-                insets.line_spacing_pct1000,
-            )
+            line_box_ascent_ratio_at_spacing_pct1000(authored_win_pct1000, bytes, spacing_pct1000)
         })
-        .map_or(0, |scaled_asc_pct1000| {
-            let reduced_asc_pct1000 = match ln_spc_reduction_pct1000 {
-                Some(reduction) => {
-                    let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
-                    round_emu(
-                        i128::from(scaled_asc_pct1000) * i128::from(factor),
-                        100_000,
-                    )
-                }
-                None => scaled_asc_pct1000,
-            };
+        .map_or(0, |asc_pct1000| {
             round_emu(
-                i128::from(sz_emu) * i128::from(reduced_asc_pct1000 - 100_000),
+                i128::from(sz_emu) * i128::from(asc_pct1000 - 100_000),
                 100_000,
             )
         });
     insets.t + ascent_minus_em
 }
 
-/// The **line box**'s own ascent at one resolved line-spacing factor,
-/// as Pct1000 of one em -- the first-baseline metric
-/// [`shape_line_top_offset_emu`] needs:
-///
-/// `= lnSpc *` [`line_box_ascent_descent_ratios_pct1000`]`.0` -- the
-/// unscaled line-box ascent (that function's own doc comment has what
-/// the box is and the measurement behind it), scaled by the shape's own
-/// resolved spacing exactly as this engine has always scaled its
-/// first-baseline ascent.
-///
-/// **Two other compositions were tried against this corpus's 3,383
-/// ground-truth points and both lost; recorded here so neither is
-/// re-derived as an improvement.** Both start from the same reading:
-/// below `lnSpc = (A+D)/1.2em` the scaled box is shorter than the face
-/// itself, so arguably it holds no leading to apportion and the ascent
-/// should fall back to a plain `lnSpc * winAscent`. That reading is
-/// supported by three slides -- `Test_Examples/pptx/
-/// poi_alterman_security.pptx` slides 11, 14 and 21, whose body
-/// placeholders author `<a:lnSpc><a:spcPct val="80000"/></a:lnSpc>` and
-/// which this function's own form is `blur_abs` +1.36, +0.69 and +0.75
-/// worse on (the only three regressions above 0.5 it produces anywhere
-/// in the corpus). It is contradicted by more slides than it explains:
-///
-/// * *Fall back to `lnSpc * A` below the boundary.* Fixes those three
-///   (+0.10, -0.62, -0.04 instead) and gains a further 1.91 on three
-///   large-`lnSpc` Calibri slides, but gives up 20.63 elsewhere --
-///   +1.84 on slide 3 and +1.77 on slide 18 of that same deck (whose
-///   bodies author 90%, on the other side of the boundary but the same
-///   side of the measurement), +1.56 on three `poi_45541_*`/`poi_45545_*`
-///   slides, +1.36 on `poi_2411-Performance_Up.pptx` slide 30. Net
-///   aggregate -131.07 against this form's -145.53, with 0 regressions
-///   above 0.5 against 3.
-/// * *Add the leading share on top of the scaled ascent* (`lnSpc * A +
-///   max(0, lnSpc * 1.2em - (A+D)) * A/(A+D)`). Agrees with this form at
-///   `lnSpc = 100%` and with the fallback below the boundary, so it fits
-///   every band measured directly -- and double-counts above 100%, where
-///   at `lnSpc = 150%` it puts a Liberation Sans baseline 1.911em down
-///   inside a box only 1.8em tall. Costs +10.46 and +13.30 on
-///   `poi_60810.pptx` slides 3 and 4 and +3.51 on `poi_customGeo.pptx`
-///   slide 31; net aggregate -101.37.
-///
-/// So the boundary the two share is real in the direction of *some*
-/// 80%-spaced Arial bodies and wrong for the 90%-spaced ones beside
-/// them, and this engine keeps the single uniform composition until a
-/// fixture settles where it actually sits.
+/// The **first baseline's distance below the top of a line box** under one
+/// resolved line spacing, as Pct1000 of one em -- the first-baseline metric
+/// [`shape_line_top_offset_emu`] needs. It is
+/// [`first_baseline_ascent_at_spacing_pct1000`] of the face's own 100%
+/// line-box ascent ([`line_box_ascent_descent_ratios_pct1000`]'s own doc
+/// comment has what that box is and the measurement behind it); the rule
+/// itself, and the PowerPoint measurements it comes from, are on that
+/// function.
 ///
 /// `None` exactly where [`line_box_ascent_descent_ratios_pct1000`]
 /// returns `None` -- callers degrade to the historical 1em model, never
@@ -1417,7 +1376,7 @@ pub fn shape_line_top_offset_emu_for(
 /// `authored_win_pct1000` is the **authored** family's own
 /// `(winAscent, winDescent)` where this engine has measured one
 /// ([`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`]);
-/// `None` -- every family but one -- reads the substitute's own bytes,
+/// `None` -- every family but a few -- reads the substitute's own bytes,
 /// exactly as this function always has.
 #[must_use]
 pub(crate) fn line_box_ascent_ratio_at_spacing_pct1000(
@@ -1427,10 +1386,84 @@ pub(crate) fn line_box_ascent_ratio_at_spacing_pct1000(
 ) -> Option<i64> {
     let (ascent_pct1000, _descent_pct1000) =
         line_box_ascent_descent_ratios_pct1000_for(authored_win_pct1000, font_bytes)?;
-    Some(round_emu(
-        i128::from(ascent_pct1000) * i128::from(line_spacing_pct1000),
-        100_000,
+    Some(first_baseline_ascent_at_spacing_pct1000(
+        ascent_pct1000,
+        line_spacing_pct1000,
     ))
+}
+
+/// Where PowerPoint puts a line's baseline below the top of its line box when
+/// the paragraph's line spacing is `line_spacing_pct1000` (100_000 = 100%) and
+/// the face's own 100% line-box ascent is `ascent_pct1000` (`r` below), as
+/// Pct1000 of one em.
+///
+/// **Measured against PowerPoint itself, not fitted to this engine's output.**
+/// `tools/ppt-calibration/gen_line_spacing_decks.py` builds text boxes of four
+/// lines at `a:spcPct` 50% to 200% in nine typefaces (Arial, Calibri, Times New
+/// Roman, Courier New, Cambria, Verdana, Georgia, Tahoma, Segoe UI) and up to ten
+/// sizes, exports them through PowerPoint's own COM exporter, and
+/// `fit_line_spacing.py` asks, for every line, that
+/// `round(Y0) + round(alpha * em + n * pitch * em)` -- the rule
+/// `xenon_raster`'s baseline snap implements -- hold for ONE `alpha` and ONE
+/// `pitch` per (typeface, spacing). Every (typeface, spacing) from 70% up has
+/// such a pair, out of 6 936 measured lines; the pitch is **exactly `1.2 s` em** at
+/// every one (ratio 1.0000 +-0.0005) and the first baseline is, with `s` the
+/// spacing as a fraction and `c = max(0, 0.9 - r)` (zero for every face but
+/// Courier New, `r = 0.8819`):
+///
+/// | spacing | first baseline, em below the box top | reading |
+/// |---|---|---|
+/// | `s = 100%`, authored or not | `r` | the face's own metrics; an explicit `spcPct 100000` is no different |
+/// | `s > 100%` | `0.9 s - c` | the baseline a quarter of the way up the box, whatever the face |
+/// | `s < 100%` | `max(0.9 s - c, r + 1.2 (s - 1))` | the face keeps its own descent until that would exceed a quarter of the box |
+///
+/// Arial (`r = 0.9724`): 70% `0.6300`, 80% `0.7324`, 90% `0.8524`, 100%
+/// `0.9724`, 102% `0.9180`, 110% `0.9900`, 120% `1.0800`, 200% `1.8000`.
+/// Calibri (`r = 0.9360`): 80% `0.7200`, 90% `0.8160`. Every one lies inside
+/// the interval the measured cells allow (each is at most 0.008 em wide).
+///
+/// **Discontinuous at exactly 100%**: Arial is `0.9724` at 100% and `0.9180` at
+/// 102%, because a spacing other than "single" leaves the face's own metrics
+/// for the quarter line of the box. Tahoma and Verdana (`r = 0.9947`/`0.9927`)
+/// sit at `0.9900` at 110%, *below* their own 100% baseline.
+///
+/// **Not measured, so not claimed**: below 70% (60% fits Calibri and Times at
+/// `0.9 s`, 50% overlaps its own lines and cannot be read), a face with
+/// `r < 0.9` other than Courier New, and Courier New between 100% and 106%,
+/// where the data follow `r + 1.2 (s - 1)` and sit up to 0.56px above this form.
+///
+/// **What it replaced.** The engine scaled the ascent by the spacing, `s * r`,
+/// which is exact at 100% and 0.04 to 0.11 em too low everywhere else (2.8px at
+/// 24pt Arial, 120%). Two alternatives are recorded in this repo's history --
+/// falling back to `s * winAscent` below a boundary, and adding the leading
+/// share on top of `s * r` -- and each matched this rule on one side of it and
+/// lost on the other, which is what their A/Bs saw. Measured over all 3 383
+/// ground-truth points together with the line-box step
+/// (`crate::render::stepped_line_pitch_emu`) and the subtractive autofit
+/// reduction: **-37.76 blur**, 87 slides, 83 better.
+#[must_use]
+pub(crate) fn first_baseline_ascent_at_spacing_pct1000(
+    ascent_pct1000: i64,
+    line_spacing_pct1000: i64,
+) -> i64 {
+    const ONE: i64 = 100_000;
+    if line_spacing_pct1000 == ONE {
+        return ascent_pct1000;
+    }
+    let c = (90_000 - ascent_pct1000).max(0);
+    let quarter_line = round_emu(
+        i128::from(90_000) * i128::from(line_spacing_pct1000),
+        i128::from(ONE),
+    ) - c;
+    if line_spacing_pct1000 > ONE {
+        return quarter_line.max(0);
+    }
+    let keeps_descent = ascent_pct1000
+        + round_emu(
+            i128::from(120_000) * i128::from(line_spacing_pct1000 - ONE),
+            i128::from(ONE),
+        );
+    quarter_line.max(keeps_descent).max(0)
 }
 
 /// `(OS/2.usWinAscent, OS/2.usWinDescent) / unitsPerEm` as Pct1000
@@ -8137,50 +8170,126 @@ mod tests {
         );
     }
 
-    /// `a:lnSpc` scales the **line box's** own ascent, not the raw
-    /// `OS/2.usWinAscent` one -- one uniform composition at every
-    /// spacing, with no boundary where the two swap over
-    /// ([`line_box_ascent_ratio_at_spacing_pct1000`]'s own doc comment
-    /// records the two boundary readings that were tried against this
-    /// corpus and what each cost).
-    ///
-    /// Asserted against the composition stated independently here
-    /// rather than against copied constants, so a change to the formula
-    /// cannot quietly re-bless itself -- and on a face from each arm of
-    /// the box rule: Liberation Sans, whose `1.11719em` extent is
-    /// shorter than the 1.2em pitch and so gets a grown ascent, and
-    /// Carlito, whose `1.22070em` already fills it and so keeps its raw
-    /// one at every spacing.
+    /// PowerPoint's own first-baseline rule under `a:lnSpc`, checked against the
+    /// interval every measured cell allowed (`tools/ppt-calibration`'s line-spacing
+    /// sweep): each row is a typeface's own 100% line-box ascent `r`, a spacing, and
+    /// the half-open interval of first-baseline offsets (Pct1000 of an em, to the
+    /// 0.0001 em the fit prints) that all of that pair's cells -- 5 sizes x 3 box phases x 4 lines or more -- are
+    /// consistent with at the measured pitch `1.2 s` em. A rule that is wrong by
+    /// 0.001 em at one spacing fails here; the old `s * r` form is wrong by 0.04-0.11
+    /// em at every spacing but 100%.
+    /// REQ: SPEC-04 first-baseline placement
     #[test]
-    fn a_ln_spc_factor_scales_the_line_boxs_own_ascent_at_every_spacing() {
-        for (name, face) in [
-            ("Liberation Sans", crate::fonts::LIBERATION_SANS_REGULAR),
-            ("Carlito", crate::fonts::CARLITO_REGULAR),
-        ] {
-            let unscaled = line_box_ascent_descent_ratios_pct1000(face)
-                .expect("bundled face carries OS/2")
-                .0;
-            for spacing in [50_000i64, 80_000, 85_000, 90_000, 100_000, 150_000] {
-                assert_eq!(
-                    line_box_ascent_ratio_at_spacing_pct1000(None, face, spacing),
-                    Some(round_emu(
-                        i128::from(unscaled) * i128::from(spacing),
-                        100_000
-                    )),
-                    "{name} at {spacing} must be its own unscaled line-box \
-                     ascent {unscaled} scaled by that spacing and nothing \
-                     else"
-                );
+    fn first_baseline_ascent_lies_inside_every_interval_powerpoint_allowed() {
+        // (typeface, r, spacing, lo, hi)
+        let rows: [(&str, i64, i64, i64, i64); 38] = [
+            ("Arial", 97_238, 70_000, 62_950, 63_230),
+            ("Arial", 97_238, 80_000, 73_180, 73_440),
+            ("Arial", 97_238, 90_000, 85_170, 85_340),
+            ("Arial", 97_238, 100_000, 97_190, 97_270),
+            ("Arial", 97_238, 102_000, 91_660, 91_870),
+            ("Arial", 97_238, 110_000, 98_960, 99_110),
+            ("Arial", 97_238, 120_000, 107_950, 108_080),
+            ("Arial", 97_238, 150_000, 134_790, 135_230),
+            ("Arial", 97_238, 200_000, 179_790, 180_210),
+            ("Calibri", 93_600, 70_000, 62_950, 63_230),
+            ("Calibri", 93_600, 80_000, 71_880, 72_060),
+            ("Calibri", 93_600, 90_000, 81_580, 81_660),
+            ("Calibri", 93_600, 100_000, 93_540, 93_750),
+            ("Calibri", 93_600, 110_000, 98_960, 99_110),
+            ("Calibri", 93_600, 150_000, 134_790, 135_230),
+            ("Times New Roman", 96_561, 80_000, 72_420, 72_580),
+            ("Times New Roman", 96_561, 90_000, 84_480, 84_710),
+            ("Times New Roman", 96_561, 120_000, 107_950, 108_080),
+            ("Courier New", 88_190, 70_000, 60_940, 61_310),
+            ("Courier New", 88_190, 80_000, 69_810, 70_310),
+            ("Courier New", 88_190, 90_000, 78_520, 79_310),
+            ("Courier New", 88_190, 100_000, 87_890, 88_440),
+            ("Courier New", 88_190, 110_000, 96_940, 97_270),
+            ("Courier New", 88_190, 120_000, 105_890, 106_640),
+            ("Courier New", 88_190, 150_000, 132_890, 133_360),
+            ("Tahoma", 99_466, 70_000, 63_280, 63_620),
+            ("Tahoma", 99_466, 90_000, 87_330, 87_520),
+            ("Tahoma", 99_466, 100_000, 99_380, 99_610),
+            ("Tahoma", 99_466, 110_000, 98_860, 99_280),
+            ("Tahoma", 99_466, 150_000, 134_770, 135_230),
+            ("Verdana", 99_269, 80_000, 75_190, 75_280),
+            ("Verdana", 99_269, 120_000, 107_950, 108_090),
+            ("Georgia", 96_846, 80_000, 72_840, 72_940),
+            ("Georgia", 96_846, 110_000, 98_860, 99_280),
+            ("Cambria", 97_259, 90_000, 85_170, 85_360),
+            ("Cambria", 97_259, 150_000, 134_770, 135_230),
+            ("Segoe UI", 97_357, 80_000, 73_120, 73_440),
+            ("Segoe UI", 97_357, 120_000, 107_950, 108_090),
+        ];
+        for (face, r, spacing, lo, hi) in rows {
+            let got = first_baseline_ascent_at_spacing_pct1000(r, spacing);
+            assert!(
+                (lo..hi).contains(&got),
+                "{face} (r = {r}) at {spacing}: {got} must lie in [{lo}, {hi})"
+            );
+        }
+    }
+
+    /// The rule's two structural facts, stated apart from the table: an
+    /// explicit `spcPct 100000` IS the face's own ascent (PowerPoint's export is
+    /// identical with and without the element), and just past 100% the baseline
+    /// DROPS to the quarter line instead of continuing from `r`.
+    #[test]
+    fn first_baseline_ascent_is_the_faces_own_at_100_percent_and_drops_just_above_it() {
+        for r in [88_190i64, 93_600, 97_238, 99_466] {
+            assert_eq!(first_baseline_ascent_at_spacing_pct1000(r, 100_000), r);
+        }
+        // Arial: 0.9724 em at 100%, 0.9180 at 102% (0.9 x 1.02).
+        assert_eq!(
+            first_baseline_ascent_at_spacing_pct1000(97_238, 102_000),
+            91_800
+        );
+        // Tahoma sits BELOW its own 100% baseline at 110%.
+        assert!(
+            first_baseline_ascent_at_spacing_pct1000(99_466, 110_000) < 99_466,
+            "0.99 em is under Tahoma's own 0.9947"
+        );
+        // The face keeps its own descent below 100% until a quarter of the box:
+        // Arial at 80% is r + 1.2 (s - 1), at 70% the quarter line 0.9 s.
+        assert_eq!(
+            first_baseline_ascent_at_spacing_pct1000(97_238, 80_000),
+            73_238
+        );
+        assert_eq!(
+            first_baseline_ascent_at_spacing_pct1000(97_238, 70_000),
+            63_000
+        );
+    }
+
+    /// Never negative, and rising with the spacing on each side of 100%.
+    #[test]
+    fn first_baseline_ascent_is_never_negative_and_rises_with_the_spacing() {
+        for r in [60_000i64, 88_190, 93_600, 97_238, 99_466, 130_000] {
+            let mut last = None;
+            for s in (0..=100_000i64).step_by(2_500) {
+                let a = first_baseline_ascent_at_spacing_pct1000(r, s);
+                assert!(a >= 0, "r {r} s {s}: {a}");
+                if let Some(prev) = last {
+                    assert!(
+                        a >= prev,
+                        "r {r}: not rising below 100% at {s}: {prev} -> {a}"
+                    );
+                }
+                last = Some(a);
+            }
+            let mut last = None;
+            for s in (102_500..=300_000i64).step_by(2_500) {
+                let a = first_baseline_ascent_at_spacing_pct1000(r, s);
+                if let Some(prev) = last {
+                    assert!(
+                        a > prev,
+                        "r {r}: not rising above 100% at {s}: {prev} -> {a}"
+                    );
+                }
+                last = Some(a);
             }
         }
-        // The two arms of the box rule, so this test fails if either
-        // face stops exercising the one it was chosen for.
-        let raw_lib = win_ascent_descent_ratios_pct1000(crate::fonts::LIBERATION_SANS_REGULAR)
-            .expect("bundled face carries OS/2");
-        assert!(raw_lib.0 + raw_lib.1 < DEFAULT_LINE_PITCH_PCT1000);
-        let raw_carlito = win_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
-            .expect("bundled face carries OS/2");
-        assert!(raw_carlito.0 + raw_carlito.1 >= DEFAULT_LINE_PITCH_PCT1000);
     }
 
     /// The measured `poi_alterman_security.pptx` slide-1 subtitle: a
@@ -8226,32 +8335,37 @@ mod tests {
         );
     }
 
-    /// `a:normAutofit/@lnSpcReduction` scales the first baseline's own
-    /// ascent, and `None` leaves it bit-for-bit where it always was.
+    /// `a:normAutofit/@lnSpcReduction` comes off the spacing in percentage
+    /// points before the first baseline is placed, and `None` leaves it
+    /// bit-for-bit where it always was.
     ///
     /// The 20% case is `Test_Examples/pptx/poi_customGeo.pptx` slide48's
     /// own `<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>`;
     /// the 10% case is
     /// `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
     /// slide14's. Both are asserted against the same arithmetic stated
-    /// independently here (ascent ratio x factor, minus the raster's own
-    /// baked-in 1em) rather than against a copied magic number, so a
-    /// change to the formula cannot quietly re-bless itself.
+    /// independently here (the first-baseline rule at the REDUCED spacing, minus
+    /// the raster's own baked-in 1em) rather than against a copied magic number,
+    /// so a change to the formula cannot quietly re-bless itself -- and against
+    /// the multiplicative reading it replaced, which must come out different.
     #[test]
-    fn ln_spc_reduction_scales_the_first_baselines_own_ascent() {
-        let insets = TextInsets::ZERO;
+    fn ln_spc_reduction_comes_off_the_spacing_before_the_first_baseline_is_placed() {
+        let insets = TextInsets {
+            line_spacing_pct1000: 100_000,
+            ..TextInsets::ZERO
+        };
         let sz_centipt = 3200;
         let sz_emu = i64::from(sz_centipt) * 127;
         let font = Some(crate::fonts::CARLITO_REGULAR);
-        // The identical ratio the production formula reads, at this
-        // shape's own 100% spacing -- see
-        // `line_box_ascent_ratio_at_spacing_pct1000` for why the first
-        // baseline is placed by the LINE BOX's ascent and not by the
-        // raw `OS/2.usWinAscent` one. (For Carlito the two coincide:
-        // its own 1.22070em extent already fills the 1.2em box.)
-        let asc_pct1000 =
-            line_box_ascent_ratio_at_spacing_pct1000(None, crate::fonts::CARLITO_REGULAR, 100_000)
-                .expect("bundled font has OS/2");
+        let r = line_box_ascent_descent_ratios_pct1000(crate::fonts::CARLITO_REGULAR)
+            .expect("bundled font has OS/2")
+            .0;
+        let offset_at = |asc_pct1000: i64| {
+            round_emu(
+                i128::from(sz_emu) * i128::from(asc_pct1000 - 100_000),
+                100_000,
+            )
+        };
 
         assert_eq!(
             shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font, None),
@@ -8260,14 +8374,7 @@ mod tests {
         );
 
         for reduction in [10_000i32, 20_000] {
-            let factor = 100_000 - reduction;
-            let expected = round_emu(
-                i128::from(sz_emu)
-                    * i128::from(
-                        round_emu(i128::from(asc_pct1000) * i128::from(factor), 100_000) - 100_000,
-                    ),
-                100_000,
-            );
+            let reduced_spacing = 100_000 - i64::from(reduction);
             assert_eq!(
                 shape_line_top_offset_emu_with_ln_spc_reduction(
                     insets,
@@ -8275,8 +8382,20 @@ mod tests {
                     font,
                     Some(reduction)
                 ),
-                expected,
-                "lnSpcReduction {reduction} must scale the ascent term"
+                offset_at(first_baseline_ascent_at_spacing_pct1000(r, reduced_spacing)),
+                "lnSpcReduction {reduction} must place the first baseline as {reduced_spacing}% spacing does"
+            );
+            let multiplicative =
+                round_emu(i128::from(r) * i128::from(100_000 - reduction), 100_000);
+            assert_ne!(
+                shape_line_top_offset_emu_with_ln_spc_reduction(
+                    insets,
+                    sz_centipt,
+                    font,
+                    Some(reduction)
+                ),
+                offset_at(multiplicative),
+                "the multiplicative reading is the one this replaced: {reduction}"
             );
         }
 
@@ -8286,8 +8405,12 @@ mod tests {
         // advance between lines.
         let collapsed = round_emu(i128::from(sz_emu) * i128::from(-100_000i64), 100_000);
         for reduction in [100_000i32, 250_000, i32::MIN] {
-            let got =
-                shape_line_top_offset_emu_with_ln_spc_reduction(insets, sz_centipt, font, Some(reduction));
+            let got = shape_line_top_offset_emu_with_ln_spc_reduction(
+                insets,
+                sz_centipt,
+                font,
+                Some(reduction),
+            );
             if reduction < 0 {
                 assert_eq!(
                     got,

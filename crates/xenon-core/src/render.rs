@@ -12899,24 +12899,29 @@ fn build_glyph_runs(
         // resolved paragraphs) degrades to "no reduction", which is what
         // it had before this was read here at all.
         //
-        // **Only when the first line's height is the DEFAULT pitch.**
-        // `base_top_offset` models the first baseline as a multiple of
-        // the font's own winAscent and never consults a paragraph's own
-        // authored `a:lnSpc` -- so for a paragraph that authors one, the
-        // ascent it scales is already not the height PowerPoint is
-        // using, and scaling it by the reduction alone overshoots.
-        // Measured on `Test_Examples/pptx/poi_customGeo.pptx` slide38
-        // (body `<a:normAutofit fontScale="85000" lnSpcReduction=
+        // **The reduction comes off the line spacing in percentage points,
+        // wherever that spacing came from.** A paragraph that authors an
+        // `a:lnSpc` percentage has the reduction folded into
+        // `first_line_spacing_pct1000` below; one that does not hands the
+        // reduction on to `shape_line_top_offset_emu_for`, which takes it
+        // off the shape's default spacing (100% unless a title says
+        // otherwise). Either way the first baseline is
+        // `first_baseline_ascent_at_spacing_pct1000` of the REDUCED
+        // percentage. Measured on `Test_Examples/pptx/poi_customGeo.pptx`
+        // slide38 (body `<a:normAutofit fontScale="85000" lnSpcReduction=
         // "20000"/>` AND every paragraph authoring `<a:lnSpc><a:spcPct
-        // val="120000"/>`): PowerPoint's own first text row is 207px,
-        // this engine's unreduced one 206px, and reducing it puts it at
-        // 199px. Its slide48 sibling (same 20% reduction, no authored
-        // `a:lnSpc`) moves the right way by the same 6-7px. So the
-        // reduction applies exactly where the default pitch it scales is
-        // the one actually in force.
+        // val="120000"/>`): PowerPoint's own first text row is 207px, this
+        // engine's unreduced one 206px -- and `120% - 20%` is 100%, whose
+        // first baseline IS the unreduced one -- where scaling by the
+        // reduction alone put it at 199px. Its slide48 sibling (same 20%
+        // reduction, no authored `a:lnSpc`) moves up by the same 6-7px,
+        // which is `100% - 20% = 80%`. Over the whole corpus the
+        // subtractive reading is 17.18 blur better than the multiplicative
+        // one the default path used before.
         //
-        // **The line-spacing percentage the FIRST baseline's own ascent is
-        // scaled by** (`first_line_spacing_pct1000`): this shape's own
+        // **The line-spacing percentage the FIRST baseline is placed by**
+        // (`first_line_spacing_pct1000`, through
+        // `crate::text::first_baseline_ascent_at_spacing_pct1000`): this shape's own
         // first paragraph's authored `a:lnSpc` percentage when it authors
         // one, else the shape-level default already resolved into
         // [`TextInsets::line_spacing_pct1000`] (PowerPoint's built-in 85%
@@ -13042,6 +13047,8 @@ fn build_glyph_runs(
         // one nor cross one (see that function's own doc comment for the
         // slide that measures the crossing).
         let mut prev_default_line_height_emu: Option<i64> = None;
+        // The previous emitted line's box, for `stepped_line_pitch_emu`.
+        let mut prev_line_box: Option<LineBox> = None;
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
@@ -13100,6 +13107,15 @@ fn build_glyph_runs(
                     scaled_default_line_pitch_emu(line_sz_centipt, insets.line_spacing_pct1000),
                     current_ln_spc_reduction,
                 );
+                let own_box = line_box_for_step(
+                    current_authored_ln_spc,
+                    authored_win_pct1000,
+                    g.font_bytes,
+                    line_sz_centipt,
+                    insets.line_spacing_pct1000,
+                    current_ln_spc_reduction,
+                    own_default_line_height_emu,
+                );
                 let pitch_emu = if prev_line_index.is_none() {
                     // The shape's own first line: one em of it, the
                     // raster's own flat stacking term (see this pass's
@@ -13107,6 +13123,11 @@ fn build_glyph_runs(
                     // first baseline agrees with the `base_top_offset`
                     // computed from the same size.
                     i64::from(line_sz_centipt) * 127
+                } else if let Some(step) = stepped_line_pitch_emu(prev_line_box, own_box) {
+                    // A line whose spacing is not 100% steps through the
+                    // real line boxes on either side of it -- see
+                    // `stepped_line_pitch_emu`.
+                    step
                 } else if let Some(spec) = current_authored_ln_spc {
                     // An authored `a:lnSpc` is an explicit instruction
                     // and keeps its value outright, unspanned -- the
@@ -13140,6 +13161,7 @@ fn build_glyph_runs(
                 };
                 running_baseline_emu = running_baseline_emu.saturating_add(pitch_emu);
                 prev_line_index = Some(g.line_index);
+                prev_line_box = own_box;
                 // A line whose paragraph authored its own `a:lnSpc`
                 // leaves `None` behind it: the line below it takes its
                 // own flat default pitch, exactly as it did before this
@@ -13993,6 +14015,101 @@ fn authored_line_advance_emu(
     }
 }
 
+/// One line's box as [`stepped_line_pitch_emu`] needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineBox {
+    /// The box's height: the line's own `a:lnSpc` advance, or its default
+    /// pitch, with any autofit reduction taken off.
+    height_emu: i64,
+    /// The first baseline's distance below the box's top:
+    /// [`crate::text::first_baseline_ascent_at_spacing_pct1000`] of the
+    /// line's own size and effective spacing.
+    ascent_emu: i64,
+    /// Whether the effective spacing is exactly 100%.
+    single_spaced: bool,
+}
+
+/// [`LineBox`] of one line -- `None` for an exact `a:spcPts` line (whose
+/// box is placed by its own rule) and for a face this engine cannot read
+/// the metrics of.
+#[allow(clippy::too_many_arguments)] // the line's authored spacing, face, size, shape default, reduction and default height: one fact each
+fn line_box_for_step(
+    authored: Option<PctOrPts>,
+    authored_win_pct1000: Option<(i64, i64)>,
+    font_bytes: Option<&[u8]>,
+    line_sz_centipt: i32,
+    default_spacing_pct1000: i64,
+    reduction_pct1000: Option<i32>,
+    own_default_height_emu: i64,
+) -> Option<LineBox> {
+    let bytes = font_bytes?;
+    let (r, _) =
+        crate::text::line_box_ascent_descent_ratios_pct1000_for(authored_win_pct1000, bytes)?;
+    let reduction = i64::from(reduction_pct1000.unwrap_or(0).max(0));
+    let (height_emu, spacing_pct1000) = match authored {
+        Some(PctOrPts::Pts(_)) => return None,
+        Some(spec @ PctOrPts::Pct(pct1000)) => (
+            authored_line_advance_emu(spec, line_sz_centipt, reduction_pct1000),
+            i64::from(pct1000).saturating_sub(reduction).max(0),
+        ),
+        None => (
+            own_default_height_emu,
+            default_spacing_pct1000.saturating_sub(reduction).max(0),
+        ),
+    };
+    let ascent_pct1000 = crate::text::first_baseline_ascent_at_spacing_pct1000(r, spacing_pct1000);
+    Some(LineBox {
+        height_emu,
+        ascent_emu: round_emu(
+            i128::from(i64::from(line_sz_centipt) * 127) * i128::from(ascent_pct1000),
+            100_000,
+        ),
+        single_spaced: spacing_pct1000 == 100_000,
+    })
+}
+
+/// The baseline-to-baseline step into a line from the line directly above
+/// it, in the one model that also places the shape's FIRST baseline: a line
+/// box `H` tall holds its baseline `A` below its top, so the step is the line
+/// above's descent below its baseline plus this line's own ascent above its
+/// own, `(H_above - A_above) + A_own`.
+///
+/// For two lines of one size and spacing that is exactly `H`, which is what
+/// every wrapped line of a paragraph measures, so a paragraph's own lines
+/// step as they always did. It differs from a flat `H_own` -- and from the
+/// face-ratio apportioning of [`spanning_default_line_pitch_emu`] -- only
+/// where a line's spacing is not 100%, because only then does a box's
+/// baseline stop sitting at the face's own ascent: an 80% heading keeps its
+/// face's own descent below the baseline (`0.2276` em for Arial), not 80% of
+/// it, so the line under it lies about 1.8px further down than a flat `1.2`
+/// em step puts it.
+///
+/// **Measured**, on `poi_aascu.org_hbcu_leadershipsummit_cooper_` slide2's
+/// lower shape, which alternates 28pt headings (`a:lnSpc` 80%) with 22pt
+/// bodies (none). The first-baseline rule alone moved every heading onto the
+/// export's row and every body line 1-2px above it (`blur_abs` 2.933 ->
+/// 4.587, the one slide it cost more than 0.5); stepping through the real
+/// boxes puts the bodies back (2.778). The same rule is part of what moves
+/// `poi_alterman_security` (-8.48 over 11 slides, none worse), the
+/// `Vertiefungsvortrag_elektronik` slides (-7.60), `poi_customGeo` (-7.57).
+///
+/// `None` -- the caller keeps its own rules -- when either line has no box
+/// (an exact `a:spcPts` line, or a face whose metrics cannot be read) and
+/// when both lines are single-spaced, so every 100% line steps bit-for-bit
+/// as it did before this rule existed.
+fn stepped_line_pitch_emu(above: Option<LineBox>, own: Option<LineBox>) -> Option<i64> {
+    let (above, own) = (above?, own?);
+    if above.single_spaced && own.single_spaced {
+        return None;
+    }
+    Some(
+        above
+            .height_emu
+            .saturating_sub(above.ascent_emu)
+            .saturating_add(own.ascent_emu),
+    )
+}
+
 /// The default baseline-to-baseline advance into a line whose own LINE
 /// HEIGHT differs from that of the line directly ABOVE it: the advance
 /// spans **the line above's descent plus this line's ascent**, not this
@@ -14092,7 +14209,8 @@ fn authored_line_advance_emu(
 /// ~4.2px correction; that slide cannot separate them.
 ///
 /// **Scope, stated rather than implied.** Only the DEFAULT pitch is
-/// spanned. A paragraph with an authored `a:lnSpc` keeps its own value
+/// spanned, and only between lines of 100% spacing: a line whose effective
+/// spacing is not 100% steps through [`stepped_line_pitch_emu`] instead. A paragraph with an authored `a:lnSpc` keeps its own value
 /// outright (an authored line height is an explicit instruction, not a
 /// metric to interpolate) -- it is only ever the line ABOVE here, via
 /// its height. One face supplies both ratios, the lower line's, whose
@@ -19167,8 +19285,9 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// The shape's own FIRST baseline, not just the advances between
-    /// lines: an authored `a:lnSpc/a:spcPct` scales the winAscent term
-    /// `crate::text::shape_line_top_offset_emu` places it by.
+    /// lines: an authored `a:lnSpc/a:spcPct` places it by
+    /// `crate::text::first_baseline_ascent_at_spacing_pct1000`'s measured
+    /// rule (the winAscent term is no longer simply scaled by the factor).
     ///
     /// Real fixture: `Test_Examples/pptx/
     /// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide7 at
@@ -19210,18 +19329,29 @@ mod build_glyph_runs_wrapping_tests {
             .expect("bundled font has OS/2")
             .0;
         let at = |pct1000: i64| -> i64 {
-            let scaled = round_emu(i128::from(asc_pct1000) * i128::from(pct1000), 100_000);
-            round_emu(i128::from(sz_emu) * i128::from(scaled - 100_000), 100_000)
+            let placed =
+                crate::text::first_baseline_ascent_at_spacing_pct1000(asc_pct1000, pct1000);
+            round_emu(i128::from(sz_emu) * i128::from(placed - 100_000), 100_000)
         };
         assert_eq!(
             glyph_runs[0].1.line_top_offset_emu,
             at(90_000),
-            "the first baseline's own ascent must be scaled by the authored 90%"
+            "the first baseline must be PowerPoint's 90% one (the quarter line or the \
+             face's own descent, whichever is lower), not the 100% ascent scaled by 0.9"
         );
         assert_ne!(
             glyph_runs[0].1.line_top_offset_emu,
             at(100_000),
             "the unscaled ascent is the exact pre-fix wrong answer"
+        );
+        let scaled_by_the_factor = round_emu(
+            i128::from(sz_emu)
+                * i128::from(round_emu(i128::from(asc_pct1000) * 90_000, 100_000) - 100_000),
+            100_000,
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_top_offset_emu, scaled_by_the_factor,
+            "`s * r` is the form the measured rule replaced"
         );
         // ...and the paragraph with nothing authored still lands there.
         let bare = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
@@ -19407,6 +19537,43 @@ mod build_glyph_runs_wrapping_tests {
             at(96_000),
             "the multiplicative reading is the measurably wrong one"
         );
+    }
+
+    /// The step rule's own contract, apart from any shape: two lines of one
+    /// box step by exactly that box's height; the rule stays out of the way
+    /// when both lines are single-spaced or when either has no box.
+    #[test]
+    fn stepped_line_pitch_is_the_boxs_own_height_for_equal_boxes_and_stays_out_of_single_spacing() {
+        let boxed = |height_emu, ascent_emu, single_spaced| LineBox {
+            height_emu,
+            ascent_emu,
+            single_spaced,
+        };
+        let eighty = boxed(341_376, 260_433, false);
+        assert_eq!(
+            stepped_line_pitch_emu(Some(eighty), Some(eighty)),
+            Some(341_376),
+            "(H - A) + A is exactly H"
+        );
+        let single = boxed(426_720, 345_654, true);
+        assert_eq!(
+            stepped_line_pitch_emu(Some(single), Some(single)),
+            None,
+            "two single-spaced lines keep the caller's own rules, bit for bit"
+        );
+        // Either neighbour not single-spaced turns the rule on.
+        assert_eq!(
+            stepped_line_pitch_emu(Some(eighty), Some(single)),
+            Some(341_376 - 260_433 + 345_654)
+        );
+        assert_eq!(
+            stepped_line_pitch_emu(Some(single), Some(eighty)),
+            Some(426_720 - 345_654 + 260_433)
+        );
+        // No line above (the shape's first), or a line with no box (an exact
+        // `a:spcPts` line): nothing to step through.
+        assert_eq!(stepped_line_pitch_emu(None, Some(eighty)), None);
+        assert_eq!(stepped_line_pitch_emu(Some(eighty), None), None);
     }
 
     /// Regression-safety companion to the two tests above: an *absent*
@@ -19723,16 +19890,39 @@ mod build_glyph_runs_wrapping_tests {
         let want = |sz: i32| {
             authored_line_advance_emu(xenon_model::tree::PctOrPts::Pct(pct1000), sz, None)
         };
+        // Each line's box is 90% of ITS OWN 1.2em; the step between two boxes is
+        // the upper one's descent below its baseline plus the lower one's own
+        // ascent (`stepped_line_pitch_emu`), and between two lines of one box
+        // that is exactly the box's height.
+        let r = crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2")
+            .0;
+        let ascent_emu = |sz: i32| {
+            round_emu(
+                i128::from(i64::from(sz) * 127)
+                    * i128::from(crate::text::first_baseline_ascent_at_spacing_pct1000(
+                        r,
+                        i64::from(pct1000),
+                    )),
+                100_000,
+            )
+        };
         assert_eq!(
             baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1),
-            want(small),
-            "the step onto the 44pt line must be 90% of ITS OWN 1.2em \
-             box, not 90% of the 54pt line above it: {glyph_runs:?}"
+            want(big) - ascent_emu(big) + ascent_emu(small),
+            "the step onto the 44pt line is the 54pt box's descent plus the 44pt \
+             line's own ascent: {glyph_runs:?}"
+        );
+        assert_ne!(
+            baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1),
+            want(big),
+            "and not the 54pt line's own advance, which the per-paragraph \
+             reading charged every line"
         );
         assert_eq!(
             baseline_emu(&glyph_runs[2].1) - baseline_emu(&glyph_runs[1].1),
             want(small),
-            "and 44pt-to-44pt is that same advance: {glyph_runs:?}"
+            "44pt-to-44pt is that one box's own height: {glyph_runs:?}"
         );
         assert!(
             want(small) < want(big),
@@ -20481,34 +20671,29 @@ mod build_glyph_runs_wrapping_tests {
         }
     }
 
-    /// A size change whose line ABOVE authors its own `a:lnSpc`: the
-    /// span does not cross it, and the lower line keeps its own flat
-    /// default pitch.
+    /// A size change whose line ABOVE authors its own percentage `a:lnSpc`: the
+    /// step is the heading's real line box -- its descent below its baseline
+    /// plus the lower line's own ascent -- not a flat 1.2em of the lower line.
     ///
     /// **Measured** on `Test_Examples/pptx/poi_aascu.org_hbcu_
-    /// leadershipsummit_cooper_.pptx` slide2's lower `Rectangle 3`
-    /// (960x720) against its real PowerPoint COM export. That shape
-    /// alternates 28pt headings authoring `<a:lnSpc><a:spcPct
-    /// val="80000"/>` with 22pt bulleted bodies authoring no `a:lnSpc`
-    /// at all, so every heading-to-body step crosses a size change whose
-    /// upper line's advance is an authored one. The export's thirteen ink
-    /// bands sit within +-1px of this engine's flat-pitch render across
-    /// that whole shape, and the 28pt-to-22pt steps measure the flat
-    /// `1.2 x 22pt`. Spanning those two SIZES adds 2.11px at each of the
-    /// two headings and walks the body blocks +2px then +4px off the
-    /// export (`blur_abs` 3.400 -> 8.630) -- measured, not assumed, and
-    /// the reason the span is gated on both lines taking the default
-    /// pitch.
+    /// leadershipsummit_cooper_.pptx` slide2's lower `Rectangle 3` (960x720)
+    /// against its real PowerPoint COM export. That shape alternates 28pt
+    /// headings authoring `<a:lnSpc><a:spcPct val="80000"/>` with 22pt bulleted
+    /// bodies authoring no `a:lnSpc` at all. This test used to pin the FLAT
+    /// `1.2 x 22pt` step, because its export bands matched that within 1px --
+    /// but the match was a cancellation: the engine's first baseline, scaled
+    /// `s * r`, sat 1.7px below PowerPoint's 80% baseline (`0.7324` em for Arial,
+    /// measured with `tools/ppt-calibration`), and a flat step 1.8px too short
+    /// undid it at every body line. With the measured first baseline in, the
+    /// headings land on the export's rows and a flat step leaves every body line
+    /// 1-2px above its row (`blur_abs` 2.933 -> 4.587); stepping through the
+    /// heading's own box -- 80% of 1.2em with the face's descent kept -- brings
+    /// them back (2.778).
     ///
-    /// Asserted as a window around the flat pitch rather than against
-    /// the spanning function itself: what the export measures is that
-    /// this step does NOT move, and a test that merely restated the
-    /// implementation could not say that. The window, rather than
-    /// equality, is deliberate -- it holds for any reading inside what
-    /// an ink row can resolve, so a later refinement of this corner does
-    /// not have to re-argue the measurement.
+    /// Asserted from the stated arithmetic, and as a window around the flat
+    /// step it replaced (the body lies 1-2px below it, not further).
     #[test]
-    fn a_size_change_below_an_authored_ln_spc_keeps_its_own_flat_default_pitch() {
+    fn a_size_change_below_an_authored_ln_spc_steps_through_the_headings_own_line_box() {
         let shape_id = ObjectId::from_key("hbcu_s2_rect3#1");
         let runs = vec![
             run_with_text(shape_id, 0, 0, "Our Vision", 2800),
@@ -20533,16 +20718,32 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "two emitted lines: {glyph_runs:?}");
         let step = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        let r = crate::text::line_box_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+            .expect("bundled font has OS/2")
+            .0;
+        let ascent_emu = |sz_centipt: i64, spacing_pct1000: i64| {
+            round_emu(
+                i128::from(sz_centipt * 127)
+                    * i128::from(crate::text::first_baseline_ascent_at_spacing_pct1000(
+                        r,
+                        spacing_pct1000,
+                    )),
+                100_000,
+            )
+        };
+        let heading_height =
+            crate::text::spacing_to_emu(xenon_model::tree::PctOrPts::Pct(80_000), 2800);
+        assert_eq!(
+            step,
+            heading_height - ascent_emu(2800, 80_000) + ascent_emu(2200, 100_000),
+            "(H - A) of the 80% heading plus A of the 100% body"
+        );
         let flat_22 = default_line_pitch_emu(2200);
-        // 2000 EMU = 0.21px at this deck's 9525 EMU/px -- inside what an
-        // ink row can resolve, and well under the 20117 EMU (2.11px) a
-        // size-based span would add here.
+        // 9525 EMU = 1px at this deck's 9525 EMU/px.
         assert!(
-            (step - flat_22).abs() < 2_000,
-            "a 22pt body under an 80%-spaced 28pt heading must step \
-             essentially the flat 1.2 x 22pt the export measures, not a \
-             span reaching across that authored advance: step={step} \
-             flat={flat_22}"
+            (9_525..19_050).contains(&(step - flat_22)),
+            "the body lies 1-2px below the flat 1.2 x 22pt step, not further: \
+             step={step} flat={flat_22}"
         );
     }
 
