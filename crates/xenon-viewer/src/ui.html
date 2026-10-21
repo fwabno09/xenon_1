@@ -329,6 +329,62 @@
     color: var(--ink-dim); margin: 16px 0 7px; font-weight: 650;
   }
   #edit h2:first-child { margin-top: 0; }
+
+  /* --- Panel organisation ---------------------------------------------
+     The panel reached forty operations in seventeen flat sections, with a
+     paragraph of explanation between most of them -- so the prose
+     outweighed the controls and related things sat far apart (geometry in
+     two sections, text in six). Three tabs group them by WHAT IS BEING
+     EDITED, which is the question a user actually has: the slide, the
+     selected shape, or its text. */
+  .tabs {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    margin: 12px 0 14px; padding: 3px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
+  }
+  .tab {
+    padding: 7px 4px; border: 0; border-radius: 6px; cursor: pointer;
+    background: none; color: var(--ink-dim);
+    font: inherit; font-size: 12.5px; font-weight: 600;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab[aria-selected="true"] { background: var(--panel-2); color: var(--ink); }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  /* Which panel shows is a class on the body, so the tab state survives
+     the selection changing underneath it. */
+  .tabPanel { display: none; }
+  #editBody.on-slide [data-panel="slide"],
+  #editBody.on-shape [data-panel="shape"],
+  #editBody.on-text  [data-panel="text"] { display: block; }
+
+  /* The two selection-dependent tabs say so when nothing is selected.
+     `#sel` is hidden by exactly the code that always hid it; this rule
+     reads that state rather than duplicating the bookkeeping in JS. */
+  #noSel { display: none; margin-top: 4px; }
+  #sel[hidden] ~ #noSel { display: block; }
+  #editBody.on-slide #noSel { display: none; }
+
+  /* Explanations, folded away. Every word the panel used to show is still
+     here -- none of it was redundant, it was just all on screen at once. */
+  details.why { margin-top: 8px; }
+  details.why > summary {
+    cursor: pointer; list-style: none;
+    font-size: 11.5px; color: var(--ink-dim);
+    padding: 3px 0; user-select: none;
+  }
+  details.why > summary::-webkit-details-marker { display: none; }
+  details.why > summary::before { content: "\25B8  "; display: inline-block; width: 11px; }
+  details.why[open] > summary::before { content: "\25BE  "; }
+  details.why > summary:hover { color: var(--ink); }
+  details.why > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  details.why > p {
+    margin: 6px 0 0; font-size: 12px; line-height: 1.55; color: var(--ink-dim);
+  }
+  details.why > p:first-of-type { margin-top: 4px; }
+
+  .editFoot { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #logBox > #editLog { margin-top: 6px; }
   .shapeRow {
     display: block; width: 100%; text-align: left; margin-bottom: 5px;
     padding: 6px 9px; font-size: 12.5px; line-height: 1.35;
@@ -532,333 +588,380 @@
 
 <aside id="edit" hidden>
   <header><h1>Edit<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
-  <div id="editBody">
+  <div id="editBody" class="on-slide">
 
-    <h2>Shapes on this slide</h2>
+    <!-- The shape list is the SELECTOR for everything under Shape and
+         Text, so it sits above the tabs rather than inside one of them. -->
     <div id="shapeList"></div>
     <div id="shapeNote" class="hint"></div>
 
-    <h2>This slide</h2>
-    <div class="fieldGrid">
-      <label for="bgHex">Background</label><input id="bgHex" type="text" placeholder="RRGGBB">
-      <label for="titleText">Title</label><input id="titleText" type="text" value="Title">
-    </div>
-    <div class="btnRow">
-      <button id="applyBg">Apply background</button>
-      <button id="clearBg">No background fill</button>
-      <button id="addTitleBtn">Add title</button>
-      <button id="addSlideBtn" class="primary">+ New slide</button>
-    </div>
-    <div class="hint">A title is positioned by the slide&rsquo;s layout, and both title
-      placeholder kinds are matched (<code>title</code> and a Title Slide layout&rsquo;s
-      <code>ctrTitle</code>); a layout with neither is refused. A new slide is appended and copies
-      slide&nbsp;1&rsquo;s layout.</div>
-
-    <div class="btnRow">
-      <button id="dupSlideBtn">Duplicate slide</button>
-      <button id="delSlideBtn" class="danger">Delete slide</button>
-    </div>
-    <div class="fieldGrid">
-      <label for="moveTo">Move to</label><input id="moveTo" type="number" min="1" step="1">
-    </div>
-    <div class="btnRow">
-      <button id="slideLeft">&larr; Earlier</button>
-      <button id="slideRight">Later &rarr;</button>
-      <button id="moveSlideBtn">Move</button>
-    </div>
-    <div class="hint">These act on the slide you are looking at. A duplicate is inserted
-      directly after it and shares the original&rsquo;s layout and images rather than
-      copying them, so editing one does not change the other. Deleting removes the slide,
-      its relationship and its content-type entry together; the last slide cannot be
-      deleted, because a presentation must keep one. &ldquo;Move to&rdquo; is a slide
-      number, counting from 1.</div>
-
-    <h2>Group</h2>
-    <div class="hint" id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
-      them, then group. Members must be top-level shapes on this slide, and each must have a
-      position of its own &mdash; a placeholder that inherits its position from the layout (a
-      title, say) is refused until you move it once, which gives it one.</div>
-    <div class="btnRow">
-      <button id="groupBtn" disabled>Group 0 shapes</button>
-      <button id="clearGroupSet">Clear</button>
+    <div class="tabs" role="tablist" aria-label="What to edit">
+      <button class="tab" id="tabSlide" data-tab="slide" role="tab" aria-selected="true">Slide</button>
+      <button class="tab" id="tabShape" data-tab="shape" role="tab" aria-selected="false">Shape</button>
+      <button class="tab" id="tabText"  data-tab="text"  role="tab" aria-selected="false">Text</button>
     </div>
 
-    <h2>Insert a shape</h2>
-    <div class="fieldGrid">
-      <label for="nkind">Kind</label>
-      <select id="nkind">
-        <option value="textbox">Text box</option>
-        <option value="rectangle">Rectangle</option>
-        <option value="ellipse">Ellipse</option>
-      </select>
-      <label for="ntext">Text</label><input id="ntext" type="text" value="New shape">
-      <label for="nx">X</label><input id="nx" type="number" step="1">
-      <label for="ny">Y</label><input id="ny" type="number" step="1">
-      <label for="nw">W</label><input id="nw" type="number" step="1">
-      <label for="nh">H</label><input id="nh" type="number" step="1">
-    </div>
-    <div class="btnRow">
-      <button id="addShapeBtn" class="primary">Add to this slide</button>
-    </div>
-    <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
-      (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
-      renders as nothing at all. The selection outline will show you where it is.</div>
+    <!-- ===================================================== SLIDE ==== -->
+    <!-- Outside #sel: none of it needs a shape selected. -->
+    <section class="tabPanel" data-panel="slide" role="tabpanel" aria-labelledby="tabSlide">
 
+      <h2>This slide</h2>
+      <div class="fieldGrid">
+        <label for="bgHex">Background</label><input id="bgHex" type="text" placeholder="RRGGBB">
+        <label for="titleText">Title</label><input id="titleText" type="text" value="Title">
+      </div>
+      <div class="btnRow">
+        <button id="applyBg">Apply background</button>
+        <button id="clearBg">No background fill</button>
+        <button id="addTitleBtn">Add title</button>
+      </div>
+      <details class="why"><summary>About backgrounds and titles</summary>
+        <p>A title is positioned by the slide&rsquo;s layout, and both title
+        placeholder kinds are matched (<code>title</code> and a Title Slide layout&rsquo;s
+        <code>ctrTitle</code>); a layout with neither is refused.</p>
+      </details>
+
+      <h2>Slides</h2>
+      <div class="btnRow">
+        <button id="addSlideBtn" class="primary">+ New slide</button>
+        <button id="dupSlideBtn">Duplicate</button>
+        <button id="delSlideBtn" class="danger">Delete</button>
+      </div>
+      <div class="fieldGrid">
+        <label for="moveTo">Move to</label><input id="moveTo" type="number" min="1" step="1">
+      </div>
+      <div class="btnRow">
+        <button id="slideLeft">&larr; Earlier</button>
+        <button id="slideRight">Later &rarr;</button>
+        <button id="moveSlideBtn">Move</button>
+      </div>
+      <details class="why"><summary>About adding, copying and removing slides</summary>
+        <p>These act on the slide you are looking at. A new slide is appended and copies
+        slide&nbsp;1&rsquo;s layout. A duplicate is inserted directly after the current slide
+        and shares the original&rsquo;s layout and images rather than copying them, so editing
+        one does not change the other.</p>
+        <p>Deleting removes the slide, its relationship and its content-type entry together;
+        the last slide cannot be deleted, because a presentation must keep one.
+        &ldquo;Move to&rdquo; is a slide number, counting from 1.</p>
+      </details>
+
+      <h2>Add a shape</h2>
+      <div class="fieldGrid">
+        <label for="nkind">Kind</label>
+        <select id="nkind">
+          <option value="textbox">Text box</option>
+          <option value="rectangle">Rectangle</option>
+          <option value="ellipse">Ellipse</option>
+        </select>
+        <label for="ntext">Text</label><input id="ntext" type="text" value="New shape">
+        <label for="nx">X</label><input id="nx" type="number" step="1">
+        <label for="ny">Y</label><input id="ny" type="number" step="1">
+        <label for="nw">W</label><input id="nw" type="number" step="1">
+        <label for="nh">H</label><input id="nh" type="number" step="1">
+      </div>
+      <div class="btnRow">
+        <button id="addShapeBtn" class="primary">Add to this slide</button>
+      </div>
+      <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
+        (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
+        renders as nothing at all. The selection outline will show you where it is.</div>
+    </section>
+
+    <!-- Everything below needs a selected shape. #sel is toggled by the
+         same code that always toggled it; #noSel appears in its place
+         through a CSS sibling rule, so no extra bookkeeping. -->
     <div id="sel" hidden>
-      <h2>Selected</h2>
-      <div id="selHead" class="hint"></div>
 
-      <div class="fieldGrid">
-        <label for="fx">X</label><input id="fx" type="number" step="1">
-        <label for="fy">Y</label><input id="fy" type="number" step="1">
-        <label for="fw">W</label><input id="fw" type="number" step="1">
-        <label for="fh">H</label><input id="fh" type="number" step="1">
-        <label for="frot">Rot°</label><input id="frot" type="number" step="0.5">
-        <label for="fstep">Step</label><input id="fstep" type="number" step="1" value="91440">
-      </div>
-      <div class="nudge">
-        <button id="nLeft" title="Move left one step">←</button>
-        <button id="nUp" title="Move up one step">↑</button>
-        <button id="nDown" title="Move down one step">↓</button>
-        <button id="nRight" title="Move right one step">→</button>
-      </div>
-      <h2>Appearance</h2>
-      <div class="fieldGrid">
-        <label for="fillHex">Fill</label><input id="fillHex" type="text" placeholder="RRGGBB">
-        <label for="gradTo">Gradient to</label><input id="gradTo" type="text" placeholder="RRGGBB">
-        <label for="gradAngle">Angle</label>
-        <select id="gradAngle">
-          <option value="5400000">Top to bottom</option>
-          <option value="0">Left to right</option>
-          <option value="2700000">Diagonal</option>
-          <option value="16200000">Bottom to top</option>
-          <option value="">Radial</option>
-        </select>
-        <label for="align">Align</label>
-        <select id="align">
-          <option value="">(inherit)</option>
-          <option value="left">Left</option>
-          <option value="center">Center</option>
-          <option value="right">Right</option>
-          <option value="justify">Justify</option>
-        </select>
-      </div>
-      <div class="btnRow">
-        <button id="applyFill">Apply fill</button>
-        <button id="clearFill">No fill</button>
-        <button id="applyGrad">Gradient</button>
-        <button id="applyPic">Picture&hellip;</button>
-        <input id="picFile" type="file" hidden
-               accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
-        <button id="applyAlign">Apply align</button>
-      </div>
-      <div class="hint"><b>Picture</b> embeds the image you choose into the deck itself,
-        so the saved file carries it and needs nothing else alongside. Replacing a picture
-        later leaves the old image in the package &mdash; unreferenced, but not deleted,
-        because another shape may still be using it.</div>
-      <div class="hint">A gradient runs from <b>Fill</b> to <b>Gradient to</b>; pick
-        &ldquo;Radial&rdquo; for a burst from the centre instead of a sweep. A gradient can be
-        replaced later by another gradient or by a flat fill &mdash; but a gradient this
-        engine did not write (one using theme colours, say) is left alone rather than
-        flattened, and the engine says so when you try.</div>
-      <div class="hint">&ldquo;No fill&rdquo; writes an explicit <code>a:noFill</code>, which is not
-        the same as removing the fill &mdash; there is no op for returning a shape to inheriting
-        one. &ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute.</div>
+      <!-- =================================================== SHAPE ==== -->
+      <section class="tabPanel" data-panel="shape" role="tabpanel" aria-labelledby="tabShape">
+        <div id="selHead" class="hint"></div>
 
-      <h2>More text</h2>
-      <div class="fieldGrid">
-        <label for="tFont">Font</label><input id="tFont" type="text" placeholder="e.g. Georgia">
-        <label for="tHl">Highlight</label><input id="tHl" type="text" placeholder="RRGGBB">
-        <label for="tStrike">Strike</label>
-        <select id="tStrike">
-          <option value="none">None</option>
-          <option value="single">Single</option>
-          <option value="double">Double</option>
-        </select>
-        <label for="tCaps">Caps</label>
-        <select id="tCaps">
-          <option value="none">None</option>
-          <option value="small">Small caps</option>
-          <option value="all">All caps</option>
-        </select>
-        <label for="tSpc">Spacing</label><input id="tSpc" type="number" step="10" placeholder="centipt">
-        <label for="tBase">Baseline</label><input id="tBase" type="number" step="5000" placeholder="pct1000">
-      </div>
-      <div class="btnRow">
-        <button id="applyFont">Font</button>
-        <button id="applyHl">Highlight</button>
-        <button id="applyStrike">Strike</button>
-        <button id="applyCaps">Caps</button>
-        <button id="applySpc">Spacing</button>
-        <button id="applyBase">Baseline</button>
-      </div>
-      <div class="hint">Spacing is letter spacing in centipoints (negative tightens).
-        Baseline is a shift in thousandths of a percent &mdash; <code>30000</code> is
-        superscript, <code>-25000</code> subscript, <code>0</code> back on the line.
-        These apply to the selected <em>run</em>.</div>
+        <h2>Position &amp; size</h2>
+        <div class="fieldGrid">
+          <label for="fx">X</label><input id="fx" type="number" step="1">
+          <label for="fy">Y</label><input id="fy" type="number" step="1">
+          <label for="fw">W</label><input id="fw" type="number" step="1">
+          <label for="fh">H</label><input id="fh" type="number" step="1">
+          <label for="frot">Rot&deg;</label><input id="frot" type="number" step="0.5">
+          <label for="fstep">Step</label><input id="fstep" type="number" step="1" value="91440">
+        </div>
+        <div class="nudge">
+          <button id="nLeft" title="Move left one step">&larr;</button>
+          <button id="nUp" title="Move up one step">&uarr;</button>
+          <button id="nDown" title="Move down one step">&darr;</button>
+          <button id="nRight" title="Move right one step">&rarr;</button>
+        </div>
+        <div class="btnRow">
+          <button id="flipH">Flip H</button>
+          <button id="flipV">Flip V</button>
+          <button id="rotCcw">&#8634; 15&deg;</button>
+          <button id="rotCw">&#8635; 15&deg;</button>
+          <button id="applyXfrm" class="primary">Apply</button>
+        </div>
+        <details class="why"><summary>About these units</summary>
+          <p>Units are EMU (914&nbsp;400 per inch); the step box defaults to 0.1&nbsp;in.
+          Values shown are the engine&rsquo;s own <code>xfrm</code> for this shape.</p>
+        </details>
 
-      <h2>Paragraph</h2>
-      <div class="fieldGrid">
-        <label for="pLvl">Level</label><input id="pLvl" type="number" min="0" max="8" step="1">
-        <label for="pMarL">Left margin</label><input id="pMarL" type="number" step="91440" placeholder="EMU">
-        <label for="pInd">Indent</label><input id="pInd" type="number" step="91440" placeholder="EMU">
-        <label for="pRtl">Direction</label>
-        <select id="pRtl">
-          <option value="false">Left to right</option>
-          <option value="true">Right to left</option>
-        </select>
-      </div>
-      <div class="btnRow">
-        <button id="applyLvl">Level</button>
-        <button id="applyIndent">Indent</button>
-        <button id="applyRtl">Direction</button>
-      </div>
-      <div class="hint">A negative indent is a hanging indent, the usual shape for a
-        bulleted list. Level is the outline depth, 0&ndash;8.</div>
+        <h2>Fill</h2>
+        <div class="fieldGrid">
+          <label for="fillHex">Colour</label><input id="fillHex" type="text" placeholder="RRGGBB">
+          <label for="gradTo">Gradient to</label><input id="gradTo" type="text" placeholder="RRGGBB">
+          <label for="gradAngle">Gradient</label>
+          <select id="gradAngle">
+            <option value="5400000">Top to bottom</option>
+            <option value="0">Left to right</option>
+            <option value="2700000">Diagonal</option>
+            <option value="16200000">Bottom to top</option>
+            <option value="">Radial</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyFill" class="primary">Apply fill</button>
+          <button id="applyGrad">Gradient</button>
+          <button id="applyPic">Picture&hellip;</button>
+          <button id="clearFill">No fill</button>
+          <input id="picFile" type="file" hidden
+                 accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
+        </div>
+        <details class="why"><summary>About fills, gradients and pictures</summary>
+          <p>A gradient runs from <b>Colour</b> to <b>Gradient to</b>; pick
+          &ldquo;Radial&rdquo; for a burst from the centre instead of a sweep.</p>
+          <p><b>Picture</b> embeds the image you choose into the deck itself, so the saved
+          file carries it and needs nothing else alongside. Replacing a picture later leaves
+          the old image in the package &mdash; unreferenced, but not deleted, because another
+          shape may still be using it.</p>
+          <p>Any of these can replace any other &mdash; but a gradient or picture this engine
+          did not write (one using theme colours, or carrying a crop or an effect) is left
+          alone rather than flattened, and the engine says so when you try.</p>
+          <p>&ldquo;No fill&rdquo; writes an explicit <code>a:noFill</code>, which is not the
+          same as removing the fill &mdash; there is no op for returning a shape to inheriting
+          one.</p>
+        </details>
 
-      <h2>Text box</h2>
-      <div class="fieldGrid">
-        <label for="bAnchor">Anchor</label>
-        <select id="bAnchor">
-          <option value="top">Top</option>
-          <option value="middle">Middle</option>
-          <option value="bottom">Bottom</option>
-          <option value="justify">Justify</option>
-          <option value="distribute">Distribute</option>
-        </select>
-        <label for="bWrap">Wrap</label>
-        <select id="bWrap">
-          <option value="true">Wrap at the edge</option>
-          <option value="false">No wrapping</option>
-        </select>
-        <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
-        <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
-        <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
-        <label for="bB">Inset B</label><input id="bB" type="number" step="45720" placeholder="EMU">
-      </div>
-      <div class="btnRow">
-        <button id="applyAnchor">Anchor</button>
-        <button id="applyWrap">Wrap</button>
-        <button id="applyInset">Insets</button>
-      </div>
-      <div class="hint" id="previewGap"><b>Not all of these change the preview.</b>
-        The engine writes every one of them into the file, and PowerPoint and
-        LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
-        small/all caps, letter spacing, highlight, outline level, indents, right-to-left
-        direction, or wrap. Those edits are real and they are saved; this page just
-        cannot show them to you yet.</div>
+        <h2>Outline &amp; shadow</h2>
+        <div class="fieldGrid">
+          <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
+          <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
+        </div>
+        <div class="btnRow">
+          <button id="applyLine">Apply outline</button>
+          <button id="shadowOn">Drop shadow</button>
+          <button id="shadowOff">Remove shadow</button>
+        </div>
+        <details class="why"><summary>About outlines and shadows</summary>
+          <p>Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only &mdash; no dash,
+          cap or join, because the engine has no op for them.</p>
+          <p>The drop shadow is a fixed soft black one &mdash; the engine takes colour, alpha,
+          blur, distance and angle, and this panel does not expose them yet.</p>
+        </details>
 
-      <h2>Outline</h2>
-      <div class="fieldGrid">
-        <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
-        <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
-      </div>
-      <div class="btnRow">
-        <button id="applyLine">Apply outline</button>
-      </div>
-      <div class="hint">Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only &mdash; no dash,
-        cap or join, because the engine has no op for them.</div>
+        <h2>Arrange</h2>
+        <div class="btnRow">
+          <button id="zBack">Send to back</button>
+          <button id="zBackward">Backward</button>
+          <button id="zForward">Forward</button>
+          <button id="zFront">Bring to front</button>
+        </div>
+        <div class="btnRow">
+          <button id="dupBtn">Duplicate</button>
+          <button id="groupBtn" disabled>Group 0 shapes</button>
+          <button id="ungroupBtn">Ungroup</button>
+          <button id="clearGroupSet">Clear</button>
+          <button id="deleteShapeBtn" class="danger">Delete shape</button>
+        </div>
+        <details class="why"><summary>About ordering and grouping</summary>
+          <p>Order is within the shape&rsquo;s own parent: a shape inside a group moves among
+          that group&rsquo;s children, not to the front of the slide.</p>
+          <p id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
+          them, then group. Members must be top-level shapes on this slide, and each must have a
+          position of its own &mdash; a placeholder that inherits its position from the layout (a
+          title, say) is refused until you move it once, which gives it one.</p>
+        </details>
+      </section>
 
-      <h2>Text style</h2>
-      <div class="fieldGrid">
-        <label for="pIdx">Para</label><input id="pIdx" type="number" step="1" min="0" value="0">
-        <label for="rIdx">Run</label><input id="rIdx" type="number" step="1" min="0" value="0">
-        <label for="szPt">Size&nbsp;pt</label><input id="szPt" type="number" step="1" min="1">
-        <label for="txHex">Colour</label><input id="txHex" type="text" placeholder="RRGGBB">
-      </div>
-      <div class="btnRow">
-        <button id="styB"><b>B</b></button>
-        <button id="styI"><i>I</i></button>
-        <button id="styU"><u>U</u></button>
-        <button id="applyStyle" class="primary">Apply style</button>
-      </div>
-      <div class="hint">Style, alignment and links act on the paragraph and run named above.
-        B/I/U toggle against that run&rsquo;s current state, read from the engine.</div>
+      <!-- ==================================================== TEXT ==== -->
+      <section class="tabPanel" data-panel="text" role="tabpanel" aria-labelledby="tabText">
 
-      <h2>Text structure</h2>
-      <div class="fieldGrid">
-        <label for="newText">Text</label><input id="newText" type="text" value="new text">
-        <label for="linkUrl">Link</label><input id="linkUrl" type="text" placeholder="a URL to link to">
-      </div>
-      <div class="btnRow">
-        <button id="insPara">+ Paragraph</button>
-        <button id="delPara" class="danger">&minus; Paragraph</button>
-        <button id="insRun">+ Run</button>
-        <button id="delRun" class="danger">&minus; Run</button>
-      </div>
-      <div class="btnRow">
-        <button id="setLink">Set link</button>
-        <button id="clearLink">Remove link</button>
-      </div>
-      <div class="hint">Insert places the new paragraph or run <em>at</em> the index above;
-        an index equal to the current count appends. Removing a link from a run that has none
-        is refused rather than reported as a no-op.</div>
-      <div class="hint">Text you add here is fully editable: runs created by <em>+&nbsp;Run</em>,
-        <em>+&nbsp;Paragraph</em>, <em>Add to this slide</em> and <em>Add title</em> can be
-        restyled and linked like any other.</div>
+        <!-- The target comes first: everything below acts on the run and
+             paragraph named here, so choosing them is step one, not a
+             detail buried under the styling. -->
+        <h2>Which text</h2>
+        <div class="fieldGrid">
+          <label for="pIdx">Paragraph</label><input id="pIdx" type="number" step="1" min="0" value="0">
+          <label for="rIdx">Run</label><input id="rIdx" type="number" step="1" min="0" value="0">
+        </div>
+        <div class="hint">Everything in this tab acts on the paragraph and run named here.</div>
 
-      <h2>Effects</h2>
-      <div class="btnRow">
-        <button id="shadowOn">Drop shadow</button>
-        <button id="shadowOff">Remove shadow</button>
-        <button id="ungroupBtn">Ungroup</button>
-      </div>
-      <div class="btnRow">
-        <button id="bulNone">No bullet</button>
-        <button id="bulDot">&bull; Bullet</button>
-        <button id="bulNum">1. Numbered</button>
-      </div>
-      <div class="hint">Bullets act on the paragraph chosen under Text style. &ldquo;No
-        bullet&rdquo; writes an explicit override; there is no op to return a paragraph to
-        inheriting one. The drop shadow is a fixed soft black one &mdash; the engine takes
-        colour, alpha, blur, distance and angle, and this panel does not expose them yet.</div>
+        <h2>Run style</h2>
+        <div class="fieldGrid">
+          <label for="szPt">Size&nbsp;pt</label><input id="szPt" type="number" step="1" min="1">
+          <label for="txHex">Colour</label><input id="txHex" type="text" placeholder="RRGGBB">
+          <label for="tFont">Font</label><input id="tFont" type="text" placeholder="e.g. Georgia">
+          <label for="tHl">Highlight</label><input id="tHl" type="text" placeholder="RRGGBB">
+          <label for="tStrike">Strike</label>
+          <select id="tStrike">
+            <option value="none">None</option>
+            <option value="single">Single</option>
+            <option value="double">Double</option>
+          </select>
+          <label for="tCaps">Caps</label>
+          <select id="tCaps">
+            <option value="none">None</option>
+            <option value="small">Small caps</option>
+            <option value="all">All caps</option>
+          </select>
+          <label for="tSpc">Spacing</label><input id="tSpc" type="number" step="10" placeholder="centipt">
+          <label for="tBase">Baseline</label><input id="tBase" type="number" step="5000" placeholder="pct1000">
+        </div>
+        <div class="btnRow">
+          <button id="styB"><b>B</b></button>
+          <button id="styI"><i>I</i></button>
+          <button id="styU"><u>U</u></button>
+          <button id="applyStyle" class="primary">Apply size &amp; colour</button>
+        </div>
+        <div class="btnRow">
+          <button id="applyFont">Font</button>
+          <button id="applyHl">Highlight</button>
+          <button id="applyStrike">Strike</button>
+          <button id="applyCaps">Caps</button>
+          <button id="applySpc">Spacing</button>
+          <button id="applyBase">Baseline</button>
+        </div>
+        <details class="why"><summary>About these values</summary>
+          <p>B/I/U toggle against that run&rsquo;s current state, read from the engine.</p>
+          <p>Spacing is letter spacing in centipoints (negative tightens). Baseline is a shift
+          in thousandths of a percent &mdash; <code>30000</code> is superscript,
+          <code>-25000</code> subscript, <code>0</code> back on the line.</p>
+        </details>
 
-      <h2>Arrange</h2>
-      <div class="btnRow">
-        <button id="zBack">Send to back</button>
-        <button id="zBackward">Backward</button>
-        <button id="zForward">Forward</button>
-        <button id="zFront">Bring to front</button>
-        <button id="dupBtn">Duplicate</button>
-      </div>
-      <div class="hint">Order is within the shape&rsquo;s own parent: a shape inside a group moves
-        among that group&rsquo;s children, not to the front of the slide.</div>
+        <h2>Paragraph</h2>
+        <div class="fieldGrid">
+          <label for="align">Align</label>
+          <select id="align">
+            <option value="">(inherit)</option>
+            <option value="left">Left</option>
+            <option value="center">Center</option>
+            <option value="right">Right</option>
+            <option value="justify">Justify</option>
+          </select>
+          <label for="pLvl">Level</label><input id="pLvl" type="number" min="0" max="8" step="1">
+          <label for="pMarL">Left margin</label><input id="pMarL" type="number" step="91440" placeholder="EMU">
+          <label for="pInd">Indent</label><input id="pInd" type="number" step="91440" placeholder="EMU">
+          <label for="pRtl">Direction</label>
+          <select id="pRtl">
+            <option value="false">Left to right</option>
+            <option value="true">Right to left</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyAlign">Align</button>
+          <button id="applyLvl">Level</button>
+          <button id="applyIndent">Indent</button>
+          <button id="applyRtl">Direction</button>
+        </div>
+        <div class="btnRow">
+          <button id="bulNone">No bullet</button>
+          <button id="bulDot">&bull; Bullet</button>
+          <button id="bulNum">1. Numbered</button>
+        </div>
+        <details class="why"><summary>About alignment, indents and bullets</summary>
+          <p>A negative indent is a hanging indent, the usual shape for a bulleted list.
+          Level is the outline depth, 0&ndash;8.</p>
+          <p>&ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute. &ldquo;No
+          bullet&rdquo; writes an explicit override; there is no op to return a paragraph to
+          inheriting one.</p>
+        </details>
 
-      <h2>Transform</h2>
-      <div class="btnRow">
-        <button id="flipH">Flip H</button>
-        <button id="flipV">Flip V</button>
-        <button id="rotCcw">↺ 15°</button>
-        <button id="rotCw">↻ 15°</button>
-        <button id="applyXfrm" class="primary">Apply transform</button>
-        <button id="deleteShapeBtn" class="danger">Delete shape</button>
-      </div>
-      <div class="hint">Units are EMU (914 400 per inch); the step box defaults to 0.1&nbsp;in.
-        Values shown are the engine&rsquo;s own <code>xfrm</code> for this shape.</div>
+        <h2>Text box</h2>
+        <div class="fieldGrid">
+          <label for="bAnchor">Anchor</label>
+          <select id="bAnchor">
+            <option value="top">Top</option>
+            <option value="middle">Middle</option>
+            <option value="bottom">Bottom</option>
+            <option value="justify">Justify</option>
+            <option value="distribute">Distribute</option>
+          </select>
+          <label for="bWrap">Wrap</label>
+          <select id="bWrap">
+            <option value="true">Wrap at the edge</option>
+            <option value="false">No wrapping</option>
+          </select>
+          <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
+          <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
+          <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
+          <label for="bB">Inset B</label><input id="bB" type="number" step="45720" placeholder="EMU">
+        </div>
+        <div class="btnRow">
+          <button id="applyAnchor">Anchor</button>
+          <button id="applyWrap">Wrap</button>
+          <button id="applyInset">Insets</button>
+        </div>
+        <div class="hint warn" id="previewGap"><b>Not all of these change the preview.</b>
+          The engine writes every one of them into the file, and PowerPoint and
+          LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
+          small/all caps, letter spacing, highlight, outline level, indents, right-to-left
+          direction, or wrap. Those edits are real and they are saved; this page just
+          cannot show them to you yet.</div>
 
-      <div id="textWrap" hidden>
-        <h2>Text runs</h2>
-        <div id="runs"></div>
-        <div class="hint">Each box is one <code>a:r</code> run. Editing splits nothing and merges
-          nothing &mdash; <code>set_run_text</code> replaces one run&rsquo;s text and leaves its
-          properties and every sibling run untouched.</div>
-      </div>
+        <h2>Add &amp; remove</h2>
+        <div class="fieldGrid">
+          <label for="newText">Text</label><input id="newText" type="text" value="new text">
+          <label for="linkUrl">Link</label><input id="linkUrl" type="text" placeholder="a URL to link to">
+        </div>
+        <div class="btnRow">
+          <button id="insPara">+ Paragraph</button>
+          <button id="delPara" class="danger">&minus; Paragraph</button>
+          <button id="insRun">+ Run</button>
+          <button id="delRun" class="danger">&minus; Run</button>
+        </div>
+        <div class="btnRow">
+          <button id="setLink">Set link</button>
+          <button id="clearLink">Remove link</button>
+        </div>
+        <details class="why"><summary>About inserting and linking</summary>
+          <p>Insert places the new paragraph or run <em>at</em> the index above; an index equal
+          to the current count appends. Removing a link from a run that has none is refused
+          rather than reported as a no-op.</p>
+          <p>Text you add here is fully editable: runs created by <em>+&nbsp;Run</em>,
+          <em>+&nbsp;Paragraph</em>, <em>Add to this slide</em> and <em>Add title</em> can be
+          restyled and linked like any other.</p>
+        </details>
+
+        <div id="textWrap" hidden>
+          <h2>The text itself</h2>
+          <div id="runs"></div>
+          <details class="why"><summary>About editing runs</summary>
+            <p>Each box is one <code>a:r</code> run. Editing splits nothing and merges
+            nothing &mdash; <code>set_run_text</code> replaces one run&rsquo;s text and leaves its
+            properties and every sibling run untouched.</p>
+          </details>
+        </div>
+      </section>
     </div>
 
-    <h2>Document</h2>
-    <div class="btnRow">
-      <button id="saveBtn" class="primary">Save a copy…</button>
-      <button id="resetBtn" class="danger">Reset all edits</button>
-    </div>
-    <div class="hint">Reset is the engine&rsquo;s <code>reset_all</code>: it drops every edit this
-      session made and returns the document to what was opened. There is no per-edit undo &mdash;
-      the engine&rsquo;s frozen op set has none, and a viewer-side one would be a guess at what it
-      would have done.</div>
+    <div id="noSel" class="hint">Select a shape in the list above to edit it.</div>
 
-    <h2>Transaction log</h2>
-    <div id="editLog">no transactions yet</div>
-    <div class="hint">Each line is the engine&rsquo;s own <code>apply_transaction</code> reply or
-      <code>error-0.1</code> record, verbatim.</div>
+    <!-- ==================================================== ALWAYS ==== -->
+    <div class="editFoot">
+      <div class="btnRow">
+        <button id="saveBtn" class="primary">Save a copy&hellip;</button>
+        <button id="resetBtn" class="danger">Reset all edits</button>
+      </div>
+      <details class="why"><summary>About saving and reset</summary>
+        <p>Reset is the engine&rsquo;s <code>reset_all</code>: it drops every edit this
+        session made and returns the document to what was opened. There is no per-edit undo
+        &mdash; the engine&rsquo;s frozen op set has none, and a viewer-side one would be a
+        guess at what it would have done.</p>
+      </details>
+
+      <details class="why" id="logBox"><summary>Transaction log</summary>
+        <div id="editLog">no transactions yet</div>
+        <p>Each line is the engine&rsquo;s own <code>apply_transaction</code> reply or
+        <code>error-0.1</code> record, verbatim.</p>
+      </details>
+    </div>
   </div>
 </aside>
 
@@ -3342,6 +3445,17 @@ $("applyStyle").addEventListener("click", () => applyRunStyle(null));
 $("styB").addEventListener("click", () => toggleRunStyle("bold"));
 $("styI").addEventListener("click", () => toggleRunStyle("italic"));
 $("styU").addEventListener("click", () => toggleRunStyle("underline"));
+// Tabs. The panel's own class decides which section shows (see the
+// stylesheet), so switching is one attribute write and no layout work.
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => {
+    for (const other of document.querySelectorAll(".tab")) {
+      other.setAttribute("aria-selected", String(other === tab));
+    }
+    $("editBody").className = "on-" + tab.dataset.tab;
+  });
+}
+
 $("applyGrad").addEventListener("click", applyGradient);
 $("applyPic").addEventListener("click", () => {
   if (!selectedId) { logEdit("select a shape first", "bad"); return; }
