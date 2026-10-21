@@ -77,8 +77,7 @@ use crate::table_style::{
     StyleMatrixLists,
 };
 use crate::text::{
-    default_line_pitch_emu, default_text_kern_centipt,
-    resolve_slide_paragraph_aligns_with_chain,
+    default_line_pitch_emu, default_text_kern_centipt, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
     resolve_slide_text_insets_with_chain,
