@@ -3993,16 +3993,31 @@ fn table_run_width_scale_pct1000(
     theme_minor_latin: Option<&str>,
     bold: bool,
 ) -> i32 {
-    run.typeface
-        .as_deref()
-        .or(theme_minor_latin)
-        .map_or(100_000, |tf| {
-            crate::fonts::typeface_width_scale_pct1000(
-                tf,
-                bold,
-                crate::text::text_is_all_caps(&table_run_text(run)),
-            )
-        })
+    table_run_typeface(run, theme_minor_latin).map_or(100_000, |tf| {
+        crate::fonts::typeface_width_scale_pct1000(
+            tf,
+            bold,
+            crate::text::text_is_all_caps(&table_run_text(run)),
+        )
+    })
+}
+
+/// The family name a table run is set in: its own `a:latin@typeface`, with a THEME SLOT token (`+mn-lt`, `+mj-lt`, ...) read as the table's
+/// theme font rather than as a family called that, and the theme's minor font when the run names none. The table path carries the
+/// minor slot only, so a major-slot token reads as the minor font too (a narrower answer than PowerPoint's, which no table in the corpus needs).
+///
+/// `poi_2411-Performance_Up.pptx`'s 46 table slides author `<a:latin typeface="+mn-lt"/>` on every cell run; the token reached
+/// `family_for_typeface` as if it were a name, matched nothing and fell to Carlito, so Arial cells were set 8% narrow.
+fn table_run_typeface<'a>(
+    run: &'a crate::table::RawTableRun,
+    theme_minor_latin: Option<&'a str>,
+) -> Option<&'a str> {
+    match run.typeface.as_deref() {
+        Some(tf) if crate::fonts::classify_typeface(tf) == crate::fonts::TypefaceRef::Name => {
+            Some(tf)
+        }
+        _ => theme_minor_latin,
+    }
 }
 
 fn table_run_face(
@@ -4011,7 +4026,7 @@ fn table_run_face(
     bold: bool,
     italic: bool,
 ) -> &'static [u8] {
-    match run.typeface.as_deref().or(theme_minor_latin) {
+    match table_run_typeface(run, theme_minor_latin) {
         Some(tf) => crate::fonts::resolve_face(family_for_typeface(tf), bold, italic),
         None => carlito_face(bold, italic),
     }
@@ -21965,6 +21980,62 @@ mod build_glyph_runs_wrapping_tests {
 
     fn plain_appearance(_p: usize, _r: usize) -> TableRunAppearance {
         DEFAULT_TABLE_RUN_APPEARANCE
+    }
+
+    fn table_run_naming(typeface: Option<&str>) -> crate::table::RawTableRun {
+        crate::table::RawTableRun {
+            caps: None,
+            text: "Client IP".to_string(),
+            sz_centipt: Some(1600),
+            typeface: typeface.map(str::to_string),
+            color: None,
+            bold: None,
+            italic: None,
+            highlight: None,
+        }
+    }
+
+    /// A table run that authors `<a:latin typeface="+mn-lt"/>` names the THEME's minor font. `poi_2411-Performance_Up.pptx` (46 slides of
+    /// tables, theme minor Arial) authors exactly that in every cell; the token went to `family_for_typeface` as if it were a family
+    /// name, matched nothing and landed on Carlito, so the cells were set 8% narrow (`222.127.111.234`: 156 px against the export's 167).
+    #[test]
+    fn a_table_run_naming_the_themes_minor_font_takes_the_themes_font() {
+        let run = table_run_naming(Some("+mn-lt"));
+        let arial = crate::fonts::resolve_face(family_for_typeface("Arial"), false, false);
+        assert_eq!(table_run_face(&run, Some("Arial"), false, false), arial);
+        assert_ne!(
+            table_run_face(&run, Some("Arial"), false, false),
+            carlito_face(false, false)
+        );
+        // The width correction follows the same face, not the token.
+        assert_eq!(
+            table_run_width_scale_pct1000(&run, Some("Verdana"), false),
+            crate::fonts::typeface_width_scale_pct1000("Verdana", false, false)
+        );
+        // A real family name still wins over the theme's; no `a:latin` takes the theme's; a token that is no slot inherits.
+        let named = table_run_naming(Some("Times New Roman"));
+        assert_eq!(
+            table_run_face(&named, Some("Arial"), false, false),
+            crate::fonts::resolve_face(family_for_typeface("Times New Roman"), false, false)
+        );
+        assert_eq!(
+            table_run_face(&table_run_naming(None), Some("Arial"), false, false),
+            arial
+        );
+        assert_eq!(
+            table_run_face(
+                &table_run_naming(Some("+zz-lt")),
+                Some("Arial"),
+                false,
+                false
+            ),
+            arial
+        );
+        // No theme font and a token: the engine's own default face, as before.
+        assert_eq!(
+            table_run_face(&run, None, false, false),
+            carlito_face(false, false)
+        );
     }
 
     #[test]
