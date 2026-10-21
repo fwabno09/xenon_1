@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A bundled italic face's outlines are carried onto where the authored
+  face's own italic draws them** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). The substitutes are metric-compatible, not
+  outline-identical, and their italics are drawn about a different slant
+  origin: Liberation Sans Italic's ink sits 24 thousandths of an em LEFT of
+  Arial Italic's (a whole pixel at 28 pt, on every glyph of an italic run),
+  Cousine's 66 left of Courier New's, and Carlito and Caladea lean 4 and 3.4
+  degrees less than Calibri and Cambria; upright and bold agree to a few
+  thousandths. Found by per-glyph alignment (the best sub-pixel shift of our
+  render onto each ink component of the export) on `poi_alterman_security`
+  slide 7: the bold and regular parts of a line sit at 0.0, the italic run
+  0.88 px left from its first letter on, a constant (mean +0.84 px over 242
+  components, 52% of the slide's residual).
+  Measured from the real faces' ink (`tools/ppt-calibration/
+  fit_italic_outlines.py`): each real italic installed here and its substitute
+  rasterised at 1000 px to the em, the ink's x-centroid compared per glyph and
+  per 1/50 em band over the Latin letters and digits; `ItalicCorrection {
+  shift_milli_em, shear_milli }` is the weighted mean offset left after taking
+  out the slant difference, the shear that difference from the two faces'
+  declared `post.italicAngle` (tan real - tan substitute; the least-squares
+  slopes agree for Calibri, Cambria, Verdana and Arial, and disagree for Times
+  New Roman, whose declared angles are equal -- that row keeps shear 0).
+  `fonts::typeface_italic_correction` carries Arial (+24 / +29 bold), Times New
+  Roman (+5 / +11), Calibri (-17 shift, +72 shear), Cambria, Courier New (+66 /
+  +62), Consolas, Verdana, Georgia, Trebuchet MS, Segoe UI and Palatino
+  Linotype; `GlyphRunPaint::italic_correction` carries a run's;
+  `glyph_path_at_corrected` moves every point right by the shift and by the
+  shear times its height above the baseline (the glyph shadow rides the same
+  outline). Tables, charts, SmartArt and bullets are not corrected, nor are
+  faces with no measured real italic (Tahoma, Arial Narrow, Lucida, ...).
+
+  **Measured over all 3,383 points: 326 slides change, none worse by more than
+  0.005, net -21.60; corpus 992.88 -> 971.28.** `poi_alterman_security` 21
+  slides -19.7 (s7 3.458 -> 1.760: the per-glyph shift collapses to -0.03 px
+  and the raw error halves, 4.42M -> 2.14M); the Calibri italic of the
+  `gslides_*` mixed-alignment and text-heavy decks gain 0.04-0.09 a deck, so
+  the shear row is right too. **Position is now 4-19% of a text slide's
+  residual** (per-glyph alignment on ten decks: mean dx within 0.03 px
+  except `cooper` s6, a chart plot-area offset, and `60810` s13).
 - **PowerPoint kerns a run from the size its `kern` names up, and where
   nothing authors one the document decides** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). The engine
