@@ -185,6 +185,13 @@ box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `
 authored width, under `idx="1"`/`"2"`. It is what found the three overlay rectangles of `poi_customGeo` slide 15 that this engine outlined in
 black.
 
+Pictures (`gen_picture_decks.py`, `fit_picture_kernel.py`): one test image (a black/white step edge, a frequency chirp and 1-pixel noise, or a real
+PNG through `XENON_PIC_FILE`) drawn once per slide at a scale factor, with an optional `srcRect` crop (`XENON_PIC_CROP`), a fractional left edge
+(`XENON_PIC_XOFF`) and an sRGB tag (`XENON_PIC_SRGB`). `fit_picture_kernel.py` resamples the same source with candidate kernels (box, triangle,
+Catmull-Rom, Mitchell, cubic B-spline, Lanczos, nearest, each with and without a minification pre-filter) and reports which one the export
+agrees with per band and scale. It has not reached the engine: the working model is that the destination rectangle's edges are rounded to the
+nearest pixel, a downscale is an exact power-of-two box prefilter followed by a stretched cubic, and the maths is in sRGB space.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
