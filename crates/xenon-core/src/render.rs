@@ -11350,17 +11350,15 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
 }
 
 /// [`xenon_core::theme::ResolvedOuterShadow`] (this crate's own resolved
-/// run-shadow type, resolved against a real theme/color-scheme) ->
+/// shadow type, resolved against a real theme/color-scheme) ->
 /// [`ShadowPaint`] (the raster backend's own backend-agnostic paint
-/// parameter type) — the identical field-by-field mapping this module's
-/// own shape-level shadow conversion already performs in [`resolve_slide_
-/// render_inputs`] (`color` through [`resolved_color_to_rgba8`];
-/// `dx_emu`/`dy_emu`/`blur_emu` carried through untouched, still EMU so
-/// the render scale applies at paint time, [`ShadowPaint`]'s own doc
-/// comment). Named (like [`resolved_color_to_rgba8`] itself) so every one
-/// of [`text_run_to_glyph_run`]/[`wrap_single_run_paragraph`]/
-/// [`wrap_multi_run_paragraph`]'s own `run.shadow.map(...)` call sites
-/// share one conversion, not three independent copies.
+/// parameter type) — the field-by-field mapping of this module's
+/// shape-level shadow conversion in [`resolve_slide_render_inputs`]
+/// (`color` through [`resolved_color_to_rgba8`]; `dx_emu`/`dy_emu`/
+/// `blur_emu` carried through untouched, still EMU so the render scale
+/// applies at paint time, [`ShadowPaint`]'s own doc comment). A RUN's own
+/// shadow goes through [`resolved_text_shadow_to_paint`], which scales
+/// the distance and the blur by the run's size first.
 fn resolved_shadow_to_paint(shadow: ResolvedOuterShadow) -> ShadowPaint {
     ShadowPaint {
         color: resolved_color_to_rgba8(shadow.color),
@@ -11371,6 +11369,59 @@ fn resolved_shadow_to_paint(shadow: ResolvedOuterShadow) -> ShadowPaint {
         kx_60000ths: shadow.kx_60000ths,
         algn_bottom: shadow.algn_bottom,
     }
+}
+
+/// PowerPoint's scale of a RUN's own text effects, in millionths: the
+/// distance and the blur radius of an `a:rPr/a:effectLst/a:outerShdw` are
+/// not the authored EMU but `0.9847 * (size / 72 pt)^(2/3)` of them -- about
+/// half at 28 pt, all but 1.5% at 72 pt, 1.38 times at 120 pt.
+///
+/// **Measured against PowerPoint**, `tools/ppt-calibration/
+/// gen_text_shadow_decks.py` (a bold "I" with the shadow's blur 0-16 px,
+/// distance 0-16 px, directions 0/45/90 degrees, at 10 to 120 pt): the stem's
+/// shadow fits a Gaussian-blurred copy of the stem's ink shifted by the
+/// offset, and both the shift and the sigma (`blurRad / 3`, the shape rule)
+/// are the authored values times one factor per size. It is the same for
+/// Arial, Times New Roman, Calibri and Verdana, regular and bold, and for a
+/// 2, 8 and 16 px distance and an 8 and a 16 px blur; the power law fits
+/// 14-96 pt to 0.08 px rms (exponent 0.665-0.673 over every range tried, 0.5
+/// is 4x worse). A shadow authored on the SHAPE (`p:spPr/a:effectLst`, cast
+/// by a text box with no fill and no line) is not scaled: it measures the
+/// authored distance and `blurRad / 3` at 28, 44 and 72 pt alike.
+///
+/// Integer arithmetic only: the cube root of `(size / 72 pt)^2` is an
+/// integer root, so the factor is bit-identical on every target.
+fn text_effect_scale_ppm(sz_centipt: i32) -> i64 {
+    /// `floor(cbrt(n))` by bisection; `n` stays below `2^120`.
+    fn icbrt(n: u128) -> u128 {
+        let (mut lo, mut hi) = (0_u128, 1_u128 << 40);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if mid * mid * mid <= n {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+    let sz = u128::try_from(sz_centipt.clamp(1, 100_000)).unwrap_or(1);
+    // cbrt((sz / 7200)^2) in millionths: floor(cbrt(sz^2 * 10^18 / 7200^2)).
+    let root_ppm = icbrt(sz * sz * 1_000_000_000_000_000_000 / 51_840_000);
+    let root_ppm = i128::try_from(root_ppm).unwrap_or(0);
+    round_emu(984_700 * root_ppm, 1_000_000)
+}
+
+/// [`resolved_shadow_to_paint`] for a RUN's own shadow: the distance and
+/// the blur scaled by [`text_effect_scale_ppm`] at the run's size.
+fn resolved_text_shadow_to_paint(shadow: ResolvedOuterShadow, sz_centipt: i32) -> ShadowPaint {
+    let ppm = i128::from(text_effect_scale_ppm(sz_centipt));
+    let scaled = |emu: i64| round_emu(i128::from(emu) * ppm, 1_000_000);
+    let mut paint = resolved_shadow_to_paint(shadow);
+    paint.dx_emu = scaled(paint.dx_emu);
+    paint.dy_emu = scaled(paint.dy_emu);
+    paint.blur_emu = scaled(paint.blur_emu);
+    paint
 }
 
 /// One run's own resolved bold/italic/underline/strike/baseline-shift/
@@ -15516,7 +15567,9 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     baseline_from_line_index: None,
                     glyphs: glyphs_emu,
-                    shadow: run.shadow.map(resolved_shadow_to_paint),
+                    shadow: run
+                        .shadow
+                        .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
                     highlight: run.highlight.map(resolved_color_to_rgba8),
                     symbol_bullet: None,
                     warp: None,
@@ -15823,7 +15876,9 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         baseline_from_line_index: None,
                         glyphs: glyphs_emu,
-                        shadow: run.shadow.map(resolved_shadow_to_paint),
+                        shadow: run
+                            .shadow
+                            .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
                         highlight: run.highlight.map(resolved_color_to_rgba8),
                         symbol_bullet: None,
                         warp: None,
@@ -16166,7 +16221,9 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: glyphs_emu,
-            shadow: run.shadow.map(resolved_shadow_to_paint),
+            shadow: run
+                .shadow
+                .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
             highlight: run.highlight.map(resolved_color_to_rgba8),
             symbol_bullet: None,
             warp: None,
@@ -16310,6 +16367,77 @@ mod glyph_run_conversion_tests {
         );
         assert_eq!(with(Some("Tahoma"), true), None, "not measured");
         assert_eq!(with(None, true), None, "no authored typeface");
+    }
+
+    /// A run's own `a:effectLst/a:outerShdw` is painted at PowerPoint's size-dependent scale of the authored distance and blur: about half of
+    /// them at 28 pt, all but 1.5% at 72 pt (`0.9847 * (size / 72 pt)^(2/3)`, measured with `tools/ppt-calibration/gen_text_shadow_decks.py`: the
+    /// offset and the Gaussian sigma of the shadow of a bold "I", Arial, Times New Roman, Calibri and Verdana alike, 10 to 96 pt).
+    #[test]
+    fn a_runs_own_shadow_is_scaled_by_its_size_the_way_powerpoint_scales_it() {
+        let styles = [style(ObjectId::from_key("a#1"), 0, true, false)];
+        let shadow = ResolvedOuterShadow {
+            color: ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 38_100,
+            dy_emu: 0,
+            blur_emu: 38_100,
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: false,
+        };
+        let painted = |sz_centipt: i32| {
+            let mut r = run(0, sz_centipt);
+            r.shadow = Some(shadow);
+            let (_, glyph_run) = text_run_to_glyph_run(r, &styles);
+            glyph_run.shadow.expect("the run carries its shadow")
+        };
+        for (sz, want) in [
+            (2800, 19_989),
+            (4400, 27_017),
+            (7200, 37_517),
+            (12_000, 52_739),
+        ] {
+            let p = painted(sz);
+            assert!(
+                (p.dx_emu - want).abs() <= 25 && (p.blur_emu - want).abs() <= 25,
+                "{sz} centipt: distance {} and blur {} EMU, PowerPoint's scale gives {want}",
+                p.dx_emu,
+                p.blur_emu
+            );
+            assert_eq!(p.dy_emu, 0, "a shadow straight right stays straight right");
+        }
+    }
+
+    /// The scale law itself, against the oracle's per-size factors (distance 16 px, blur 16 px; Arial bold "I"): 0.26 at 10 pt, 0.47 at 24, 0.61
+    /// at 36, 0.70 at 44, 0.81 at 54, 1.05 at 80, 1.19 at 96. Exactly `0.9847 * (size / 72)^(2/3)`, rising with the size.
+    #[test]
+    fn the_text_effect_scale_follows_the_measured_power_law() {
+        for (sz, want_ppm) in [
+            (1000_i32, 264_088_i64),
+            (2400, 473_394),
+            (3600, 620_322),
+            (4400, 709_116),
+            (5400, 812_852),
+            (7200, 984_700),
+            (8000, 1_056_353),
+            (9600, 1_192_879),
+            (12_000, 1_384_214),
+        ] {
+            let got = text_effect_scale_ppm(sz);
+            assert!(
+                (got - want_ppm).abs() <= 400,
+                "{sz} centipt: {got} ppm, the law gives {want_ppm}"
+            );
+        }
+        assert!(text_effect_scale_ppm(1800) < text_effect_scale_ppm(1801));
+        assert!(
+            text_effect_scale_ppm(0) > 0 && text_effect_scale_ppm(i32::MAX) > 0,
+            "degenerate sizes clamp instead of dividing by zero or overflowing"
+        );
     }
 
     /// A run whose kerning is off is painted with its kern pairs at their plain advances: bold Carlito sets "AVAVAV" narrower kerned than not,
