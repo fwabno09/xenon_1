@@ -153,6 +153,12 @@ from A. PowerPoint keeps the last word in a box one master unit wider than A in 
 an italic overhang, `compatLnSpc`, centred text, insets and `prstTxWarp` do not move it. It is what found the kerning rule: the one title that
 wrapped in the export while the same run in a text box did not.
 
+Italic outlines (`fit_italic_outlines.py`; the per-glyph alignment that found it lives with the A/B harness, not here): a bundled italic face
+draws its glyphs off where the authored face's real italic does -- Liberation Sans Italic 24 thousandths of an em left of Arial Italic's (a pixel
+at 28 pt on every glyph of an italic run), Cousine 66 left of Courier New's, Carlito and Caladea lean 4 and 3.4 degrees less than Calibri and
+Cambria. The tool rasterises both faces of each pair at 1000 px to the em and compares the ink's x-centroid per glyph and per 1/50 em band; its rows
+are `xenon_core::fonts::typeface_italic_correction`. Upright and bold agree to a few thousandths.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
