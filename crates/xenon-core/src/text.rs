@@ -793,35 +793,26 @@ fn resolve_shape_run_styles(
                         .or_else(|| para_def_rpr_bool(para, "i"))
                         .or(placeholder_italic)
                         .unwrap_or(false);
-                    // **A hyperlink is underlined unless the run says
-                    // otherwise.** `a:hlinkClick` carries no formatting of
-                    // its own; PowerPoint supplies the underline (and the
-                    // theme's `hlink` colour, resolved with the run's
-                    // colour) the way every browser and office suite does.
-                    // An authored `@u` -- including `u="none"` -- is the
-                    // run's own opinion and still wins, which is why this
-                    // is a fallback for the absent case rather than an
-                    // override.
+                    // **A hyperlink is underlined, whatever `@u` says.**
+                    // `a:hlinkClick` carries no formatting of its own;
+                    // PowerPoint supplies the underline and the theme's
+                    // `hlink` colour -- and keeps the underline under an
+                    // authored `u="none"` (measured on
+                    // `tools/ppt-calibration/gen_hyperlink_decks.py`).
                     //
                     // `Test_Examples/pptx/poi_alterman_security.pptx`
                     // slide22 is four bare `<a:rPr><a:hlinkClick
                     // r:id="..."/></a:rPr>` runs: PowerPoint's own export
                     // and LibreOffice both draw them red and underlined,
                     // this engine drew them black and plain.
-                    let underline = run
-                        .r_pr
-                        .as_ref()
-                        .and_then(|p| p.underline)
-                        .map_or_else(
-                            || {
-                                if run_is_hyperlink(run) {
-                                    TextDecoration::Single
-                                } else {
-                                    TextDecoration::None
-                                }
-                            },
-                            underline_decoration,
-                        );
+                    let underline = if run_is_hyperlink(run) {
+                        TextDecoration::Single
+                    } else {
+                        run.r_pr
+                            .as_ref()
+                            .and_then(|p| p.underline)
+                            .map_or(TextDecoration::None, underline_decoration)
+                    };
                     let strike = run
                         .r_pr
                         .as_ref()
@@ -6351,11 +6342,14 @@ fn resolve_paragraph_text_runs(
                     .and_then(|p| run_direct_gradient_mean_color(&p.unknown, clr_map, scheme)),
             };
             // The theme's own `hlink` slot, for a run that is a
-            // hyperlink and states no colour of its own -- see
-            // [`run_is_hyperlink`]. It sits BELOW the run's own direct
-            // colour (an author who colours a link means it) and ABOVE
-            // the placeholder chain, because a link's colour is
-            // PowerPoint's answer rather than the surrounding text's.
+            // hyperlink -- see [`run_is_hyperlink`]. It sits ABOVE the run's
+            // own direct colour: PowerPoint draws a hyperlink in the theme's
+            // link colour whatever fill the run authors (measured on
+            // `tools/ppt-calibration/gen_hyperlink_decks.py`: a link with an
+            // authored `a:solidFill` 008000 is drawn 0563C1, empty or real
+            // relationship id alike; only the Office 2019 `hlinkClr
+            // val="tx"` extension, not in the corpus, lets the run's own
+            // colour through).
             //
             // `hlink` goes through the colour map like any other scheme
             // slot, so a deck that remaps it is honoured. On
@@ -6371,7 +6365,8 @@ fn resolve_paragraph_text_runs(
             } else {
                 None
             };
-            let color = run_grad_color
+            let color = hlink_color
+                .or(run_grad_color)
                 .or_else(|| {
                     resolve_run_color_with_para_default(
                         color_spec,
@@ -6382,7 +6377,6 @@ fn resolve_paragraph_text_runs(
                         scheme,
                     )
                 })
-                .or(hlink_color)
                 .or(placeholder_color)
                 .unwrap_or(DEFAULT_TEXT_COLOR);
             // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
@@ -9277,12 +9271,13 @@ mod tests {
         );
     }
 
-    /// The run's own opinion still wins, both ways: an authored colour
-    /// beats the `hlink` slot, and an authored `u="none"` beats the
-    /// default underline. The styling is a fallback for a bare
-    /// `a:hlinkClick`, not an override of what the file says.
+    /// A hyperlink is the theme's `hlink` colour and underlined WHATEVER the run authors. Read from PowerPoint's own export of
+    /// `tools/ppt-calibration/gen_hyperlink_decks.py` (Arial 44 pt bold "HEIL" in eight boxes): a link with an authored
+    /// `a:solidFill` 008000 is drawn in the theme's 0563C1, empty relationship id and real one alike; a link with
+    /// `u="none"` is still underlined. (Only the Office 2019 `hlinkClr val="tx"` extension -- not in the corpus -- lets the
+    /// run's own colour through.) 20 of the corpus's 49 hyperlink runs author a fill of their own.
     #[test]
-    fn an_authored_colour_or_underline_beats_the_hyperlink_default() {
+    fn a_hyperlink_is_the_themes_colour_and_underlined_whatever_the_run_authors() {
         let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" u="none"><a:solidFill><a:srgbClr val="008000"/></a:solidFill><a:hlinkClick r:id="rId2"/></a:rPr><a:t>styled link</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
         let raw_tree =
@@ -9301,18 +9296,18 @@ mod tests {
             runs[0].color,
             ResolvedColor {
                 r: 0x00,
-                g: 0x80,
-                b: 0x00,
+                g: 0x00,
+                b: 0xFF,
                 a: 255
             },
-            "the run's own 008000 beats the hlink slot: {:?}",
+            "the run's own 008000 does not beat the hlink slot: {:?}",
             runs[0].color
         );
         let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
         assert_eq!(
             styles[0].underline,
-            xenon_raster::backend::TextDecoration::None,
-            "an authored u=\"none\" beats the link default"
+            xenon_raster::backend::TextDecoration::Single,
+            "a link is underlined even with an authored u=\"none\""
         );
     }
 
