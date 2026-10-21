@@ -4,6 +4,26 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Picture resampling: a measured model, not in the engine yet** (branch
+  `fidelity/vertical-glyph-fit`, tools only; not merged). The engine minifies
+  a picture with tiny-skia's bilinear tent; a plain box pre-reduction was
+  measured worse (+0.58, `image_filter_quality`). A controlled oracle
+  (`tools/ppt-calibration/gen_picture_decks.py`: one test image of step
+  edges, a chirp and noise at chosen scales, crops, phases and sRGB tags;
+  `fit_picture_kernel.py` scores candidate kernels against the export band
+  by band) shows: the destination rectangle's edges are each rounded to the
+  NEAREST whole pixel and the scale is (R - L) over the crop window; a
+  downscale is an exact power-of-two box prefilter (k = floor(log2(1/s)))
+  followed by a stretched cubic (B about 0.03) for the residual factor, the
+  identity when that factor is exactly 1; a magnification uses the same
+  family; all of it in sRGB space with a 0-255 clamp. Slides that carry
+  `a:scene3d` / `a:sp3d` shapes draw their pictures through a smoother
+  filter and must keep the old path.
+  **Open before it can land:** the 3-D gate, premultiplied versus straight
+  alpha, crop plus prefilter alignment, the scale gap between 0.5 and
+  0.5625, the magnification kernel; then the A/B over the 117 picture slides
+  (about 108 blur at stake, `poi_customGeo` the largest holder).
+
 - **PowerPoint allows no break after `/ ! ? } |`, an ellipsis or U+2010 inside
   a word, where UAX #14 does** (branch `fidelity/vertical-glyph-fit`, on the
   entries below; not merged). `poi_aascu` cooper_ slide 15's table cell sets
