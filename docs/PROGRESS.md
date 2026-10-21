@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's a:lnSpc first-baseline rule is measured and in, with the
+  step between line boxes** (branch `fidelity/vertical-glyph-fit`, on the
+  entry below; not merged). The engine placed a paragraph's first baseline by
+  scaling the face's ascent by the spacing, `s * r`: exact at 100%, 0.04 to
+  0.11 em too low everywhere else (2.8 px at 24 pt Arial and 120%, 1.7 px at
+  80%) -- the reason 63 slides got worse in the entry below. The PowerPoint
+  oracle settled it: text boxes of four lines at `a:spcPct` 50-200%, nine
+  typefaces, up to ten sizes, 6,936 measured lines
+  (`tools/ppt-calibration/gen_line_spacing_decks.py`, no engine build needed).
+  Every (typeface, spacing) from 70% up fits ONE (first baseline, pitch) pair
+  under the same `round(Y0) + round(alpha*em + n*pitch*em)`. **The pitch is
+  exactly 1.2*s em** (ratio 1.0000 +-0.0005 at every one). **First baseline**,
+  em below the box top, with `r` the face's own 100% ascent on the 1.2 em line
+  box and `c = max(0, 0.9 - r)` (0 for every face but Courier New): `s = 100%`
+  (an explicit `spcPct 100000` too) `r`; `s > 100%` `0.9*s - c`; `s < 100%`
+  `max(0.9*s - c, r + 1.2*(s-1))`. Read: past 100% the baseline sits a quarter
+  of the way up the box whatever the face; below it the face keeps its own
+  descent until that would exceed a quarter of the box. It is DISCONTINUOUS at
+  100%: Arial .9724 em at 100%, .9180 at 102%; Tahoma and Verdana sit below
+  their own 100% baseline at 110%. `first_baseline_ascent_at_spacing_pct1000`
+  in `text.rs`, pinned against 38 measured intervals (a rule off by 0.001 em
+  at one spacing fails; the old form is 0.04-0.11 em off).
+
+  Two companions had to land with it. (1) Autofit's `lnSpcReduction` comes off
+  the spacing in percentage POINTS before the first baseline is placed (it
+  multiplied the ascent): `100% - 20%` is the 80% line. (2) **The step between
+  line boxes**: into a line from the one above it is `(H_above - A_above) +
+  A_own`, the upper line's descent below its baseline plus the lower line's
+  own ascent (`stepped_line_pitch_emu`; exactly `H` for two lines of one box;
+  used only where one of the two lines is not 100% and neither is an exact
+  `a:spcPts`, so every 100% line steps bit for bit as before). The first
+  baseline alone moved every 80% heading onto the export's row and every body
+  line under it 1-2 px too high -- `poi_aascu` cooper_ slide2 2.933 -> 4.587 --
+  because the old flat step had matched its export only by cancelling a first
+  baseline 1.7 px low against a step 1.8 px short. Stepping through the real
+  boxes brings it to 2.778.
+
+  **Measured over all 3,383 points against the entry below's tip: 3,296
+  byte-identical, 87 changed, 83 better, 3 worse by at most 0.03, net -37.76,
+  none worse by 0.5; corpus 1209.077 -> 1171.317.** By component: the rule
+  alone with the multiplicative reduction -14.16, the subtractive reduction a
+  further -17.18, the step a further -6.43. By family: `poi_alterman_security`
+  -8.48 (11 of 11 better), `Vertiefungsvortrag_elektronik` -7.60 (8 of 8),
+  `poi_customGeo` -7.57 (8 of 9; slide 5 5.144 -> 3.583, the one the entry
+  below made 1.22 worse), `poi_60810` -3.70, cooper_ -2.44,
+  `LIBRE_OFFICE-100610` -1.71. Against the tip BEFORE the entry below the two
+  tickets together are -48.70 (1220.02 -> 1171.317).
+
+  **Not done, in order:** (1) exact `a:spcPts` (the engine's own rule,
+  `exact_line_spacing_line_top_offset_emu`, was fitted to eight shapes;
+  `poi_customGeo` s24/s27 at 33/31 pt + normAutofit are still the worst of the
+  entry below's six) -- the sweep takes ten minutes now. (2) `a:spcBef`/
+  `a:spcAft` on the first paragraph and between paragraphs, in points and in
+  percent (master body styles author `spcBef 20%` on most bulleted slides).
+  (3) The shape's FRACTIONAL top: the decks sat on whole pixels. (4) Anchored
+  `ctr`/`b` text with `s != 100%` still anchors on unscaled metrics. (5)
+  Unsampled: below 70%, Courier New between 100% and 106% (0.56 px above this
+  form), mixed sizes on one line. (6) More typeface tables.
 - **PowerPoint's own baseline rule replaces the epsilon, and Calibri gets its
   authored ascent** (branch `fidelity/vertical-glyph-fit`, on the grid-fitted
   text entry below; not merged). That entry's snap, `floor(exact + 43/256)`, was
