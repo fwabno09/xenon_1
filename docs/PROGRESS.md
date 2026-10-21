@@ -4,6 +4,71 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint allows no break after `/ ! ? } |`, an ellipsis or U+2010 inside
+  a word, where UAX #14 does** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). `poi_aascu` cooper_ slide 15's table cell sets
+  "practices into / developmental/general / education delivery." in the export
+  where this engine put "developmental/" on the line above and "general" below.
+  The oracle (`gen_break_decks.py`: one box per character C holding "xx
+  nnnnnnCnnnnnnnn" in a box one word wide, Calibri 20 pt; a break after C leaves
+  "xx nnnnnnC" on line 1, none leaves "xx" alone) over 67 characters: PowerPoint
+  breaks after the hyphen-minus, the en dash, the em dash and the soft hyphen
+  (and at spaces) and after nothing else; the engine also broke after `/ ! ? }
+  |` and the ellipsis and U+2010 -- exactly seven characters.
+  `xenon_layout::linebreak::enumerate_break_opportunities` now drops an
+  `Allowed` opportunity whose preceding character is one of those seven
+  (`NO_BREAK_AFTER`) and whose following one is neither whitespace nor CJK.
+
+  **Measured over all 3,383 points: four slides change, none worse --
+  `poi_customGeo` s32 2.210 -> 1.158, cooper_ s9 1.777 -> 1.290, s15 2.967 ->
+  2.507, customGeo s30 2.557 -> 2.442, net -2.11; corpus 954.46 -> 952.35.**
+  Open: breaks between other character pairs (digits, brackets, quotes either
+  side) were probed with letters only; a URL's slashes now never break
+  (PowerPoint breaks such a word at a character when it is too long, as this
+  engine does).
+
+- **A table cell's text is kerned only from the size its `kern` names, 12 pt
+  by default** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). Table text was shaped and measured with every kern pair at every
+  size; PowerPoint kerns it by the rule it kerns a text box's (rule 13 of the
+  PowerPoint-rules note). The oracle (`gen_table_width_decks.py`: single-column
+  tables of kerning-sensitive strings, Arial and Calibri at 10-20 pt, `kern`
+  1200 / absent / 0): "AVATAR WAVE" at 11 pt under the default is set 7.5 px
+  WIDER in the export than the kerned line (Arial 106.3 px against 98.9; at
+  10 pt 5.4 px), at 12 and 14 pt it is kerned to within a pixel, and
+  `kern="0"` is plain at every size (3.5 px narrower here on average). A kerned
+  line where PowerPoint sets it plain wraps one word late.
+  `RawTableRun::kern_centipt` carries the run's own `a:rPr@kern`; render fills
+  every `None` with `text::default_text_kern_centipt` (the presentation's
+  default text style's `kern`; none where that style defines the level and
+  names no `kern`; 12 pt where it defines none) and `table_run_kerning`
+  decides for the measurement and the painter alike.
+
+  **Measured over all 3,383 points: six slides change, none worse by 0.01;
+  `poi_customGeo` s28 2.887 -> 2.395, net -0.50; corpus 954.96 -> 954.46.**
+  Small because most table text is 12 pt or more and Cambria (`cooper_`) has
+  almost no kern pairs in its strings.
+
+- **A placeholder's paragraph margins end at the master's text style, not the
+  presentation's default text style** (branch `fidelity/vertical-glyph-fit`, on
+  the entries below; not merged). `@marL`/`@marR`/`@indent` walked five tiers
+  for every shape, the last `p:defaultTextStyle`, so a title placeholder of
+  `lvl="1"` paragraphs, centred by the master's `p:titleStyle` (whose `lvl2pPr`
+  authors no `marL`), took the default text style's level-2 `marL="457200"` and
+  its centred lines sat 24 px (half the margin) right of the shape's centre.
+  `poi_aascu` cooper_ slides 13-16 are the fixture: the export centres the three
+  title lines at 585, 585 and 587.5 px against the shape's 587.7; ours were at
+  609, 609 and 611 on all four. A probe (`gen_margin_decks.py`: left / centre /
+  right text in `wrap="none"` and `wrap="square"` boxes under `marL` 0 / 48 px,
+  hanging and first-line indents, 24 cells) matches the export to 0.4 px in
+  every cell, so ordinary text boxes were right and the bug was the inheritance.
+  The default text style is a non-placeholder's tier -- the gate `@b`, `@i` and
+  `@kern` already carry; the margin walk skips it for a shape with a `p:ph`.
+
+  **Measured over all 3,383 points: exactly four slides change, none worse --
+  cooper_ s13 3.523 -> 2.247, s16 3.478 -> 2.354, s14 3.471 -> 2.504, s15
+  3.874 -> 2.967, net -4.27; corpus 959.23 -> 954.96.**
+
 - **A run's own outer shadow is the authored distance and blur times 0.9847 x
   (size / 72 pt)^(2/3)** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). The engine painted an `a:rPr/a:effectLst/a:outerShdw` at
