@@ -1659,137 +1659,34 @@ pub fn line_box_ascent_descent_ratios_pct1000_for(
     Some((ascent, DEFAULT_LINE_PITCH_PCT1000 - ascent))
 }
 
-/// `-OS/2.sTypoDescender / unitsPerEm` as Pct1000 (100_000 = 1.0em) --
-/// the typographic descent [`exact_line_spacing_line_top_offset_emu`]
-/// subtracts from an authored **exact** line height.
+/// An exact `a:lnSpc` (`a:spcPts`, PowerPoint's "Exactly N pt") as the PERCENTAGE of the line's own 1.2 em box it is:
+/// `S / (1.2 * size)`, in Pct1000 (100_000 = the natural box), for a type of `sz_centipt` hundredths of a point.
 ///
-/// **Why the typographic descender and not `usWinDescent`.** Measured on
-/// this repo's own ground-truth corpus (see
-/// [`exact_line_spacing_line_top_offset_emu`]'s own table), the eight
-/// `top`-anchored shapes that author an exact `a:lnSpc` put PowerPoint's
-/// own first baseline at `a:lnSpc - 0.25em` to within 0.33px rms.
-/// Carlito's `sTypoDescender` is exactly `-512/2048` = 0.25em; its
-/// `usWinDescent` is `550/2048` = 0.2686em, which lands every one of
-/// those eight on the wrong side by 0.12-0.92px (0.66px rms). **A
-/// caveat this engine records rather than hides:** every exact-`a:lnSpc`
-/// fixture in the corpus resolves to Calibri (so to the metric-
-/// compatible bundled Carlito), and Carlito's `sTypoAscender +
-/// sTypoDescender` happens to equal its `unitsPerEm` exactly -- so
-/// "the typographic descent" and "one em minus the typographic ascent"
-/// are the same number on every pixel measured here, and the corpus
-/// cannot separate them. The descender is taken as the more direct
-/// reading of a baseline measured up from a line box's bottom.
+/// **PowerPoint treats the two forms alike.** Read from its own export of `tools/ppt-calibration/gen_line_spacing_decks.py
+/// exact` -- Arial, Calibri and Times New Roman at 12, 18, 24 and 36 pt on exact lines of 10 to 50 pt, four lines a box,
+/// 84 slides: the pitch is `S`, and the first baseline lies exactly where the same line box puts it as a percentage
+/// ([`first_baseline_ascent_at_spacing_pct1000`] of this number, times the size). Past the type's own box that is three
+/// quarters of the line -- 50, 38 and 30 pt lines put it 50, 38 and 30 px down on every face and size -- just under it the
+/// face's own descent stays below the baseline (Arial 18 pt on a 20 pt line: row 21, not 20; Arial 36 pt on a 38 pt line: 40;
+/// Calibri, whose descent is a fifth larger, none of that), and a very tight line goes back to three quarters. The step between
+/// two paragraphs of different exact heights goes through their boxes like any two percentages (`poi_pptx2svg` slide 1: a 20 pt
+/// line then a 30 pt one on 17 pt type, the baselines 68 px apart).
 ///
-/// Falls back to `usWinDescent` for a font whose `sTypoDescender` is
-/// `0` (schema-valid, and real in some older fonts, but not a descent
-/// any text layout could use), and `None` for bytes that fail to parse,
-/// carry no `OS/2`/`head` table, or report no usable descent at all --
-/// the caller then degrades to [`shape_line_top_offset_emu`]'s ascent
-/// model, never a panic and never a fabricated zero (REL-REQ-5).
-pub(crate) fn typo_descent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
-    use skrifa::raw::TableProvider;
-    let font = skrifa::FontRef::new(font_bytes).ok()?;
-    let upem = i64::from(font.head().ok()?.units_per_em());
-    if upem <= 0 {
-        return None;
-    }
-    let os2 = font.os2().ok()?;
-    let descent = match i64::from(os2.s_typo_descender()) {
-        0 => i64::from(os2.us_win_descent()),
-        d => -d,
-    };
-    if descent <= 0 {
-        return None;
-    }
-    Some(round_emu(i128::from(descent) * 100_000, i128::from(upem)))
-}
-
-/// [`shape_line_top_offset_emu`]'s counterpart for a shape whose own
-/// first paragraph authors an **exact** `a:lnSpc` (`a:spcPts`, which is
-/// PowerPoint's "Exactly N pt" line spacing): the first baseline is
-/// placed from the authored measure, not from the font's own ascent.
+/// This replaces `S - typoDescent * size`, which fitted the eight shapes of the corpus that author an exact line height (all
+/// compressed: `S` under 1.2 em, 0.33 px rms) and put an expanded one 4 px low. The percentage rule fits the same eight to
+/// 0.4 px (`poi_customGeo` s24: PowerPoint 34.35 px, this 34.1; s27 31.19 and 31.5; `poi_pptx2svg` 21.10 and 20.7).
 ///
-/// `= insets.t + max(0, exact_advance - typoDescent(font) x size) -
-/// 1em`, in the same "baseline minus the raster layer's own
-/// `(line_index + 1) x em` term" currency
-/// [`shape_line_top_offset_emu`] returns (see
-/// [`xenon_raster::backend::GlyphRunPaint::line_top_offset_emu`]).
-/// Reading it forwards: PowerPoint lays the first line out in a box
-/// exactly `a:lnSpc` tall and seats the baseline one typographic
-/// descent above that box's bottom edge.
-///
-/// **Measured, not assumed.** Rendered at 960x720 (9525 EMU/px, 1pt =
-/// 4/3px) against the real PowerPoint PNG exports, for every
-/// `top`-anchored shape in this repo's corpus whose first paragraph
-/// authors an exact `a:lnSpc`. `rel` is PowerPoint's own first baseline
-/// below the text-area top (`off.y + tIns`), read as the sub-pixel
-/// vertical alignment of that shape's own first text line; `pred` is
-/// this function; `ascent` is [`shape_line_top_offset_emu`]'s answer:
-///
-/// | fixture | size | `a:lnSpc` | PowerPoint `rel` | `pred` | `ascent` |
-/// |---|---|---|---|---|---|
-/// | `poi_customGeo` slide19 | 26pt | 27pt | 27.41px | 27.33px | 33.01px |
-/// | `poi_customGeo` slide21 | 32pt | 33pt | 33.41px | 33.33px | 40.63px |
-/// | `poi_customGeo` slide22 | 32pt | 33pt | 33.47px | 33.33px | 40.63px |
-/// | `poi_customGeo` slide23 | 32pt | 33pt | 33.43px | 33.33px | 40.63px |
-/// | `poi_customGeo` slide24 | 28pt | 33pt | 34.35px | 34.67px | 35.55px |
-/// | `poi_customGeo` slide25 | 24pt | 25pt | 25.15px | 25.33px | 30.47px |
-/// | `poi_customGeo` slide27 | 28pt | 31pt | 31.19px | 32.00px | 35.55px |
-/// | `poi_pptx2svg`  slide1  | 17pt | 20pt | 21.10px | 21.00px | 21.58px |
-///
-/// 0.33px rms against `pred`, against 1.2-7.3px for the ascent model,
-/// on the same instrument whose noise floor -- the same measurement run
-/// on 28 `top`-anchored shapes that take the engine's ALREADY-validated
-/// default pitch -- is +0.33px mean / 0.43px sd.
-///
-/// **`@lnSpcReduction` does not enter.** `poi_pptx2svg` slide1's own
-/// body authors `<a:normAutofit fontScale="85000"
-/// lnSpcReduction="10000"/>`: its first baseline lands on this rule
-/// evaluated at the *un-reduced* 20pt measure and the
-/// *`fontScale`-resolved* 17pt size (21.00px predicted, 21.10px
-/// measured). The multiplicatively reduced measure predicts 18.33px,
-/// 2.8px away -- the same two-form split
-/// `crate::render::authored_line_advance_emu` already measured for
-/// the advance BETWEEN lines, now confirmed for the first baseline too.
-///
-/// **Two things the corpus could not settle, recorded as open rather
-/// than guessed.** (1) Every fixture above *compresses*: the authored
-/// measure is at most 1.18 em, where this font's own natural line
-/// height is 1.22 em, so nothing here distinguishes this rule from the
-/// same rule capped at the font's natural ascent. It is applied
-/// uncapped, for consistency with the advance BETWEEN lines, which this
-/// engine already takes from the authored measure in both directions.
-/// (2) Every such first paragraph in the corpus authors `a:spcBef` of
-/// exactly `0`, so the corpus carries no evidence about how an exact
-/// `a:lnSpc` composes with a first paragraph's own `a:spcBef`; the
-/// caller's own pre-existing rule (a shape's first paragraph receives
-/// no `a:spcBef`) is unchanged here.
-///
-/// Clamped at `0` the same way [`spacing_to_emu`] clamps
-/// (REL-REQ-5): `a:spcPts@val` is preserved-as-authored at lift, and a
-/// measure smaller than the font's own descent must collapse the first
-/// baseline onto the top inset, never lift it above the text box.
+/// `100_000` for a size that is not there, so a degenerate run never divides by zero.
 #[must_use]
-pub fn exact_line_spacing_line_top_offset_emu(
-    insets: TextInsets,
-    sz_centipt: i32,
-    font_bytes: Option<&[u8]>,
-    exact_advance_emu: i64,
-) -> i64 {
+pub fn exact_spacing_as_pct1000(exact_advance_emu: i64, sz_centipt: i32) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
-    match font_bytes.and_then(typo_descent_ratio_pct1000) {
-        Some(desc_pct1000) => {
-            let descent_emu =
-                round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
-            insets
-                .t
-                .saturating_add(exact_advance_emu.saturating_sub(descent_emu).max(0))
-                .saturating_sub(sz_emu)
-        }
-        // No usable descent metric: keep the historical ascent model
-        // rather than a half-computed measure (REL-REQ-5).
-        None => shape_line_top_offset_emu(insets, sz_centipt, font_bytes),
+    if sz_emu <= 0 {
+        return 100_000;
     }
+    round_emu(
+        i128::from(exact_advance_emu) * 500_000,
+        i128::from(sz_emu) * 6,
+    )
 }
 
 /// `(shape id, resolved [`TextInsets`])` for every text-bearing shape on
@@ -8263,6 +8160,55 @@ mod tests {
     }
 
     /// Never negative, and rising with the spacing on each side of 100%.
+    /// An exact `a:lnSpc` is the percentage of the 1.2 em box it is: `S / (1.2 size)`.
+    #[test]
+    fn an_exact_line_height_is_the_percentage_of_the_one_point_two_em_box_it_is() {
+        // 20 pt on 17 pt type (poi_pptx2svg's first paragraph after its fontScale): 20 / 20.4.
+        assert_eq!(exact_spacing_as_pct1000(20 * 12_700, 1_700), 98_039);
+        // 38 pt on 36 pt type (poi_customGeo's SmartArt title): 38 / 43.2.
+        assert_eq!(exact_spacing_as_pct1000(38 * 12_700, 3_600), 87_963);
+        // Exactly the box itself is 100%, and nothing rounds it away from it.
+        assert_eq!(exact_spacing_as_pct1000(2_160 * 127, 1_800), 100_000);
+        // 50 pt on 18 pt type: 50 / 21.6, a line more than twice the natural one.
+        assert_eq!(exact_spacing_as_pct1000(50 * 12_700, 1_800), 231_481);
+        // A size that is not there cannot divide: the neutral 100%.
+        assert_eq!(exact_spacing_as_pct1000(38 * 12_700, 0), 100_000);
+    }
+
+    /// The first baseline an exact line height puts, read from PowerPoint's own export of `gen_line_spacing_decks.py exact`
+    /// (Arial, Calibri and Times New Roman at 12-36 pt, 10 to 50 pt lines, 84 slides): in the percentage rule's own terms
+    /// (`r` the face's 100% ascent, em the type's pixels) every one of the sampled rows is `first_baseline_ascent(r, S / 1.2 em) * em`
+    /// -- `0.75 S` once the line is past the type's own box (50, 38, 30 pt lines: 50, 38, 30 px on every face and size), the face's
+    /// own descent below the baseline just under it (Arial 18 pt on a 20 pt line: 21, not 20; Arial 36 pt on a 38 pt line: 40;
+    /// Calibri: no such step), `0.75 S` again for a very tight line.
+    #[test]
+    fn an_exact_line_height_places_the_first_baseline_as_the_same_percentage_does() {
+        let ascent_px = |r: i64, size_pt: i64, line_pt: i64| -> f64 {
+            let s = exact_spacing_as_pct1000(line_pt * 12_700, (size_pt * 100) as i32);
+            let a = first_baseline_ascent_at_spacing_pct1000(r, s);
+            a as f64 / 100_000.0 * (size_pt as f64 * 4.0 / 3.0)
+        };
+        // Expanded lines: three quarters of the line, whatever the face and the size.
+        for (r, size) in [(97_238, 18), (93_600, 18), (96_561, 24), (93_600, 36)] {
+            for line in [30, 38, 50] {
+                let got = ascent_px(r, size, line);
+                assert!(
+                    (got - line as f64).abs() < 0.01,
+                    "r {r} size {size} line {line}: {got}"
+                );
+            }
+        }
+        // Just under the natural box the face keeps its own descent: PowerPoint's rows are 21 and 40 (Arial), 20 and 38 (Calibri).
+        let near = |r: i64, size: i64, line: i64| ascent_px(r, size, line).round() as i64;
+        assert_eq!(near(97_238, 18, 20), 21);
+        assert_eq!(near(97_238, 36, 38), 40);
+        assert_eq!(near(93_600, 18, 20), 20);
+        assert_eq!(near(93_600, 36, 38), 38);
+        // Tight: Times 12 pt on a 14 pt line is 15; Calibri 18 pt on a 14 pt line is 14.
+        assert_eq!(near(96_561, 12, 14), 15);
+        assert_eq!(near(93_600, 18, 14), 14);
+    }
+
     #[test]
     fn first_baseline_ascent_is_never_negative_and_rises_with_the_spacing() {
         for r in [60_000i64, 88_190, 93_600, 97_238, 99_466, 130_000] {
@@ -12695,7 +12641,7 @@ mod tests {
         // ascent, so it does not become this factor -- the entry still
         // exists, so rule 2's 100% applies and the exact measure is
         // honoured on its own path instead
-        // ([`exact_line_spacing_line_top_offset_emu`]).
+        // ([`exact_spacing_as_pct1000`]).
         let exact = master_tree_with_tx_styles(
             r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:lnSpc><a:spcPts val="3000"/></a:lnSpc></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
         );
