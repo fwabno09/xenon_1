@@ -33,6 +33,9 @@
 //! cluster indices B.8's own pipeline step 5 calls for (that mapping needs
 //! real shaped runs from [`crate::shape`], not attempted here either).
 //!
+//! **One tailoring is PowerPoint's own and measured**, applied on top of the bare algorithm: [`NO_BREAK_AFTER`], the marks PowerPoint allows no
+//! break after inside a word although UAX #14 does (a solidus above all: "developmental/general" is one word to it).
+//!
 //! **Not wired into any render entry point** — same posture every other
 //! text-pipeline primitive here carries (script/BiDi itemization, the
 //! `Shaper` seam, font-unit-to-EMU conversion, the LR-A3 step 2 run join).
@@ -68,6 +71,25 @@ pub struct LineBreakOpportunity {
     pub kind: BreakOpportunity,
 }
 
+/// The characters PowerPoint allows no line break after INSIDE a word, although UAX #14 allows one before the next letter or digit: a solidus,
+/// U+2010 HYPHEN, an exclamation or question mark, a closing curly bracket, a vertical line and a horizontal ellipsis. Measured against
+/// PowerPoint with `tools/ppt-calibration/gen_break_decks.py` -- a box one word wide holding "xx nnnnnnCnnnnnnnn", a break after C leaving "xx nnnnnnC"
+/// on line 1 and none leaving "xx" alone, 67 characters in Calibri 20 pt. Of the 67 exactly these seven broke in this engine and not in the export;
+/// the hyphen-minus, the en and em dashes and the soft hyphen break in both, every other mark in neither. A break after the mark that falls
+/// before a space is the space's own and is not touched; neither is one before a CJK character.
+const NO_BREAK_AFTER: [char; 7] = ['/', '\u{2010}', '!', '?', '}', '|', '\u{2026}'];
+
+/// Whether PowerPoint refuses the UAX #14 break at `offset`: the character before it is one of [`NO_BREAK_AFTER`] and the one after it is
+/// neither whitespace nor CJK (U+2E80 and up).
+fn powerpoint_forbids_break_at(text: &str, offset: usize) -> bool {
+    let before = text[..offset].chars().next_back();
+    let after = text[offset..].chars().next();
+    matches!(
+        (before, after),
+        (Some(b), Some(a)) if NO_BREAK_AFTER.contains(&b) && !a.is_whitespace() && u32::from(a) < 0x2E80
+    )
+}
+
 /// Enumerate UAX #14 break opportunities over `text` (SPEC-04 LR-A3 step
 /// 4's first clause; LR-REQ-7a). See this module's own doc comment for
 /// exactly which part of "kinsoku rules" this does and does not cover.
@@ -82,6 +104,10 @@ pub struct LineBreakOpportunity {
 #[must_use]
 pub fn enumerate_break_opportunities(text: &str) -> Vec<LineBreakOpportunity> {
     linebreaks(text)
+        .filter(|&(offset, kind)| {
+            kind == unicode_linebreak::BreakOpportunity::Mandatory
+                || !powerpoint_forbids_break_at(text, offset)
+        })
         .map(|(offset, kind)| LineBreakOpportunity {
             offset,
             kind: match kind {
@@ -96,6 +122,43 @@ pub fn enumerate_break_opportunities(text: &str) -> Vec<LineBreakOpportunity> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// PowerPoint sets "developmental/general" as one word: it allows no break after a solidus, an exclamation or question mark, a closing
+    /// curly bracket, a vertical line, an ellipsis or U+2010 HYPHEN inside a word, where UAX #14 allows one before the next letter. Measured with
+    /// `tools/ppt-calibration/gen_break_decks.py` (a box one word wide, "xx nnnnnnCnnnnnnnn": a break after C leaves "xx nnnnnnC" on line 1, none
+    /// leaves "xx" alone, 67 characters in Calibri 20 pt); it is what wraps `poi_aascu` cooper_ slides 13-16's table cells where the export does.
+    /// The breaks it DOES take after a hyphen-minus, an en dash, an em dash and a soft hyphen are untouched.
+    #[test]
+    fn powerpoint_allows_no_break_after_a_slash_or_the_other_marks_it_does_not_break_at() {
+        for c in ['/', '!', '?', '}', '|', '\u{2026}', '\u{2010}'] {
+            for next in ["bb", "42"] {
+                let text = format!("aa{c}{next}");
+                let allowed: Vec<_> = enumerate_break_opportunities(&text)
+                    .into_iter()
+                    .filter(|b| b.kind == BreakOpportunity::Allowed)
+                    .collect();
+                assert!(
+                    allowed.is_empty(),
+                    "{text:?}: PowerPoint breaks nowhere inside this word, got {allowed:?}"
+                );
+            }
+        }
+        for c in ['-', '\u{2013}', '\u{2014}', '\u{00AD}'] {
+            let text = format!("aa{c}bb");
+            let after = "aa".len() + c.len_utf8();
+            assert!(
+                enumerate_break_opportunities(&text)
+                    .iter()
+                    .any(|b| b.offset == after && b.kind == BreakOpportunity::Allowed),
+                "{text:?}: PowerPoint breaks after {c:?}"
+            );
+        }
+        // A space after the mark still ends the line there, as before.
+        let spaced = enumerate_break_opportunities("see a/ b");
+        assert!(spaced
+            .iter()
+            .any(|b| b.offset == "see a/ ".len() && b.kind == BreakOpportunity::Allowed));
+    }
 
     #[test]
     fn empty_text_enumerates_zero_break_opportunities() {
