@@ -4,6 +4,62 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Anchored text and the shape's exact top follow PowerPoint's master-unit
+  grid** (branch `fidelity/vertical-glyph-fit`, on the entry below; not
+  merged). Two gaps in the baseline snap, one calibration sweep for both. (1)
+  Centre- and bottom-anchored text had no block top for the snap (so
+  `round(exact)`), and the anchor pass sized its block from the face's
+  UNSCALED ascent. The oracle
+  (`tools/ppt-calibration/gen_anchored_spacing_decks.py`: boxes of 1 and 3
+  lines at `a:lnSpc` 80/90/100/120%, Arial/Calibri/Times, 6,912 lines, heights
+  stepping through a pixel and tops through a third of one): the block is
+  **(n-1)*H + alpha(s) + d** -- `H = 1.2 s` em, `alpha` the first baseline of
+  the entry below, `d` the face's own unscaled descent -- and every baseline
+  row is **round(block top) + round(alpha + k*H)**: 94.2% of lines (98% at 14
+  and 18 pt, 87% at 24 pt, every miss one row LOW). The plain `n*H` block fits
+  0.1% of the 120% cells; at 100% the two blocks are equal. The block's top is
+  the shape's EXACT top plus inset plus the free space above it -- snapping
+  the rectangle to whole pixels first (16 top/bottom conventions) is worse
+  everywhere. `GlyphRunPaint::text_top_emu` now carries that block top for
+  anchored text, and the anchor pass starts the block one
+  `first_baseline_ascent_at_spacing_pct1000` above the first baseline (the
+  unscaled ascent for an exact `a:spcPts` line).
+  (2) **The shape's fractional top.** Shape tops are arbitrary EMU values, so
+  for roughly one text box in six the whole-pixel top the engine drew from was
+  far enough off the one PowerPoint rounds from to change the row. The raster
+  now takes the exact top from `quad_subpx` (`shape_top_frac_sub`). **How the
+  two terms meet was decided by the corpus**, seven conventions scored over
+  all 3,383 points against the continuous sum (-16.20): the TEXT top is a
+  whole number of master units (1/576 in = 1/6 px; an inset of 4.8 px is 28.8
+  units, 29) and the shape's top is not -- row = `round(exact top + round(text
+  top))` -- **-16.85**; quantising both -12.73, rounding the top alone -16.24,
+  ceil/floor variants -10.83 / -8.09. The slides that decide it sit on an
+  exact half: `poi_aptia` slide 4 (top 193.68 px = 1162.09 units, + 29 =
+  198.52) has the export's baseline on 199, `poi_60810` slides 15 and 17
+  (88.63 px = 531.80 units, + 29 = 93.47) on 93; two quantised terms sum to
+  exactly .5 in all of them and cannot be told apart. The sum is done in
+  integers (1/1536 px).
+
+  **Measured over all 3,383 points against the entry below's tip: 3,262
+  byte-identical, 121 changed, 100 better, 9 worse by at most 0.11, net
+  -16.85, none worse by 0.5; corpus 1171.317 -> 1154.468.** `poi_60810` -5.86
+  (15 of 16 better), `poi_customGeo` -2.65, `poi_aptia` -1.70, `lo_sd_group`
+  -1.03, the three `poi_45541`/`_45545` decks -0.89 each, `oxpt_PP006-Videos`
+  -0.63, `lo_sd_slide-sections` -0.50. One e2e test sampled the exact centre of
+  a shape whose text is centred and now lands on ink; it samples a quarter of
+  the way down.
+
+  **Open, in order:** (1) anchored text at 28-44 pt (titles) and with
+  asymmetric insets: the sweep stopped at 24 pt, where 13% of lines miss by one
+  row (one-sided: observed one row LOW at `frac(block top)` .2-.5; a block-
+  height shift, a threshold shift and quantising the line height, ascent and
+  descent to master units were all tried and none closes it) -- more sizes will
+  say whether it is a size effect. (2) Overflowing blocks fit 85%. (3) Exact
+  `a:spcPts`; `a:spcBef`/`a:spcAft` (master body styles author 20% on most
+  bulleted slides; 377 points reach one in percent); `normAutofit`
+  `fontScale`. (4) More typeface tables. Corpus census for scale: anchor `ctr`
+  556 points, `b` 121, `spcBef` in points 156, `lnSpc` percentage 166 (done),
+  exact 19.
 - **PowerPoint's a:lnSpc first-baseline rule is measured and in, with the
   step between line boxes** (branch `fidelity/vertical-glyph-fit`, on the
   entry below; not merged). The engine placed a paragraph's first baseline by
