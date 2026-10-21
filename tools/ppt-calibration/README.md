@@ -49,6 +49,19 @@ python fit_line_spacing.py lnspc_rows.csv        # best (pitch, first baseline) 
 python fit_alpha_intervals.py lnspc_rows.csv     # the feasible first-baseline interval at pitch 1.2 s
 ```
 
+Anchored text with line spacing (centre/bottom, 1 and 3 lines, 80/90/100/120%, no engine build either):
+
+```
+python gen_anchored_spacing_decks.py anch
+powershell -File export_slides.ps1 -DeckDir anch -OutDir pp_anch -Filter "anch_*.pptx"
+python join_anchored_spacing.py anch pp_anch anch_rows.csv
+python fit_anchored.py anch_rows.csv             # block-height model x top rounding x ceil/round, hit rate per spacing
+python fit_anchored_intervals.py anch_rows.csv   # feasible block heights per group, next to the candidates
+```
+
+Its boxes' heights step through a pixel and their tops through a third of one, so the block's exact top sweeps
+every sub-pixel phase and the shape's own fractional top is observed too.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
