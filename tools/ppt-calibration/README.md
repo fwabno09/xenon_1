@@ -159,6 +159,12 @@ at 28 pt on every glyph of an italic run), Cousine 66 left of Courier New's, Car
 Cambria. The tool rasterises both faces of each pair at 1000 px to the em and compares the ink's x-centroid per glyph and per 1/50 em band; its rows
 are `xenon_core::fonts::typeface_italic_correction`. Upright and bold agree to a few thousandths.
 
+Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
+last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
+box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the
+authored width, under `idx="1"`/`"2"`. It is what found the three overlay rectangles of `poi_customGeo` slide 15 that this engine outlined in
+black.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
