@@ -4,6 +4,54 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint kerns a run from the size its `kern` names up, and where
+  nothing authors one the document decides** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The engine
+  kerned every run (rustybuzz's default); the PowerPoint 97-2003 conversions in
+  the corpus (`poi_2411-Performance_Up`, `poi_alterman_security`,
+  `poi_45541_*`, `GeomLec1`, `cooper`) set their placeholder text UNKERNED.
+  Found on `poi_alterman_security` slide 6: its 28 pt bold italic title kept
+  "of" on the first line here (843.5 px of 844.8) and wraps it in the export --
+  the A-space pair, 8.3 master units, and nothing else differs. A wrap-width
+  oracle (`gen_wrap_threshold_decks.py`: boxes one master unit apart around a
+  string's advance sum, threshold read per box; PowerPoint keeps the last word
+  from one unit past the advance sum, the engine within 1-2 units either way,
+  and an italic overhang, `compatLnSpc`, centring, insets and `prstTxWarp` move
+  nothing) showed text boxes agree with the engine and the title PLACEHOLDER
+  needs 8 more; bisecting the real slide's XML (`gen_alt6_bisect.py` style)
+  isolated `kern`: `kern="1200"` on the run makes the title fit, `kern="0"` and
+  the inherited absence do not. Then, per face and size
+  (`gen_width_decks.py`, `XENON_WID_KERN`, `_FACES`; widths from the export
+  against the engine's kerned and unkerned builds): `kern="0"` is no kerning;
+  `kern="1200"` kerns from 12 pt (10 and 11 pt are unkerned, the AV/TA strings
+  16 to 20 px narrower kerned), `"1400"` from 14 pt; and **`kern` absent is
+  exactly `kern="1200"`** in a template with no text style anywhere, for Arial,
+  Times New Roman, Calibri, Verdana, Tahoma, Georgia, Trebuchet MS, Cambria,
+  Segoe UI, Courier New, Comic Sans MS and Palatino Linotype alike. But in a
+  document that DEFINES the style at the run's level -- the master's
+  `titleStyle`/`bodyStyle` entry of a placeholder, the presentation's
+  `defaultTextStyle` entry of a text box -- an absent `kern` is none at all, for
+  letter pairs and space pairs alike (`gen_title_kern_probe.py`: "AVAVAVAV"
+  211.98 px in the title placeholder, 191.69 with `kern="1200"` or in a text
+  box). By deck: kern authored in the default/other style only -- 127 slides --
+  -44.9 with the rule; no style container at all -- 2,875 slides, every
+  `gslides_*` deck -- would be +86.8 if switched off, so they keep the 12 pt
+  default; a deck authoring `kern` in its title/body styles is kerned as
+  before.
+  `ResolvedTextRun::kerning` (chain: run, paragraph default, shape `lstStyle`,
+  layout/master placeholder, master `txStyles`, and `p:defaultTextStyle` for a
+  NON-placeholder only, as for `@i`; absent everywhere -> the document's default
+  above; kerning iff K > 0 and the size reaches K) is shaped with the new
+  `Shaper::shape_kerned` (`-kern` feature) in `text.rs`' own run shaping,
+  `reshape_glyphs_kerned` / `measure_substring_emu_kerned` and the tabbed
+  helpers. Tables, charts, SmartArt and bullets keep kerning on (their chains
+  are unmeasured).
+
+  **Measured over all 3,383 points: 108 slides change, none worse by more than
+  0.22, net -46.50; corpus 1039.38 -> 992.88.**
+  `poi_alterman_security` s6 5.826 -> 2.807 (the title wraps as the export's
+  does), s2 -2.67; `poi_2411-Performance_Up` 37 slides -17.7;
+  `poi_45541_Footer/Header`/`poi_45545_Comment` -4.4 each.
 - **An underline and a strikethrough are whole pixel rows from the authored
   face's own table, with whole-pixel ends** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). The engine
