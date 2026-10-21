@@ -62,6 +62,34 @@ python fit_anchored_intervals.py anch_rows.csv   # feasible block heights per gr
 Its boxes' heights step through a pixel and their tops through a third of one, so the block's exact top sweeps
 every sub-pixel phase and the shape's own fractional top is observed too.
 
+Paragraph spacing (`a:spcBef` / `a:spcAft`, points and percent, alone and with `a:lnSpc`, one and two sizes; a
+NEGATIVE result -- the engine's model was already exact, so nothing changed):
+
+```
+python gen_para_spacing_decks.py para uniform ; python gen_para_spacing_decks.py para_m mixed
+powershell -File export_slides.ps1 -DeckDir para -OutDir pp_para -Filter "para_*.pptx"
+python join_para_spacing.py para pp_para para_rows.csv   # (likewise para_m -> para_m_rows.csv)
+python fit_para_spacing.py para_rows.csv                 # feasible (first baseline, pitch) per group vs the candidate readings
+python fit_para_mixed.py para_m_rows.csv                 # the step between paragraphs of two sizes, spcBef/spcAft readings
+```
+
+Where does PowerPoint stop hinting, and what does it draw instead (no engine build either)?
+
+```
+python gen_hint_threshold_decks.py hint                  # "HEIL", 8 boxes per slide, 6 styles x 13 sizes 18-26 pt
+XENON_HINT_SIZES=2200,2210,2220,2230,2240,2250 XENON_HINT_STYLES=arial_r,times_r,calibri_r python gen_hint_threshold_decks.py hint2
+powershell -File export_slides.ps1 -DeckDir hint -OutDir pp_hint -Filter "hint_*.pptx"
+python report_hint_threshold.py hint pp_hint             # whole-row baselines, stem heights, baseline fractions per size
+python report_hint_threshold.py hint pp_hint --boxes times_r 2600   # per box: exact text top next to the stem's edges
+```
+
+Result: an em of 29.47 px (22.1 pt) is hinted (every baseline on a whole row, whole-pixel heights), one of 29.60 px
+(22.2 pt) is not, in Arial, Times New Roman and Calibri alike. From there up the export's coverage comes in
+quarter-pixel steps vertically (eighths across) and a stem's edges sit out at the quarter beyond the true ones;
+the true baseline is the shape's exact top plus the text top plus `round(ascent)` and the bottom edge shown is that
+taken UP to a quarter. `GlyphZones::HINTED_BELOW_PPEM`, `vertical_fit`'s natural heights and
+`render::unhinted_baseline` are those findings.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +

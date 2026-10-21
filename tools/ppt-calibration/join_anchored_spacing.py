@@ -3,7 +3,8 @@ boxes sit at known positions (see gen_anchored_spacing_decks.py), so the shape's
 each line's baseline is the bottom edge of the flat stems of "HEIL" inside the box's window.
 
 usage: python -I join_anchored_spacing.py DECK_DIR EXPORT_DIR OUT.csv
-One CSV row per measured line: key,pt,anchor,lines,spacing,set,box,line,top,cy,g_edge  (top and cy in exact pixels).
+One CSV row per measured line: key,pt,anchor,lines,spacing,set,box,line,top,cy,g_edge,tins,bins  (top, cy and the insets in exact
+pixels; a deck without inset columns means 4.8 px each).
 """
 import csv
 import os
@@ -59,6 +60,11 @@ def line_bottoms(gt, bgc, x0, x1, y0, y1, ppem):
     return out
 
 
+geom = {}
+bp = os.path.join(deck_dir, "boxes.csv")
+if os.path.exists(bp):
+    for b in csv.DictReader(open(bp, encoding="utf-8")):
+        geom[(b["key"], int(b["slide"]), int(b["box"]))] = (int(b["x"]), int(b["y"]), int(b["cy"]))
 rows, bad = [], 0
 for m in meta:
     key, slide, pt, anchor, lines, sp, k = m["key"], int(m["slide"]), int(m["pt"]), m["anchor"], int(m["lines"]), int(m["spacing"]), int(m["set"])
@@ -72,9 +78,13 @@ for m in meta:
     for j in range(BOXES):
         col, row = j % 4, j // 4
         phase = k * BOXES + j
-        cy = (BASE_H + round(phase * EMU_PER_PX / PH)) / EMU_PER_PX
-        top = (300000 + row * 3200000 + round(k * EMU_PER_PX / SETS)) / EMU_PER_PX
-        x0 = int((300000 + col * 2200000) / EMU_PER_PX)
+        if (key, slide, j) in geom:
+            gx, gy, gcy = geom[(key, slide, j)]
+            cy, top, x0 = gcy / EMU_PER_PX, gy / EMU_PER_PX, int(gx / EMU_PER_PX)
+        else:
+            cy = (BASE_H + round(phase * EMU_PER_PX / PH)) / EMU_PER_PX
+            top = (300000 + row * 3200000 + round(k * EMU_PER_PX / SETS)) / EMU_PER_PX
+            x0 = int((300000 + col * 2200000) / EMU_PER_PX)
         y0 = max(int(top) - 10, 0)
         y1 = min(int(top + cy) + 10, gt.shape[0])
         found = line_bottoms(gt, bgc, x0, x0 + 105, y0, y1, ppem)
@@ -82,9 +92,9 @@ for m in meta:
             bad += 1
             continue
         for ln, g in enumerate(found):
-            rows.append((key, pt, anchor, lines, sp, k, j, ln, top, cy, g))
+            rows.append((key, pt, anchor, lines, sp, k, j, ln, top, cy, g, int(m.get("tins") or 45720) / EMU_PER_PX, int(m.get("bins") or 45720) / EMU_PER_PX))
 with open(out_csv, "w", newline="", encoding="utf-8") as f:
     w = csv.writer(f)
-    w.writerow(["key", "pt", "anchor", "lines", "spacing", "set", "box", "line", "top", "cy", "g_edge"])
+    w.writerow(["key", "pt", "anchor", "lines", "spacing", "set", "box", "line", "top", "cy", "g_edge", "tins", "bins"])
     w.writerows(rows)
 print(len(rows), "line measurements;", bad, "boxes/slides skipped")

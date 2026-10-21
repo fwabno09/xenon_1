@@ -6,7 +6,11 @@ rows) whose HEIGHT steps through a fraction of a pixel (so the block's exact top
 is shifted by `set / 3` px (so the shape's own fractional top is observed too). Boxes are `wrap="none"`, 105 px wide, 210 px
 tall, insets 4.8 px, lines are the flat-stemmed word "HEIL" separated by `a:br`. Nothing overflows.
 
-usage: python -I gen_anchored_spacing_decks.py OUT_DIR
+usage: python -I gen_anchored_spacing_decks.py OUT_DIR [core|big|fine]
+
+`fine`: whole-pixel tops, 1 line, one box height sweeping a whole pixel in 1/48 px steps over 6 slides, sizes 24-44 pt, insets 0/0 and 4.8/4.8.
+
+`big`: title sizes (28-44 pt), 1 and 2 lines, spacing none/90%, and three inset pairs (4.8/4.8, 0/0, 7.2 above and 3.6 below).
 """
 import io
 import os
@@ -21,13 +25,26 @@ TEMPLATE = os.environ.get(
 OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
 
+MODE = sys.argv[2] if len(sys.argv) > 2 else "core"
 STYLES = [("arial_r", "Arial"), ("calibri_r", "Calibri"), ("times_r", "Times New Roman")]
-SIZES_PT = [14, 18, 24]
 ANCHORS = ["ctr", "b"]
-LINES = [1, 3]
-SPACINGS = [None, 80000, 90000, 120000]
+if MODE == "core":
+    SIZES_PT = [14, 18, 24]
+    LINES = [1, 3]
+    SPACINGS = [None, 80000, 90000, 120000]
+    INSETS = [(45720, 45720)]
+elif MODE == "big":
+    SIZES_PT = [28, 32, 40, 44]
+    LINES = [1, 2]
+    SPACINGS = [None, 90000]
+    INSETS = [(45720, 45720), (0, 0), (91440, 45720)]
+else:  # fine
+    SIZES_PT = [24, 28, 32, 36, 40, 44]
+    LINES = [1]
+    SPACINGS = [None]
+    INSETS = [(45720, 45720), (0, 0)]
 BOXES = 8
-SETS = 3
+SETS = 6 if MODE == "fine" else 3
 PH = BOXES * SETS
 BASE_H = 2000000  # EMU, 210 px
 EMU_PER_PX = 9525
@@ -43,7 +60,7 @@ SLIDE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 SHAPE = """    <p:sp><p:nvSpPr><p:cNvPr id="{id}" name="TextBox {id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
 <p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="1000000" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-<p:txBody><a:bodyPr wrap="none" lIns="45720" tIns="45720" rIns="45720" bIns="45720" anchor="{anchor}"/><a:p>{ppr}{runs}</a:p></p:txBody></p:sp>
+<p:txBody><a:bodyPr wrap="none" lIns="45720" tIns="{tins}" rIns="45720" bIns="{bins}" anchor="{anchor}"/><a:p>{ppr}{runs}</a:p></p:txBody></p:sp>
 """
 RUN = '<a:r><a:rPr lang="en-US" sz="{sz}"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>HEIL</a:t></a:r>'
 BR = '<a:br><a:rPr lang="en-US" sz="{sz}"><a:latin typeface="{face}"/></a:rPr></a:br>'
@@ -51,7 +68,7 @@ BR = '<a:br><a:rPr lang="en-US" sz="{sz}"><a:latin typeface="{face}"/></a:rPr></
 
 def build(key, face):
     src = zipfile.ZipFile(TEMPLATE)
-    slides = [(sz, an, ln, sp, k) for sz in SIZES_PT for an in ANCHORS for ln in LINES for sp in SPACINGS for k in range(SETS)]
+    slides = [(sz, an, ln, sp, k, ins) for sz in SIZES_PT for an in ANCHORS for ln in LINES for sp in SPACINGS for ins in INSETS for k in range(SETS)]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
         for info in src.infolist():
@@ -79,7 +96,7 @@ def build(key, face):
         rels.append("</Relationships>")
         out.writestr("ppt/_rels/presentation.xml.rels", "\n".join(rels))
         slide_rels = src.read("ppt/slides/_rels/slide1.xml.rels").decode("utf-8")
-        for i, (sz, an, ln, sp, k) in enumerate(slides):
+        for i, (sz, an, ln, sp, k, ins) in enumerate(slides):
             shapes = ""
             ppr = "<a:pPr/>" if sp is None else f'<a:pPr><a:lnSpc><a:spcPct val="{sp}"/></a:lnSpc></a:pPr>'
             for j in range(BOXES):
@@ -91,8 +108,9 @@ def build(key, face):
                     if n < ln - 1:
                         runs += BR.format(sz=sz * 100, face=face)
                 col, row = j % 4, j // 4
-                y = 300000 + row * 3200000 + round(k * EMU_PER_PX / SETS)
-                shapes += SHAPE.format(id=2 + j, x=300000 + col * 2200000, y=y, cy=cy, anchor=an, ppr=ppr, runs=runs)
+                y = (304800 + row * 3200400) if MODE == "fine" else (300000 + row * 3200000 + round(k * EMU_PER_PX / SETS))
+                boxes.write(f"{key},{i + 1},{j},{300000 + col * 2200000},{y},{cy}\n")
+                shapes += SHAPE.format(id=2 + j, x=300000 + col * 2200000, y=y, cy=cy, anchor=an, ppr=ppr, runs=runs, tins=ins[0], bins=ins[1])
             out.writestr(f"ppt/slides/slide{i + 1}.xml", SLIDE.format(shapes=shapes))
             out.writestr(f"ppt/slides/_rels/slide{i + 1}.xml.rels", slide_rels)
     path = os.path.join(OUT, f"anch_{key}.pptx")
@@ -100,10 +118,13 @@ def build(key, face):
     return path, slides
 
 
+boxes = open(os.path.join(OUT, "boxes.csv"), "w", encoding="utf-8")
+boxes.write("key,slide,box,x,y,cy\n")
 with open(os.path.join(OUT, "meta.csv"), "w", encoding="utf-8") as f:
-    f.write("key,face,slide,pt,anchor,lines,spacing,set\n")
+    f.write("key,face,slide,pt,anchor,lines,spacing,set,tins,bins\n")
     for key, face in STYLES:
         path, slides = build(key, face)
         print(path, len(slides), "slides")
-        for i, (sz, an, ln, sp, k) in enumerate(slides):
-            f.write(f"{key},{face},{i + 1},{sz},{an},{ln},{sp or 100000},{k}\n")
+        for i, (sz, an, ln, sp, k, ins) in enumerate(slides):
+            f.write(f"{key},{face},{i + 1},{sz},{an},{ln},{sp or 100000},{k},{ins[0]},{ins[1]}\n")
+boxes.close()
