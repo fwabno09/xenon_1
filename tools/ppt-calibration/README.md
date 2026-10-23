@@ -202,8 +202,34 @@ use: Calibri against Carlito agree to the unit on the letter, digit, space and p
 1 200 letter pairs), and disagree only on the 15 pairs holding a hyphen-minus -- Calibri, in all four weights and Light, has no kerning there, Carlito
 has up to -160 units (`xenon_core::fonts::kern_exemptions_for_font`). Arial/Liberation Sans and Times New Roman/Tinos agree on every class;
 Cambria/Caladea differ on hyphen and space pairs (taking them out is corpus-neutral); Verdana/DejaVu Sans, Tahoma/Liberation Sans and Georgia (no
-kerning at all, where the generic fallback Carlito has 261 letter pairs) differ pair by pair. The same `Characters(i, 1)` and `Lines(i)` bounds are
-there for any line-level layout question (`Lines(i).BoundLeft/Top/Width/Height`).
+kerning at all, where the generic fallback Carlito has 261 letter pairs) differ pair by pair.
+
+Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
+corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the
+copies read-only in a hidden window (batches, with a watchdog that kills a hung PowerPoint), one CSV per deck: every text line of every shape (groups
+included) as `Lines(i).BoundLeft/Top/Width/Height` in points, with the shape's box, rotation and autosize (262 decks in 12 minutes). The engine's
+side is a measuring `eprintln!` kept out of the tree, at the end of `xenon_core::render::build_glyph_runs`:
+
+```rust
+if std::env::var_os("XENON_DUMP_LINES").is_some() {
+    for (id, g) in &out {
+        let (x0, y0, x1, y1) = scene.shapes.iter().find(|s| s.id == *id).map_or((0, 0, 0, 0), |s| s.device_aabb());
+        let glyphs: Vec<String> = g.glyphs.iter().map(|gl| format!("{}:{}", gl.glyph_id, gl.x_advance)).collect();
+        eprintln!("LD|{x0}|{y0}|{x1}|{y1}|{}|{}|{}|{}|{}|{}", g.line_index, g.line_start_offset_emu, g.line_top_offset_emu,
+                  g.sz_centipt, g.baseline_from_line_index.map_or(-1, i64::from), glyphs.join(","));
+    }
+}
+```
+
+`render_dump.py` renders every point with that variable set and keeps the `LD|` lines; `line_audit.py` matches the shapes by device box, then
+PowerPoint's non-blank lines to the engine's in order, one CSV row per pair. PowerPoint's `BoundWidth` counts a wrapped line's trailing space and, on a
+paragraph's last line, one more space-width for the paragraph mark (centring ignores it: centred lines agree to 0.1 pt). On 2026-10-22: 3,893 of 3,906
+matched shapes have PowerPoint's line count, the line origin agrees to 0.25 pt on 97% of the 5 801 lines, a wrapped line's width to 0.5 pt on 88% and a
+paragraph's last line's on 95%; what is left is the Lucida decks, WordArt and vertical text, tab stops, and the level margin below. `gen_level_decks.py` (three slides of nine
+paragraphs at `lvl` 0..8, bullet / no bullet / `buNone`, in four packages: no `p:defaultTextStyle`, one defining only `lvl1pPr`, the standard
+ladder, and one with `lvl2pPr marL="100000"`) gave the rule `a_text_box_indents_each_level_36_pt_when_the_deck_has_no_default_text_style` pins: with no
+default text style at all level N of a text box starts 36 N pt in (39.69 + 36 N pt with Arial 18 pt and zero insets, a bullet adding its own width);
+with a style that does not define the level, not at all.
 
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
