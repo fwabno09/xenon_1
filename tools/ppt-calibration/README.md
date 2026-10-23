@@ -192,6 +192,19 @@ Catmull-Rom, Mitchell, cubic B-spline, Lanczos, nearest, each with and without a
 agrees with per band and scale. It has not reached the engine: the working model is that the destination rectangle's edges are rounded to the
 nearest pixel, a downscale is an exact power-of-two box prefilter followed by a stretched cubic, and the maths is in sRGB space.
 
+Pair kerning (`corpus_pairs.py`, `gen_pair_list.py`, `measure_pair_kerning.ps1`, `pair_kern.rs`, `report_pair_kerning.py`): no pixels at all. A throwaway
+presentation in a hidden PowerPoint instance holds one text box (no wrap, no insets, 100 pt) whose text is set to each string of a list, and
+`TextRange.Characters(i, 1).BoundLeft` is the pen position of character i. The left of character 2 minus the left of character 1 is the first
+character's advance (the real face's, rounded to a whole master unit) plus the pair's kerning -- a whole number of font units for every Latin pair
+(`BoundWidth` adds a constant 0.005 pt). 2 382 strings take 34 s. `report_pair_kerning.py` sets PowerPoint's kerns against this engine's shaper
+(`pair_kern.rs`, copied under `crates/xenon-layout/examples/`, prints the kern the shaper applies) over the pairs the corpus's text holds, weighted by
+use: Calibri against Carlito agree to the unit on the letter, digit, space and punctuation-and-space pairs (all 266 204 corpus occurrences of the
+1 200 letter pairs), and disagree only on the 15 pairs holding a hyphen-minus -- Calibri, in all four weights and Light, has no kerning there, Carlito
+has up to -160 units (`xenon_core::fonts::kern_exemptions_for_font`). Arial/Liberation Sans and Times New Roman/Tinos agree on every class;
+Cambria/Caladea differ on hyphen and space pairs (taking them out is corpus-neutral); Verdana/DejaVu Sans, Tahoma/Liberation Sans and Georgia (no
+kerning at all, where the generic fallback Carlito has 261 letter pairs) differ pair by pair. The same `Characters(i, 1)` and `Lines(i)` bounds are
+there for any line-level layout question (`Lines(i).BoundLeft/Top/Width/Height`).
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
