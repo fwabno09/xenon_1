@@ -28,7 +28,7 @@ def run(job):
         p = subprocess.run([exe, "render", src, "--slide", str(n), "--scale", "1.0", "-o", png], capture_output=True, timeout=300, env=env)
     except subprocess.TimeoutExpired:
         return f"TIMEOUT {name}"
-    lines = [ln for ln in p.stderr.decode("utf-8", "replace").splitlines() if ln.startswith("LD|")]
+    lines = [ln for ln in p.stderr.decode("utf-8", "replace").splitlines() if ln.startswith("LD|") or ln.startswith("BL|")]
     with open(os.path.join(out, name + ".txt"), "w", encoding="ascii") as fh:
         fh.write("\n".join(lines) + ("\n" if lines else ""))
     return None if p.returncode == 0 else f"FAIL {name} rc={p.returncode}"

@@ -231,6 +231,13 @@ ladder, and one with `lvl2pPr marL="100000"`) gave the rule `a_text_box_indents_
 default text style at all level N of a text box starts 36 N pt in (39.69 + 36 N pt with Arial 18 pt and zero insets, a bullet adding its own width);
 with a style that does not define the level, not at all.
 
+The vertical half (`vline_audit.py`, fed by a second measuring `eprintln!` in `xenon_raster::render`'s per-shape glyph-run loop, right after the
+`paint_glyph_run` call: `BL|{quad_subpx[0].0}|{quad_subpx[0].1}|{run.line_index}|{run.sz_centipt}|{used_baseline_y:.4}` for each fresh, non-bullet line;
+the baseline is local to the shape's top) compares the pitch of consecutive same-size lines. PowerPoint's line box carries the paragraph's space-before
+on its first line and its space-after on its last (aptia slide 8: 34.56 pt = 28.8 + 20% of 28.8), so neither the top-to-top nor the bottom-to-bottom
+pitch is the baseline pitch; 98.1% of the 1 672 pairs agree to 1 px under one of the two and the 31 that agree under neither are that convention again
+(aptia, customGeo slide 20), CJK and WordArt: no engine fault found there.
+
 `fit_*` read each face's `usWinAscent`/`usWinDescent` from `C:\Windows\Fonts` to know `r`, the face's
 own 100% ascent on the 1.2 em line box (analysis only; nothing of a font is copied). A model that
 fits is one whose value lies in every (typeface, spacing) interval: cells are `round(Y0) +
