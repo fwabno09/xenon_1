@@ -2293,6 +2293,19 @@ fn resolve_shape_paragraph_aligns_with_chain(
                             .filter(|_| shape.ph.is_none())
                             .and_then(|pt| default_text_style_attr_emu(pt, level, attr_bytes))
                     })
+                    // **With no `p:defaultTextStyle` at all, PowerPoint's own built-in one
+                    // indents a text box's level N by N x 457200 EMU** (36 pt a level, with
+                    // or without a bullet); a style that exists and does not define the
+                    // level leaves it at nothing, as the tier above says. `poi_ececapstone-
+                    // spring2012.pptx` (a LibreOffice export: plain text boxes, no style
+                    // anywhere): its `lvl="1"` sub-points stood 36 pt left of the export's.
+                    .or_else(|| {
+                        (attr == "marL" && shape.ph.is_none())
+                            .then_some(presentation_tree)
+                            .flatten()
+                            .filter(|pt| !presentation_has_default_text_style(pt))
+                            .map(|_| BUILTIN_LEVEL_MARGIN_EMU * i64::from(level))
+                    })
                     .unwrap_or(0)
             };
             let direct = para.props.as_ref();
@@ -3260,6 +3273,16 @@ pub fn default_text_kern_centipt(presentation_tree: Option<&RawTree>, level: u8)
                 DEFAULT_KERN_CENTIPT
             }
         })
+}
+
+/// How far PowerPoint's built-in default text style indents each paragraph level of a text box in a deck whose presentation part has no
+/// `p:defaultTextStyle` at all: 457200 EMU (36 pt) a level, the `marL` of the standard `lvlNpPr` ladder.
+const BUILTIN_LEVEL_MARGIN_EMU: i64 = 457_200;
+
+/// Whether `ppt/presentation.xml` carries a `p:defaultTextStyle` element at all.
+fn presentation_has_default_text_style(presentation_tree: &RawTree) -> bool {
+    let root = presentation_tree.root_index();
+    find_first_by_local_name(presentation_tree, root, b"defaultTextStyle").is_some()
 }
 
 /// Whether `ppt/presentation.xml`'s `p:defaultTextStyle` defines an `a:lvlNpPr` entry at `level` at all (it does, in every deck PowerPoint wrote).
@@ -11710,6 +11733,68 @@ mod tests {
             (aligns[0].margin_l_emu, aligns[0].indent_emu),
             (457_200, -114_300)
         );
+    }
+
+    /// **With no `p:defaultTextStyle` at all, PowerPoint indents a text box's paragraph by 457200 EMU (36 pt) a level**; with one that does not define
+    /// the level, by nothing. Read from PowerPoint's own layout (`Lines(i).BoundLeft`, `tools/ppt-calibration/gen_level_decks.py`, a LibreOffice-style
+    /// package: plain `CustomShape` text boxes, zero insets, Arial 18 pt): levels 0..8 start at 39.69 + 36 k pt with no bullet, with a bullet (text after
+    /// the mark) and with `buNone`; a style defining only `lvl1pPr` leaves levels 1..8 at 39.69, and `lvl2pPr marL="100000"` moves level 1 by exactly
+    /// that. `poi_ececapstonespring2012.pptx` slides 3-13 and 16 are the corpus's (21 paragraphs): their sub-points stood 36 pt left of the export's.
+    #[test]
+    fn a_text_box_indents_each_level_36_pt_when_the_deck_has_no_default_text_style() {
+        let paragraph = |level: u8, margin_l: Option<i64>| {
+            let mut props = para_props_with_align(None);
+            props.level = Some(level);
+            props.margin_l = margin_l;
+            text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])
+        };
+        let margin =
+            |level: u8, margin_l: Option<i64>, ph: bool, presentation: Option<&RawTree>| {
+                let tree = if ph {
+                    shape_tree_of(vec![shape_with_body_and_ph_type(
+                        "a#1",
+                        "body",
+                        Some(paragraph(level, margin_l)),
+                    )])
+                } else {
+                    shape_tree_of(vec![shape_with_body(
+                        "a#1",
+                        Some(paragraph(level, margin_l)),
+                    )])
+                };
+                resolve_slide_paragraph_aligns_with_chain(&tree, None, None, None, presentation)[0]
+                    .margin_l_emu
+            };
+        let none = presentation_tree_with_default_text_style("");
+        for level in 0..=8u8 {
+            assert_eq!(
+                margin(level, None, false, Some(&none)),
+                457_200 * i64::from(level),
+                "level {level} of a text box in a deck with no default text style"
+            );
+        }
+        // an authored margin wins, and a placeholder does not take the text box's built-in
+        assert_eq!(margin(1, Some(100_000), false, Some(&none)), 100_000);
+        assert_eq!(margin(1, None, true, Some(&none)), 0);
+        // no presentation part to read: nothing is assumed
+        assert_eq!(margin(1, None, false, None), 0);
+        // a default text style that exists decides for itself: an undefined level has no margin
+        let lvl1_only = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr marL="0"><a:defRPr/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        assert_eq!(margin(1, None, false, Some(&lvl1_only)), 0);
+        assert_eq!(margin(4, None, false, Some(&lvl1_only)), 0);
+        let lvl2_100k = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl2pPr marL="100000"><a:defRPr/></a:lvl2pPr></p:defaultTextStyle>"#,
+        );
+        assert_eq!(margin(1, None, false, Some(&lvl2_100k)), 100_000);
+        assert_eq!(margin(2, None, false, Some(&lvl2_100k)), 0);
     }
 
     // -- the placeholder-`a:lstStyle` alignment/size/bullet/anchor tiers
