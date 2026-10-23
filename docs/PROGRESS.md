@@ -4,6 +4,57 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **With no `p:defaultTextStyle` at all, PowerPoint indents a text box's level
+  N by N x 457200 EMU (36 pt); a style that exists and omits the level, by
+  nothing** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). Found by the line audit (the entry below) on
+  `poi_ececapstonespring2012` slide 10: the sub-points "Safety",
+  "Accessibility" and "Simplicity" stand 36 pt in from the others in the
+  export and level with them in ours (21 paragraphs on 10 slides; the engine's
+  last resort for `marL` was 0). The deck is a LibreOffice export -- plain
+  `CustomShape` text boxes, no `defaultTextStyle`, no master `txStyles` -- and
+  112 of the corpus's 274 decks have no `defaultTextStyle`, so exports from
+  LibreOffice and Google will meet it. Oracle (`gen_level_decks.py`,
+  PowerPoint's `Lines(i).BoundLeft`): nine paragraphs at `lvl` 0..8 in Arial
+  18 pt, zero insets, four packages. With no default text style level N starts
+  at 39.69 + 36 N pt with no bullet authored, with an `a:buChar` bullet (the
+  text after the mark: 45.94 + 36 N) and with `buNone`; with a
+  `defaultTextStyle` defining only `lvl1pPr` EVERY level starts at 39.69 (no
+  built-in fallback once the element exists); `lvl2pPr marL="100000"` moves
+  level 1 by exactly 100000 EMU and leaves levels 2..8 at 39.69. LANDED as the
+  last tier of `resolve_attr_emu` in
+  `resolve_shape_paragraph_aligns_with_chain`: `marL` of a NON-placeholder
+  only, when a presentation part is present and has no `defaultTextStyle`
+  element (a placeholder's chain is unchanged and unmeasured for this case).
+
+  **Measured over all 3,383 points: ten slides change, none worse; net -9.45
+  (corpus 949.21 -> 939.76).** ececapstone s3 -1.77, s8 -1.35, s5 -1.26, s4
+  -1.02, s16 -0.97, s13 -0.91, s10 -0.65, s9 -0.58, s12 -0.57, s11 -0.36 --
+  exactly the ten the audit named.
+
+- **The line audit (new instrument, no pixels): PowerPoint's own per-line
+  layout for the whole corpus against the engine's** (`tools/ppt-calibration/`
+  README has the method: `pp_lines_batch.ps1` reads
+  `Lines(i).BoundLeft/Top/Width/Height` of every text line on a scratch copy
+  of each of the 262 decks in 12 minutes; an `eprintln!` kept out of the tree
+  at the end of `build_glyph_runs` dumps the engine's lines; `line_audit.py`
+  joins them). Result at the tip of 2026-10-22: of 3,906 matched shapes 3,893
+  have PowerPoint's line count; of 5,801 line pairs the origin agrees to 0.25
+  pt on 97.0%, a wrapped line's width to 0.5 pt on 87.8% and a paragraph's
+  last line's on 95.2%. PowerPoint's `BoundWidth` counts a wrapped line's
+  trailing space and, on a last line, one more space-width for the paragraph
+  mark (centred lines ignore it: they agree to 0.1 pt), so those are not
+  errors. What the audit found: the level margin above (21 lines, -9.45) and
+  the hyphen kerning before it (-3.13, found by eye on one slide). What is
+  left in it, none done: **tab stops** (`poi_customGeo` s46 `a:tabLst
+  pos=3200400` -- PowerPoint's line is 80 pt wider than ours -- and the other
+  tab lines), a handful of wrap-threshold lines (an engine line that fits by
+  0.2 pt where PowerPoint wraps: `poi_2411-Performance_Up` s2), lines in
+  non-metric faces (the Lucida decks, the `poi_themes` fonts), WordArt,
+  vertical text and fields. Horizontal layout is otherwise in good shape; the
+  vertical pitch of lines is NOT audited yet (the dump carries no per-line y;
+  the painter's `exact_local` baseline print of the README would add it).
+
 - **Calibri sets no kerning on a pair holding a hyphen-minus; Carlito does**
   (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
   Found on `poi_at.ecodesign...elektronik` slide 5, where every glyph of
