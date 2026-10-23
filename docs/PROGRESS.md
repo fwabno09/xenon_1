@@ -4,6 +4,70 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Calibri sets no kerning on a pair holding a hyphen-minus; Carlito does**
+  (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  Found on `poi_at.ecodesign...elektronik` slide 5, where every glyph of
+  "Rucksack-Faktor: Wie viel Kilogramm Brennstoffe ..." after the hyphen sat
+  1.1 to 1.5 px left of the export's (per-glyph alignment: 33% of the slide's
+  residual is position). Measured without pixels: a throwaway presentation in
+  a hidden PowerPoint holds one 100 pt text box, `TextRange.Characters(i,
+  1).BoundLeft` is the pen position of each character, and the left of
+  character 2 minus the left of character 1 is the first character's advance
+  (the real face's, rounded to a whole master unit) plus the pair's kerning --
+  a whole number of font units for all 2,374 Latin pairs the corpus's text
+  holds (`tools/ppt-calibration/measure_pair_kerning.ps1`, 34 s per face and
+  style; `report_pair_kerning.py` sets it against this engine's shaper,
+  `pair_kern.rs`). Calibri against Carlito: the 1,200 letter pairs agree to
+  the unit on all 266,204 corpus occurrences, and so do the digit, space and
+  punctuation-and-space pairs. The one class that differs is the 15 pairs
+  holding a hyphen-minus (`t-` -63, `r-` -60, `T-` -160, `-Y` -101, `k-` -77
+  ...): Calibri has no kerning there, in regular, bold, italic and Light
+  alike. `xenon_layout::shape::KernExemptions` gives such a pair its plain
+  advance back (a second shaping with `kern` off supplies it; left-to-right
+  text only, and only where both passes agree on every glyph and cluster) and
+  `fonts::kern_exemptions_for_font` names the faces that get it: Carlito's
+  four weights, told from the font bytes, which is all the shaping seam is
+  handed.
+
+  **Measured over all 3,383 points: 27 slides change, none worse by more than
+  0.06, net -3.13; corpus 952.34 -> 949.21.** `elektronik` s14 -0.60, s7
+  -0.44, s31 -0.29, s5 -0.28, s30 -0.22; `poi_aascu` 5864 s17 -0.50, s18
+  -0.27; `poi_customGeo` s21 -0.19. The switched-off build is byte-identical
+  to the entry below's tip on all 3,383. A first version that exempted every
+  face moved the six `poi_45541`/`_45545` Arial slides +0.016 each: Arial
+  kerns its hyphen pairs.
+
+  **Same oracle, other faces (not changed):** Arial/Liberation Sans and Times
+  New Roman/Tinos agree on every pair class (Arial's `11` is -152 against
+  -76). Cambria/Caladea differ on the hyphen pairs and on `, ` `: ` `. `
+  (Caladea kerns them, Cambria does not); taking them out was corpus-neutral
+  (+0.013 over 6 slides), so it is not done. Verdana/DejaVu Sans (257 kerned
+  pairs, none the same) and Tahoma/Liberation Sans differ pair by pair, not by
+  a class a rule could name; Georgia has no kerning at all where the generic
+  fallback Carlito has 261 letter pairs (no Georgia text in the corpus). The
+  same `Characters(i, 1)` / `Lines(i)` bounds answer any line-level layout
+  question without pixels.
+
+- **Measured and not landed (same session, on the entries below):** (1) **Ink
+  mass is not the residual.** Rescaling every one of the 2,810 `gslides_*`
+  slides' ink (pixel minus background) so its mass equals the export's exactly
+  -- an oracle, not a rule -- removes only 2.72 of their 193.56 (-1.4%),
+  although blur and |mass ratio - 1| correlate 0.85 inside that family (ratio
+  0.995 on long outlines, 1.017 on mixed alignment): both are symptoms of the
+  glyph shapes, not a cause. What a near-floor slide holds is one title line
+  whose edges differ (Carlito against Calibri outlines), so the floor of about
+  0.07 a slide stays. (2) **PowerPoint's anti-aliasing is 32-level** (pixel
+  coverage in steps of 1/32 on the stems of elektronik s5: 96, 143, 80, 128,
+  191, 135, 223, 151, 247 ... of 255), which is GDI+'s 8 x 4 supersampling,
+  where tiny-skia's are steps of 1/16 (4 x 4); the quarter-pixel vertical
+  rules of the entries below are the 4. Emulating the 8 x 4 coverage for glyph
+  outlines is open and unmeasured -- the metric blurs most of it away, so
+  expect little. (3) **The picture pool is small:** the blur inside the
+  top-level picture rectangles is 12.7 over the whole corpus (flat raster
+  slides 5.95, 3-D slides 4.36, metafiles 2.28); the "117 slides, about 108
+  blur" of the entry below is the whole-slide figure of slides that merely
+  hold a picture, so at most 5.95 is recoverable by resampling.
+
 - **Picture resampling: a measured model, not in the engine yet** (branch
   `fidelity/vertical-glyph-fit`, tools only; not merged). The engine minifies
   a picture with tiny-skia's bilinear tent; a plain box pre-reduction was
@@ -21,8 +85,11 @@
   filter and must keep the old path.
   **Open before it can land:** the 3-D gate, premultiplied versus straight
   alpha, crop plus prefilter alignment, the scale gap between 0.5 and
-  0.5625, the magnification kernel; then the A/B over the 117 picture slides
-  (about 108 blur at stake, `poi_customGeo` the largest holder).
+  0.5625, the magnification kernel. **Low value, measured after this entry
+  was first written:** the blur INSIDE the top-level `p:pic` rectangles is
+  12.7 over the whole corpus (flat raster slides 5.95, 3-D slides 4.36,
+  metafiles 2.28), not the ~108 of the 117 slides that merely hold a
+  picture; at most the 5.95 is recoverable.
 
 - **PowerPoint allows no break after `/ ! ? } |`, an ellipsis or U+2010 inside
   a word, where UAX #14 does** (branch `fidelity/vertical-glyph-fit`, on the
