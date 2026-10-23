@@ -4947,8 +4947,12 @@ fn word_art_run_advance_emu(
     let Some((upem, _glyph_count)) = font_summary(face) else {
         return shaped_total();
     };
-    let Some(shaped) = RustybuzzShaper.shape_kerned(face, &shapeable_text(&run.text), run.kerning)
-    else {
+    let Some(shaped) = RustybuzzShaper.shape_kerned_except(
+        face,
+        &shapeable_text(&run.text),
+        run.kerning,
+        crate::fonts::kern_exemptions_for_font(face),
+    ) else {
         return shaped_total();
     };
     let total: i64 = shaped
@@ -6584,10 +6588,11 @@ fn resolve_paragraph_text_runs(
                 })
                 .unwrap_or(placeholder_kern_centipt);
             let kerning = kern_centipt > 0 && sz_centipt >= kern_centipt;
-            let shaped = RustybuzzShaper.shape_kerned(
+            let shaped = RustybuzzShaper.shape_kerned_except(
                 CARLITO_REGULAR,
                 &shapeable_text(&display_text),
                 kerning,
+                crate::fonts::kern_exemptions_for_font(CARLITO_REGULAR),
             )?;
             let glyphs_emu = shaped
                 .glyphs
@@ -7071,6 +7076,40 @@ mod tests {
         let kerned = width_of(Some("1200"));
         let plain = width_of(Some("0"));
         assert!(kerned < plain, "kerned {kerned} against unkerned {plain}");
+    }
+
+    /// **Calibri has no kerning on a pair that holds a hyphen-minus; Carlito has it** (`xenon_layout::shape::KernExemptions` has the pair-by-pair
+    /// measurement), so a kerned run sets a hyphen pair at its plain advances. "k-F", "T-" and "-Y" hold nothing but hyphen pairs, so the kerned
+    /// run is as wide as the unkerned one; "AV" is no hyphen pair and keeps its kerning.
+    #[test]
+    fn a_hyphen_pair_of_a_kerned_run_is_set_unkerned_and_a_letter_pair_is_not() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let width_of = |text: &str, kern: &str| -> i64 {
+            let mut own = r_pr_with_sz_and_color(Some(2400), None);
+            own.unknown_attrs.push(kern_attr(kern));
+            let tree = shape_tree_of(vec![shape_with_body(
+                "s#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    text,
+                    Some(own),
+                )])])),
+            )]);
+            let runs = resolve_slide_text_runs_with_chain(
+                &tree, None, None, None, None, None, &clr_map, &scheme,
+            );
+            runs[0].glyphs_emu.iter().map(|g| g.x_advance).sum()
+        };
+        for text in ["k-F", "T-", "-Y", "t-y"] {
+            assert_eq!(
+                width_of(text, "1200"),
+                width_of(text, "0"),
+                "{text}: a hyphen pair is not kerned"
+            );
+        }
+        assert!(
+            width_of("AV", "1200") < width_of("AV", "0"),
+            "a letter pair is"
+        );
     }
 
     /// **A placeholder's chain ends at its master**, as for `@i` (`placeholder_chain_bool`): `poi_alterman_security.pptx` slide 6's title

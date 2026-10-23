@@ -1418,6 +1418,42 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     }
 }
 
+/// Whether `font_bytes` is one of `faces` -- by address when it is the very constant (the only case a caller reaches), by
+/// content otherwise.
+fn is_bundled_face(font_bytes: &[u8], faces: &[&[u8]]) -> bool {
+    faces.iter().any(|face| {
+        font_bytes.len() == face.len()
+            && (std::ptr::eq(font_bytes.as_ptr(), face.as_ptr()) || font_bytes == *face)
+    })
+}
+
+/// The pair kerning this engine gives back for a bundled face because the face PowerPoint draws in its place has none there
+/// ([`xenon_layout::shape::KernExemptions`] has the measurement): **Carlito**, in all four weights, stands in for Calibri, which has
+/// no kerning on a pair holding a hyphen-minus. Every other bundled face keeps the font's own kerning: Liberation Sans and Tinos
+/// agree with Arial and Times New Roman on every pair class measured, Caladea's differences from Cambria are corpus-neutral, and
+/// where DejaVu Sans (Verdana) or Liberation Sans (Tahoma) differ they differ pair by pair, not by a class a rule could name.
+///
+/// The face is told from its BYTES, because that is all the shaping seam is handed. Carlito is also where the generic fallback sends
+/// the names with no arm of their own (Franklin Gothic, Segoe UI, Trebuchet MS, ...); nothing is measured for those, and they take
+/// the same exemption.
+#[must_use]
+pub fn kern_exemptions_for_font(font_bytes: &[u8]) -> xenon_layout::shape::KernExemptions {
+    use xenon_layout::shape::KernExemptions;
+    if is_bundled_face(
+        font_bytes,
+        &[
+            CARLITO_REGULAR,
+            CARLITO_BOLD,
+            CARLITO_ITALIC,
+            CARLITO_BOLD_ITALIC,
+        ],
+    ) {
+        KernExemptions { hyphen_minus: true }
+    } else {
+        KernExemptions::NONE
+    }
+}
+
 /// Does this typeface NAME denote a heavy weight of its family — "Arial
 /// Black", "Franklin Gothic Heavy", "Helvetica Neue UltraLight"'s
 /// opposite number?
@@ -5460,6 +5496,134 @@ mod tests {
         assert!(
             !typeface_is_heavy("Medium Sans Regular"),
             "still a trailing-token match, not a substring one"
+        );
+    }
+
+    /// The first glyph's advance of `text` shaped against `face` with kerning `on`, the pairs `except` names given back.
+    fn first_advance(
+        face: &[u8],
+        text: &str,
+        on: bool,
+        except: xenon_layout::shape::KernExemptions,
+    ) -> i64 {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        RustybuzzShaper
+            .shape_kerned_except(face, text, on, except)
+            .unwrap()
+            .glyphs[0]
+            .x_advance
+    }
+
+    /// **Calibri sets no kerning on a pair holding a hyphen-minus, and Carlito has it** (`TextRange.Characters(i, 1).BoundLeft` over the
+    /// corpus's own pairs, `xenon_layout::shape::KernExemptions`), so Carlito's hyphen pairs get their plain advance back and its other pairs
+    /// keep their kerning. The premise is asserted too: every pair named here really is kerned by Carlito.
+    #[test]
+    fn carlito_gives_a_hyphen_pair_its_plain_advance_back_and_keeps_every_other_kern() {
+        use xenon_layout::shape::KernExemptions;
+        let exempt = kern_exemptions_for_font(CARLITO_REGULAR);
+        for pair in ["t-", "r-", "y-", "T-", "-Y", "k-", "-f"] {
+            let plain = first_advance(CARLITO_REGULAR, pair, false, KernExemptions::NONE);
+            assert_ne!(
+                first_advance(CARLITO_REGULAR, pair, true, KernExemptions::NONE),
+                plain,
+                "{pair}: Carlito kerns it"
+            );
+            assert_eq!(
+                first_advance(CARLITO_REGULAR, pair, true, exempt),
+                plain,
+                "{pair}: Calibri does not"
+            );
+        }
+        for pair in ["AV", "st", "To", "Wa"] {
+            let kerned = first_advance(CARLITO_REGULAR, pair, true, KernExemptions::NONE);
+            assert_ne!(
+                kerned,
+                first_advance(CARLITO_REGULAR, pair, false, KernExemptions::NONE),
+                "{pair}: Carlito kerns it"
+            );
+            assert_eq!(
+                first_advance(CARLITO_REGULAR, pair, true, exempt),
+                kerned,
+                "{pair} keeps it"
+            );
+        }
+    }
+
+    /// In a whole word only the two glyphs of a pair change: "Rucksack-Faktor" gives back `k`'s and `-`'s advances (the pairs `k-` and `-F`)
+    /// and every other glyph keeps what the kerned shaping gave it.
+    #[test]
+    fn the_exemption_reaches_only_the_glyphs_of_the_hyphen_pair() {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let text = "Rucksack-Faktor";
+        let advances = |on: bool, except| -> Vec<i64> {
+            RustybuzzShaper
+                .shape_kerned_except(CARLITO_REGULAR, text, on, except)
+                .unwrap()
+                .glyphs
+                .iter()
+                .map(|g| g.x_advance)
+                .collect()
+        };
+        let kerned = advances(true, xenon_layout::shape::KernExemptions::NONE);
+        let plain = advances(false, xenon_layout::shape::KernExemptions::NONE);
+        let exempt = advances(true, kern_exemptions_for_font(CARLITO_REGULAR));
+        assert_eq!(kerned.len(), 15);
+        for i in 0..kerned.len() {
+            // R u c k s a c k - F a k t o r: the `k` before the hyphen is index 7, the hyphen 8
+            let want = if i == 7 || i == 8 {
+                plain[i]
+            } else {
+                kerned[i]
+            };
+            assert_eq!(exempt[i], want, "glyph {i}");
+        }
+        assert_ne!(
+            kerned[7], plain[7],
+            "the premise: `k-` is kerned in Carlito"
+        );
+    }
+
+    /// All four Carlito weights carry the exemption; no other bundled face does, and nothing that is not a bundled face does either.
+    #[test]
+    fn only_the_carlito_faces_carry_the_hyphen_exemption() {
+        use xenon_layout::shape::KernExemptions;
+        for face in [
+            CARLITO_REGULAR,
+            CARLITO_BOLD,
+            CARLITO_ITALIC,
+            CARLITO_BOLD_ITALIC,
+        ] {
+            assert!(kern_exemptions_for_font(face).hyphen_minus);
+        }
+        for face in [
+            LIBERATION_SANS_REGULAR,
+            LIBERATION_SANS_BOLD,
+            TINOS_REGULAR,
+            TINOS_BOLD_ITALIC,
+            COUSINE_REGULAR,
+            CALADEA_REGULAR,
+            DEJAVU_SANS_REGULAR,
+        ] {
+            assert_eq!(kern_exemptions_for_font(face), KernExemptions::NONE);
+        }
+        assert_eq!(kern_exemptions_for_font(&[1, 2, 3]), KernExemptions::NONE);
+        assert_eq!(kern_exemptions_for_font(&[]), KernExemptions::NONE);
+    }
+
+    /// A run PowerPoint does not kern has nothing to give back, and the faces that DO kern a hyphen pair (Arial's Liberation Sans, here) are
+    /// shaped as before.
+    #[test]
+    fn an_unkerned_run_and_a_face_that_kerns_hyphens_are_left_alone() {
+        use xenon_layout::shape::KernExemptions;
+        let exempt = kern_exemptions_for_font(CARLITO_REGULAR);
+        assert_eq!(
+            first_advance(CARLITO_REGULAR, "T-", false, exempt),
+            first_advance(CARLITO_REGULAR, "T-", false, KernExemptions::NONE)
+        );
+        let arial = kern_exemptions_for_font(LIBERATION_SANS_REGULAR);
+        assert_eq!(
+            first_advance(LIBERATION_SANS_REGULAR, "T-", true, arial),
+            first_advance(LIBERATION_SANS_REGULAR, "T-", true, KernExemptions::NONE)
         );
     }
 }

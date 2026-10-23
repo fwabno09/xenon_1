@@ -16063,7 +16063,12 @@ fn measure_substring_emu_kerned(
     kerning: bool,
 ) -> (i64, i64) {
     xenon_layout::shape::RustybuzzShaper
-        .shape_kerned(font_bytes, &xenon_layout::shape::shapeable_text(s), kerning)
+        .shape_kerned_except(
+            font_bytes,
+            &xenon_layout::shape::shapeable_text(s),
+            kerning,
+            crate::fonts::kern_exemptions_for_font(font_bytes),
+        )
         .map(|shaped| {
             let total = shaped
                 .glyphs
@@ -16298,10 +16303,11 @@ fn reshape_glyphs_kerned(
     kerning: bool,
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned(
+    let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned_except(
         font_bytes,
         &xenon_layout::shape::shapeable_text(text),
         kerning,
+        crate::fonts::kern_exemptions_for_font(font_bytes),
     )?;
     Some(
         shaped
@@ -17026,7 +17032,12 @@ mod build_glyph_runs_wrapping_tests {
         let (upem, _glyph_count) =
             xenon_raster::glyph::font_summary(font_bytes).expect("bundled Carlito parses");
         let shaped = xenon_layout::shape::RustybuzzShaper
-            .shape(font_bytes, text)
+            .shape_kerned_except(
+                font_bytes,
+                text,
+                true,
+                crate::fonts::kern_exemptions_for_font(font_bytes),
+            )
             .expect("plain ASCII text shapes");
         shaped
             .glyphs

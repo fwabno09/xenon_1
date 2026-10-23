@@ -107,6 +107,51 @@ pub trait Shaper {
         let _ = kerning;
         self.shape(font_bytes, text)
     }
+
+    /// [`Self::shape_kerned`] with the pairs `except` names given back their plain advances: a kerned run keeps the font's own
+    /// kerning everywhere else. A shaper that cannot tell the two apart shapes the same either way, which is this default.
+    fn shape_kerned_except(
+        &self,
+        font_bytes: &[u8],
+        text: &str,
+        kerning: bool,
+        except: KernExemptions,
+    ) -> Option<ShapedRun> {
+        let _ = except;
+        self.shape_kerned(font_bytes, text, kerning)
+    }
+}
+
+/// The pair kerning a substitute face applies and the face PowerPoint draws in its place does not (which bundled face gets which
+/// is `xenon_core::fonts::kern_exemptions_for_font`'s to say). A pair is exempt when either of its two characters is one listed
+/// here, and an exempt pair keeps the plain advances.
+///
+/// **Measured pair by pair, not assumed.** `TextRange.Characters(i, 1).BoundLeft` gives PowerPoint's pen position of the second
+/// character of every adjacent pair the corpus's text holds (2 382 pairs in one text box at 100 pt; a kern is the distance to the
+/// first character's whole-master-unit advance, and comes out a whole number of font units for all 2 374 Latin pairs), and this
+/// engine's shaper gives the same pairs from the bundled face. Calibri against Carlito: the 1 200 letter pairs agree to the unit on
+/// all 266 204 corpus occurrences, as do the digit, space and punctuation-and-space pairs, and the one class that does not is the
+/// hyphen-minus -- Calibri (regular, bold, italic and Light alike) has NO kerning on a pair that holds one (`t-` `r-` `y-` `E-` `k-`
+/// `T-` `-Y` ...), where Carlito has it on 15 corpus pairs, up to -160 font units. That moves the rest of a line such as
+/// "Rucksack-Faktor: Wie viel ..." 1.1 to 1.5 px left of PowerPoint's. Arial/Liberation Sans and Times New Roman/Tinos agree on every
+/// class and are not listed; Cambria/Caladea also differ on hyphen and space pairs, but taking them out is corpus-neutral (+0.013),
+/// so it is not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KernExemptions {
+    /// A pair with U+002D HYPHEN-MINUS on either side.
+    pub hyphen_minus: bool,
+}
+
+impl KernExemptions {
+    /// Every pair keeps the kerning the font has.
+    pub const NONE: Self = Self {
+        hyphen_minus: false,
+    };
+
+    /// Whether a pair holding `c` is exempt.
+    fn exempts(self, c: char) -> bool {
+        self.hyphen_minus && c == '-'
+    }
 }
 
 /// Whether `text` should be shaped right-to-left: UAX #9 rules P2/P3 —
@@ -197,12 +242,13 @@ fn ligatures_and_kerning_off() -> &'static [rustybuzz::Feature] {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RustybuzzShaper;
 
-impl Shaper for RustybuzzShaper {
-    fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun> {
-        self.shape_kerned(font_bytes, text, true)
-    }
-
-    fn shape_kerned(&self, font_bytes: &[u8], text: &str, kerning: bool) -> Option<ShapedRun> {
+impl RustybuzzShaper {
+    /// One shaping pass under `features`: the glyphs, and for each the byte offset in `text` of the character it starts at.
+    fn shape_with_features(
+        font_bytes: &[u8],
+        text: &str,
+        features: &[rustybuzz::Feature],
+    ) -> Option<(Vec<ShapedGlyph>, Vec<u32>)> {
         let face = rustybuzz::Face::from_slice(font_bytes, 0)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
@@ -211,12 +257,12 @@ impl Shaper for RustybuzzShaper {
         } else {
             rustybuzz::Direction::LeftToRight
         });
-        let features = if kerning {
-            ligatures_off()
-        } else {
-            ligatures_and_kerning_off()
-        };
         let output = rustybuzz::shape(&face, features, buffer);
+        let clusters = output
+            .glyph_infos()
+            .iter()
+            .map(|info| info.cluster)
+            .collect();
         let glyphs = output
             .glyph_infos()
             .iter()
@@ -229,7 +275,66 @@ impl Shaper for RustybuzzShaper {
                 y_offset: i64::from(pos.y_offset),
             })
             .collect();
+        Some((glyphs, clusters))
+    }
+}
+
+impl Shaper for RustybuzzShaper {
+    fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun> {
+        self.shape_kerned(font_bytes, text, true)
+    }
+
+    fn shape_kerned(&self, font_bytes: &[u8], text: &str, kerning: bool) -> Option<ShapedRun> {
+        let features = if kerning {
+            ligatures_off()
+        } else {
+            ligatures_and_kerning_off()
+        };
+        let (glyphs, _clusters) = Self::shape_with_features(font_bytes, text, features)?;
         Some(ShapedRun { glyphs })
+    }
+
+    /// Pair kerning is an adjustment of the FIRST glyph's advance, so an exempt pair gets that glyph's advance from a second pass
+    /// with `kern` off. Left-to-right text only (a right-to-left run's visual order would put the pair's first glyph on the other
+    /// side), and only when both passes agree on every glyph and cluster -- anything else is the kerned run as shaped.
+    fn shape_kerned_except(
+        &self,
+        font_bytes: &[u8],
+        text: &str,
+        kerning: bool,
+        except: KernExemptions,
+    ) -> Option<ShapedRun> {
+        let (glyphs, clusters) = Self::shape_with_features(
+            font_bytes,
+            text,
+            if kerning {
+                ligatures_off()
+            } else {
+                ligatures_and_kerning_off()
+            },
+        )?;
+        let mut run = ShapedRun { glyphs };
+        if !kerning || !text.chars().any(|c| except.exempts(c)) || shaping_direction_is_rtl(text) {
+            return Some(run);
+        }
+        let (plain, plain_clusters) =
+            Self::shape_with_features(font_bytes, text, ligatures_and_kerning_off())?;
+        if plain.len() != run.glyphs.len() || plain_clusters != clusters {
+            return Some(run);
+        }
+        let exempt_at = |i: usize| {
+            clusters
+                .get(i)
+                .and_then(|&c| text.get(c as usize..))
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| except.exempts(c))
+        };
+        for (i, (glyph, unkerned)) in run.glyphs.iter_mut().zip(&plain).enumerate() {
+            if exempt_at(i) || exempt_at(i + 1) {
+                glyph.x_advance = unkerned.x_advance;
+            }
+        }
+        Some(run)
     }
 }
 
