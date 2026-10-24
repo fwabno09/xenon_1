@@ -2,7 +2,7 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "xenon-viewer",
+      "name": "viewer",
       "runtimeExecutable": "cargo",
       "runtimeArgs": [
         "run",
@@ -11,9 +11,9 @@
         "--",
         "corpus/00_smoke/ascii-text.pptx",
         "--port",
-        "7391"
+        "7800"
       ],
-      "port": 7391
+      "port": 7800
     }
   ]
 }

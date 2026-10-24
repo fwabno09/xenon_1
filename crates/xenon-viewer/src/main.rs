@@ -2980,6 +2980,60 @@ mod tests {
         );
     }
 
+    /// **No two functions in the page may share a name.**
+    ///
+    /// The page is one classic script, where two `function f()`
+    /// declarations are not an error -- the later one silently wins.
+    /// This file had exactly that: a no-argument `refreshDeck` and a
+    /// later `refreshDeck(index)`, so the boot call `refreshDeck()`
+    /// reached the indexed one with `undefined`, `Math.min(undefined,
+    /// n)` gave `NaN`, and `current` was `NaN` from the moment the deck
+    /// loaded. The visible symptom was a counter reading "NaN / 4"; the
+    /// real cost was that every feature keyed on the current slide --
+    /// the whole edit panel among them -- was dead until the user
+    /// clicked a thumbnail.
+    ///
+    /// Nothing about that is visible in a diff, a review or a test of
+    /// either function on its own, which is why the guard is a scan of
+    /// the whole file rather than a test of the one that broke.
+    #[test]
+    fn no_function_name_is_declared_twice_in_the_page() {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut twice: Vec<&str> = Vec::new();
+        // Declarations only (`function name(`), not expressions assigned
+        // to a `const`, which the engine would reject outright.
+        for (at, _) in UI_HTML.match_indices("function ") {
+            let rest = &UI_HTML[at + "function ".len()..];
+            let Some(open) = rest.find('(') else { continue };
+            let name = rest[..open].trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            {
+                continue;
+            }
+            if seen.contains(&name) {
+                if !twice.contains(&name) {
+                    twice.push(name);
+                }
+            } else {
+                seen.push(name);
+            }
+        }
+        assert!(
+            twice.is_empty(),
+            "these function names are declared more than once, and the              later declaration silently wins: {twice:?}"
+        );
+        // The scan has to have found the page's functions at all, or an
+        // empty result would read as a pass.
+        assert!(
+            seen.len() > 60,
+            "the scan found only {} function declarations; it is probably              no longer matching the page",
+            seen.len()
+        );
+    }
+
     /// Every op name the engine admits, asked of the engine itself.
     ///
     /// There is no public accessor for the op set, but a refused

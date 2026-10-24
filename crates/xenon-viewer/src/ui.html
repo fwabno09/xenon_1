@@ -29,16 +29,50 @@
 -->
 <style>
   :root {
-    --bg: #14161a;
-    --panel: #1b1e24;
-    --panel-2: #22262e;
-    --line: #2e333d;
-    --ink: #e6e9ef;
-    --ink-dim: #99a1b0;
+    /* Surfaces are a RAMP, not three unrelated greys: one hue, each step
+       a little lighter and a little less saturated. Stacked panels then
+       read as depth rather than as different materials, which is what
+       lets most of the hard 1px dividers come out. */
+    --bg: #0f1217;
+    --bg-2: #12161c;
+    --panel: #171b22;
+    --panel-2: #1d222b;
+    --panel-3: #252b36;
+    /* Two line weights: one that only separates, one that shows. */
+    --line: #242a34;
+    --line-2: #3a4457;
+    /* A three-step ink ramp, each step measured against the surfaces it
+       is actually used on rather than picked by eye. On --panel they
+       come out 14.7, 6.4 and 4.9 -- so the dimmest one, which carries
+       the section headings and the footer, still clears WCAG AA for
+       normal text. The first draft of this ramp had it at 3.7, which
+       looked right and was not readable. */
+    --ink: #e9edf5;
+    --ink-dim: #949eb1;
+    --ink-dim-2: #80899d;
     --accent: #5b9dff;
+    /* The second stop of every accent gradient. Close enough in
+       lightness that text on either end keeps the same contrast. */
+    --accent-2: #8b7dff;
+    --accent-ink: #0a1020;
+    --accent-soft: rgba(91, 157, 255, .13);
     --err: #ff6b6b;
     --warn: #ffb454;
     --info: #6fd3a0;
+
+    /* One radius scale, one easing, one set of elevations. Before this
+       the page used five arbitrary radii and no shared timing, which is
+       most of why it felt assembled rather than designed. */
+    --r-sm: 7px;
+    --r: 10px;
+    --r-lg: 14px;
+    --ease: cubic-bezier(.22, .61, .36, 1);
+    --fast: .13s;
+    --med: .22s;
+    --sh-1: 0 1px 2px rgba(0, 0, 0, .34);
+    --sh-2: 0 8px 24px -8px rgba(0, 0, 0, .58);
+    --sh-3: 0 26px 64px -18px rgba(0, 0, 0, .72);
+    --ring: 0 0 0 3px rgba(91, 157, 255, .28);
     /* Uniform row heights are what make a virtualized list's arithmetic
        exact: row i is always at i * ROW, so the window can be computed from
        scrollTop without measuring anything. Kept in sync with ROW_H in the
@@ -49,53 +83,147 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
-    background: var(--bg); color: var(--ink);
-    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    /* A very low-contrast wash from the top-left, so the window has a
+       light source and the panels sit in it. No image, no gradient mesh
+       -- one radial, 4% of the way to the accent. */
+    background:
+      radial-gradient(1200px 620px at 12% -8%, #19202e 0%, rgba(25, 32, 46, 0) 62%),
+      var(--bg);
+    color: var(--ink);
+    font: 14px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     display: flex; flex-direction: column;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Scrollbars, so the strip and the report do not punch a bright
+     system-grey channel through a dark panel. Firefox takes the two
+     standard properties; WebKit needs its own pseudo-elements. */
+  * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+  *::-webkit-scrollbar { width: 10px; height: 10px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb {
+    background: var(--line-2); border-radius: 99px;
+    border: 3px solid transparent; background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover { background: #46506230; background-clip: content-box; box-shadow: inset 0 0 0 99px #465062; }
+
+  /* Everything that opens -- the two side panels, the modals, the start
+     page -- arrives rather than appears. 140ms and 4 pixels: enough to
+     read as motion, too little to wait for. */
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @keyframes slideInRight { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+
+  /* A person who has asked their system to stop animating things has
+     asked this page too. Everything above is decoration; nothing here
+     conveys state that the static end-point does not. */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+      transition-duration: .01ms !important; scroll-behavior: auto !important;
+    }
   }
   header {
     display: flex; gap: 12px; align-items: center;
-    padding: 10px 14px; background: var(--panel);
-    border-bottom: 1px solid var(--line); flex: none;
+    padding: 11px 16px; flex: none; position: relative;
+    background: linear-gradient(180deg, #1b202a 0%, var(--panel) 100%);
+    border-bottom: 1px solid var(--line);
   }
-  header h1 { font-size: 14px; font-weight: 650; margin: 0; letter-spacing: .3px; }
-  header h1 span { color: var(--accent); }
+  /* A one-pixel highlight along the top of the bar, the way a lit edge
+     catches. Cheaper than a border and it does not eat layout. */
+  header::before {
+    content: ""; position: absolute; inset: 0 0 auto; height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.07) 20%, rgba(255,255,255,.07) 80%, transparent);
+  }
+  header h1 { font-size: 14px; font-weight: 650; margin: 0; letter-spacing: .2px; }
+  header h1 span {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
   #path {
-    flex: 1; min-width: 0; padding: 7px 10px;
-    background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 6px;
+    flex: 1; min-width: 0; padding: 8px 11px;
+    background: rgba(0, 0, 0, .28); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
     font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease), background var(--fast) var(--ease);
   }
-  #path:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #path:hover { border-color: var(--line-2); }
+  #path:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); background: rgba(0, 0, 0, .42); }
   button {
-    padding: 7px 12px; border-radius: 6px; cursor: pointer;
-    background: var(--panel-2); color: var(--ink);
-    border: 1px solid var(--line); font: inherit; font-size: 13px;
+    padding: 7px 13px; border-radius: var(--r-sm); cursor: pointer;
+    background: linear-gradient(180deg, var(--panel-3) 0%, var(--panel-2) 100%);
+    color: var(--ink); border: 1px solid var(--line-2);
+    font: inherit; font-size: 13px; box-shadow: var(--sh-1);
+    transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease),
+                box-shadow var(--fast) var(--ease), transform var(--fast) var(--ease),
+                color var(--fast) var(--ease), opacity var(--fast) var(--ease);
   }
-  button:hover:not(:disabled) { background: #2b303a; border-color: #3d434f; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
-  button.primary:hover:not(:disabled) { background: #74adff; }
+  button:hover:not(:disabled) {
+    background: linear-gradient(180deg, #2d3441 0%, #242a35 100%);
+    border-color: #3f4858; transform: translateY(-1px); box-shadow: var(--sh-2);
+  }
+  /* The press has to go DOWN, or the hover lift reads as the button
+     being broken rather than as it being under the pointer. */
+  button:active:not(:disabled) { transform: translateY(0); box-shadow: var(--sh-1); }
+  button:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  button:disabled { opacity: .4; cursor: default; box-shadow: none; }
+  button.primary {
+    background: linear-gradient(135deg, var(--accent) 0%, #6f8dff 100%);
+    border-color: transparent; color: var(--accent-ink); font-weight: 650;
+    box-shadow: 0 2px 10px -2px rgba(91, 157, 255, .5);
+  }
+  button.primary:hover:not(:disabled) {
+    background: linear-gradient(135deg, #74adff 0%, #8597ff 100%);
+    box-shadow: 0 8px 22px -6px rgba(91, 157, 255, .62);
+  }
   button.danger { border-color: var(--err); color: var(--err); }
 
-  main { flex: 1; display: flex; min-height: 0; }
+  /* `overflow: hidden` because the two side panels slide in from the
+     right, and a transform that moves a 378px panel 14px further right
+     makes the DOCUMENT 14px wider for as long as it lasts -- which
+     summons a horizontal scrollbar across the whole window, and in a
+     background tab (where animations sit pending at frame zero) never
+     goes away. Clipping here costs nothing: each of the three children
+     already scrolls itself, and the modals are position:fixed with no
+     transformed ancestor, so they are not clipped by it. */
+  main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
   /* --- Slide strip (virtualized, VV-REQ-10) ------------------------------ */
   #strip {
-    width: 172px; flex: none; overflow-y: auto; padding: 0;
-    background: var(--panel); border-right: 1px solid var(--line);
+    width: 178px; flex: none; overflow-y: auto; padding: 0;
+    /* Paging with the arrow keys scrolls the strip to keep the current
+       thumbnail in view. `showSlide` sets `scrollTop` and repaints
+       immediately, which with a smooth scroll paints the window the
+       strip is leaving -- harmless, because the scroll events fired
+       during the animation repaint it again all the way across. The
+       reduced-motion block above turns this back to `auto`. */
+    scroll-behavior: smooth;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
+    border-right: 1px solid var(--line);
     position: relative;
   }
   #stripSpacer { position: relative; }
   #stripWin { position: absolute; top: 0; left: 0; right: 0; }
   .thumb {
     width: calc(100% - 20px); margin: 0 10px 10px; cursor: pointer;
-    border: 2px solid transparent; border-radius: 5px;
+    border: 2px solid transparent; border-radius: var(--r);
     background: var(--panel-2); padding: 0; display: block; overflow: hidden;
+    box-shadow: var(--sh-1);
+    transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease),
+                box-shadow var(--fast) var(--ease);
   }
-  .thumb[aria-current="true"] { border-color: var(--accent); }
+  .thumb:hover { transform: translateY(-2px); box-shadow: var(--sh-2); border-color: var(--line-2); }
+  .thumb:active { transform: translateY(0); }
+  .thumb:focus-visible { outline: none; box-shadow: var(--ring); }
+  .thumb[aria-current="true"] {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(91, 157, 255, .25), 0 8px 20px -8px rgba(91, 157, 255, .45);
+  }
   .thumb .box { display: flex; align-items: center; justify-content: center; overflow: hidden; }
-  .thumb img { width: 100%; display: block; border-radius: 3px; }
+  /* Thumbnails arrive one render at a time, out of order, into a strip
+     the user is already looking at. Fading each in as it lands reads as
+     the strip filling; popping in reads as flicker. */
+  .thumb img { width: 100%; display: block; border-radius: 4px; animation: fadeIn .22s var(--ease) both; }
   .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center; }
   .thumb .failed { font-size: 11px; color: var(--err); text-align: center; padding: 0 6px; }
   .thumb .pending { font-size: 11px; color: var(--ink-dim); }
@@ -104,7 +232,16 @@
     flex: 1; min-width: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; padding: 18px; overflow: auto;
   }
-  #slide { max-width: 100%; max-height: 100%; box-shadow: 0 6px 28px rgba(0,0,0,.55); border-radius: 3px; }
+  #slide {
+    max-width: 100%; max-height: 100%; border-radius: 4px;
+    box-shadow: var(--sh-3), 0 0 0 1px rgba(255, 255, 255, .05);
+  }
+  /* Each slide fades up as it lands, so paging reads as movement
+     instead of as the picture being swapped out from under you. On the
+     CLASS, not on #slide itself: the element is reused across slides,
+     and showSlide retriggers this by removing and re-adding it. */
+  #slide.in { animation: slideIn .2s var(--ease) both; }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(4px) scale(.995); } to { opacity: 1; transform: none; } }
   /* --- Start screen -------------------------------------------------- */
   /* Covers the whole window, not just the stage: with no deck open there
      is no slide to frame, and a welcome panel floating inside an empty
@@ -112,9 +249,12 @@
   #start {
     position: fixed; inset: 0; z-index: 30; overflow-y: auto;
     background:
-      radial-gradient(900px 500px at 50% -10%, #1d2740 0%, rgba(29,39,64,0) 70%),
+      radial-gradient(760px 420px at 18% 4%, rgba(91, 157, 255, .13) 0%, rgba(91, 157, 255, 0) 64%),
+      radial-gradient(680px 420px at 86% 10%, rgba(139, 125, 255, .11) 0%, rgba(139, 125, 255, 0) 60%),
+      radial-gradient(900px 520px at 50% -12%, #1a2338 0%, rgba(26, 35, 56, 0) 72%),
       var(--bg);
-    display: flex; justify-content: center; padding: 40px 24px;
+    display: flex; justify-content: center; padding: 44px 26px;
+    animation: fadeIn .26s var(--ease) both;
   }
   #start[hidden] { display: none; }
   /* Centred by an AUTO MARGIN, not by `align-items: center` on the
@@ -128,9 +268,13 @@
   .startInner { width: min(760px, 100%); margin: auto 0; }
   .brand { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
   .brand h1 {
-    margin: 0; font-size: 42px; font-weight: 300; letter-spacing: -0.5px; line-height: 1;
+    margin: 0; font-size: 46px; font-weight: 250; letter-spacing: -1.2px; line-height: 1;
   }
-  .brand h1 b { font-weight: 650; color: var(--accent); }
+  .brand h1 b {
+    font-weight: 650; color: var(--accent);
+    background: linear-gradient(135deg, var(--accent) 10%, var(--accent-2) 90%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
   .brand .ver {
     font: 11.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
     border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px;
@@ -139,15 +283,34 @@
   .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   @media (max-width: 620px) { .choices { grid-template-columns: 1fr; } }
   .choice {
-    display: block; width: 100%; text-align: left; cursor: pointer;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
-    padding: 22px 20px; color: var(--ink); font: inherit;
-    transition: border-color .12s ease, background .12s ease, transform .12s ease;
+    display: block; width: 100%; text-align: left; cursor: pointer; position: relative;
+    background: linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+    border: 1px solid var(--line); border-radius: var(--r-lg);
+    padding: 23px 21px; color: var(--ink); font: inherit; overflow: hidden;
+    box-shadow: var(--sh-1);
+    transition: border-color var(--med) var(--ease), background var(--med) var(--ease),
+                transform var(--med) var(--ease), box-shadow var(--med) var(--ease);
   }
-  .choice:hover { background: var(--panel-2); border-color: var(--accent); transform: translateY(-1px); }
-  .choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .choice .ic { font-size: 26px; line-height: 1; display: block; margin-bottom: 12px; }
-  .choice .ttl { font-size: 17px; font-weight: 620; display: block; margin-bottom: 5px; }
+  /* A light that sweeps in from the top-left corner on hover. Purely a
+     gradient's opacity, so there is nothing to lay out and nothing to
+     repaint but the one card. */
+  .choice::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0;
+    background: radial-gradient(420px 220px at 12% 0%, rgba(91, 157, 255, .16), transparent 70%);
+    transition: opacity var(--med) var(--ease);
+  }
+  .choice:hover {
+    border-color: var(--line-2); transform: translateY(-3px); box-shadow: var(--sh-2);
+  }
+  .choice:hover::before { opacity: 1; }
+  .choice:active { transform: translateY(-1px); }
+  .choice:focus-visible { outline: none; box-shadow: var(--ring); }
+  .choice .ic {
+    font-size: 26px; line-height: 1; display: block; margin-bottom: 13px;
+    transition: transform var(--med) var(--ease);
+  }
+  .choice:hover .ic { transform: scale(1.08) translateY(-1px); }
+  .choice .ttl { font-size: 17px; font-weight: 620; display: block; margin-bottom: 5px; position: relative; }
   .choice .sub { font-size: 13px; color: var(--ink-dim); line-height: 1.5; }
   /* `lead`, not `primary`: the stylesheet already has a `button.primary`
      rule that paints dark text (#0b1220) on the bright accent background,
@@ -155,16 +318,26 @@
      DARK background -- dark-on-dark, invisible. Renaming sidesteps the
      collision instead of out-specifying a rule written for a different
      kind of button. */
-  .choice.lead { border-color: var(--accent); background: #16233a; }
-  .choice.lead:hover { background: #1b2b47; }
+  .choice.lead {
+    border-color: rgba(91, 157, 255, .45);
+    background: linear-gradient(160deg, #1b2a45 0%, #16203a 100%);
+    box-shadow: 0 6px 24px -10px rgba(91, 157, 255, .4);
+  }
+  .choice.lead:hover {
+    background: linear-gradient(160deg, #203253 0%, #1a2742 100%);
+    border-color: var(--accent);
+    box-shadow: 0 14px 34px -12px rgba(91, 157, 255, .55);
+  }
 
   #startPathRow { display: flex; gap: 8px; margin-top: 14px; }
   #startPath {
-    flex: 1; min-width: 0; padding: 9px 11px; background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 8px;
+    flex: 1; min-width: 0; padding: 10px 12px; background: rgba(0, 0, 0, .32); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r);
     font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
   }
-  #startPath:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #startPath:hover { border-color: var(--line-2); }
+  #startPath:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
   #startErr { color: var(--err); font-size: 12.5px; margin-top: 10px; word-break: break-word; }
   #startErr[hidden] { display: none; }
 
@@ -175,9 +348,12 @@
   .caps { display: flex; flex-wrap: wrap; gap: 6px; }
   .caps span {
     font-size: 12px; color: var(--ink-dim);
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 999px; padding: 3px 10px;
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 999px; padding: 4px 11px;
+    transition: border-color var(--fast) var(--ease), color var(--fast) var(--ease);
   }
+  .caps span:hover { border-color: var(--line-2); color: var(--ink); }
   .startFoot {
     margin-top: 26px; padding-top: 16px; border-top: 1px solid var(--line);
     color: var(--ink-dim); font-size: 12px; line-height: 1.6;
@@ -197,8 +373,9 @@
   }
   #nav { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex: none; }
   #nav[hidden] { display: none; }
+  #nav { gap: 10px; }
   #nav button {
-    width: 44px; height: 36px; font-size: 15px; line-height: 1;
+    width: 46px; height: 38px; font-size: 15px; line-height: 1; border-radius: var(--r);
     display: flex; align-items: center; justify-content: center;
   }
   #counter {
@@ -214,8 +391,10 @@
 
   /* --- Report panel ------------------------------------------------------ */
   #report {
-    width: 400px; flex: none; display: flex; flex-direction: column; min-height: 0;
-    background: var(--panel); border-left: 1px solid var(--line);
+    width: 404px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
+    border-left: 1px solid var(--line);
+    animation: slideInRight var(--med) var(--ease) both;
   }
   /* `display:flex` above outranks the `hidden` attribute's own UA rule, so
      the panel would show (empty) before Verify was ever pressed. Restore
@@ -243,20 +422,30 @@
   #verifyNote { font-size: 11.5px; color: var(--ink-dim); margin-top: 5px; }
   #cancelBtn { margin-top: 9px; padding: 4px 10px; font-size: 12px; }
 
-  #filters { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-  #filters button { padding: 4px 9px; font-size: 12px; }
-  #filters button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0b1220; }
+  #filters { display: flex; gap: 6px; padding: 9px 13px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #filters button { padding: 4px 11px; font-size: 12px; border-radius: 99px; }
+  #filters button[aria-pressed="true"] {
+    background: linear-gradient(135deg, var(--accent), #6f8dff);
+    border-color: transparent; color: var(--accent-ink); font-weight: 620;
+    box-shadow: 0 2px 10px -2px rgba(91, 157, 255, .45);
+  }
 
   #diagsView { flex: 1; overflow-y: auto; min-height: 0; position: relative; }
   #diagsSpacer { position: relative; }
   #diags { position: absolute; top: 0; left: 0; right: 0; margin: 0; padding: 0 8px; list-style: none; }
   .diag, .grp {
-    height: var(--row-box); margin: 0 0 7px; padding: 8px 10px;
-    border-radius: 6px; cursor: pointer; overflow: hidden;
+    height: var(--row-box); margin: 0 0 7px; padding: 8px 11px;
+    border-radius: var(--r-sm); cursor: pointer; overflow: hidden;
     background: var(--panel-2); border-left: 3px solid var(--ink-dim);
+    box-shadow: var(--sh-1);
+    transition: background var(--fast) var(--ease), transform var(--fast) var(--ease),
+                box-shadow var(--fast) var(--ease);
   }
-  .diag:hover, .grp:hover { background: #2b303a; }
-  .diag:focus-visible, .grp:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* Sideways, not up: these are rows in a virtualized list whose
+     arithmetic depends on each one occupying exactly var(--row). A
+     vertical nudge would read as the list mis-measuring itself. */
+  .diag:hover, .grp:hover { background: var(--panel-3); transform: translateX(2px); box-shadow: var(--sh-2); }
+  .diag:focus-visible, .grp:focus-visible { outline: none; box-shadow: var(--ring); }
   .diag.error { border-left-color: var(--err); }
   .diag.warning { border-left-color: var(--warn); }
   .diag.info { border-left-color: var(--info); }
@@ -281,14 +470,17 @@
   }
 
   footer {
-    flex: none; padding: 7px 14px; font-size: 11.5px; color: var(--ink-dim);
-    background: var(--panel); border-top: 1px solid var(--line);
+    flex: none; padding: 8px 16px; font-size: 11.5px; color: var(--ink-dim-2);
+    background: linear-gradient(0deg, #1b202a 0%, var(--panel) 100%);
+    border-top: 1px solid var(--line);
     display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
   }
   footer .sp { flex: 1; }
   kbd {
-    background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px;
-    border-radius: 4px; padding: 0 5px; font: 11px ui-monospace, Consolas, monospace;
+    background: linear-gradient(180deg, var(--panel-3), var(--panel-2));
+    border: 1px solid var(--line-2); border-bottom-width: 2px;
+    border-radius: 5px; padding: 1px 6px; color: var(--ink-dim);
+    font: 11px ui-monospace, Consolas, monospace;
   }
 
   /* --- Slide canvas + selection overlay ---------------------------------- */
@@ -318,17 +510,26 @@
 
   /* --- Edit panel -------------------------------------------------------- */
   #edit {
-    width: 372px; flex: none; display: flex; flex-direction: column; min-height: 0;
-    background: var(--panel); border-left: 1px solid var(--line);
+    width: 378px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
+    border-left: 1px solid var(--line);
+    animation: slideInRight var(--med) var(--ease) both;
   }
   #edit[hidden] { display: none; }
   #edit header { background: none; border: none; border-bottom: 1px solid var(--line); }
   #editBody { flex: 1; overflow-y: auto; min-height: 0; padding: 10px 12px 16px; }
+  /* Section headings read as rules with a word on them, which is what
+     separates the groups now that most of the 1px dividers are gone. */
   #edit h2 {
-    font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
-    color: var(--ink-dim); margin: 16px 0 7px; font-weight: 650;
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px;
+    color: var(--ink-dim-2); margin: 22px 0 9px; font-weight: 700;
+    display: flex; align-items: center; gap: 10px;
   }
-  #edit h2:first-child { margin-top: 0; }
+  #edit h2::after {
+    content: ""; flex: 1; height: 1px;
+    background: linear-gradient(90deg, var(--line), transparent);
+  }
+  #edit h2:first-child { margin-top: 2px; }
 
   /* --- Panel organisation ---------------------------------------------
      The panel reached forty operations in seventeen flat sections, with a
@@ -338,25 +539,31 @@
      EDITED, which is the question a user actually has: the slide, the
      selected shape, or its text. */
   .tabs {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
-    margin: 12px 0 14px; padding: 3px;
-    background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;
+    margin: 14px 0 16px; padding: 3px;
+    background: rgba(0, 0, 0, .28); border: 1px solid var(--line);
+    border-radius: var(--r-lg);
   }
   .tab {
-    padding: 7px 4px; border: 0; border-radius: 6px; cursor: pointer;
-    background: none; color: var(--ink-dim);
-    font: inherit; font-size: 12.5px; font-weight: 600;
+    padding: 8px 4px; border: 0; border-radius: 11px; cursor: pointer;
+    background: none; color: var(--ink-dim); box-shadow: none;
+    font: inherit; font-size: 12.5px; font-weight: 620;
+    transition: background var(--med) var(--ease), color var(--med) var(--ease),
+                box-shadow var(--med) var(--ease);
   }
-  .tab:hover { color: var(--ink); }
-  .tab[aria-selected="true"] { background: var(--panel-2); color: var(--ink); }
-  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tab:hover { color: var(--ink); background: rgba(255, 255, 255, .035); transform: none; }
+  .tab[aria-selected="true"] {
+    background: linear-gradient(180deg, var(--panel-3) 0%, var(--panel-2) 100%);
+    color: var(--ink); box-shadow: var(--sh-1), inset 0 1px 0 rgba(255, 255, 255, .05);
+  }
+  .tab:focus-visible { outline: none; box-shadow: var(--ring); }
 
   /* Which panel shows is a class on the body, so the tab state survives
      the selection changing underneath it. */
   .tabPanel { display: none; }
   #editBody.on-slide [data-panel="slide"],
   #editBody.on-shape [data-panel="shape"],
-  #editBody.on-text  [data-panel="text"] { display: block; }
+  #editBody.on-text  [data-panel="text"] { display: block; animation: rise .18s var(--ease) both; }
 
   /* The two selection-dependent tabs say so when nothing is selected.
      `#sel` is hidden by exactly the code that always hid it; this rule
@@ -387,9 +594,15 @@
   #logBox > #editLog { margin-top: 6px; }
   .shapeRow {
     display: block; width: 100%; text-align: left; margin-bottom: 5px;
-    padding: 6px 9px; font-size: 12.5px; line-height: 1.35;
+    padding: 7px 10px; font-size: 12.5px; line-height: 1.35;
+    background: var(--panel-2); border-color: var(--line); box-shadow: none;
   }
-  .shapeRow[aria-pressed="true"] { border-color: var(--accent); background: #1f2a3d; }
+  .shapeRow:hover:not(:disabled) { transform: translateX(3px); box-shadow: var(--sh-1); }
+  .shapeRow[aria-pressed="true"] {
+    border-color: rgba(91, 157, 255, .55);
+    background: linear-gradient(135deg, #1f2b40 0%, #1a2334 100%);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
   .shapeRow .k {
     font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
     text-transform: uppercase; letter-spacing: .4px;
@@ -397,41 +610,61 @@
   .shapeRow.locked { opacity: .62; }
   .shapeRow.inGroupSet { outline: 2px dashed var(--warn); outline-offset: -2px; }
   .shapeRow.locked .k { color: var(--warn); }
-  .fieldGrid { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 6px 8px; align-items: center; }
+  .fieldGrid {
+    display: grid; grid-template-columns: auto 1fr auto 1fr;
+    gap: 7px 9px; align-items: center; margin-bottom: 2px;
+  }
   .fieldGrid label { font-size: 11.5px; color: var(--ink-dim); }
-  #edit select {
-    width: 100%; min-width: 0; padding: 5px 7px; background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 5px; font: 12px ui-monospace, Consolas, monospace;
-  }
+  #edit select,
   #edit input[type="number"], #edit input[type="text"], #edit textarea {
-    width: 100%; min-width: 0; padding: 5px 7px; background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 5px;
+    width: 100%; min-width: 0; padding: 6px 8px;
+    background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
     font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease),
+                background var(--fast) var(--ease);
   }
-  #edit textarea { resize: vertical; min-height: 46px; line-height: 1.45; }
-  #edit input:focus, #edit textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  #edit select:hover, #edit input:hover, #edit textarea:hover { border-color: var(--line-2); }
+  #edit textarea { resize: vertical; min-height: 48px; line-height: 1.5; }
+  #edit select:focus, #edit input:focus, #edit textarea:focus {
+    outline: none; border-color: var(--accent); box-shadow: var(--ring); background: rgba(0, 0, 0, .44);
+  }
+  /* The placeholder was as bright as a real value, so an empty box read
+     as a filled one at a glance -- which matters here, where blank means
+     "not naming this field" and a number means "write this". */
+  #edit ::placeholder { color: var(--ink-dim-2); opacity: 1; }
   .runBlock { margin-bottom: 9px; }
   .runBlock .rk {
     font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
     margin-bottom: 3px; word-break: break-all;
   }
-  .btnRow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-  .btnRow button { padding: 5px 10px; font-size: 12px; }
-  .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 8px; }
-  .nudge button { padding: 5px 0; font-size: 12px; }
+  .btnRow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+  .btnRow button { padding: 6px 11px; font-size: 12px; }
+  .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 9px; }
+  .nudge button { padding: 6px 0; font-size: 12px; }
   .hint { font-size: 11.5px; color: var(--ink-dim); margin-top: 6px; line-height: 1.45; }
   .hint.warn { color: var(--warn); }
   #editLog {
-    margin-top: 8px; font: 11px ui-monospace, Consolas, monospace;
+    margin-top: 8px; font: 11px/1.6 ui-monospace, Consolas, monospace;
     color: var(--ink-dim); max-height: 168px; overflow-y: auto;
-    background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px;
+    background: rgba(0, 0, 0, .34); border: 1px solid var(--line);
+    border-radius: var(--r-sm); padding: 8px 10px;
     white-space: pre-wrap; word-break: break-word;
   }
   #editLog .bad { color: var(--err); }
   #editLog .good { color: var(--info); }
   #dirtyDot {
     display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-    background: var(--warn); margin-left: 6px; vertical-align: middle;
+    background: var(--warn); margin-left: 7px; vertical-align: middle;
+    box-shadow: 0 0 0 0 rgba(255, 180, 84, .55);
+    animation: dirtyPulse 2.4s var(--ease) infinite;
+  }
+  /* Slow, and it stops expanding well before it would draw the eye away
+     from the slide. It reports one fact -- this session has edits -- and
+     a steady dot was easy to miss in a dark panel. */
+  @keyframes dirtyPulse {
+    0%, 70%, 100% { box-shadow: 0 0 0 0 rgba(255, 180, 84, .5); }
+    35% { box-shadow: 0 0 0 5px rgba(255, 180, 84, 0); }
   }
   /* Same trap the report panel hit: an explicit `display` outranks the
      `hidden` attribute's UA rule, so the dot showed on a document with no
@@ -444,17 +677,21 @@
   .modal {
     position: fixed; inset: 0; z-index: 40; display: flex;
     align-items: center; justify-content: center; padding: 24px;
-    background: rgba(6,8,11,.72);
+    background: rgba(5, 7, 10, .68);
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    animation: fadeIn .16s var(--ease) both;
   }
   .modal[hidden] { display: none; }
   .sheet {
     width: min(760px, 100%); max-height: 100%; display: flex; flex-direction: column;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-    box-shadow: 0 20px 60px rgba(0,0,0,.6); overflow: hidden;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r-lg);
+    box-shadow: var(--sh-3); overflow: hidden;
+    animation: rise .2s var(--ease) both;
   }
   .sheet > header {
-    display: flex; gap: 10px; align-items: center; padding: 11px 14px;
-    border-bottom: 1px solid var(--line); background: var(--panel-2);
+    display: flex; gap: 10px; align-items: center; padding: 12px 15px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--panel-3) 0%, var(--panel-2) 100%);
   }
   .sheet > header h2 { margin: 0; font-size: 13px; font-weight: 650; letter-spacing: .3px; }
   .sheet > header .sp { flex: 1; }
@@ -475,7 +712,14 @@
   .fsList li { margin-bottom: 4px; }
   .fsList button {
     display: flex; gap: 9px; align-items: baseline; width: 100%; text-align: left;
-    padding: 6px 9px; font-size: 13px;
+    padding: 7px 10px; font-size: 13px; box-shadow: none;
+    background: transparent; border-color: transparent;
+  }
+  /* Sideways again: a list of files that lifts row by row under the
+     pointer reads as unstable. */
+  .fsList button:hover:not(:disabled) {
+    transform: translateX(3px); box-shadow: none;
+    background: var(--panel-2); border-color: var(--line);
   }
   .fsList .ic { width: 15px; flex: none; text-align: center; color: var(--ink-dim); }
   .fsList .nm { flex: 1; min-width: 0; word-break: break-all; }
@@ -501,12 +745,18 @@
   #present img { max-width: 100%; max-height: 100%; display: block; }
   #present.showUi { cursor: default; }
   #presentBar {
-    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
-    display: flex; gap: 10px; align-items: center; padding: 8px 12px;
-    background: rgba(27,30,36,.94); border: 1px solid var(--line); border-radius: 999px;
-    opacity: 0; transition: opacity .18s ease; pointer-events: none;
+    position: fixed; left: 50%; bottom: 24px;
+    display: flex; gap: 10px; align-items: center; padding: 9px 13px;
+    background: rgba(23, 27, 34, .9); border: 1px solid var(--line-2); border-radius: 999px;
+    -webkit-backdrop-filter: blur(14px) saturate(140%); backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: var(--sh-3);
+    opacity: 0; transform: translateX(-50%) translateY(10px);
+    transition: opacity var(--med) var(--ease), transform var(--med) var(--ease);
+    pointer-events: none;
   }
-  #present.showUi #presentBar { opacity: 1; pointer-events: auto; }
+  #present.showUi #presentBar {
+    opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto;
+  }
   #presentCount { font: 12px ui-monospace, Consolas, monospace; color: var(--ink-dim); min-width: 72px; text-align: center; }
   #presentMsg {
     position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -1173,13 +1423,16 @@
       <span>Fonts</span>
       <span>Highlight</span>
       <span>Strike &amp; caps</span>
+      <span>Underline styles</span>
       <span>Letter spacing</span>
       <span>Super &amp; subscript</span>
       <span>Outline levels &amp; indents</span>
       <span>Line &amp; paragraph spacing</span>
       <span>Text anchor, wrap &amp; insets</span>
+      <span>Text columns</span>
       <span>Alignment</span>
       <span>Bullets</span>
+      <span>Bullet size, colour &amp; font</span>
       <span>Hyperlinks</span>
       <span>Add &amp; delete paragraphs</span>
       <span>Add &amp; delete runs</span>
@@ -1201,7 +1454,7 @@
     </div>
 
     <div class="startFoot">
-      Forty-five editing operations, all of them the engine&rsquo;s own, including gradient
+      Fifty-one editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1293,12 +1546,6 @@ function textNode(tag, cls, text) {
 // ---------------------------------------------------------------------------
 // Deck open / state
 // ---------------------------------------------------------------------------
-async function refreshDeck() {
-  const res = await fetch("/api/deck");
-  const state = await res.json();
-  applyDeck(state);
-}
-
 function dropThumbs() {
   for (const url of thumbCache.values()) URL.revokeObjectURL(url);
   thumbCache.clear();
@@ -1603,6 +1850,16 @@ async function showSlide(n) {
     img.alt = `Slide ${current + 1}`;
     img.hidden = false;
     $("canvasWrap").hidden = false;
+    // Restart the fade-up. A CSS animation runs once per element, and
+    // this <img> is reused for every slide, so swapping `src` alone
+    // would animate the first slide and nothing after it. Removing the
+    // class, forcing a reflow by reading a layout property, then
+    // re-adding it is the one way to retrigger without recreating the
+    // element -- which would throw away the object-URL bookkeeping
+    // above.
+    img.classList.remove("in");
+    void img.offsetWidth;
+    img.classList.add("in");
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
     // asserting a budget.
@@ -2626,11 +2883,29 @@ async function commitRun(ta) {
   await postEdit({ ops: [{ set_run_text: { target: ta.dataset.key, text: next } }] }, "set_run_text");
 }
 
+/// A number field's value AS TYPED, or `null` when it is blank.
+///
+/// Blank means "not naming this one", which matters for every op that
+/// takes several optional numbers: sending `0` for an untouched box
+/// would write a real zero into the document.
+///
+/// **Deliberately does not round.** Rotation is typed in degrees and
+/// multiplied by 60000 on the way out, so a tenth of a degree is a real
+/// value here; a nudge step likewise. Callers whose op takes a whole
+/// number use [`intOrNull`] instead, or round at the point where they
+/// know what unit they are rounding to.
 function numOrNull(id) {
   const raw = $(id).value.trim();
   if (raw === "") return null;
   const v = Number(raw);
   return Number.isFinite(v) ? v : null;
+}
+
+/// The same, rounded -- for the ops whose field is an integer in the
+/// document (EMU, centipoints, whole points, pct1000, a level, a count).
+function intOrNull(id) {
+  const v = numOrNull(id);
+  return v === null ? null : Math.round(v);
 }
 
 /// Build a set_shape_transform op from whichever fields have a value.
@@ -3057,16 +3332,33 @@ async function moveSlide(to) {
   await refreshDeck(to);
 }
 
-/// Re-read the deck and land on `index`, clamped into range.
+/// Re-read the deck and, when a caller names one, land on `index`,
+/// clamped into range.
 ///
 /// Every lifecycle op changes the slide COUNT or the ORDER, so the strip,
 /// the counter and the cached count all have to come from the engine
 /// again -- a repaint of the current slide alone would leave the page
 /// describing a deck that no longer exists.
+///
+/// **`index` is optional, and that is the fix for the counter reading
+/// "NaN / 4" on every load.** This file used to declare `refreshDeck`
+/// TWICE -- a no-argument one up by `applyDeck` and this one. Two
+/// function declarations of the same name in one classic script are not
+/// an error: the later simply wins. So the page's own boot call,
+/// `refreshDeck()`, reached THIS function with `index === undefined`,
+/// and `Math.min(undefined, n)` is `NaN`, so `current` became `NaN` the
+/// moment the deck finished loading. The counter said so; what it cost
+/// was every feature that indexes by the current slide -- the shape list
+/// came back as a raw `E_QUERY` record, which is to say the whole edit
+/// panel was dead on arrival until the user clicked a thumbnail.
+///
+/// The duplicate is gone and the clamp now runs only for a caller that
+/// actually named a slide. `applyDeck` already lands on slide 0, so the
+/// boot path needs no index and asks for no second render.
 async function refreshDeck(index) {
   const state = await (await fetch("/api/deck")).json();
   applyDeck(state);
-  if (slideCount > 0) {
+  if (slideCount > 0 && Number.isInteger(index)) {
     await showSlide(Math.max(0, Math.min(index, slideCount - 1)));
   }
 }
@@ -3106,18 +3398,6 @@ async function shapeOp(op, target, fields) {
   await postEdit({ ops: [{ [op]: { target, ...fields } }] }, op);
 }
 
-/// A number field's value, or `null` when it is blank.
-///
-/// Blank means "not naming this one", which matters for the two ops that
-/// take several optional numbers: sending `0` for an untouched box would
-/// write a real zero into the document.
-function numOrNull(id) {
-  const raw = $(id).value.trim();
-  if (raw === "") return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.round(n) : null;
-}
-
 async function applyFont() {
   const typeface = $("tFont").value.trim();
   if (!typeface) { logEdit("name a font first", "bad"); return; }
@@ -3131,19 +3411,19 @@ async function applyHl() {
 }
 
 async function applySpc() {
-  const v = numOrNull("tSpc");
+  const v = intOrNull("tSpc");
   if (v === null) { logEdit("type a spacing in centipoints", "bad"); return; }
   await runOp("set_run_spacing", { spacing_centipt: v });
 }
 
 async function applyBase() {
-  const v = numOrNull("tBase");
+  const v = intOrNull("tBase");
   if (v === null) { logEdit("type a baseline shift in pct1000", "bad"); return; }
   await runOp("set_run_baseline", { baseline_pct1000: v });
 }
 
 async function applyBulSz() {
-  const v = numOrNull("pBulSz");
+  const v = intOrNull("pBulSz");
   // Checked here as well as in the engine so the message names the
   // range rather than echoing an E_RANGE record.
   if (v === null || v < 25 || v > 400) {
@@ -3169,12 +3449,12 @@ async function applyBulFont() {
 async function applyCols() {
   if (!selectedId) return;
   const op = { target: selectedId };
-  const count = numOrNull("bCols");
+  const count = intOrNull("bCols");
   if (count !== null) {
     if (count < 1 || count > 16) { logEdit("columns must be 1 to 16", "bad"); return; }
     op.count = count;
   }
-  const gap = numOrNull("bColGap");
+  const gap = intOrNull("bColGap");
   if (gap !== null) op.gap_emu = gap;
   if (Object.keys(op).length === 1) {
     logEdit("set_shape_text_columns: type a count, a gap, or both", "bad");
@@ -3184,14 +3464,14 @@ async function applyCols() {
 }
 
 async function applyLvl() {
-  const v = numOrNull("pLvl");
+  const v = intOrNull("pLvl");
   if (v === null || v < 0 || v > 8) { logEdit("level must be 0 to 8", "bad"); return; }
   await shapeOp("set_paragraph_level", paraTarget(), { level: v });
 }
 
 async function applyIndent() {
-  const margin_l_emu = numOrNull("pMarL");
-  const indent_emu = numOrNull("pInd");
+  const margin_l_emu = intOrNull("pMarL");
+  const indent_emu = intOrNull("pInd");
   if (margin_l_emu === null && indent_emu === null) {
     logEdit("type a left margin, an indent, or both", "bad");
     return;
@@ -3209,7 +3489,7 @@ async function applyInset() {
   const map = { left_emu: "bL", top_emu: "bT", right_emu: "bR", bottom_emu: "bB" };
   const fields = {};
   for (const [field, id] of Object.entries(map)) {
-    const v = numOrNull(id);
+    const v = intOrNull(id);
     if (v !== null) fields[field] = v;
   }
   if (Object.keys(fields).length === 0) { logEdit("type at least one inset", "bad"); return; }
