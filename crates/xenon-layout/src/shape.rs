@@ -503,7 +503,7 @@ pub const MASTER_UNIT_EMU_X2: i128 = 3175;
 /// every character of a Calibri 14 pt paragraph (195 characters) and of an Arial
 /// 20 pt line (157) is that sum to the 0.01 pt it reports, and of a Times New
 /// Roman 24 pt line (157) to within 0.015 pt, where rounding the kerned advance
-/// as a whole puts a glyph up to 0.9 pt off by the end of the line.
+/// as a whole puts a glyph up to 0.44 pt off by the end of the line.
 #[must_use]
 pub fn advance_to_master_units(advance_units: i64, sz_centipt: i64, upem: u16) -> i64 {
     if upem == 0 {
@@ -934,7 +934,7 @@ mod tests {
     /// PowerPoint rounds a glyph's plain advance to a master unit and then adds the pair kern at full precision, in font units:
     /// `tools/ppt-calibration/measure_char_lefts.ps1` reads its pen position of every character of a 195-character Calibri 14 pt
     /// paragraph, and this rule gives each of them to 0.01 pt where rounding the kerned advance (what this engine did) is off by
-    /// up to 0.9 pt along the line. Carlito 'T' is 998 units plain and 838 kerned before 'a': 998 -> 54.58 master units -> 55 =
+    /// up to 0.44 pt along the line. Carlito 'T' is 998 units plain and 838 kerned before 'a': 998 -> 54.58 master units -> 55 =
     /// 87,312.5 EMU, and the kern is -160 x 14 pt / 2048 = -1.09375 pt = -13,890.6 EMU: 5.78125 pt between the two pen positions,
     /// where the kerned advance rounded would be 46 units = 5.75 pt.
     #[test]

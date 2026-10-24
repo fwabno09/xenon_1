@@ -14,14 +14,14 @@
   (`measure_char_lefts.ps1`: `TextRange.Characters(i, 1).BoundLeft` of every
   character of a styled line, 195 characters in a few seconds;
   `char_advances.rs` + `report_char_lefts.py` set rules against it) shows the
-  engine's pen positions part from PowerPoint's by up to 0.9 pt along a 14 pt
+  engine's pen positions part from PowerPoint's by up to 0.4 pt along a 14 pt
   paragraph, and that one rule fits every character: **position = the sum of
   (the plain advance rounded to a master unit, 1/8 pt) and (the pair kern in
   font units, scaled, NOT rounded)**. Calibri 14 pt, 195 of 195 characters
   within the 0.01 pt PowerPoint reports (the pairs holding a hyphen-minus,
   which Calibri does not kern, are the existing exemption); Arial 20 pt, 157
   of 157 (max 0.0065); Times New Roman 24 pt, 144 of 157 and the rest within
-  0.015 pt. The old rule (round the kerned advance) is off by up to 0.9, 0.44
+  0.015 pt. The old rule (round the kerned advance) is off by up to 0.40, 0.44
   and 0.31 pt on the same three lines; rounding the kern to 1/64 or 1/100 pt
   is worse than not rounding it.
 

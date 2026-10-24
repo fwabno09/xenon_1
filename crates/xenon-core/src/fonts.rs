@@ -5575,7 +5575,7 @@ mod tests {
 
     /// PowerPoint rounds a glyph's PLAIN advance to a master unit and adds the pair kern at full precision (font units, scaled, not rounded):
     /// its pen position of every character of a 195-character Calibri 14 pt paragraph (`measure_char_lefts.ps1`) is that sum to 0.01 pt
-    /// everywhere, where rounding the kerned advance as a whole is off by up to 0.9 pt along the line. Carlito `T` before `a` is 998 units
+    /// everywhere, where rounding the kerned advance as a whole is off by up to 0.44 pt along the line. Carlito `T` before `a` is 998 units
     /// plain and kerns -160: 55 master units and -1.09375 pt, a pen step of 5.78125 pt (PowerPoint: 25.78 - 20 = 5.78), not the 5.75 of the
     /// kerned 838 units taken to the nearest unit.
     #[test]

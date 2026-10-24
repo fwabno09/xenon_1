@@ -210,7 +210,7 @@ Character positions (`measure_char_lefts.ps1`, `char_advances.rs`, `report_char_
 `xenon-layout`) prints each glyph's plain and kerned advance in font units, and `report_char_lefts.py` sets four advance rules against PowerPoint's
 positions. What it found: PowerPoint's pen position is the sum of the plain advance rounded to a master unit (1/8 pt) and the pair kern in font units,
 scaled and NOT rounded (Calibri 14 pt: all 195 characters within the 0.01 pt PowerPoint reports; Arial 20 pt: 157 of 157; Times New Roman 24 pt: 144 of
-157 and the rest within 0.015 pt). The engine used to round the kerned advance as a whole, 0.9 / 0.44 / 0.31 pt off by the end of those lines.
+157 and the rest within 0.015 pt). The engine used to round the kerned advance as a whole, 0.40 / 0.44 / 0.31 pt off by the end of those lines (Calibri with the hyphen exemption).
 
 Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
 corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the
