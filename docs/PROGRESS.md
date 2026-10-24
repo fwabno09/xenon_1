@@ -4,6 +4,48 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint adds a pair's kern to the ROUNDED plain advance; the engine
+  rounded the two together** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). Found by following the wrap-threshold lines of
+  the line audit: on `poi_60810` slide 5 a bullet's first line keeps
+  "assessment" in ours and breaks before it in the export, and the engine's
+  line is 0.16 pt UNDER the box limit while PowerPoint's own width for the
+  shared prefix is 0.163 pt more than ours. The new instrument
+  (`measure_char_lefts.ps1`: `TextRange.Characters(i, 1).BoundLeft` of every
+  character of a styled line, 195 characters in a few seconds;
+  `char_advances.rs` + `report_char_lefts.py` set rules against it) shows the
+  engine's pen positions part from PowerPoint's by up to 0.9 pt along a 14 pt
+  paragraph, and that one rule fits every character: **position = the sum of
+  (the plain advance rounded to a master unit, 1/8 pt) and (the pair kern in
+  font units, scaled, NOT rounded)**. Calibri 14 pt, 195 of 195 characters
+  within the 0.01 pt PowerPoint reports (the pairs holding a hyphen-minus,
+  which Calibri does not kern, are the existing exemption); Arial 20 pt, 157
+  of 157 (max 0.0065); Times New Roman 24 pt, 144 of 157 and the rest within
+  0.015 pt. The old rule (round the kerned advance) is off by up to 0.9, 0.44
+  and 0.31 pt on the same three lines; rounding the kern to 1/64 or 1/100 pt
+  is worse than not rounding it.
+
+  LANDED in three places: `ShapedGlyph::x_kern` (the shaper splits each
+  glyph's pair kern out of its advance with a second, kern-off pass; an exempt
+  pair and any run whose two passes disagree keep today's whole advance and no
+  kern), `ShapedGlyph::to_emu` (rounds `x_advance - x_kern` to a master unit
+  and adds `x_kern` through `advance_to_emu`), and the painter's whole-pixel
+  glyph walk (`glyph_offset_px_fine`: the cumulative position is kept in
+  sixteenths of a master unit, so the kern's fraction still decides which side
+  of a pixel a glyph lands on; the old integer master-unit walk rounded each
+  advance back to a whole unit and would have thrown the kern away again).
+
+  **Measured over all 3,383 points: 919 slides change, 608 better (-19.95), 54
+  worse (+1.22, none by more than 0.18), 257 within 0.005; net -19.31 (corpus
+  936.62 -> 917.31).** Poi decks -11.19 over 253 slides, gslides -7.90 over
+  622; `poi_60810` slide 5 2.649 -> 1.941 (the "assessment" break now falls
+  where PowerPoint's does), `5864` s17 -0.29, `customGeo` s22 -0.27,
+  `elektronik` s29 -0.26. The worst slides are Lucida (`5864` s6 +0.17, s34
+  +0.10: a face PowerPoint draws from a font this engine does not have). Full
+  workspace tests: 3,440 pass, 0 fail; no existing test pinned the old
+  rounding. Does not touch `to_emu_exact` (chart text) or an unkerned run
+  (`kern` below its size: kern 0, so the rule reduces to the rounded advance).
+
 - **Cambria text is placed from Cambria's own line metrics, not from
   Caladea's** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). Found by looking at the worst non-Lucida slides: on
