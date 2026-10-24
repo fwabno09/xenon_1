@@ -4,6 +4,42 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Times New Roman and Courier New get the per-glyph outline fit; Arial and
+  Cambria do not** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). The generator of the Calibri fit (`gen_outline_fit.py`)
+  already produced tables for four more faces. All ten wired at once, scored
+  against the Calibri-only tip: 179 slides change, net -1.90, and by dominant
+  face of the slide: Times New Roman -2.40 over 54 slides, Courier New -0.31
+  over 3, but **Arial +0.42 over 92** (51 slides better by -0.52, 41 worse by
+  +0.95) and **Cambria +0.45 over 9** (`tdf114848` slide 2 +0.60). Liberation
+  Sans is the substitute closest to its original in outline: the Arial table's
+  moves are small (mean 15 font units against Calibri's 26), and for `1 ) % '
+  1/4` the fit sits on its clamp (a = 0.9 or 1.1), which says the model does not
+  describe the difference there. A fit below what the measurement can resolve
+  is noise, and the corpus said so.
+
+  LANDED for the faces that pay: `glyph_zones::outline_fit_for_zones` now
+  holds six rows (Calibri, Times New Roman, Courier New, regular and bold, on
+  Carlito, Tinos, Cousine); the generator's default is that set and Arial /
+  Cambria sit in its `UNWIRED` table, produced only by name. Italics have no
+  table (an italic run draws from the italic file, whose glyph ids are not the
+  regular's). **Measured over all 3,383 points, as wired: 57 slides change, 45
+  better (-2.88), 5 worse (+0.080, none by more than 0.018); net -2.80 (corpus
+  848.27 -> 845.47).** `aascu` 5864 slide 20 -0.31, `45541` / `45545` slide 9
+  -0.20 each, `2411` slides 40 and 42 -0.12 each. Full workspace: 3,448 tests
+  pass, 0 fail.
+
+  **What the fits leave** (proxy, `proxy_fit.py` / `proxy_pw.py` in the
+  session scratchpad: the L1 distance between Gaussian-blurred renders of the
+  real face and of the substitute, at 18, 28 and 44 ppem, over the corpus's
+  most frequent characters of Calibri): the quantile table removes 25% of that
+  distance, the best affine fit found by direct search 29%, with a shear 31%,
+  and a 5-node piecewise-linear x-warp 38%. So position is a minority of what
+  is left and the SHAPE of a glyph along x is not: the stems of an `n`, the
+  bowls of an `e` and `a` move against each other. A per-glyph warp with
+  several nodes is the next lever on this line (and a cheap A/B, since the
+  render of the corpus takes two minutes).
+
 - **Calibri's glyphs are drawn from Carlito's outlines moved onto Calibri's,
   one glyph at a time** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). Carlito is metric-compatible with Calibri -- every glyph
