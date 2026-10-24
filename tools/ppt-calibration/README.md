@@ -212,6 +212,15 @@ positions. What it found: PowerPoint's pen position is the sum of the plain adva
 scaled and NOT rounded (Calibri 14 pt: all 195 characters within the 0.01 pt PowerPoint reports; Arial 20 pt: 157 of 157; Times New Roman 24 pt: 144 of
 157 and the rest within 0.015 pt). The engine used to round the kerned advance as a whole, 0.40 / 0.44 / 0.31 pt off by the end of those lines (Calibri with the hyphen exemption).
 
+SmartArt text (`pp_smartart_lines.ps1`, `report_smartart_lines.py`): the line audit's counterpart for diagram labels, which the engine lays out in a path of its
+own (`xenon_core::render::diagram_shape_glyph_runs`). `SmartArt.AllNodes(i).Shapes(j).TextFrame2.TextRange.Lines(k, 1).BoundLeft/Top/Width/Height` gives every
+line of every node in the diagram's own frame (points); a SmartArt inside a group is reached through `GroupItems`, and `TextFrame` (not `TextFrame2`) comes
+back null. 25 slides take 40 s. The engine's side is a measuring `eprintln!` kept out of the tree, at the end of `diagram_shape_glyph_runs`:
+`DSP|off_x|off_y|ext_x|ext_y|line_index|sz_centipt|left_emu|baseline_emu|advance_emu|glyphs` (frame-relative EMU; left = the shape's `off_x` + the run's
+`line_start_offset_emu`, baseline = `off_y` + `line_top_offset_emu` + `(line_index + 1) * sz_centipt * 127`). `report_smartart_lines.py` matches nodes by extent,
+then compares line counts, left edges, the step between consecutive same-size lines and the baseline against the line's centre, by size. It found: lines
+centred by their trailing spaces too, a mixed-size paragraph left unwrapped, `a:lnSpc/a:spcPts` read as 100%, a trailing space counted against the fit.
+
 Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
 corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the
 copies read-only in a hidden window (batches, with a watchdog that kills a hung PowerPoint), one CSV per deck: every text line of every shape (groups

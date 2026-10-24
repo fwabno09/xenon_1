@@ -4,6 +4,63 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **SmartArt text has a layout path of its own, and it had fallen behind the
+  ordinary one: five rules brought across** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  `xenon_core::render::diagram_shape_glyph_runs` lays out a SmartArt label
+  (`dsp:txBody`) separately from `build_glyph_runs`, and every rule the
+  ordinary path gained since the first diagram fixtures (hinting zones, the
+  rounded baseline, exact line heights, how a wrapped line is aligned) had to
+  be found for it again. Found on the worst non-Lucida slides: `poi_customGeo`
+  slide 14's `Writing Strand` box set a paragraph of a 19 pt space and `10
+  Standard Statements` in 16 pt on one line where PowerPoint breaks it in two
+  (the block one line short, centred 12 px too low), and its `Reading Strand`
+  line stood 4.3 pt left of PowerPoint's. The new oracle is the line audit's
+  counterpart for diagrams:
+  `SmartArt.AllNodes(i).Shapes(j).TextFrame2.TextRange.Lines(k, 1).Bound*`
+  (`pp_smartart_lines.ps1`; a SmartArt inside a group is reached through
+  `GroupItems`, and `TextFrame` comes back null) against a `DSP|` line the
+  engine prints per run (`report_smartart_lines.py`): 203 horizontal and
+  turned nodes on the 25 SmartArt slides, 103 of them with unturned text, 234
+  lines.
+
+  LANDED, each a measured disagreement of those lines: (1) **a line is centred
+  or right-aligned by what is visible on it**: trailing spaces hang (`Reading
+  Strand` + two spaces: 4.3 pt; left edges within 0.3 pt of PowerPoint's 84%
+  -> 90%); (2) **the fit test ignores trailing spaces** (`Update Workday ` in
+  `poi_60810` slide 8 is one line); (3) **runs that differ in size wrap, each
+  word at its own size**, and the line box is the tallest piece on it
+  (`wrap_diagram_mixed_runs`); (4) **`a:lnSpc/a:spcPts` is an exact line
+  height** (`DiagramParagraph::line_spacing_exact_pts100`: customGeo slide
+  10's 18 pt labels author `spcPts val="2100"` and PowerPoint's lines are 21.0
+  pt apart where 100% of the natural line is 21.97; consecutive same-size
+  lines now step as PowerPoint's tops do on 126 of 126 pairs, 115 before); (5)
+  **hinting zones by the deck's theme typeface and the block-top baseline
+  rounding**: `dsp:style/a:fontRef@idx` looked up in the font scheme
+  (`ResolvedDiagramShape::text_typeface`) gives `typeface_glyph_zones` and the
+  same `round(block top) + round(offset)` rule an ordinary line gets (the
+  `Reading Strand` ink is rows 60-80 in the export and in ours; a row taller
+  before).
+
+  **Measured over all 3,383 points: 19 slides change, all SmartArt, net -4.71
+  (corpus 917.31 -> 912.59), worst +0.039.** customGeo s13 -0.85, s8 -0.73, s7
+  -0.65, s11 -0.65, s14 -0.59, s10 -0.33, s12 -0.23; `poi_60810` s13 -0.22, s8
+  -0.18; `lo_sd_bnc862510_5` -0.16; customGeo s47 -0.16; the other 3,364
+  renders are byte-identical.
+
+  **Negative, same day:** the ordinary shape's first-baseline rule
+  (`first_baseline_ascent_at_spacing_pct1000`, Calibri's authored 0.936 em)
+  put in SmartArt makes the 25 slides **+1.84 worse**. A SmartArt line keeps
+  `bottom of its line box - unscaled descent`, and its line pitch is the
+  face's NATURAL line times the percentage (19 pt at 90%: 20.875 pt = 0.9 x
+  1.2207 x 19, PowerPoint's own `BoundHeight`), not the 1.2 em an ordinary
+  shape's percentage is taken of. **Left, none done:** a break after an
+  explicit hyphen (`Founda-` / `tional`: the wrapper splits on spaces only),
+  the 100 of 203 nodes with turned text (compared by ink only: columns agree
+  to a pixel on slide 14, a few sit 4 px low), `poi_customGeo` slide 47's
+  header fills (pale, glossy and bevelled in the export), and the
+  layout-fallback path for diagrams with no drawing part.
+
 - **PowerPoint adds a pair's kern to the ROUNDED plain advance; the engine
   rounded the two together** (branch `fidelity/vertical-glyph-fit`, on the
   entries below; not merged). Found by following the wrap-threshold lines of
