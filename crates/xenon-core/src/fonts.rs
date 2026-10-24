@@ -1212,6 +1212,14 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// | `Verdana` | `1.00537`/`0.20996` | `0.99269` | DejaVu Sans `0.95688` | `-0.516` |
 /// | `Arial Black` | `1.10059`/`0.30957` | `0.93657` | DejaVu Sans `0.95688` | `-0.071` |
 /// | `Calibri` | `0.95215`/`0.26855` | `0.93600` | Carlito `0.95215` | `-10.94`, with the exact snap |
+/// | `Cambria` | `0.95020`/`0.22217` | `0.97259` | Caladea `1.05000` | `-3.137`, 5 slides, none worse |
+///
+/// **`Cambria`**: Caladea's own extent is 1.3em, so as the selected face it keeps
+/// its raw `1.05` ascent -- `0.0774em` (5.6 px at 54 pt) below where PowerPoint
+/// puts a Cambria line, whose box in the export is exactly `1.2 x` the size
+/// (`lo_sd_tdf114848` slide 1: 64.8 pt lines at 54 pt). The authored pair is
+/// renormalised onto that box like Calibri's. `lo_sd_tdf114848` slide 1
+/// `8.844 -> 6.369`; the other 3 378 points are byte-identical.
 ///
 /// **The fixture.** `Test_Examples/pptx/poi_aascu.org_workarea_
 /// downloadasset.aspx_id=5864.pptx` slide34 is a `spAutoFit` text box
@@ -1297,6 +1305,12 @@ pub fn typeface_win_ascent_descent_ratios_pct1000(typeface: &str) -> Option<(i64
         // `1950/2048` and `550/2048`, read from `calibri.ttf`, `calibrib.ttf`,
         // `calibril.ttf` and `calibrii.ttf`, which all carry the identical pair.
         Some((95_215, 26_855))
+    } else if t.eq_ignore_ascii_case("Cambria") {
+        // `1946/2048` and `455/2048`, read from `cambria.ttc`'s Cambria face,
+        // `cambriab.ttf`, `cambriai.ttf` and `cambriaz.ttf`, which all carry
+        // the identical pair (`Cambria Math` in the same collection is a
+        // different family and is not matched).
+        Some((95_020, 22_217))
     } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
         // `2246/2048` and `901/2048`, read from `l_10646.ttf`'s `OS/2`.
         Some((109_668, 43_994))
@@ -3316,6 +3330,8 @@ mod tests {
             // All four Calibri files read `1950`/`550` at 2048 upem.
             ("Calibri", (95_215, 26_855)),
             ("Calibri Light", (95_215, 26_855)),
+            // All four Cambria files read `1946`/`455` at 2048 upem.
+            ("Cambria", (95_020, 22_217)),
         ] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(name),
@@ -3345,7 +3361,15 @@ mod tests {
         // `+0.149` blur with a row and the second `-0.009`, which is a
         // gain by arithmetic and not a measurement. Both figures are in
         // the arm's own doc comment so neither is re-opened as untested.
-        for unmapped in ["Arial", "Segoe UI", "Tahoma", "Times New Roman", ""] {
+        for unmapped in [
+            "Arial",
+            "Segoe UI",
+            "Tahoma",
+            "Times New Roman",
+            // A different family from Cambria: its own `winAscent` is 3.1 em.
+            "Cambria Math",
+            "",
+        ] {
             assert_eq!(
                 typeface_win_ascent_descent_ratios_pct1000(unmapped),
                 None,

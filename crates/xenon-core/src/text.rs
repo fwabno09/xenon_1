@@ -1632,7 +1632,9 @@ pub fn line_box_ascent_descent_ratios_pct1000_for(
     // apportion, and renormalising such a face onto 1.2em would SHRINK
     // its ascent. Carlito (1.22070em) and Caladea (1.30000em) take this
     // arm, which is why every Calibri- and Cambria-themed deck in the
-    // corpus renders byte-identically to before this function existed.
+    // corpus rendered byte-identically to before this function existed
+    // (both families have since gained an authored row, which takes the
+    // other arm: see `typeface_win_ascent_descent_ratios_pct1000`).
     //
     // **Removing this arm -- renormalising in BOTH directions, so the
     // rule becomes one uniform "always fit the pair onto 1.2em" -- was
@@ -8428,6 +8430,34 @@ mod tests {
         assert_eq!(
             line_box_ascent_descent_ratios_pct1000_for(None, crate::fonts::CARLITO_REGULAR),
             Some((95_215, 26_855)),
+            "the substitute's own pair, kept raw"
+        );
+    }
+
+    /// **`Cambria` is renormalised though its substitute is not.** Caladea
+    /// reads `1050`/`250` at 1000 upem, a 1.3em extent, so as the selected
+    /// face it keeps `1.05em` of ascent; Cambria's own `1946`/`455` at 2048
+    /// upem is a 1.17236em extent and, as an authored pair on the 1.2em box,
+    /// puts the first baseline at `0.97259em` -- `0.0774em` higher, which is
+    /// 5.6 px at 54 pt, where `lo_sd_tdf114848`'s Cambria title sat below
+    /// PowerPoint's. See
+    /// [`crate::fonts::typeface_win_ascent_descent_ratios_pct1000`].
+    /// REQ: SPEC-16 FONT-REQ-1 (typeface substitution)
+    #[test]
+    fn an_authored_cambria_pair_is_renormalised_where_caladeas_own_is_kept() {
+        let cambria = crate::fonts::typeface_win_ascent_descent_ratios_pct1000("Cambria")
+            .expect("Cambria has a measured row");
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000_for(
+                Some(cambria),
+                crate::fonts::CALADEA_REGULAR
+            ),
+            Some((97_259, 22_741)),
+            "the authored pair, on the 1.2em box"
+        );
+        assert_eq!(
+            line_box_ascent_descent_ratios_pct1000_for(None, crate::fonts::CALADEA_REGULAR),
+            Some((105_000, 25_000)),
             "the substitute's own pair, kept raw"
         );
     }
