@@ -4042,6 +4042,36 @@ fn table_run_typeface<'a>(
     }
 }
 
+/// What PowerPoint's treatment of a table cell's glyphs depends on besides the glyphs themselves: the AUTHORED face's hinting zones, its
+/// own first-baseline ascent, the italic outline correction, and where the cell's text block starts below its top edge (the painter
+/// rounds that and the baseline's offset within it apart). The same four inputs an ordinary shape's run gets in `build_glyph_runs`; a cell
+/// set in a face this engine has measured none of takes `None` for each, and paints as it always did.
+struct TableRunPaintHints {
+    authored_win_pct1000: Option<(i64, i64)>,
+    glyph_zones: Option<&'static xenon_raster::backend::GlyphZones>,
+    italic_correction: Option<xenon_raster::backend::ItalicCorrection>,
+    text_top_emu: i64,
+}
+
+fn table_run_paint_hints(
+    authored: Option<&str>,
+    bold: bool,
+    italic: bool,
+    margin_top_emu: i64,
+    anchor_delta_emu: i64,
+) -> TableRunPaintHints {
+    TableRunPaintHints {
+        authored_win_pct1000: authored
+            .and_then(crate::fonts::typeface_win_ascent_descent_ratios_pct1000),
+        glyph_zones: authored
+            .and_then(|tf| crate::glyph_zones::typeface_glyph_zones(tf, bold, italic)),
+        italic_correction: authored
+            .filter(|_| italic)
+            .and_then(|tf| crate::fonts::typeface_italic_correction(tf, bold)),
+        text_top_emu: margin_top_emu.saturating_add(anchor_delta_emu),
+    }
+}
+
 fn table_run_face(
     run: &crate::table::RawTableRun,
     theme_minor_latin: Option<&str>,
@@ -4768,21 +4798,33 @@ fn table_cell_paint_additions(
                         let glyphs =
                             reshape_glyphs_kerned(text, sz_centipt, face, table_run_kerning(run))
                                 .unwrap_or_default();
-                        let line_top_offset_emu = shape_line_top_offset_emu(
+                        // The AUTHORED face (the run's own `a:latin`, else the theme's minor font): PowerPoint's hinting of the glyphs and its
+                        // first baseline are properties of the face the deck names, not of the substitute drawn in its place.
+                        let authored = table_run_typeface(run, theme_minor_latin);
+                        let hints = table_run_paint_hints(
+                            authored,
+                            appearance.bold,
+                            appearance.italic,
+                            cell.margins.t,
+                            anchor_delta_emu,
+                        );
+                        let line_top_offset_emu = crate::text::shape_line_top_offset_emu_for(
+                            hints.authored_win_pct1000,
                             TextInsets {
                                 t: cell.margins.t,
                                 ..TextInsets::default()
                             },
                             sz_centipt,
                             Some(face),
+                            None,
                         )
                         .saturating_add(line_delta);
                         glyph_runs.push((
                             text_id,
                             GlyphRunPaint {
-                                glyph_zones: None,
-                                italic_correction: None,
-                                text_top_emu: 0,
+                                glyph_zones: hints.glyph_zones,
+                                italic_correction: hints.italic_correction,
+                                text_top_emu: hints.text_top_emu,
                                 // The same correction the measurement
                                 // above applied, so the painted line is
                                 // the width the wrap was decided on
@@ -23017,6 +23059,33 @@ mod build_glyph_runs_wrapping_tests {
     /// the same split [`apply_paragraph_alignment`] documents (and
     /// measures) for shape text -- a cell always wraps, which is the side
     /// of that rule where the space is dropped.
+    /// A table cell's text takes the hinting and the baseline of the AUTHORED face, as an ordinary shape's does: PowerPoint's own export of
+    /// `poi_customGeo` slide 30 (Calibri, 12 and 18 pt) puts the cell text on the rows the Calibri zone tables and the rounded block-top
+    /// rule give, and ours sat a pixel low (the cell paint path passed no zones, no block top and Carlito's own ascent). 111 table slides:
+    /// -6.28; the 36 that are not a synthetic table-heavy deck -4.76.
+    #[test]
+    fn a_table_cells_runs_take_the_authored_faces_zones_ascent_and_block_top() {
+        let calibri = table_run_paint_hints(Some("Calibri"), false, false, 45_720, 12_700);
+        assert!(calibri.glyph_zones.is_some(), "Calibri has zone tables");
+        assert_eq!(calibri.authored_win_pct1000, Some((95_215, 26_855)));
+        assert_eq!(
+            calibri.text_top_emu, 58_420,
+            "the top margin and the anchor shift"
+        );
+        assert!(calibri.italic_correction.is_none(), "upright");
+        // Only an italic run of a face with a measured italic carries the outline correction.
+        assert!(table_run_paint_hints(Some("Arial"), false, true, 0, 0)
+            .italic_correction
+            .is_some());
+        // A face this engine has measured none of keeps today's rendering, but its block still starts where the cell says.
+        let unknown = table_run_paint_hints(Some("Gill Sans MT"), false, false, 45_720, 0);
+        assert!(unknown.glyph_zones.is_none() && unknown.authored_win_pct1000.is_none());
+        assert_eq!(unknown.text_top_emu, 45_720);
+        assert!(table_run_paint_hints(None, false, false, 0, 0)
+            .glyph_zones
+            .is_none());
+    }
+
     #[test]
     fn table_cell_centres_on_a_lines_visible_ink_not_its_trailing_space() {
         const CONTENT_W: i64 = 1_800_000;
