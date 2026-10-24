@@ -4,6 +4,49 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The per-glyph outline fit is a 13-node horizontal WARP, not an affine
+  map** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). The affine fit of the two entries below moves a glyph's ink mass;
+  it cannot move the stems of an `n`, the bowls of an `e` or the foot of a `1`
+  against each other, and a proxy said that is most of what is left. The
+  proxy: the L1 distance between Gaussian-blurred renders of the real face's
+  glyph and the substitute's (sigma = 2 slide px at 18, 28 and 44 ppem, EM
+  100, Calibri's 30 most frequent characters, `proxy_fit.py` / `warp_try.py`
+  in the session scratchpad), as a share of the unmoved glyph's: the quantile
+  table 0.75, the best affine map 0.71, a piecewise-linear x-warp through 5
+  nodes 0.59, 9 nodes 0.54, 13 nodes 0.51, 25 nodes 0.49.
+
+  LANDED: `OutlineFit` holds, per glyph, 13 nodes (the SUBSTITUTE's own
+  ink-mass quantiles, 2% to 98%, in 2048ths of an em) and the shift of each;
+  `GlyphWarp::map` is `x + D(x)`, D linear between the nodes and constant
+  beyond the outer two; `PathPen` applies it to every outline point before the
+  run's width stretch (a curve's control points are mapped like its endpoints:
+  for a warp that is not affine that is an approximation of the warped curve,
+  and a good one while the slope stays near 1). `gen_outline_fit.py` fits the
+  shifts by L-BFGS-B with the analytic gradient of the squared blurred
+  distance (blur radii of 14, 20, 28, 44, 64 and 90 ppem, wide ones worked at
+  lower resolution), the slope of the warp bounded to 0.3..3 and penalised for
+  departing from 1 (RHO 0.5: the median glyph's slopes stay within 0.70..1.32;
+  the proxy ratio rises by 0.02 for it). Tables for Calibri, Times New Roman
+  and Courier New, regular and bold, about 190 glyphs each (ASCII, Latin-1,
+  the punctuation of running text). 16 minutes for the six faces on a loaded
+  machine.
+
+  **Measured over all 3,383 points: 2,544 slides change, 1,962 better by more
+  than 0.005 (-34.37), 8 worse (+0.212 in all, none by more than 0.061); net
+  -35.91 (corpus 845.47 -> 809.56).** By dominant face: Calibri -26.10 over
+  2,442 slides (-7.3% of their blur), Times New Roman -7.66 over 51 (-11%),
+  Courier New -1.58 over 3 (-31%). The first version, 3 blur radii and no
+  penalty, measured -32.02 with 42 slides worse (+1.06): the extra radii and
+  the penalty bought 3.9 points more and 34 fewer regressions. Full workspace:
+  3,449 tests pass, 0 fail.
+
+  **Left:** italics (an italic run draws from the italic file and has only the
+  global shift and shear of `ItalicCorrection`); Arial and Cambria, whose
+  AFFINE fits measured worse, have not been tried as warps; a y-dependent warp
+  (the foot of a `1`, a flag, a terminal are shapes along y that an x-warp
+  cannot touch).
+
 - **Times New Roman and Courier New get the per-glyph outline fit; Arial and
   Cambria do not** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). The generator of the Calibri fit (`gen_outline_fit.py`)
