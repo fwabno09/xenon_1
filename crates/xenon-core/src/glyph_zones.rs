@@ -477,26 +477,36 @@ mod tests {
         assert!(outline_fit_for_zones(None, CARLITO_REGULAR).is_none());
     }
 
-    /// The fit says what it was measured to say: Calibri's `f` stands 24 font units RIGHT of Carlito's, so the Carlito glyph moves right, and
-    /// Carlito's `@` is narrower (its ink is 14% less wide, 4% by ink mass), so it widens.
+    /// The warp says what it was measured to say: Calibri's `f` stands 13 to 35 font units RIGHT of Carlito's, so the Carlito glyph moves right
+    /// across its whole width, and Carlito's `@` is narrower (1429 against 1656 units wide) and reaches Calibri's left edge 204 units further
+    /// out, so its left edge moves left and its right edge right. Also the table is keyed by THIS file's glyph ids: a re-numbered file would
+    /// move the wrong glyphs and fail here first.
     #[test]
-    fn the_calibri_fit_moves_f_right_and_widens_the_at_sign() {
+    fn the_calibri_warp_moves_f_right_and_widens_the_at_sign() {
         use xenon_layout::shape::{RustybuzzShaper, Shaper};
         let gid = |text: &str| {
             u16::try_from(RustybuzzShaper.shape(CARLITO_REGULAR, text).unwrap().glyphs[0].glyph_id)
                 .unwrap()
         };
-        let (a_f, b_f) = crate::outline_fit::CALIBRI
+        let unit = 1.0 / 2048.0;
+        let f = crate::outline_fit::CALIBRI
             .get(gid("f"))
-            .expect("f is fitted");
-        assert!(
-            b_f * 2048.0 > 10.0 && (a_f - 1.0).abs() < 0.1,
-            "f: a {a_f} b {b_f}"
-        );
-        let (a_at, _) = crate::outline_fit::CALIBRI
+            .expect("f is warped");
+        for x in [0.06, 0.15, 0.25] {
+            let moved = f.map(x) - x;
+            assert!(moved > 10.0 * unit, "f at {x} em moves right: {moved}");
+        }
+        let at = crate::outline_fit::CALIBRI
             .get(gid("@"))
-            .expect("@ is fitted");
-        assert!(a_at > 1.02, "@ widens: a {a_at}");
+            .expect("@ is warped");
+        assert!(
+            at.map(0.13) - 0.13 < -20.0 * unit,
+            "@'s left edge moves left"
+        );
+        assert!(
+            at.map(0.77) - 0.77 > 10.0 * unit,
+            "@'s right edge moves right"
+        );
     }
 
     /// Highest and lowest point of an outline made of straight edges (the `H`

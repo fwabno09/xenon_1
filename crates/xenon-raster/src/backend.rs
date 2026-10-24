@@ -296,31 +296,79 @@ impl GlyphZones {
     }
 }
 
-/// A bundled face's per-glyph HORIZONTAL fit onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has
+/// Nodes per glyph in an [`OutlineFit`].
+pub const OUTLINE_FIT_NODES: usize = 13;
+
+/// A bundled face's per-glyph HORIZONTAL warp onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has
 /// the real face's advance, and they are not outline-identical: Calibri's `f` stands 24 font units right of Carlito's (13 at its left edge, 35 at its
-/// right) and Carlito's `@` is 14% narrower (1429 against 1656 font units).
-/// Each glyph's ink mass is fitted by `x_real = a * x_substitute + b` about its own origin (`tools/ppt-calibration/gen_outline_fit.py` has the
-/// method and the data's source; nothing of the real face is shipped but these two numbers per glyph).
+/// right), Carlito's `@` is 14% narrower (1429 against 1656 font units), and inside a glyph a stem or a bowl sits a few hundredths of an em off.
+/// A glyph's ink is moved along x only, by a shift that is linear between [`OUTLINE_FIT_NODES`] nodes placed at the substitute's own ink-mass
+/// quantiles and constant beyond the first and the last (`tools/ppt-calibration/gen_outline_fit.py` has the method and the data's source; nothing
+/// of the real face is shipped but these numbers).
 ///
 /// Parallel arrays keyed by the SUBSTITUTE's glyph id, `gids` ascending; a glyph that is not listed is not moved.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OutlineFit {
     /// The substitute's glyph ids, ascending.
     pub gids: &'static [u16],
-    /// The horizontal scale about the glyph's origin, in thousandths.
-    pub a_milli: &'static [u16],
-    /// The shift after scaling, in 2048ths of an em.
-    pub b_fu: &'static [i16],
+    /// Each glyph's node positions, in 2048ths of an em from its origin, strictly ascending.
+    pub nodes: &'static [[i16; OUTLINE_FIT_NODES]],
+    /// The shift of each node, in 2048ths of an em.
+    pub shifts: &'static [[i16; OUTLINE_FIT_NODES]],
 }
 
 impl OutlineFit {
-    /// `(a, b)` for a glyph: the scale, and the shift in em.
+    /// The warp of a glyph, in em, or `None` for a glyph the table does not move.
     #[must_use]
-    pub fn get(&self, glyph_id: u16) -> Option<(f32, f32)> {
+    pub fn get(&self, glyph_id: u16) -> Option<GlyphWarp> {
         let k = self.gids.binary_search(&glyph_id).ok()?;
-        let a = f32::from(*self.a_milli.get(k)?) / 1000.0;
-        let b = f32::from(*self.b_fu.get(k)?) / 2048.0;
-        Some((a, b))
+        let (nodes, shifts) = (self.nodes.get(k)?, self.shifts.get(k)?);
+        Some(GlyphWarp {
+            nodes: nodes.map(|n| f32::from(n) / 2048.0),
+            shifts: shifts.map(|s| f32::from(s) / 2048.0),
+        })
+    }
+}
+
+/// One glyph's horizontal warp ([`OutlineFit::get`]): positions and shifts in whatever unit `x` is measured in (em from `get`, device pixels after
+/// [`Self::scaled`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphWarp {
+    nodes: [f32; OUTLINE_FIT_NODES],
+    shifts: [f32; OUTLINE_FIT_NODES],
+}
+
+impl GlyphWarp {
+    /// A warp from its nodes (strictly ascending) and their shifts.
+    #[must_use]
+    pub const fn new(nodes: [f32; OUTLINE_FIT_NODES], shifts: [f32; OUTLINE_FIT_NODES]) -> Self {
+        Self { nodes, shifts }
+    }
+
+    /// The same warp for an outline measured in `scale` units to the em (device pixels at `ppem`).
+    #[must_use]
+    pub fn scaled(&self, scale: f32) -> Self {
+        Self {
+            nodes: self.nodes.map(|n| n * scale),
+            shifts: self.shifts.map(|s| s * scale),
+        }
+    }
+
+    /// `x` moved by the warp: `x + D(x)`, with `D` linear between the nodes and constant beyond the first and the last.
+    #[must_use]
+    pub fn map(&self, x: f32) -> f32 {
+        let last = OUTLINE_FIT_NODES - 1;
+        if x <= self.nodes[0] {
+            return x + self.shifts[0];
+        }
+        if x >= self.nodes[last] {
+            return x + self.shifts[last];
+        }
+        // the first node past `x` ends the segment `x` is in; `x` lies strictly between the first and the last node, so the index is 1..=last
+        let hi = self.nodes.partition_point(|&n| n <= x).min(last);
+        let lo = hi - 1;
+        let t = (x - self.nodes[lo]) / (self.nodes[hi] - self.nodes[lo]);
+        x + self.shifts[lo] + (self.shifts[hi] - self.shifts[lo]) * t
     }
 }
 
@@ -5008,6 +5056,60 @@ impl RasterBackend for TinySkiaBackend {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A glyph warp is `x + D(x)`, `D` linear between the nodes and constant beyond the first and the last; a row of an [`OutlineFit`] is in
+    /// 2048ths of an em and a glyph the table does not list is not moved.
+    #[test]
+    fn a_glyph_warp_is_linear_between_its_nodes_and_constant_beyond_them() {
+        static FIT: OutlineFit = OutlineFit {
+            gids: &[7, 9],
+            nodes: &[
+                [
+                    0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200,
+                ],
+                [
+                    0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200,
+                ],
+            ],
+            shifts: &[
+                [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+                [-10; OUTLINE_FIT_NODES],
+            ],
+        };
+        let em = |fu: f32| fu / 2048.0;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        let ramp = FIT.get(7).unwrap();
+        assert!(
+            close(ramp.map(em(-50.0)), em(-50.0)),
+            "before the first node: its shift (0)"
+        );
+        assert!(
+            close(ramp.map(em(300.0)), em(330.0)),
+            "on a node: that node's shift"
+        );
+        assert!(
+            close(ramp.map(em(150.0)), em(165.0)),
+            "midway between two nodes: their mean"
+        );
+        assert!(
+            close(ramp.map(em(1500.0)), em(1620.0)),
+            "past the last node: its shift"
+        );
+        let flat = FIT.get(9).unwrap();
+        assert!(
+            close(flat.map(0.25), 0.25 - em(10.0)),
+            "a flat row moves every x alike"
+        );
+        assert!(
+            FIT.get(8).is_none() && FIT.get(10).is_none(),
+            "a glyph not listed is not moved"
+        );
+        let at_100_ppem = ramp.scaled(100.0);
+        assert!(
+            (at_100_ppem.map(em(150.0) * 100.0) - em(165.0) * 100.0).abs() < 1e-3,
+            "scaled to pixels it is the same warp"
+        );
+    }
 
     /// A shape may author `a:ext cy="0"` (or `cx="0"`) and still hold a
     /// full text body -- PowerPoint lays that text out at its natural

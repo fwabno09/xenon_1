@@ -4574,7 +4574,7 @@ fn paint_glyph_shadow(
     italic: bool,
     fit: Option<&crate::glyph::VerticalFit>,
     italic_correction: Option<&crate::backend::ItalicCorrection>,
-    outline: Option<(f32, f32)>,
+    outline: Option<crate::backend::GlyphWarp>,
     shadow: &ShadowPaint,
     scale_fx: i64,
     warp: Option<(crate::backend::TextWarpBand, f32, f32)>,

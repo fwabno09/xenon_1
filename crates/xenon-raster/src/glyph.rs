@@ -13,7 +13,7 @@
 //! conversion belongs to `backend.rs`'s own `glyph_sk_path` helper,
 //! same layering split `RectPath`/`QuadPath` already use.
 
-use crate::backend::{GlyphPath, GlyphPathCommand, GlyphZones, ItalicCorrection};
+use crate::backend::{GlyphPath, GlyphPathCommand, GlyphWarp, GlyphZones, ItalicCorrection};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -222,15 +222,15 @@ struct PathPen {
     /// italic shear term: the shear is a function of `y` and models a
     /// slant, which a width correction must not also scale.
     x_scale: f32,
-    /// The glyph's own horizontal fit onto the authored face's outline (`x * a + b`, `b` in px), `(1.0, 0.0)` for none: applied to the outline's
-    /// `x` before the run's width stretch and never to the faux-italic shear term, for the same reason `x_scale` is not.
-    outline_a: f32,
-    outline_b: f32,
+    /// The glyph's own horizontal warp onto the authored face's outline, in device pixels, or `None`: applied to the outline's `x` before the
+    /// run's width stretch and never to the faux-italic shear term, for the same reason `x_scale` is not.
+    outline: Option<GlyphWarp>,
 }
 
 impl PathPen {
     fn sheared_x(&self, x: f32, y: f32) -> f32 {
-        self.origin_x + (x * self.outline_a + self.outline_b) * self.x_scale + self.skew_kx * y
+        let x = self.outline.as_ref().map_or(x, |warp| warp.map(x));
+        self.origin_x + x * self.x_scale + self.skew_kx * y
     }
 
     fn fitted_y(&self, y: f32) -> f32 {
@@ -358,8 +358,8 @@ pub fn glyph_path_at_corrected(
     )
 }
 
-/// [`glyph_path_at_corrected`] with the glyph's horizontal outline fit applied: every point's `x` (before the run's width stretch) becomes
-/// `x * a + b * ppem` for `outline = Some((a, b))`, `b` in em. `None` is exactly [`glyph_path_at_corrected`], byte for byte.
+/// [`glyph_path_at_corrected`] with the glyph's horizontal outline warp applied: every point's `x` (before the run's width stretch) moves by the
+/// warp, given in em. `None` is exactly [`glyph_path_at_corrected`], byte for byte.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // `glyph_path_at_corrected`'s nine plus the outline fit
 pub fn glyph_path_at_fitted(
@@ -372,14 +372,13 @@ pub fn glyph_path_at_fitted(
     x_scale: f32,
     fit: Option<&VerticalFit>,
     correction: Option<&ItalicCorrection>,
-    outline: Option<(f32, f32)>,
+    outline: Option<GlyphWarp>,
 ) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
     let Some(glyph_outline) = outlines.get(GlyphId::from(glyph_id)) else {
         return Some(GlyphPath::default());
     };
-    let outline_fit = outline;
     let (shift_px, shear) = correction.map_or((0.0, 0.0), |c| {
         (
             f32::from(c.shift_milli_em) / 1000.0 * ppem,
@@ -393,8 +392,7 @@ pub fn glyph_path_at_fitted(
         skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 } + shear,
         fit: fit.copied(),
         x_scale: if x_scale > 0.0 { x_scale } else { 1.0 },
-        outline_a: outline_fit.map_or(1.0, |(a, _)| a),
-        outline_b: outline_fit.map_or(0.0, |(_, b_em)| b_em * ppem),
+        outline: outline.map(|warp| warp.scaled(ppem)),
     };
     glyph_outline
         .draw(
@@ -669,9 +667,10 @@ mod tests {
         );
     }
 
-    /// An outline fit maps every point's x to `x * a + b * ppem` about the glyph's own origin (and leaves y alone); `None` is the unfitted path.
+    /// A glyph warp moves every point's x (here by the same 0.05 em at every node, so by 5 px at 100 ppem) and leaves y alone; `None` is the
+    /// unwarped path.
     #[test]
-    fn an_outline_fit_scales_then_shifts_every_x_and_none_changes_nothing() {
+    fn an_outline_warp_moves_every_x_and_none_changes_nothing() {
         fn xs_and_ys(path: &GlyphPath) -> (Vec<f32>, Vec<f32>) {
             let (mut xs, mut ys) = (Vec::new(), Vec::new());
             for c in &path.commands {
@@ -704,8 +703,13 @@ mod tests {
         let plain = glyph_path_at(ahem, gid, 100.0, 0.0, 0.0, false, 1.0).unwrap();
         let none =
             glyph_path_at_fitted(ahem, gid, 100.0, 0.0, 0.0, false, 1.0, None, None, None).unwrap();
-        assert_eq!(none, plain, "no fit is exactly the unfitted path");
-        let fitted = glyph_path_at_fitted(
+        assert_eq!(none, plain, "no warp is exactly the unwarped path");
+        let mut nodes = [0.0; crate::backend::OUTLINE_FIT_NODES];
+        for (k, n) in nodes.iter_mut().enumerate() {
+            *n = -0.5 + k as f32 * 0.25; // spans the glyph's whole em
+        }
+        let warp = GlyphWarp::new(nodes, [0.05; crate::backend::OUTLINE_FIT_NODES]);
+        let moved = glyph_path_at_fitted(
             ahem,
             gid,
             100.0,
@@ -715,15 +719,15 @@ mod tests {
             1.0,
             None,
             None,
-            Some((1.1, 0.05)),
+            Some(warp),
         )
         .unwrap();
-        let ((px, py), (fx, fy)) = (xs_and_ys(&plain), xs_and_ys(&fitted));
-        assert_eq!(px.len(), fx.len());
-        for (x, f) in px.iter().zip(&fx) {
-            assert!((f - (x * 1.1 + 5.0)).abs() < 1e-3, "{x} -> {f}");
+        let ((px, py), (mx, my)) = (xs_and_ys(&plain), xs_and_ys(&moved));
+        assert_eq!(px.len(), mx.len());
+        for (x, m) in px.iter().zip(&mx) {
+            assert!((m - (x + 5.0)).abs() < 1e-3, "{x} -> {m}");
         }
-        assert_eq!(py, fy, "heights are not touched");
+        assert_eq!(py, my, "heights are not touched");
     }
 
     #[test]
