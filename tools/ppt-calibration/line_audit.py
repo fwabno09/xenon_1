@@ -56,7 +56,9 @@ def parse_dump(name):
                 continue
             d = lines.setdefault(li, dict(start=so, top=to, sz=sz, glyphs=[]))
             d["glyphs"].extend(glyphs)
-        out[box] = [lines[k] for k in sorted(lines) if sum(a for _g, a in lines[k]["glyphs"]) > 0]
+        # a line of nothing but spaces is blank to PowerPoint's non-blank filter too
+        out[box] = [lines[k] for k in sorted(lines) if sum(a for _g, a in lines[k]["glyphs"]) > 0
+                    and not all(is_space_glyph(g, a, lines[k]["sz"]) for g, a in lines[k]["glyphs"])]
     return out
 
 

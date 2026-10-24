@@ -4,6 +4,50 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Cambria text is placed from Cambria's own line metrics, not from
+  Caladea's** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). Found by looking at the worst non-Lucida slides: on
+  `lo_sd_tdf114848` slide 1 the 54 pt Cambria title "Word Art Perspective
+  (shadow)" sat 5-6 px below PowerPoint's. The engine places a first baseline
+  from the substitute's `OS/2` pair unless the authored face has a row in
+  `typeface_win_ascent_descent_ratios_pct1000`; Caladea reads
+  `winAscent/winDescent` 1050/250 at 1000 upem (an extent of 1.3 em, so the
+  selected-face arm keeps its raw 1.05 em ascent), Cambria's own four files
+  read 1946/455 at 2048 upem (1.17236 em). PowerPoint's own line for that run
+  is 64.8 pt = exactly 1.2 x 54 (`Lines(i).BoundHeight`,
+  `pp_lines/lo_sd_tdf114848.csv`), i.e. the authored pair renormalised onto
+  the 1.2 em box, which puts the first baseline at 0.97259 em: 0.0774 em above
+  where Caladea's raw pair put it, 5.6 px at 54 pt. LANDED as a `Cambria` row
+  (95020, 22217) in that table, the same mechanism and the same renormalising
+  arm as the existing Calibri, Lucida Sans Unicode, Verdana, Arial Black and
+  Palatino rows (`Cambria Math`, a different family in the same collection
+  with a 3.1 em winAscent, stays unmatched; a test pins both).
+
+  **Measured over all 3,383 points: five slides change, none worse; net -3.14
+  (corpus 939.756 -> 936.619).** tdf114848 s1 8.844 -> 6.369 (-2.476), s5
+  -0.380, s4 -0.271, s3 -0.013, s2 +0.003 (its WordArt warp bands do not read
+  the baseline). The other 3,378 renders are byte-identical: the corpus has
+  few Cambria slides (this deck's theme names Cambria as its minor font, so
+  every plain text box is Cambria), but any deck that sets text in Cambria
+  meets the same 0.077 em offset.
+
+  **Negative, measured the same day: gradient TEXT fills are not where
+  tdf114848's blur is.** The earlier estimate ("~20 blur, painted as one mean
+  colour") was too high. PowerPoint's gradient on text runs per LINE (each
+  line of a two-line run restarts at the first stop at the top of its own ink;
+  slide 1's red title goes 225,50,45 at the top to 161,29,25 at the bottom of
+  each line), and the mean colour the engine paints is close to the gradient's
+  own average. Painting the export's own per-row ink colour into our render of
+  slide 1's title leaves blur unchanged (3.608 -> 3.619, scipy approximation
+  of the metric), and on slide 2's five-stop chrome WordArt it buys 3.19 ->
+  2.85, about -0.85 of its 8.14 in the project's units. What dominates slide 2
+  is geometry: `textRingInside`/`textRingOutside` are not modelled (they paint
+  straight) and the wave and can bands we do model still differ from
+  PowerPoint's by a few pixels along every glyph edge (the slide has no
+  `a:sp3d`: the chrome look is the five-stop gradient alone).
+  `lo_oox_tdf125085_WordArtFontTheme` (3.4) is the `textPlain` fit against a
+  Hebrew face, already recorded in `shape_word_art_warp`.
+
 - **With no `p:defaultTextStyle` at all, PowerPoint indents a text box's level
   N by N x 457200 EMU (36 pt); a style that exists and omits the level, by
   nothing** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
