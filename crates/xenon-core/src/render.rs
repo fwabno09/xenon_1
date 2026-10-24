@@ -10831,15 +10831,23 @@ fn chart_paint_additions(
 /// (REL-REQ-5) rather than applying half of one.
 /// One `dsp:txBody` run, shaped against its own face: the run itself,
 /// its resolved size, the face bytes that size was shaped with, and the
-/// glyphs. Named because `diagram_shape_glyph_runs` builds a `Vec<Vec<_>>`
-/// of these (lines of runs) and the bare tuple is past the point of being
-/// readable inline.
+/// glyphs, and how many of the piece's last glyphs are spaces (a line is
+/// centred and right-aligned by the width of what is VISIBLE on it: PowerPoint
+/// leaves trailing spaces out). Named because `diagram_shape_glyph_runs` builds
+/// a `Vec<Vec<_>>` of these (lines of runs) and the bare tuple is past the
+/// point of being readable inline.
 type ShapedDiagramRun<'a> = (
     &'a DiagramRun,
     i32,
     &'static [u8],
     Vec<xenon_layout::shape::ShapedGlyphEmu>,
+    usize,
 );
+
+/// How many trailing ASCII spaces `text` ends in.
+fn trailing_spaces(text: &str) -> usize {
+    text.len() - text.trim_end_matches(' ').len()
+}
 
 /// Greedy word wrap for one `dsp:txBody` paragraph's own single run: the
 /// widest whole-word prefix that still measures within `max_w_emu`, then
@@ -10907,8 +10915,9 @@ fn wrap_diagram_paragraph(
     face: &'static [u8],
     max_w_emu: i64,
 ) -> Vec<String> {
+    // A line's trailing spaces hang past the edge and do not count against it (`Update Workday ` is as wide as `Update Workday`).
     let measure = |t: &str| -> i64 {
-        reshape_glyphs(t, sz_centipt, face)
+        reshape_glyphs(t.trim_end_matches(' '), sz_centipt, face)
             .unwrap_or_default()
             .iter()
             .map(|g| g.x_advance)
@@ -10940,6 +10949,87 @@ fn wrap_diagram_paragraph(
         } else {
             lines.push(std::mem::take(&mut current));
             current.push_str(word);
+        }
+    }
+    lines.push(current);
+    lines
+}
+
+/// Greedy word wrap for one `dsp:txBody` paragraph whose runs differ in size or weight: the same fill as
+/// [`wrap_diagram_paragraph`], each word measured at the size and face of the run it sits in, a line returned as
+/// `(run index, text)` pieces. A space belongs to the run it was typed in; the one at a break is dropped.
+fn wrap_diagram_mixed_runs(runs: &[DiagramRun], max_w_emu: i64) -> Vec<Vec<(usize, String)>> {
+    fn push_piece(line: &mut Vec<(usize, String)>, ri: usize, text: &str) {
+        match line.last_mut() {
+            Some((last, existing)) if *last == ri => existing.push_str(text),
+            _ => line.push((ri, text.to_string())),
+        }
+    }
+    let measure = |pieces: &[(usize, String)]| -> i64 {
+        // Trailing spaces hang past the edge: only the pieces up to the last visible character count, the last of them trimmed.
+        let visible = pieces
+            .iter()
+            .rposition(|(_, text)| !text.trim_end_matches(' ').is_empty())
+            .map_or(0, |last| last + 1);
+        pieces[..visible]
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (ri, text))| {
+                let run = runs.get(*ri)?;
+                let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+                let text = if k + 1 == visible {
+                    text.trim_end_matches(' ')
+                } else {
+                    text.as_str()
+                };
+                let glyphs =
+                    reshape_glyphs(text, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT), face)?;
+                Some(glyphs.iter().map(|g| g.x_advance).sum::<i64>())
+            })
+            .sum()
+    };
+    // Words, and the run of the space in front of each one but the first.
+    let mut words: Vec<Vec<(usize, String)>> = vec![Vec::new()];
+    let mut space_runs: Vec<usize> = Vec::new();
+    for (ri, run) in runs.iter().enumerate() {
+        for (k, part) in run.text.split(' ').enumerate() {
+            if k > 0 {
+                space_runs.push(ri);
+                words.push(Vec::new());
+            }
+            if !part.is_empty() {
+                if let Some(word) = words.last_mut() {
+                    push_piece(word, ri, part);
+                }
+            }
+        }
+    }
+    let mut whole: Vec<(usize, String)> = Vec::new();
+    for (ri, run) in runs.iter().enumerate() {
+        if !run.text.is_empty() {
+            push_piece(&mut whole, ri, &run.text);
+        }
+    }
+    if max_w_emu <= 0 || whole.is_empty() || measure(&whole) <= max_w_emu {
+        return vec![whole];
+    }
+    let mut lines: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut current: Vec<(usize, String)> = words.first().cloned().unwrap_or_default();
+    for (k, word) in words.iter().enumerate().skip(1) {
+        let mut candidate = current.clone();
+        push_piece(
+            &mut candidate,
+            space_runs.get(k - 1).copied().unwrap_or(0),
+            " ",
+        );
+        for (ri, text) in word {
+            push_piece(&mut candidate, *ri, text);
+        }
+        if measure(&candidate) <= max_w_emu {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = word.clone();
         }
     }
     lines.push(current);
@@ -11106,7 +11196,13 @@ fn diagram_shape_glyph_runs(
             let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
             for text in wrap_diagram_paragraph(&run.text, sz_centipt, face, avail_w_emu) {
                 let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
-                lines.push(vec![(run, sz_centipt, face, glyphs)]);
+                lines.push(vec![(
+                    run,
+                    sz_centipt,
+                    face,
+                    glyphs,
+                    trailing_spaces(&text),
+                )]);
             }
         } else if let Some((sz_centipt, face)) =
             diagram_paragraph_shared_face(&paragraph.runs)
@@ -11148,7 +11244,7 @@ fn diagram_shape_glyph_runs(
                         continue;
                     }
                     let glyphs = reshape_glyphs(piece, sz_centipt, face).unwrap_or_default();
-                    line.push((run, sz_centipt, face, glyphs));
+                    line.push((run, sz_centipt, face, glyphs, trailing_spaces(piece)));
                 }
                 if !line.is_empty() {
                     lines.push(line);
@@ -11158,14 +11254,22 @@ fn diagram_shape_glyph_runs(
                 cursor = end.saturating_add(1);
             }
         } else {
-            let mut one: Vec<ShapedDiagramRun<'_>> = Vec::new();
-            for run in &paragraph.runs {
-                let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
-                let glyphs = reshape_glyphs(&run.text, sz_centipt, face).unwrap_or_default();
-                one.push((run, sz_centipt, face, glyphs));
+            // **Runs that really differ in size or weight wrap too**, each word measured at the size of the run it sits in
+            // (a 19 pt space in front of 16 pt text, say): PowerPoint's export breaks such a label as it breaks any other,
+            // and painting the whole paragraph as one unwrapped line left the block a line short.
+            for pieces in wrap_diagram_mixed_runs(&paragraph.runs, avail_w_emu) {
+                let mut one: Vec<ShapedDiagramRun<'_>> = Vec::new();
+                for (ri, text) in pieces {
+                    let Some(run) = paragraph.runs.get(ri) else {
+                        continue;
+                    };
+                    let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                    let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+                    let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
+                    one.push((run, sz_centipt, face, glyphs, trailing_spaces(&text)));
+                }
+                lines.push(one);
             }
-            lines.push(one);
         }
 
         // The baseline and line index the paragraph's bullet mark rides
@@ -11176,37 +11280,63 @@ fn diagram_shape_glyph_runs(
         for line in lines {
             let line_w_emu: i64 = line
                 .iter()
-                .flat_map(|(_, _, _, glyphs)| glyphs.iter())
+                .flat_map(|(_, _, _, glyphs, _)| glyphs.iter())
                 .map(|g| g.x_advance)
                 .sum();
-            let lead_sz_emu = i64::from(line[0].1) * 127;
+            // The width a line is centred or right-aligned by: what is VISIBLE on it. Its trailing spaces -- the last glyphs of
+            // its last piece, and of earlier pieces too when a piece is nothing but spaces -- hang outside, as in PowerPoint's
+            // export (`Reading Strand` + two spaces sits 4.3 pt further right than centring the spaces too puts it).
+            let mut hanging_w_emu: i64 = 0;
+            for (_, _, _, glyphs, spaces) in line.iter().rev() {
+                let take = (*spaces).min(glyphs.len());
+                hanging_w_emu += glyphs[glyphs.len() - take..]
+                    .iter()
+                    .map(|g| g.x_advance)
+                    .sum::<i64>();
+                if take < glyphs.len() {
+                    break;
+                }
+            }
+            let visible_w_emu = line_w_emu - hanging_w_emu;
+            // A line box is as tall as the tallest thing set on it, not as the piece that happens to start it.
+            let lead_sz_emu =
+                i64::from(line.iter().map(|piece| piece.1).max().unwrap_or(line[0].1)) * 127;
             // This line's own box: `lnSpc% * (winAscent + winDescent) *
             // size` tall, stacked directly under the previous one, with
             // the baseline one full unscaled winDescent above its bottom
             // edge.
-            let line_h_emu = round_emu(
-                i128::from(lead_sz_emu)
-                    * i128::from(asc_pct1000 + desc_pct1000)
-                    * i128::from(paragraph.line_spacing_pct1000),
-                i128::from(100_000i64) * i128::from(100_000i64),
+            let line_h_emu = paragraph.line_spacing_exact_pts100.map_or_else(
+                || {
+                    round_emu(
+                        i128::from(lead_sz_emu)
+                            * i128::from(asc_pct1000 + desc_pct1000)
+                            * i128::from(paragraph.line_spacing_pct1000),
+                        i128::from(100_000i64) * i128::from(100_000i64),
+                    )
+                },
+                // An exact `a:spcPts` height: 1/100 pt is 127 EMU.
+                |pts100| pts100.saturating_mul(127),
             );
             let descent_emu = round_emu(i128::from(lead_sz_emu) * i128::from(desc_pct1000), 100_000);
             block_bottom_emu = block_bottom_emu.saturating_add(line_h_emu);
             let baseline_emu = block_bottom_emu.saturating_sub(descent_emu);
 
-            let start_emu = insets
-                .l
-                .saturating_add(mar_l_emu)
-                .saturating_add(match paragraph.align {
-                    AlignKind::Center => round_emu(i128::from(avail_w_emu - line_w_emu), 2),
-                    AlignKind::Right => avail_w_emu - line_w_emu,
-                    _ => 0,
-                });
-            for (run, sz_centipt, face, glyphs) in line {
+            let start_emu =
+                insets
+                    .l
+                    .saturating_add(mar_l_emu)
+                    .saturating_add(match paragraph.align {
+                        AlignKind::Center => round_emu(i128::from(avail_w_emu - visible_w_emu), 2),
+                        AlignKind::Right => avail_w_emu - visible_w_emu,
+                        _ => 0,
+                    });
+            for (run, sz_centipt, face, glyphs, _) in line {
                 out.push((
                     id,
                     GlyphRunPaint {
-                        glyph_zones: None,
+                        glyph_zones: dsp.text_typeface.as_deref().and_then(|t| {
+                            crate::glyph_zones::typeface_glyph_zones(t, run.bold, run.italic)
+                        }),
                         italic_correction: None,
                         text_top_emu: 0,
                         width_scale_pct1000: 100_000,
@@ -11349,6 +11479,7 @@ fn diagram_shape_glyph_runs(
     // spill both ways rather than clamping to the top, and
     // `lo_sd_tdf125551`'s 32pt labels in 0.42-inch bands are a real
     // corpus case of exactly that.
+    let mut block_shift_emu: i64 = 0;
     if matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
         let inner_h_emu = tx_ext.1 - insets.t - insets.b;
         let block_h_emu = block_bottom_emu.saturating_sub(insets.t);
@@ -11361,6 +11492,17 @@ fn diagram_shape_glyph_runs(
             for (_, g) in &mut out {
                 g.line_top_offset_emu = g.line_top_offset_emu.saturating_add(delta_emu);
             }
+        }
+        block_shift_emu = delta_emu;
+    }
+    // Where the text BLOCK starts below the shape's top edge: the painter places a line on `round(block top) + round(baseline
+    // offset within the block)`, the two rounded apart, as PowerPoint does. A bullet mark rides its line's baseline and has none.
+    let text_top_emu = tx_dy
+        .saturating_add(insets.t)
+        .saturating_add(block_shift_emu);
+    for (_, g) in &mut out {
+        if g.baseline_from_line_index.is_none() {
+            g.text_top_emu = text_top_emu;
         }
     }
 
@@ -24548,6 +24690,7 @@ mod diagram_text_tests {
         let para = |text: &str| crate::diagram::DiagramParagraph {
             align: AlignKind::Left,
             line_spacing_pct1000: 90_000,
+            line_spacing_exact_pts100: None,
             space_before: Some(xenon_model::tree::PctOrPts::Pct(0)),
             space_after: Some(xenon_model::tree::PctOrPts::Pct(15_000)),
             runs: vec![crate::diagram::DiagramRun {
@@ -24582,6 +24725,7 @@ mod diagram_text_tests {
             text_box_rot_60kdeg: None,
             text_insets: crate::text::TextInsets::default(),
             text_vert: crate::table::CellTextDirection::Horz,
+            text_typeface: None,
             paragraphs: vec![
                 para("Introduce new standards"),
                 para("Participate in creating model curricula"),
@@ -24625,6 +24769,188 @@ mod diagram_text_tests {
         }
     }
 
+    /// One SmartArt label of `paragraphs`, in a box `ext_emu` big, 5.7 pt of inset all round, as PowerPoint's own diagrams write them.
+    fn diagram_label(
+        ext_emu: (i64, i64),
+        paragraphs: Vec<crate::diagram::DiagramParagraph>,
+    ) -> crate::diagram::ResolvedDiagramShape {
+        crate::diagram::ResolvedDiagramShape {
+            off_emu: (0, 0),
+            ext_emu,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+            kind: xenon_raster::scene::PathKind::Rect,
+            custom_path: None,
+            fill: None,
+            fill_image_bytes: None,
+            fill_image_grayscale: false,
+            gradient: None,
+            line: None,
+            line_width_emu: None,
+            shadow: None,
+            text_color: None,
+            text_box_emu: None,
+            text_box_rot_60kdeg: None,
+            text_insets: crate::text::TextInsets {
+                l: 72_390,
+                t: 72_390,
+                r: 72_390,
+                b: 72_390,
+                ..crate::text::TextInsets::default()
+            },
+            text_vert: crate::table::CellTextDirection::Horz,
+            paragraphs,
+            text_typeface: Some("Calibri".to_string()),
+        }
+    }
+
+    fn diagram_paragraph(
+        text: &str,
+        sz_centipt: i32,
+        exact_pts100: Option<i64>,
+    ) -> crate::diagram::DiagramParagraph {
+        crate::diagram::DiagramParagraph {
+            align: AlignKind::Center,
+            line_spacing_pct1000: 90_000,
+            line_spacing_exact_pts100: exact_pts100,
+            space_before: None,
+            space_after: None,
+            bullet: None,
+            runs: vec![crate::diagram::DiagramRun {
+                text: text.to_string(),
+                sz_centipt: Some(sz_centipt),
+                color: None,
+                bold: false,
+                italic: false,
+            }],
+        }
+    }
+
+    /// PowerPoint centres a line by what is VISIBLE on it: `Reading Strand` followed by two spaces (what a SmartArt label is often
+    /// left with) stands where `Reading Strand` alone does. Its export of `poi_customGeo` slide 14 puts the ink of that label 4.3
+    /// pt (half of the two spaces) further right than centring the spaces too, which is what this path did.
+    #[test]
+    fn a_centred_diagram_line_is_placed_by_its_visible_width_not_its_trailing_spaces() {
+        let first_left = |text: &str| {
+            let shape = diagram_label(
+                (3_275_056, 790_764),
+                vec![diagram_paragraph(text, 1900, None)],
+            );
+            diagram_shape_glyph_runs(ObjectId::from_key("dsp#trailing"), &shape)
+                .first()
+                .map(|(_, g)| g.line_start_offset_emu)
+        };
+        assert!(first_left("Reading Strand").is_some(), "a label has a line");
+        assert_eq!(first_left("Reading Strand  "), first_left("Reading Strand"));
+        assert_ne!(
+            first_left("Reading Strand"),
+            first_left("Reading Stran"),
+            "the control moves"
+        );
+    }
+
+    /// A paragraph whose runs differ in size wraps like any other: in `poi_customGeo` slide 14 the second paragraph of the
+    /// `Writing Strand` box is a 19 pt space and `10 Standard Statements` in 16 pt, and PowerPoint's export breaks it
+    /// `10 Standard` / `Statements` inside the 145.8 pt column where this path left it on one line (a block one line short, so
+    /// centred 12 px too low).
+    #[test]
+    fn a_diagram_paragraph_of_runs_that_differ_in_size_wraps_each_word_at_its_own_size() {
+        let run = |text: &str, sz: i32| crate::diagram::DiagramRun {
+            text: text.to_string(),
+            sz_centipt: Some(sz),
+            color: None,
+            bold: false,
+            italic: false,
+        };
+        let runs = [run(" ", 1900), run("10 Standard Statements", 1600)];
+        let column = 1_851_660; // 145.8 pt
+        let lines = wrap_diagram_mixed_runs(&runs, column);
+        let text =
+            |line: &Vec<(usize, String)>| line.iter().map(|(_, t)| t.as_str()).collect::<String>();
+        assert_eq!(
+            lines.iter().map(text).collect::<Vec<_>>(),
+            [" 10 Standard", "Statements"]
+        );
+        // The 19 pt space stays in the first run, the words in the second.
+        assert_eq!(
+            lines[0],
+            [(0, " ".to_string()), (1, "10 Standard".to_string())]
+        );
+        // A column wide enough for all of it keeps one line, the pieces as they were.
+        assert_eq!(
+            wrap_diagram_mixed_runs(&runs, 4_000_000),
+            [[
+                (0, " ".to_string()),
+                (1, "10 Standard Statements".to_string())
+            ]]
+        );
+    }
+
+    /// A label's trailing space hangs past the edge instead of counting against the line: `Update Workday ` (12 pt, a trailing
+    /// space, in a column 83.0 pt wide) is one line in PowerPoint's export of `poi_60810` slide 8, and was wrapped (the empty token
+    /// after the space opening a second line) when the space was measured.
+    #[test]
+    fn a_diagram_labels_trailing_space_does_not_count_against_its_line() {
+        let face = resolve_face(FontFamily::Carlito, false, false);
+        let width = |t: &str| -> i64 {
+            reshape_glyphs(t, 1200, face)
+                .unwrap_or_default()
+                .iter()
+                .map(|g| g.x_advance)
+                .sum()
+        };
+        let column = width("Update Workday") + 1_000; // fits the words, not the words and the space
+        assert!(width("Update Workday ") > column);
+        assert_eq!(
+            wrap_diagram_paragraph("Update Workday ", 1200, face, column),
+            ["Update Workday "]
+        );
+        let run = crate::diagram::DiagramRun {
+            text: "Update Workday ".to_string(),
+            sz_centipt: Some(1200),
+            color: None,
+            bold: false,
+            italic: false,
+        };
+        assert_eq!(
+            wrap_diagram_mixed_runs(&[run], column),
+            [[(0, "Update Workday ".to_string())]]
+        );
+    }
+
+    /// `a:lnSpc/a:spcPts` is an exact line height: `poi_customGeo` slide 10's 18 pt labels author `spcPts val="2100"` and the
+    /// export's lines are 21.0 pt apart where a percentage of the natural line (21.97 at 18 pt) would be 0.97 pt more.
+    #[test]
+    fn an_exact_line_height_steps_diagram_lines_by_exactly_that() {
+        let step = |exact: Option<i64>| {
+            let shape = diagram_label(
+                (2_000_000, 1_200_000),
+                vec![
+                    diagram_paragraph("first", 1800, exact),
+                    diagram_paragraph("second", 1800, exact),
+                ],
+            );
+            let runs = diagram_shape_glyph_runs(ObjectId::from_key("dsp#exact"), &shape);
+            let baseline = |g: &GlyphRunPaint| {
+                (i64::from(g.line_index) + 1) * i64::from(g.sz_centipt) * 127
+                    + g.line_top_offset_emu
+            };
+            let mut lines: Vec<(u32, i64)> = runs
+                .iter()
+                .map(|(_, g)| (g.line_index, baseline(g)))
+                .collect();
+            lines.sort_unstable();
+            lines[1].1 - lines[0].1
+        };
+        assert_eq!(step(Some(2100)), 2100 * 127);
+        assert_ne!(
+            step(None),
+            2100 * 127,
+            "without it the step is a percentage of the natural line"
+        );
+    }
+
     /// A turned text body wraps against the text box's HEIGHT, not its
     /// width -- the frame the runs are laid out in has its two axes
     /// swapped.
@@ -24664,9 +24990,11 @@ mod diagram_text_tests {
                     ..crate::text::TextInsets::default()
                 },
                 text_vert: vert,
+                text_typeface: None,
                 paragraphs: vec![crate::diagram::DiagramParagraph {
                     align: AlignKind::Center,
                     line_spacing_pct1000: 90_000,
+                    line_spacing_exact_pts100: None,
                     space_before: None,
                     space_after: None,
                     bullet: None,

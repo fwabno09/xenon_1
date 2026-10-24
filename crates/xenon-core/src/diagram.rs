@@ -348,6 +348,11 @@ pub struct ResolvedDiagramShape {
     /// `a:r*` runs, document order — same shape as
     /// [`crate::table::RawTableCell::paragraphs`].
     pub paragraphs: Vec<DiagramParagraph>,
+    /// The theme typeface this shape's text is set in: `dsp:style/a:fontRef@idx` (`minor` or `major`) looked up in the deck's
+    /// font scheme, or `None` (no `fontRef`, `none`, no theme). It names the AUTHORED face, which is what PowerPoint's
+    /// hinting of the glyphs is a property of (`crate::glyph_zones::typeface_glyph_zones`); the glyphs themselves are still the
+    /// bundled Carlito this path has always shaped with.
+    pub text_typeface: Option<String>,
 }
 
 /// One `a:p` of a `dsp:txBody` — its resolved horizontal alignment plus
@@ -395,6 +400,11 @@ pub struct DiagramParagraph {
     /// `lo_sd_table-list` (see [`crate::render::
     /// diagram_shape_glyph_runs`] for the model and the measurements).
     pub line_spacing_pct1000: i64,
+    /// `a:pPr/a:lnSpc/a:spcPts@val` -- an EXACT line height, in hundredths of a point -- or `None` for a percentage (or no
+    /// `a:lnSpc` at all). PowerPoint steps the lines of such a paragraph by exactly that height whatever the type's own box is:
+    /// `poi_customGeo` slide 10's 18 pt labels author `spcPts val="2100"` and the export's lines are 21.0 pt apart where the
+    /// natural 18 pt line (and so the percentage this field replaces) is 21.97.
+    pub line_spacing_exact_pts100: Option<i64>,
     /// This paragraph's own `a:r*` runs, document order.
     pub runs: Vec<DiagramRun>,
     /// `a:pPr/a:spcBef` and `a:pPr/a:spcAft` — the gap *between*
@@ -553,6 +563,7 @@ pub fn resolve_slide_diagrams(
     scheme: &ColorScheme,
     theme_raw: Option<&RawTree>,
 ) -> Vec<(ObjectId, Vec<ResolvedDiagramShape>)> {
+    let font_scheme = theme_raw.map(crate::theme::read_font_scheme);
     slide_diagram_frames(tree)
         .into_iter()
         .filter_map(|(frame_id, dm_rid)| {
@@ -661,12 +672,32 @@ pub fn resolve_slide_diagrams(
                     text_insets: s.text_insets,
                     text_vert: s.text_vert,
                     paragraphs: s.paragraphs,
+                    text_typeface: s
+                        .font_span
+                        .as_deref()
+                        .and_then(|b| font_ref_typeface(b, font_scheme.as_ref())),
                     line_width_emu: s.line_width_emu,
                 })
                 .collect();
             Some((frame_id, resolved))
         })
         .collect()
+}
+
+/// The typeface a `dsp:style/a:fontRef` span names: its `@idx` (`minor` / `major`) looked up in the deck's font scheme.
+fn font_ref_typeface(
+    span: &[u8],
+    font_scheme: Option<&crate::theme::FontScheme>,
+) -> Option<String> {
+    let text = std::str::from_utf8(span).ok()?;
+    let at = text.find("idx=\"")? + 5;
+    let idx = text.get(at..)?.split('"').next()?;
+    let scheme = font_scheme?;
+    match idx {
+        "minor" => scheme.minor_latin.clone(),
+        "major" => scheme.major_latin.clone(),
+        _ => None,
+    }
 }
 
 /// The no-drawing-part fallback: resolve this frame's own layout, colors
@@ -1342,6 +1373,12 @@ pub(crate) fn read_txbody_paragraphs(
             .and_then(|ln| direct_child_by_local(tree, ln, b"spcPct"))
             .and_then(|pct| element_attr_i64(tree, pct, b"val"))
             .unwrap_or(default_line_spacing_pct1000);
+        // `a:lnSpc/a:spcPts@val`: the exact height, kept apart from the percentage (see `DiagramParagraph`).
+        let line_spacing_exact_pts100 = p_pr
+            .and_then(|ppr| direct_child_by_local(tree, ppr, b"lnSpc"))
+            .and_then(|ln| direct_child_by_local(tree, ln, b"spcPts"))
+            .and_then(|pts| element_attr_i64(tree, pts, b"val"))
+            .filter(|&v| v > 0);
         // The paragraph's own bullet mark and hanging indent.
         //
         // `a:buChar` is one arm of ECMA's `EG_TextBulletChoice`, so it
@@ -1375,6 +1412,7 @@ pub(crate) fn read_txbody_paragraphs(
         paragraphs.push(DiagramParagraph {
             align,
             line_spacing_pct1000,
+            line_spacing_exact_pts100,
             runs,
             space_before: p_pr.and_then(|ppr| ppr_spacing(tree, ppr, b"spcBef")),
             space_after: p_pr.and_then(|ppr| ppr_spacing(tree, ppr, b"spcAft")),
@@ -2205,7 +2243,7 @@ mod tests {
     /// `poi_customGeo.pptx`'s `drawing10.xml` verbatim.
     #[test]
     fn dsp_txbody_paragraph_reads_spc_bef_and_spc_aft_not_ln_spc() {
-        let xml = br#"<dsp:txBody xmlns:dsp="urn:dsp" xmlns:a="urn:a"><a:bodyPr/><a:lstStyle/><a:p><a:pPr marL="171450" algn="l"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:spcAft><a:spcPct val="15000"/></a:spcAft></a:pPr><a:r><a:t>x</a:t></a:r></a:p><a:p><a:pPr><a:spcAft><a:spcPts val="600"/></a:spcAft></a:pPr><a:r><a:t>y</a:t></a:r></a:p><a:p><a:pPr/><a:r><a:t>z</a:t></a:r></a:p></dsp:txBody>"#;
+        let xml = br#"<dsp:txBody xmlns:dsp="urn:dsp" xmlns:a="urn:a"><a:bodyPr/><a:lstStyle/><a:p><a:pPr marL="171450" algn="l"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPct val="0"/></a:spcBef><a:spcAft><a:spcPct val="15000"/></a:spcAft></a:pPr><a:r><a:t>x</a:t></a:r></a:p><a:p><a:pPr><a:spcAft><a:spcPts val="600"/></a:spcAft></a:pPr><a:r><a:t>y</a:t></a:r></a:p><a:p><a:pPr/><a:r><a:t>z</a:t></a:r></a:p><a:p><a:pPr><a:lnSpc><a:spcPts val="2100"/></a:lnSpc></a:pPr><a:r><a:t>w</a:t></a:r></a:p></dsp:txBody>"#;
         let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
         let tx = find_first_by_local_name(&tree, tree.root_index(), b"txBody").expect("txBody");
         let paras = read_txbody_paragraphs(
@@ -2216,7 +2254,7 @@ mod tests {
             &ClrMap::default(),
             &ColorScheme::default(),
         );
-        assert_eq!(paras.len(), 3);
+        assert_eq!(paras.len(), 4);
         assert_eq!(paras[0].space_before, Some(PctOrPts::Pct(0)));
         assert_eq!(
             paras[0].space_after,
@@ -2234,6 +2272,16 @@ mod tests {
         );
         assert_eq!(paras[1].space_before, None, "absent, never fabricated");
         assert_eq!((paras[2].space_before, paras[2].space_after), (None, None));
+        // `a:lnSpc/a:spcPts` is an exact line height (hundredths of a point), apart from the percentage.
+        assert_eq!(paras[3].line_spacing_exact_pts100, Some(2100));
+        assert_eq!(
+            paras[3].line_spacing_pct1000, 100_000,
+            "the default stands in for the percentage"
+        );
+        assert_eq!(
+            paras[0].line_spacing_exact_pts100, None,
+            "a percentage is not an exact height"
+        );
     }
 
     /// An unbulleted `dsp:txBody` paragraph stays unbulleted. Every
