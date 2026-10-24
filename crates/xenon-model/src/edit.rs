@@ -509,6 +509,8 @@ use crate::tree::SpPr;
 // Own cluster, own line, same posture as the two above: the closed
 // vocabularies [`RunStyleEdit::strike`] and [`RunStyleEdit::caps`] carry.
 use crate::tree::{CapsKind, StrikeKind};
+// The full underline vocabulary `RunStyleEdit::underline_kind` reaches.
+use crate::tree::UnderlineKind;
 // Separate use block (own cluster, own line) rather than folded into the
 // block above -- avoids editing an existing, actively shared import list
 // mid-line while several other clusters extend this same file concurrently.
@@ -2171,6 +2173,18 @@ pub struct RunStyleEdit {
     /// wanting none again has no op for it. Said plainly rather than
     /// papered over with a value that would silently mean something else.
     pub highlight_rgb: Option<(u8, u8, u8)>,
+    /// New underline KIND (`a:rPr@u`), the full
+    /// [`crate::tree::UnderlineKind`] vocabulary; `None` leaves it
+    /// untouched.
+    ///
+    /// **Why this sits beside `underline` rather than replacing it.**
+    /// That field is a plain on/off, which is what `set_run_style`
+    /// offers and what most callers want; this one reaches the kinds a
+    /// boolean cannot name — a double underline above all, which this
+    /// engine's renderer draws but nothing could previously ask for.
+    /// Applied AFTER `underline`, so an edit that somehow set both ends
+    /// on the explicit kind rather than on the coarser answer.
+    pub underline_kind: Option<UnderlineKind>,
     /// New latin typeface (`a:rPr/a:latin@typeface`); `None` leaves it
     /// untouched.
     ///
@@ -2200,6 +2214,7 @@ impl RunStyleEdit {
             && self.tracking_centipt.is_none()
             && self.baseline_pct1000.is_none()
             && self.highlight_rgb.is_none()
+            && self.underline_kind.is_none()
             && self.latin_typeface.is_none()
     }
 }
@@ -2336,6 +2351,10 @@ pub fn set_run_style_and_reserialize_recording(
         if let Some(underline) = edit.underline {
             run_props.set_underline(underline);
         }
+        // After the boolean, deliberately -- see `underline_kind`.
+        if let Some(kind) = edit.underline_kind {
+            run_props.set_underline_kind(kind);
+        }
         if let Some(centipt) = edit.size_centipt {
             if !run_props.set_size_centipt(centipt) {
                 return Err(EditError::InvalidFontSize {
@@ -2442,7 +2461,7 @@ pub fn set_run_style_and_reserialize_recording(
     if edit.italic.is_some() {
         changeset.record_touch(part_name, path("@i"))?;
     }
-    if edit.underline.is_some() {
+    if edit.underline.is_some() || edit.underline_kind.is_some() {
         changeset.record_touch(part_name, path("@u"))?;
     }
     if edit.size_centipt.is_some() {
@@ -6959,7 +6978,11 @@ pub fn set_paragraph_props_and_reserialize_recording(
         shape_id,
         &EditKind::ParagraphProps {
             paragraph_index,
-            edit,
+            // Cloned rather than moved: the ChangeSet records below read
+            // `edit` again to say which fields were written, and the
+            // struct stopped being `Copy` when it gained an owned bullet
+            // typeface.
+            edit: edit.clone(),
         },
     )
     .ok_or_else(|| EditError::Internal {
@@ -7008,6 +7031,20 @@ pub fn set_paragraph_props_and_reserialize_recording(
     }
     if edit.space_after.is_some() {
         changeset.record_touch(part_name, path("/spcAft"))?;
+    }
+    // The three bullet-presentation children. `a:buSzPct` and
+    // `a:buSzPts` are one slot in ECMA's sequence, so they share one
+    // touch under the name of the slot rather than of the tag written
+    // into it -- the same reason the autofit choice is logged
+    // `/autofit` and not `/normAutofit`.
+    if edit.bullet_size.is_some() {
+        changeset.record_touch(part_name, path("/buSz"))?;
+    }
+    if edit.bullet_color.is_some() {
+        changeset.record_touch(part_name, path("/buClr"))?;
+    }
+    if edit.bullet_font.is_some() {
+        changeset.record_touch(part_name, path("/buFont"))?;
     }
     Ok((final_bytes, changeset))
 }
@@ -7119,6 +7156,15 @@ pub fn set_body_props_and_reserialize_recording(
     }
     if edit.vert.is_some() {
         changeset.record_touch(part_name, path("@vert"))?;
+    }
+    if edit.num_col.is_some() {
+        changeset.record_touch(part_name, path("@numCol"))?;
+    }
+    if edit.spc_col.is_some() {
+        changeset.record_touch(part_name, path("@spcCol"))?;
+    }
+    if edit.anchor_ctr.is_some() {
+        changeset.record_touch(part_name, path("@anchorCtr"))?;
     }
     if edit.autofit.is_some() {
         changeset.record_touch(part_name, path("/autofit"))?;

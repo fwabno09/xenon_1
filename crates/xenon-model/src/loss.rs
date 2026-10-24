@@ -876,6 +876,30 @@ pub enum EditOpKind {
     /// `a:spcPts`) and its `@val` are rows beneath a node that is itself
     /// fresh, so nothing under it can be a loss.
     ParagraphSpacingSet,
+    /// [`crate::edit::set_paragraph_props_and_reserialize_recording`]
+    /// with one of the three bullet-PRESENTATION children set.
+    /// Contract: the fresh `a:buSzPct`/`a:buSzPts`/`a:buClr`/`a:buFont`
+    /// under the target paragraph's own `a:pPr`, everything inside it,
+    /// the removal of the one it replaced, and -- when the paragraph had
+    /// no `a:pPr` -- a fresh one.
+    ///
+    /// **One variant for three ops**, the same call
+    /// [`EditOpKind::ParagraphSpacingSet`] makes one slot over and for
+    /// the same reason: three `a:pPr` children written by one
+    /// orchestrator, one [`crate::emit::ParaPropsEdit`] field each, and
+    /// no delta row reachable from one op that the other two's clauses
+    /// would wrongly excuse (each op sets exactly its own field; the
+    /// emitter writes only fields that are `Some`).
+    ///
+    /// Distinct from [`EditOpKind::ParagraphBulletSet`], which is the
+    /// bullet CHOICE itself (`a:buNone`/`a:buChar`/`a:buAutoNum`) --
+    /// what the bullet IS, rather than how it is drawn. The two are
+    /// separate slots in ECMA's own sequence and separate ops here.
+    ///
+    /// A PREFIX clause, for [`EditOpKind::ShapeGradientSet`]'s reason:
+    /// `a:buClr`'s colour child and its `@val` are rows beneath a node
+    /// that is itself fresh, so nothing under it can be a loss.
+    ParagraphBulletStyleSet,
     /// [`crate::edit::set_shape_gradient_and_reserialize_recording`].
     /// Contract: the fresh `a:gradFill` under the target shape's own
     /// `p:spPr`, everything inside it, and — when the shape already had a
@@ -909,14 +933,14 @@ pub enum EditOpKind {
     ShapePictureSet,
     /// [`crate::edit::set_body_props_and_reserialize_recording`].
     /// Contract: an attribute add/change on the target shape's own
-    /// `p:txBody/a:bodyPr`, limited to the six scalar attributes
-    /// [`crate::edit::BodyPropsEdit`] can write.
+    /// `p:txBody/a:bodyPr`, limited to the ten scalar attributes
+    /// [`crate::edit::BodyPropsEdit`] can write, plus its autofit child.
     ///
-    /// **One variant for three ops**, unlike the field-per-variant rule
-    /// the run/transform ops follow. The anchor, wrap and inset ops all
+    /// **One variant for every `a:bodyPr` op**, unlike the
+    /// field-per-variant rule the run/transform ops follow. They all
     /// rewrite one element's start tag through one orchestrator, and the
-    /// attribute list below is already exhaustive -- splitting it three
-    /// ways would restate the same closed set three times without
+    /// attribute list below is already exhaustive -- splitting it per op
+    /// would restate the same closed set many times over without
     /// narrowing anything, since no delta row can name an attribute
     /// `BodyPropsEdit` cannot write.
     ///
@@ -3193,10 +3217,25 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                         .any(|tag| inserted_tag(tag) || removed_tag(tag)))
                 || under_spacing
         }
+        EditOpKind::ParagraphBulletStyleSet => {
+            // `a:buSzPct` and `a:buSzPts` are one ECMA slot under two
+            // tags, so both are listed: changing the unit removes one
+            // and inserts the other.
+            let bullet_style_tags = ["a:buSzPct", "a:buSzPts", "a:buClr", "a:buFont"];
+            let under_bullet_style = bullet_style_tags
+                .iter()
+                .any(|tag| delta.path.starts_with(&format!("{p_pr}/{tag}#0")));
+            (delta.path == target_path && inserted_tag("a:pPr"))
+                || (delta.path == p_pr
+                    && bullet_style_tags
+                        .iter()
+                        .any(|tag| inserted_tag(tag) || removed_tag(tag)))
+                || under_bullet_style
+        }
         EditOpKind::BodyPropsSet => {
-            // The six insets/anchor/wrap attributes and `@vert`, plus the
-            // autofit CHILD -- one of three tags, replacing whichever of
-            // the three was there.
+            // Every attribute `BodyPropsEdit` can write, plus the autofit
+            // CHILD -- one of three tags, replacing whichever of the
+            // three was there.
             let autofit_tags = ["a:noAutofit", "a:spAutoFit", "a:normAutofit"];
             (delta.path == body_pr
                 && (attr_touch("anchor")
@@ -3205,7 +3244,10 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                     || attr_touch("lIns")
                     || attr_touch("tIns")
                     || attr_touch("rIns")
-                    || attr_touch("bIns")))
+                    || attr_touch("bIns")
+                    || attr_touch("numCol")
+                    || attr_touch("spcCol")
+                    || attr_touch("anchorCtr")))
                 || (delta.path == body_pr
                     && autofit_tags
                         .iter()

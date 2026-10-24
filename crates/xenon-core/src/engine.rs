@@ -3597,7 +3597,7 @@ impl Engine {
                 ..
             } => {
                 let (part, shape_id) = one(target, op.name())?;
-                self.set_paragraph_props(part, shape_id, *paragraph, *edit)?;
+                self.set_paragraph_props(part, shape_id, *paragraph, edit.clone())?;
                 Ok(None)
             }
             // The three `a:bodyPr` ops, same one-variant-many-names shape
@@ -4570,6 +4570,260 @@ mod tests {
             "an attribute edit must not rewrite the bullet child"
         );
         assert!(xml.contains(r#"lvl="2""#), "and the attribute landed:\n{xml}");
+    }
+
+    /// **Every one of the six parity ops declares what it dirtied.**
+    ///
+    /// The same guard `the_five_later_ops_declare_the_part_they_dirty`
+    /// keeps one batch back, for the same reason: an op can write
+    /// perfect XML and record no `ChangeSet` touch, and nothing about
+    /// the resulting document looks wrong -- only the audit trail is
+    /// silent. That gap shipped once; this is what stops it shipping
+    /// again.
+    #[test]
+    fn the_six_parity_ops_declare_the_part_they_dirty() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, what) in [
+            (
+                format!(r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"double"}}}}]}}"#),
+                "underline style",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}}]}}"#),
+                "bullet size",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}]}}"#),
+                "bullet colour",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}]}}"#),
+                "bullet font",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":2,"gap_emu":228600}}}}]}}"#),
+                "text columns",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_text_anchor_center":{{"target":"{shape}","center":true}}}}]}}"#),
+                "block centring",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            let result = engine.apply_transaction(&txn).expect("applies");
+            assert!(
+                result.contains("/ppt/slides/slide1.xml"),
+                "{what} rewrote the slide but declared no dirty part: {result}"
+            );
+        }
+    }
+
+    /// **The three bullet-presentation children land in ECMA's own
+    /// sequence, among the spacing children that precede them.**
+    ///
+    /// `CT_TextParagraphProperties` runs `a:lnSpc`, `a:spcBef`,
+    /// `a:spcAft`, then bullet COLOUR, bullet SIZE, bullet TYPEFACE,
+    /// then the bullet choice itself and `a:tabLst`. Six separate ops
+    /// write into that one sequence, in whatever order a caller sends
+    /// them; getting the order wrong yields a file PowerPoint refuses to
+    /// open, which no attribute-level check would notice.
+    #[test]
+    fn bullet_presentation_lands_in_schema_order() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        // Deliberately the reverse of schema order, and interleaved with
+        // the spacing children and the bullet choice, so this fails
+        // unless the emitter imposes the order itself.
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_paragraph_bullet":{{"target":"{shape}:p0","bullet":{{"char":"-"}}}}}},
+                {{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}},
+                {{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}},
+                {{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}},
+                {{"set_paragraph_space_after":{{"target":"{shape}:p0","points":6}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("all five must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+
+        assert!(xml.contains(r#"<a:buClr><a:srgbClr val="FF3B30"/></a:buClr>"#), "{xml}");
+        assert!(xml.contains(r#"<a:buSzPct val="80000"/>"#), "{xml}");
+        assert!(xml.contains(r#"<a:buFont typeface="Wingdings"/>"#), "{xml}");
+
+        let aft = xml.find("<a:spcAft>").expect("a:spcAft");
+        let clr = xml.find("<a:buClr>").expect("a:buClr");
+        let sz = xml.find("<a:buSzPct").expect("a:buSzPct");
+        let font = xml.find("<a:buFont").expect("a:buFont");
+        let bullet = xml.find("<a:buChar").expect("a:buChar");
+        assert!(
+            aft < clr && clr < sz && sz < font && font < bullet,
+            "a:spcAft < a:buClr < a:buSzPct < a:buFont < a:buChar:\n{xml}"
+        );
+    }
+
+    /// The same six children, written one transaction at a time.
+    ///
+    /// Not a duplicate of the test above. There, every child is fresh in
+    /// one pass and keeps the order the emitter appended it in; here each
+    /// op meets siblings that already carry ordinals from the previous
+    /// serialize, which is the path `merged_content` orders rather than
+    /// the path that just appends -- and it is how the viewer sends them,
+    /// one control at a time.
+    #[test]
+    fn bullet_presentation_survives_one_op_at_a_time() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        for op in [
+            format!(r#"{{"set_paragraph_bullet":{{"target":"{shape}:p0","bullet":{{"char":"-"}}}}}}"#),
+            format!(r#"{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}"#),
+            format!(r#"{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}}"#),
+            format!(r#"{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}"#),
+        ] {
+            engine
+                .apply_transaction(&format!(r#"{{"ops":[{op}]}}"#))
+                .unwrap_or_else(|e| panic!("{op} must apply: {e}"));
+        }
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+
+        // Every one of the four survives the three that followed it --
+        // the erase-the-previous-op failure mode the `a:bodyPr`
+        // attribute table shipped with, one element level down.
+        for fragment in [
+            r#"<a:buClr><a:srgbClr val="FF3B30"/></a:buClr>"#,
+            r#"<a:buSzPct val="80000"/>"#,
+            r#"<a:buFont typeface="Wingdings"/>"#,
+            r#"<a:buChar"#,
+        ] {
+            assert!(xml.contains(fragment), "{fragment} missing:\n{xml}");
+        }
+
+        let clr = xml.find("<a:buClr>").expect("a:buClr");
+        let sz = xml.find("<a:buSzPct").expect("a:buSzPct");
+        let font = xml.find("<a:buFont").expect("a:buFont");
+        let bullet = xml.find("<a:buChar").expect("a:buChar");
+        assert!(
+            clr < sz && sz < font && font < bullet,
+            "schema order holds across transactions too:\n{xml}"
+        );
+    }
+
+    /// **The underline vocabulary past on/off.**
+    ///
+    /// `set_run_style{underline:true}` writes `sng`; the other fifteen
+    /// ECMA styles had no op at all, although the model has carried all
+    /// eighteen since the `a:rPr` lift. Each accepted spelling is tried
+    /// against the engine rather than against a copy of the table, so a
+    /// name that is listed but unparseable fails here.
+    #[test]
+    fn underline_reaches_the_full_ecma_vocabulary() {
+        let shape = "5329802510274a490de252469825e827";
+
+        let mut engine = open_real_fixture("one-title.pptx");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"double"}}}}]}}"#
+            ))
+            .expect("a double underline must apply");
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        assert!(xml.contains(r#"u="dbl""#), "{xml}");
+
+        for (spelling, _) in crate::transaction::SUPPORTED_UNDERLINES {
+            let mut engine = open_real_fixture("one-title.pptx");
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"{spelling}"}}}}]}}"#
+                ))
+                .unwrap_or_else(|e| panic!("{spelling} is offered but refused: {e}"));
+        }
+    }
+
+    /// Columns and block-centring are `a:bodyPr` attributes like the
+    /// insets, and must survive one another the way the direction and
+    /// autofit ops already do.
+    #[test]
+    fn columns_and_block_centring_share_body_pr() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_shape_text_columns":{{"target":"{shape}","count":2,"gap_emu":228600}}}},
+                {{"set_shape_text_anchor_center":{{"target":"{shape}","center":true}}}},
+                {{"set_shape_text_inset":{{"target":"{shape}","left_emu":91440}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("all three must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        // Each op rebuilds the whole start tag, so this is the guard
+        // against the erase-the-previous-op bug the inset table had.
+        for attr in [r#"numCol="2""#, r#"spcCol="228600""#, r#"anchorCtr="1""#, r#"lIns="91440""#] {
+            assert!(xml.contains(attr), "{attr} missing:\n{xml}");
+        }
+    }
+
+    /// Each parity op's own range, refused rather than written.
+    ///
+    /// `a:buSzPct` is `ST_TextBulletSizePercent` (25%..=400%) and
+    /// `@numCol` is 1..=16 -- narrower than the spacing ranges next door,
+    /// so reusing those would have let a caller author a schema-invalid
+    /// slide that opens nowhere.
+    #[test]
+    fn the_parity_ops_refuse_values_outside_their_ranges() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, why) in [
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":0}}}}]}}"#),
+                "a bullet of no size (that is set_paragraph_bullet none)",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":500}}}}]}}"#),
+                "a bullet past 400%",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80,"points":12}}}}]}}"#),
+                "both units at once",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":0}}}}]}}"#),
+                "no columns at all",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":99}}}}]}}"#),
+                "more columns than ECMA allows",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}"}}}}]}}"#),
+                "neither count nor gap",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"squiggly"}}}}]}}"#),
+                "an underline style that does not exist",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":""}}}}]}}"#),
+                "a bullet font with no name",
+            ),
+            (
+                // Doubled hashes: the colour itself carries the
+                // quote-hash sequence that closes a single-hash raw
+                // string, which is exactly the mistake this case is
+                // here to catch a caller making.
+                format!(r##"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"#FF0000"}}}}]}}"##),
+                "a colour with a leading hash",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            assert!(
+                engine.apply_transaction(&txn).is_err(),
+                "{why} must be refused"
+            );
+        }
     }
 
     /// A gradient reaches the document in the schema's own child order.

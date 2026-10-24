@@ -813,6 +813,27 @@
           </select>
           <label for="tSpc">Spacing</label><input id="tSpc" type="number" step="10" placeholder="centipt">
           <label for="tBase">Baseline</label><input id="tBase" type="number" step="5000" placeholder="pct1000">
+          <label for="tULine">Underline</label>
+          <select id="tULine">
+            <option value="none">None</option>
+            <option value="single">Single</option>
+            <option value="double">Double</option>
+            <option value="heavy">Heavy</option>
+            <option value="words">Words only</option>
+            <option value="dotted">Dotted</option>
+            <option value="dotted_heavy">Dotted heavy</option>
+            <option value="dash">Dashed</option>
+            <option value="dash_heavy">Dashed heavy</option>
+            <option value="dash_long">Long dash</option>
+            <option value="dash_long_heavy">Long dash heavy</option>
+            <option value="dot_dash">Dot dash</option>
+            <option value="dot_dash_heavy">Dot dash heavy</option>
+            <option value="dot_dot_dash">Dot dot dash</option>
+            <option value="dot_dot_dash_heavy">Dot dot dash heavy</option>
+            <option value="wavy">Wavy</option>
+            <option value="wavy_heavy">Wavy heavy</option>
+            <option value="wavy_double">Wavy double</option>
+          </select>
         </div>
         <div class="btnRow">
           <button id="styB"><b>B</b></button>
@@ -827,12 +848,19 @@
           <button id="applyCaps">Caps</button>
           <button id="applySpc">Spacing</button>
           <button id="applyBase">Baseline</button>
+          <button id="applyULine">Underline style</button>
         </div>
         <details class="why"><summary>About these values</summary>
           <p>B/I/U toggle against that run&rsquo;s current state, read from the engine.</p>
           <p>Spacing is letter spacing in centipoints (negative tightens). Baseline is a shift
           in thousandths of a percent &mdash; <code>30000</code> is superscript,
           <code>-25000</code> subscript, <code>0</code> back on the line.</p>
+          <p>The <b>U</b> button is a plain on/off and writes a single underline. The
+          <em>Underline style</em> list is the rest of the format&rsquo;s own eighteen
+          &mdash; double, wavy, dotted and the heavy variants. Measured against this
+          build: single and double each draw their own line, and every other style draws
+          the single one. They are all written to the file faithfully; the preview just
+          cannot tell fifteen of them apart yet.</p>
         </details>
 
         <h2>Paragraph</h2>
@@ -883,6 +911,16 @@
           <button id="bulDot">&bull; Bullet</button>
           <button id="bulNum">1. Numbered</button>
         </div>
+        <div class="fieldGrid">
+          <label for="pBulSz">Bullet size</label><input id="pBulSz" type="number" min="25" max="400" step="5" placeholder="% of text">
+          <label for="pBulClr">Bullet colour</label><input id="pBulClr" type="text" placeholder="RRGGBB">
+          <label for="pBulFont">Bullet font</label><input id="pBulFont" type="text" placeholder="e.g. Wingdings">
+        </div>
+        <div class="btnRow">
+          <button id="applyBulSz">Bullet size</button>
+          <button id="applyBulClr">Bullet colour</button>
+          <button id="applyBulFont">Bullet font</button>
+        </div>
         <details class="why"><summary>About alignment, spacing, indents and bullets</summary>
           <p>Line spacing is a multiple of the line&rsquo;s own height; space before and after
           are whole points between paragraphs. All three are per-paragraph, so a document-wide
@@ -892,6 +930,10 @@
           <p>&ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute. &ldquo;No
           bullet&rdquo; writes an explicit override; there is no op to return a paragraph to
           inheriting one.</p>
+          <p>Bullet size, colour and font are the bullet&rsquo;s own, independent of the
+          text&rsquo;s &mdash; PowerPoint&rsquo;s &ldquo;Bullets and Numbering&rdquo; dialog,
+          three ops here because each is a separate slot the others need not be restated
+          for. Size is a percentage of the text, 25 to 400.</p>
         </details>
 
         <h2>Text box</h2>
@@ -922,6 +964,13 @@
             <option value="shrink">Shrink the text</option>
             <option value="resize">Grow the shape</option>
           </select>
+          <label for="bCols">Columns</label><input id="bCols" type="number" min="1" max="16" step="1" placeholder="1&ndash;16">
+          <label for="bColGap">Column gap</label><input id="bColGap" type="number" min="0" step="45720" placeholder="EMU">
+          <label for="bCtr">Centre block</label>
+          <select id="bCtr">
+            <option value="false">Against the inset</option>
+            <option value="true">Centred in the box</option>
+          </select>
           <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
           <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
           <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
@@ -933,12 +982,25 @@
           <button id="applyInset">Insets</button>
           <button id="applyVert">Direction</button>
           <button id="applyAutofit">Overflow</button>
+          <button id="applyCols">Columns</button>
+          <button id="applyCtr">Centre block</button>
         </div>
+        <details class="why"><summary>About columns and centring</summary>
+          <p>Columns flow the box&rsquo;s text down one column and on to the next, with the
+          gap between them in EMU (914400 to the inch). Setting the gap alone is allowed:
+          a box that is already two-column need not say &ldquo;two&rdquo; again.</p>
+          <p>Three different things are called centring. <em>Align&nbsp;center</em> centres
+          each line inside the text block; <em>Anchor&nbsp;middle</em> centres the block
+          vertically; <em>Centre block</em> centres the block itself horizontally, which
+          shows only when the longest line is narrower than the box.</p>
+        </details>
         <div class="hint warn" id="previewGap"><b>Not all of these change the preview.</b>
           The engine writes every one of them into the file, and PowerPoint and
           LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
           small/all caps, letter spacing, highlight, outline level, indents, right-to-left
-          direction, wrap, rotated text, or shrink-to-fit. Those edits are real and they are
+          direction, wrap, rotated text, shrink-to-fit, bullet colour, bullet font,
+          text columns, block centring, or underline styles past single and double
+          (a wavy underline is drawn as a plain one). Those edits are real and they are
           saved; this page just cannot show them to you yet. (Shrink-to-fit in particular is
           a request, not a measurement: the file records &ldquo;shrink if needed&rdquo; and
           leaves the scale to whatever lays the text out.)</div>
@@ -1155,7 +1217,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · add slides, titles and slide backgrounds (the engine’s forty-five ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · add slides, titles and slide backgrounds (the engine’s fifty-one ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -3080,6 +3142,47 @@ async function applyBase() {
   await runOp("set_run_baseline", { baseline_pct1000: v });
 }
 
+async function applyBulSz() {
+  const v = numOrNull("pBulSz");
+  // Checked here as well as in the engine so the message names the
+  // range rather than echoing an E_RANGE record.
+  if (v === null || v < 25 || v > 400) {
+    logEdit("bullet size is a percentage of the text, 25 to 400", "bad");
+    return;
+  }
+  await shapeOp("set_paragraph_bullet_size", paraTarget(), { percent: v });
+}
+
+async function applyBulClr() {
+  const hex = normHex("pBulClr");
+  if (!hex) { logEdit("bullet colour must be six hex digits (RRGGBB)", "bad"); return; }
+  await shapeOp("set_paragraph_bullet_color", paraTarget(), { color_rgb: hex });
+}
+
+async function applyBulFont() {
+  const typeface = $("pBulFont").value.trim();
+  if (!typeface) { logEdit("name a bullet font first", "bad"); return; }
+  await shapeOp("set_paragraph_bullet_font", paraTarget(), { typeface });
+}
+
+/// Columns: a count, a gap, or both -- the op takes either alone.
+async function applyCols() {
+  if (!selectedId) return;
+  const op = { target: selectedId };
+  const count = numOrNull("bCols");
+  if (count !== null) {
+    if (count < 1 || count > 16) { logEdit("columns must be 1 to 16", "bad"); return; }
+    op.count = count;
+  }
+  const gap = numOrNull("bColGap");
+  if (gap !== null) op.gap_emu = gap;
+  if (Object.keys(op).length === 1) {
+    logEdit("set_shape_text_columns: type a count, a gap, or both", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_text_columns: op }] }, "set_shape_text_columns");
+}
+
 async function applyLvl() {
   const v = numOrNull("pLvl");
   if (v === null || v < 0 || v > 8) { logEdit("level must be 0 to 8", "bad"); return; }
@@ -3478,6 +3581,14 @@ $("applyVert").addEventListener("click", () =>
   shapeOp("set_shape_text_vertical", selectedId, { vert: $("bVert").value }));
 $("applyAutofit").addEventListener("click", () =>
   shapeOp("set_shape_autofit", selectedId, { autofit: $("bAutofit").value }));
+$("applyULine").addEventListener("click", () =>
+  runOp("set_run_underline", { underline: $("tULine").value }));
+$("applyBulSz").addEventListener("click", applyBulSz);
+$("applyBulClr").addEventListener("click", applyBulClr);
+$("applyBulFont").addEventListener("click", applyBulFont);
+$("applyCols").addEventListener("click", applyCols);
+$("applyCtr").addEventListener("click", () =>
+  shapeOp("set_shape_text_anchor_center", selectedId, { center: $("bCtr").value === "true" }));
 $("homeBtn").addEventListener("click", goHome);
 $("startOpen").addEventListener("click", openPicker);
 $("startNew").addEventListener("click", newDeck);

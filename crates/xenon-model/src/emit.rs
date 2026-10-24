@@ -1063,6 +1063,19 @@ pub struct BodyPropsEdit {
     pub inset_b: Option<i64>,
     /// `@vert` — which way the text runs in the box.
     pub vert: Option<VertKind>,
+    /// `@numCol` — how many columns the text flows down before wrapping
+    /// to the next. ECMA bounds this at 1..=16.
+    pub num_col: Option<u8>,
+    /// `@spcCol` in EMU — the gap between those columns. Meaningless
+    /// without `num_col`, but writable alone: a caller adjusting the gap
+    /// of a box that already has columns should not have to restate the
+    /// count.
+    pub spc_col: Option<i64>,
+    /// `@anchorCtr` — whether the text block is centred HORIZONTALLY as
+    /// a block within the box. Distinct from `@algn`, which centres each
+    /// line within the block, and from `@anchor`, which is the vertical
+    /// axis.
+    pub anchor_ctr: Option<bool>,
     /// The autofit CHILD (`a:noAutofit`/`a:spAutoFit`/`a:normAutofit`) —
     /// what happens when the text does not fit its box.
     pub autofit: Option<AutofitKind>,
@@ -1079,6 +1092,9 @@ impl BodyPropsEdit {
             && self.inset_r.is_none()
             && self.inset_b.is_none()
             && self.vert.is_none()
+            && self.num_col.is_none()
+            && self.spc_col.is_none()
+            && self.anchor_ctr.is_none()
             && self.autofit.is_none()
     }
 }
@@ -1096,7 +1112,10 @@ impl BodyPropsEdit {
 /// The other four have no such state and do not pretend to: there is no
 /// op here that removes `@lvl`, so none of them can express it, and the
 /// type says that rather than accepting a value it would quietly ignore.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+// NOT `Copy`: `bullet_font` is an owned typeface name. Same trade as
+// `RunStyleEdit` and `FillWrite` made before it -- the struct is moved
+// once per edit, so the marker bought nothing worth contorting it to keep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParaPropsEdit {
     /// `@algn` — set, cleared, or left alone.
     pub align: AlignEdit,
@@ -1119,6 +1138,19 @@ pub struct ParaPropsEdit {
     pub space_before: Option<PctOrPts>,
     /// `a:spcAft` — space below the paragraph.
     pub space_after: Option<PctOrPts>,
+    /// `a:buSzPct`/`a:buSzPts` — how big the bullet is drawn, relative
+    /// to the text or in absolute points.
+    pub bullet_size: Option<PctOrPts>,
+    /// `a:buClr` — the bullet's own colour.
+    ///
+    /// The `(r, g, b)` triplet [`RunStyleEdit::highlight_rgb`] already
+    /// takes, not the pre-encoded `[u8; 6]` the shape-fill path carries:
+    /// that encoding exists so [`FillWrite`] could stay `Copy`, a trade
+    /// this struct already gave up, and a caller one crate over should
+    /// not have to know how this file spells a colour.
+    pub bullet_color: Option<(u8, u8, u8)>,
+    /// `a:buFont@typeface` — the face the bullet glyph is taken from.
+    pub bullet_font: Option<String>,
 }
 
 /// `@algn`'s three states — see [`ParaPropsEdit::align`].
@@ -1160,7 +1192,12 @@ impl ParaPropsEdit {
     /// what it was before spacing existed.
     #[must_use]
     pub fn touches_spacing(&self) -> bool {
-        self.line_spacing.is_some() || self.space_before.is_some() || self.space_after.is_some()
+        self.line_spacing.is_some()
+            || self.space_before.is_some()
+            || self.space_after.is_some()
+            || self.bullet_size.is_some()
+            || self.bullet_color.is_some()
+            || self.bullet_font.is_some()
     }
 
     /// True when this edit would need an `a:pPr` that does not exist yet.
@@ -5953,6 +5990,24 @@ fn render_spacing_xml(tag: &str, value: PctOrPts) -> Vec<u8> {
     format!(r#"<{tag}><{leaf} val="{val}"/></{tag}>"#).into_bytes()
 }
 
+/// `a:buSzPct`/`a:buSzPts` — a DIRECT leaf carrying `@val`, unlike the
+/// three spacing children, which wrap theirs. See
+/// [`crate::tree::BulletSize`]'s own doc comment for that distinction.
+fn render_bullet_size_xml(value: PctOrPts) -> Vec<u8> {
+    let (tag, val) = match value {
+        PctOrPts::Pct(v) => ("a:buSzPct", v),
+        PctOrPts::Pts(v) => ("a:buSzPts", v),
+    };
+    format!(r#"<{tag} val="{val}"/>"#).into_bytes()
+}
+
+/// `a:buClr` — a colour wrapper, the same shape as `a:solidFill`.
+/// Upper-case hex, matching every other `a:srgbClr@val` this module
+/// writes.
+fn render_bullet_color_xml((r, g, b): (u8, u8, u8)) -> Vec<u8> {
+    format!(r#"<a:buClr><a:srgbClr val="{r:02X}{g:02X}{b:02X}"/></a:buClr>"#).into_bytes()
+}
+
 /// `a:pPr`'s own children, rebuilt with whichever spacing children this
 /// edit replaces or inserts.
 ///
@@ -6003,10 +6058,33 @@ fn emit_para_props_children(
         edit.space_after,
         "a:spcAft",
     ));
-    for existing in [
+    // `a:buClr`, `a:buSzPct|Pts` and `a:buFont` are writable the same
+    // way, each keeping its predecessor's ordinal when it replaces one.
+    // ECMA's sequence runs colour, size, font, then the bullet choice
+    // itself, then `a:tabLst`.
+    let child = |existing: Option<ChildRef>, bytes: Option<Vec<u8>>| match (bytes, existing) {
+        (Some(bytes), existing) => Some(RawTypedChild {
+            ordinal: existing.map(|e| e.ordinal),
+            bytes,
+        }),
+        (None, Some(existing)) => Some(raw_typed(tree, existing)),
+        (None, None) => None,
+    };
+    out.extend(child(
         props.bullet_clr.as_ref().map(|v| v.at),
+        edit.bullet_color.map(render_bullet_color_xml),
+    ));
+    out.extend(child(
         props.bullet_size.as_ref().map(|v| v.at),
+        edit.bullet_size.map(render_bullet_size_xml),
+    ));
+    out.extend(child(
         props.bullet_font.as_ref().map(|v| v.at),
+        edit.bullet_font
+            .as_deref()
+            .map(|t| format!(r#"<a:buFont typeface="{}"/>"#, escape_attr_value(t)).into_bytes()),
+    ));
+    for existing in [
         props.bullet.as_ref().map(|v| v.at),
         props.tab_lst.as_ref().map(|v| v.at),
     ]
@@ -6066,7 +6144,7 @@ fn build_body_pr_start_tag(
         return Vec::new();
     };
 
-    let table: [(&[u8], Option<Vec<u8>>); 7] = [
+    let table: [(&[u8], Option<Vec<u8>>); 10] = [
         (
             b"anchor",
             edit.anchor.map(|v| anchor_kind_str(v).as_bytes().to_vec()),
@@ -6083,9 +6161,19 @@ fn build_body_pr_start_tag(
         (b"tIns", edit.inset_t.map(|v| v.to_string().into_bytes())),
         (b"rIns", edit.inset_r.map(|v| v.to_string().into_bytes())),
         (b"bIns", edit.inset_b.map(|v| v.to_string().into_bytes())),
+        (b"numCol", edit.num_col.map(|v| v.to_string().into_bytes())),
+        (b"spcCol", edit.spc_col.map(|v| v.to_string().into_bytes())),
+        // `@anchorCtr` is ECMA `xsd:boolean`. Written `1`/`0` rather
+        // than `true`/`false`, the spelling every other boolean
+        // attribute this module writes uses.
+        (
+            b"anchorCtr",
+            edit.anchor_ctr
+                .map(|v| if v { b"1".to_vec() } else { b"0".to_vec() }),
+        ),
     ];
 
-    let mut seen = [false; 7];
+    let mut seen = [false; 10];
     let mut out = Vec::with_capacity(64);
     out.push(b'<');
     out.extend_from_slice(name);
@@ -6239,6 +6327,17 @@ fn synthesize_para_props_xml(edit: &ParaPropsEdit) -> Vec<u8> {
         if let Some(value) = value {
             out.extend_from_slice(&render_spacing_xml(tag, value));
         }
+    }
+    if let Some(hex) = edit.bullet_color {
+        out.extend_from_slice(&render_bullet_color_xml(hex));
+    }
+    if let Some(value) = edit.bullet_size {
+        out.extend_from_slice(&render_bullet_size_xml(value));
+    }
+    if let Some(face) = edit.bullet_font.as_deref() {
+        out.extend_from_slice(
+            format!(r#"<a:buFont typeface="{}"/>"#, escape_attr_value(face)).into_bytes().as_slice(),
+        );
     }
     out.extend_from_slice(b"</a:pPr>");
     out

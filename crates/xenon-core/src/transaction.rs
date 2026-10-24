@@ -98,7 +98,9 @@ use xenon_model::tree::{CapsKind, StrikeKind};
 // The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
 use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradientEdit};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
-use xenon_model::tree::{AnchorKind, AutofitKind, PctOrPts, VertKind, WrapKind};
+use xenon_model::tree::{
+    AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind,
+};
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{array_elements, decode_base64, object_fields, parse_string};
@@ -134,6 +136,17 @@ pub(crate) enum RunAttrOp {
     /// `set_run_highlight{target, color_rgb}` — the highlight behind the
     /// text, as `"RRGGBB"`.
     Highlight,
+    /// `set_run_underline{target, underline}` — the underline STYLE, the
+    /// whole [`UnderlineKind`] vocabulary.
+    ///
+    /// **Why this exists next to `set_run_style`'s own boolean.** That op
+    /// takes `underline: true|false` and writes `sng`/`none`, which is
+    /// what most callers want and all they can say. The other fifteen
+    /// values — a double underline above all — were unreachable through
+    /// any op, although the model has carried all eighteen since the
+    /// `a:rPr` lift and the renderer draws them. This op is the rest of
+    /// that vocabulary, not a replacement for the boolean.
+    Underline,
 }
 
 impl RunAttrOp {
@@ -146,6 +159,7 @@ impl RunAttrOp {
             RunAttrOp::Baseline => "set_run_baseline",
             RunAttrOp::Font => "set_run_font",
             RunAttrOp::Highlight => "set_run_highlight",
+            RunAttrOp::Underline => "set_run_underline",
         }
     }
 }
@@ -169,6 +183,21 @@ pub(crate) enum ParaAttrOp {
     SpaceBefore,
     /// `set_paragraph_space_after{target, percent?|points?}`.
     SpaceAfter,
+    /// `set_paragraph_bullet_size{target, percent?|points?}` — how big
+    /// the bullet glyph is drawn, relative to the text or absolutely.
+    BulletSize,
+    /// `set_paragraph_bullet_color{target, color_rgb}` — the bullet's
+    /// own colour, independent of the text's.
+    BulletColor,
+    /// `set_paragraph_bullet_font{target, typeface}` — the face the
+    /// bullet glyph is taken from, independent of the text's.
+    ///
+    /// These three are one dialog in every competitor (PowerPoint's
+    /// "Bullets and Numbering", Slides' bullet submenu) and three ops
+    /// here, for the same reason the spacing children are three: each is
+    /// a separate `a:pPr` child with its own slot, and a caller changing
+    /// the colour should not have to restate the size.
+    BulletFont,
 }
 
 impl ParaAttrOp {
@@ -181,6 +210,9 @@ impl ParaAttrOp {
             ParaAttrOp::LineSpacing => "set_paragraph_line_spacing",
             ParaAttrOp::SpaceBefore => "set_paragraph_space_before",
             ParaAttrOp::SpaceAfter => "set_paragraph_space_after",
+            ParaAttrOp::BulletSize => "set_paragraph_bullet_size",
+            ParaAttrOp::BulletColor => "set_paragraph_bullet_color",
+            ParaAttrOp::BulletFont => "set_paragraph_bullet_font",
         }
     }
 }
@@ -205,6 +237,21 @@ pub(crate) enum BodyAttrOp {
     /// `set_shape_autofit{target, autofit}` — what happens when the text
     /// does not fit.
     Autofit,
+    /// `set_shape_text_columns{target, count?, gap_emu?}` — how many
+    /// columns the text flows down, and the gap between them. Both
+    /// optional individually, at least one required: they are one
+    /// concept, and a caller widening the gutter of a box that is
+    /// already two-column should not have to say "two" again.
+    Columns,
+    /// `set_shape_text_anchor_center{target, center}` — whether the text
+    /// block is centred HORIZONTALLY as a block inside the box.
+    ///
+    /// **Three different things are called "centring" here, and this is
+    /// the third.** `set_paragraph_align center` centres each line
+    /// within the text block; `set_shape_text_anchor middle` centres the
+    /// block vertically; this centres the block itself horizontally,
+    /// which matters when the longest line is narrower than the box.
+    AnchorCenter,
 }
 
 impl BodyAttrOp {
@@ -216,6 +263,8 @@ impl BodyAttrOp {
             BodyAttrOp::Inset => "set_shape_text_inset",
             BodyAttrOp::Vertical => "set_shape_text_vertical",
             BodyAttrOp::Autofit => "set_shape_autofit",
+            BodyAttrOp::Columns => "set_shape_text_columns",
+            BodyAttrOp::AnchorCenter => "set_shape_text_anchor_center",
         }
     }
 }
@@ -275,6 +324,46 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     // The rest of `a:bodyPr`.
     "set_shape_text_vertical",
     "set_shape_autofit",
+    // Competitor parity: text styling every other editor offers and this
+    // engine's model already carried, with no op reaching it.
+    "set_run_underline",
+    "set_paragraph_bullet_size",
+    "set_paragraph_bullet_color",
+    "set_paragraph_bullet_font",
+    "set_shape_text_columns",
+    "set_shape_text_anchor_center",
+];
+
+/// `set_run_underline`'s accepted values, paired with the
+/// [`UnderlineKind`] each names, so the list a refusal prints and the
+/// list the parser accepts cannot drift apart.
+///
+/// Every one of ECMA's eighteen `ST_TextUnderlineType` values is here
+/// under its own spelling; the common few also answer to a friendlier
+/// one (`"single"` for `sng`, `"double"` for `dbl`). The underscored
+/// aliases follow `set_paragraph_align`'s own `justify_low`
+/// convention rather than ECMA's camelCase.
+pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
+    ("none", UnderlineKind::None),
+    ("single", UnderlineKind::Single),
+    ("sng", UnderlineKind::Single),
+    ("double", UnderlineKind::Double),
+    ("dbl", UnderlineKind::Double),
+    ("heavy", UnderlineKind::Heavy),
+    ("words", UnderlineKind::Words),
+    ("dotted", UnderlineKind::Dotted),
+    ("dotted_heavy", UnderlineKind::DottedHeavy),
+    ("dash", UnderlineKind::Dash),
+    ("dash_heavy", UnderlineKind::DashHeavy),
+    ("dash_long", UnderlineKind::DashLong),
+    ("dash_long_heavy", UnderlineKind::DashLongHeavy),
+    ("dot_dash", UnderlineKind::DotDash),
+    ("dot_dash_heavy", UnderlineKind::DotDashHeavy),
+    ("dot_dot_dash", UnderlineKind::DotDotDash),
+    ("dot_dot_dash_heavy", UnderlineKind::DotDotDashHeavy),
+    ("wavy", UnderlineKind::Wavy),
+    ("wavy_heavy", UnderlineKind::WavyHeavy),
+    ("wavy_double", UnderlineKind::WavyDouble),
 ];
 
 /// **The version of the op set above, and the reason this constant exists
@@ -329,7 +418,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.11";
+pub(crate) const OP_SET_VERSION: &str = "0.12";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -1359,6 +1448,14 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_paragraph_space_after" => parse_set_para_attr(index, body, ParaAttrOp::SpaceAfter),
         "set_shape_text_vertical" => parse_set_body_attr(index, body, BodyAttrOp::Vertical),
         "set_shape_autofit" => parse_set_body_attr(index, body, BodyAttrOp::Autofit),
+        "set_run_underline" => parse_set_run_attr(index, body, RunAttrOp::Underline),
+        "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
+        "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
+        "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
+        "set_shape_text_columns" => parse_set_body_attr(index, body, BodyAttrOp::Columns),
+        "set_shape_text_anchor_center" => {
+            parse_set_body_attr(index, body, BodyAttrOp::AnchorCenter)
+        }
         "delete_slide" => parse_delete_slide(index, body),
         "reorder_slide" => parse_reorder_slide(index, body),
         "duplicate_slide" => parse_duplicate_slide(index, body),
@@ -1773,6 +1870,27 @@ fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, 
             let hex = required_string(index, name, &fields, "color_rgb")?;
             edit.highlight_rgb = Some(parse_rgb_triplet(index, name, &target, &hex)?);
         }
+        RunAttrOp::Underline => {
+            let word = required_string(index, name, &fields, "underline")?;
+            let kind = SUPPORTED_UNDERLINES
+                .iter()
+                .find(|(spelling, _)| *spelling == word)
+                .map(|(_, kind)| *kind)
+                .ok_or_else(|| {
+                    let names: Vec<&str> =
+                        SUPPORTED_UNDERLINES.iter().map(|(n, _)| *n).collect();
+                    XnError::with_details(
+                        XnCode::InvalidArg,
+                        STAGE,
+                        format!(
+                            "ops[{index}].set_run_underline.underline {word:?} \
+                             is not a supported underline style"
+                        ),
+                        &named_list_detail("supported_underlines", &names),
+                    )
+                })?;
+            edit.underline_kind = Some(kind);
+        }
     }
 
     Ok(TxnOp::SetRunAttr {
@@ -1865,6 +1983,28 @@ fn parse_set_para_attr(index: usize, body: &str, op: ParaAttrOp) -> Result<TxnOp
         }
         ParaAttrOp::SpaceAfter => {
             edit.space_after = Some(parse_spacing_value(index, name, &target, &fields)?);
+        }
+        ParaAttrOp::BulletSize => {
+            edit.bullet_size = Some(parse_bullet_size_value(index, name, &target, &fields)?);
+        }
+        ParaAttrOp::BulletColor => {
+            let hex = required_string(index, name, &fields, "color_rgb")?;
+            edit.bullet_color = Some(parse_rgb_triplet(index, name, &target, &hex)?);
+        }
+        ParaAttrOp::BulletFont => {
+            let typeface = required_string(index, name, &fields, "typeface")?;
+            // Same refusal `set_run_font` gives, and for the same
+            // reason: `<a:buFont typeface=""/>` is well-formed and says
+            // nothing.
+            if typeface.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "typeface is empty; name a font, or leave the bullet's own alone",
+                ));
+            }
+            edit.bullet_font = Some(typeface);
         }
     }
 
@@ -2196,6 +2336,48 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
                 }
             });
         }
+        BodyAttrOp::Columns => {
+            let count = integer_field(index, name, &fields, "count")?;
+            if let Some(count) = count {
+                // ECMA bounds `@numCol` at 1..=16. Unlike the magnitudes
+                // this module deliberately leaves unclamped, this IS a
+                // stated range, and a deck carrying `numCol="0"` is one
+                // PowerPoint will not open.
+                if !(1..=16).contains(&count) {
+                    return Err(XnError::new(
+                        XnCode::Range,
+                        name,
+                        format!(
+                            "E_RANGE: {name} target {target}: count {count} is outside 1..=16"
+                        ),
+                    ));
+                }
+                // In 1..=16 by the check above, so the cast cannot truncate.
+                edit.num_col = Some(count as u8);
+            }
+            edit.spc_col = integer_field(index, name, &fields, "gap_emu")?;
+            if edit.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names neither count nor gap_emu (both are optional, \
+                     but at least one is required)",
+                ));
+            }
+        }
+        BodyAttrOp::AnchorCenter => {
+            edit.anchor_ctr = Some(bool_field(index, name, &fields, "center")?.ok_or_else(
+                || {
+                    rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        "names no center to set (center is required)",
+                    )
+                },
+            )?);
+        }
         BodyAttrOp::Inset => {
             edit.inset_l = integer_field(index, name, &fields, "left_emu")?;
             edit.inset_t = integer_field(index, name, &fields, "top_emu")?;
@@ -2219,6 +2401,62 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
         shape_hex,
         edit,
     })
+}
+
+/// One bullet size: `percent` OR `points`, exactly one — the same
+/// choice [`parse_spacing_value`] enforces, over DIFFERENT ranges.
+///
+/// **Why it is not just that function with other numbers.** ECMA gives
+/// the two bullet-size slots their own types, and neither matches the
+/// spacing ones: `a:buSzPct` is `ST_TextBulletSizePercent`, bounded
+/// 25%..=400%, and `a:buSzPts` is `ST_TextFontSize`, bounded 1..=4000
+/// points. Reusing the spacing ranges (0..=1000 percent, 0..=4000
+/// points) would let a caller write `buSzPct val="0"` — well-formed,
+/// schema-invalid, and a file PowerPoint refuses. A zero-size bullet is
+/// `set_paragraph_bullet none`, not a size of nought.
+fn parse_bullet_size_value(
+    index: usize,
+    op: &str,
+    target: &str,
+    fields: &[(String, String)],
+) -> Result<PctOrPts, XnError> {
+    let percent = integer_field(index, op, fields, "percent")?;
+    let points = integer_field(index, op, fields, "points")?;
+
+    match (percent, points) {
+        (Some(_), Some(_)) => Err(rejected(
+            index,
+            op,
+            Some(target),
+            "names both percent and points; a bullet size is one or the other",
+        )),
+        (None, None) => Err(rejected(
+            index,
+            op,
+            Some(target),
+            "names neither percent nor points; exactly one is required",
+        )),
+        (Some(percent), None) => {
+            if !(25..=400).contains(&percent) {
+                return Err(XnError::new(
+                    XnCode::Range,
+                    op,
+                    format!("E_RANGE: {op} target {target}: percent {percent} is outside 25..=400"),
+                ));
+            }
+            Ok(PctOrPts::Pct(percent as i32 * 1000))
+        }
+        (None, Some(points)) => {
+            if !(1..=4000).contains(&points) {
+                return Err(XnError::new(
+                    XnCode::Range,
+                    op,
+                    format!("E_RANGE: {op} target {target}: points {points} is outside 1..=4000"),
+                ));
+            }
+            Ok(PctOrPts::Pts(points as i32 * 100))
+        }
+    }
 }
 
 /// One spacing value: `percent` OR `points`, exactly one.
@@ -3494,6 +3732,12 @@ mod tests {
                 "set_paragraph_space_after",
                 "set_shape_text_vertical",
                 "set_shape_autofit",
+                "set_run_underline",
+                "set_paragraph_bullet_size",
+                "set_paragraph_bullet_color",
+                "set_paragraph_bullet_font",
+                "set_shape_text_columns",
+                "set_shape_text_anchor_center",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3548,7 +3792,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.11");
+        assert_eq!(OP_SET_VERSION, "0.12");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
