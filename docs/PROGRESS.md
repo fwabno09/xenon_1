@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A table cell's text takes the hinting and the baseline of the face the
+  deck names, as ordinary shape text does** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The table
+  path (`table_cell_paint_additions`, with `layout_table_cell` measuring for
+  it) is the second of the engine's text paths that never received the rules
+  found for `build_glyph_runs`: it handed the painter no hinting zones, no
+  block top, no italic outline correction, and placed the first baseline from
+  the SUBSTITUTE's own ascent (Carlito's 0.952 em where PowerPoint's Calibri
+  is 0.936). On `poi_customGeo` slide 30 and on `cooper` slides 13 to 16 every
+  cell's text sat a row low in the difference map. The oracle is the SmartArt
+  one's counterpart (`pp_table_lines.ps1`: `Table.Cell(r,
+  c).Shape.TextFrame.TextRange.Lines(i, 1)`, cell-relative bounds;
+  `report_table_lines.py` against a `TBL|` line per run): on the 36
+  non-synthetic table slides, 745 lines in 535 cells, the left edge agrees to
+  0.3 pt on 97% and the step between same-size lines on 206 of 215 pairs, so
+  the layout was right and the glyph treatment was not.
+
+  LANDED as `table_run_paint_hints`: for a run set in face F (its own
+  `a:latin`, else the theme's minor font, `table_run_typeface`) the painter
+  gets F's `typeface_glyph_zones`, `typeface_italic_correction` and block top
+  (the cell's top margin plus its anchor shift, so `round(block top) +
+  round(offset)` as for an ordinary line), and the first baseline is
+  `shape_line_top_offset_emu_for` over F's authored ascent row. A face with
+  none of these measured keeps today's rendering.
+
+  **Measured over all 3,383 points: 106 slides change, 99 better (-6.50), 4
+  worse (+0.217, none by more than 0.10); net -6.28 (corpus 912.60 ->
+  906.31).** The 31 real decks -4.76 (customGeo s30 -0.98, cooper s13-s16
+  -0.53 to -0.65 each, customGeo s28 -0.39, `table_test2` -0.22, `5864` s25
+  -0.21), the 75 synthetic table-heavy slides -0.019 each (-1.53 in all, they
+  sit at the floor 0.08). The worst is `5864` s23 (+0.097, Lucida: a face with
+  no zones). **Left, none done:** a cell's underline and strike (not painted
+  at all in this path), centred text of a Cambria header (`cooper` `Strategy`
+  +1.27 pt), a turned cell (`table_test2`), merged-cell tables
+  (`LIBRE_OFFICE-100610` slide 8: `Vermel` / `ho`), and a Courier cell that
+  PowerPoint keeps on one line (`2411` slide 17 row 8). The chart text path
+  (`to_emu_exact`, `glyph_zones: None`) and the bullet marks are the other two
+  paths on the old inputs.
+
 - **SmartArt text has a layout path of its own, and it had fallen behind the
   ordinary one: five rules brought across** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged).

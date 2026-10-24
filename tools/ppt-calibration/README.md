@@ -221,6 +221,14 @@ back null. 25 slides take 40 s. The engine's side is a measuring `eprintln!` kep
 then compares line counts, left edges, the step between consecutive same-size lines and the baseline against the line's centre, by size. It found: lines
 centred by their trailing spaces too, a mixed-size paragraph left unwrapped, `a:lnSpc/a:spcPts` read as 100%, a trailing space counted against the fit.
 
+Table text (`pp_table_lines.ps1`, `report_table_lines.py`): the same for table cells, whose text the engine also lays out apart from the ordinary path
+(`xenon_core::render::table_cell_paint_additions`). `Table.Cell(r, c).Shape.TextFrame.TextRange.Lines(i, 1).BoundLeft/Top/Width/Height` per line (cell-relative:
+`BoundLeft` is the cell's own inset for a left-aligned line), 1 069 lines of the 36 table slides that are not the synthetic table-heavy decks in about 90 s. The
+engine's side is a measuring `eprintln!` kept out of the tree before the `glyph_runs.push` of the cell's text:
+`TBL|row|col|line_index|sz_centipt|left_emu|baseline_emu|advance_emu|cell_x0|cell_y0|cell_x1|cell_y1` (absolute EMU: `left` = `x0` + the cell's left margin + the
+line's start offset and alignment shift, `baseline` = `y0` + `line_top_offset_emu` + `(line_index + 1) * sz_centipt * 127`). Horizontal placement agrees to 0.3 pt on
+97% of the lines and the step between lines on 206 of 215 pairs; what was missing was the AUTHORED face's treatment of the glyphs.
+
 Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
 corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the
 copies read-only in a hidden window (batches, with a watchdog that kills a hung PowerPoint), one CSV per deck: every text line of every shape (groups
