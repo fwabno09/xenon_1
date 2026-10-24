@@ -155,6 +155,7 @@ pub(crate) mod model_view;
 pub mod obs;
 pub mod open;
 pub(crate) mod open_options;
+pub mod outline_fit;
 pub mod pdf;
 pub mod presentation;
 pub mod render;

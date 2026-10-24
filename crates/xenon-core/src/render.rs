@@ -4050,6 +4050,7 @@ struct TableRunPaintHints {
     authored_win_pct1000: Option<(i64, i64)>,
     glyph_zones: Option<&'static xenon_raster::backend::GlyphZones>,
     italic_correction: Option<xenon_raster::backend::ItalicCorrection>,
+    outline_fit: Option<&'static xenon_raster::backend::OutlineFit>,
     text_top_emu: i64,
 }
 
@@ -4059,12 +4060,15 @@ fn table_run_paint_hints(
     italic: bool,
     margin_top_emu: i64,
     anchor_delta_emu: i64,
+    face: &[u8],
 ) -> TableRunPaintHints {
+    let glyph_zones =
+        authored.and_then(|tf| crate::glyph_zones::typeface_glyph_zones(tf, bold, italic));
     TableRunPaintHints {
+        outline_fit: crate::glyph_zones::outline_fit_for_zones(glyph_zones, face),
         authored_win_pct1000: authored
             .and_then(crate::fonts::typeface_win_ascent_descent_ratios_pct1000),
-        glyph_zones: authored
-            .and_then(|tf| crate::glyph_zones::typeface_glyph_zones(tf, bold, italic)),
+        glyph_zones,
         italic_correction: authored
             .filter(|_| italic)
             .and_then(|tf| crate::fonts::typeface_italic_correction(tf, bold)),
@@ -4807,6 +4811,7 @@ fn table_cell_paint_additions(
                             appearance.italic,
                             cell.margins.t,
                             anchor_delta_emu,
+                            face,
                         );
                         let line_top_offset_emu = crate::text::shape_line_top_offset_emu_for(
                             hints.authored_win_pct1000,
@@ -4824,6 +4829,7 @@ fn table_cell_paint_additions(
                             GlyphRunPaint {
                                 glyph_zones: hints.glyph_zones,
                                 italic_correction: hints.italic_correction,
+                                outline_fit: hints.outline_fit,
                                 text_top_emu: hints.text_top_emu,
                                 // The same correction the measurement
                                 // above applied, so the painted line is
@@ -4991,6 +4997,7 @@ fn table_cell_paint_additions(
                             GlyphRunPaint {
                                 glyph_zones: None,
                                 italic_correction: None,
+                                outline_fit: None,
                                 text_top_emu: 0,
                                 width_scale_pct1000: 100_000,
                                 line_index: bullet_line_index,
@@ -7223,6 +7230,7 @@ impl ChartPaintCtx<'_> {
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -7303,6 +7311,7 @@ impl ChartPaintCtx<'_> {
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -7440,6 +7449,7 @@ impl ChartPaintCtx<'_> {
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,
@@ -11380,6 +11390,12 @@ fn diagram_shape_glyph_runs(
                             crate::glyph_zones::typeface_glyph_zones(t, run.bold, run.italic)
                         }),
                         italic_correction: None,
+                        outline_fit: crate::glyph_zones::outline_fit_for_zones(
+                            dsp.text_typeface.as_deref().and_then(|t| {
+                                crate::glyph_zones::typeface_glyph_zones(t, run.bold, run.italic)
+                            }),
+                            face,
+                        ),
                         text_top_emu: 0,
                         width_scale_pct1000: 100_000,
                         line_index: line_no,
@@ -11475,6 +11491,7 @@ fn diagram_shape_glyph_runs(
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: bullet_line_index,
@@ -14113,6 +14130,7 @@ fn build_glyph_runs(
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: next_bullet_line_index,
@@ -15768,6 +15786,7 @@ fn wrap_single_run_paragraph(
                 GlyphRunPaint {
                     glyph_zones,
                     italic_correction,
+                    outline_fit: crate::glyph_zones::outline_fit_for_zones(glyph_zones, font_bytes),
                     text_top_emu: 0,
                     width_scale_pct1000,
                     line_index: 0, // overwritten by build_glyph_runs
@@ -16077,6 +16096,10 @@ fn wrap_multi_run_paragraph(
                     GlyphRunPaint {
                         glyph_zones,
                         italic_correction,
+                        outline_fit: crate::glyph_zones::outline_fit_for_zones(
+                            glyph_zones,
+                            font_bytes,
+                        ),
                         text_top_emu: 0,
                         width_scale_pct1000,
                         line_index: 0, // overwritten by build_glyph_runs
@@ -16419,6 +16442,10 @@ fn text_run_to_glyph_run(
         GlyphRunPaint {
             glyph_zones,
             italic_correction,
+            outline_fit: crate::glyph_zones::outline_fit_for_zones(
+                glyph_zones,
+                selected_font_bytes,
+            ),
             text_top_emu: 0,
             width_scale_pct1000,
             line_index: run.paragraph_index,
@@ -23065,7 +23092,14 @@ mod build_glyph_runs_wrapping_tests {
     /// -6.28; the 36 that are not a synthetic table-heavy deck -4.76.
     #[test]
     fn a_table_cells_runs_take_the_authored_faces_zones_ascent_and_block_top() {
-        let calibri = table_run_paint_hints(Some("Calibri"), false, false, 45_720, 12_700);
+        let calibri = table_run_paint_hints(
+            Some("Calibri"),
+            false,
+            false,
+            45_720,
+            12_700,
+            crate::fonts::CARLITO_REGULAR,
+        );
         assert!(calibri.glyph_zones.is_some(), "Calibri has zone tables");
         assert_eq!(calibri.authored_win_pct1000, Some((95_215, 26_855)));
         assert_eq!(
@@ -23074,14 +23108,14 @@ mod build_glyph_runs_wrapping_tests {
         );
         assert!(calibri.italic_correction.is_none(), "upright");
         // Only an italic run of a face with a measured italic carries the outline correction.
-        assert!(table_run_paint_hints(Some("Arial"), false, true, 0, 0)
+        assert!(table_run_paint_hints(Some("Arial"), false, true, 0, 0, &[])
             .italic_correction
             .is_some());
         // A face this engine has measured none of keeps today's rendering, but its block still starts where the cell says.
-        let unknown = table_run_paint_hints(Some("Gill Sans MT"), false, false, 45_720, 0);
+        let unknown = table_run_paint_hints(Some("Gill Sans MT"), false, false, 45_720, 0, &[]);
         assert!(unknown.glyph_zones.is_none() && unknown.authored_win_pct1000.is_none());
         assert_eq!(unknown.text_top_emu, 45_720);
-        assert!(table_run_paint_hints(None, false, false, 0, 0)
+        assert!(table_run_paint_hints(None, false, false, 0, 0, &[])
             .glyph_zones
             .is_none());
     }
@@ -23292,6 +23326,7 @@ mod justify_line_tests {
             GlyphRunPaint {
                 glyph_zones: None,
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 width_scale_pct1000: 100_000,
                 line_index: 0,

@@ -4574,6 +4574,7 @@ fn paint_glyph_shadow(
     italic: bool,
     fit: Option<&crate::glyph::VerticalFit>,
     italic_correction: Option<&crate::backend::ItalicCorrection>,
+    outline: Option<(f32, f32)>,
     shadow: &ShadowPaint,
     scale_fx: i64,
     warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
@@ -4594,7 +4595,7 @@ fn paint_glyph_shadow(
     let skewed = shadow.algn_bottom
         && (shadow.sy_pct1000 != 100_000 || shadow.kx_60000ths != 0)
         && shadow.sy_pct1000 > 0;
-    let Some(local_path) = crate::glyph::glyph_path_at_corrected(
+    let Some(local_path) = crate::glyph::glyph_path_at_fitted(
         font_bytes,
         glyph_id,
         ppem,
@@ -4604,6 +4605,7 @@ fn paint_glyph_shadow(
         1.0,
         fit,
         italic_correction,
+        outline,
     ) else {
         return;
     };
@@ -5339,6 +5341,8 @@ fn paint_glyph_run(
                 );
             }
         } else if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
+            // The glyph's own horizontal fit onto the authored face's outline (`GlyphRunPaint::outline_fit`).
+            let glyph_outline = run.outline_fit.and_then(|table| table.get(glyph_id));
             // Painted immediately before this glyph's own real fill --
             // the identical "shadow under the real content" ordering
             // `paint_outer_shadow`'s own doc comment already establishes
@@ -5355,6 +5359,7 @@ fn paint_glyph_run(
                     apply_faux_italic,
                     glyph_fit.as_ref(),
                     run.italic_correction.as_ref(),
+                    glyph_outline,
                     shadow,
                     scale_fx,
                     warp,
@@ -5362,7 +5367,7 @@ fn paint_glyph_run(
                     frame_h,
                 );
             }
-            if let Some(local_path) = crate::glyph::glyph_path_at_corrected(
+            if let Some(local_path) = crate::glyph::glyph_path_at_fitted(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
@@ -5372,6 +5377,7 @@ fn paint_glyph_run(
                 glyph_x_scale,
                 glyph_fit.as_ref(),
                 run.italic_correction.as_ref(),
+                glyph_outline,
             ) {
                 let warped_path = warped(&local_path, warp, frame_w, frame_h);
                 let local_path = warped_path.as_ref().unwrap_or(&local_path);
@@ -7426,6 +7432,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7573,6 +7580,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7756,6 +7764,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -7884,6 +7893,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -7984,6 +7994,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8089,6 +8100,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8209,6 +8221,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8295,6 +8308,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8402,6 +8416,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index,
             sz_centipt,
@@ -8523,6 +8538,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -8646,6 +8662,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 2,
             sz_centipt: small_sz_centipt,
@@ -8670,6 +8687,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 2,
             sz_centipt: large_sz_centipt,
@@ -8830,6 +8848,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index,
             sz_centipt: SZ_CENTIPT,
@@ -9041,6 +9060,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9152,6 +9172,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9268,6 +9289,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9391,6 +9413,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9497,6 +9520,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9654,6 +9678,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9788,6 +9813,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9893,6 +9919,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -9990,6 +10017,7 @@ mod tests {
                 width_scale_pct1000: 100_000,
                 glyph_zones: Some(&ARIAL_STROKES),
                 italic_correction: None,
+                outline_fit: None,
                 text_top_emu: 0,
                 line_index: 0,
                 sz_centipt,
@@ -10112,6 +10140,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: Some(&ARIAL_STROKES),
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10212,6 +10241,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10320,6 +10350,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10464,6 +10495,7 @@ mod tests {
                     width_scale_pct1000: 100_000,
                     glyph_zones: None,
                     italic_correction: None,
+                    outline_fit: None,
                     text_top_emu: 0,
                     line_index: 0,
                     sz_centipt,
@@ -10553,6 +10585,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10689,6 +10722,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 0,
             sz_centipt,
@@ -10813,6 +10847,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
@@ -10921,6 +10956,7 @@ mod tests {
             width_scale_pct1000: 100_000,
             glyph_zones: None,
             italic_correction: None,
+            outline_fit: None,
             text_top_emu: 0,
             line_index: 1,
             sz_centipt,

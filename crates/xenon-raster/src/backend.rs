@@ -296,6 +296,34 @@ impl GlyphZones {
     }
 }
 
+/// A bundled face's per-glyph HORIZONTAL fit onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has
+/// the real face's advance, and they are not outline-identical: Calibri's `f` stands 24 font units right of Carlito's (13 at its left edge, 35 at its
+/// right) and Carlito's `@` is 14% narrower (1429 against 1656 font units).
+/// Each glyph's ink mass is fitted by `x_real = a * x_substitute + b` about its own origin (`tools/ppt-calibration/gen_outline_fit.py` has the
+/// method and the data's source; nothing of the real face is shipped but these two numbers per glyph).
+///
+/// Parallel arrays keyed by the SUBSTITUTE's glyph id, `gids` ascending; a glyph that is not listed is not moved.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutlineFit {
+    /// The substitute's glyph ids, ascending.
+    pub gids: &'static [u16],
+    /// The horizontal scale about the glyph's origin, in thousandths.
+    pub a_milli: &'static [u16],
+    /// The shift after scaling, in 2048ths of an em.
+    pub b_fu: &'static [i16],
+}
+
+impl OutlineFit {
+    /// `(a, b)` for a glyph: the scale, and the shift in em.
+    #[must_use]
+    pub fn get(&self, glyph_id: u16) -> Option<(f32, f32)> {
+        let k = self.gids.binary_search(&glyph_id).ok()?;
+        let a = f32::from(*self.a_milli.get(k)?) / 1000.0;
+        let b = f32::from(*self.b_fu.get(k)?) / 2048.0;
+        Some((a, b))
+    }
+}
+
 /// Where a bundled ITALIC face's glyphs have to move to sit where the authored face's own italic draws them.
 ///
 /// The substitutes are metric-compatible, not outline-identical, and their italics are drawn about a different slant origin:
@@ -360,6 +388,9 @@ pub struct GlyphRunPaint {
     /// The outline correction of an ITALIC run of an authored face whose bundled italic draws off position ([`ItalicCorrection`]); `None` for an
     /// upright run, an unmeasured face and every synthetic run, which are drawn exactly as before.
     pub italic_correction: Option<ItalicCorrection>,
+    /// The per-glyph horizontal fit of this run's bundled face onto the authored face's outlines ([`OutlineFit`]); `None` for a face with none
+    /// measured, a run drawn from a face other than the one the table was fitted to, and every synthetic run.
+    pub outline_fit: Option<&'static OutlineFit>,
     /// Where the shape's text BLOCK starts, in EMU below the shape's own top edge: the top inset
     /// for top-anchored text (the first line's top is then at `shape top + this`), the inset plus
     /// the free space above the block for centre- and bottom-anchored text.

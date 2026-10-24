@@ -330,6 +330,30 @@ pub fn typeface_glyph_zones(
     })
 }
 
+/// The per-glyph horizontal outline fit of a run: the table fitted to the AUTHORED face its `zones` name, and only when the glyphs are drawn
+/// from the bundled face that table was fitted on (`font_bytes`; a run whose text the substitute cannot set is drawn from another face, whose
+/// glyph ids mean something else). Today Calibri's regular and bold, on Carlito's. `None` for every other run.
+///
+/// **Why it rides with the zones.** The zones are chosen from the authored typeface and the weight and say which face PowerPoint draws; the
+/// run's own typeface name is not at hand where every run is built, and a face with zones is exactly a face this engine has measured.
+#[must_use]
+pub fn outline_fit_for_zones(
+    zones: Option<&'static GlyphZones>,
+    font_bytes: &[u8],
+) -> Option<&'static xenon_raster::backend::OutlineFit> {
+    use crate::fonts::{is_bundled_face, CARLITO_BOLD, CARLITO_REGULAR};
+    let zones = zones?;
+    let (table, face): (&'static xenon_raster::backend::OutlineFit, &[u8]) =
+        if std::ptr::eq(zones, &CALIBRI) {
+            (&crate::outline_fit::CALIBRI, CARLITO_REGULAR)
+        } else if std::ptr::eq(zones, &CALIBRI_BOLD) {
+            (&crate::outline_fit::CALIBRI_BOLD, CARLITO_BOLD)
+        } else {
+            return None;
+        };
+    is_bundled_face(font_bytes, &[face]).then_some(table)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -352,6 +376,59 @@ mod tests {
         ("CAMBRIA", &CAMBRIA),
         ("CAMBRIA_BOLD", &CAMBRIA_BOLD),
     ];
+
+    /// A run gets Calibri's outline fit only on Carlito's own weight: the fit is keyed by glyph id of THAT file, so a run whose text the
+    /// substitute cannot set (drawn from DejaVu, say), a bold run on the regular table's zones and every face but Calibri are left alone.
+    #[test]
+    fn a_calibri_runs_outline_fit_needs_the_carlito_weight_it_was_fitted_on() {
+        use crate::fonts::{
+            CARLITO_BOLD, CARLITO_REGULAR, DEJAVU_SANS_REGULAR, LIBERATION_SANS_REGULAR,
+        };
+        let regular =
+            outline_fit_for_zones(Some(&CALIBRI), CARLITO_REGULAR).expect("Calibri regular");
+        assert!(std::ptr::eq(regular, &crate::outline_fit::CALIBRI));
+        let bold = outline_fit_for_zones(Some(&CALIBRI_BOLD), CARLITO_BOLD).expect("Calibri bold");
+        assert!(std::ptr::eq(bold, &crate::outline_fit::CALIBRI_BOLD));
+        assert!(
+            outline_fit_for_zones(Some(&CALIBRI), CARLITO_BOLD).is_none(),
+            "wrong weight"
+        );
+        assert!(
+            outline_fit_for_zones(Some(&CALIBRI), DEJAVU_SANS_REGULAR).is_none(),
+            "another face"
+        );
+        assert!(
+            outline_fit_for_zones(Some(&ARIAL), LIBERATION_SANS_REGULAR).is_none(),
+            "no Arial table yet"
+        );
+        assert!(
+            outline_fit_for_zones(Some(&CALIBRI_LIGHT), CARLITO_REGULAR).is_none(),
+            "Light is another face"
+        );
+        assert!(outline_fit_for_zones(None, CARLITO_REGULAR).is_none());
+    }
+
+    /// The fit says what it was measured to say: Calibri's `f` stands 24 font units RIGHT of Carlito's, so the Carlito glyph moves right, and
+    /// Carlito's `@` is narrower (its ink is 14% less wide, 4% by ink mass), so it widens.
+    #[test]
+    fn the_calibri_fit_moves_f_right_and_widens_the_at_sign() {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let gid = |text: &str| {
+            u16::try_from(RustybuzzShaper.shape(CARLITO_REGULAR, text).unwrap().glyphs[0].glyph_id)
+                .unwrap()
+        };
+        let (a_f, b_f) = crate::outline_fit::CALIBRI
+            .get(gid("f"))
+            .expect("f is fitted");
+        assert!(
+            b_f * 2048.0 > 10.0 && (a_f - 1.0).abs() < 0.1,
+            "f: a {a_f} b {b_f}"
+        );
+        let (a_at, _) = crate::outline_fit::CALIBRI
+            .get(gid("@"))
+            .expect("@ is fitted");
+        assert!(a_at > 1.02, "@ widens: a {a_at}");
+    }
 
     /// Highest and lowest point of an outline made of straight edges (the `H`
     /// has no curves, so its control points ARE its ink), device y, down positive.

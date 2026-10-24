@@ -1434,7 +1434,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
 
 /// Whether `font_bytes` is one of `faces` -- by address when it is the very constant (the only case a caller reaches), by
 /// content otherwise.
-fn is_bundled_face(font_bytes: &[u8], faces: &[&[u8]]) -> bool {
+pub(crate) fn is_bundled_face(font_bytes: &[u8], faces: &[&[u8]]) -> bool {
     faces.iter().any(|face| {
         font_bytes.len() == face.len()
             && (std::ptr::eq(font_bytes.as_ptr(), face.as_ptr()) || font_bytes == *face)

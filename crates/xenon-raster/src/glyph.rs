@@ -222,11 +222,15 @@ struct PathPen {
     /// italic shear term: the shear is a function of `y` and models a
     /// slant, which a width correction must not also scale.
     x_scale: f32,
+    /// The glyph's own horizontal fit onto the authored face's outline (`x * a + b`, `b` in px), `(1.0, 0.0)` for none: applied to the outline's
+    /// `x` before the run's width stretch and never to the faux-italic shear term, for the same reason `x_scale` is not.
+    outline_a: f32,
+    outline_b: f32,
 }
 
 impl PathPen {
     fn sheared_x(&self, x: f32, y: f32) -> f32 {
-        self.origin_x + x * self.x_scale + self.skew_kx * y
+        self.origin_x + (x * self.outline_a + self.outline_b) * self.x_scale + self.skew_kx * y
     }
 
     fn fitted_y(&self, y: f32) -> f32 {
@@ -349,11 +353,33 @@ pub fn glyph_path_at_corrected(
     fit: Option<&VerticalFit>,
     correction: Option<&ItalicCorrection>,
 ) -> Option<GlyphPath> {
+    glyph_path_at_fitted(
+        font_bytes, glyph_id, ppem, origin_x, origin_y, italic, x_scale, fit, correction, None,
+    )
+}
+
+/// [`glyph_path_at_corrected`] with the glyph's horizontal outline fit applied: every point's `x` (before the run's width stretch) becomes
+/// `x * a + b * ppem` for `outline = Some((a, b))`, `b` in em. `None` is exactly [`glyph_path_at_corrected`], byte for byte.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // `glyph_path_at_corrected`'s nine plus the outline fit
+pub fn glyph_path_at_fitted(
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    italic: bool,
+    x_scale: f32,
+    fit: Option<&VerticalFit>,
+    correction: Option<&ItalicCorrection>,
+    outline: Option<(f32, f32)>,
+) -> Option<GlyphPath> {
     let font = FontRef::new(font_bytes).ok()?;
     let outlines = font.outline_glyphs();
-    let Some(outline) = outlines.get(GlyphId::from(glyph_id)) else {
+    let Some(glyph_outline) = outlines.get(GlyphId::from(glyph_id)) else {
         return Some(GlyphPath::default());
     };
+    let outline_fit = outline;
     let (shift_px, shear) = correction.map_or((0.0, 0.0), |c| {
         (
             f32::from(c.shift_milli_em) / 1000.0 * ppem,
@@ -367,8 +393,10 @@ pub fn glyph_path_at_corrected(
         skew_kx: if italic { FAUX_ITALIC_SKEW_KX } else { 0.0 } + shear,
         fit: fit.copied(),
         x_scale: if x_scale > 0.0 { x_scale } else { 1.0 },
+        outline_a: outline_fit.map_or(1.0, |(a, _)| a),
+        outline_b: outline_fit.map_or(0.0, |(_, b_em)| b_em * ppem),
     };
-    outline
+    glyph_outline
         .draw(
             DrawSettings::unhinted(Size::new(ppem), LocationRef::default()),
             &mut pen,
@@ -639,6 +667,63 @@ mod tests {
             glyph_count > 0,
             "a real font must declare at least one glyph"
         );
+    }
+
+    /// An outline fit maps every point's x to `x * a + b * ppem` about the glyph's own origin (and leaves y alone); `None` is the unfitted path.
+    #[test]
+    fn an_outline_fit_scales_then_shifts_every_x_and_none_changes_nothing() {
+        fn xs_and_ys(path: &GlyphPath) -> (Vec<f32>, Vec<f32>) {
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for c in &path.commands {
+                match *c {
+                    GlyphPathCommand::MoveTo(x, y) | GlyphPathCommand::LineTo(x, y) => {
+                        xs.push(x);
+                        ys.push(y);
+                    }
+                    GlyphPathCommand::QuadTo(a, b, x, y) => {
+                        xs.extend([a, x]);
+                        ys.extend([b, y]);
+                    }
+                    GlyphPathCommand::CurveTo(a, b, c2, d, x, y) => {
+                        xs.extend([a, c2, x]);
+                        ys.extend([b, d, y]);
+                    }
+                    GlyphPathCommand::Close => {}
+                }
+            }
+            (xs, ys)
+        }
+        let ahem = font_test_data::AHEM;
+        // Ahem's `X` is a square; any glyph with ink will do for the arithmetic.
+        let gid = (1..40)
+            .find(|&g| {
+                glyph_path_at(ahem, g, 100.0, 0.0, 0.0, false, 1.0)
+                    .is_some_and(|p| !p.commands.is_empty())
+            })
+            .expect("Ahem has a glyph with an outline");
+        let plain = glyph_path_at(ahem, gid, 100.0, 0.0, 0.0, false, 1.0).unwrap();
+        let none =
+            glyph_path_at_fitted(ahem, gid, 100.0, 0.0, 0.0, false, 1.0, None, None, None).unwrap();
+        assert_eq!(none, plain, "no fit is exactly the unfitted path");
+        let fitted = glyph_path_at_fitted(
+            ahem,
+            gid,
+            100.0,
+            0.0,
+            0.0,
+            false,
+            1.0,
+            None,
+            None,
+            Some((1.1, 0.05)),
+        )
+        .unwrap();
+        let ((px, py), (fx, fy)) = (xs_and_ys(&plain), xs_and_ys(&fitted));
+        assert_eq!(px.len(), fx.len());
+        for (x, f) in px.iter().zip(&fx) {
+            assert!((f - (x * 1.1 + 5.0)).abs() < 1e-3, "{x} -> {f}");
+        }
+        assert_eq!(py, fy, "heights are not touched");
     }
 
     #[test]
