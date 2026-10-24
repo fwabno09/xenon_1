@@ -70,6 +70,11 @@ pub struct ShapedGlyph {
     pub x_offset: i64,
     /// Vertical draw-position offset from the pen, before advancing.
     pub y_offset: i64,
+    /// The part of [`Self::x_advance`] that is the font's pair kerning with the NEXT glyph (font units, negative when the pair
+    /// closes up): `x_advance` is the glyph's own advance plus this. `0` for an unkerned run, a pair this engine takes no kerning
+    /// from, and any run whose kerned and plain shapings do not line up glyph for glyph. [`ShapedGlyph::to_emu`] rounds only
+    /// the plain advance to a master unit and adds this at full precision, which is what PowerPoint does.
+    pub x_kern: i64,
 }
 
 /// One shaped run's output: every glyph in shaped **visual** (not
@@ -273,6 +278,7 @@ impl RustybuzzShaper {
                 y_advance: i64::from(pos.y_advance),
                 x_offset: i64::from(pos.x_offset),
                 y_offset: i64::from(pos.y_offset),
+                x_kern: 0,
             })
             .collect();
         Some((glyphs, clusters))
@@ -285,18 +291,15 @@ impl Shaper for RustybuzzShaper {
     }
 
     fn shape_kerned(&self, font_bytes: &[u8], text: &str, kerning: bool) -> Option<ShapedRun> {
-        let features = if kerning {
-            ligatures_off()
-        } else {
-            ligatures_and_kerning_off()
-        };
-        let (glyphs, _clusters) = Self::shape_with_features(font_bytes, text, features)?;
-        Some(ShapedRun { glyphs })
+        self.shape_kerned_except(font_bytes, text, kerning, KernExemptions::NONE)
     }
 
-    /// Pair kerning is an adjustment of the FIRST glyph's advance, so an exempt pair gets that glyph's advance from a second pass
-    /// with `kern` off. Left-to-right text only (a right-to-left run's visual order would put the pair's first glyph on the other
-    /// side), and only when both passes agree on every glyph and cluster -- anything else is the kerned run as shaped.
+    /// Pair kerning is an adjustment of the FIRST glyph's advance, and it is **split out** of it ([`ShapedGlyph::x_kern`]): a second
+    /// pass with `kern` off gives each glyph's plain advance, and the difference is the kern, which [`ShapedGlyph::to_emu`] adds
+    /// at full precision to the rounded plain advance, as PowerPoint does. An exempt pair keeps the plain advance and no kern.
+    /// Left-to-right text only (a right-to-left run's visual order would put the pair's first glyph on the other side), and only
+    /// when both passes agree on every glyph and cluster -- anything else is the kerned run as shaped, its kerns left in its
+    /// advances (rounded together, as before).
     fn shape_kerned_except(
         &self,
         font_bytes: &[u8],
@@ -314,7 +317,7 @@ impl Shaper for RustybuzzShaper {
             },
         )?;
         let mut run = ShapedRun { glyphs };
-        if !kerning || !text.chars().any(|c| except.exempts(c)) || shaping_direction_is_rtl(text) {
+        if !kerning || text.is_empty() || shaping_direction_is_rtl(text) {
             return Some(run);
         }
         let (plain, plain_clusters) =
@@ -332,6 +335,8 @@ impl Shaper for RustybuzzShaper {
         for (i, (glyph, unkerned)) in run.glyphs.iter_mut().zip(&plain).enumerate() {
             if exempt_at(i) || exempt_at(i + 1) {
                 glyph.x_advance = unkerned.x_advance;
+            } else {
+                glyph.x_kern = glyph.x_advance - unkerned.x_advance;
             }
         }
         Some(run)
@@ -490,9 +495,15 @@ pub const MASTER_UNIT_EMU_X2: i128 = 3175;
 ///   34.8 over 2,717 changed slides.
 ///
 /// What it deliberately does **not** do: round a mark's offset or a
-/// vertical advance ([`ShapedGlyph::to_emu`] keeps those exact), or round
+/// vertical advance ([`ShapedGlyph::to_emu`] keeps those exact), round
 /// the box limit the line is tested against (rounding it to a master unit
-/// as well changed one more decision and did not improve the agreement).
+/// as well changed one more decision and did not improve the agreement), or
+/// round a pair's KERN: PowerPoint rounds the glyph's plain advance and adds
+/// the kern at full precision ([`ShapedGlyph::x_kern`]). Its pen position of
+/// every character of a Calibri 14 pt paragraph (195 characters) and of an Arial
+/// 20 pt line (157) is that sum to the 0.01 pt it reports, and of a Times New
+/// Roman 24 pt line (157) to within 0.015 pt, where rounding the kerned advance
+/// as a whole puts a glyph up to 0.9 pt off by the end of the line.
 #[must_use]
 pub fn advance_to_master_units(advance_units: i64, sz_centipt: i64, upem: u16) -> i64 {
     if upem == 0 {
@@ -517,18 +528,21 @@ impl ShapedGlyph {
     /// Convert this glyph's font-unit advance/offset fields to EMU at the
     /// given run size and font `upem`.
     ///
-    /// `x_advance`, the advance along the line, is set in **whole master
-    /// units** ([`advance_to_master_units`]) because that is how PowerPoint
-    /// measures it; the other three fields are exact conversions through
-    /// [`advance_to_emu`].
+    /// `x_advance`, the advance along the line, is the glyph's own advance
+    /// in **whole master units** ([`advance_to_master_units`]) because that
+    /// is how PowerPoint measures it, **plus the pair kern at full
+    /// precision** ([`Self::x_kern`] through [`advance_to_emu`]): PowerPoint
+    /// rounds the plain advance and does not round the kern. The other three
+    /// fields are exact conversions through [`advance_to_emu`].
     #[must_use]
     pub fn to_emu(&self, sz_centipt: i64, upem: u16) -> ShapedGlyphEmu {
         ShapedGlyphEmu {
             x_advance: master_units_to_emu(advance_to_master_units(
-                self.x_advance,
+                self.x_advance - self.x_kern,
                 sz_centipt,
                 upem,
-            )),
+            ))
+            .saturating_add(advance_to_emu(self.x_kern, sz_centipt, upem)),
             ..self.to_emu_exact(sz_centipt, upem)
         }
     }
@@ -623,6 +637,7 @@ mod tests {
                         y_advance: 0,
                         x_offset: 0,
                         y_offset: 0,
+                        x_kern: 0,
                     }],
                 })
             }
@@ -871,6 +886,7 @@ mod tests {
             y_advance: 0,
             x_offset: 0,
             y_offset: 0,
+            x_kern: 0,
         }
     }
 
@@ -906,12 +922,40 @@ mod tests {
             y_advance: 500,
             x_offset: 100,
             y_offset: -50,
+            x_kern: 0,
         };
         let e = g.to_emu(1800, 2048);
         assert_eq!(e.y_advance, advance_to_emu(500, 1800, 2048));
         assert_eq!(e.x_offset, advance_to_emu(100, 1800, 2048));
         assert_eq!(e.y_offset, advance_to_emu(-50, 1800, 2048));
         assert_ne!(e.x_advance, advance_to_emu(1019, 1800, 2048));
+    }
+
+    /// PowerPoint rounds a glyph's plain advance to a master unit and then adds the pair kern at full precision, in font units:
+    /// `tools/ppt-calibration/measure_char_lefts.ps1` reads its pen position of every character of a 195-character Calibri 14 pt
+    /// paragraph, and this rule gives each of them to 0.01 pt where rounding the kerned advance (what this engine did) is off by
+    /// up to 0.9 pt along the line. Carlito 'T' is 998 units plain and 838 kerned before 'a': 998 -> 54.58 master units -> 55 =
+    /// 87,312.5 EMU, and the kern is -160 x 14 pt / 2048 = -1.09375 pt = -13,890.6 EMU: 5.78125 pt between the two pen positions,
+    /// where the kerned advance rounded would be 46 units = 5.75 pt.
+    #[test]
+    fn to_emu_rounds_the_plain_advance_and_adds_the_pair_kern_at_full_precision() {
+        let kerned = ShapedGlyph {
+            x_advance: 838,
+            x_kern: -160,
+            ..glyph_with_advance(0)
+        };
+        let e = kerned.to_emu(1400, 2048);
+        assert_eq!(e.x_advance, 87_313 - 13_891);
+        // The same glyph with the kern folded into its advance (no `x_kern`) is the old, rounded-together answer.
+        assert_eq!(glyph_with_advance(838).to_emu(1400, 2048).x_advance, 73_025);
+        assert_ne!(e.x_advance, 73_025);
+        // No kern, no difference.
+        assert_eq!(glyph_with_advance(998).to_emu(1400, 2048).x_advance, 87_313);
+        // The exact conversion does not care how the advance splits.
+        assert_eq!(
+            kerned.to_emu_exact(1400, 2048).x_advance,
+            advance_to_emu(838, 1400, 2048)
+        );
     }
 
     #[test]

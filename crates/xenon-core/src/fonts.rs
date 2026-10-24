@@ -5573,6 +5573,42 @@ mod tests {
         }
     }
 
+    /// PowerPoint rounds a glyph's PLAIN advance to a master unit and adds the pair kern at full precision (font units, scaled, not rounded):
+    /// its pen position of every character of a 195-character Calibri 14 pt paragraph (`measure_char_lefts.ps1`) is that sum to 0.01 pt
+    /// everywhere, where rounding the kerned advance as a whole is off by up to 0.9 pt along the line. Carlito `T` before `a` is 998 units
+    /// plain and kerns -160: 55 master units and -1.09375 pt, a pen step of 5.78125 pt (PowerPoint: 25.78 - 20 = 5.78), not the 5.75 of the
+    /// kerned 838 units taken to the nearest unit.
+    #[test]
+    fn a_kerned_carlito_pair_is_the_rounded_plain_advance_plus_the_exact_kern() {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let exempt = kern_exemptions_for_font(CARLITO_REGULAR);
+        let on = RustybuzzShaper
+            .shape_kerned_except(CARLITO_REGULAR, "Ta", true, exempt)
+            .unwrap();
+        let t = on.glyphs[0];
+        assert_eq!((t.x_advance, t.x_kern), (838, -160));
+        assert_eq!(t.to_emu(1400, 2048).x_advance, 87_313 - 13_891);
+        assert_eq!(on.glyphs[1].x_kern, 0, "the last glyph kerns with nothing");
+        let off = RustybuzzShaper
+            .shape_kerned_except(CARLITO_REGULAR, "Ta", false, exempt)
+            .unwrap();
+        assert_eq!((off.glyphs[0].x_advance, off.glyphs[0].x_kern), (998, 0));
+        // A hyphen pair takes no kern at all: the plain advance, rounded, and nothing added.
+        let hyphen = RustybuzzShaper
+            .shape_kerned_except(CARLITO_REGULAR, "r-", true, exempt)
+            .unwrap();
+        assert_eq!(hyphen.glyphs[0].x_kern, 0);
+        assert_eq!(
+            hyphen.glyphs[0].x_advance,
+            first_advance(
+                CARLITO_REGULAR,
+                "r-",
+                false,
+                xenon_layout::shape::KernExemptions::NONE
+            )
+        );
+    }
+
     /// In a whole word only the two glyphs of a pair change: "Rucksack-Faktor" gives back `k`'s and `-`'s advances (the pairs `k-` and `-F`)
     /// and every other glyph keeps what the kerned shaping gave it.
     #[test]

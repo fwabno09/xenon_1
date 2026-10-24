@@ -4883,6 +4883,11 @@ fn unhinted_baseline(exact: f32, text_top_sub: i64, top_frac_sub: i64) -> f32 {
 /// back into whole master units through `round_emu(advance * 2, EMU_PER_MASTER_UNIT_X2)`.
 const EMU_PER_MASTER_UNIT_X2: i128 = 3175;
 
+/// How many parts a master unit is cut into where a glyph's position is accumulated: PowerPoint adds a pair kern to the
+/// rounded advance at full precision, so a line's cumulative position is a whole number of master units plus a fraction,
+/// and the fraction decides which side of a pixel boundary a glyph lands on.
+const MU_FINE_PER_MU: i64 = 16;
+
 /// Where a line of text STARTS horizontally, in device px right of the shape's whole-pixel quad left, from the
 /// line's own start inside the shape (`line_start_sub`, 1/256 px: the inset, the indent and any alignment shift)
 /// and the shape's exact left (`left_frac_sub`, 1/256 px from the quad's whole-pixel left).
@@ -4927,9 +4932,18 @@ fn text_origin_x(line_start_sub: i64, left_frac_sub: i64, hinted: bool) -> f32 {
 /// unhinted one, and each the cumulative advance rounded, never each advance rounded and summed (that would be
 /// 5 or 6 every time). The line's own origin is whole (hinted) or an eighth (unhinted) and the glyphs follow it
 /// in whole pixels.
+#[cfg(test)]
 fn glyph_offset_px(cum_mu: i64, scale_fx: i64) -> i64 {
-    let num = i128::from(cum_mu) * i128::from(scale_fx) + 3 * i128::from(SCALE_FX_ONE);
-    let den = 6 * i128::from(SCALE_FX_ONE);
+    glyph_offset_px_fine(cum_mu * MU_FINE_PER_MU, scale_fx)
+}
+
+/// [`glyph_offset_px`] for a cumulative advance counted in [`MU_FINE_PER_MU`]ths of a master unit: the same
+/// round-half-up of a sixth of the master units, on the line's exact cumulative position (its rounded advances and its
+/// full-precision pair kerns).
+fn glyph_offset_px_fine(cum_fine: i64, scale_fx: i64) -> i64 {
+    let per_px = 6 * i128::from(MU_FINE_PER_MU);
+    let num = i128::from(cum_fine) * i128::from(scale_fx) + (per_px / 2) * i128::from(SCALE_FX_ONE);
+    let den = per_px * i128::from(SCALE_FX_ONE);
     i64::try_from(num.div_euclid(den)).unwrap_or(i64::MAX)
 }
 
@@ -5267,25 +5281,28 @@ fn paint_glyph_run(
     let mut pen_x = run_start_x;
     let mut pen_advance_emu: i64 = 0;
     // Every glyph of an upright run from a real face sits a whole number of pixels from the line's origin
-    // (`glyph_offset_px`). `walked_mu` is the master units advanced on this line before the run (a continuing
+    // (`glyph_offset_px_fine`). `walked_fine` is the distance advanced on this line before the run (a continuing
     // run starts where the previous one ended: its exact end, so the units come back by rounding) and
-    // `pen_mu` those walked inside it.
+    // `pen_fine` the distance walked inside it, both in `MU_FINE_PER_MU`ths of a master unit.
     let snap_glyphs = upright_real_run && ppem >= GlyphZones::FIRST_PPEM as f32;
-    let walked_mu: i64 = if snap_glyphs && start_pen_x.is_some() {
+    let walked_fine: i64 = if snap_glyphs && start_pen_x.is_some() {
         #[allow(clippy::cast_possible_truncation)] // a 1/256 px count, far below 2^63
         let walked_sub = ((run_start_x - line_origin_x) * SUBPX_UNITS_PER_PX as f32).round() as i64;
         round_emu(
-            i128::from(walked_sub) * i128::from(MASTER_UNITS_PER_PX) * i128::from(SCALE_FX_ONE),
+            i128::from(walked_sub)
+                * i128::from(MASTER_UNITS_PER_PX)
+                * i128::from(MU_FINE_PER_MU)
+                * i128::from(SCALE_FX_ONE),
             i128::from(SUBPX_UNITS_PER_PX) * i128::from(scale_fx),
         )
     } else {
         0
     };
-    let mut pen_mu: i64 = 0;
+    let mut pen_fine: i64 = 0;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
         let glyph_pen_x = if snap_glyphs {
-            line_origin_x + glyph_offset_px(walked_mu + pen_mu, scale_fx) as f32
+            line_origin_x + glyph_offset_px_fine(walked_fine + pen_fine, scale_fx) as f32
         } else {
             pen_x
         };
@@ -5378,7 +5395,10 @@ fn paint_glyph_run(
         // [`advance_subpx_to_px`] for the measurement.
         pen_advance_emu = pen_advance_emu.saturating_add(glyph.x_advance);
         pen_x = run_start_x + advance_subpx_to_px(pen_advance_emu, scale_fx);
-        pen_mu += round_emu(i128::from(glyph.x_advance) * 2, EMU_PER_MASTER_UNIT_X2);
+        pen_fine += round_emu(
+            i128::from(glyph.x_advance) * 2 * i128::from(MU_FINE_PER_MU),
+            EMU_PER_MASTER_UNIT_X2,
+        );
     }
     if run.underline != TextDecoration::None || run.strike != TextDecoration::None {
         // The stroke is a rectangle whose ENDS PowerPoint puts on whole pixels: where the run's first and last glyph positions land on
@@ -5387,9 +5407,10 @@ fn paint_glyph_run(
         // every size, hinted or not.
         let (stroke_x0, stroke_x1) = if snap_glyphs {
             #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
-            let at =
-                |mu: i64| ((line_origin_x + glyph_offset_px(mu, scale_fx) as f32) + 0.5).floor();
-            (at(walked_mu), at(walked_mu + pen_mu))
+            let at = |mu: i64| {
+                ((line_origin_x + glyph_offset_px_fine(mu, scale_fx) as f32) + 0.5).floor()
+            };
+            (at(walked_fine), at(walked_fine + pen_fine))
         } else {
             (run_start_x, pen_x)
         };
