@@ -1,6 +1,6 @@
 """Per-glyph horizontal fit of a bundled substitute face onto the real face PowerPoint draws: crates/xenon-core/src/outline_fit.rs.
 
-usage: python -I gen_outline_fit.py OUT.rs [FACE ...]      (default: every face below; needs the real faces in C:\\Windows\\Fonts: analysis only, nothing of them is copied)
+usage: python -I gen_outline_fit.py OUT.rs [FACE ...]      (default: the wired faces, `FACES`; the `UNWIRED` ones only by name; needs the real faces in C:\\Windows\\Fonts: analysis only, nothing of them is copied)
 
 The substitutes are metric-compatible (every glyph has the real face's advance) and not outline-identical: Calibri's 'f' reaches 35 font units
 further right than Carlito's, Carlito's '@' is 14% narrower (1429 against 1656 units). For each glyph both faces are rasterised at 400 px to the em and the column ink profile is taken; the real
@@ -25,12 +25,15 @@ QS = np.linspace(0.04, 0.96, 24)
 FACES = {
     "CALIBRI": (os.path.join(WIN, "calibri.ttf"), 0, os.path.join(ASSETS, "carlito", "Carlito-Regular.ttf")),
     "CALIBRI_BOLD": (os.path.join(WIN, "calibrib.ttf"), 0, os.path.join(ASSETS, "carlito", "Carlito-Bold.ttf")),
-    "ARIAL": (os.path.join(WIN, "arial.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Regular.ttf")),
-    "ARIAL_BOLD": (os.path.join(WIN, "arialbd.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Bold.ttf")),
     "TIMES_NEW_ROMAN": (os.path.join(WIN, "times.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-Regular.ttf")),
     "TIMES_NEW_ROMAN_BOLD": (os.path.join(WIN, "timesbd.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-Bold.ttf")),
     "COURIER_NEW": (os.path.join(WIN, "cour.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Regular.ttf")),
     "COURIER_NEW_BOLD": (os.path.join(WIN, "courbd.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Bold.ttf")),
+}
+# fitted the same way and MEASURED WORSE over the corpus (Arial +0.42 over 92 slides, Cambria +0.45 over 9): not wired
+UNWIRED = {
+    "ARIAL": (os.path.join(WIN, "arial.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Regular.ttf")),
+    "ARIAL_BOLD": (os.path.join(WIN, "arialbd.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Bold.ttf")),
     "CAMBRIA": (os.path.join(WIN, "cambria.ttc"), 0, os.path.join(ASSETS, "caladea", "Caladea-Regular.ttf")),
     "CAMBRIA_BOLD": (os.path.join(WIN, "cambriab.ttf"), 0, os.path.join(ASSETS, "caladea", "Caladea-Bold.ttf")),
 }
@@ -95,7 +98,7 @@ def main():
         "",
     ]
     for name in wanted:
-        real, index, sub = FACES[name]
+        real, index, sub = {**FACES, **UNWIRED}[name]
         rows = fit_face(real, index, sub)
         parts.append(f"pub static {name}: OutlineFit = OutlineFit {{")
         parts.append("    gids: &[")
