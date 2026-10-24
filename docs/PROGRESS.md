@@ -4,6 +4,59 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Calibri's glyphs are drawn from Carlito's outlines moved onto Calibri's,
+  one glyph at a time** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). Carlito is metric-compatible with Calibri -- every glyph
+  has Calibri's advance -- and is not outline-identical: its `f` stops 35 font
+  units short of Calibri's, its `@` is 14% narrower and its `,` 28%, and the
+  ink of `& , ; 9 J` sits up to ~100 units from Calibri's. With the pen
+  position exact (rule 22) the ink of those glyphs still sat in another column
+  than the one PowerPoint draws it in, on the Calibri slides of the corpus.
+  The earlier italic correction (cd07f29) was this lever for one slant of one
+  face at a time; this is the same lever per glyph and for the upright faces.
+
+  METHOD (`tools/ppt-calibration/gen_outline_fit.py`, analysis only: the real
+  faces are read from `C:\Windows\Fonts` to derive numbers, nothing of them is
+  copied or shipped). For each glyph both faces are rasterised at 400 px to
+  the em and the column ink profile gives 24 ink-mass quantiles (4% to 96%);
+  the fit `x_real = a * x_substitute + b` about the glyph's own origin is the
+  least-squares line of the substitute's quantiles onto the real face's, `a`
+  clamped to [0.9, 1.1]; a glyph whose fit is the identity (|b| < 2 font units
+  and |a - 1| < 0.003) is left out. The ink MASS is the right thing to match:
+  fitting the bounding box (a glyph's two extreme columns, a few pixels of its
+  ink) was far weaker. Calibri 521 glyphs, Calibri Bold 519, keyed by the
+  SUBSTITUTE's glyph id, in thousandths (`a`) and 2048ths of an em (`b`).
+
+  LANDED: `xenon-core/src/outline_fit.rs` (generated),
+  `xenon_raster::backend::OutlineFit` (a table, `get(gid)`),
+  `GlyphRunPaint::outline_fit`, `glyph_path_at_fitted` (scales then shifts
+  every x of the outline; y is not touched) and
+  `glyph_zones::outline_fit_for_zones`, which gives a run its table only when
+  the zones name Calibri / Calibri Bold AND the glyphs are drawn from Carlito
+  Regular / Bold (a run whose text Carlito cannot set is drawn from another
+  face, whose glyph ids mean something else). The fit rides with the glyph
+  zones, the table path (`table_run_paint_hints`) takes it too, and the glyph
+  shadow follows the fitted outline. Every other face and every run on a wrong
+  weight draws as before.
+
+  **Measured over all 3,383 points: 2,488 slides change, 2,135 of them better
+  by more than 0.005 (-56.88), 2 worse (+0.054, neither by more than 0.04);
+  net -58.04 (corpus 906.31 -> 848.27).** By family: gslides 2,240 slides
+  -26.11 (-15.1% of those slides' blur), poi 213 slides -31.14 (-11.0%), lo 32
+  slides -0.64, python-pptx 3 slides -0.14. Largest: `at.ecodesign`
+  Vertiefungsvortrag s29 -0.78, `60810` s5 -0.67 and s2 -0.56, `aascu` 5864
+  s17 -0.54, `customGeo` s23 -0.52. The prototype (the table applied to every
+  glyph Carlito draws, whatever the authored face) measured -59.43; the
+  production selector keeps to runs whose authored face IS Calibri, since the
+  fit is Calibri's and nothing licenses it elsewhere, and keeps -58.04 of
+  that. **Left, none done:** the same generator already holds Arial / Times
+  New Roman / Courier New / Cambria tables (`FACES`) -- each needs its
+  `outline_fit_for_zones` arm and its own A/B; Carlito Italic onto Calibri
+  Italic; a y-direction fit; the chart text path and the bullet marks (no
+  zones there, so no fit either). The 2026-10-24 bound on all this: after the
+  best possible per-glyph shift only 8 to 24% of a slide's floor residual is
+  position, glyph shape and coverage are the rest.
+
 - **A table cell's text takes the hinting and the baseline of the face the
   deck names, as ordinary shape text does** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). The table
