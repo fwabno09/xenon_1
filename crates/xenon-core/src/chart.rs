@@ -902,22 +902,18 @@ pub struct RawChart {
     /// the same `c:dLbls/c:numFmt@formatCode`-then-cache rule
     /// [`Chart3D::data_labels_integer`] uses.
     pub bar_data_labels_integer: bool,
-    /// The style every non-title chart label paints with (value tick
-    /// labels, category labels, legend entries) — `c:catAx`'s own
-    /// `c:txPr`, then `c:valAx`'s, then `c:legend`'s, then
-    /// `c:chartSpace`'s, merged field-wise in that order.
-    ///
-    /// This slice paints all three of those label classes at one size
-    /// and colour rather than tracking them separately: every chart in
-    /// this corpus that authors more than one of these `c:txPr`
-    /// elements authors them **identically** (`poi_chart-slide-bg.pptx`
-    /// writes `sz="1197"` plus the same `tx1`/`lumMod 65000`/`lumOff
-    /// 35000` fill on its `c:catAx`, its `c:valAx` and its `c:legend`),
-    /// so one resolved style is not a loss of information on anything
-    /// real. A file that styled its legend differently from its axes
-    /// would take the category axis' own style for both — a disclosed
-    /// narrowing, CHT-REQ-2's deferral table.
+    /// The style the labels with no class of their own paint with (radar and pie labels, 3-D charts, the fallback of a data label) —
+    /// `c:catAx`'s own `c:txPr`, then `c:valAx`'s, then `c:chartSpace`'s, merged field-wise in that order. **The legend's is NOT in the
+    /// chain**: an axis that authors no size is drawn at the chart space's (`poi_aascu` slide 16: axes with no size beside a 16 pt
+    /// legend), and the legend has [`Self::legend_style`] of its own. The two axes have [`Self::cat_style`] and [`Self::val_style`].
+    /// Charts whose axes and legend are styled alike (`poi_chart-slide-bg.pptx`'s `sz="1197"` on all three) read the same from any of them.
     pub label_style: ChartTextStyle,
+    /// The category axis' own text style: `c:catAx/c:txPr` over `c:chartSpace`'s. [`Self::label_style`] folds every axis into one; the two
+    /// axes of a chart routinely differ (`poi_aascu` slide 8: categories 20 pt bold, values 16 pt bold; slide 9: 10 pt and 20 pt), so the
+    /// painter reads these two for the label class each one owns.
+    pub cat_style: ChartTextStyle,
+    /// The value axis' own text style: `c:valAx/c:txPr` over `c:chartSpace`'s (see [`Self::cat_style`]).
+    pub val_style: ChartTextStyle,
     /// The chart title's own style — `c:title`'s own `c:txPr` over
     /// `c:chartSpace`'s.
     pub title_style: ChartTextStyle,
@@ -1341,14 +1337,28 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let space_style = tx_pr_style(tree, tree.root_index());
     let legend_style = direct_child_by_local(tree, chart, b"legend")
         .map(|l| tx_pr_style(tree, l))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .or(&space_style);
     let mut axis_style = ChartTextStyle::default();
     for tag in [b"catAx".as_slice(), b"valAx".as_slice()] {
         for axis in direct_children_by_local(tree, plot_area, tag) {
             axis_style = axis_style.or(&tx_pr_style(tree, axis));
         }
     }
-    let label_style = axis_style.or(&legend_style).or(&space_style);
+    let label_style = axis_style.or(&space_style);
+    // The two axes, each over the chart space's own: the first `c:catAx` / `c:valAx` (a chart with two of one kind is a secondary-axis
+    // chart, which this module does not model).
+    let axis_style_of = |tag: &[u8]| -> ChartTextStyle {
+        direct_children_by_local(tree, plot_area, tag)
+            .into_iter()
+            .next()
+            .map(|axis| tx_pr_style(tree, axis))
+            .unwrap_or_default()
+            .or(&space_style)
+    };
+    let cat_style = axis_style_of(b"catAx");
+    let val_style = axis_style_of(b"valAx");
+    let bar_data_labels = bar_data_labels.map(|style| style.or(&space_style));
     let title_style = direct_child_by_local(tree, chart, b"title")
         .map(|t| tx_pr_style(tree, t))
         .unwrap_or_default()
@@ -1426,6 +1436,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         bar_data_labels,
         bar_data_labels_integer,
         label_style,
+        cat_style,
+        val_style,
         title_style,
         // Only `load_chart` can see the chart part's own rel graph; a
         // lone tree never carries a theme override.
@@ -2848,6 +2860,45 @@ mod tests {
             Some(1800),
             "an unstyled title inherits the same document-level default"
         );
+    }
+
+    /// **Each axis keeps its OWN text style over the chart space's, and an axis that authors none takes the chart space's -- never the
+    /// legend's.** `poi_aascu` slide 8's categories are 20 pt bold and its values 16 pt bold, slide 9's 10 pt and 20 pt; slide 16's axes
+    /// author no size next to a 16 pt legend and PowerPoint draws them at the chart space's. One merged `label_style` took the first
+    /// size it found for everything.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn each_axis_keeps_its_own_text_style_and_the_legends_never_leaks_into_an_unstyled_one() {
+        let chart_of = |axes: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart>{axes}</c:plotArea><c:legend><c:legendPos val="r"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1600" b="1"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr></c:legend></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1000"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses")
+        };
+        let styled = chart_of(
+            r#"<c:catAx><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="2000" b="1"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr></c:catAx><c:valAx><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1200"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr></c:valAx>"#,
+        );
+        assert_eq!(styled.cat_style.sz_centipt, Some(2000));
+        assert_eq!(styled.cat_style.bold, Some(true));
+        assert_eq!(styled.val_style.sz_centipt, Some(1200));
+        assert_eq!(
+            styled.val_style.bold, None,
+            "bold is only what the axis says"
+        );
+        assert_eq!(styled.legend_style.sz_centipt, Some(1600));
+        assert_eq!(styled.legend_style.bold, Some(true));
+
+        let bare = chart_of(r#"<c:catAx/><c:valAx/>"#);
+        assert_eq!(
+            bare.cat_style.sz_centipt,
+            Some(1000),
+            "the chart space's, not the legend's 1600"
+        );
+        assert_eq!(bare.val_style.sz_centipt, Some(1000));
+        assert_eq!(bare.cat_style.bold, None);
+        assert_eq!(bare.label_style.sz_centipt, Some(1000));
+        assert_eq!(bare.legend_style.sz_centipt, Some(1600));
     }
 
     /// A non-bar chart never consults the two fields, so they stay at a
