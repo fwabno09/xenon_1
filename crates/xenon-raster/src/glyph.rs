@@ -228,56 +228,52 @@ struct PathPen {
 }
 
 impl PathPen {
-    fn sheared_x(&self, x: f32, y: f32) -> f32 {
-        let x = self.outline.as_ref().map_or(x, |warp| warp.map(x));
-        self.origin_x + x * self.x_scale + self.skew_kx * y
-    }
-
     /// A point's height above the baseline after the glyph's own height warp and then the run's face-level vertical fit, the order the warp was
     /// fitted under.
     fn fitted_y(&self, y: f32) -> f32 {
         let y = self.outline.as_ref().map_or(y, |warp| warp.map_y(y));
         self.fit.map_or(y, |fit| fit.map(y))
     }
+
+    /// An outline point's device position: the x warp and the fitted height, then the glyph's 2-D residual grid on both (the last stage of the
+    /// warp), then the run's width stretch and the faux-italic shear (a function of the final height, never scaled by the stretch).
+    fn placed(&self, x: f32, y: f32) -> (f32, f32) {
+        let x = self.outline.as_ref().map_or(x, |warp| warp.map(x));
+        let y = self.fitted_y(y);
+        let (x, y) = self
+            .outline
+            .as_ref()
+            .map_or((x, y), |warp| warp.map_grid(x, y));
+        (
+            self.origin_x + x * self.x_scale + self.skew_kx * y,
+            self.origin_y - y,
+        )
+    }
 }
 
 impl OutlinePen for PathPen {
     fn move_to(&mut self, x: f32, y: f32) {
-        let y = self.fitted_y(y);
-        self.commands.push(GlyphPathCommand::MoveTo(
-            self.sheared_x(x, y),
-            self.origin_y - y,
-        ));
+        let (px, py) = self.placed(x, y);
+        self.commands.push(GlyphPathCommand::MoveTo(px, py));
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        let y = self.fitted_y(y);
-        self.commands.push(GlyphPathCommand::LineTo(
-            self.sheared_x(x, y),
-            self.origin_y - y,
-        ));
+        let (px, py) = self.placed(x, y);
+        self.commands.push(GlyphPathCommand::LineTo(px, py));
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        let (cy0, y) = (self.fitted_y(cy0), self.fitted_y(y));
-        self.commands.push(GlyphPathCommand::QuadTo(
-            self.sheared_x(cx0, cy0),
-            self.origin_y - cy0,
-            self.sheared_x(x, y),
-            self.origin_y - y,
-        ));
+        let (cx, cy) = self.placed(cx0, cy0);
+        let (px, py) = self.placed(x, y);
+        self.commands.push(GlyphPathCommand::QuadTo(cx, cy, px, py));
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        let (cy0, cy1, y) = (self.fitted_y(cy0), self.fitted_y(cy1), self.fitted_y(y));
-        self.commands.push(GlyphPathCommand::CurveTo(
-            self.sheared_x(cx0, cy0),
-            self.origin_y - cy0,
-            self.sheared_x(cx1, cy1),
-            self.origin_y - cy1,
-            self.sheared_x(x, y),
-            self.origin_y - y,
-        ));
+        let (c0x, c0y) = self.placed(cx0, cy0);
+        let (c1x, c1y) = self.placed(cx1, cy1);
+        let (px, py) = self.placed(x, y);
+        self.commands
+            .push(GlyphPathCommand::CurveTo(c0x, c0y, c1x, c1y, px, py));
     }
 
     fn close(&mut self) {
@@ -737,6 +733,77 @@ mod tests {
         }
         for (y, m) in py.iter().zip(&my) {
             assert!((m - (y - 3.0)).abs() < 1e-3, "{y} -> {m}");
+        }
+    }
+
+    /// A glyph's 2-D residual grid is the LAST stage of its warp: with a grid that shifts every node alike, every outline point moves by exactly
+    /// that shift, in both directions, on top of whatever the other stages did (here none).
+    #[test]
+    fn a_glyph_grid_moves_every_outline_point_by_its_shift() {
+        use crate::backend::{OutlineFit, OUTLINE_FIT_NODES, OUTLINE_GRID_NODES};
+        fn xs_and_ys(p: &GlyphPath) -> (Vec<f32>, Vec<f32>) {
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for c in &p.commands {
+                match *c {
+                    GlyphPathCommand::MoveTo(x, y) | GlyphPathCommand::LineTo(x, y) => {
+                        xs.push(x);
+                        ys.push(y);
+                    }
+                    GlyphPathCommand::QuadTo(a, b, x, y) => {
+                        xs.extend([a, x]);
+                        ys.extend([b, y]);
+                    }
+                    GlyphPathCommand::CurveTo(a, b, c2, d, x, y) => {
+                        xs.extend([a, c2, x]);
+                        ys.extend([b, d, y]);
+                    }
+                    GlyphPathCommand::Close => {}
+                }
+            }
+            (xs, ys)
+        }
+        let ahem = font_test_data::AHEM;
+        let gid = (1..40)
+            .find(|&g| {
+                glyph_path_at(ahem, g, 100.0, 0.0, 0.0, false, 1.0)
+                    .is_some_and(|p| !p.commands.is_empty())
+            })
+            .expect("Ahem has a glyph with an outline");
+        let row = [0i16; OUTLINE_FIT_NODES];
+        let fit: &'static OutlineFit = Box::leak(Box::new(OutlineFit {
+            gids: Box::leak(vec![gid].into_boxed_slice()),
+            nodes: Box::leak(vec![row].into_boxed_slice()),
+            shifts: Box::leak(vec![row].into_boxed_slice()),
+            y_nodes: Box::leak(vec![row].into_boxed_slice()),
+            y_shifts: Box::leak(vec![row].into_boxed_slice()),
+            // a box over the whole em and the whole ascent, every node 40 units right and 30 down
+            grid_box: Box::leak(vec![[-2048i16, 4096, -2048, 4096]].into_boxed_slice()),
+            grid_dx: Box::leak(vec![[40i8; OUTLINE_GRID_NODES]].into_boxed_slice()),
+            grid_dy: Box::leak(vec![[-30i8; OUTLINE_GRID_NODES]].into_boxed_slice()),
+        }));
+        let plain = glyph_path_at(ahem, gid, 100.0, 0.0, 0.0, false, 1.0).unwrap();
+        let moved = glyph_path_at_fitted(
+            ahem,
+            gid,
+            100.0,
+            0.0,
+            0.0,
+            false,
+            1.0,
+            None,
+            None,
+            fit.get(gid),
+        )
+        .unwrap();
+        let ((px, py), (mx, my)) = (xs_and_ys(&plain), xs_and_ys(&moved));
+        assert_eq!(px.len(), mx.len());
+        let (dx, dy) = (40.0 / 2048.0 * 100.0, 30.0 / 2048.0 * 100.0);
+        for (x, m) in px.iter().zip(&mx) {
+            assert!((m - (x + dx)).abs() < 1e-3, "{x} -> {m}");
+        }
+        for (y, m) in py.iter().zip(&my) {
+            // device y runs down: a height shift of -30 units moves the point down the page
+            assert!((m - (y + dy)).abs() < 1e-3, "{y} -> {m}");
         }
     }
 

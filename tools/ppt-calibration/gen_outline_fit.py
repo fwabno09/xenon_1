@@ -19,6 +19,8 @@ the starting distance penalises its mean squared departure from 1 (RHO 0.5 keeps
 above the unpenalised fit's). A glyph that the two warps improve by less than MIN_GAIN is left out. The table is keyed by the SUBSTITUTE's glyph id;
 its units are 2048ths of an em.
 
+A third stage, `gen_outline_grid.py`, adds a small 2-D residual grid per glyph on top of these two (it reads the table back out of the generated file).
+
 History: an affine fit x_real = a * x_substitute + b per glyph by the ink-mass quantiles took -58.04 over the corpus for Calibri alone; the 13-node
 x-warp took 35.91 more; the height warp E, and the x-warp refitted on its result, 51.98 more (Calibri -40.57, Times New Roman -9.52, Courier New
 -0.54). The proxy that pointed at it (the share of the unmoved glyph's blurred L1 distance that is left, Calibri's 24 most frequent characters):
@@ -396,7 +398,8 @@ def main():
         "//! Per-glyph warp of a bundled substitute face onto the real face PowerPoint draws (see the generator for the method).",
         "//! Each table is keyed by the SUBSTITUTE's glyph id; a glyph's `nodes` are x positions in 2048ths of an em from its origin, ascending,",
         "//! and `shifts` how far the ink at each node moves; `y_nodes` are heights above the baseline, ascending, and `y_shifts` how far the ink",
-        "//! at each moves up, in the same unit.",
+        "//! at each moves up, in the same unit. `grid_box`, `grid_dx` and `grid_dy` are the 2-D residual grid `gen_outline_grid.py` adds on top",
+        "//! (empty here: run that script over this file).",
         "",
         "use xenon_raster::backend::OutlineFit;",
         "",
@@ -413,6 +416,7 @@ def main():
             parts.append(f"    {field}: &[")
             parts.append(rust_rows([r[k] for r in results]))
             parts.append("    ],")
+        parts.extend(["    grid_box: &[],", "    grid_dx: &[],", "    grid_dy: &[],"])
         parts.append("};")
         parts.append("")
         print(name, len(results), "glyphs, mean fitted/base distance %.3f" % mean_ratio, flush=True)

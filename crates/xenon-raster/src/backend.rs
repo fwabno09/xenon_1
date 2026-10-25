@@ -304,6 +304,13 @@ impl GlyphZones {
 /// Nodes per glyph in an [`OutlineFit`].
 pub const OUTLINE_FIT_NODES: usize = 13;
 
+/// Columns (across x) and rows (up the height) of a glyph's 2-D residual grid in an [`OutlineFit`], and the nodes in it.
+pub const OUTLINE_GRID_NX: usize = 4;
+/// See [`OUTLINE_GRID_NX`].
+pub const OUTLINE_GRID_NY: usize = 6;
+/// See [`OUTLINE_GRID_NX`].
+pub const OUTLINE_GRID_NODES: usize = OUTLINE_GRID_NX * OUTLINE_GRID_NY;
+
 /// A bundled face's per-glyph warp onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has the real
 /// face's advance, and they are not outline-identical: Calibri's `f` stands 24 font units right of Carlito's (13 at its left edge, 35 at its right),
 /// Carlito's `@` is 14% narrower (1429 against 1656 font units), and inside a glyph a stem, a bowl or a crossbar sits a few hundredths of an em off.
@@ -312,6 +319,10 @@ pub const OUTLINE_FIT_NODES: usize = 13;
 /// constant beyond the first and the last node (`tools/ppt-calibration/gen_outline_fit.py` has the method and the data's source; nothing of the real
 /// face is shipped but these numbers). The height warp comes BEFORE the run's face-level vertical fit ([`crate::glyph::VerticalFit`]), which it was
 /// fitted under.
+///
+/// A glyph may also carry a small 2-D **residual grid** ([`OUTLINE_GRID_NX`] x [`OUTLINE_GRID_NY`] nodes over its ink box): what is left of the shape
+/// difference once the two separate warps have done what separable warps can (a crossbar that sits higher in the left half than the right, a bowl that
+/// leans). It is applied LAST, to a point already moved by the x warp and the vertical fit, as a bilinear shift in both directions.
 ///
 /// Parallel arrays keyed by the SUBSTITUTE's glyph id, `gids` ascending; a glyph that is not listed is not moved.
 #[derive(Debug, PartialEq, Eq)]
@@ -326,6 +337,13 @@ pub struct OutlineFit {
     pub y_nodes: &'static [[i16; OUTLINE_FIT_NODES]],
     /// The shift of each height node (up positive), in 2048ths of an em.
     pub y_shifts: &'static [[i16; OUTLINE_FIT_NODES]],
+    /// Each glyph's 2-D residual grid box `[x0, x1, h0, h1]` in 2048ths of an em (`x` from the origin, `h` the height above the baseline). The
+    /// slice may be shorter than `gids` or empty; a box with `x1 <= x0` or `h1 <= h0` means the glyph has no grid.
+    pub grid_box: &'static [[i16; 4]],
+    /// The x shift of each grid node, row-major from the LOWEST row up, in 2048ths of an em.
+    pub grid_dx: &'static [[i8; OUTLINE_GRID_NODES]],
+    /// The height shift of each grid node (up positive), laid out like `grid_dx`, in 2048ths of an em.
+    pub grid_dy: &'static [[i8; OUTLINE_GRID_NODES]],
 }
 
 impl OutlineFit {
@@ -339,7 +357,76 @@ impl OutlineFit {
             shifts: em(self.shifts.get(k)?),
             y_nodes: em(self.y_nodes.get(k)?),
             y_shifts: em(self.y_shifts.get(k)?),
+            grid: self.grid_at(k),
         })
+    }
+
+    /// The residual grid of the glyph at table index `k`, in em, or `None` when the table carries none for it.
+    fn grid_at(&self, k: usize) -> Option<GridWarp> {
+        let b = self.grid_box.get(k)?;
+        let (dx, dy) = (self.grid_dx.get(k)?, self.grid_dy.get(k)?);
+        if b[1] <= b[0] || b[3] <= b[2] {
+            return None;
+        }
+        let em = |v: i16| f32::from(v) / 2048.0;
+        Some(GridWarp {
+            x0: em(b[0]),
+            x1: em(b[1]),
+            h0: em(b[2]),
+            h1: em(b[3]),
+            dx: dx.map(|v| em(i16::from(v))),
+            dy: dy.map(|v| em(i16::from(v))),
+        })
+    }
+}
+
+/// One glyph's 2-D residual grid ([`OutlineFit::grid_box`]): a box and a shift at each node of an [`OUTLINE_GRID_NX`] x [`OUTLINE_GRID_NY`] lattice
+/// spread evenly over it, row-major from the lowest row up; a point's shift is the bilinear blend of the four nodes around it, and outside the box the
+/// nearest border node's. Units are those of the outline being moved (em from `get`, device pixels after scaling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GridWarp {
+    x0: f32,
+    x1: f32,
+    h0: f32,
+    h1: f32,
+    dx: [f32; OUTLINE_GRID_NODES],
+    dy: [f32; OUTLINE_GRID_NODES],
+}
+
+impl GridWarp {
+    fn scaled(&self, scale: f32) -> Self {
+        Self {
+            x0: self.x0 * scale,
+            x1: self.x1 * scale,
+            h0: self.h0 * scale,
+            h1: self.h1 * scale,
+            dx: self.dx.map(|v| v * scale),
+            dy: self.dy.map(|v| v * scale),
+        }
+    }
+
+    /// `(x, h)` plus the grid's bilinear shift there.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // node counts are tiny; the clamp keeps `u`, `v` >= 0
+    fn map(&self, x: f32, h: f32) -> (f32, f32) {
+        let u =
+            ((x - self.x0) / (self.x1 - self.x0)).clamp(0.0, 1.0) * (OUTLINE_GRID_NX - 1) as f32;
+        let v =
+            ((h - self.h0) / (self.h1 - self.h0)).clamp(0.0, 1.0) * (OUTLINE_GRID_NY - 1) as f32;
+        let i = (u.floor() as usize).min(OUTLINE_GRID_NX - 2);
+        let j = (v.floor() as usize).min(OUTLINE_GRID_NY - 2);
+        let (fx, fy) = (u - i as f32, v - j as f32);
+        let blend = |a: &[f32; OUTLINE_GRID_NODES]| {
+            let at = |row: usize, col: usize| a[row * OUTLINE_GRID_NX + col];
+            at(j, i) * (1.0 - fx) * (1.0 - fy)
+                + at(j, i + 1) * fx * (1.0 - fy)
+                + at(j + 1, i) * (1.0 - fx) * fy
+                + at(j + 1, i + 1) * fx * fy
+        };
+        (x + blend(&self.dx), h + blend(&self.dy))
     }
 }
 
@@ -351,6 +438,7 @@ pub struct GlyphWarp {
     shifts: [f32; OUTLINE_FIT_NODES],
     y_nodes: [f32; OUTLINE_FIT_NODES],
     y_shifts: [f32; OUTLINE_FIT_NODES],
+    grid: Option<GridWarp>,
 }
 
 /// `v + D(v)`, with `D` linear between `nodes` (strictly ascending) and constant beyond the first and the last.
@@ -383,6 +471,7 @@ impl GlyphWarp {
             shifts,
             y_nodes,
             y_shifts,
+            grid: None,
         }
     }
 
@@ -394,6 +483,7 @@ impl GlyphWarp {
             shifts: self.shifts.map(|s| s * scale),
             y_nodes: self.y_nodes.map(|n| n * scale),
             y_shifts: self.y_shifts.map(|s| s * scale),
+            grid: self.grid.map(|g| g.scaled(scale)),
         }
     }
 
@@ -408,6 +498,13 @@ impl GlyphWarp {
     #[must_use]
     pub fn map_y(&self, height: f32) -> f32 {
         warp_axis(&self.y_nodes, &self.y_shifts, height)
+    }
+
+    /// A point already moved by [`Self::map`] and [`Self::map_y`] (and the run's vertical fit), `(x, height)`, moved again by the glyph's 2-D residual
+    /// grid; the point itself when the glyph has none.
+    #[must_use]
+    pub fn map_grid(&self, x: f32, height: f32) -> (f32, f32) {
+        self.grid.map_or((x, height), |g| g.map(x, height))
     }
 }
 
@@ -5128,6 +5225,9 @@ mod tests {
                 ],
                 [7; OUTLINE_FIT_NODES],
             ],
+            grid_box: &[],
+            grid_dx: &[],
+            grid_dy: &[],
         };
         let em = |fu: f32| fu / 2048.0;
         let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
@@ -5170,6 +5270,79 @@ mod tests {
             (at_100_ppem.map(em(150.0) * 100.0) - em(165.0) * 100.0).abs() < 1e-3,
             "scaled to pixels it is the same warp"
         );
+    }
+
+    /// A glyph's 2-D residual grid moves a point by the bilinear blend of the four nodes around it, by the nearest border node's beyond its box, and a
+    /// glyph without one (or a table without grid rows at all) not at all.
+    #[test]
+    fn outline_fit_grid_blends_bilinearly_inside_its_box_and_clamps_outside() {
+        const ROW: [i16; OUTLINE_FIT_NODES] = [0; OUTLINE_FIT_NODES];
+        // a box one em wide and half an em high; the x shift grows 8 units per column, the height shift 4 units per row
+        let mut dx = [0i8; OUTLINE_GRID_NODES];
+        let mut dy = [0i8; OUTLINE_GRID_NODES];
+        for row in 0..OUTLINE_GRID_NY {
+            for col in 0..OUTLINE_GRID_NX {
+                dx[row * OUTLINE_GRID_NX + col] = (8 * col) as i8;
+                dy[row * OUTLINE_GRID_NX + col] = (4 * row) as i8;
+            }
+        }
+        let table = OutlineFit {
+            gids: &[5, 6],
+            nodes: &[ROW, ROW],
+            shifts: &[ROW, ROW],
+            y_nodes: &[ROW, ROW],
+            y_shifts: &[ROW, ROW],
+            grid_box: &[[0, 2048, 0, 1024], [0, 0, 0, 0]],
+            grid_dx: Box::leak(vec![dx, [0; OUTLINE_GRID_NODES]].into_boxed_slice()),
+            grid_dy: Box::leak(vec![dy, [0; OUTLINE_GRID_NODES]].into_boxed_slice()),
+        };
+        let em = |fu: f32| fu / 2048.0;
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        let gridded = table.get(5).unwrap();
+        // the middle of the box: 1.5 columns across (dx = 12 units) and 2.5 rows up (dy = 10 units)
+        assert!(
+            close(
+                gridded.map_grid(0.5, 0.25),
+                (0.5 + em(12.0), 0.25 + em(10.0))
+            ),
+            "{:?}",
+            gridded.map_grid(0.5, 0.25)
+        );
+        // a node's own shift: column 3 (24 units), row 5 (20 units) is the top-right corner
+        assert!(close(
+            gridded.map_grid(1.0, 0.5),
+            (1.0 + em(24.0), 0.5 + em(20.0))
+        ));
+        // beyond the box: the border node's shift, whatever the distance
+        assert!(close(
+            gridded.map_grid(3.0, 2.0),
+            (3.0 + em(24.0), 2.0 + em(20.0))
+        ));
+        assert!(
+            close(gridded.map_grid(-1.0, -1.0), (-1.0, -1.0)),
+            "the bottom-left node shifts nothing"
+        );
+        // in pixels it is the same grid
+        let at_100 = gridded.scaled(100.0).map_grid(50.0, 25.0);
+        assert!(
+            close(at_100, (50.0 + em(12.0) * 100.0, 25.0 + em(10.0) * 100.0)),
+            "{at_100:?}"
+        );
+        // a glyph whose box is empty carries no grid; neither does a table without grid rows
+        let plain = table.get(6).unwrap();
+        assert!(close(plain.map_grid(0.3, 0.3), (0.3, 0.3)));
+        let bare = OutlineFit {
+            gids: &[5],
+            nodes: &[ROW],
+            shifts: &[ROW],
+            y_nodes: &[ROW],
+            y_shifts: &[ROW],
+            grid_box: &[],
+            grid_dx: &[],
+            grid_dy: &[],
+        };
+        assert!(close(bare.get(5).unwrap().map_grid(0.3, 0.3), (0.3, 0.3)));
     }
 
     /// A shape may author `a:ext cy="0"` (or `cx="0"`) and still hold a

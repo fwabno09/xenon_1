@@ -4,6 +4,39 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A 2-D residual grid per glyph, on top of the two 1-D warps: Calibri and
+  Calibri Bold** (branch `fidelity/vertical-glyph-fit`, on the entries below;
+  not merged). The outline warps move a glyph along x and along its height
+  SEPARATELY (13 nodes each), which a blurred-render proxy says removes about
+  nine tenths of the substitute's distance from the real glyph; what is left
+  is mostly what separable warps cannot do (a crossbar higher on the left than
+  on the right, a bowl that leans). The proxy (`tools/ppt-calibration/
+  proxy_grid.py`) on Calibri's common letters: 0.10 of the unmoved
+  glyph's distance left after the two warps, 0.03-0.05 after a 4 x 6 lattice
+  of displacement nodes, 0.025 after 6 x 8, 0.005 for a dense per-pixel field.
+  `tools/ppt-calibration/gen_outline_grid.py` reads each glyph's two warps back
+  out of the table the engine applies, redraws the substitute through them and
+  fits the lattice over the warped ink box (L-BFGS-B, analytic gradient, the
+  same six blur scales, a second-difference penalty `GRID_LAMBDA`, a bound of 4
+  px at EM 100 on each node's shift); the fit is a PULL-BACK, so each node's
+  shift is converted to the forward displacement the engine applies
+  (`u = -d(q + u)`, fixed-point). New rows `grid_box`, `grid_dx`, `grid_dy` in
+  `outline_fit.rs` (i16 / i8, 2048ths of an em; 195 of 197 glyphs per face);
+  `xenon_raster::backend::GridWarp` blends the four nodes around a point
+  bilinearly (the border node's shift outside the box) and `PathPen::placed`
+  applies it LAST, after the x warp and the vertical fit and before the width
+  stretch and the faux-italic shear (a table without grid rows draws
+  byte-identically to before). Tests:
+  `outline_fit_grid_blends_bilinearly_inside_its_box_and_clamps_outside`,
+  `a_glyph_grid_moves_every_outline_point_by_its_shift`. **-16.57 over 3,273
+  slides** (602.092 -> 585.523; 2,758 better by 16.70, 515 worse by 0.13 in all,
+  none by more than 0.012): 92% of it is text at 29.5 px to the em and over
+  (-15.2), where PowerPoint does not hint and outline shape is the only error
+  left; the hinted sizes gain 1.2 and lose nothing, so there is no size gate.
+  Full workspace tests 3,481 passed, 0 failed. **Next:** the other faces
+  (Times, Arial, Lucida, Courier, the italics), the grid's size and penalty
+  (6 x 8, lambda 0.1), and the hinted sizes, which the grid cannot see.
+
 - **A line after an `a:br` is a continuation line, not the paragraph's
   first line again** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). `build_glyph_runs` handed EVERY `a:br` segment of a
