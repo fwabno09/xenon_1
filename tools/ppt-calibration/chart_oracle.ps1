@@ -64,6 +64,19 @@ try {
                     }
                     Try-Emit $lab "ser" "count" { $ch.SeriesCollection().Count }
                     Try-Emit $lab "ser" "labels" { $c = $ch.SeriesCollection().Count; $o = @(); for ($i = 1; $i -le $c; $i++) { $o += [string]$ch.SeriesCollection($i).HasDataLabels }; $o -join "," }
+                    Try-Emit $lab "dlbl" "rects" {
+                        $c = $ch.SeriesCollection().Count; $o = @()
+                        for ($i = 1; $i -le $c; $i++) {
+                            $sr = $ch.SeriesCollection($i)
+                            if (-not $sr.HasDataLabels) { continue }
+                            $np = $sr.Points().Count
+                            for ($j = 1; $j -le $np; $j++) {
+                                $d = $sr.Points($j).DataLabel
+                                $o += ("{0}.{1}: {2:F3} {3:F3} {4:F3} {5:F3}" -f $i, $j, $d.Left, $d.Top, $d.Width, $d.Height)
+                            }
+                        }
+                        $o -join "; "
+                    }
                     Try-Emit $lab "group" "gap" { "gap={0} overlap={1}" -f $ch.ChartGroups(1).GapWidth, $ch.ChartGroups(1).Overlap }
                 }
                 if ($n -eq 0) { Emit $label "slide" "nochart" "1" }

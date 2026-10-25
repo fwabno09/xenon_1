@@ -4,6 +4,78 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Charts, second round: PowerPoint's own automatic layout, and the axis
+  labels where PowerPoint sets them** (branch `fidelity/vertical-glyph-fit`,
+  on the entries below; not merged). Three changes, A/B'd one at a time
+  over all 3,383 points (corpus 643.55 -> 637.27; full workspace 3,472
+  passed, 0 failed):
+
+  (1) `crates/xenon-core/src/chart_layout.rs` is the fitted layout of the
+  first round turned into code, and `RawChart::auto_layout` says when it
+  applies (one category and one value axis, labelled next to the axis, not
+  deleted, titled, reversed or crossing elsewhere; no data table, manual
+  layout or overlay on the plot, title or legend). For such a chart the
+  plot, title box and legend box are PowerPoint's rectangles: title (top 2,
+  height lines x 1.2207 sz + 3, width text + 6), legend (a column: n x
+  (1.209 sz + 6) tall, widest text + key wide; a row: one entry tall, entries
+  1.2036 x text + 1.3147 sz), plot outer (margins 7 / 11 / 15) and inside
+  (label bands: left widest label + 0.9275 sz - 4.5, bottom 1.856 sz - 4.5 +
+  a line per extra wrapped category line, top max(0, 0.61 sz - 6), right half
+  the last value label for a bar chart). `poi_bar-chart`, `poi_line-chart`
+  and `poi_chart-slide-bg` reproduce to 0.03-0.05 pt in unit tests, and the
+  engine's render of the synthetic sweeps matches PowerPoint's exports to a
+  pixel (titles, 96 legends, 24 label cases; `chart_cmp_*.py`). Not modelled,
+  so left on the heuristics: a title over a top legend, a corner legend, a
+  legend that wraps (a column past ~27% of the frame, a row past the frame
+  less 48 pt), combo overlays, turned category labels, negative values,
+  `tickLblPos` other than `nextTo`, secondary axes, scatter, pie, radar, 3-D.
+  Only 8 corpus slides qualify: **-3.19**, all better (`poi_line-chart`
+  2.40 -> 1.51, `oxpt_CU018` 0.73 -> 0.11, `poi_bar-chart` 1.60 -> 1.05,
+  `oxpt_CU019` 0.55 -> 0.13, the three `poi_chart-*-bg` and
+  `lo_oox_chart-theme-override`).
+
+  (2) **Every axis label of a 2-D chart sat 0.2-0.3 em too low**, whichever
+  way the plot was found: the old rule put the TOP of the text's carrier box
+  0.85 em below the plot, but the baseline is a full em below that top
+  (`poi_line-chart`: the category row 6.5 px below PowerPoint's). Measured on
+  PowerPoint's own PNG exports of 24 synthetic charts (sizes 8-20 pt, column,
+  bar and line, `chart_ink_labels_run.py`): chart text sits in a line box
+  about 1.21 sz tall with its baseline 0.89 sz below the top; a label on a
+  gridline or in a slot is that box centred there, labels at the left end
+  0.9275 sz before the plot, the row under the plot has its baseline 0.45 pt
+  + 1.538 sz below the plot's bottom edge. `ChartPaintCtx::left_label_origin`
+  and `below_label_top` apply them to every 2-D axis chart (column, bar,
+  line, scatter, stacked), the plot taken from the exact layout, the authored
+  inner layout or the heuristics alike: **-3.49** on 8 slides, all better
+  (`aascu` 5864 slide 8 14.37 -> 12.77, slide 16 4.93 -> 4.23, slide 9 2.17 ->
+  1.64, `cooper` slides 6 and 7, `poi_scatter-chart`). Legend keys and text,
+  and a line chart's key (a 21.75 pt segment of the series' line with its
+  marker), are placed inside the legend box by `entry_geometry`; the title's
+  first baseline is 0.75 pt + 1.0155 sz below its box.
+
+  (3) **The chart title wraps at 0.8 W - 7.5 pt, not 76% of W**: 72
+  synthetic charts (four texts, six sizes, three widths) bracket PowerPoint's
+  wrap width from the title rectangle each one laid out, and only that
+  formula holds in all of them (the 300 pt frames bound a pure fraction above
+  at 0.781 W, the 700 pt ones below at 0.782 W). The 76% was bracketed on
+  `aascu` slide 8 with the title measured in REGULAR weight; it is bold, and
+  bold PowerPoint keeps `grew` on the first line. **+0.41, one slide**
+  (`aascu` 5864 slide 8, 12.77 -> 13.17): its title now breaks as
+  PowerPoint's does, and the plot it moves is still on the wrong value axis
+  (-5..4 where PowerPoint draws -3..4; next).
+
+  Tooling: `chart_oracle.ps1` reports data-label rectangles (`dlbl`),
+  `sweep_chart_dlbl.py`, the `chart_cmp_*.py` / `chart_ink_*.py` ink
+  comparisons and `chart_eligibility.py` (README, "Chart text placement").
+
+  **Next:** (a) Excel's automatic value axis for data below zero (`aascu`
+  slide 8: min -2.1, max 3.3 -> -3..4: the first multiples of the major unit
+  beyond data -/+ 5% of the range), with `tickLblPos="low"` and negative values
+  admitted to the exact layout; (b) clustered-bar data labels (measured: the
+  box is text + 6 by line + 3 pt, 3 pt beyond the bar's end, centred on the
+  bar; `aascu` slide 8 authors them on every series); (c) bar outlines, plot
+  border, axis lines and tick marks (`aascu` slide 7); (d) the stacked
+  painter's value labels still use the old centring.
 - **Charts, first round: each axis at its own size and weight, an emptied
   title paints nothing, a line chart's points sit at their slots' centres,
   a line series is 2.25 pt wide with automatic markers** (branch

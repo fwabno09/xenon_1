@@ -51,6 +51,7 @@ use crate::chart::{
     format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, ChartTextStyle,
     ChartTitlePara, LegendPos, MarkerSymbol, RawChart, VALUE_MICROS_SCALE,
 };
+use crate::chart_layout;
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
 use crate::fonts::{
     carlito_face, family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
@@ -6769,33 +6770,26 @@ fn chart_text_width_emu(text: &str, sz_centipt: i32, face: &'static [u8]) -> i64
 /// line's capitals.
 const CHART_TEXT_LINE_PITCH_PCT: i64 = 125;
 
-/// The width a chart title wraps against, as a percentage of its own
-/// chart frame's width — 76%.
+/// The width a chart title wraps against: 80% of its chart frame's width less [`CHART_TITLE_WRAP_INSET_EMU`] (the title box is at most 0.8 of the
+/// frame wide, and its text sits 3 pt inside it on each side, 1.5 pt of which the box gives back).
 ///
-/// **Bracketed against four PowerPoint exports whose frames differ by
-/// 2.9x and whose title sizes differ by 67%**, all in
-/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`. Each
-/// export's own chosen break point is the evidence, and the bracket is
-/// this renderer's own [`chart_text_width_emu`] of the text either side
-/// of it — so the number is calibrated in the units it is applied in,
-/// not in PowerPoint's:
-///
-/// * slide 8, a 928px frame with a 20pt single-paragraph title, breaks
-///   after `grew`. The text up to there shapes to 691.7px here and
-///   including the next word to 719.2px, so its wrap width is in
-///   `[691.7, 719.2)` — `[74.5%, 77.5%)` of the frame.
-/// * slide 16, three charts 320px, 344px and 320px wide, all break
-///   `(relative to those with grad-school parents)` (12pt) after
-///   `grad-school`: 222.5px broken against 280.2px unbroken, so
-///   `[69.5%, 87.6%)` of 320 and `[64.7%, 81.5%)` of 344.
-///
-/// The one range consistent with all four is `[74.5%, 77.5%)`, and 76%
-/// sits in its middle with 1.5 points of clearance either side. It is
-/// deliberately *not* the frame width less [`CHART_PLOT_MARGIN_EMU`] on
-/// each side: that reading is a flat 30px, which the 320px frames
-/// falsify (it would leave their parenthetical unbroken on one 280px
-/// line) while the 928px frame would need 210px of margin.
-const CHART_TITLE_WRAP_PCT: i64 = 76;
+/// **Fitted on PowerPoint's own object model, 72 synthetic charts**: a bold title of four texts (1 to 24 words), six sizes (12 to 28 pt) and three
+/// frame widths (300, 480 and 700 pt), each giving the title rectangle PowerPoint laid out -- its line count and its widest line -- so each case
+/// brackets the wrap width between the widest line it kept and the width the next word would have needed. Every bracketable case holds a wrap
+/// width of `0.8 W - 7.5 pt` (for 300 pt: 232.5, in `[230, 234.25]` at 12 pt and `[229.75, 243]` at 18 pt; for 700 pt: 552.5, in
+/// `[547.25, 580.75]` at 28 pt), and no fraction of the width alone does: the 300 pt frames bound it above at 0.781 W and the 700 pt ones below at
+/// 0.782 W. The 76% this replaced was bracketed against `poi_aascu...5864` slide 8 with the title measured in REGULAR weight, which PowerPoint
+/// sets in bold: bold, "...better grew" is 725 px of a 928 px frame and PowerPoint keeps `grew` on the first line (as 0.8 W - 7.5 pt = 732 px does;
+/// 76% = 705 px pushed it onto a third line).
+const CHART_TITLE_WRAP_PCT: i64 = 80;
+
+/// What [`CHART_TITLE_WRAP_PCT`] gives back: 7.5 pt.
+const CHART_TITLE_WRAP_INSET_EMU: i64 = 95_250;
+
+/// The width a title of a chart `frame_w` wide wraps at ([`CHART_TITLE_WRAP_PCT`]).
+fn chart_title_wrap_emu(frame_w: i64) -> i64 {
+    (frame_w * CHART_TITLE_WRAP_PCT / 100 - CHART_TITLE_WRAP_INSET_EMU).max(1)
+}
 
 /// Where a title whose own `c:layout` states a `c:y` puts its first
 /// baseline below that point, as a percentage of one em — 107%.
@@ -6904,6 +6898,9 @@ struct ChartPaintCtx<'a> {
     cat_bold: bool,
     val_sz: i32,
     val_bold: bool,
+    /// The chart's axis labels sit where PowerPoint sets them against its plot ([`chart_layout::left_label_gap`] and its siblings) -- every 2-D axis
+    /// chart, whether its plot came from [`crate::chart_layout`] or from the heuristics.
+    exact: bool,
     /// This chart's own resolved gridline/spoke colour
     /// ([`crate::chart::RawChart::gridline_color`], else
     /// [`CHART_GRIDLINE_DEFAULT_COLOR`]).
@@ -6927,6 +6924,32 @@ struct ChartPaintCtx<'a> {
 }
 
 impl ChartPaintCtx<'_> {
+    /// The carrier-box origin `(x, y)` of a label of width `tw` that ends at the left of the plot (`plot_left`) and is centred on `centre_y`: a value
+    /// label on its gridline, or a horizontal bar's category label on its slot.
+    fn left_label_origin(&self, plot_left: i64, centre_y: i64, tw: i64, sz: i32) -> (i64, i64) {
+        if self.exact {
+            (
+                plot_left - chart_layout::left_label_gap(sz) - tw,
+                centre_y + chart_layout::centred_baseline_drop(sz) - chart_text_line_emu(sz),
+            )
+        } else {
+            (
+                plot_left - chart_text_gap_emu(sz) - tw,
+                centre_y - chart_text_half_h_emu(sz),
+            )
+        }
+    }
+
+    /// The carrier-box top of a label in the row under the plot (`plot_bottom`): the category labels of a column or line chart, the value labels of
+    /// a horizontal bar chart.
+    fn below_label_top(&self, plot_bottom: i64, sz: i32) -> i64 {
+        if self.exact {
+            plot_bottom + chart_layout::baseline_below_plot(sz) - chart_text_line_emu(sz)
+        } else {
+            plot_bottom + chart_text_gap_emu(sz)
+        }
+    }
+
     /// The regular-weight face of this chart's own label family — what
     /// every non-title label is both measured ([`chart_text_width_emu`])
     /// and shaped with.
@@ -7683,16 +7706,14 @@ fn paint_value_gridlines(
             let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
             ctx.axis_line(px0, y, px1, y, ctx.gridline_color);
             let tw = chart_text_width_emu(&label, ctx.val_sz, ctx.val_face());
-            ctx.val_text(
-                px0 - chart_text_gap_emu(ctx.val_sz) - tw,
-                y - chart_text_half_h_emu(ctx.val_sz),
-                &label,
-            );
+            let (lx, ly) = ctx.left_label_origin(px0, y, tw, ctx.val_sz);
+            ctx.val_text(lx, ly, &label);
         } else {
             let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
             ctx.axis_line(x, py0, x, py1, ctx.gridline_color);
             let tw = chart_text_width_emu(&label, ctx.val_sz, ctx.val_face());
-            ctx.val_text(x - tw / 2, py1 + chart_text_gap_emu(ctx.val_sz), &label);
+            let top = ctx.below_label_top(py1, ctx.val_sz);
+            ctx.val_text(x - tw / 2, top, &label);
         }
         v += step;
     }
@@ -7725,7 +7746,8 @@ fn paint_value_axis_labels_bottom(
         let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
         let label = format_value_micros(v);
         let tw = chart_text_width_emu(&label, ctx.val_sz, ctx.val_face());
-        ctx.val_text(x - tw / 2, py1 + chart_text_gap_emu(ctx.val_sz), &label);
+        let top = ctx.below_label_top(py1, ctx.val_sz);
+        ctx.val_text(x - tw / 2, top, &label);
         v += step;
     }
 }
@@ -7914,11 +7936,16 @@ fn paint_category_label(
         // `Explores  purposefully` breaks — a 1px margin either way.
         _ => {
             let em = chart_text_line_emu(ctx.cat_sz);
-            let mut top = plot_bottom + chart_text_gap_emu(ctx.cat_sz);
+            let mut top = ctx.below_label_top(plot_bottom, ctx.cat_sz);
+            let pitch = if ctx.exact {
+                chart_layout::line_height(ctx.cat_sz)
+            } else {
+                em * CHART_TEXT_LINE_PITCH_PCT / 100
+            };
             for line in chart_wrap_lines(label, ctx.cat_sz, slot_w, ctx.cat_face()) {
                 let tw = chart_text_width_emu(&line, ctx.cat_sz, ctx.cat_face());
                 ctx.cat_text(cx - tw / 2, top, &line);
-                top += em * CHART_TEXT_LINE_PITCH_PCT / 100;
+                top += pitch;
             }
         }
     }
@@ -8051,11 +8078,8 @@ fn paint_bar_col(
             let label = &chart.categories[i];
             let tw = chart_text_width_emu(label, ctx.cat_sz, ctx.cat_face());
             let cy = slot_y0 + slot_h / 2;
-            ctx.cat_text(
-                px0 - chart_text_gap_emu(ctx.cat_sz) - tw,
-                cy - chart_text_half_h_emu(ctx.cat_sz),
-                label,
-            );
+            let (lx, ly) = ctx.left_label_origin(px0, cy, tw, ctx.cat_sz);
+            ctx.cat_text(lx, ly, label);
         }
     }
 }
@@ -8296,11 +8320,8 @@ fn paint_bar_stacked(
         let label = &chart.categories[i];
         if horizontal {
             let tw = chart_text_width_emu(label, ctx.cat_sz, ctx.cat_face());
-            ctx.cat_text(
-                px0 - chart_text_gap_emu(ctx.cat_sz) - tw,
-                (b0 + b1) / 2 - chart_text_half_h_emu(ctx.cat_sz),
-                label,
-            );
+            let (lx, ly) = ctx.left_label_origin(px0, (b0 + b1) / 2, tw, ctx.cat_sz);
+            ctx.cat_text(lx, ly, label);
         } else {
             paint_category_label(
                 ctx,
@@ -10119,6 +10140,235 @@ fn paint_legend(
     }
 }
 
+/// The value axis' tick labels exactly as the painters set them -- the axis the chart's own painter computes (stacked totals, authored bounds
+/// and all) -- one per gridline.
+fn chart_value_tick_labels(chart: &RawChart) -> Vec<String> {
+    let target = if matches!(chart.kind, ChartKind::BarCol { horizontal: true }) {
+        5
+    } else {
+        9
+    };
+    let stacked = matches!(chart.kind, ChartKind::BarCol { .. })
+        && matches!(
+            chart.bar_grouping,
+            BarGrouping::Stacked | BarGrouping::PercentStacked
+        );
+    let percent = matches!(chart.bar_grouping, BarGrouping::PercentStacked);
+    let (axis_min, axis_max, step) = if stacked {
+        bar_stacked_axis(chart, target)
+    } else {
+        chart_value_axis_authored(
+            chart_axis_values(chart),
+            target,
+            chart.value_axis_min,
+            chart.value_axis_max,
+            chart.value_axis_major_unit,
+        )
+    };
+    let mut labels = Vec::new();
+    let mut v = axis_min;
+    while step > 0 && v <= axis_max && labels.len() < 64 {
+        labels.push(format_axis_value(v, percent));
+        v += step;
+    }
+    labels
+}
+
+/// What [`chart_exact_layout`] reads off a chart: its frame and the sizes and faces its text is set in.
+struct ExactLayoutIn<'a> {
+    chart: &'a RawChart,
+    frame: (i64, i64, i64, i64),
+    title_lines: &'a [ChartTitleLine],
+    legend_items: &'a [LegendItem],
+    legend_pos: Option<LegendPos>,
+    legend_sz: i32,
+    legend_face: &'static [u8],
+    cat_sz: i32,
+    cat_face: &'static [u8],
+    val_sz: i32,
+    val_face: &'static [u8],
+}
+
+/// PowerPoint's own automatic layout of this chart ([`crate::chart_layout`]) -- the plot, the title box and the legend box, from the frame's
+/// top-left corner -- or `None` when the chart is not one the model covers and the heuristics place it: anything but a plain column, bar or
+/// between-ticks line chart whose categories and values are labelled next to the axes ([`RawChart::auto_layout`]), a chart with a combo overlay,
+/// a negative value (the category axis then runs through the plot), a corner legend, a title over a top legend, or category labels that turn.
+fn chart_exact_layout(inp: &ExactLayoutIn) -> Option<chart_layout::Layout> {
+    use chart_layout::{AxisChart, Inputs, LegendItem as Entry, LegendSide, LegendSpec, TitleLine};
+    let chart = inp.chart;
+    if !chart.auto_layout
+        || chart.three_d.is_some()
+        || !chart.overlays.is_empty()
+        || chart.cat_label_rot_60kdeg.is_some()
+        || chart.categories.is_empty()
+        || chart.series.is_empty()
+    {
+        return None;
+    }
+    let kind = match chart.kind {
+        ChartKind::BarCol { horizontal: true } => AxisChart::Bar,
+        ChartKind::BarCol { horizontal: false } => AxisChart::Col,
+        ChartKind::Line if !chart.cross_between_mid_cat => AxisChart::Line,
+        _ => return None,
+    };
+    if chart_axis_values(chart).any(|v| v < 0) || chart.value_axis_min.is_some_and(|m| m < 0) {
+        return None;
+    }
+    let side = match inp.legend_pos {
+        None => None,
+        Some(LegendPos::Right) => Some(LegendSide::Right),
+        Some(LegendPos::Left) => Some(LegendSide::Left),
+        Some(LegendPos::Top) => Some(LegendSide::Top),
+        Some(LegendPos::Bottom) => Some(LegendSide::Bottom),
+        Some(LegendPos::TopRight) => return None,
+    };
+    let legend = side.map(|side| LegendSpec {
+        side,
+        sz_centipt: inp.legend_sz,
+        line_key: matches!(chart.kind, ChartKind::Line),
+        items: inp
+            .legend_items
+            .iter()
+            .map(|it| Entry {
+                text_w: chart_text_width_emu(&it.label, inp.legend_sz, inp.legend_face),
+            })
+            .collect(),
+    });
+    let title = inp
+        .title_lines
+        .iter()
+        .map(|l| TitleLine {
+            w: chart_text_width_emu(&l.text, l.sz_centipt, l.face),
+            sz_centipt: l.sz_centipt,
+        })
+        .collect();
+    let ticks = chart_value_tick_labels(chart);
+    let tick_w = |t: &String| chart_text_width_emu(t, inp.val_sz, inp.val_face);
+    let (left_label_w, last_value_label_w) = match kind {
+        AxisChart::Bar => (
+            chart
+                .categories
+                .iter()
+                .map(|c| chart_text_width_emu(c, inp.cat_sz, inp.cat_face))
+                .max()
+                .unwrap_or(0),
+            ticks.last().map_or(0, tick_w),
+        ),
+        AxisChart::Col | AxisChart::Line => (ticks.iter().map(tick_w).max().unwrap_or(0), 0),
+    };
+    let mut layout_in = Inputs {
+        frame_w: inp.frame.2 - inp.frame.0,
+        frame_h: inp.frame.3 - inp.frame.1,
+        chart: kind,
+        title,
+        legend,
+        cat_sz_centipt: inp.cat_sz,
+        val_sz_centipt: inp.val_sz,
+        left_label_w,
+        last_value_label_w,
+        cat_lines: 1,
+    };
+    let first = chart_layout::layout(&layout_in)?;
+    if matches!(kind, AxisChart::Bar) {
+        return Some(first);
+    }
+    // The category labels wrap inside their slot and the band under the plot grows by a line for each extra one; the slot is the plot's width,
+    // which that band does not change. A word wider than its slot turns the labels instead, which the model does not cover.
+    let slot = first.inside.w / i64::try_from(chart.categories.len()).ok()?;
+    if slot <= 0 || cat_labels_outgrow_their_slot(&chart.categories, slot, inp.cat_sz, inp.cat_face)
+    {
+        return None;
+    }
+    match cat_label_line_count(&chart.categories, slot, inp.cat_sz, inp.cat_face) {
+        1 => Some(first),
+        lines => {
+            layout_in.cat_lines = lines;
+            chart_layout::layout(&layout_in)
+        }
+    }
+}
+
+/// A line series' legend key: its colour, the width of its line and the marker drawn on it (symbol, size in points, fill, ring).
+type LegendLineKey = (
+    Rgba8,
+    i64,
+    Option<(MarkerSymbol, i64, Rgba8, Option<Rgba8>)>,
+);
+
+/// The legend painted into the rectangle PowerPoint's own layout gave it (`rect`, absolute): entries stacked down a column or side by side along a
+/// row, each key and text where [`chart_layout::entry_geometry`] puts them. A line chart's key is a segment of the series' line with its marker
+/// (`line_keys`, one per entry); any other key is the plain swatch.
+fn paint_legend_exact(
+    ctx: &mut ChartPaintCtx,
+    items: &[LegendItem],
+    line_keys: &[LegendLineKey],
+    rect: chart_layout::Rect,
+    row: bool,
+    sz: i32,
+    bold: bool,
+) {
+    let line = !line_keys.is_empty();
+    let g = chart_layout::entry_geometry(sz, row, line);
+    let item_h = chart_layout::legend_item_h(sz);
+    let face = ctx.label_face_weighted(bold);
+    let label_color = ctx.label_color;
+    let text_ws: Vec<i64> = items
+        .iter()
+        .map(|it| chart_text_width_emu(&it.label, sz, face))
+        .collect();
+    let cell_lefts = row.then(|| chart_layout::row_cell_lefts(sz, line, &text_ws));
+    for (i, item) in items.iter().enumerate() {
+        let (left, top) = if let Some(lefts) = &cell_lefts {
+            (rect.x + lefts[i], rect.y)
+        } else {
+            (rect.x, rect.y + item_h * i as i64)
+        };
+        if let Some((color, width, marker)) = line_keys.get(i) {
+            // A round-capped line reaches half its width past its ends: shorten it so the ink is the key's length.
+            let y = top + g.key_mid;
+            let (x0, x1) = (
+                left + g.key_left + width / 2,
+                left + g.key_left + g.key_extent - width / 2,
+            );
+            ctx.series_segment(x0, y, x1, y, *color, *width);
+            if let Some((symbol, size_pt, fill, outline)) = marker {
+                ctx.marker_symbol(
+                    left + g.key_left + g.key_extent / 2,
+                    y,
+                    size_pt * EMU_PER_POINT,
+                    *symbol,
+                    *fill,
+                    *outline,
+                );
+            }
+        } else {
+            let (x0, y1) = (left + g.key_left, top + g.swatch_bottom);
+            match item.marker {
+                Some((symbol, outline)) => ctx.marker_symbol(
+                    x0 + g.key_extent / 2,
+                    y1 - g.key_extent / 2,
+                    g.key_extent,
+                    symbol,
+                    item.color,
+                    outline,
+                ),
+                None => {
+                    ctx.fill_rect(x0, y1 - g.key_extent, x0 + g.key_extent, y1, item.color);
+                }
+            }
+        }
+        ctx.text_styled(
+            left + g.text_left,
+            top + g.baseline - chart_text_line_emu(sz),
+            &item.label,
+            sz,
+            label_color,
+            bold,
+            face,
+        );
+    }
+}
+
 /// Turn every resolved chart frame on this slide into paint parameters
 /// the existing raster pipeline already understands — see this section's
 /// own top doc comment for the overall mechanism, and each `paint_*`
@@ -10357,7 +10607,7 @@ fn chart_paint_additions(
         let title_lines: Vec<ChartTitleLine> = title_text
             .as_ref()
             .map(|t| {
-                let wrap_emu = ((frame.2 - frame.0) * CHART_TITLE_WRAP_PCT / 100).max(1);
+                let wrap_emu = chart_title_wrap_emu(frame.2 - frame.0);
                 let authored = &chart.title_paras;
                 let fallback;
                 let paras: &[ChartTitlePara] = if authored.is_empty() {
@@ -10647,7 +10897,29 @@ fn chart_paint_additions(
         // the second pass cannot change the answer the first one gave,
         // and no third is needed. A chart whose plot rectangle is
         // authored outright takes neither pass's band at all.
-        let plot = {
+        // PowerPoint's own layout, where the model covers the chart ([`chart_exact_layout`]): the plot, the title and the legend are then its
+        // rectangles, from the frame's corner; every other chart keeps the fitted heuristics above.
+        let exact = chart_exact_layout(&ExactLayoutIn {
+            chart,
+            frame,
+            title_lines: &title_lines,
+            legend_items: &legend_items,
+            legend_pos,
+            legend_sz,
+            legend_face,
+            cat_sz,
+            cat_face,
+            val_sz,
+            val_face,
+        });
+        let plot = if let Some(l) = &exact {
+            (
+                frame.0 + l.inside.x,
+                frame.1 + l.inside.y,
+                frame.0 + l.inside.right(),
+                frame.1 + l.inside.bottom(),
+            )
+        } else {
             let first = plot_of(bottom_reserve_of(1));
             let stacks = chart.plot_area_inner.is_none()
                 && has_axis
@@ -10692,6 +10964,7 @@ fn chart_paint_additions(
             cat_bold,
             val_sz,
             val_bold,
+            exact: has_axis && chart.three_d.is_none(),
             gridline_color,
             shapes: &mut shapes,
             fills: &mut fills,
@@ -10835,6 +11108,50 @@ fn chart_paint_additions(
                         legend_bold,
                     );
                 }
+                None if exact.as_ref().is_some_and(|l| l.legend.is_some()) => {
+                    let rect = exact
+                        .as_ref()
+                        .and_then(|l| l.legend)
+                        .map(|r| chart_layout::Rect {
+                            x: frame.0 + r.x,
+                            y: frame.1 + r.y,
+                            ..r
+                        });
+                    let line_keys: Vec<LegendLineKey> = if matches!(chart.kind, ChartKind::Line) {
+                        chart
+                            .series
+                            .iter()
+                            .enumerate()
+                            .map(|(j, ser)| {
+                                let color = resolve_chart_color(
+                                    ser.color.as_ref(),
+                                    j,
+                                    palette,
+                                    clr_map,
+                                    scheme,
+                                );
+                                (
+                                    color,
+                                    ser.line_width_emu.unwrap_or(CHART_SERIES_LINE_W_EMU),
+                                    series_marker(chart, ser, j, color, clr_map, scheme),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(rect) = rect {
+                        paint_legend_exact(
+                            &mut ctx,
+                            &legend_items,
+                            &line_keys,
+                            rect,
+                            matches!(legend_pos, Some(LegendPos::Top | LegendPos::Bottom)),
+                            legend_sz,
+                            legend_bold,
+                        );
+                    }
+                }
                 None => {
                     let (region, horizontal) = match legend_pos {
                         Some(LegendPos::Right | LegendPos::TopRight) | None => {
@@ -10923,16 +11240,27 @@ fn chart_paint_additions(
                             * CHART_TITLE_MANUAL_BASELINE_PCT
                             / 100
                 }
-                None => {
-                    frame.1
-                        + CHART_PLOT_MARGIN_EMU
-                        + chart_text_line_emu(title_lines[0].sz_centipt) * 86 / 100
-                }
+                None => match exact.as_ref().and_then(|l| l.title) {
+                    Some(t) => {
+                        frame.1
+                            + t.y
+                            + chart_layout::title_first_baseline(title_lines[0].sz_centipt)
+                    }
+                    None => {
+                        frame.1
+                            + CHART_PLOT_MARGIN_EMU
+                            + chart_text_line_emu(title_lines[0].sz_centipt) * 86 / 100
+                    }
+                },
             };
             for (i, line) in title_lines.iter().enumerate() {
                 let em = chart_text_line_emu(line.sz_centipt);
                 if i > 0 {
-                    baseline += em * CHART_TEXT_LINE_PITCH_PCT / 100;
+                    baseline += if exact.is_some() {
+                        chart_layout::line_height(line.sz_centipt)
+                    } else {
+                        em * CHART_TEXT_LINE_PITCH_PCT / 100
+                    };
                 }
                 let tw = chart_text_width_emu(&line.text, line.sz_centipt, line.face);
                 ctx.text_styled(
@@ -24615,6 +24943,119 @@ mod chart_text_style_tests {
         );
     }
 
+    /// `poi_bar-chart.pptx`'s chart part through [`chart_exact_layout`]: the text is measured by this crate's own shaper, the value labels are the ones the
+    /// painter draws, and the rectangles are those PowerPoint's chart object model reports (points, from the model's own origin, 4 pt inside the frame):
+    /// title (210.165, 2, 51.67 x 29.365), legend (407.207, 159.805, 62.793 x 27.755), plot outer (7, 42.365, 389.207 x 262.635), inside (75.721, 42.365,
+    /// 311.362 x 233.733).
+    /// REQ: CHT-REQ-9 (automatic chart layout)
+    #[test]
+    fn the_sample_bar_chart_is_laid_out_as_powerpoint_lays_it_out() {
+        let chart = sample_bar_chart();
+        assert!(chart.auto_layout);
+        assert_eq!(
+            chart_value_tick_labels(&chart),
+            vec!["0", "2", "4", "6", "8", "10"],
+            "a horizontal bar chart's value axis divides 8.2 into fives"
+        );
+        let l = sample_bar_layout(&chart).expect("a plain bar chart is modelled");
+        let near = |r: chart_layout::Rect, e: [f64; 4], what: &str| {
+            let got = [
+                (r.x - chart_layout::ORIGIN_SHIFT) as f64,
+                (r.y - chart_layout::ORIGIN_SHIFT) as f64,
+                r.w as f64,
+                r.h as f64,
+            ]
+            .map(|v| v / 12_700.0);
+            for (g, w) in got.iter().zip(e) {
+                assert!((g - w).abs() < 0.1, "{what}: {got:?} against {e:?}");
+            }
+        };
+        near(
+            l.title.expect("a title"),
+            [210.165, 2.0, 51.67, 29.365],
+            "title",
+        );
+        near(
+            l.legend.expect("a legend"),
+            [407.207, 159.805, 62.793, 27.755],
+            "legend",
+        );
+        near(l.outer, [7.0, 42.365, 389.207, 262.635], "outer");
+        near(l.inside, [75.721, 42.365, 311.362, 233.733], "inside");
+    }
+
+    /// A negative value (the category axis then runs through the plot), a corner legend, a deleted axis and a wrapped legend each keep a chart on the
+    /// heuristics: [`chart_exact_layout`] says `None`.
+    /// REQ: CHT-REQ-9 (automatic chart layout)
+    #[test]
+    fn charts_the_layout_model_does_not_cover_stay_on_the_heuristics() {
+        let chart = sample_bar_chart();
+        assert!(sample_bar_layout(&chart).is_some());
+        let mut negative = chart.clone();
+        negative.series[0].values[0] = -1_000_000;
+        assert!(sample_bar_layout(&negative).is_none(), "a negative value");
+        let mut corner = chart.clone();
+        corner.legend = Some(LegendPos::TopRight);
+        assert!(sample_bar_layout(&corner).is_none(), "a corner legend");
+        let mut manual = chart.clone();
+        manual.auto_layout = false;
+        assert!(
+            sample_bar_layout(&manual).is_none(),
+            "a deleted axis, a manual layout..."
+        );
+        let mut turned = chart.clone();
+        turned.cat_label_rot_60kdeg = Some(-2_700_000);
+        assert!(
+            sample_bar_layout(&turned).is_none(),
+            "turned category labels"
+        );
+        let mut combo = chart;
+        combo.overlays.push(crate::chart::ChartOverlay {
+            kind: ChartKind::Line,
+            series: Vec::new(),
+        });
+        assert!(sample_bar_layout(&combo).is_none(), "a combo overlay");
+    }
+
+    /// `poi_bar-chart.pptx`'s chart part (a horizontal bar chart, 18 pt text, a title, a right legend).
+    fn sample_bar_chart() -> RawChart {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:layout/><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/><c:plotArea><c:layout/><c:barChart><c:barDir val="bar"/><c:grouping val="clustered"/><c:varyColors val="0"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:invertIfNegative val="0"/><c:cat><c:strRef><c:f>Sheet1!$A$2:$A$5</c:f><c:strCache><c:ptCount val="4"/><c:pt idx="0"><c:v>1st Qtr</c:v></c:pt><c:pt idx="1"><c:v>2nd Qtr</c:v></c:pt><c:pt idx="2"><c:v>3rd Qtr</c:v></c:pt><c:pt idx="3"><c:v>4th Qtr</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Sheet1!$B$2:$B$5</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/><c:pt idx="0"><c:v>8.200000000000001</c:v></c:pt><c:pt idx="1"><c:v>3.2</c:v></c:pt><c:pt idx="2"><c:v>1.4</c:v></c:pt><c:pt idx="3"><c:v>1.2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:dLbls><c:showLegendKey val="0"/></c:dLbls><c:gapWidth val="100"/><c:axId val="-1884094432"/><c:axId val="-1884097184"/></c:barChart><c:valAx><c:axId val="-1884097184"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:majorGridlines/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="-1884094432"/><c:crossBetween val="between"/></c:valAx><c:catAx><c:axId val="-1884094432"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="-1884097184"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx></c:plotArea><c:legend><c:legendPos val="r"/><c:layout/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/><c:showDLblsOverMax val="0"/></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#;
+        let tree = xenon_xml::rawtree::RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default())
+            .expect("parses");
+        crate::chart::parse_chart_space(&tree).expect("parses")
+    }
+
+    /// [`chart_exact_layout`] for [`sample_bar_chart`] (or a variant of it) in `poi_bar-chart.pptx`'s 480 x 320 pt frame.
+    fn sample_bar_layout(chart: &RawChart) -> Option<chart_layout::Layout> {
+        let face = resolve_face(FontFamily::Carlito, false, false);
+        let bold = resolve_face(FontFamily::Carlito, true, false);
+        let title = [ChartTitleLine {
+            text: "Sales".to_string(),
+            sz_centipt: 2160,
+            bold: true,
+            color: Rgba8::BLACK,
+            face: bold,
+        }];
+        let items = [LegendItem {
+            label: "Sales".to_string(),
+            color: Rgba8::BLACK,
+            marker: None,
+        }];
+        chart_exact_layout(&ExactLayoutIn {
+            chart,
+            frame: (0, 0, 480 * 12_700, 320 * 12_700),
+            title_lines: &title,
+            legend_items: &items,
+            legend_pos: chart.legend,
+            legend_sz: 1800,
+            legend_face: face,
+            cat_sz: 1800,
+            cat_face: face,
+            val_sz: 1800,
+            val_face: face,
+        })
+    }
+
     /// One EMU per device pixel at the 96dpi these exports are measured
     /// at -- `914_400 / 96`.
     const PX: i64 = 9_525;
@@ -24627,7 +25068,7 @@ mod chart_text_style_tests {
     #[test]
     fn a_chart_title_paragraph_wraps_where_powerpoints_own_export_breaks_it() {
         let frame_w = 320 * PX;
-        let wrap = frame_w * CHART_TITLE_WRAP_PCT / 100;
+        let wrap = chart_title_wrap_emu(frame_w);
         assert_eq!(
             chart_wrap_lines(
                 "(relative to those with grad-school parents)",
@@ -24649,7 +25090,7 @@ mod chart_text_style_tests {
     }
 
     /// The same string against the FULL frame width stays on one line,
-    /// which is what makes [`CHART_TITLE_WRAP_PCT`] load-bearing rather
+    /// which is what makes [`chart_title_wrap_emu`] load-bearing rather
     /// than a rounding detail: 280px of text in a 320px frame.
     /// REQ: CHT-REQ-9 (chart title layout)
     #[test]
@@ -24664,7 +25105,7 @@ mod chart_text_style_tests {
             )
             .len(),
             1,
-            "the paragraph fits the whole frame -- only the 76% box breaks it"
+            "the paragraph fits the whole frame -- only the 80%-less-7.5-pt box breaks it"
         );
     }
 
@@ -24674,11 +25115,13 @@ mod chart_text_style_tests {
     /// REQ: CHT-REQ-9 (chart title layout)
     #[test]
     fn the_same_wrap_fraction_breaks_a_2_9x_wider_frames_title_where_powerpoint_does() {
-        let wrap = 928 * PX * CHART_TITLE_WRAP_PCT / 100;
+        let wrap = chart_title_wrap_emu(928 * PX);
         let title = "Employment of workers with a Bachelor\u{2019}s degree or better grew \
                      at a 2 percent to 3 percent rate over the past two decades.";
+        // The title is bold (`b="1"`), and bold it is 725 px up to `grew`: PowerPoint keeps that on the first line.
+        let bold = resolve_face(FontFamily::Carlito, true, false);
         assert_eq!(
-            chart_wrap_lines(title, 2000, wrap, CARLITO_REGULAR),
+            chart_wrap_lines(title, 2000, wrap, bold),
             vec![
                 "Employment of workers with a Bachelor\u{2019}s degree or better grew".to_string(),
                 "at a 2 percent to 3 percent rate over the past two decades.".to_string(),

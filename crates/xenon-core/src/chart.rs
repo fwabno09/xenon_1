@@ -919,6 +919,10 @@ pub struct RawChart {
     /// points sit on the plot's edges. `false` for `between` (and for an absent element): the axis crosses BETWEEN two categories and
     /// every point sits at the centre of its slot -- what PowerPoint writes for an ordinary line chart.
     pub cross_between_mid_cat: bool,
+    /// PowerPoint lays this chart out by its AUTOMATIC rules and nothing adds a band to them ([`crate::chart_layout`]): one category axis and
+    /// one value axis, both drawn with their labels next to the axis (not deleted, not titled, not moved by `c:tickLblPos` or `c:crosses`,
+    /// not in reverse order), no data table, and no manual layout or overlay on the plot area, the title or the legend.
+    pub auto_layout: bool,
     /// `c:lineChart/c:marker@val == "1"`: markers are on for the chart, so a series that authors no `c:marker` of its own is drawn with
     /// PowerPoint's AUTOMATIC symbol for its position (diamond, square, triangle, ...). `false` for any other chart type.
     pub line_chart_markers: bool,
@@ -1378,6 +1382,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         .and_then(|axis| direct_child_by_local(tree, axis, b"crossBetween"))
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .is_some_and(|v| v.trim() == "midCat");
+    let auto_layout = auto_layout_of(tree, chart, plot_area);
     let bar_data_labels = bar_data_labels.map(|style| style.or(&space_style));
     let title_style = direct_child_by_local(tree, chart, b"title")
         .map(|t| tx_pr_style(tree, t))
@@ -1458,6 +1463,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         label_style,
         cat_style,
         cross_between_mid_cat,
+        auto_layout,
         line_chart_markers,
         val_style,
         title_style,
@@ -2383,6 +2389,51 @@ fn plot_area_inner_layout(tree: &RawTree, plot_area: usize) -> Option<[i64; 4]> 
     manual_layout_box(tree, manual)
 }
 
+/// [`RawChart::auto_layout`]'s reader: whether anything in the chart moves its title, legend or plot off PowerPoint's automatic placement
+/// or adds a band to it. A chart this says `false` for stays on the renderer's own heuristics.
+fn auto_layout_of(tree: &RawTree, chart: usize, plot_area: usize) -> bool {
+    let on = |node: usize, tag: &[u8]| -> bool {
+        direct_child_by_local(tree, node, tag)
+            .and_then(|n| element_attr_utf8(tree, n, b"val"))
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+    };
+    let manual = |node: usize| -> bool {
+        direct_child_by_local(tree, node, b"layout")
+            .and_then(|l| direct_child_by_local(tree, l, b"manualLayout"))
+            .is_some()
+    };
+    let plain_axis = |tag: &[u8]| -> bool {
+        let axes = direct_children_by_local(tree, plot_area, tag);
+        let [ax] = axes.as_slice() else {
+            return false;
+        };
+        let ax = *ax;
+        let attr = |child: &[u8]| -> Option<String> {
+            direct_child_by_local(tree, ax, child).and_then(|n| element_attr_utf8(tree, n, b"val"))
+        };
+        let orientation = direct_child_by_local(tree, ax, b"scaling")
+            .and_then(|s| direct_child_by_local(tree, s, b"orientation"))
+            .and_then(|n| element_attr_utf8(tree, n, b"val"));
+        !on(ax, b"delete")
+            && direct_child_by_local(tree, ax, b"title").is_none()
+            && direct_child_by_local(tree, ax, b"dispUnits").is_none()
+            && direct_child_by_local(tree, ax, b"crossesAt").is_none()
+            && attr(b"tickLblPos").is_none_or(|v| v.trim() == "nextTo")
+            && attr(b"crosses").is_none_or(|v| v.trim() == "autoZero")
+            && orientation.is_none_or(|v| v.trim() == "minMax")
+    };
+    plain_axis(b"catAx")
+        && plain_axis(b"valAx")
+        && direct_child_by_local(tree, plot_area, b"dTable").is_none()
+        && !manual(plot_area)
+        && [b"title".as_slice(), b"legend".as_slice()]
+            .iter()
+            .all(|tag| {
+                direct_child_by_local(tree, chart, tag)
+                    .is_none_or(|n| !manual(n) && !on(n, b"overlay"))
+            })
+}
+
 /// A `c:manualLayout`'s own four `c:x`/`c:y`/`c:w`/`c:h` fractions, as
 /// `[x, y, w, h]` in millionths — shared by
 /// [`plot_area_inner_layout`] (after it has checked
@@ -2963,6 +3014,101 @@ mod tests {
             r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>"#,
         );
         assert_eq!(worded.explicit_title.as_deref(), Some("Sales"));
+    }
+
+    /// **`auto_layout`**: whether [`crate::chart_layout`]'s rules describe the chart. They do for one category and one value axis, labelled next to
+    /// the axis, with nothing manual or overlaid; every one of the exceptions below changes PowerPoint's layout and sends the chart back to the
+    /// renderer's heuristics.
+    /// REQ: CHT-REQ-9 (automatic layout)
+    #[test]
+    fn auto_layout_is_set_only_for_plain_axes_and_no_manual_placement() {
+        let chart_of = |cat: &str, val: &str, plot_extra: &str, title: &str, legend: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart>{title}<c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/>{cat}</c:catAx><c:valAx><c:axId val="2"/>{val}</c:valAx>{plot_extra}</c:plotArea>{legend}</c:chart></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses").auto_layout
+        };
+        assert!(chart_of("", "", "", "", ""), "the plain chart");
+        assert!(
+            chart_of(
+                r#"<c:delete val="0"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:tickLblPos val="nextTo"/><c:crosses val="autoZero"/>"#,
+                r#"<c:delete val="0"/><c:crossBetween val="between"/>"#,
+                "",
+                r#"<c:title><c:layout/><c:overlay val="0"/></c:title>"#,
+                r#"<c:legend><c:legendPos val="b"/><c:layout/><c:overlay val="0"/></c:legend>"#
+            ),
+            "the usual explicit defaults"
+        );
+        assert!(
+            !chart_of(r#"<c:delete val="1"/>"#, "", "", "", ""),
+            "a deleted category axis"
+        );
+        assert!(
+            !chart_of("", r#"<c:delete val="1"/>"#, "", "", ""),
+            "a deleted value axis"
+        );
+        assert!(
+            !chart_of("<c:title/>", "", "", "", ""),
+            "a titled category axis"
+        );
+        assert!(
+            !chart_of("", "<c:title/>", "", "", ""),
+            "a titled value axis"
+        );
+        assert!(
+            !chart_of(r#"<c:tickLblPos val="low"/>"#, "", "", "", ""),
+            "labels moved to the low side"
+        );
+        assert!(
+            !chart_of(
+                r#"<c:scaling><c:orientation val="maxMin"/></c:scaling>"#,
+                "",
+                "",
+                "",
+                ""
+            ),
+            "categories in reverse order"
+        );
+        assert!(
+            !chart_of("", r#"<c:crosses val="max"/>"#, "", "", ""),
+            "the axis crosses at the far end"
+        );
+        assert!(!chart_of("", "", "<c:dTable/>", "", ""), "a data table");
+        assert!(
+            !chart_of("", "", "", r#"<c:title><c:overlay val="1"/></c:title>"#, ""),
+            "a title over the plot"
+        );
+        assert!(
+            !chart_of(
+                "",
+                "",
+                "",
+                "",
+                r#"<c:legend><c:legendPos val="r"/><c:overlay val="1"/></c:legend>"#
+            ),
+            "a legend over the plot"
+        );
+        assert!(
+            !chart_of(
+                "",
+                "",
+                "",
+                "",
+                r#"<c:legend><c:layout><c:manualLayout><c:x val="0.1"/></c:manualLayout></c:layout></c:legend>"#
+            ),
+            "a placed legend"
+        );
+        assert!(
+            !chart_of(
+                "",
+                "",
+                "",
+                r#"<c:title><c:layout><c:manualLayout><c:y val="0.1"/></c:manualLayout></c:layout></c:title>"#,
+                ""
+            ),
+            "a placed title"
+        );
     }
 
     /// **`c:valAx/c:crossBetween`** says where a line chart's points sit: `between` (what PowerPoint writes for every ordinary line chart)

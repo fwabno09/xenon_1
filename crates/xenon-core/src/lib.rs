@@ -131,6 +131,7 @@ pub mod bundle;
 /// tables, and SmartArt); see the module's own doc comment for the
 /// cached-data-only disclosed scope.
 pub mod chart;
+pub(crate) mod chart_layout;
 /// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
 /// its first real (non-test) call site: see the module's own doc comment
 /// for the full account of what round 2 left standalone and what this
