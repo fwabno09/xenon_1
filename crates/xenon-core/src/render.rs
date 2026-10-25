@@ -13843,6 +13843,22 @@ fn build_glyph_runs(
 
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
+            // **Only the paragraph's own FIRST line is a first line.** A
+            // line after an `a:br` starts at `marL` like any wrapped one:
+            // no first-line `@indent`, no bullet-mark advance, and the
+            // continuation box's room. Measured on PowerPoint's own line
+            // boxes (`gen_br_indent_decks.py`): with `marL=457200
+            // indent=-228600` the first line starts 18pt in and both later
+            // lines 36pt in; with `marL=0 indent=228600` 18pt against 0;
+            // with a mark and no `@indent` 7pt (the mark) against 0. Every
+            // segment used to be handed the paragraph's first-line indent
+            // and budget, so each later one sat an indent (or a mark) too
+            // far right and wrapped that much early.
+            let (seg_first_line_indent_emu, seg_first_line_wrap_width_emu) = if seg_idx == 0 {
+                (para_first_line_indent_emu, first_line_wrap_width_emu)
+            } else {
+                (0, wrap_width_emu)
+            };
             // **`a:bodyPr@wrap="none"` does not consult the wrapper at
             // all.** Its text lays out on one line per paragraph and
             // overflows the shape box, which is exactly what both
@@ -13860,7 +13876,7 @@ fn build_glyph_runs(
                         wrap_multi_run_paragraph(
                             &seg_runs,
                             run_styles,
-                            first_line_wrap_width_emu.unwrap_or(w),
+                            seg_first_line_wrap_width_emu.unwrap_or(w),
                             w,
                             para_mar_l_emu,
                         )
@@ -13879,7 +13895,11 @@ fn build_glyph_runs(
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
-                                if idx == 0 { para_first_line_indent_emu } else { 0 },
+                                if idx == 0 {
+                                    seg_first_line_indent_emu
+                                } else {
+                                    0
+                                },
                                 para_rtl,
                             );
                             let line_index = next_line_index;
@@ -13915,7 +13935,7 @@ fn build_glyph_runs(
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
-                            para_first_line_indent_emu,
+                            seg_first_line_indent_emu,
                             para_rtl,
                         );
                         for (id, mut glyph_run) in line_entries {
@@ -13933,7 +13953,7 @@ fn build_glyph_runs(
                         wrap_single_run_paragraph(
                             &run,
                             run_styles,
-                            first_line_wrap_width_emu.unwrap_or(w),
+                            seg_first_line_wrap_width_emu.unwrap_or(w),
                             w,
                             para_mar_l_emu,
                         )
@@ -13958,7 +13978,11 @@ fn build_glyph_runs(
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
-                                if idx == 0 { para_first_line_indent_emu } else { 0 },
+                                if idx == 0 {
+                                    seg_first_line_indent_emu
+                                } else {
+                                    0
+                                },
                                 para_rtl,
                             );
                             let line_index = next_line_index;
@@ -13982,7 +14006,7 @@ fn build_glyph_runs(
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
-                            para_first_line_indent_emu,
+                            seg_first_line_indent_emu,
                             para_rtl,
                         );
                         let (id, mut glyph_run) = single.remove(0);
@@ -22817,6 +22841,115 @@ mod build_glyph_runs_wrapping_tests {
         assert!(
             first_line >= "aa bb cc dd ee".len(),
             "a hanging mark takes no room from the first line ({first_line} glyphs)"
+        );
+    }
+
+    /// **A line after an `a:br` is a continuation line**, not the paragraph's
+    /// first line again: it starts at `marL` -- no first-line `@indent`, no
+    /// bullet-mark advance -- exactly like a wrapped line does.
+    ///
+    /// Measured on PowerPoint's own line boxes for
+    /// `tools/ppt-calibration/gen_br_indent_decks.py`'s ten boxes
+    /// (`Lines(i).BoundLeft`, 20 pt Calibri, "Alpha" `a:br` "Beta" `a:br`
+    /// "Gamma"), as offsets from the text box's content edge: with
+    /// `marL=457200 indent=-228600` the first line starts 18pt in and both
+    /// later ones 36pt in (= marL); with `marL=0 indent=228600` 18pt
+    /// against 0 and 0; with a mark and no `@indent` 7pt (the mark's own
+    /// advance) against 0 and 0. The engine handed every `a:br` segment
+    /// the paragraph's first-line indent, so each later segment sat one
+    /// indent (or one mark) too far right.
+    #[test]
+    fn build_glyph_runs_a_line_after_a_break_starts_at_marl_not_at_the_first_line_indent() {
+        let shape_id = ObjectId::from_key("br_indent#1");
+        let sz_centipt = 2000;
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let mark_advance =
+            total_advance(&shape_glyphs_emu("\u{2022}", sz_centipt, CARLITO_REGULAR));
+        // (marL, indent, a mark?, where the first line starts, as an offset from the box)
+        let cases = [
+            (457_200i64, -228_600i64, false, 228_600i64),
+            (0, 228_600, false, 228_600),
+            (0, 0, true, mark_advance),
+        ];
+        for (mar_l, indent, marked, first_start) in cases {
+            let runs = vec![
+                run_with_text(shape_id, 0, 0, "Alpha", sz_centipt),
+                line_break_run(shape_id, 0, 1, sz_centipt),
+                run_with_text(shape_id, 0, 2, "Beta", sz_centipt),
+            ];
+            let aligns = [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align: AlignKind::Left,
+                margin_l_emu: mar_l,
+                margin_r_emu: 0,
+                indent_emu: indent,
+                rtl: false,
+            }];
+            let bullets = if marked {
+                vec![char_bullet_for(shape_id, 0, "\u{2022}")]
+            } else {
+                Vec::new()
+            };
+            let glyph_runs = build_glyph_runs(runs, &[], &aligns, &[], &[], &bullets, &scene);
+            let start_of = |line: u32, glyphs: usize| {
+                glyph_runs
+                    .iter()
+                    .find(|(_, g)| g.line_index == line && g.glyphs.len() == glyphs)
+                    .map(|(_, g)| g.line_start_offset_emu)
+                    .expect("the line's text entry")
+            };
+            assert_eq!(
+                start_of(0, "Alpha".len()),
+                first_start,
+                "marL {mar_l} indent {indent} marked {marked}: the paragraph's own first line"
+            );
+            assert_eq!(
+                start_of(1, "Beta".len()),
+                mar_l,
+                "marL {mar_l} indent {indent} marked {marked}: the line after the break is a continuation line"
+            );
+        }
+    }
+
+    /// ... and it has a continuation line's ROOM: a first-line indent that
+    /// narrows the paragraph's first line does not narrow the line after an
+    /// `a:br` (PowerPoint keeps "aa bb cc dd ee" whole there).
+    #[test]
+    fn build_glyph_runs_a_line_after_a_break_gets_the_continuation_boxs_room() {
+        let shape_id = ObjectId::from_key("br_budget#1");
+        let sz_centipt = 2000;
+        let five = total_advance(&shape_glyphs_emu(
+            "aa bb cc dd ee",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let indent = 228_600i64;
+        // The five words fit the box, and do not fit it less one first-line indent.
+        let scene = scene_with_shape_width(shape_id, five + indent / 2);
+        let runs = vec![
+            run_with_text(shape_id, 0, 0, "Alpha", sz_centipt),
+            line_break_run(shape_id, 0, 1, sz_centipt),
+            run_with_text(shape_id, 0, 2, "aa bb cc dd ee", sz_centipt),
+        ];
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: indent,
+            rtl: false,
+        }];
+        let glyph_runs = build_glyph_runs(runs, &[], &aligns, &[], &[], &[], &scene);
+        let last_line = glyph_runs
+            .iter()
+            .map(|(_, g)| g.line_index)
+            .max()
+            .expect("lines");
+        assert_eq!(
+            last_line, 1,
+            "two lines: \"Alpha\", then the five words whole"
         );
     }
 

@@ -163,6 +163,8 @@ Margins (`gen_margin_decks.py`, `report_margins.py`): a line of 20 pt Calibri bo
 `marL` 0 / 48 px, a hanging indent and a first-line indent. The engine matches the export to 0.4 px in every one of the 24 cells -- the margins of an ordinary text box are right
 under both wrap modes -- which is what located the cooper_ title shift elsewhere: in the INHERITANCE of a placeholder's `marL` (the presentation's default text style leaked into it).
 
+Line breaks inside an indented paragraph (`gen_br_indent_decks.py`, `pp_lines_batch.ps1`, `export_slides.ps1` with ABSOLUTE paths, `report_br_indent.py`): ten 300 px boxes holding "Alpha" `a:br` "Beta" `a:br` "Gamma" (and a long last segment that wraps) under a hanging indent, a first-line indent, a mark with no `@indent`, a hanging mark and no indent. PowerPoint starts every line after an `a:br` at `marL` -- no first-line indent, no mark advance -- and gives it the continuation box's room; the engine handed each segment the paragraph's first-line indent and budget (the line starts now agree to the pixel).
+
 Table text widths (`gen_table_width_decks.py`, `report_table_widths.py`): single-column tables, one kerning-sensitive string per row, no fill and no borders, cell margins 0, the run's `kern`
 1200 / absent / 0, at 10-20 pt in Arial and Calibri. Table text is kerned by the rule text boxes are: from the size `kern` names (12 pt by default); at 10 and 11 pt the export sets "AVATAR
 WAVE" 5-7 px wider than a kerned line, from 12 pt it is kerned, `kern="0"` is plain at every size.

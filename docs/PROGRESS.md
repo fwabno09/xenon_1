@@ -4,6 +4,30 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A line after an `a:br` is a continuation line, not the paragraph's
+  first line again** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). `build_glyph_runs` handed EVERY `a:br` segment of a
+  paragraph the paragraph's first-line indent and first-line wrap budget,
+  so with a hanging indent and no bullet, a first-line indent or a
+  zero-`@indent` bullet each later segment started an indent (or a mark
+  advance) too far right and wrapped that much early. Measured with a new
+  calibration deck (`gen_br_indent_decks.py`: ten boxes, "Alpha" `a:br`
+  "Beta" `a:br` "Gamma", 20 pt Calibri; PowerPoint's `Lines(i).BoundLeft`
+  and its PNG export; `report_br_indent.py`): with `marL=457200
+  indent=-228600` the first line starts 18 pt in and both later ones 36 pt
+  (= marL); `marL=0 indent=228600` 18 against 0; a mark and no `@indent`
+  7 pt (the mark's advance) against 0; a bullet with a hanging indent and a
+  plain paragraph were already right. Only segment 0 now takes
+  `para_first_line_indent_emu` and `first_line_wrap_width_emu` (the loop
+  head binds `seg_first_line_*`); the line starts of all ten boxes land on
+  PowerPoint's to the pixel (what is left: the "A" of "Alpha" starts one
+  pixel left in six boxes, unexplained). Red-then-green:
+  `build_glyph_runs_a_line_after_a_break_starts_at_marl_not_at_the_first_line_indent`
+  and `..._gets_the_continuation_boxs_room`. **Corpus-neutral: 3,383 of
+  3,383 byte-identical** (no corpus slide combines a break with a
+  first-line indent), kept because it is checked against PowerPoint and
+  costs nothing; full workspace tests 3,479 passed, 0 failed.
+
 - **A bullet with no authored indent takes the first line's room at the
   WRAP too, not only at its start** (branch `fidelity/vertical-glyph-fit`,
   on the entries below; not merged). Since `8874806` a paragraph with no
