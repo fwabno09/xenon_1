@@ -1,6 +1,6 @@
 """Per-glyph warp of a bundled substitute face onto the real face PowerPoint draws: crates/xenon-core/src/outline_fit.rs.
 
-usage: python -I gen_outline_fit.py OUT.rs [FACE ...]      (default: the wired faces, `FACES`; the `UNWIRED` ones only by name; needs the real faces in C:\\Windows\\Fonts: analysis only, nothing of them is copied)
+usage: python -I gen_outline_fit.py OUT.rs [FACE ...]      (default: the wired faces, `FACES`; the `UNWIRED` and `ITALICS` ones only by name; needs the real faces in C:\\Windows\\Fonts: analysis only, nothing of them is copied)
 
 The substitutes are metric-compatible (every glyph has the real face's advance) and not outline-identical: Calibri's 'f' reaches 35 font units
 further right than Carlito's, Carlito's '@' is 14% narrower (1429 against 1656 units), and inside a glyph a stem, a bowl or a crossbar sits a few
@@ -62,11 +62,22 @@ FACES = {
     "TIMES_NEW_ROMAN_BOLD": (os.path.join(WIN, "timesbd.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-Bold.ttf")),
     "COURIER_NEW": (os.path.join(WIN, "cour.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Regular.ttf")),
     "COURIER_NEW_BOLD": (os.path.join(WIN, "courbd.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Bold.ttf")),
-}
-# fitted the same way and MEASURED WORSE over the corpus (Arial +0.42 over 92 slides, Cambria +0.45 over 9) as an affine fit: not wired
-UNWIRED = {
     "ARIAL": (os.path.join(WIN, "arial.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Regular.ttf")),
     "ARIAL_BOLD": (os.path.join(WIN, "arialbd.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Bold.ttf")),
+}
+# the italics: an italic run draws from the substitute's italic file, which has its own glyph ids, and the engine moves it by an `ItalicCorrection`
+# (shift and shear in thousandths of an em, `xenon_core::fonts::typeface_italic_correction`) AFTER the warp, so the real glyph is fitted with that
+# correction taken back out of it: the last element of each entry
+ITALICS = {
+    "CALIBRI_ITALIC": (os.path.join(WIN, "calibrii.ttf"), 0, os.path.join(ASSETS, "carlito", "Carlito-Italic.ttf"), (-17, 72)),
+    "CALIBRI_BOLD_ITALIC": (os.path.join(WIN, "calibriz.ttf"), 0, os.path.join(ASSETS, "carlito", "Carlito-BoldItalic.ttf"), (-18, 72)),
+    "TIMES_NEW_ROMAN_ITALIC": (os.path.join(WIN, "timesi.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-Italic.ttf"), (5, 0)),
+    "TIMES_NEW_ROMAN_BOLD_ITALIC": (os.path.join(WIN, "timesbi.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-BoldItalic.ttf"), (11, 0)),
+    "COURIER_NEW_ITALIC": (os.path.join(WIN, "couri.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Italic.ttf"), (66, 0)),
+    "COURIER_NEW_BOLD_ITALIC": (os.path.join(WIN, "courbi.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-BoldItalic.ttf"), (62, 0)),
+}
+# fitted as an AFFINE map Cambria measured WORSE over the corpus (+0.45 over 9 slides): not wired, and not tried as a warp
+UNWIRED = {
     "CAMBRIA": (os.path.join(WIN, "cambria.ttc"), 0, os.path.join(ASSETS, "caladea", "Caladea-Regular.ttf")),
     "CAMBRIA_BOLD": (os.path.join(WIN, "cambriab.ttf"), 0, os.path.join(ASSETS, "caladea", "Caladea-Bold.ttf")),
 }
@@ -225,6 +236,19 @@ def fit_axis(real_blur, sub_img, c_ref, xc=None, pins=()):
     return nodes, shifts_of(res.x)
 
 
+def uncorrect(img, correction):
+    """The real glyph with the engine's italic correction undone: every row moved left by shift + shear * (its height above the baseline), px."""
+    shift_milli, shear_milli = correction
+    if shift_milli == 0 and shear_milli == 0:
+        return img
+    out = np.empty_like(img)
+    cols = np.arange(img.shape[1], dtype=np.float64)
+    for r in range(img.shape[0]):
+        dx = shift_milli / 1000.0 * EM + shear_milli / 1000.0 * (OY - (r + 0.5))
+        out[r] = np.interp(cols + dx, cols, img[r], left=0.0, right=0.0)
+    return out
+
+
 def landmarks(path, index):
     """Heights, in em, of the five knots of the engine's vertical fit: the descender, the baseline, the x-height, the cap height and the ascender
     (the bottom of 'p', the tops of 'x', 'H' and 'l'; `xenon_raster::glyph::face_zones` measures the substitute's the same way)."""
@@ -255,10 +279,10 @@ def _fonts(real_path, index, sub_path):
 
 def fit_one(job):
     """One glyph: (gid, x nodes, x shifts, y nodes, y shifts in 2048ths of an em, fitted / base distance) or None."""
-    real_path, index, sub_path, cp, gid = job
+    real_path, index, sub_path, cp, gid, correction = job
     real, sub, (m_nodes, m_shifts) = _fonts(real_path, index, sub_path)
     ch = chr(cp)
-    r_img, s_img = render(real, ch), render(sub, ch)
+    r_img, s_img = uncorrect(render(real, ch), correction), render(sub, ch)
     if r_img.sum() < 1.0 or s_img.sum() < 1.0:
         return None
     # rows play the columns' part in the vertical fit: work on the transposed images
@@ -287,12 +311,12 @@ def fit_one(job):
     return gid, xn, xs, yn, ys, c_end / c_base
 
 
-def jobs_for(real_path, index, sub_path):
+def jobs_for(real_path, index, sub_path, correction=(0, 0)):
     sub_tt = TTFont(sub_path)
     real_tt = TTFont(real_path, fontNumber=index)
     sub_cmap, real_cmap = sub_tt.getBestCmap(), real_tt.getBestCmap()
     order = sub_tt.getGlyphOrder()
-    return [(real_path, index, sub_path, cp, order.index(sub_cmap[cp])) for cp in CODEPOINTS if cp in sub_cmap and cp in real_cmap]
+    return [(real_path, index, sub_path, cp, order.index(sub_cmap[cp]), correction) for cp in CODEPOINTS if cp in sub_cmap and cp in real_cmap]
 
 
 def cache_dir(face):
@@ -320,8 +344,8 @@ def read_cache(path):
 
 def worker(face, k, n):
     """One worker process: the glyphs k, k + n, k + 2n, ... of `face` not yet in the cache, appended to its own file as each is fitted."""
-    real, index, sub = {**FACES, **UNWIRED}[face]
-    jobs = jobs_for(real, index, sub)
+    real, index, sub, *corr = {**FACES, **UNWIRED, **ITALICS}[face]
+    jobs = jobs_for(real, index, sub, corr[0] if corr else (0, 0))
     path = cache_dir(face)
     done = read_cache(path)
     with open(os.path.join(path, f"w{k}_{os.getpid()}.jsonl"), "a", encoding="ascii") as fh:
@@ -374,8 +398,8 @@ def main():
         "",
     ]
     for name in wanted:
-        real, index, sub = {**FACES, **UNWIRED}[name]
-        results = run_jobs(name, jobs_for(real, index, sub), min(8, os.cpu_count() or 1))
+        real, index, sub, *corr = {**FACES, **UNWIRED, **ITALICS}[name]
+        results = run_jobs(name, jobs_for(real, index, sub, corr[0] if corr else (0, 0)), min(8, os.cpu_count() or 1))
         results.sort(key=lambda r: r[0])
         mean_ratio = sum(r[5] for r in results) / max(len(results), 1)
         parts.append("#[rustfmt::skip]")

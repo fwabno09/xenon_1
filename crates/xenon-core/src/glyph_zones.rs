@@ -332,9 +332,9 @@ pub fn typeface_glyph_zones(
 
 /// The per-glyph horizontal outline fit of a run: the table fitted to the AUTHORED face its `zones` name, and only when the glyphs are drawn
 /// from the bundled face that table was fitted on (`font_bytes`; a run whose text the substitute cannot set is drawn from another face, whose
-/// glyph ids mean something else). Calibri, Times New Roman and Courier New, regular and bold, on Carlito, Tinos and Cousine; no italic has
-/// one (an italic run draws from the italic file, whose glyph ids are not the regular's), and Arial's and Cambria's tables, fitted the same way,
-/// measured WORSE over the corpus (+0.42 and +0.45) and are not wired. `None` for every other run.
+/// glyph ids mean something else). Calibri, Times New Roman, Courier New and Arial, regular and bold, on Carlito, Tinos, Cousine and Liberation
+/// Sans; no italic has one (an italic run draws from the italic file, whose glyph ids are not the regular's), and Cambria's table, fitted the same
+/// way as an affine map, measured WORSE over the corpus (+0.45) and is not wired. `None` for every other run.
 ///
 /// **Why it rides with the zones.** The zones are chosen from the authored typeface and the weight and say which face PowerPoint draws; the
 /// run's own typeface name is not at hand where every run is built, and a face with zones is exactly a face this engine has measured.
@@ -344,8 +344,8 @@ pub fn outline_fit_for_zones(
     font_bytes: &[u8],
 ) -> Option<&'static xenon_raster::backend::OutlineFit> {
     use crate::fonts::{
-        is_bundled_face, CARLITO_BOLD, CARLITO_REGULAR, COUSINE_BOLD, COUSINE_REGULAR, TINOS_BOLD,
-        TINOS_REGULAR,
+        is_bundled_face, CARLITO_BOLD, CARLITO_REGULAR, COUSINE_BOLD, COUSINE_REGULAR,
+        LIBERATION_SANS_BOLD, LIBERATION_SANS_REGULAR, TINOS_BOLD, TINOS_REGULAR,
     };
     use crate::outline_fit as fit;
     let zones = zones?;
@@ -354,7 +354,7 @@ pub fn outline_fit_for_zones(
         &GlyphZones,
         &'static xenon_raster::backend::OutlineFit,
         &[u8],
-    ); 6] = [
+    ); 8] = [
         (&CALIBRI, &fit::CALIBRI, CARLITO_REGULAR),
         (&CALIBRI_BOLD, &fit::CALIBRI_BOLD, CARLITO_BOLD),
         (&TIMES_NEW_ROMAN, &fit::TIMES_NEW_ROMAN, TINOS_REGULAR),
@@ -365,9 +365,15 @@ pub fn outline_fit_for_zones(
         ),
         (&COURIER_NEW, &fit::COURIER_NEW, COUSINE_REGULAR),
         (&COURIER_NEW_BOLD, &fit::COURIER_NEW_BOLD, COUSINE_BOLD),
+        (&ARIAL, &fit::ARIAL, LIBERATION_SANS_REGULAR),
+        (&ARIAL_BOLD, &fit::ARIAL_BOLD, LIBERATION_SANS_BOLD),
     ];
-    let &(_, table, face) = faces.iter().find(|(z, _, _)| std::ptr::eq(zones, *z))?;
-    is_bundled_face(font_bytes, &[face]).then_some(table)
+    // a run's zones name the authored face and weight; its bytes say which bundled file its glyph ids belong to (an italic run has the zones of
+    // its upright weight and another file)
+    faces
+        .iter()
+        .find(|&&(z, _, face)| std::ptr::eq(zones, z) && is_bundled_face(font_bytes, &[face]))
+        .map(|&(_, table, _)| table)
 }
 
 #[cfg(test)]
@@ -400,7 +406,8 @@ mod tests {
     fn a_runs_outline_fit_needs_the_bundled_file_it_was_fitted_on() {
         use crate::fonts::{
             CALADEA_REGULAR, CARLITO_BOLD, CARLITO_REGULAR, COUSINE_BOLD, COUSINE_REGULAR,
-            DEJAVU_SANS_REGULAR, LIBERATION_SANS_REGULAR, TINOS_BOLD, TINOS_ITALIC, TINOS_REGULAR,
+            DEJAVU_SANS_REGULAR, LIBERATION_SANS_BOLD, LIBERATION_SANS_REGULAR, TINOS_BOLD,
+            TINOS_ITALIC, TINOS_REGULAR,
         };
         use crate::outline_fit as fit;
         use xenon_raster::backend::OutlineFit;
@@ -410,7 +417,7 @@ mod tests {
             &'static [u8],
             &'static OutlineFit,
         );
-        let fitted: [Row; 6] = [
+        let fitted: [Row; 8] = [
             ("Calibri", &CALIBRI, CARLITO_REGULAR, &fit::CALIBRI),
             (
                 "Calibri bold",
@@ -437,6 +444,13 @@ mod tests {
                 COUSINE_BOLD,
                 &fit::COURIER_NEW_BOLD,
             ),
+            ("Arial", &ARIAL, LIBERATION_SANS_REGULAR, &fit::ARIAL),
+            (
+                "Arial bold",
+                &ARIAL_BOLD,
+                LIBERATION_SANS_BOLD,
+                &fit::ARIAL_BOLD,
+            ),
         ];
         for (name, zones, file, table) in fitted {
             let got = outline_fit_for_zones(Some(zones), file).expect(name);
@@ -459,8 +473,8 @@ mod tests {
             "an italic run draws from the italic file"
         );
         assert!(
-            outline_fit_for_zones(Some(&ARIAL), LIBERATION_SANS_REGULAR).is_none(),
-            "Arial's fit measured worse on the corpus (+0.42): not wired"
+            outline_fit_for_zones(Some(&ARIAL_BOLD), LIBERATION_SANS_REGULAR).is_none(),
+            "wrong weight"
         );
         assert!(
             outline_fit_for_zones(Some(&CAMBRIA), CALADEA_REGULAR).is_none(),
@@ -525,6 +539,8 @@ mod tests {
             ("TIMES_NEW_ROMAN_BOLD", &fit::TIMES_NEW_ROMAN_BOLD),
             ("COURIER_NEW", &fit::COURIER_NEW),
             ("COURIER_NEW_BOLD", &fit::COURIER_NEW_BOLD),
+            ("ARIAL", &fit::ARIAL),
+            ("ARIAL_BOLD", &fit::ARIAL_BOLD),
         ];
         for (name, t) in tables {
             let n = t.gids.len();
