@@ -825,6 +825,21 @@ pub enum EditOpKind {
     /// [`EditOpKind::ShapeGradientSet`] has one: `a:headEnd`'s own
     /// attributes sit beneath a node that is itself fresh.
     ShapeLineStyleSet,
+    /// [`crate::edit::set_shape_geometry_and_reserialize_recording`].
+    /// Contract: the fresh `a:prstGeom` under the target shape's own
+    /// `p:spPr`, everything inside it, and the removal of the geometry
+    /// it replaced -- `a:custGeom` included, since the two share ECMA's
+    /// one `EG_Geometry` slot.
+    ///
+    /// A PREFIX clause, for [`EditOpKind::ShapeGradientSet`]'s reason:
+    /// the new `a:avLst` is a row beneath a node that is itself fresh.
+    /// What the old geometry's own `a:avLst` held is NOT a loss under
+    /// this contract and is not meant to be -- adjustment guides are
+    /// named per preset, so carrying `roundRect`'s corner radius onto a
+    /// `smileyFace`'s mouth curve would be meaningless. The op drops
+    /// them deliberately; see
+    /// [`crate::emit::emit_sp_pr_geometry`]'s own doc comment.
+    ShapeGeometrySet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3187,6 +3202,15 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ln_srgb && attr_touch("val"))
         }
         EditOpKind::ShapeLineWidthSet => fresh_ln || (delta.path == ln && attr_touch("w")),
+        EditOpKind::ShapeGeometrySet => {
+            let prst_geom = format!("{sp_pr}/a:prstGeom#0");
+            (delta.path == sp_pr
+                && (inserted_tag("a:prstGeom")
+                    || removed_tag("a:prstGeom")
+                    || removed_tag("a:custGeom")))
+                || delta.path == prst_geom
+                || delta.path.starts_with(&format!("{prst_geom}/"))
+        }
         EditOpKind::ShapeLineStyleSet => {
             let style_tags = [
                 "a:prstDash",

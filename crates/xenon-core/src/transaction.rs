@@ -396,6 +396,60 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_shape_line_join",
     "set_shape_line_arrows",
     "set_run_language",
+    // "Change Shape".
+    "set_shape_geometry",
+];
+
+/// `set_shape_geometry`'s accepted presets.
+///
+/// **Narrower than ECMA's own `ST_ShapeType`, deliberately, and this is
+/// the reason.** That enumeration has well over a hundred members; this
+/// list is the subset `xenon_core::shape_kind` can actually DRAW. Every
+/// value here therefore both writes correctly and shows correctly,
+/// which is a property none of the other vocabularies in this module
+/// can claim -- an unrecognized preset falls through that module's own
+/// `_ => PathKind::Rect` arm, so accepting the full enumeration would
+/// mean cheerfully turning a rectangle into a "cloud" that still draws
+/// as a rectangle, and reporting success.
+///
+/// Widening this is a data change, not a design change: add the preset
+/// to `shape_kind`'s own match, then add its name here. The two lists
+/// are kept in step by `the_geometry_vocabulary_is_what_the_renderer_
+/// draws` in this module's own tests.
+pub(crate) const SUPPORTED_GEOMETRIES: &[&str] = &[
+    "rect",
+    "roundRect",
+    "snip1Rect",
+    "snip2SameRect",
+    "ellipse",
+    "triangle",
+    "rtTriangle",
+    "diamond",
+    "dodecagon",
+    "smileyFace",
+    "leftArrow",
+    "rightArrow",
+    "flowChartProcess",
+    "flowChartDecision",
+    "flowChartInputOutput",
+    "flowChartConnector",
+    "flowChartOr",
+    "flowChartSummingJunction",
+    "flowChartExtract",
+    "flowChartSort",
+    "flowChartCollate",
+    "flowChartMerge",
+    "flowChartOfflineStorage",
+    "flowChartOffpageConnector",
+    "flowChartManualInput",
+    "flowChartManualOperation",
+    "flowChartPreparation",
+    "flowChartPunchedCard",
+    "flowChartMagneticDisk",
+    "curvedConnector2",
+    "curvedConnector3",
+    "curvedConnector4",
+    "curvedConnector5",
 ];
 
 /// `set_shape_line_dash`'s accepted values, paired with the [`DashKind`]
@@ -516,7 +570,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.13";
+pub(crate) const OP_SET_VERSION: &str = "0.14";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -705,6 +759,14 @@ pub(crate) enum TxnOp {
         target: String,
         shape_hex: String,
         line: ShapeLineEdit,
+    },
+    /// `set_shape_geometry{target, preset}` — "Change Shape": the box
+    /// keeps its place, size, fill, outline and text and is drawn as a
+    /// different preset.
+    SetShapeGeometry {
+        target: String,
+        shape_hex: String,
+        preset: String,
     },
     /// `set_paragraph_align{target:"<hex>:p<N>", align}` — a **paragraph**
     /// target, this grammar's third target form after the bare shape id and
@@ -1140,6 +1202,7 @@ impl TxnOp {
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetLineAttr { op, .. } => op.name(),
+            TxnOp::SetShapeGeometry { .. } => "set_shape_geometry",
             TxnOp::SetShapeGradient { .. } => "set_shape_gradient",
             TxnOp::SetShapePictureFill { .. } => "set_shape_picture_fill",
             TxnOp::DeleteSlide { .. } => "delete_slide",
@@ -1177,6 +1240,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetLineAttr { target, .. }
+            | TxnOp::SetShapeGeometry { target, .. }
             | TxnOp::SetShapeGradient { target, .. }
             | TxnOp::SetShapePictureFill { target, .. }
             | TxnOp::SetParagraphAlign { target, .. }
@@ -1283,6 +1347,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetLineAttr { shape_hex, .. }
+            | TxnOp::SetShapeGeometry { shape_hex, .. }
             | TxnOp::SetShapeGradient { shape_hex, .. }
             | TxnOp::SetShapePictureFill { shape_hex, .. }
             | TxnOp::SetParagraphAlign { shape_hex, .. }
@@ -1566,6 +1631,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_line_cap" => parse_set_line_attr(index, body, LineAttrOp::Cap),
         "set_shape_line_join" => parse_set_line_attr(index, body, LineAttrOp::Join),
         "set_shape_line_arrows" => parse_set_line_attr(index, body, LineAttrOp::Arrows),
+        "set_shape_geometry" => parse_set_shape_geometry(index, body),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
         "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
         "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
@@ -2742,6 +2808,30 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
         target,
         shape_hex,
         line,
+    })
+}
+
+/// `set_shape_geometry{target, preset}` — "Change Shape".
+fn parse_set_shape_geometry(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_geometry", body)?;
+    let target = required_string(index, "set_shape_geometry", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let preset = required_string(index, "set_shape_geometry", &fields, "preset")?;
+    if !SUPPORTED_GEOMETRIES.contains(&preset.as_str()) {
+        return Err(XnError::with_details(
+            XnCode::InvalidArg,
+            STAGE,
+            format!(
+                "ops[{index}].set_shape_geometry.preset {preset:?} is not a shape \
+                 this engine draws"
+            ),
+            &named_list_detail("supported_geometries", SUPPORTED_GEOMETRIES),
+        ));
+    }
+    Ok(TxnOp::SetShapeGeometry {
+        target,
+        shape_hex,
+        preset,
     })
 }
 
@@ -4064,6 +4154,7 @@ mod tests {
                 "set_shape_line_join",
                 "set_shape_line_arrows",
                 "set_run_language",
+                "set_shape_geometry",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4118,7 +4209,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.13");
+        assert_eq!(OP_SET_VERSION, "0.14");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

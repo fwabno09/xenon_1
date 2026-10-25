@@ -6521,6 +6521,91 @@ fn write_shape_fill(
     Ok((final_bytes, changeset))
 }
 
+// --------------------------------------------------- shape-geometry edit path
+
+/// **Change one shape's preset geometry** — the write behind every
+/// editor's "Change Shape": the box stays where it is, keeps its size,
+/// fill, outline and text, and becomes an ellipse instead of a
+/// rectangle.
+///
+/// Targets `p:spPr`'s own `EG_Geometry` slot (ECMA-376 §20.1.9.18
+/// `CT_PresetGeometry2D`), the slot between `a:xfrm` and the fill —
+/// [`crate::emit::emit_sp_pr_geometry`] has the placement rules and the
+/// reason the new geometry carries an empty `a:avLst`.
+///
+/// **`preset` is written as given and is NOT validated here.** The
+/// caller validates: `xenon_core::transaction` holds the accepted set,
+/// because that set is "what this engine's renderer can draw", which is
+/// a renderer fact and not a model one. This primitive would otherwise
+/// need a second copy of a list that belongs upstream.
+///
+/// # Errors
+///
+/// [`EditError::ShapeNotFound`] when `shape_id` names no shape in the
+/// part; [`EditError::ShapeHasNoSpPr`] when it has no `p:spPr` to hold
+/// a geometry; plus the usual package and XML errors.
+pub fn set_shape_geometry_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    preset: String,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+    };
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        &EditKind::ShapeGeometry { preset },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during lookup but not during re-emit"
+        ),
+    })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    // The SLOT, not the tag written into it -- the same naming the
+    // fill slot one line over uses, and for the same reason.
+    changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/geometry")))?;
+    Ok((final_bytes, changeset))
+}
+
 // ------------------------------------------------------- shape-line edit path
 
 /// One shape's line (`a:ln`) edit request for

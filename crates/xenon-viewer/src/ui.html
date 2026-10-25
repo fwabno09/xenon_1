@@ -1006,6 +1006,62 @@
           blur, distance and angle, and this panel does not expose them yet.</p>
         </details>
 
+        <h2>Shape</h2>
+        <div class="fieldGrid">
+          <label for="geoPreset">Change to</label>
+          <select id="geoPreset">
+            <option value="rect">Rectangle</option>
+            <option value="roundRect">Rounded rectangle</option>
+            <option value="snip1Rect">Snipped corner</option>
+            <option value="snip2SameRect">Snipped corners</option>
+            <option value="ellipse">Ellipse</option>
+            <option value="triangle">Triangle</option>
+            <option value="rtTriangle">Right triangle</option>
+            <option value="diamond">Diamond</option>
+            <option value="dodecagon">Dodecagon</option>
+            <option value="smileyFace">Smiley face</option>
+            <option value="leftArrow">Left arrow</option>
+            <option value="rightArrow">Right arrow</option>
+            <option value="flowChartProcess">Flowchart &mdash; process</option>
+            <option value="flowChartDecision">Flowchart &mdash; decision</option>
+            <option value="flowChartInputOutput">Flowchart &mdash; input/output</option>
+            <option value="flowChartConnector">Flowchart &mdash; connector</option>
+            <option value="flowChartOr">Flowchart &mdash; or</option>
+            <option value="flowChartSummingJunction">Flowchart &mdash; summing junction</option>
+            <option value="flowChartExtract">Flowchart &mdash; extract</option>
+            <option value="flowChartSort">Flowchart &mdash; sort</option>
+            <option value="flowChartCollate">Flowchart &mdash; collate</option>
+            <option value="flowChartMerge">Flowchart &mdash; merge</option>
+            <option value="flowChartOfflineStorage">Flowchart &mdash; offline storage</option>
+            <option value="flowChartOffpageConnector">Flowchart &mdash; off-page connector</option>
+            <option value="flowChartManualInput">Flowchart &mdash; manual input</option>
+            <option value="flowChartManualOperation">Flowchart &mdash; manual operation</option>
+            <option value="flowChartPreparation">Flowchart &mdash; preparation</option>
+            <option value="flowChartPunchedCard">Flowchart &mdash; punched card</option>
+            <option value="flowChartMagneticDisk">Flowchart &mdash; magnetic disk</option>
+            <option value="curvedConnector2">Curved connector 2</option>
+            <option value="curvedConnector3">Curved connector 3</option>
+            <option value="curvedConnector4">Curved connector 4</option>
+            <option value="curvedConnector5">Curved connector 5</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyGeometry">Change shape</button>
+        </div>
+        <details class="why"><summary>About changing the shape</summary>
+          <p>The box keeps its place, size, fill, outline and text and is drawn as a
+          different preset &mdash; PowerPoint&rsquo;s <em>Change Shape</em>.</p>
+          <p>This list is shorter than the format&rsquo;s own, on purpose: it is exactly the
+          presets this engine can <em>draw</em>, so everything it offers both saves correctly
+          and shows correctly. A preset it has no path for would save and then appear as a
+          plain rectangle, so the op refuses those rather than reporting a success you cannot
+          see.</p>
+          <p>Adjustment handles are reset. They are named per shape &mdash; a rounded
+          rectangle&rsquo;s corner radius and a smiley&rsquo;s mouth curve are both
+          &ldquo;adj&rdquo; &mdash; so carrying one shape&rsquo;s across to another would
+          apply a number to a parameter it was never about.</p>
+        </details>
+
         <h2>Line style</h2>
         <div class="fieldGrid">
           <label for="lnDash">Dash</label>
@@ -1529,6 +1585,7 @@
       <span>Move, resize, rotate</span>
       <span>Fill &amp; outline</span>
       <span>Line dashes &amp; arrowheads</span>
+      <span>Change the shape</span>
       <span>Gradients</span>
       <span>Picture fills</span>
       <span>Drop shadow</span>
@@ -1544,7 +1601,7 @@
     </div>
 
     <div class="startFoot">
-      Fifty-six editing operations, all of them the engine&rsquo;s own, including gradient
+      Fifty-seven editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1560,7 +1617,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · add slides, titles and slide backgrounds (the engine’s fifty-six ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · add slides, titles and slide backgrounds (the engine’s fifty-seven ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -3984,6 +4041,8 @@ $("applyJoin").addEventListener("click", () =>
 $("applyCap").addEventListener("click", () =>
   shapeOp("set_shape_line_cap", selectedId, { cap: $("lnCap").value }));
 $("applyArrows").addEventListener("click", applyArrows);
+$("applyGeometry").addEventListener("click", () =>
+  shapeOp("set_shape_geometry", selectedId, { preset: $("geoPreset").value }));
 $("applyBulSz").addEventListener("click", applyBulSz);
 $("applyBulClr").addEventListener("click", applyBulClr);
 $("applyBulFont").addEventListener("click", applyBulFont);

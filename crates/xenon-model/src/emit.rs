@@ -1101,6 +1101,13 @@ pub enum EditKind {
         /// The new fill value.
         write: FillWrite,
     },
+    /// Replace one shape's own `p:spPr` geometry child — "Change Shape".
+    /// `preset` is an `a:prstGeom@prst` name, already validated by the
+    /// caller against the set this engine can draw.
+    ShapeGeometry {
+        /// The new preset's ECMA name.
+        preset: String,
+    },
     /// Edit one shape's own `p:spPr/a:ln` — `write` carries whichever of
     /// `@w`/the nested color this edit sets; `w_touched` says whether
     /// `@w` itself was touched by this call. Same "no threaded pre-
@@ -2784,6 +2791,75 @@ fn emit_sp_pr_fill(tree: &RawTree, sp_pr_node: usize, write: FillWrite) -> Optio
     Some(wrap_element(tree, sp_pr_node, &out))
 }
 
+/// `p:spPr`'s own geometry child ([`EditKind::ShapeGeometry`]) — the
+/// geometry-slot counterpart of [`emit_sp_pr_fill`] one slot over, and
+/// the same direct walk over [`sp_pr_children`] for the same reason
+/// (that function's own doc comment has it in full).
+///
+/// `CT_ShapeProperties`' sequence is `a:xfrm?, EG_Geometry?,
+/// EG_FillProperties?, a:ln?, …`, so the new `a:prstGeom` replaces an
+/// existing geometry child where there is one — `a:custGeom` included,
+/// since the two share ECMA's one geometry slot and leaving both would
+/// be invalid — and otherwise lands immediately after `a:xfrm`, or
+/// first when there is no `a:xfrm` either.
+///
+/// **The new geometry carries an EMPTY `a:avLst`, deliberately.**
+/// Adjustment guides are named per preset: `roundRect`'s `adj` is a
+/// corner radius, `snip2SameRect`'s `adj1`/`adj2` are two corner cuts,
+/// and a `smileyFace`'s is the curve of the mouth. Carrying the old
+/// shape's guides across would apply one preset's numbers to another
+/// preset's parameters, which is meaningless at best. PowerPoint drops
+/// them on a shape change too; this writes `<a:avLst/>` so the new
+/// preset resolves at its own documented defaults.
+fn emit_sp_pr_geometry(tree: &RawTree, sp_pr_node: usize, preset: &str) -> Option<Vec<u8>> {
+    let new_bytes = format!(
+        r#"<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>"#,
+        escape_attr_value(preset)
+    )
+    .into_bytes();
+
+    let local = |child: usize| -> Option<Vec<u8>> {
+        match &tree.node(child).kind {
+            RawKind::Element { name, .. } => Some(match name.iter().position(|b| *b == b':') {
+                Some(colon) => name[colon + 1..].to_vec(),
+                None => name.clone(),
+            }),
+            _ => None,
+        }
+    };
+
+    let children = sp_pr_children(tree, sp_pr_node);
+    let replace_node = children
+        .iter()
+        .copied()
+        .find(|&c| matches!(local(c).as_deref(), Some(b"prstGeom" | b"custGeom")));
+    // With no geometry to replace, the new one goes directly after
+    // `a:xfrm` -- which means before the first child that is not it.
+    let after_xfrm = children
+        .iter()
+        .copied()
+        .find(|&c| !matches!(local(c).as_deref(), Some(b"xfrm")));
+
+    let mut out = Vec::with_capacity(new_bytes.len() + 128);
+    let mut placed = false;
+    for &child in children {
+        if Some(child) == replace_node {
+            out.extend_from_slice(&new_bytes);
+            placed = true;
+            continue;
+        }
+        if !placed && replace_node.is_none() && Some(child) == after_xfrm {
+            out.extend_from_slice(&new_bytes);
+            placed = true;
+        }
+        out.extend_from_slice(&raw_bytes(tree, child));
+    }
+    if !placed {
+        out.extend_from_slice(&new_bytes);
+    }
+    Some(wrap_element(tree, sp_pr_node, &out))
+}
+
 // -------------------------------------------------------- shape-line splice
 
 /// Rebuild `a:ln`'s own START-TAG bytes around a mutated `@w` — the `a:ln`
@@ -3430,6 +3506,22 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
         EditKind::ShapeFill { write } => {
             let sp_pr = shape.sp_pr.as_ref()?;
             let sp_pr_bytes = emit_sp_pr_fill(tree, sp_pr.at.node, write.clone())?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        EditKind::ShapeGeometry { preset } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr_geometry(tree, sp_pr.at.node, preset)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,

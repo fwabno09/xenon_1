@@ -146,7 +146,8 @@ use xenon_model::edit::{
     set_shape_picture_fill_and_reserialize_recording, ImageFormat,
     set_paragraph_bullet_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
     set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
-    set_shape_fill_and_reserialize_recording, set_shape_line_and_reserialize_recording,
+    set_shape_fill_and_reserialize_recording,
+    set_shape_geometry_and_reserialize_recording, set_shape_line_and_reserialize_recording,
     set_shape_shadow_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
     set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
     NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
@@ -2799,6 +2800,24 @@ impl Engine {
         self.adopt_mutation("set_shape_line", bytes, unit)
     }
 
+    /// `set_shape_geometry`: change which preset shape one `p:sp` is
+    /// drawn as, keeping its position, size, fill, outline and text.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part or shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a shape with no `p:spPr`.
+    pub fn set_shape_geometry(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        preset: String,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_geometry_and_reserialize_recording(&self.current, part_name, shape_id, preset)
+                .map_err(|e| map_edit_error("set_shape_geometry", &e))?;
+        self.adopt_mutation("set_shape_geometry", bytes, unit)
+    }
+
     /// `insert_paragraph`: splice a new `a:p` into one shape's text body at
     /// `at_index`, carrying `text` as its single run.
     ///
@@ -3613,6 +3632,11 @@ impl Engine {
             TxnOp::SetLineAttr { op, line, .. } => {
                 let (part, shape_id) = one(target, op.name())?;
                 self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
+            TxnOp::SetShapeGeometry { preset, .. } => {
+                let (part, shape_id) = one(target, "set_shape_geometry")?;
+                self.set_shape_geometry(part, shape_id, preset.clone())?;
                 Ok(None)
             }
             TxnOp::SetParagraphAlign {
@@ -4669,6 +4693,103 @@ mod tests {
             aft < clr && clr < sz && sz < font && font < bullet,
             "a:spcAft < a:buClr < a:buSzPct < a:buFont < a:buChar:\n{xml}"
         );
+    }
+
+    /// **Every preset this op accepts is one the renderer draws.**
+    ///
+    /// `SUPPORTED_GEOMETRIES` is narrower than ECMA's own `ST_ShapeType`
+    /// precisely so that accepting a value means showing it, and that
+    /// promise is only worth making if something checks it. An
+    /// unrecognized preset falls through `shape_kind`'s own
+    /// `_ => PathKind::Rect` arm, so a name that drifted out of that
+    /// match would start drawing as a rectangle while the op reported
+    /// success.
+    #[test]
+    fn the_geometry_vocabulary_is_what_the_renderer_draws() {
+        use xenon_raster::scene::PathKind;
+        // The two whose CORRECT drawing is the plain rectangle, so the
+        // fallback is the right answer rather than a miss.
+        // `PathKind::Rect`'s own doc comment says so for the second.
+        let rect_by_design = ["rect", "flowChartProcess"];
+        for preset in crate::transaction::SUPPORTED_GEOMETRIES {
+            let kind = crate::shape_kind::preset_name_kind(preset, "");
+            if rect_by_design.contains(preset) {
+                assert_eq!(
+                    kind,
+                    PathKind::Rect,
+                    "{preset} is listed as drawing a plain rectangle"
+                );
+            } else {
+                assert_ne!(
+                    kind,
+                    PathKind::Rect,
+                    "{preset} is offered but falls through to the rectangle \
+                     fallback; either shape_kind lost it or it belongs in \
+                     rect_by_design"
+                );
+            }
+        }
+    }
+
+    /// Changing the shape keeps everything that is not the shape.
+    #[test]
+    fn changing_the_geometry_keeps_the_rest_of_the_shape() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_shape_fill":{{"target":"{shape}","fill":{{"solid":"FF3B30"}}}}}},
+                {{"set_shape_line":{{"target":"{shape}","color_rgb":"0033CC","width_emu":38100}}}},
+                {{"set_shape_geometry":{{"target":"{shape}","preset":"ellipse"}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("all three must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+
+        assert!(
+            xml.contains(r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#),
+            "{xml}"
+        );
+        // The old preset is gone, not left beside the new one: ECMA has
+        // exactly one geometry slot.
+        assert!(!xml.contains(r#"prst="rect""#), "the old geometry survived:\n{xml}");
+        assert_eq!(xml.matches("<a:prstGeom").count(), 1, "exactly one geometry:\n{xml}");
+        // And the slot's neighbours are untouched.
+        for fragment in [r#"<a:srgbClr val="FF3B30"/>"#, r#"<a:srgbClr val="0033CC"/>"#, r#"w="38100""#] {
+            assert!(xml.contains(fragment), "{fragment} did not survive:\n{xml}");
+        }
+
+        // ECMA's sequence is xfrm?, geometry?, fill?, ln? -- so the new
+        // geometry has to land between the transform and the fill, not
+        // wherever the walk happened to put it.
+        let sp_pr = xml.find("<p:spPr>").expect("p:spPr");
+        let tail = &xml[sp_pr..];
+        let geom = tail.find("<a:prstGeom").expect("a:prstGeom");
+        let fill = tail.find("<a:solidFill").expect("a:solidFill");
+        let ln = tail.find("<a:ln ").expect("a:ln");
+        assert!(geom < fill && fill < ln, "geometry < fill < ln:\n{xml}");
+    }
+
+    /// A preset this engine cannot draw is refused, not written.
+    #[test]
+    fn an_undrawable_geometry_is_refused() {
+        let shape = "5329802510274a490de252469825e827";
+        for (preset, why) in [
+            ("cloud", "a real ECMA preset this renderer has no path for"),
+            ("notAShape", "not a preset at all"),
+            ("", "no preset named"),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            let txn = format!(
+                r#"{{"ops":[{{"set_shape_geometry":{{"target":"{shape}","preset":"{preset}"}}}}]}}"#
+            );
+            assert!(
+                engine.apply_transaction(&txn).is_err(),
+                "{why} must be refused"
+            );
+        }
     }
 
     /// **Every one of the five line/language ops declares what it
