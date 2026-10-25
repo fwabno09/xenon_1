@@ -4,6 +4,67 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A Lucida italic run is the regular stand-in sheared by PowerPoint's own
+  0.342, not DejaVu Oblique's 0.194** (branch `fidelity/vertical-glyph-fit`,
+  on the entries below; not merged). Lucida Sans Unicode has no italic file:
+  PowerPoint shears its regular. The engine drew the slanted runs from DejaVu
+  Sans Oblique, which leans 0.194 and has glyph ids of its own (so no warp
+  row), 0.15 short of the lean in the export: 6 px at the top of the
+  ascenders in `aascu` 5864 slide 34's 40 pt quotation.
+
+  **Measured, on PowerPoint's own exports of the face** (new deck styles
+  `lu_r` / `lu_b` / `lu_i` / `lu_bi` in `gen_width_decks.py`, 24, 48 and 96
+  pt, three strings; `report_synth_style.py` reads them): the per-row ink
+  centroid of the italic minus the regular's is a straight line in the
+  height above the baseline. Slope 0.342 (0.337 to 0.348 over six strings,
+  0.338 to 0.345 for bold italic against bold; 18.9 degrees), intercept under
+  0.01 em, residual under 0.2 px, advances unchanged (the ink moves right of
+  the pen only by the lean of its top).
+
+  LANDED: the italic combinations of `FontFamily::DejaVuSansLucida` resolve
+  to the same derived regular face the upright runs use, and
+  `typeface_italic_correction` gives Lucida the WHOLE lean (shift 0, shear
+  342, both weights: a bold run keeps the regular face). The regular's
+  outline warp and hinted zones now apply to the slanted runs as well. The
+  Oblique advance table (`LUCIDA_ON_DEJAVU_OBLIQUE`, its generator entry) is
+  gone and `lucida_metric_dejavu` lost its parameter.
+
+  **Measured over all 3,383 points against the warp tip: 9 slides change, all
+  9 better (-14.23, corpus 686.62 -> 672.39).** `aascu` 5864 slide 34 13.40 ->
+  5.44 (-7.96), slide 2 6.29 -> 2.78 (-3.50; its second quotation now breaks
+  where PowerPoint's does), slides 4 and 12 (-0.94, -0.78), `GeomLec1` slide
+  7 -0.40. Full workspace: 3,453 passed, 0 failed.
+
+  **Left, read off the same exports:** the synthetic BOLD. Strokes grow by
+  about 0.016 em (2.0 px at 96 pt, 1.0 at 48, 0.5 at 24), ink area x1.16 to
+  1.19, and the ink extents and the pen do not move; the engine draws a bold
+  Lucida run in the regular's weight (the name under the quotation on `aascu`
+  slide 34 is the biggest residual left there). Lucida's KERNING (slide 2's
+  `Director of U.S. Community Partnerships` drifts along the line). And
+  PowerPoint does not underline the space that ends a wrapped line, where the
+  engine does (about 0.007 of blur a wrap, estimated from the stroke's area).
+- **Lucida Sans Unicode's stand-in gets the per-glyph warp the other faces
+  have** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). With Lucida's pen and heights in place (the two entries below) what
+  was left was the SHAPE: DejaVu Sans' outlines under Lucida's. The generator
+  that warps Carlito onto Calibri (`gen_outline_fit.py`: a 13-node horizontal
+  warp at the substitute's ink-mass quantiles, then a height warp, fitted on
+  blurred-render distance) took one more row, `LUCIDA_SANS_UNICODE`: the real
+  `l_10646.ttf` against `DejaVuSans.ttf`, 198 glyphs (ASCII, Latin-1, running
+  text punctuation), the fitted blurred distance 14% of the unmoved glyph's.
+  The glyph ids are DejaVu Sans Regular's, which the derived stand-in shares
+  (only its `hmtx` differs), so `outline_fit_for_zones` matches it by the
+  derived face's own bytes (`fonts::lucida_metric_dejavu(false)`, now
+  `pub(crate)`) beside the 16 rows it had.
+
+  **Measured over all 3,383 points against the zones tip: 23 slides change, 22
+  better (-7.53 net), 1 worse by +0.005 (corpus 694.15 -> 686.62).** `aascu`
+  5864 slide 34 -0.74, `GeomLec1` slides 7, 13 and 11 (-0.69, -0.68, -0.66),
+  `aascu` slide 4 -0.60. Full workspace: 3,453 passed, 0 failed.
+
+  **Left:** the Lucida ITALIC (its stand-in was DejaVu Sans OBLIQUE, with
+  glyph ids of its own and so no warp row; the next entry), the synthetic
+  BOLD, Lucida's kerning.
 - **Lucida Sans Unicode gets the hinted heights PowerPoint reaches for it**
   (branch `fidelity/vertical-glyph-fit`, on the entry above; not merged).
   `GlyphZones` is the table behind the vertical fit: the real face's own cap,
