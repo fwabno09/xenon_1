@@ -4,6 +4,56 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The warp moves a glyph's HEIGHTS too, and the horizontal warp is refitted
+  on the result** (branch `fidelity/vertical-glyph-fit`, on the entries below;
+  not merged). What the previous entry left: a proxy (the share of the unmoved
+  glyph's blurred L1 distance that is left) of 0.53 to 0.64 for the 13-node
+  x-warp, 0.39 to 0.41 once a face-level height map (the engine's own five
+  landmark heights, unhinted) is applied first, and 0.15 to 0.22 after a
+  per-glyph height warp on top of that: the crossbar of an `e`, the bowl of an
+  `a`, the arch of an `n` sit at heights the two faces do not share. A
+  diagnostic that draws the REAL installed faces through the engine instead of
+  the substitutes (`patch_realfont_diag.py`, a throwaway worktree; never
+  committed) puts the floor of outline shape at -117.4 on Calibri slides,
+  -32.1 Times New Roman, -22.7 Arial, -3.2 Courier New (corpus 845.47 before
+  any warp); the x-warp alone had taken 26.1 of the Calibri -117.
+
+  LANDED: `OutlineFit` and `GlyphWarp` carry a second pair of rows, `y_nodes`
+  (heights above the baseline, 2048ths of an em) and `y_shifts`;
+  `PathPen::fitted_y` applies the height warp BEFORE the run's face-level
+  vertical fit, the order it was fitted under (`gen_outline_fit.py` first maps
+  the substitute's cap, x, ascender and descender heights onto the real
+  face's, as the engine does at a size PowerPoint does not hint, fits E on
+  what is left, then the x-warp D on the height-warped image). Fit time
+  doubled (36 minutes for six faces on a loaded machine; the generator now
+  runs its workers as plain subprocesses with a resumable per-glyph cache,
+  because a `multiprocessing` pool lost its workers to `The handle is
+  invalid`). Two codepoints sharing one glyph (hyphen and soft hyphen) give
+  the glyph its first codepoint's row. A table-wide test
+  (`every_outline_fit_row_is_a_monotone_warp`) keeps every row a warp that can
+  be drawn.
+
+  **Measured over all 3,383 points: 2,544 slides change, 2,165 better by more
+  than 0.005 (-55.45), 66 worse (+3.36 in all); net -51.98 (corpus 809.56 ->
+  757.58).** Calibri -40.57 over 2,442 slides (-12.3% of their blur; the 1,625
+  `gslides` long decks -26.97, a third of what they had left), Times New Roman
+  -9.52 (-15.6%), Courier New -0.54. The loser is one deck: `60810` +2.69 over
+  19 of its 28 slides (16 to 18 pt, 21 to 24 px, hinted). Its row profile says
+  why: PowerPoint's hinted horizontal strokes are about 15% thinner than ours
+  (the two x-height rows hold 304 units of ink against our 350 before the warp
+  and 369 after it, the two baseline rows 258 against 300 and 305), which an
+  unhinted fit cannot know. Two variants were measured and lost: the height
+  warp only from 29.5 ppem up (-50.61 net, 142 slides worse; 60810 still
+  +1.30, so the refitted x-warp is part of it), and the landmark heights
+  pinned at zero shift while fitting (-43.29 net; 60810 +2.22).
+
+  **Left:** hinted sizes (stroke weight of horizontal strokes as PowerPoint's
+  grid fitting leaves it: a fit against FreeType's hinted render of the real
+  face at each size is the experiment); italics (an italic run draws from the
+  italic file, with the shift and shear of `ItalicCorrection`, which the fit
+  would have to take out of the real glyph first); Arial (the real face would
+  give -22.7) and Cambria as x-and-y warps.
+
 - **The per-glyph outline fit is a 13-node horizontal WARP, not an affine
   map** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). The affine fit of the two entries below moves a glyph's ink mass;
