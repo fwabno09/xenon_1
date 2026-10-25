@@ -4,6 +4,39 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **SmartArt text is set in the theme's font, not always in Carlito**
+  (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  `ResolvedDiagramShape::text_typeface` (`dsp:style/a:fontRef` looked up in
+  the deck's font scheme) named the AUTHORED face for hinting and nothing
+  else: every SmartArt label was shaped and painted in the bundled Carlito
+  ("the glyphs themselves are still the bundled Carlito this path has always
+  shaped with"), so a deck whose theme font is not Calibri drew its diagrams
+  in a Calibri-shaped face of the wrong width, weight and shape.
+  `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 9 (theme font Lucida
+  Sans Unicode, 24 pt bold labels): PowerPoint wraps `1- A line can be drawn
+  from any` / `point to another.` in the wide Lucida and the engine set it
+  in a bold condensed Carlito one line short. New `diagram_run_face` gives a
+  run the face the ordinary text path would (`run_font_bytes`: Lucida has no
+  bold file, so a bold run keeps the regular and the painter smears it) when
+  the typeface has a bundled stand-in that sets the authored advances
+  EXACTLY (`diagram_typeface_has_exact_face`: not Carlito, no width ratio:
+  Lucida, Arial, Times New Roman, Courier New, Palatino, Cambria); Calibri,
+  unmapped names and the faces that still need a ratio (Verdana, Tahoma,
+  Garamond ...) keep Carlito, because this path shapes with the face's own
+  advances and has no ratio to apply. The line box takes the authored face's
+  RAW `(winAscent, winDescent)` pair (the convention this path already has:
+  Calibri's raw pair is Carlito's; Lucida's 1.54 em makes the slide's 24 pt
+  lines at 90% stand 45 px apart, which is what the export measures).
+  Red-then-green: `a_smartart_label_takes_its_theme_fonts_stand_in_when_that_
+  has_the_authored_advances`. **-2.45, one slide** (GeomLec1 s9 7.894 ->
+  5.443; the only slide of 3,383 that changes: it is the only SmartArt in
+  the corpus whose theme font has an exact non-Carlito stand-in); full
+  workspace tests 3,482 passed, 0 failed. What is left on that slide: the
+  text is ~9 px left of PowerPoint's because the preset's TEXT RECTANGLE is
+  not modelled for `homePlate` (turned 180 degrees here: the arrow's half
+  width comes off the rect, which centres the text 12 px right of the
+  box's centre), and the third label breaks one word later than PowerPoint's.
+
 - **The 2-D grid for Times New Roman, Arial and Lucida Sans Unicode** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). The same
   `gen_outline_grid.py` run over the other faces' regular and bold tables

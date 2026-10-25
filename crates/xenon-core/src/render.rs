@@ -11881,7 +11881,10 @@ fn trailing_spaces(text: &str) -> usize {
 /// size or weight keeps the pre-existing unwrapped behavior, because
 /// breaking it correctly needs a cross-face pen this path still has no
 /// equivalent of.
-fn diagram_paragraph_shared_face(runs: &[DiagramRun]) -> Option<(i32, &'static [u8])> {
+fn diagram_paragraph_shared_face(
+    runs: &[DiagramRun],
+    typeface: Option<&str>,
+) -> Option<(i32, &'static [u8])> {
     let first = runs.first()?;
     let sz_centipt = first.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
     if runs.iter().any(|r| {
@@ -11891,10 +11894,42 @@ fn diagram_paragraph_shared_face(runs: &[DiagramRun]) -> Option<(i32, &'static [
     }) {
         return None;
     }
+    let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     Some((
         sz_centipt,
-        resolve_face(FontFamily::Carlito, first.bold, first.italic),
+        diagram_run_face(typeface, first.bold, first.italic, &text),
     ))
+}
+
+/// Whether a SmartArt typeface (`dsp:style/a:fontRef`, looked up in the deck's font scheme) has a bundled stand-in this path may use: one that is
+/// not Carlito (Carlito stays the path's own face for Calibri and for every name nothing maps) and that sets the authored face's advances
+/// EXACTLY, with no width ratio -- this path shapes and wraps with the face's own advances and has no ratio to apply, so a face that needs one
+/// (Verdana, Tahoma, Garamond ...) keeps the Carlito it has always been set in rather than being drawn at the wrong width.
+fn diagram_typeface_has_exact_face(typeface: &str, bold: bool) -> bool {
+    crate::fonts::family_for_typeface(typeface) != FontFamily::Carlito
+        && crate::fonts::typeface_width_scale_pct1000(typeface, bold, false) == 100_000
+}
+
+/// The bundled face one SmartArt run is shaped and painted in.
+///
+/// **SmartArt text used to be set in Carlito whatever the theme says** (`ResolvedDiagramShape::text_typeface` named the authored face for its
+/// hinting and nothing else), so a deck whose theme font is not Calibri drew every SmartArt label in a Calibri-shaped face of the wrong width,
+/// weight and shape. `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 9 is the fixture: its theme font is Lucida Sans Unicode, its labels are
+/// 24 pt, and PowerPoint's export wraps `1- A line can be drawn from any / point to another.` in the wide Lucida where this path set it in a
+/// bold condensed Carlito on one line less. The run now takes the face the ordinary text path would give it (`run_font_bytes`: Lucida has no
+/// bold file, so a bold run keeps the regular and is smeared by the painter), when the typeface has an exact stand-in
+/// ([`diagram_typeface_has_exact_face`]); everything else is exactly what it was.
+fn diagram_run_face(typeface: Option<&str>, bold: bool, italic: bool, text: &str) -> &'static [u8] {
+    match typeface.filter(|t| diagram_typeface_has_exact_face(t, bold)) {
+        Some(t) => run_font_bytes(
+            Some(t),
+            crate::fonts::family_for_typeface(t),
+            bold,
+            italic,
+            text,
+        ),
+        None => resolve_face(FontFamily::Carlito, bold, italic),
+    }
 }
 
 fn wrap_diagram_paragraph(
@@ -11946,7 +11981,11 @@ fn wrap_diagram_paragraph(
 /// Greedy word wrap for one `dsp:txBody` paragraph whose runs differ in size or weight: the same fill as
 /// [`wrap_diagram_paragraph`], each word measured at the size and face of the run it sits in, a line returned as
 /// `(run index, text)` pieces. A space belongs to the run it was typed in; the one at a break is dropped.
-fn wrap_diagram_mixed_runs(runs: &[DiagramRun], max_w_emu: i64) -> Vec<Vec<(usize, String)>> {
+fn wrap_diagram_mixed_runs(
+    runs: &[DiagramRun],
+    max_w_emu: i64,
+    typeface: Option<&str>,
+) -> Vec<Vec<(usize, String)>> {
     fn push_piece(line: &mut Vec<(usize, String)>, ri: usize, text: &str) {
         match line.last_mut() {
             Some((last, existing)) if *last == ri => existing.push_str(text),
@@ -11964,7 +12003,7 @@ fn wrap_diagram_mixed_runs(runs: &[DiagramRun], max_w_emu: i64) -> Vec<Vec<(usiz
             .enumerate()
             .filter_map(|(k, (ri, text))| {
                 let run = runs.get(*ri)?;
-                let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+                let face = diagram_run_face(typeface, run.bold, run.italic, text);
                 let text = if k + 1 == visible {
                     text.trim_end_matches(' ')
                 } else {
@@ -12064,8 +12103,18 @@ fn diagram_shape_glyph_runs(
     // bundled Carlito parses) means no usable line-box model at all, so
     // nothing is painted rather than everything being painted against
     // fabricated metrics.
-    let Some((asc_pct1000, desc_pct1000)) = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
-    else {
+    //
+    // A typeface with an exact stand-in of its own (`diagram_run_face`) takes the AUTHORED face's raw `(winAscent, winDescent)` pair when one
+    // is known, as Calibri's raw pair is what Carlito's is here: PowerPoint's SmartArt line is `lnSpc` of that whole extent (Lucida Sans
+    // Unicode's is 1.54 em, `GeomLec1` slide 9's two 24 pt lines stand 45 px apart at 90%, which is 1.38 em).
+    let typeface = dsp.text_typeface.as_deref();
+    let line_metrics = match typeface.filter(|t| diagram_typeface_has_exact_face(t, false)) {
+        Some(t) => crate::fonts::typeface_win_ascent_descent_ratios_pct1000(t).or_else(|| {
+            win_ascent_descent_ratios_pct1000(diagram_run_face(Some(t), false, false, ""))
+        }),
+        None => win_ascent_descent_ratios_pct1000(CARLITO_REGULAR),
+    };
+    let Some((asc_pct1000, desc_pct1000)) = line_metrics else {
         return Vec::new();
     };
 
@@ -12181,7 +12230,7 @@ fn diagram_shape_glyph_runs(
             // breaking across a run boundary needs a cross-run pen this
             // path has no equivalent of).
             let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-            let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+            let face = diagram_run_face(typeface, run.bold, run.italic, &run.text);
             for text in wrap_diagram_paragraph(&run.text, sz_centipt, face, avail_w_emu) {
                 let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
                 lines.push(vec![(
@@ -12193,7 +12242,7 @@ fn diagram_shape_glyph_runs(
                 )]);
             }
         } else if let Some((sz_centipt, face)) =
-            diagram_paragraph_shared_face(&paragraph.runs)
+            diagram_paragraph_shared_face(&paragraph.runs, typeface)
         {
             // **Runs that differ only in the file still wrap.** The
             // wrapper below is the identical greedy fill the single-run
@@ -12245,14 +12294,14 @@ fn diagram_shape_glyph_runs(
             // **Runs that really differ in size or weight wrap too**, each word measured at the size of the run it sits in
             // (a 19 pt space in front of 16 pt text, say): PowerPoint's export breaks such a label as it breaks any other,
             // and painting the whole paragraph as one unwrapped line left the block a line short.
-            for pieces in wrap_diagram_mixed_runs(&paragraph.runs, avail_w_emu) {
+            for pieces in wrap_diagram_mixed_runs(&paragraph.runs, avail_w_emu, typeface) {
                 let mut one: Vec<ShapedDiagramRun<'_>> = Vec::new();
                 for (ri, text) in pieces {
                     let Some(run) = paragraph.runs.get(ri) else {
                         continue;
                     };
                     let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                    let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+                    let face = diagram_run_face(typeface, run.bold, run.italic, &text);
                     let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
                     one.push((run, sz_centipt, face, glyphs, trailing_spaces(&text)));
                 }
@@ -19686,7 +19735,8 @@ mod build_glyph_runs_wrapping_tests {
             diagram_run(" ", 3200, false, true),
             diagram_run("estrategicos", 3200, false, true),
         ];
-        let (sz, face) = diagram_paragraph_shared_face(&runs).expect("one shared face");
+        let (sz, face) =
+            diagram_paragraph_shared_face(&runs, Some("Calibri")).expect("one shared face");
         assert_eq!(sz, 3200);
         assert_eq!(face, resolve_face(FontFamily::Carlito, false, true));
     }
@@ -19712,11 +19762,11 @@ mod build_glyph_runs_wrapping_tests {
             ],
         ] {
             assert!(
-                diagram_paragraph_shared_face(&runs).is_none(),
+                diagram_paragraph_shared_face(&runs, Some("Calibri")).is_none(),
                 "runs differing in size or weight must not share a face"
             );
         }
-        assert!(diagram_paragraph_shared_face(&[]).is_none());
+        assert!(diagram_paragraph_shared_face(&[], Some("Calibri")).is_none());
     }
 
     /// The remapping this wrap depends on: `wrap_diagram_paragraph`
@@ -26421,6 +26471,78 @@ mod diagram_text_tests {
         }
     }
 
+    /// **A SmartArt label is set in the theme's font**, not always in Carlito: `dsp:style/a:fontRef` named the authored face for its hinting and
+    /// nothing else, so a deck whose theme font is not Calibri drew every SmartArt label in a Calibri-shaped face of the wrong width, weight and shape.
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 9 (theme font Lucida Sans Unicode, 24 pt labels): PowerPoint's export wraps
+    /// `1- A line can be drawn from any` / `point to another.` in the wide Lucida and this path set it in a bold condensed Carlito on one line less.
+    /// A typeface whose bundled stand-in sets the authored advances exactly takes it (Lucida has no bold file, so a bold run keeps the regular and
+    /// the painter smears it); one that needs a width ratio, and Calibri, stay in Carlito.
+    #[test]
+    fn a_smartart_label_takes_its_theme_fonts_stand_in_when_that_has_the_authored_advances() {
+        let run_of = |typeface: &str, bold: bool| {
+            let mut shape = diagram_label(
+                (3_275_056, 790_764),
+                vec![diagram_paragraph("Hello world", 2400, None)],
+            );
+            shape.text_typeface = Some(typeface.to_string());
+            shape.paragraphs[0].runs[0].bold = bold;
+            diagram_shape_glyph_runs(ObjectId::from_key("dsp#face"), &shape)
+                .into_iter()
+                .next()
+                .map(|(_, g)| g)
+        };
+        let same = |got: Option<&[u8]>, want: &[u8]| got == Some(want);
+        let face = |typeface: &str, bold: bool| run_of(typeface, bold).and_then(|g| g.font_bytes);
+        assert!(
+            same(face("Calibri", false), crate::fonts::CARLITO_REGULAR),
+            "Calibri stays in Carlito"
+        );
+        assert!(same(face("Calibri", true), crate::fonts::CARLITO_BOLD));
+        assert!(
+            same(face("Verdana", false), crate::fonts::CARLITO_REGULAR),
+            "a face that needs a width ratio stays in Carlito"
+        );
+        assert!(same(face("Garamond", false), crate::fonts::CARLITO_REGULAR));
+        assert!(
+            same(
+                face("Lucida Sans Unicode", false),
+                crate::fonts::lucida_metric_dejavu()
+            ),
+            "Lucida is Lucida's stand-in"
+        );
+        assert!(
+            same(
+                face("Lucida Sans Unicode", true),
+                crate::fonts::lucida_metric_dejavu()
+            ),
+            "Lucida has no bold file: a bold run keeps the regular face"
+        );
+        assert!(
+            run_of("Lucida Sans Unicode", true).is_some_and(|g| g.bold),
+            "and is smeared by the painter"
+        );
+        assert!(same(
+            face("Arial", false),
+            crate::fonts::LIBERATION_SANS_REGULAR
+        ));
+        assert!(same(
+            face("Arial", true),
+            crate::fonts::LIBERATION_SANS_BOLD
+        ));
+        assert!(same(
+            face("Times New Roman", false),
+            crate::fonts::TINOS_REGULAR
+        ));
+        // the line box follows the authored face's own extent: Lucida's 1.54 em against Calibri's 1.22 moves the baseline of the same label
+        let top = |typeface: &str| run_of(typeface, false).map(|g| g.line_top_offset_emu);
+        assert!(top("Calibri").is_some(), "a label has a line");
+        assert_ne!(
+            top("Lucida Sans Unicode"),
+            top("Calibri"),
+            "the authored face's own ascent and descent place the line"
+        );
+    }
+
     /// PowerPoint centres a line by what is VISIBLE on it: `Reading Strand` followed by two spaces (what a SmartArt label is often
     /// left with) stands where `Reading Strand` alone does. Its export of `poi_customGeo` slide 14 puts the ink of that label 4.3
     /// pt (half of the two spaces) further right than centring the spaces too, which is what this path did.
@@ -26459,7 +26581,7 @@ mod diagram_text_tests {
         };
         let runs = [run(" ", 1900), run("10 Standard Statements", 1600)];
         let column = 1_851_660; // 145.8 pt
-        let lines = wrap_diagram_mixed_runs(&runs, column);
+        let lines = wrap_diagram_mixed_runs(&runs, column, Some("Calibri"));
         let text =
             |line: &Vec<(usize, String)>| line.iter().map(|(_, t)| t.as_str()).collect::<String>();
         assert_eq!(
@@ -26473,7 +26595,7 @@ mod diagram_text_tests {
         );
         // A column wide enough for all of it keeps one line, the pieces as they were.
         assert_eq!(
-            wrap_diagram_mixed_runs(&runs, 4_000_000),
+            wrap_diagram_mixed_runs(&runs, 4_000_000, Some("Calibri")),
             [[
                 (0, " ".to_string()),
                 (1, "10 Standard Statements".to_string())
@@ -26508,7 +26630,7 @@ mod diagram_text_tests {
             italic: false,
         };
         assert_eq!(
-            wrap_diagram_mixed_runs(&[run], column),
+            wrap_diagram_mixed_runs(&[run], column, Some("Calibri")),
             [[(0, "Update Workday ".to_string())]]
         );
     }
