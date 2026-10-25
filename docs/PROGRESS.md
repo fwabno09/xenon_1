@@ -4,6 +4,39 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Arial gets the x-and-y warp; the affine fit that measured worse for it was
+  telling nothing about the warp** (branch `fidelity/vertical-glyph-fit`, on
+  the entries below; not merged). The Arial / Liberation Sans pair was the one
+  the affine outline fit made worse (+0.42 over 92 slides): the substitute is
+  so close to its original that a shift and a scale below the measurement's
+  resolution was noise. The warp does not stop at a glyph's mass: the same
+  pair's fitted-to-base blurred distance falls to 0.11 (regular) and 0.11
+  (bold), and a diagnostic that draws the real Arial through the engine had
+  put 22.7 on Arial slides within reach.
+
+  LANDED: two more rows in `glyph_zones::outline_fit_for_zones` (Arial and
+  Arial Bold, on Liberation Sans Regular and Bold) and two tables, 198 glyphs
+  each; the selector now matches a run's zones AND its font bytes (the zones
+  of an italic run are its upright weight's and its bytes are another file,
+  which is what italic tables will need), `ARIAL` and `ARIAL_BOLD` moved from
+  the generator's `UNWIRED` to its `FACES`, and the generator learned the six
+  italic faces (`ITALICS`, produced only by name; the engine's
+  `ItalicCorrection` is taken back out of the real glyph before the fit,
+  because the engine applies it after the warp). **Measured over all 3,383
+  points: 138 slides change, 110 better by more than 0.005 (-15.36), 2 worse
+  (+0.057 in all); net -15.32 (corpus 757.62 -> 742.30).** Arial slides -14.17
+  over 92 (-17% of their blur), the rest is Times New Roman, Calibri and
+  Courier New slides that set some text in Arial. Best: `alterman` slides 20,
+  11 and 19 (-0.57, -0.48, -0.43), `aptia` slides 8 and 4 (-0.41, -0.39). The
+  real Arial would give 22.7: the warp has taken three fifths of what outline
+  shape can give here.
+
+  **Lesson, about Cambria:** its affine fit also measured worse (+0.45 over 9
+  slides) and is still `UNWIRED`; that was a verdict about the affine fit, not
+  about the warp. It is the next cheap experiment (`cambria.ttc` is a
+  collection, which the generator opens by index; the engine needs only two
+  selector rows, its zones exist).
+
 - **The warp moves a glyph's HEIGHTS too, and the horizontal warp is refitted
   on the result** (branch `fidelity/vertical-glyph-fit`, on the entries below;
   not merged). What the previous entry left: a proxy (the share of the unmoved
