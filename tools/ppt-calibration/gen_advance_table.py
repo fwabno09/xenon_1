@@ -18,18 +18,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "..", "..", "crates", "xenon-core", "assets", "fonts")
 WIN = r"C:\Windows\Fonts"
 
-# static name, doc line, real face, substitute face
+# static name, doc line, real face, substitute face. Lucida Sans Unicode has no italic: PowerPoint shears the regular (fonts::typeface_italic_correction)
+# and keeps its advances, so the slanted runs are this same stand-in and no second table is needed.
 TABLES = {
     "LUCIDA_ON_DEJAVU": (
         "Lucida Sans Unicode's advance widths on DejaVu Sans Regular's glyph ids",
         os.path.join(WIN, "l_10646.ttf"),
         os.path.join(ASSETS, "dejavu-sans", "DejaVuSans.ttf"),
-    ),
-    # Lucida Sans Unicode has no italic: PowerPoint slants the regular, whose advances are unchanged, so the oblique stand-in takes the REGULAR's
-    "LUCIDA_ON_DEJAVU_OBLIQUE": (
-        "Lucida Sans Unicode's advance widths on DejaVu Sans Oblique's glyph ids",
-        os.path.join(WIN, "l_10646.ttf"),
-        os.path.join(ASSETS, "dejavu-sans", "DejaVuSans-Oblique.ttf"),
     ),
 }
 

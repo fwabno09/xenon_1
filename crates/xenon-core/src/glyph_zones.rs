@@ -419,7 +419,7 @@ pub fn outline_fit_for_zones(
         (
             &LUCIDA_SANS_UNICODE,
             &fit::LUCIDA_SANS_UNICODE,
-            crate::fonts::lucida_metric_dejavu(false),
+            crate::fonts::lucida_metric_dejavu(),
         ),
     ];
     // a run's zones name the authored face and weight; its bytes say which bundled file its glyph ids belong to (an italic run has the zones of
@@ -559,7 +559,7 @@ mod tests {
             (
                 "Lucida",
                 &LUCIDA_SANS_UNICODE,
-                crate::fonts::lucida_metric_dejavu(false),
+                crate::fonts::lucida_metric_dejavu(),
                 &fit::LUCIDA_SANS_UNICODE,
             ),
         ];

@@ -321,9 +321,10 @@ pub enum FontFamily {
     LiberationSans,
     /// Verdana and Arial Black's substitute -- see [`DEJAVU_SANS_REGULAR`].
     DejaVuSans,
-    /// Lucida Sans Unicode's stand-in: [`DEJAVU_SANS_REGULAR`] (and [`DEJAVU_SANS_ITALIC`], for the slanted runs PowerPoint synthesises) set at
-    /// Lucida's own advance widths, glyph by glyph (see [`lucida_metric_dejavu`]), in place of the uniform width ratio the family used to take.
-    /// Lucida has no bold of its own, so the bold combinations are the unedited DejaVu files (and its bold runs keep the regular face anyway).
+    /// Lucida Sans Unicode's stand-in: [`DEJAVU_SANS_REGULAR`] set at Lucida's own advance widths, glyph by glyph (see [`lucida_metric_dejavu`]),
+    /// in place of the uniform width ratio the family used to take. Lucida has no italic and no bold of its own: PowerPoint shears its regular
+    /// for the slanted runs (by [`typeface_italic_correction`]'s 0.342, measured), so the italic combinations are this same face, and the bold
+    /// ones are the unedited DejaVu files (its bold runs keep the regular face anyway).
     DejaVuSansLucida,
 }
 
@@ -383,9 +384,8 @@ pub fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u
             (true, true) => DEJAVU_SANS_BOLD_ITALIC,
         },
         FontFamily::DejaVuSansLucida => match (bold, italic) {
-            (false, false) => lucida_metric_dejavu(false),
+            (false, false) | (false, true) => lucida_metric_dejavu(),
             (true, false) => DEJAVU_SANS_BOLD,
-            (false, true) => lucida_metric_dejavu(true),
             (true, true) => DEJAVU_SANS_BOLD_ITALIC,
         },
     }
@@ -429,30 +429,20 @@ fn with_advances(font: &[u8], advances: &[(u16, u16)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// DejaVu Sans Regular (or Oblique) set at Lucida Sans Unicode's advance widths ([`crate::advance_tables::LUCIDA_ON_DEJAVU`]: every glyph the
-/// two faces share by codepoint), built once. A uniform width ratio put a line's total width back and left each glyph in the wrong place, `e`
-/// and `a` 6% too wide and `i`, `l` and `f` 8% too narrow, about 3 px of pen error at 24 px; with Lucida's own advances the pen lands where
-/// PowerPoint's does, and every path that reads the font's advances (shaping, measuring, wrapping, the painter's pen walk) agrees without being
-/// told. The outlines are still DejaVu's. Lucida has no italic: PowerPoint slants its regular and the advances stay the regular's, so the
-/// oblique takes the same numbers under its own glyph ids. If an edit cannot be made the unedited face is returned.
-pub(crate) fn lucida_metric_dejavu(oblique: bool) -> &'static [u8] {
-    static REGULAR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    static OBLIQUE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let (cell, face, table) = if oblique {
-        (
-            &OBLIQUE,
-            DEJAVU_SANS_ITALIC,
-            crate::advance_tables::LUCIDA_ON_DEJAVU_OBLIQUE,
-        )
-    } else {
-        (
-            &REGULAR,
-            DEJAVU_SANS_REGULAR,
-            crate::advance_tables::LUCIDA_ON_DEJAVU,
-        )
-    };
-    cell.get_or_init(|| with_advances(face, table).unwrap_or_else(|| face.to_vec()))
-        .as_slice()
+/// DejaVu Sans Regular set at Lucida Sans Unicode's advance widths ([`crate::advance_tables::LUCIDA_ON_DEJAVU`]: every glyph the two faces
+/// share by codepoint), built once. A uniform width ratio put a line's total width back and left each glyph in the wrong place, `e` and `a` 6%
+/// too wide and `i`, `l` and `f` 8% too narrow, about 3 px of pen error at 24 px; with Lucida's own advances the pen lands where PowerPoint's
+/// does, and every path that reads the font's advances (shaping, measuring, wrapping, the painter's pen walk) agrees without being told. The
+/// outlines are still DejaVu's (`crate::outline_fit::LUCIDA_SANS_UNICODE` warps them onto Lucida's). Lucida has no italic: PowerPoint shears its
+/// regular and keeps the advances, so the slanted runs are this face too ([`typeface_italic_correction`] has the lean). If an edit cannot be
+/// made the unedited face is returned.
+pub(crate) fn lucida_metric_dejavu() -> &'static [u8] {
+    static FACE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        with_advances(DEJAVU_SANS_REGULAR, crate::advance_tables::LUCIDA_ON_DEJAVU)
+            .unwrap_or_else(|| DEJAVU_SANS_REGULAR.to_vec())
+    })
+    .as_slice()
 }
 
 /// What an authored `@typeface` attribute actually *is*.
@@ -3030,6 +3020,13 @@ pub fn face_covering_text(
 /// **What it was checked against**: `poi_alterman_security.pptx` slide 7's 28 pt Arial italic run -- every glyph of it 0.9 px (24.3 thousandths) left
 /// of PowerPoint's export, the same number the table's Arial row says. Upright and bold faces agree to a few thousandths (Arial +2, Times +1,
 /// Calibri +1) and need nothing.
+///
+/// **Lucida Sans Unicode has no italic file at all**: PowerPoint shears the regular, and the stand-in for the slanted run is the regular's
+/// stand-in, upright, so the correction is the WHOLE lean, not the difference between two slants. Measured on PowerPoint's own exports of
+/// the face at 24, 48 and 96 pt (`gen_width_decks.py` styles `lu_r` / `lu_i` / `lu_bi`, `report_synth_style.py`): the per-row ink centroid of
+/// the italic against the regular is a straight line in the height above the baseline, slope 0.342 (0.337 to 0.348 over six strings, 0.338 to
+/// 0.345 for bold italic; 18.9 degrees, against DejaVu Oblique's 0.194), intercept under 0.01 em, residual under 0.2 px; the advances do not
+/// change. A bold run keeps the regular face ([`authored_face_has_no_bold`]) and takes the same lean.
 #[must_use]
 pub fn typeface_italic_correction(typeface: &str, bold: bool) -> Option<ItalicCorrection> {
     let t = typeface.trim_ascii();
@@ -3056,6 +3053,8 @@ pub fn typeface_italic_correction(typeface: &str, bold: bool) -> Option<ItalicCo
         ((-8, 90), (10, 90))
     } else if t.eq_ignore_ascii_case("Palatino Linotype") {
         ((42, -117), (58, -117))
+    } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
+        ((0, 342), (0, 342))
     } else {
         return None;
     };
@@ -3118,14 +3117,20 @@ mod tests {
                 shear_milli: 0
             })
         );
+        // Lucida Sans Unicode has no italic file: PowerPoint shears the regular by 0.342 (measured on its exports) about the baseline and keeps
+        // the pen, and the stand-in for the slanted run is upright, so the whole lean is the correction; bold runs take the regular and the same lean.
+        for bold in [false, true] {
+            assert_eq!(
+                c("Lucida Sans Unicode", bold),
+                Some(ItalicCorrection {
+                    shift_milli_em: 0,
+                    shear_milli: 342
+                }),
+                "{bold}"
+            );
+        }
         // Not measured (no real italic to measure against): no correction.
-        for name in [
-            "Tahoma",
-            "Arial Narrow",
-            "Lucida Sans Unicode",
-            "Wingdings",
-            "",
-        ] {
+        for name in ["Tahoma", "Arial Narrow", "Lucida Sans", "Wingdings", ""] {
             assert_eq!(c(name, false), None, "{name:?}");
         }
     }
@@ -4076,22 +4081,12 @@ mod tests {
             resolve_face(FontFamily::DejaVuSansLucida, true, true),
             DEJAVU_SANS_BOLD_ITALIC
         );
-        // The slanted runs PowerPoint synthesises from Lucida's regular keep its advances: the oblique takes the regular's numbers.
-        let oblique = resolve_face(FontFamily::DejaVuSansLucida, false, true);
-        assert_eq!(oblique.len(), DEJAVU_SANS_ITALIC.len());
-        for (text, lucida) in [
-            ("e", 1141),
-            ("a", 1131),
-            ("i", 592),
-            ("f", 753),
-            ("S", 1103),
-        ] {
-            assert_eq!(
-                advance(oblique, text),
-                lucida,
-                "Lucida oblique stand-in {text:?}"
-            );
-        }
+        // Lucida has no italic: PowerPoint shears its regular and keeps the pen, so the slanted runs are the same stand-in (the lean is
+        // `typeface_italic_correction`'s).
+        assert_eq!(
+            resolve_face(FontFamily::DejaVuSansLucida, false, true),
+            stand_in
+        );
         // Verdana and Arial Black are other designs on the same files and keep them untouched.
         assert_eq!(
             resolve_face(family_for_typeface("Verdana"), false, false),

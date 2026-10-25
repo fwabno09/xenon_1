@@ -3,6 +3,11 @@ aligned, `wrap="none"`, one deck per typeface style, one slide per size. report_
 (coverage >= 0.5, sub-pixel) in the export and in this engine's render and prints the width difference per string.
 
 usage: python -I gen_width_decks.py OUT_DIR
+
+The synthetic-style experiment (Lucida Sans Unicode: regular, bold, italic, bold italic at 24, 48 and 96 pt):
+    XENON_WID_STYLES=lu_r,lu_b,lu_i,lu_bi XENON_WID_SIZES=24,48,96 XENON_WID_STRINGS="HIlxo mnrw|Euclid wrote|0123456789" python -I gen_width_decks.py decks
+    powershell -File export_slides.ps1 -DeckDir <abs path>/decks -OutDir <abs path>/pp -Filter "wid_lu_*.pptx"      (ABSOLUTE paths: PowerPoint resolves them itself)
+    python -I report_synth_style.py pp
 """
 import io
 import os
@@ -17,7 +22,9 @@ TEMPLATE = os.environ.get(
 )
 OUT = sys.argv[1]
 os.makedirs(OUT, exist_ok=True)
-STYLES = [("arial_r", "Arial", 0, 0), ("arial_bi", "Arial", 1, 1), ("calibri_r", "Calibri", 0, 0), ("times_r", "Times New Roman", 0, 0)]
+STYLES = [("arial_r", "Arial", 0, 0), ("arial_bi", "Arial", 1, 1), ("calibri_r", "Calibri", 0, 0), ("times_r", "Times New Roman", 0, 0),
+          # Lucida Sans Unicode has one weight and no italic: PowerPoint fakes the other three (report_synth_style.py reads them off)
+          ("lu_r", "Lucida Sans Unicode", 0, 0), ("lu_b", "Lucida Sans Unicode", 1, 0), ("lu_i", "Lucida Sans Unicode", 0, 1), ("lu_bi", "Lucida Sans Unicode", 1, 1)]
 SIZES_PT = [int(v) for v in os.environ["XENON_WID_SIZES"].split(",")] if os.environ.get("XENON_WID_SIZES") else [12, 20, 40]
 STRINGS = (os.environ["XENON_WID_STRINGS"].split("|") if os.environ.get("XENON_WID_STRINGS") else
            ["AVATAR WAVE", "To Wave Type", "Summary of Lower-Level Identity", "office fifth affix", "Typography Yo.", "LTLTLT P. V. Y.",
