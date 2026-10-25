@@ -5083,6 +5083,12 @@ fn paint_glyph_run(
     let resolved_font_bytes = run.font_bytes.unwrap_or(font_bytes);
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
+    // A face with ONE weight (`GlyphZones::synthetic_bold`) is bolded by PowerPoint itself: the regular's glyph and a copy of it a smear to its
+    // right, in one fill. The bold stroke above is the fallback for a run with no font of its own; this is for a real one.
+    let synthetic_bold_smear_px = (run.bold
+        && has_font_override
+        && run.glyph_zones.is_some_and(|zones| zones.synthetic_bold))
+    .then(|| synthetic_bold_smear(ppem));
     let apply_faux_italic = !has_font_override && run.italic;
     // **PowerPoint's fitted text** (`GlyphRunPaint::glyph_zones`): the
     // substitute's glyph heights land on the heights the authored face reaches,
@@ -5367,7 +5373,7 @@ fn paint_glyph_run(
                     frame_h,
                 );
             }
-            if let Some(local_path) = crate::glyph::glyph_path_at_fitted(
+            if let Some(mut local_path) = crate::glyph::glyph_path_at_fitted(
                 resolved_font_bytes,
                 glyph_id,
                 ppem,
@@ -5379,6 +5385,11 @@ fn paint_glyph_run(
                 run.italic_correction.as_ref(),
                 glyph_outline,
             ) {
+                if let Some(smear) = synthetic_bold_smear_px {
+                    // Two copies of one outline wound the same way: the winding fill is their union.
+                    let copy = shifted_right(&local_path, smear);
+                    local_path.commands.extend(copy.commands);
+                }
                 let warped_path = warped(&local_path, warp, frame_w, frame_h);
                 let local_path = warped_path.as_ref().unwrap_or(&local_path);
                 if let Some(device_path) =
@@ -5705,6 +5716,46 @@ fn paint_run_highlight(
 /// file render evidence, this run's commit message, for a visual check
 /// at a real authored size).
 const FAUX_BOLD_WIDTH_RATIO: f32 = 0.08;
+
+/// How far PowerPoint smears the glyphs of a synthetic bold run (`GlyphZones::synthetic_bold`) to the right where it HINTS, in device pixels.
+/// Measured on its exports of Lucida Sans Unicode at 10 to 22 pt (13 to 29 px to the em; `tools/ppt-calibration/report_synth_style.py`): the
+/// regular's export shifted right by `a` and united with itself, against the bold export, the best `a` was 1.5 px at every one of those sizes
+/// (1.25 and 1.75 were worse by 5 to 10%); the ink extents and the pen of the bold do not move, only the last glyph's right edge by about that.
+const SYNTHETIC_BOLD_SMEAR_HINTED_PX: f32 = 1.5;
+
+/// ... and where it does not hint (from `GlyphZones::HINTED_BELOW_PPEM` up) a 64th of the em: the best `a` was 0.5 to 0.75 px at 23 to 32 pt,
+/// 1.0 at 36 and 48 pt and 2.0 at 96 pt.
+const SYNTHETIC_BOLD_SMEAR_EM: f32 = 1.0 / 64.0;
+
+/// The smear of a synthetic bold glyph at an em of `ppem` device pixels: [`SYNTHETIC_BOLD_SMEAR_HINTED_PX`] below
+/// [`GlyphZones::HINTED_BELOW_PPEM`], [`SYNTHETIC_BOLD_SMEAR_EM`] of the em from there up.
+fn synthetic_bold_smear(ppem: f32) -> f32 {
+    if ppem < GlyphZones::HINTED_BELOW_PPEM {
+        SYNTHETIC_BOLD_SMEAR_HINTED_PX
+    } else {
+        ppem * SYNTHETIC_BOLD_SMEAR_EM
+    }
+}
+
+/// `path` with every point moved `dx` pixels to the right (along the text's own x axis: the path is in the run's frame).
+fn shifted_right(path: &crate::backend::GlyphPath, dx: f32) -> crate::backend::GlyphPath {
+    use crate::backend::GlyphPathCommand as Cmd;
+    crate::backend::GlyphPath {
+        commands: path
+            .commands
+            .iter()
+            .map(|command| match *command {
+                Cmd::MoveTo(x, y) => Cmd::MoveTo(x + dx, y),
+                Cmd::LineTo(x, y) => Cmd::LineTo(x + dx, y),
+                Cmd::QuadTo(cx, cy, x, y) => Cmd::QuadTo(cx + dx, cy, x + dx, y),
+                Cmd::CurveTo(c0x, c0y, c1x, c1y, x, y) => {
+                    Cmd::CurveTo(c0x + dx, c0y, c1x + dx, c1y, x + dx, y)
+                }
+                Cmd::Close => Cmd::Close,
+            })
+            .collect(),
+    }
+}
 
 fn px_dimension(emu: i64, scale_fx: i64) -> Option<u32> {
     let px = emu_to_px_scaled(emu, scale_fx);
@@ -9974,6 +10025,121 @@ mod tests {
         );
     }
 
+    /// **A synthetic bold run is each glyph smeared to the right** (`GlyphZones::synthetic_bold`: what PowerPoint does to a face with one
+    /// weight, measured on its Lucida Sans Unicode exports, `report_synth_style.py`): the regular's outline and a copy of it shifted right by
+    /// 1.5 px where PowerPoint hints (an em under `GlyphZones::HINTED_BELOW_PPEM`) and by a 64th of the em above, so the glyph is that much
+    /// wider and its left edge stays. Ahem's glyphs are one-em squares, so the smear is how much more ink a row of one has. A face with a
+    /// bold of its own (`synthetic_bold == false`: its bold FILE is selected instead) and a run that is not bold are not smeared.
+    #[test]
+    fn a_synthetic_bold_run_is_each_glyph_smeared_to_the_right() {
+        static ONE_WEIGHT: GlyphZones = GlyphZones {
+            units: [1466, 1062, 1466, 407],
+            decoration: [217, 150, 530, 102],
+            deltas: ["", "", "", ""],
+            synthetic_bold: true,
+        };
+        static OWN_BOLD: GlyphZones = GlyphZones {
+            units: [1466, 1062, 1466, 407],
+            decoration: [217, 150, 530, 102],
+            deltas: ["", "", "", ""],
+            synthetic_bold: false,
+        };
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let square =
+            crate::glyph::glyph_id_for_char(font_test_data::AHEM, 'X').expect("Ahem has an X");
+        // (size in centipoints, the glyph's em in px -- a fitted run is drawn at the ROUNDED em, 26.67 -> 27 and 53.33 -> 53 -- and the smear)
+        for (sz_centipt, ppem, smear) in [(2000i32, 27.0f32, 1.5f32), (4000, 53.0, 53.0 / 64.0)] {
+            let glyph = xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: u32::from(square),
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            };
+            // The ink on the middle row of the glyph, in pixels of width.
+            let ink = |bold: bool, zones: &'static GlyphZones| -> f32 {
+                let run = GlyphRunPaint {
+                    width_scale_pct1000: 100_000,
+                    glyph_zones: Some(zones),
+                    italic_correction: None,
+                    outline_fit: None,
+                    text_top_emu: 0,
+                    line_index: 0,
+                    sz_centipt,
+                    color: Rgba8::BLACK,
+                    bold,
+                    italic: false,
+                    font_bytes: Some(font_test_data::AHEM),
+                    underline: TextDecoration::None,
+                    strike: TextDecoration::None,
+                    baseline_shift_pct1000: 0,
+                    line_start_offset_emu: 0,
+                    line_top_offset_emu: 0,
+                    baseline_from_line_index: None,
+                    glyphs: vec![glyph],
+                    shadow: None,
+                    highlight: None,
+                    symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
+                };
+                let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                    &resolved,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    SCALE_FX_ONE,
+                    Rgba8::WHITE,
+                    &[],
+                    &[(id, run)],
+                    font_test_data::AHEM,
+                )
+                .expect("renders");
+                let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes[..]));
+                let mut reader = decoder.read_info().expect("valid PNG");
+                let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+                reader.next_frame(&mut buf).expect("decode frame");
+                let dark = |x: usize, y: usize| 1.0 - f32::from(buf[(y * 200 + x) * 4]) / 255.0;
+                let rows: Vec<usize> = (0..200)
+                    .filter(|&y| (0..200).any(|x| dark(x, y) > 0.0))
+                    .collect();
+                assert!(!rows.is_empty(), "{sz_centipt}: the glyph paints");
+                let middle = rows[rows.len() / 2];
+                (0..200).map(|x| dark(x, middle)).sum()
+            };
+            let plain = ink(false, &ONE_WEIGHT);
+            let bold = ink(true, &ONE_WEIGHT);
+            assert!(
+                (plain - ppem).abs() < 0.2,
+                "{sz_centipt}: Ahem's square is an em wide: {plain} px of ink against {ppem}"
+            );
+            // The rasteriser covers a pixel in quarters (an edge at 53.83 shows as 53.75): the smear to within an eighth.
+            assert!(
+                (bold - plain - smear).abs() < 0.13,
+                "{sz_centipt}: a synthetic bold glyph is {smear} px wider: plain {plain}, bold {bold}"
+            );
+            assert!(
+                (ink(true, &OWN_BOLD) - plain).abs() < f32::EPSILON,
+                "{sz_centipt}: a face with a bold of its own is not smeared"
+            );
+        }
+    }
+
     /// A FITTED run (one with the authored face's table, `GlyphRunPaint::glyph_zones`) draws its underline and its strikethrough
     /// as whole, crisp pixel rows from that table at the integer em, anchored on the floor of the baseline -- what PowerPoint's
     /// export does (`GlyphZones::underline_rows`). Run of blank glyphs, so the only ink is the two strokes: at 18 pt (24 px) the
@@ -9985,6 +10151,7 @@ mod tests {
             units: [1466, 1062, 1466, 407],
             decoration: [217, 150, 530, 102],
             deltas: ["", "", "", ""],
+            synthetic_bold: false,
         };
         let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {
@@ -10111,6 +10278,7 @@ mod tests {
             units: [1466, 1062, 1466, 407],
             decoration: [217, 150, 530, 102],
             deltas: ["", "", "", ""],
+            synthetic_bold: false,
         };
         let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {

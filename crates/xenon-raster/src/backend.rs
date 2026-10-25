@@ -213,6 +213,11 @@ pub struct GlyphZones {
     /// Per zone, one byte per integer em size from [`Self::FIRST_PPEM`]: `b'3'` plus
     /// the hinted height's difference from `floor(units * size / 2048)`.
     pub deltas: [&'static str; 4],
+    /// The authored face has ONE weight and PowerPoint bolds it itself (Lucida Sans Unicode): a bold run keeps the regular's outlines, and each
+    /// glyph is drawn together with a copy of itself shifted right (`crate::render::synthetic_bold_smear`: 1.5 px below
+    /// [`Self::HINTED_BELOW_PPEM`], a 64th of the em from there up), so every stem grows to the right while the left edges and the pen stay
+    /// where they were. Measured on PowerPoint's own exports (`tools/ppt-calibration/report_synth_style.py`).
+    pub synthetic_bold: bool,
 }
 
 impl GlyphZones {
@@ -8841,6 +8846,7 @@ mod tests {
                 flat_deltas(delta[2]),
                 flat_deltas(delta[3]),
             ],
+            synthetic_bold: false,
         }
     }
 
@@ -8881,6 +8887,7 @@ mod tests {
             units: [1300, 956, 1393, 364],
             decoration: [232, 134, 512, 134],
             deltas: ["3", "3", "3", "3"],
+            synthetic_bold: false,
         };
         assert_eq!(short.height_px(0, 20), 13.0, "1300 * 20 / 2048 = 12.7");
     }

@@ -68,6 +68,7 @@ pub static CALIBRI: GlyphZones = GlyphZones {
         // descender `p`
         "44443344433344433344433444333334333334333333333344444434444434444444444344444344444344443344443344433344433344433344333344333344",
     ],
+    synthetic_bold: false,
 };
 
 /// Calibri bold and bold italic.
@@ -84,6 +85,7 @@ pub static CALIBRI_BOLD: GlyphZones = GlyphZones {
         // descender `p`
         "44443344433344433344433444333334333334444444444444444444444434444434444334444334444334443334443334443334433334433334433334333444",
     ],
+    synthetic_bold: false,
 };
 
 /// Calibri Light and Light Italic.
@@ -100,6 +102,7 @@ pub static CALIBRI_LIGHT: GlyphZones = GlyphZones {
         // descender `p`
         "44443344433344433344433444333334333333333333333333333323333323344344444344444344443344443344433344433344433344333344333344333343",
     ],
+    synthetic_bold: false,
 };
 
 /// Arial regular and italic.
@@ -116,6 +119,7 @@ pub static ARIAL: GlyphZones = GlyphZones {
         // descender `p`
         "44433444334443344433444334443344433444334443344433444334443344433444334443344433344333443334433344333443334433344333443334433344",
     ],
+    synthetic_bold: false,
 };
 
 /// Arial bold.
@@ -132,6 +136,7 @@ pub static ARIAL_BOLD: GlyphZones = GlyphZones {
         // descender `p`
         "44433444334443344433444334443344433444334443344433444334443344433444434444344443344433444334443344433444334443344433444334443344",
     ],
+    synthetic_bold: false,
 };
 
 /// Arial bold italic.
@@ -148,6 +153,7 @@ pub static ARIAL_BOLD_ITALIC: GlyphZones = GlyphZones {
         // descender `p`
         "44433444334443344433444334443344433444334443334434455444554445544455444554445544455544555445554455544555445554455544555445554566",
     ],
+    synthetic_bold: false,
 };
 
 /// Times New Roman regular.
@@ -164,6 +170,7 @@ pub static TIMES_NEW_ROMAN: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
     ],
+    synthetic_bold: false,
 };
 
 /// Times New Roman bold.
@@ -180,6 +187,7 @@ pub static TIMES_NEW_ROMAN_BOLD: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
     ],
+    synthetic_bold: false,
 };
 
 /// Times New Roman italic.
@@ -196,6 +204,7 @@ pub static TIMES_NEW_ROMAN_ITALIC: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
     ],
+    synthetic_bold: false,
 };
 
 /// Times New Roman bold italic.
@@ -212,6 +221,7 @@ pub static TIMES_NEW_ROMAN_BOLD_ITALIC: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344333443344433443334433444334433344334443344333443344433443334433444334433344334443344333443344433443334433444334433344",
     ],
+    synthetic_bold: false,
 };
 
 /// Courier New regular and italic.
@@ -228,6 +238,7 @@ pub static COURIER_NEW: GlyphZones = GlyphZones {
         // descender `p`
         "44433344333444334443334433344433444333443334443344433444333443334443344433344333444334443334433344433444333443334443344433444333",
     ],
+    synthetic_bold: false,
 };
 
 /// Courier New bold and bold italic.
@@ -244,6 +255,7 @@ pub static COURIER_NEW_BOLD: GlyphZones = GlyphZones {
         // descender `p`
         "44333343333433333333323333233332333322332223322233222332222222222222222222122221222112221112211122111221111111111111111111111100",
     ],
+    synthetic_bold: false,
 };
 
 /// Cambria regular and italic.
@@ -260,6 +272,7 @@ pub static CAMBRIA: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344433443334433444334443344333443344433444334433344333443344433443334433344334443344433443334433444334443344333443344433",
     ],
+    synthetic_bold: false,
 };
 
 /// Cambria bold and bold italic.
@@ -276,6 +289,7 @@ pub static CAMBRIA_BOLD: GlyphZones = GlyphZones {
         // descender `p`
         "44334443344433443334433444334443344333443344433444334433344333443344433443334433344334443344433443334433444334443344333443344433",
     ],
+    synthetic_bold: false,
 };
 
 /// Lucida Sans Unicode (its only weight: its bold and italic runs are PowerPoint's own synthesis and keep these heights).
@@ -292,6 +306,7 @@ pub static LUCIDA_SANS_UNICODE: GlyphZones = GlyphZones {
         // descender `p`
         "44433444333443334433344433444334443334433344333444334443344433444333443334433344433444334443334433344333444334443344433444333443",
     ],
+    synthetic_bold: true,
 };
 
 /// The hinted zones of the typeface a run is authored in, or `None` when none were
@@ -737,6 +752,30 @@ mod tests {
         assert_eq!(LUCIDA_SANS_UNICODE.height_px(2, 24), 19.0, "ascender");
         assert_eq!(LUCIDA_SANS_UNICODE.height_px(3, 24), 5.0, "descender");
         assert_eq!(LUCIDA_SANS_UNICODE.decoration, [205, 102, 579, 102], "post and OS/2 strokes of l_10646.ttf");
+    }
+
+    /// The faces that have no bold file of their own are the ones PowerPoint smears (`GlyphZones::synthetic_bold`), and only those: the flag
+    /// agrees with `fonts::authored_face_has_no_bold` for every typeface this table answers, both weights.
+    #[test]
+    fn only_a_face_with_no_bold_of_its_own_is_flagged_synthetic_bold() {
+        for name in [
+            "Calibri",
+            "Calibri Light",
+            "Arial",
+            "Times New Roman",
+            "Courier New",
+            "Cambria",
+            "Lucida Sans Unicode",
+        ] {
+            for bold in [false, true] {
+                let zones = typeface_glyph_zones(name, bold, false).expect(name);
+                assert_eq!(
+                    zones.synthetic_bold,
+                    crate::fonts::authored_face_has_no_bold(name),
+                    "{name} bold={bold}"
+                );
+            }
+        }
     }
 
     /// Plain rounding of the unhinted heights is NOT the answer: at 15 px
