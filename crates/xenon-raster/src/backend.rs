@@ -305,9 +305,9 @@ impl GlyphZones {
 pub const OUTLINE_FIT_NODES: usize = 13;
 
 /// Columns (across x) and rows (up the height) of a glyph's 2-D residual grid in an [`OutlineFit`], and the nodes in it.
-pub const OUTLINE_GRID_NX: usize = 4;
+pub const OUTLINE_GRID_NX: usize = 8;
 /// See [`OUTLINE_GRID_NX`].
-pub const OUTLINE_GRID_NY: usize = 6;
+pub const OUTLINE_GRID_NY: usize = 10;
 /// See [`OUTLINE_GRID_NX`].
 pub const OUTLINE_GRID_NODES: usize = OUTLINE_GRID_NX * OUTLINE_GRID_NY;
 
@@ -5277,7 +5277,7 @@ mod tests {
     #[test]
     fn outline_fit_grid_blends_bilinearly_inside_its_box_and_clamps_outside() {
         const ROW: [i16; OUTLINE_FIT_NODES] = [0; OUTLINE_FIT_NODES];
-        // a box one em wide and half an em high; the x shift grows 8 units per column, the height shift 4 units per row
+        // a box one em wide and half an em high; the x shift grows 8 units per column, the height shift 4 units per row (row-major, lowest row first)
         let mut dx = [0i8; OUTLINE_GRID_NODES];
         let mut dy = [0i8; OUTLINE_GRID_NODES];
         for row in 0..OUTLINE_GRID_NY {
@@ -5300,24 +5300,32 @@ mod tests {
         let close =
             |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
         let gridded = table.get(5).unwrap();
-        // the middle of the box: 1.5 columns across (dx = 12 units) and 2.5 rows up (dy = 10 units)
+        // the middle of the box is half way along both lattices: (NX - 1) / 2 columns (8 units each) and (NY - 1) / 2 rows (4 units each)
+        let (mid_dx, mid_dy) = (
+            8.0 * (OUTLINE_GRID_NX - 1) as f32 / 2.0,
+            4.0 * (OUTLINE_GRID_NY - 1) as f32 / 2.0,
+        );
         assert!(
             close(
                 gridded.map_grid(0.5, 0.25),
-                (0.5 + em(12.0), 0.25 + em(10.0))
+                (0.5 + em(mid_dx), 0.25 + em(mid_dy))
             ),
             "{:?}",
             gridded.map_grid(0.5, 0.25)
         );
-        // a node's own shift: column 3 (24 units), row 5 (20 units) is the top-right corner
+        // a node's own shift: the last column and the last row are the top-right corner
+        let (far_dx, far_dy) = (
+            8.0 * (OUTLINE_GRID_NX - 1) as f32,
+            4.0 * (OUTLINE_GRID_NY - 1) as f32,
+        );
         assert!(close(
             gridded.map_grid(1.0, 0.5),
-            (1.0 + em(24.0), 0.5 + em(20.0))
+            (1.0 + em(far_dx), 0.5 + em(far_dy))
         ));
         // beyond the box: the border node's shift, whatever the distance
         assert!(close(
             gridded.map_grid(3.0, 2.0),
-            (3.0 + em(24.0), 2.0 + em(20.0))
+            (3.0 + em(far_dx), 2.0 + em(far_dy))
         ));
         assert!(
             close(gridded.map_grid(-1.0, -1.0), (-1.0, -1.0)),
@@ -5326,7 +5334,10 @@ mod tests {
         // in pixels it is the same grid
         let at_100 = gridded.scaled(100.0).map_grid(50.0, 25.0);
         assert!(
-            close(at_100, (50.0 + em(12.0) * 100.0, 25.0 + em(10.0) * 100.0)),
+            close(
+                at_100,
+                (50.0 + em(mid_dx) * 100.0, 25.0 + em(mid_dy) * 100.0)
+            ),
             "{at_100:?}"
         );
         // a glyph whose box is empty carries no grid; neither does a table without grid rows

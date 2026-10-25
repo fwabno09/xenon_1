@@ -4,6 +4,37 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The 2-D grid gets finer (8 x 10 nodes, penalty 0.1) and reaches every
+  face, italics and Courier included** (branch `fidelity/vertical-glyph-fit`,
+  on the entries below; not merged). The 4 x 6 grids of the two entries below
+  were a first size: the proxy said a finer lattice keeps removing distance
+  (Calibri's common letters, share of the unmoved glyph's blurred distance
+  left: 1-D warps 0.100, 4 x 6 at penalty 0.2 0.035, 6 x 8 at 0.1 0.024,
+  8 x 10 0.019, 10 x 12 0.016, a dense field 0.005), and the corpus agreed
+  more than the proxy: a 6 x 8 trial on Calibri alone took another -3.01
+  (2,168 slides better, 248 worse by 0.17 in all). `OUTLINE_GRID_NX/NY` are
+  now 8 and 10 (nodes per glyph: 80, the shifts in 2048ths of an em as i8; the
+  generated table is 3.2 MB), `gen_outline_grid.py` defaults to 8 x 10 and
+  penalty 0.1 (environment overrides `XENON_GRID_NX/_NY/_LAMBDA/_WORKERS`:
+  the lattice must match the engine's constants, and the cache tag follows
+  the constants), and every table now carries grids, including the eight
+  italic ones and Courier New (regular, bold, italic, bold italic). Fitted
+  distance left after the grid, share of the substitute's after the 1-D
+  warps: Calibri 0.030 / bold 0.031 (0.051 / 0.047 at 4 x 6), Arial 0.032 /
+  0.030 (0.051 / 0.048), Times New Roman 0.066 / 0.069 (0.112 / 0.107),
+  Lucida 0.051 (0.073), Courier 0.085 / 0.098, the italics 0.036 to 0.095.
+  Corpus, against the 4 x 6 state with SmartArt (574.321): the regular and
+  bold faces **-9.97** (2,494 slides better by 10.18, 131 worse by 0.21 in
+  all, none by more than 0.02) and the italics and Courier **-2.80** more
+  (186 better, 133 worse by 0.11), **574.321 -> 561.544 in all**; the 4 x 6
+  italic and Courier rows, fitted and scored on the way (-2.42), were never
+  committed. Full workspace tests 3,482 passed, 0 failed. The lattice test
+  `outline_fit_grid_blends_bilinearly_inside_its_box_and_clamps_outside` now
+  derives its expectations from the constants. **Next:** a still finer
+  lattice (12 x 14) on Calibri alone as the trial; Cambria and Palatino
+  through the same machinery (Cambria's 1-D tables are in the fit cache,
+  wiring them needs the derived face's bytes in `outline_fit_faces`).
+
 - **SmartArt text is set in the theme's font, not always in Carlito**
   (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
   `ResolvedDiagramShape::text_typeface` (`dsp:style/a:fontRef` looked up in

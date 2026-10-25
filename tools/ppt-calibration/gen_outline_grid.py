@@ -32,8 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import gen_outline_fit as G  # noqa: E402
 
-GRID_NX, GRID_NY = 4, 6
-GRID_LAMBDA = 0.2
+GRID_NX, GRID_NY = int(os.environ.get("XENON_GRID_NX", 8)), int(os.environ.get("XENON_GRID_NY", 10))   # must match xenon_raster::backend::OUTLINE_GRID_NX / _NY
+GRID_LAMBDA = float(os.environ.get("XENON_GRID_LAMBDA", 0.1))
 GRID_BOUND = 4.0         # px at EM 100
 GRID_MIN_GAIN = 0.05
 GRID_ITERS = 80
@@ -306,7 +306,7 @@ def main():
     for name, t in tables.items():
         grids = None
         if name in wanted:
-            rows = run_face(path_in, name, t, min(8, os.cpu_count() or 1))
+            rows = run_face(path_in, name, t, int(os.environ.get("XENON_GRID_WORKERS", min(8, os.cpu_count() or 1))))
             grids = {k: (r[0], r[1], r[2]) for k, r in rows.items()}
             ratios = [r[3] for r in rows.values()]
             print(name, len(t["gids"]), "glyphs,", len(rows), "with a grid, mean fitted/base distance of those %.3f" % (sum(ratios) / max(1, len(ratios))), flush=True)
