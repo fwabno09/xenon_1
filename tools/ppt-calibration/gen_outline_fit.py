@@ -64,6 +64,8 @@ FACES = {
     "COURIER_NEW_BOLD": (os.path.join(WIN, "courbd.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Bold.ttf")),
     "ARIAL": (os.path.join(WIN, "arial.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Regular.ttf")),
     "ARIAL_BOLD": (os.path.join(WIN, "arialbd.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Bold.ttf")),
+    # its only weight; the glyph ids are DejaVu Sans Regular's, which the Lucida stand-in (DejaVu at Lucida's advances) shares
+    "LUCIDA_SANS_UNICODE": (os.path.join(WIN, "l_10646.ttf"), 0, os.path.join(ASSETS, "dejavu-sans", "DejaVuSans.ttf")),
 }
 # the italics: an italic run draws from the substitute's italic file, which has its own glyph ids, and the engine moves it by an `ItalicCorrection`
 # (shift and shear in thousandths of an em, `xenon_core::fonts::typeface_italic_correction`) AFTER the warp, so the real glyph is fitted with that

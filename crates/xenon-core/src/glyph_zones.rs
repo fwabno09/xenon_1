@@ -374,7 +374,7 @@ pub fn outline_fit_for_zones(
         &GlyphZones,
         &'static xenon_raster::backend::OutlineFit,
         &[u8],
-    ); 16] = [
+    ); 17] = [
         (&CALIBRI, &fit::CALIBRI, CARLITO_REGULAR),
         (&CALIBRI_BOLD, &fit::CALIBRI_BOLD, CARLITO_BOLD),
         (&TIMES_NEW_ROMAN, &fit::TIMES_NEW_ROMAN, TINOS_REGULAR),
@@ -414,6 +414,12 @@ pub fn outline_fit_for_zones(
             &ARIAL_BOLD_ITALIC,
             &fit::ARIAL_BOLD_ITALIC,
             LIBERATION_SANS_BOLD_ITALIC,
+        ),
+        // Lucida's stand-in is DejaVu Sans set at Lucida's advances: its bytes are its own, not DEJAVU_SANS_REGULAR's
+        (
+            &LUCIDA_SANS_UNICODE,
+            &fit::LUCIDA_SANS_UNICODE,
+            crate::fonts::lucida_metric_dejavu(false),
         ),
     ];
     // a run's zones name the authored face and weight; its bytes say which bundled file its glyph ids belong to (an italic run has the zones of
@@ -468,7 +474,7 @@ mod tests {
             &'static [u8],
             &'static OutlineFit,
         );
-        let fitted: [Row; 16] = [
+        let fitted: [Row; 17] = [
             ("Calibri", &CALIBRI, CARLITO_REGULAR, &fit::CALIBRI),
             (
                 "Calibri bold",
@@ -549,6 +555,12 @@ mod tests {
                 &ARIAL_BOLD_ITALIC,
                 LIBERATION_SANS_BOLD_ITALIC,
                 &fit::ARIAL_BOLD_ITALIC,
+            ),
+            (
+                "Lucida",
+                &LUCIDA_SANS_UNICODE,
+                crate::fonts::lucida_metric_dejavu(false),
+                &fit::LUCIDA_SANS_UNICODE,
             ),
         ];
         for (name, zones, file, table) in fitted {
@@ -651,6 +663,7 @@ mod tests {
             ("COURIER_NEW_BOLD_ITALIC", &fit::COURIER_NEW_BOLD_ITALIC),
             ("ARIAL_ITALIC", &fit::ARIAL_ITALIC),
             ("ARIAL_BOLD_ITALIC", &fit::ARIAL_BOLD_ITALIC),
+            ("LUCIDA_SANS_UNICODE", &fit::LUCIDA_SANS_UNICODE),
         ];
         for (name, t) in tables {
             let n = t.gids.len();

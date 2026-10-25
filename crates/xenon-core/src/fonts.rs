@@ -435,7 +435,7 @@ fn with_advances(font: &[u8], advances: &[(u16, u16)]) -> Option<Vec<u8>> {
 /// PowerPoint's does, and every path that reads the font's advances (shaping, measuring, wrapping, the painter's pen walk) agrees without being
 /// told. The outlines are still DejaVu's. Lucida has no italic: PowerPoint slants its regular and the advances stay the regular's, so the
 /// oblique takes the same numbers under its own glyph ids. If an edit cannot be made the unedited face is returned.
-fn lucida_metric_dejavu(oblique: bool) -> &'static [u8] {
+pub(crate) fn lucida_metric_dejavu(oblique: bool) -> &'static [u8] {
     static REGULAR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     static OBLIQUE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let (cell, face, table) = if oblique {
