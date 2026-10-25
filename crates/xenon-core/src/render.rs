@@ -13758,11 +13758,28 @@ fn build_glyph_runs(
         // unpainted. See that function's own doc comment for the
         // two fixtures that measured it.
         //
+        // **The one painted mark that DOES narrow the first line is a
+        // zero-`@indent` `a:buChar`**: `para_first_line_indent_emu` is
+        // then the mark's own advance (`zero_indent_bullet_advance_emu`),
+        // the text begins that far past the line start, and the line has
+        // that much less room. The test below used to skip it for every
+        // bulleted paragraph, so the narrowing was applied to the line's
+        // START and never to its WRAP: `poi_aascu...5864` slide 3 kept
+        // "-it" on the first line of its first paragraph (890.7px of
+        // Palatino) and "toward" on the fourth's (882.5px), both of which
+        // fit the 900.8px content box and neither the 878.2px the mark
+        // leaves (the slide: 8.900 -> 5.696). A painted mark with an
+        // authored hanging indent has `para_first_line_indent_emu == 0`
+        // and an unpainted auto-number keeps the continuation box, so
+        // both read `w` either way.
+        //
         // A pathological indent that would leave the first line no room
         // at all falls back to the continuation box rather than handing
         // the filler a degenerate budget (REL-REQ-5).
         let first_line_wrap_width_emu = wrap_width_emu.map(|w| {
-            if paragraph_has_a_bullet_mark(shape_id, paragraph_index, paragraph_bullets) {
+            if paragraph_has_a_bullet_mark(shape_id, paragraph_index, paragraph_bullets)
+                && !paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets)
+            {
                 return w;
             }
             let first = w - para_first_line_indent_emu;
@@ -22698,6 +22715,108 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(
             text_line.1.line_start_offset_emu, mark_advance,
             "and the first line begins exactly one mark-advance past it"
+        );
+    }
+
+    /// **The mark a zero `@indent` puts on the line start is also room the
+    /// first line no longer has to fill.** The text begins one
+    /// mark-advance past the line start (the test above), so a first line
+    /// that fits the content box on its own does not fit once the mark has
+    /// taken its width -- and PowerPoint breaks it there.
+    ///
+    /// Measured on `poi_aascu...5864` slide 3's fourth paragraph:
+    /// "NAEP trends for 9-year olds show movement" + " toward" is 882.5px
+    /// of Palatino in a 900.8px content box, the mark takes 22.62px of it,
+    /// and the export's first line ends at "movement". The wrap budget
+    /// skipped the mark for EVERY bulleted paragraph
+    /// (`paragraph_has_a_bullet_mark`, which a hanging indent's gutter and
+    /// an unpainted auto-number rightly need), so "toward" stayed on
+    /// line 1.
+    #[test]
+    fn build_glyph_runs_zero_indent_mark_narrows_the_first_lines_wrap_budget() {
+        let shape_id = ObjectId::from_key("no_indent_wrap#1");
+        let sz_centipt = 1600;
+        let text = "aa bb cc dd ee ff gg hh ii jj";
+        let mark_advance =
+            total_advance(&shape_glyphs_emu("\u{2022}", sz_centipt, CARLITO_REGULAR));
+        let five = total_advance(&shape_glyphs_emu(
+            "aa bb cc dd ee",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        // Room for five words with half a mark to spare: they fit the box on
+        // their own, and not once the mark has taken its advance.
+        let scene = scene_with_shape_width(shape_id, five + mark_advance / 2);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+            rtl: false,
+        }];
+        let first_line_glyphs = |bullets: &[ResolvedParagraphBullet]| {
+            let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+            build_glyph_runs(vec![run], &[], &aligns, &[], &[], bullets, &scene)
+                .iter()
+                .filter(|(_, g)| g.line_index == 0)
+                .map(|(_, g)| g.glyphs.len())
+                .max()
+                .expect("a first line")
+        };
+        let five_words = "aa bb cc dd ee".len();
+        let plain = first_line_glyphs(&[]);
+        assert!(
+            plain >= five_words,
+            "without a mark the five words fit the first line ({plain} glyphs)"
+        );
+        let bulleted = first_line_glyphs(&[char_bullet_for(shape_id, 0, "\u{2022}")]);
+        assert!(
+            bulleted < five_words,
+            "with the mark on the line start the fifth word no longer fits ({bulleted} glyphs)"
+        );
+        assert!(bulleted > 0, "and the line still holds the words before it");
+    }
+
+    /// The mirror image, pinned so the narrowing above cannot spread: a
+    /// bullet with an AUTHORED hanging indent keeps its mark in the gutter
+    /// (`marL + indent`) and tabs the text to `marL`, so its first line has
+    /// exactly the continuation box's room.
+    #[test]
+    fn build_glyph_runs_hanging_indent_mark_leaves_the_first_lines_wrap_budget_alone() {
+        let shape_id = ObjectId::from_key("hanging_wrap#1");
+        let sz_centipt = 1600;
+        let text = "aa bb cc dd ee ff gg hh ii jj";
+        let mark_advance =
+            total_advance(&shape_glyphs_emu("\u{2022}", sz_centipt, CARLITO_REGULAR));
+        let five = total_advance(&shape_glyphs_emu(
+            "aa bb cc dd ee",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let (mar_l, indent) = (342_900i64, -342_900i64);
+        let scene = scene_with_shape_width(shape_id, mar_l + five + mark_advance / 2);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: mar_l,
+            margin_r_emu: 0,
+            indent_emu: indent,
+            rtl: false,
+        }];
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let bullets = [char_bullet_for(shape_id, 0, "\u{2022}")];
+        let first_line = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene)
+            .iter()
+            .filter(|(_, g)| g.line_index == 0)
+            .map(|(_, g)| g.glyphs.len())
+            .max()
+            .expect("a first line");
+        assert!(
+            first_line >= "aa bb cc dd ee".len(),
+            "a hanging mark takes no room from the first line ({first_line} glyphs)"
         );
     }
 

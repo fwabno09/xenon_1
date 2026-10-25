@@ -4,6 +4,30 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A bullet with no authored indent takes the first line's room at the
+  WRAP too, not only at its start** (branch `fidelity/vertical-glyph-fit`,
+  on the entries below; not merged). Since `8874806` a paragraph with no
+  `@indent` anywhere in its chain puts its `a:buChar` mark on the line start
+  and begins the text one mark-advance further right
+  (`para_first_line_indent_emu`), but the first line's wrap budget still
+  read "any bulleted paragraph: the continuation box" (the guard of
+  `302269d`, written for an unpainted auto-number when a painted mark's
+  first-line indent was always 0), so the narrowing reached the line's
+  START and never the filler. `poi_aascu...5864` slide 3 kept "-it" (890.7
+  px of Palatino) on the first line of its first paragraph and "toward"
+  (882.5 px) on its fourth: both fit the 900.8 px content box, neither the
+  878.2 px the 22.62 px mark leaves, and PowerPoint breaks both. The guard
+  now holds only for a mark this engine does NOT paint; a painted mark with
+  an authored hanging indent has `para_first_line_indent_emu == 0` and
+  reads the same box either way. Red-then-green:
+  `build_glyph_runs_zero_indent_mark_narrows_the_first_lines_wrap_budget`
+  (and a guard that a hanging mark leaves the budget alone). **-3.203, one
+  slide** (`aascu` 5864 slide 3 8.900 -> 5.696; every line of it now breaks
+  where PowerPoint's does), 3,382 points byte-identical; corpus 605.295 ->
+  602.092; full workspace tests 3,477 passed, 0 failed. What is left on that
+  slide is glyph outlines (Tinos is narrower than Palatino's advances; an
+  outline fit for Palatino is the next lever there).
+
 - **Palatino and Cambria are set at their own advance widths, glyph by
   glyph** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). Two more typefaces whose bundled stand-in had been fitted with ONE
