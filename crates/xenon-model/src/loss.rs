@@ -800,6 +800,31 @@ pub enum EditOpKind {
     /// attribute add/change on `p:spPr/a:ln@w`; OR a fresh `a:ln` insertion
     /// (shared with [`EditOpKind::ShapeLineColorSet`], see there).
     ShapeLineWidthSet,
+    /// [`crate::edit::set_shape_line_and_reserialize`]'s own four STYLE
+    /// fields -- `cap`, `dash`, `join` and the two line ends. Contract:
+    /// an attribute add/change on `p:spPr/a:ln@cap`; the insertion of
+    /// `a:prstDash`/`a:round`/`a:bevel`/`a:miter`/`a:headEnd`/
+    /// `a:tailEnd` under `a:ln`, everything inside them, and the removal
+    /// of whatever each replaced (`a:custDash` included, since it shares
+    /// the dash CHOICE slot with `a:prstDash`); OR a fresh `a:ln`
+    /// insertion, shared with the two above.
+    ///
+    /// **Wider than the colour and width contracts next door, and for a
+    /// reason worth stating.** Those two rewrite one attribute or splice
+    /// one child at a known ordinal. These four cannot: the merge
+    /// `emit_children` performs has no way to REMOVE a bag entry, and
+    /// every one of these children lives in the bag, so
+    /// `crate::emit::rebuild_ln_content` rebuilds `a:ln`'s whole content
+    /// in ECMA's own sequence instead. A rebuild can legitimately show
+    /// up as a child moving, so the contract has to admit a removal
+    /// anywhere in that fixed, closed set -- which it can afford to,
+    /// because the set IS fixed and closed: `CT_LineProperties` has no
+    /// other children than these, the fill choice and `a:extLst`.
+    ///
+    /// A PREFIX clause for the same reason
+    /// [`EditOpKind::ShapeGradientSet`] has one: `a:headEnd`'s own
+    /// attributes sit beneath a node that is itself fresh.
+    ShapeLineStyleSet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3162,6 +3187,27 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ln_srgb && attr_touch("val"))
         }
         EditOpKind::ShapeLineWidthSet => fresh_ln || (delta.path == ln && attr_touch("w")),
+        EditOpKind::ShapeLineStyleSet => {
+            let style_tags = [
+                "a:prstDash",
+                "a:custDash",
+                "a:round",
+                "a:bevel",
+                "a:miter",
+                "a:headEnd",
+                "a:tailEnd",
+            ];
+            let under_style = style_tags
+                .iter()
+                .any(|tag| delta.path.starts_with(&format!("{ln}/{tag}#0")));
+            fresh_ln
+                || (delta.path == ln && attr_touch("cap"))
+                || (delta.path == ln
+                    && style_tags
+                        .iter()
+                        .any(|tag| inserted_tag(tag) || removed_tag(tag)))
+                || under_style
+        }
         EditOpKind::ShapeShadowSet => {
             (delta.path == sp_pr && (inserted_tag("a:effectLst") || removed_tag("a:effectLst")))
                 || (delta.path == effect_lst

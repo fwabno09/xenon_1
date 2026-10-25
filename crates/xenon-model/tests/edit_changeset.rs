@@ -917,6 +917,7 @@ fn set_shape_line_declares_one_touch_per_applied_field() {
         ShapeLineEdit {
             rgb_hex: Some("0033CC".to_string()),
             width_emu: Some(38100),
+                    ..Default::default()
         },
     )
     .expect("a two-field line edit");
@@ -935,6 +936,7 @@ fn set_shape_line_declares_one_touch_per_applied_field() {
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(12700),
+                    ..Default::default()
         },
     )
     .expect("a one-field line edit");

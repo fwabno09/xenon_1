@@ -3607,6 +3607,14 @@ impl Engine {
                 self.set_body_props(part, shape_id, *edit)?;
                 Ok(None)
             }
+            // The four `a:ln` style ops, same one-variant-many-names
+            // shape: each is one `ShapeLineEdit` field, and the method
+            // they land on is the one `set_shape_line` itself uses.
+            TxnOp::SetLineAttr { op, line, .. } => {
+                let (part, shape_id) = one(target, op.name())?;
+                self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
             TxnOp::SetParagraphAlign {
                 paragraph, align, ..
             } => {
@@ -4661,6 +4669,198 @@ mod tests {
             aft < clr && clr < sz && sz < font && font < bullet,
             "a:spcAft < a:buClr < a:buSzPct < a:buFont < a:buChar:\n{xml}"
         );
+    }
+
+    /// **Every one of the five line/language ops declares what it
+    /// dirtied.** The guard two batches running have needed.
+    #[test]
+    fn the_line_and_language_ops_declare_the_part_they_dirty() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, what) in [
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dash"}}}}]}}"#),
+                "dash",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"round"}}}}]}}"#),
+                "cap",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"bevel"}}}}]}}"#),
+                "join",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle"}}}}]}}"#),
+                "arrows",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":"de-DE"}}}}]}}"#),
+                "language",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            let result = engine.apply_transaction(&txn).expect("applies");
+            assert!(
+                result.contains("/ppt/slides/slide1.xml"),
+                "{what} rewrote the slide but declared no dirty part: {result}"
+            );
+        }
+    }
+
+    /// **`a:ln`'s children land in ECMA's own sequence.**
+    ///
+    /// `CT_LineProperties` runs: the fill choice, the dash choice, the
+    /// join choice, `a:headEnd`, `a:tailEnd`, `a:extLst`. Six ops write
+    /// into that one element in whatever order a caller sends them, and
+    /// `emit_ln` rebuilds its whole content rather than splicing -- so
+    /// the order is this engine's to get right, and a wrong one is a
+    /// file PowerPoint refuses to open.
+    #[test]
+    fn line_style_lands_in_schema_order() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        // Deliberately the reverse of schema order.
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_shape_line_arrows":{{"target":"{shape}","head":"oval","tail":"triangle","tail_size":"large"}}}},
+                {{"set_shape_line_join":{{"target":"{shape}","join":"bevel"}}}},
+                {{"set_shape_line_dash":{{"target":"{shape}","dash":"dash"}}}},
+                {{"set_shape_line":{{"target":"{shape}","color_rgb":"0033CC","width_emu":38100}}}},
+                {{"set_shape_line_cap":{{"target":"{shape}","cap":"round"}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("all five must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+
+        assert!(xml.contains(r#"<a:prstDash val="dash"/>"#), "{xml}");
+        assert!(xml.contains("<a:bevel/>"), "{xml}");
+        assert!(xml.contains(r#"<a:headEnd type="oval"/>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:tailEnd type="triangle" w="lg" len="lg"/>"#),
+            "one size sets both @w and @len:\n{xml}"
+        );
+        assert!(xml.contains(r#"cap="rnd""#), "{xml}");
+
+        let fill = xml.find("<a:solidFill><a:srgbClr val=\"0033CC\"").expect("the line fill");
+        let dash = xml.find("<a:prstDash").expect("a:prstDash");
+        let join = xml.find("<a:bevel/>").expect("a:bevel");
+        let head = xml.find("<a:headEnd").expect("a:headEnd");
+        let tail = xml.find("<a:tailEnd").expect("a:tailEnd");
+        assert!(
+            fill < dash && dash < join && join < head && head < tail,
+            "fill < prstDash < join < headEnd < tailEnd:\n{xml}"
+        );
+    }
+
+    /// **A style edit keeps the colour and width it was not asked
+    /// about**, and vice versa.
+    ///
+    /// Two separate hazards in one test, because this batch introduced
+    /// both. `a:ln`'s start tag became an edit-sourced attribute table,
+    /// which is the shape that erased untouched attributes when
+    /// `a:bodyPr` got one; and its CONTENT is now rebuilt rather than
+    /// reused, which is the shape that could drop a child nobody
+    /// mentioned. Sent one transaction at a time, so each op sees the
+    /// previous one's output.
+    #[test]
+    fn a_line_style_edit_keeps_what_it_was_not_asked_about() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        for op in [
+            format!(r#"{{"set_shape_line":{{"target":"{shape}","color_rgb":"0033CC","width_emu":38100}}}}"#),
+            format!(r#"{{"set_shape_line_dash":{{"target":"{shape}","dash":"dot"}}}}"#),
+            format!(r#"{{"set_shape_line_cap":{{"target":"{shape}","cap":"square"}}}}"#),
+            format!(r#"{{"set_shape_line_join":{{"target":"{shape}","join":"round"}}}}"#),
+            format!(r#"{{"set_shape_line_arrows":{{"target":"{shape}","tail":"arrow"}}}}"#),
+        ] {
+            engine
+                .apply_transaction(&format!(r#"{{"ops":[{op}]}}"#))
+                .unwrap_or_else(|e| panic!("{op} must apply: {e}"));
+        }
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        for fragment in [
+            r#"w="38100""#,
+            r#"cap="sq""#,
+            r#"<a:srgbClr val="0033CC"/>"#,
+            r#"<a:prstDash val="dot"/>"#,
+            "<a:round/>",
+            r#"<a:tailEnd type="arrow"/>"#,
+        ] {
+            assert!(xml.contains(fragment), "{fragment} did not survive:\n{xml}");
+        }
+    }
+
+    /// Each line op's own closed vocabulary, refused rather than
+    /// written -- plus the one shape of request that looks reasonable
+    /// and is not: a marker size with no marker to attach it to.
+    #[test]
+    fn the_line_ops_refuse_what_is_not_in_their_vocabularies() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, why) in [
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dotty"}}}}]}}"#),
+                "a dash pattern that does not exist",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"pointy"}}}}]}}"#),
+                "a cap that does not exist",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"sharp"}}}}]}}"#),
+                "a join that does not exist",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}"}}}}]}}"#),
+                "neither head nor tail",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail_size":"large"}}}}]}}"#),
+                "a size for a marker the call does not create",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle","tail_size":"huge"}}}}]}}"#),
+                "a marker size that does not exist",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":""}}}}]}}"#),
+                "a language with no tag",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            assert!(
+                engine.apply_transaction(&txn).is_err(),
+                "{why} must be refused"
+            );
+        }
+    }
+
+    /// `@lang` is written, and the run's other attributes survive it.
+    ///
+    /// The second half matters because adding `lang` to
+    /// `build_run_props_start_tag`'s table put a NINTH row in the one
+    /// place in this engine where a table row and a document attribute
+    /// have to agree about presence.
+    #[test]
+    fn language_is_written_without_disturbing_the_run() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_run_style":{{"target":"{shape}:p0:r0","bold":true,"size_centipt":4400}}}},
+                {{"set_run_language":{{"target":"{shape}:p0:r0","lang":"de-DE"}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("both must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        assert!(xml.contains(r#"lang="de-DE""#), "{xml}");
+        assert!(xml.contains(r#"b="1""#), "the bold survives:\n{xml}");
+        assert!(xml.contains(r#"sz="4400""#), "the size survives:\n{xml}");
     }
 
     /// The same six children, written one transaction at a time.

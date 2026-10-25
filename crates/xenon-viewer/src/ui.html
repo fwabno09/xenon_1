@@ -1006,6 +1006,84 @@
           blur, distance and angle, and this panel does not expose them yet.</p>
         </details>
 
+        <h2>Line style</h2>
+        <div class="fieldGrid">
+          <label for="lnDash">Dash</label>
+          <select id="lnDash">
+            <option value="solid">Solid</option>
+            <option value="dot">Dotted</option>
+            <option value="dash">Dashed</option>
+            <option value="long_dash">Long dashes</option>
+            <option value="dash_dot">Dash dot</option>
+            <option value="long_dash_dot">Long dash dot</option>
+            <option value="long_dash_dot_dot">Long dash dot dot</option>
+            <option value="sysDash">System dash</option>
+            <option value="sysDot">System dot</option>
+            <option value="sysDashDot">System dash dot</option>
+            <option value="sysDashDotDot">System dash dot dot</option>
+          </select>
+          <label for="lnJoin">Corners</label>
+          <select id="lnJoin">
+            <option value="miter">Mitred</option>
+            <option value="round">Rounded</option>
+            <option value="bevel">Bevelled</option>
+          </select>
+          <label for="lnCap">Ends</label>
+          <select id="lnCap">
+            <option value="flat">Flat</option>
+            <option value="round">Round</option>
+            <option value="square">Square</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyDash">Dash</button>
+          <button id="applyJoin">Corners</button>
+          <button id="applyCap">Ends</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="lnHead">Start arrow</label>
+          <select id="lnHead">
+            <option value="">(leave alone)</option>
+            <option value="none">None</option>
+            <option value="triangle">Triangle</option>
+            <option value="arrow">Arrow</option>
+            <option value="stealth">Stealth</option>
+            <option value="diamond">Diamond</option>
+            <option value="oval">Oval</option>
+          </select>
+          <label for="lnTail">End arrow</label>
+          <select id="lnTail">
+            <option value="">(leave alone)</option>
+            <option value="none">None</option>
+            <option value="triangle">Triangle</option>
+            <option value="arrow">Arrow</option>
+            <option value="stealth">Stealth</option>
+            <option value="diamond">Diamond</option>
+            <option value="oval">Oval</option>
+          </select>
+          <label for="lnArrowSize">Arrow size</label>
+          <select id="lnArrowSize">
+            <option value="">(default)</option>
+            <option value="small">Small</option>
+            <option value="medium">Medium</option>
+            <option value="large">Large</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyArrows">Arrows</button>
+        </div>
+        <details class="why"><summary>About line style</summary>
+          <p>These act on the shape&rsquo;s own outline, so give it one first
+          (<em>Outline &amp; shadow</em> above) if it has none &mdash; an outline op on a shape
+          with no <code>a:ln</code> creates one.</p>
+          <p>Measured against this build: <b>dashes and corners are drawn</b>, and so is a
+          <em>triangle</em> or <em>arrow</em> marker &mdash; but only on a connector, and only
+          at a single size. <em>Ends</em> reaches the rasteriser and changes nothing you can
+          see, because every shape this engine draws is a closed path and a cap only shows
+          on a free end. Stealth, diamond and oval markers, and the arrow size, are written
+          faithfully and drawn as nothing and as the default. PowerPoint honours all of it.</p>
+        </details>
+
         <h2>Arrange</h2>
         <div class="btnRow">
           <button id="zBack">Send to back</button>
@@ -1100,11 +1178,22 @@
           <button id="applyBase">Baseline</button>
           <button id="applyULine">Underline style</button>
         </div>
+        <div class="fieldGrid">
+          <label for="tLang">Language</label><input id="tLang" type="text" placeholder="e.g. en-GB">
+        </div>
+        <div class="btnRow">
+          <button id="applyLang">Language</button>
+        </div>
         <details class="why"><summary>About these values</summary>
           <p>B/I/U toggle against that run&rsquo;s current state, read from the engine.</p>
           <p>Spacing is letter spacing in centipoints (negative tightens). Baseline is a shift
           in thousandths of a percent &mdash; <code>30000</code> is superscript,
           <code>-25000</code> subscript, <code>0</code> back on the line.</p>
+          <p><em>Language</em> is the tag a spell-checker, hyphenator or screen reader
+          reads for that run &mdash; <code>en-GB</code>, <code>de-DE</code>,
+          <code>zh-Hans</code>. Nothing in this engine renders differently because of it;
+          PowerPoint writes one on every run it makes, and a deck assembled without them
+          gets spell-checked against whatever language the reader&rsquo;s copy defaults to.</p>
           <p>The <b>U</b> button is a plain on/off and writes a single underline. The
           <em>Underline style</em> list is the rest of the format&rsquo;s own eighteen
           &mdash; double, wavy, dotted and the heavy variants. Measured against this
@@ -1439,6 +1528,7 @@
       <span>Add shapes</span>
       <span>Move, resize, rotate</span>
       <span>Fill &amp; outline</span>
+      <span>Line dashes &amp; arrowheads</span>
       <span>Gradients</span>
       <span>Picture fills</span>
       <span>Drop shadow</span>
@@ -1454,7 +1544,7 @@
     </div>
 
     <div class="startFoot">
-      Fifty-one editing operations, all of them the engine&rsquo;s own, including gradient
+      Fifty-six editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1470,7 +1560,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · add slides, titles and slide backgrounds (the engine’s fifty-one ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · add slides, titles and slide backgrounds (the engine’s fifty-six ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -3422,6 +3512,29 @@ async function applyBase() {
   await runOp("set_run_baseline", { baseline_pct1000: v });
 }
 
+async function applyLang() {
+  const lang = $("tLang").value.trim();
+  if (!lang) { logEdit("name a language tag, e.g. en-GB", "bad"); return; }
+  await runOp("set_run_language", { lang });
+}
+
+/// Arrows: either end, or both. A size with no end is refused by the
+/// engine, so it is not sent at all unless an end goes with it.
+async function applyArrows() {
+  if (!selectedId) return;
+  const op = { target: selectedId };
+  const head = $("lnHead").value;
+  const tail = $("lnTail").value;
+  const size = $("lnArrowSize").value;
+  if (head) { op.head = head; if (size) op.head_size = size; }
+  if (tail) { op.tail = tail; if (size) op.tail_size = size; }
+  if (!head && !tail) {
+    logEdit("set_shape_line_arrows: choose a start arrow, an end arrow, or both", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_line_arrows: op }] }, "set_shape_line_arrows");
+}
+
 async function applyBulSz() {
   const v = intOrNull("pBulSz");
   // Checked here as well as in the engine so the message names the
@@ -3863,6 +3976,14 @@ $("applyAutofit").addEventListener("click", () =>
   shapeOp("set_shape_autofit", selectedId, { autofit: $("bAutofit").value }));
 $("applyULine").addEventListener("click", () =>
   runOp("set_run_underline", { underline: $("tULine").value }));
+$("applyLang").addEventListener("click", applyLang);
+$("applyDash").addEventListener("click", () =>
+  shapeOp("set_shape_line_dash", selectedId, { dash: $("lnDash").value }));
+$("applyJoin").addEventListener("click", () =>
+  shapeOp("set_shape_line_join", selectedId, { join: $("lnJoin").value }));
+$("applyCap").addEventListener("click", () =>
+  shapeOp("set_shape_line_cap", selectedId, { cap: $("lnCap").value }));
+$("applyArrows").addEventListener("click", applyArrows);
 $("applyBulSz").addEventListener("click", applyBulSz);
 $("applyBulClr").addEventListener("click", applyBulClr);
 $("applyBulFont").addEventListener("click", applyBulFont);

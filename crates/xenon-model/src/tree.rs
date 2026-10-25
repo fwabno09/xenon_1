@@ -1063,6 +1063,25 @@ impl RunProps {
         self.underline = Some(kind);
     }
 
+    /// Sets this run's `a:rPr@lang` -- the language its text is written
+    /// in, as an IETF tag (`"en-GB"`, `"de-DE"`, `"zh-Hans"`).
+    ///
+    /// **What this is for, since nothing in this engine renders
+    /// differently because of it.** `@lang` is what a consumer's
+    /// spell-checker, hyphenator and screen reader read; PowerPoint
+    /// writes it on every run it creates, and a deck assembled by a tool
+    /// that omits it gets spell-checked against whatever language the
+    /// reader's copy happens to default to. It is metadata, and it is
+    /// metadata every other editor lets you set.
+    ///
+    /// The value is written verbatim; this engine does not validate it
+    /// against BCP 47, because the format does not either
+    /// (`ST_Lang` is `xsd:string`) and a deck in the wild may carry a
+    /// tag no table of ours knows.
+    pub fn set_lang(&mut self, lang: String) {
+        self.lang = Some(lang);
+    }
+
     /// Sets this run's underline on/off in the same simple boolean shape
     /// [`RunProps::set_bold`]/[`RunProps::set_italic`] already take:
     /// `true` -> [`UnderlineKind::Single`] (the standard "turn underline

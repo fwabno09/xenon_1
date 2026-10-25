@@ -501,6 +501,11 @@ pub use crate::emit::{AlignEdit, BodyPropsEdit, ChildEdit, ParaPropsEdit};
 // converges onto. Re-exported because a caller composing a gradient needs
 // to name these, and `crate::emit` is not the door they come in through.
 pub use crate::emit::{GradientKindWrite, GradientStopWrite, GradientWrite};
+// `a:ln`'s own style vocabularies. Write-only -- none of them is lifted
+// (see `crate::tree::LnProps`), which is why they live in `crate::emit`
+// beside `LnWrite` and are only re-exported here, the same way the two
+// lines above re-export the gradient ones.
+pub use crate::emit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
 use crate::tree::GraphicFrame;
 // Own line, same posture as the cluster above: [`SpPr`] is
 // [`find_transform_container_mut`]'s own return type, this slice's addition
@@ -2185,6 +2190,10 @@ pub struct RunStyleEdit {
     /// Applied AFTER `underline`, so an edit that somehow set both ends
     /// on the explicit kind rather than on the coarser answer.
     pub underline_kind: Option<UnderlineKind>,
+    /// New `a:rPr@lang` -- the language the run's text is written in, as
+    /// an IETF tag; `None` leaves it untouched. See
+    /// [`crate::tree::RunProps::set_lang`] for what reads it.
+    pub lang: Option<String>,
     /// New latin typeface (`a:rPr/a:latin@typeface`); `None` leaves it
     /// untouched.
     ///
@@ -2215,6 +2224,7 @@ impl RunStyleEdit {
             && self.baseline_pct1000.is_none()
             && self.highlight_rgb.is_none()
             && self.underline_kind.is_none()
+            && self.lang.is_none()
             && self.latin_typeface.is_none()
     }
 }
@@ -2355,6 +2365,9 @@ pub fn set_run_style_and_reserialize_recording(
         if let Some(kind) = edit.underline_kind {
             run_props.set_underline_kind(kind);
         }
+        if let Some(lang) = edit.lang.clone() {
+            run_props.set_lang(lang);
+        }
         if let Some(centipt) = edit.size_centipt {
             if !run_props.set_size_centipt(centipt) {
                 return Err(EditError::InvalidFontSize {
@@ -2463,6 +2476,9 @@ pub fn set_run_style_and_reserialize_recording(
     }
     if edit.underline.is_some() || edit.underline_kind.is_some() {
         changeset.record_touch(part_name, path("@u"))?;
+    }
+    if edit.lang.is_some() {
+        changeset.record_touch(part_name, path("@lang"))?;
     }
     if edit.size_centipt.is_some() {
         changeset.record_touch(part_name, path("@sz"))?;
@@ -6532,12 +6548,28 @@ pub struct ShapeLineEdit {
     /// [`EditError::InvalidLineWidth`] -- see that variant's own doc
     /// comment for why no narrower upper bound is enforced.
     pub width_emu: Option<i64>,
+    /// New `a:ln@cap` -- how the stroke's two ends are drawn.
+    pub cap: Option<LineCapKind>,
+    /// New `a:prstDash@val` -- the dash pattern.
+    pub dash: Option<DashKind>,
+    /// New join choice child -- how two segments meet at a corner.
+    pub join: Option<LineJoinKind>,
+    /// New `a:headEnd` -- the marker at the line's start.
+    pub head_end: Option<LineEndWrite>,
+    /// New `a:tailEnd` -- the marker at the line's end.
+    pub tail_end: Option<LineEndWrite>,
 }
 
 impl ShapeLineEdit {
-    /// True when both fields are `None` -- no actual change requested.
+    /// True when every field is `None` -- no actual change requested.
     fn is_empty(&self) -> bool {
-        self.rgb_hex.is_none() && self.width_emu.is_none()
+        self.rgb_hex.is_none()
+            && self.width_emu.is_none()
+            && self.cap.is_none()
+            && self.dash.is_none()
+            && self.join.is_none()
+            && self.head_end.is_none()
+            && self.tail_end.is_none()
     }
 }
 
@@ -6711,6 +6743,11 @@ pub fn set_shape_line_and_reserialize_recording(
     let write = LnWrite {
         w_emu: line.width_emu,
         rgb_hex: rgb_hex_bytes_opt,
+        cap: line.cap,
+        dash: line.dash,
+        join: line.join,
+        head_end: line.head_end,
+        tail_end: line.tail_end,
     };
     let w_touched = line.width_emu.is_some();
 
@@ -6740,6 +6777,26 @@ pub fn set_shape_line_and_reserialize_recording(
     }
     if line.width_emu.is_some() {
         changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln@w")))?;
+    }
+    if line.cap.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln@cap")))?;
+    }
+    // The dash and join CHOICES are logged under the name of the SLOT,
+    // not of the tag written into it -- a caller reading the log wants
+    // "this edit set the join", not to have to know that a round join is
+    // spelled `a:round`. The same reason the autofit choice one element
+    // over is logged `/autofit`.
+    if line.dash.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/dash")))?;
+    }
+    if line.join.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/join")))?;
+    }
+    if line.head_end.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/headEnd")))?;
+    }
+    if line.tail_end.is_some() {
+        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/tailEnd")))?;
     }
     Ok((final_bytes, changeset))
 }

@@ -1363,6 +1363,7 @@ fn shape_line_color_set_fresh_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: Some("123456".to_string()),
             width_emu: None,
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1398,6 +1399,7 @@ fn shape_line_width_set_fresh_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(19_050),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1433,6 +1435,7 @@ fn shape_line_color_and_width_replacing_an_existing_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: Some("AABBCC".to_string()),
             width_emu: Some(25_400),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1717,6 +1720,7 @@ fn detects_an_unclaimed_line_color_bundled_into_the_same_fresh_ln_as_a_claimed_w
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1763,6 +1767,7 @@ fn detects_an_unclaimed_line_width_bundled_into_the_same_fresh_ln_as_a_claimed_c
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");

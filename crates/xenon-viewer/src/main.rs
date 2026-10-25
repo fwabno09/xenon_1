@@ -2923,7 +2923,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 51,
+            ops.len() >= 56,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -2972,6 +2972,7 @@ mod tests {
             40 => "forty",
             45 => "forty-five",
             51 => "fifty-one",
+            56 => "fifty-six",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         assert!(

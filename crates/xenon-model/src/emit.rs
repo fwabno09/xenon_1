@@ -807,6 +807,145 @@ pub struct LnWrite {
     pub w_emu: Option<i64>,
     /// New solid RGB color, when this edit touches it.
     pub rgb_hex: Option<[u8; 6]>,
+    /// New `@cap`, when this edit touches it.
+    pub cap: Option<LineCapKind>,
+    /// New `a:prstDash@val`, when this edit touches it.
+    pub dash: Option<DashKind>,
+    /// New join CHOICE child, when this edit touches it.
+    pub join: Option<LineJoinKind>,
+    /// New `a:headEnd`, when this edit touches it.
+    pub head_end: Option<LineEndWrite>,
+    /// New `a:tailEnd`, when this edit touches it.
+    pub tail_end: Option<LineEndWrite>,
+}
+
+impl LnWrite {
+    /// True when this edit writes one of `a:ln`'s own CHILD elements
+    /// past the fill choice, which is what sends [`emit_ln`] down the
+    /// rebuild path rather than the ordinal-anchored merge.
+    pub(crate) fn touches_children(&self) -> bool {
+        self.dash.is_some()
+            || self.join.is_some()
+            || self.head_end.is_some()
+            || self.tail_end.is_some()
+    }
+}
+
+/// `a:prstDash@val` (ECMA `ST_PresetLineDashVal`), all eleven presets.
+///
+/// **Here rather than in [`crate::tree`], deliberately.** That module is
+/// the LIFT model: a type there is a claim that this engine reads the
+/// thing out of a document and round-trips it. `a:prstDash` is not
+/// lifted -- it stays in [`LnProps::unknown`], byte-verbatim, exactly as
+/// that struct's own doc comment says. These four enums are write-only
+/// vocabularies, so they live beside [`LnWrite`], which is the only
+/// thing that uses them. The same reasoning keeps [`FillWrite`] and
+/// [`GradientWrite`] in this file.
+///
+/// `xenon_raster::backend::DashPattern` is the same vocabulary one
+/// direction over, and is NOT reused here: this crate sits below the
+/// raster crate, and the two are read/write counterparts over disjoint
+/// concerns -- the same read/write split `underline_kind_str`'s own doc
+/// comment already describes for `a:rPr@u`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashKind {
+    /// `solid`.
+    Solid,
+    /// `dot`.
+    Dot,
+    /// `dash`.
+    Dash,
+    /// `lgDash`.
+    LgDash,
+    /// `dashDot`.
+    DashDot,
+    /// `lgDashDot`.
+    LgDashDot,
+    /// `lgDashDotDot`.
+    LgDashDotDot,
+    /// `sysDash`.
+    SysDash,
+    /// `sysDot`.
+    SysDot,
+    /// `sysDashDot`.
+    SysDashDot,
+    /// `sysDashDotDot`.
+    SysDashDotDot,
+}
+
+/// `a:ln@cap` (ECMA `ST_LineCap`) — how a stroke's two ends are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCapKind {
+    /// `flat`.
+    Flat,
+    /// `rnd`.
+    Round,
+    /// `sq`.
+    Square,
+}
+
+/// `a:ln`'s own join CHOICE child (`EG_LineJoinProperties`) — how two
+/// segments meet at a corner. A choice of three empty elements, not an
+/// attribute, which is why it goes through the content rebuild rather
+/// than the start tag.
+///
+/// `a:miter` also carries an optional `@lim`; this engine's renderer
+/// fixes the miter limit at 8.0 (see `xenon_raster::backend::LineJoin`),
+/// so writing a limit here would author a number nothing in this
+/// pipeline reads. `<a:miter/>` bare is what gets written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineJoinKind {
+    /// `a:round`.
+    Round,
+    /// `a:bevel`.
+    Bevel,
+    /// `a:miter`.
+    Miter,
+}
+
+/// `a:headEnd@type`/`a:tailEnd@type` (ECMA `ST_LineEndType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEndKind {
+    /// `none`.
+    None,
+    /// `triangle`.
+    Triangle,
+    /// `stealth`.
+    Stealth,
+    /// `diamond`.
+    Diamond,
+    /// `oval`.
+    Oval,
+    /// `arrow`.
+    Arrow,
+}
+
+/// `a:headEnd@w`/`@len` (ECMA `ST_LineEndWidth`/`ST_LineEndLength`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEndSize {
+    /// `sm`.
+    Small,
+    /// `med`.
+    Medium,
+    /// `lg`.
+    Large,
+}
+
+/// One of `a:ln`'s two line-end children, whole.
+///
+/// `kind` is required and the two sizes are not: ECMA defaults both when
+/// absent, and a caller who only wants an arrowhead should not have to
+/// name its proportions. Written as one element, so the pair travels
+/// together rather than as two independent attribute writes that could
+/// land on different elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineEndWrite {
+    /// `@type`.
+    pub kind: LineEndKind,
+    /// `@w`, when named.
+    pub width: Option<LineEndSize>,
+    /// `@len`, when named.
+    pub length: Option<LineEndSize>,
 }
 
 /// What [`crate::edit::set_shape_line_and_reserialize`] did to `a:ln`'s
@@ -1433,7 +1572,7 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
     // That is exactly the old behaviour, which is why this refactor is
     // pinned by the existing b/i/u/sz tests rather than new ones.
     let bool_bytes = |v: bool| -> Vec<u8> { if v { b"1".to_vec() } else { b"0".to_vec() } };
-    let table: [(&[u8], Option<Vec<u8>>); 8] = [
+    let table: [(&[u8], Option<Vec<u8>>); 9] = [
         (b"sz", props.sz_centipt.map(|v| v.to_string().into_bytes())),
         (b"b", props.bold.map(bool_bytes)),
         (b"i", props.italic.map(bool_bytes)),
@@ -1456,9 +1595,20 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
             b"baseline",
             props.baseline_pct1000.map(|v| v.to_string().into_bytes()),
         ),
+        // `@lang` is a free string, so unlike every row above it has to
+        // be escaped on the way out. `@altLang` is deliberately NOT here:
+        // it is lifted but no op writes it, so it stays in the
+        // passthrough where an edit cannot disturb it.
+        (
+            b"lang",
+            props
+                .lang
+                .as_deref()
+                .map(|v| escape_attr_value(v).into_bytes()),
+        ),
     ];
 
-    let mut seen = [false; 8];
+    let mut seen = [false; 9];
     let mut out = Vec::with_capacity(64);
     out.push(b'<');
     out.extend_from_slice(name);
@@ -2422,6 +2572,106 @@ fn render_gradient_fill_bytes(spec: &GradientWrite) -> Vec<u8> {
 /// byte-for-byte, never through a `str` conversion — see
 /// [`crate::edit::rgb_hex_bytes`]'s own doc comment for why it is always
 /// exactly six uppercase ASCII hex digits by the time it reaches here.
+/// `a:prstDash@val`'s own ECMA spellings, the [`DashKind`] counterpart of
+/// [`underline_kind_str`] one element over.
+fn dash_kind_str(kind: DashKind) -> &'static str {
+    match kind {
+        DashKind::Solid => "solid",
+        DashKind::Dot => "dot",
+        DashKind::Dash => "dash",
+        DashKind::LgDash => "lgDash",
+        DashKind::DashDot => "dashDot",
+        DashKind::LgDashDot => "lgDashDot",
+        DashKind::LgDashDotDot => "lgDashDotDot",
+        DashKind::SysDash => "sysDash",
+        DashKind::SysDot => "sysDot",
+        DashKind::SysDashDot => "sysDashDot",
+        DashKind::SysDashDotDot => "sysDashDotDot",
+    }
+}
+
+/// `a:ln@cap`'s own ECMA spellings.
+fn line_cap_str(kind: LineCapKind) -> &'static str {
+    match kind {
+        LineCapKind::Flat => "flat",
+        LineCapKind::Round => "rnd",
+        LineCapKind::Square => "sq",
+    }
+}
+
+/// `a:headEnd@type`/`a:tailEnd@type`'s own ECMA spellings.
+fn line_end_kind_str(kind: LineEndKind) -> &'static str {
+    match kind {
+        LineEndKind::None => "none",
+        LineEndKind::Triangle => "triangle",
+        LineEndKind::Stealth => "stealth",
+        LineEndKind::Diamond => "diamond",
+        LineEndKind::Oval => "oval",
+        LineEndKind::Arrow => "arrow",
+    }
+}
+
+/// `@w`/`@len`'s own ECMA spellings.
+fn line_end_size_str(size: LineEndSize) -> &'static str {
+    match size {
+        LineEndSize::Small => "sm",
+        LineEndSize::Medium => "med",
+        LineEndSize::Large => "lg",
+    }
+}
+
+/// `<a:prstDash val="..."/>`.
+fn render_prst_dash_xml(kind: DashKind) -> Vec<u8> {
+    format!(r#"<a:prstDash val="{}"/>"#, dash_kind_str(kind)).into_bytes()
+}
+
+/// The join choice: one empty element, named by the choice itself.
+fn render_line_join_xml(kind: LineJoinKind) -> Vec<u8> {
+    match kind {
+        LineJoinKind::Round => b"<a:round/>".to_vec(),
+        LineJoinKind::Bevel => b"<a:bevel/>".to_vec(),
+        LineJoinKind::Miter => b"<a:miter/>".to_vec(),
+    }
+}
+
+/// `<a:headEnd type="..." w="..." len="..."/>`, with the two sizes
+/// omitted unless named -- ECMA defaults them, and writing a default
+/// back would author a value the caller never asked for (the same
+/// posture `emit_xfrm`'s own fresh-insert branch takes for an untouched
+/// `rot`).
+fn render_line_end_xml(tag: &str, end: LineEndWrite) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.push(b'<');
+    out.extend_from_slice(tag.as_bytes());
+    push_attr(&mut out, b"type", line_end_kind_str(end.kind).as_bytes());
+    if let Some(w) = end.width {
+        push_attr(&mut out, b"w", line_end_size_str(w).as_bytes());
+    }
+    if let Some(len) = end.length {
+        push_attr(&mut out, b"len", line_end_size_str(len).as_bytes());
+    }
+    out.extend_from_slice(b"/>");
+    out
+}
+
+/// One element's local name, read from its own serialized bytes -- the
+/// bag holds bytes, not nodes, so a slot has to be recognized from the
+/// start tag. A fourth private copy of a helper several modules keep
+/// their own of, following this workspace's stated convention (see
+/// `crate::lift`'s own `attr_local_name`).
+fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"<")?;
+    let end = rest
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    Some(match name.iter().position(|b| *b == b':') {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    })
+}
+
 fn render_solid_fill_bytes(hex: [u8; 6]) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
     out.extend_from_slice(br#"<a:solidFill><a:srgbClr val=""#);
@@ -2550,29 +2800,136 @@ fn emit_sp_pr_fill(tree: &RawTree, sp_pr_node: usize, write: FillWrite) -> Optio
 /// for the same reason (this function is only ever reached by [`emit_ln`]
 /// when `content` is not provably empty — see that function's own call
 /// site).
-fn build_ln_start_tag(tree: &RawTree, elem_node: usize, w_emu: i64) -> Vec<u8> {
+fn build_ln_start_tag(tree: &RawTree, elem_node: usize, write: &LnWrite) -> Vec<u8> {
     let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
         // Not an element -- unreachable on any node index this module is
         // ever handed (same defensive posture as `wrap_element`'s own
         // branch), but total rather than panicking (REL-REQ-5).
         return Vec::new();
     };
-    let mut seen_w = false;
+
+    // The same table shape [`build_body_pr_start_tag`] uses, and with the
+    // same guard, for the same reason: this table is built from the EDIT,
+    // not from a fully-lifted struct, so a `None` entry means "not this
+    // edit's business" rather than "absent from the document". Matching
+    // on position alone would mark such an attribute seen and write
+    // nothing -- a cap edit would silently delete the width it was not
+    // asked about.
+    let table: [(&[u8], Option<Vec<u8>>); 2] = [
+        (b"w", write.w_emu.map(|v| v.to_string().into_bytes())),
+        (
+            b"cap",
+            write.cap.map(|v| line_cap_str(v).as_bytes().to_vec()),
+        ),
+    ];
+
+    let mut seen = [false; 2];
     let mut out = Vec::with_capacity(48);
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
-        if attr.name.as_slice() == b"w" {
-            seen_w = true;
-            push_attr(&mut out, b"w", w_emu.to_string().as_bytes());
-        } else {
-            push_attr(&mut out, &attr.name, &attr.value_raw);
+        match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
+            Some(idx) if table[idx].1.is_some() => {
+                seen[idx] = true;
+                if let Some(value) = &table[idx].1 {
+                    push_attr(&mut out, table[idx].0, value);
+                }
+            }
+            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
         }
     }
-    if !seen_w {
-        push_attr(&mut out, b"w", w_emu.to_string().as_bytes());
+    for (idx, (attr_name, value)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let Some(value) = value {
+                push_attr(&mut out, attr_name, value);
+            }
+        }
     }
     out.push(b'>');
+    out
+}
+
+/// `a:ln`'s content, rebuilt in ECMA's own sequence.
+///
+/// **Why this slot rebuilds where every other one merges.** The
+/// ordinal-anchored merge [`emit_children`] performs cannot REPLACE a
+/// bag entry -- every entry it is handed is emitted -- and `a:prstDash`,
+/// the join choice and the two line ends all live in
+/// [`LnProps::unknown`] (they are not lifted; see that struct's own doc
+/// comment). Writing one therefore means removing what was there, which
+/// the merge has no vocabulary for.
+///
+/// Rebuilding is safe HERE and would not be elsewhere, which is the
+/// point worth stating rather than assuming: `CT_LineProperties`' content
+/// model is short, closed and a fixed `xsd:sequence` -- the fill choice,
+/// the dash choice, the join choice, `a:headEnd`, `a:tailEnd`,
+/// `a:extLst`, in that order and no other. So "recognize each child by
+/// its own name, substitute the ones this edit writes, re-emit in schema
+/// order" cannot lose a child and cannot invent an order the schema
+/// forbids. Against an open-ended content model it could do both, which
+/// is why `p:spPr` one level up still goes the long way round.
+///
+/// Anything unrecognized (an `a:extLst`, or a child a future ECMA
+/// revision adds) is replayed verbatim after the five known slots, in
+/// its own recorded order.
+fn rebuild_ln_content(
+    tree: &RawTree,
+    ln: &LnProps,
+    write: &LnWrite,
+    fill_edit: LnFillEdit,
+) -> Vec<u8> {
+    let mut dash: Option<Vec<u8>> = None;
+    let mut join: Option<Vec<u8>> = None;
+    let mut head: Option<Vec<u8>> = None;
+    let mut tail: Option<Vec<u8>> = None;
+    let mut rest: Vec<&[u8]> = Vec::new();
+    for entry in ln.unknown.entries() {
+        match element_local_name(&entry.bytes) {
+            // `a:custDash` shares the dash CHOICE slot with
+            // `a:prstDash`, so writing a preset replaces a custom one
+            // -- which is what a caller asking for a named dash means,
+            // and what leaving both in place would make schema-invalid.
+            Some(b"prstDash" | b"custDash") => dash = Some(entry.bytes.clone()),
+            Some(b"round" | b"bevel" | b"miter") => join = Some(entry.bytes.clone()),
+            Some(b"headEnd") => head = Some(entry.bytes.clone()),
+            Some(b"tailEnd") => tail = Some(entry.bytes.clone()),
+            _ => rest.push(&entry.bytes),
+        }
+    }
+
+    if let Some(kind) = write.dash {
+        dash = Some(render_prst_dash_xml(kind));
+    }
+    if let Some(kind) = write.join {
+        join = Some(render_line_join_xml(kind));
+    }
+    if let Some(end) = write.head_end {
+        head = Some(render_line_end_xml("a:headEnd", end));
+    }
+    if let Some(end) = write.tail_end {
+        tail = Some(render_line_end_xml("a:tailEnd", end));
+    }
+
+    let original_fill = || ln.fill.as_ref().map(|f| raw_bytes(tree, f.at.node));
+    let fill = match fill_edit {
+        LnFillEdit::Inserted | LnFillEdit::Replaced { .. } => match write.rgb_hex {
+            Some(hex) => Some(render_solid_fill_bytes(hex)),
+            // A mismatched `(fill_edit, write)` pair -- a caller-invariant
+            // violation. Keeping whatever was there degrades (REL-REQ-5)
+            // rather than silently dropping the line's colour, which is
+            // the worse of the two failures.
+            None => original_fill(),
+        },
+        LnFillEdit::Untouched => original_fill(),
+    };
+
+    let mut out = Vec::with_capacity(96);
+    for part in [fill, dash, join, head, tail].into_iter().flatten() {
+        out.extend_from_slice(&part);
+    }
+    for bytes in rest {
+        out.extend_from_slice(bytes);
+    }
     out
 }
 
@@ -2613,23 +2970,31 @@ fn emit_ln(
     w_touched: bool,
     fill_edit: LnFillEdit,
 ) -> Option<Vec<u8>> {
-    let content = match fill_edit {
-        LnFillEdit::Untouched => original_run_props_content(tree, ln.at.node),
-        LnFillEdit::Inserted | LnFillEdit::Replaced { .. } => {
-            let new_fill_bytes = render_solid_fill_bytes(write.rgb_hex?);
-            let ordinal = match fill_edit {
-                LnFillEdit::Replaced { ordinal } => Some(ordinal),
-                _ => None,
-            };
-            let items = [RawTypedChild {
-                ordinal,
-                bytes: new_fill_bytes,
-            }];
-            merged_content(&items, &ln.unknown)
-        }
+    // Any edit that writes a CHILD rebuilds; an attribute-only one
+    // (`@w`, `@cap`) still reuses `a:ln`'s content byte for byte.
+    //
+    // **The fill edit goes through the rebuild too, and that is a FIX,
+    // not symmetry for its own sake.** This function used to splice a
+    // fresh `a:solidFill` in through `merged_content` with no ordinal,
+    // on the stated reasoning that `EG_LineFillProperties` is always
+    // `a:ln`'s first content so an un-ordinalled typed child would
+    // naturally lead. That is not what the merge does. With no typed
+    // child to anchor against, every bag entry projects to `AtStart` or
+    // past the end, and `emit_children` flushes the start group BEFORE
+    // the typed items -- so setting a colour on an `a:ln` that already
+    // had, say, an `a:prstDash` produced
+    // `<a:ln><a:prstDash/><a:solidFill/></a:ln>`: the fill after the
+    // dash, which `CT_LineProperties`' sequence forbids and PowerPoint
+    // refuses to open. Nothing had ever written a dash before this
+    // batch, so no existing deck could reach it; the moment one op
+    // could, `line_style_lands_in_schema_order` caught it.
+    let content = if write.touches_children() || !matches!(fill_edit, LnFillEdit::Untouched) {
+        rebuild_ln_content(tree, ln, &write, fill_edit)
+    } else {
+        original_run_props_content(tree, ln.at.node)
     };
-    if w_touched {
-        let start_tag = build_ln_start_tag(tree, ln.at.node, write.w_emu?);
+    if w_touched || write.cap.is_some() {
+        let start_tag = build_ln_start_tag(tree, ln.at.node, &write);
         Some(wrap_run_props(tree, ln.at.node, &start_tag, &content))
     } else {
         Some(wrap_element(tree, ln.at.node, &content))
@@ -2660,7 +3025,7 @@ fn emit_ln(
 /// child at all — not an error, and not a fabricated color the caller
 /// never asked for.
 fn emit_fresh_ln(write: LnWrite, w_touched: bool, fill_edit: LnFillEdit) -> Option<Vec<u8>> {
-    let content: Vec<u8> = match fill_edit {
+    let mut content: Vec<u8> = match fill_edit {
         LnFillEdit::Untouched => Vec::new(),
         LnFillEdit::Inserted => render_solid_fill_bytes(write.rgb_hex?),
         // Replaced only makes sense against an EXISTING a:ln's own fill
@@ -2669,10 +3034,28 @@ fn emit_fresh_ln(write: LnWrite, w_touched: bool, fill_edit: LnFillEdit) -> Opti
         // violation, degraded rather than panicked (REL-REQ-5).
         LnFillEdit::Replaced { .. } => return None,
     };
+    // ECMA's own sequence, same order `rebuild_ln_content` imposes on an
+    // existing `a:ln` -- here there is nothing to classify, so the four
+    // slots simply append after the fill.
+    if let Some(kind) = write.dash {
+        content.extend_from_slice(&render_prst_dash_xml(kind));
+    }
+    if let Some(kind) = write.join {
+        content.extend_from_slice(&render_line_join_xml(kind));
+    }
+    if let Some(end) = write.head_end {
+        content.extend_from_slice(&render_line_end_xml("a:headEnd", end));
+    }
+    if let Some(end) = write.tail_end {
+        content.extend_from_slice(&render_line_end_xml("a:tailEnd", end));
+    }
     let mut out = Vec::with_capacity(content.len() + 32);
     out.extend_from_slice(b"<a:ln");
     if w_touched {
         push_attr(&mut out, b"w", write.w_emu?.to_string().as_bytes());
+    }
+    if let Some(cap) = write.cap {
+        push_attr(&mut out, b"cap", line_cap_str(cap).as_bytes());
     }
     if content.is_empty() {
         out.extend_from_slice(b"/>");

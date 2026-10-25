@@ -6567,6 +6567,7 @@ fn round_trip_shape_line_inserts_a_fresh_a_ln_with_width_and_color() {
         ShapeLineEdit {
             rgb_hex: Some("FF8800".to_string()),
             width_emu: Some(38100),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6594,6 +6595,7 @@ fn round_trip_shape_line_fresh_insert_width_only_omits_at_w_default_no_color_chi
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(50800),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6621,6 +6623,7 @@ fn round_trip_shape_line_fresh_insert_lands_after_an_already_existing_fill() {
         ShapeLineEdit {
             rgb_hex: Some("445566".to_string()),
             width_emu: Some(19050),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6661,6 +6664,7 @@ fn round_trip_shape_line_width_only_edit_leaves_existing_color_byte_identical() 
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(25400),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6689,6 +6693,7 @@ fn round_trip_shape_line_color_only_edit_leaves_existing_width_byte_identical() 
         ShapeLineEdit {
             rgb_hex: Some("00AAFF".to_string()),
             width_emu: None,
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6721,6 +6726,7 @@ fn round_trip_shape_line_replaces_no_fill_with_solid_and_adds_width_on_an_a_ln_w
         ShapeLineEdit {
             rgb_hex: Some("112233".to_string()),
             width_emu: Some(6350),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6748,6 +6754,7 @@ fn set_shape_line_and_reserialize_rejects_an_unrecognized_existing_line_fill_whe
         ShapeLineEdit {
             rgb_hex: Some("000000".to_string()),
             width_emu: None,
+                    ..Default::default()
         },
     );
     assert_eq!(
@@ -6776,6 +6783,7 @@ fn round_trip_shape_line_width_only_edit_succeeds_even_when_the_existing_line_fi
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(2000),
+                    ..Default::default()
         },
     )
     .expect("a width-only edit must succeed even with an unrecognized existing line fill");
@@ -6804,6 +6812,7 @@ fn set_shape_line_and_reserialize_rejects_a_negative_width_after_finding_the_sha
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(-1),
+                    ..Default::default()
         },
     );
     assert_eq!(
@@ -6827,6 +6836,7 @@ fn set_shape_line_and_reserialize_rejects_an_invalid_hex_before_writing_anything
         ShapeLineEdit {
             rgb_hex: Some("zzzzzz".to_string()),
             width_emu: None,
+                    ..Default::default()
         },
     );
     assert_eq!(
@@ -6860,6 +6870,7 @@ fn set_shape_line_and_reserialize_rejects_a_shape_with_no_sppr_at_all() {
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(1000),
+                    ..Default::default()
         },
     );
     assert_eq!(result, Err(EditError::ShapeHasNoSpPr { shape_id }));
@@ -6877,6 +6888,7 @@ fn set_shape_line_and_reserialize_unknown_shape_id_is_a_clean_error_not_a_panic(
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(1000),
+                    ..Default::default()
         },
     );
     assert_eq!(result, Err(EditError::ShapeNotFound { shape_id: bogus }));
@@ -6897,6 +6909,7 @@ fn round_trip_shape_line_on_a_totally_bare_sppr_inserts_xfrm_less_fresh_a_ln() {
         ShapeLineEdit {
             rgb_hex: Some("777777".to_string()),
             width_emu: Some(1234),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed even with a bare p:spPr");
@@ -6945,6 +6958,7 @@ fn round_trip_shape_line_leaves_sibling_shape_on_the_same_part_untouched() {
         ShapeLineEdit {
             rgb_hex: Some("010203".to_string()),
             width_emu: Some(4321),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -6974,6 +6988,7 @@ fn round_trip_shape_line_preserves_the_parts_own_xml_declaration_byte_for_byte()
         ShapeLineEdit {
             rgb_hex: Some("102030".to_string()),
             width_emu: Some(500),
+                    ..Default::default()
         },
     )
     .expect("edit must succeed");

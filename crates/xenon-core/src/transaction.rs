@@ -97,6 +97,9 @@ use xenon_model::tree::AlignKind;
 use xenon_model::tree::{CapsKind, StrikeKind};
 // The `a:pPr` attribute edit `ParaAttrOp`'s own parse step fills in.
 use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradientEdit};
+// `a:ln`'s own style vocabularies -- write-only, so they come from the
+// edit surface rather than from `tree` (see `crate::tree::LnProps`).
+use xenon_model::edit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{
     AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind,
@@ -147,6 +150,16 @@ pub(crate) enum RunAttrOp {
     /// `a:rPr` lift and the renderer draws them. This op is the rest of
     /// that vocabulary, not a replacement for the boolean.
     Underline,
+    /// `set_run_language{target, lang}` — the language the run's text is
+    /// written in, as an IETF tag.
+    ///
+    /// **Nothing in this engine renders differently because of it**, and
+    /// it is still worth having: `@lang` is what a consumer's
+    /// spell-checker, hyphenator and screen reader read. PowerPoint
+    /// writes it on every run it makes; a deck assembled by a tool that
+    /// omits it gets spell-checked against whatever language the
+    /// reader's copy happens to default to.
+    Language,
 }
 
 impl RunAttrOp {
@@ -160,6 +173,50 @@ impl RunAttrOp {
             RunAttrOp::Font => "set_run_font",
             RunAttrOp::Highlight => "set_run_highlight",
             RunAttrOp::Underline => "set_run_underline",
+            RunAttrOp::Language => "set_run_language",
+        }
+    }
+}
+
+/// Which of `a:ln`'s own style properties a [`TxnOp::SetLineAttr`]
+/// writes.
+///
+/// **One family, four ops, one engine method** — the same shape
+/// [`RunAttrOp`]/[`ParaAttrOp`]/[`BodyAttrOp`] already take. All four
+/// fill in one field of a `ShapeLineEdit` and go through
+/// `set_shape_line`, which is also what `set_shape_line` itself (colour
+/// and width) uses; the op name travels along so a refusal names the op
+/// the caller actually wrote.
+///
+/// **All four are drawn.** `xenon-raster` has carried `DashPattern`,
+/// `LineCap`, `LineJoin` and `LineEndArrows` since before any of these
+/// ops existed, and `xenon_core::theme` resolves each off `a:ln` — so
+/// unlike several recent additions, these are not written-but-invisible.
+/// The one caveat is arrowheads: this engine paints them on CONNECTORS
+/// (`p:cxnSp`) only, and only for `triangle`/`arrow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineAttrOp {
+    /// `set_shape_line_dash{target, dash}` — `a:prstDash@val`.
+    Dash,
+    /// `set_shape_line_cap{target, cap}` — `a:ln@cap`.
+    Cap,
+    /// `set_shape_line_join{target, join}` — the join choice child.
+    Join,
+    /// `set_shape_line_arrows{target, head?, tail?, …}` — `a:headEnd`
+    /// and `a:tailEnd`. Both optional individually, at least one
+    /// required: a line's two ends are one concept, and a caller adding
+    /// an arrow to one end should not have to restate the other.
+    Arrows,
+}
+
+impl LineAttrOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            LineAttrOp::Dash => "set_shape_line_dash",
+            LineAttrOp::Cap => "set_shape_line_cap",
+            LineAttrOp::Join => "set_shape_line_join",
+            LineAttrOp::Arrows => "set_shape_line_arrows",
         }
     }
 }
@@ -332,6 +389,47 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_paragraph_bullet_font",
     "set_shape_text_columns",
     "set_shape_text_anchor_center",
+    // `a:ln`'s own style properties -- all four already drawn by this
+    // engine's renderer, none of them reachable until now.
+    "set_shape_line_dash",
+    "set_shape_line_cap",
+    "set_shape_line_join",
+    "set_shape_line_arrows",
+    "set_run_language",
+];
+
+/// `set_shape_line_dash`'s accepted values, paired with the [`DashKind`]
+/// each names -- ECMA's own eleven `ST_PresetLineDashVal` presets under
+/// their own spellings, plus a friendlier alias for the two whose ECMA
+/// name reads as an abbreviation. Paired, rather than two lists, so what
+/// a refusal prints and what the parser accepts cannot drift apart.
+pub(crate) const SUPPORTED_DASHES: &[(&str, DashKind)] = &[
+    ("solid", DashKind::Solid),
+    ("dot", DashKind::Dot),
+    ("dash", DashKind::Dash),
+    ("long_dash", DashKind::LgDash),
+    ("lgDash", DashKind::LgDash),
+    ("dash_dot", DashKind::DashDot),
+    ("dashDot", DashKind::DashDot),
+    ("long_dash_dot", DashKind::LgDashDot),
+    ("lgDashDot", DashKind::LgDashDot),
+    ("long_dash_dot_dot", DashKind::LgDashDotDot),
+    ("lgDashDotDot", DashKind::LgDashDotDot),
+    ("sysDash", DashKind::SysDash),
+    ("sysDot", DashKind::SysDot),
+    ("sysDashDot", DashKind::SysDashDot),
+    ("sysDashDotDot", DashKind::SysDashDotDot),
+];
+
+/// `set_shape_line_arrows`' accepted marker types
+/// (ECMA `ST_LineEndType`).
+pub(crate) const SUPPORTED_ARROWS: &[(&str, LineEndKind)] = &[
+    ("none", LineEndKind::None),
+    ("triangle", LineEndKind::Triangle),
+    ("arrow", LineEndKind::Arrow),
+    ("stealth", LineEndKind::Stealth),
+    ("diamond", LineEndKind::Diamond),
+    ("oval", LineEndKind::Oval),
 ];
 
 /// `set_run_underline`'s accepted values, paired with the
@@ -418,7 +516,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.12";
+pub(crate) const OP_SET_VERSION: &str = "0.13";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -596,6 +694,17 @@ pub(crate) enum TxnOp {
         target: String,
         shape_hex: String,
         edit: BodyPropsEdit,
+    },
+    /// One of the four `a:ln` style ops. Carries a whole
+    /// [`ShapeLineEdit`] with exactly one field set, because that is the
+    /// struct `set_shape_line` already takes -- the same
+    /// one-variant-many-names shape the three attribute families above
+    /// use.
+    SetLineAttr {
+        op: LineAttrOp,
+        target: String,
+        shape_hex: String,
+        line: ShapeLineEdit,
     },
     /// `set_paragraph_align{target:"<hex>:p<N>", align}` — a **paragraph**
     /// target, this grammar's third target form after the bare shape id and
@@ -1030,6 +1139,7 @@ impl TxnOp {
             TxnOp::SetRunAttr { op, .. } => op.name(),
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
+            TxnOp::SetLineAttr { op, .. } => op.name(),
             TxnOp::SetShapeGradient { .. } => "set_shape_gradient",
             TxnOp::SetShapePictureFill { .. } => "set_shape_picture_fill",
             TxnOp::DeleteSlide { .. } => "delete_slide",
@@ -1066,6 +1176,7 @@ impl TxnOp {
             | TxnOp::SetRunAttr { target, .. }
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
+            | TxnOp::SetLineAttr { target, .. }
             | TxnOp::SetShapeGradient { target, .. }
             | TxnOp::SetShapePictureFill { target, .. }
             | TxnOp::SetParagraphAlign { target, .. }
@@ -1171,6 +1282,7 @@ impl TxnOp {
             | TxnOp::SetRunAttr { shape_hex, .. }
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
+            | TxnOp::SetLineAttr { shape_hex, .. }
             | TxnOp::SetShapeGradient { shape_hex, .. }
             | TxnOp::SetShapePictureFill { shape_hex, .. }
             | TxnOp::SetParagraphAlign { shape_hex, .. }
@@ -1449,6 +1561,11 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_text_vertical" => parse_set_body_attr(index, body, BodyAttrOp::Vertical),
         "set_shape_autofit" => parse_set_body_attr(index, body, BodyAttrOp::Autofit),
         "set_run_underline" => parse_set_run_attr(index, body, RunAttrOp::Underline),
+        "set_run_language" => parse_set_run_attr(index, body, RunAttrOp::Language),
+        "set_shape_line_dash" => parse_set_line_attr(index, body, LineAttrOp::Dash),
+        "set_shape_line_cap" => parse_set_line_attr(index, body, LineAttrOp::Cap),
+        "set_shape_line_join" => parse_set_line_attr(index, body, LineAttrOp::Join),
+        "set_shape_line_arrows" => parse_set_line_attr(index, body, LineAttrOp::Arrows),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
         "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
         "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
@@ -1890,6 +2007,23 @@ fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, 
                     )
                 })?;
             edit.underline_kind = Some(kind);
+        }
+        RunAttrOp::Language => {
+            let lang = required_string(index, name, &fields, "lang")?;
+            // `ST_Lang` is `xsd:string` -- the format imposes no
+            // grammar, so neither does this, beyond refusing the empty
+            // string for the reason `set_run_font` refuses an empty
+            // typeface: a caller setting a language has not named one.
+            if lang.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "lang is empty; name a language tag such as \"en-GB\", \
+                     or leave the run's own alone",
+                ));
+            }
+            edit.lang = Some(lang);
         }
     }
 
@@ -2459,6 +2593,186 @@ fn parse_bullet_size_value(
     }
 }
 
+/// The four `a:ln` style ops:
+///
+/// * `set_shape_line_dash{target, dash}` — one of [`SUPPORTED_DASHES`].
+/// * `set_shape_line_cap{target, cap}` — `"flat"`/`"round"`/`"square"`.
+/// * `set_shape_line_join{target, join}` — `"round"`/`"bevel"`/`"miter"`.
+/// * `set_shape_line_arrows{target, head?, tail?, head_size?,
+///   tail_size?}` — at least one of `head`/`tail`.
+///
+/// Each takes the bare shape target: a line belongs to the shape, not to
+/// anything inside it.
+///
+/// **A size without its own end is refused rather than ignored.**
+/// `{"tail_size":"lg"}` with no `tail` names a proportion for a marker
+/// the call is not creating; there is no element for it to land on, and
+/// silently dropping it would report success for a request that did
+/// nothing. `head_size`/`tail_size` set BOTH `@w` and `@len`, because
+/// "a large arrowhead" is one idea in every editor that offers it and
+/// two attributes only in the file format.
+fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp, XnError> {
+    let name = op.name();
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let mut line = ShapeLineEdit::default();
+    match op {
+        LineAttrOp::Dash => {
+            let word = required_string(index, name, &fields, "dash")?;
+            line.dash = Some(lookup_or_reject(
+                index,
+                name,
+                &word,
+                SUPPORTED_DASHES,
+                "dash",
+                "supported_dashes",
+            )?);
+        }
+        LineAttrOp::Cap => {
+            let word = required_string(index, name, &fields, "cap")?;
+            line.cap = Some(match word.as_str() {
+                "flat" => LineCapKind::Flat,
+                "round" | "rnd" => LineCapKind::Round,
+                "square" | "sq" => LineCapKind::Square,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "cap {other:?} is not one of \"flat\", \"round\", \"square\""
+                        ),
+                    ))
+                }
+            });
+        }
+        LineAttrOp::Join => {
+            let word = required_string(index, name, &fields, "join")?;
+            line.join = Some(match word.as_str() {
+                "round" => LineJoinKind::Round,
+                "bevel" => LineJoinKind::Bevel,
+                "miter" | "mitre" => LineJoinKind::Miter,
+                other => {
+                    return Err(rejected(
+                        index,
+                        name,
+                        Some(&target),
+                        &format!(
+                            "join {other:?} is not one of \"round\", \"bevel\", \"miter\""
+                        ),
+                    ))
+                }
+            });
+        }
+        LineAttrOp::Arrows => {
+            let size = |field: &str| -> Result<Option<LineEndSize>, XnError> {
+                match optional_string(index, name, &fields, field)? {
+                    None => Ok(None),
+                    Some(word) => Ok(Some(match word.as_str() {
+                        "small" | "sm" => LineEndSize::Small,
+                        "medium" | "med" => LineEndSize::Medium,
+                        "large" | "lg" => LineEndSize::Large,
+                        other => {
+                            return Err(rejected(
+                                index,
+                                name,
+                                Some(&target),
+                                &format!(
+                                    "{field} {other:?} is not one of \"small\", \
+                                     \"medium\", \"large\""
+                                ),
+                            ))
+                        }
+                    })),
+                }
+            };
+            let head_size = size("head_size")?;
+            let tail_size = size("tail_size")?;
+
+            let end = |field: &str,
+                           size: Option<LineEndSize>|
+             -> Result<Option<LineEndWrite>, XnError> {
+                match optional_string(index, name, &fields, field)? {
+                    None => {
+                        if size.is_some() {
+                            return Err(rejected(
+                                index,
+                                name,
+                                Some(&target),
+                                &format!(
+                                    "{field}_size names a size for a marker this call \
+                                     does not create; name {field} too, or drop the size"
+                                ),
+                            ));
+                        }
+                        Ok(None)
+                    }
+                    Some(word) => Ok(Some(LineEndWrite {
+                        kind: lookup_or_reject(
+                            index,
+                            name,
+                            &word,
+                            SUPPORTED_ARROWS,
+                            field,
+                            "supported_arrows",
+                        )?,
+                        width: size,
+                        length: size,
+                    })),
+                }
+            };
+            line.head_end = end("head", head_size)?;
+            line.tail_end = end("tail", tail_size)?;
+            if line.head_end.is_none() && line.tail_end.is_none() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names neither head nor tail (both are optional, but at \
+                     least one is required)",
+                ));
+            }
+        }
+    }
+
+    Ok(TxnOp::SetLineAttr {
+        op,
+        target,
+        shape_hex,
+        line,
+    })
+}
+
+/// One word looked up in a `(spelling, value)` table, or an
+/// `E_INVALID_ARG` naming every spelling the table holds.
+///
+/// Shared by the two closed vocabularies whose lists are long enough that
+/// spelling them out in the message would be unreadable, and whose
+/// accepted set a caller therefore has to be handed as data.
+fn lookup_or_reject<T: Copy>(
+    index: usize,
+    op: &str,
+    word: &str,
+    table: &[(&str, T)],
+    field: &str,
+    detail_key: &str,
+) -> Result<T, XnError> {
+    match table.iter().find(|(spelling, _)| *spelling == word) {
+        Some((_, value)) => Ok(*value),
+        None => {
+            let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
+            Err(XnError::with_details(
+                XnCode::InvalidArg,
+                STAGE,
+                format!("ops[{index}].{op}.{field} {word:?} is not a supported value"),
+                &named_list_detail(detail_key, &names),
+            ))
+        }
+    }
+}
+
 /// One spacing value: `percent` OR `points`, exactly one.
 ///
 /// **ECMA makes this a choice, so the grammar does too.**
@@ -2696,7 +3010,14 @@ fn parse_set_shape_line(index: usize, body: &str) -> Result<TxnOp, XnError> {
         }
     }
 
-    let line = ShapeLineEdit { rgb_hex, width_emu };
+    let line = ShapeLineEdit {
+        rgb_hex,
+        width_emu,
+        // This op is colour and width only; the four style properties
+        // have their own ops (see `LineAttrOp`), so it leaves them
+        // untouched rather than quietly resetting them.
+        ..ShapeLineEdit::default()
+    };
     if line.rgb_hex.is_none() && line.width_emu.is_none() {
         return Err(rejected(
             index,
@@ -3738,6 +4059,11 @@ mod tests {
                 "set_paragraph_bullet_font",
                 "set_shape_text_columns",
                 "set_shape_text_anchor_center",
+                "set_shape_line_dash",
+                "set_shape_line_cap",
+                "set_shape_line_join",
+                "set_shape_line_arrows",
+                "set_run_language",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -3792,7 +4118,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.12");
+        assert_eq!(OP_SET_VERSION, "0.13");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -4232,6 +4558,15 @@ mod tests {
                 line: ShapeLineEdit {
                     rgb_hex: Some("0033CC".to_string()),
                     width_emu: Some(38100),
+                    // Spelled out rather than `..default()`: this is the
+                    // additivity pin, and it asserts that the four style
+                    // fields a later batch added stay untouched by the
+                    // original op.
+                    cap: None,
+                    dash: None,
+                    join: None,
+                    head_end: None,
+                    tail_end: None,
                 },
             }]
         );
