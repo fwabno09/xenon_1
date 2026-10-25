@@ -256,6 +256,11 @@ unless the data sit within a sixth of their top (`(max - min) / max <= 1/6`: the
 (`-2.1..3.3` -> -3..4, `24` -> 0..30 by 5, `95..100` -> 92..101); N = min(10, floor((L - 14 pt) / (1.12 sz))) for a vertical axis of plot height L and
 floor(L / (3 sz + 7 pt)) for a horizontal one (the digits of the labels do not matter), held between 2 and 10; 442 synthetic charts, every cell fits.
 Clustered data labels (`sweep_chart_dlbl.py`, `chart_cmp_dlbl.py`): see above.
+Chart rules are CRISP (read off PowerPoint's own PNGs of `poi_aascu` slide 7 and `poi_line-chart`; no object-model sweep needed): gridlines, axis lines, tick marks,
+the plot's border and bar outlines are whole pixels, each in the pixel that holds the rule's centre (floor: slide 7's seven gridlines at y 83.72, 172.53, ... 616.61 are the
+rows 83, 172, ... 616, its bars' 1 pt outlines at x 53.0 / 60.73 the columns 53 / 60) and as wide as the width rounds to, at least one pixel (0.25 pt and 1.33 px both one);
+the engine used to antialias them across two rows in a lighter shade (the table-grid rule). Default axis lines and gridlines are 1 px `868686`; a major tick mark (`out`;
+absent means ECMA's `cross`) is 7/24 of the axis text's size long beyond the rule's edge (7 px beside 18 pt labels, 6 px beside 16 pt, 3 px beside 8 pt).
 
 Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
 corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the

@@ -48,8 +48,8 @@ use xenon_layout::color::{
 };
 
 use crate::chart::{
-    format_value_micros, load_chart, BarGrouping, ChartBgFill, ChartKind, ChartTextStyle,
-    ChartTitlePara, LegendPos, MarkerSymbol, RawChart, VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, AxisLine, BarGrouping, ChartBgFill, ChartKind, ChartTextStyle,
+    ChartTitlePara, LegendPos, MarkerSymbol, RawChart, TickMark, VALUE_MICROS_SCALE,
 };
 use crate::chart_layout;
 use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
@@ -6014,6 +6014,35 @@ const CHART_TEXT_SZ_CENTIPT: i32 = 1_000;
 /// authoring nothing at all barely moves.
 const CHART_TITLE_AUTO_SCALE_PCT: i32 = 120;
 
+/// One device pixel of PowerPoint's own 96 dpi exports, in EMU: it snaps the rules of a chart -- gridlines, axis lines, tick marks, bar outlines and
+/// the plot's border -- to WHOLE pixels, each in the pixel that holds the line's centre (`floor`; measured on `poi_aascu` slide 7, whose seven
+/// 0.25 pt black gridlines at y 83.72, 172.53, 261.35, 350.16, 438.98, 527.80 and 616.61 are the rows 83, 172, 261, 350, 438, 527 and 616, and whose
+/// bars' 1 pt outlines at x 53.0 and 60.73 are the columns 53 and 60; and `poi_line-chart`'s ten gridlines at 215.14 + k x 33.89) and as many
+/// whole pixels wide as the width rounds to, at least one (a 0.25 pt or a 1.33 px line is one crisp pixel).
+const CHART_PX_EMU: i64 = 9_525;
+
+/// The pixel (of [`CHART_PX_EMU`]) a coordinate falls in.
+fn chart_floor_px(emu: i64) -> i64 {
+    emu.div_euclid(CHART_PX_EMU)
+}
+
+/// A rule `width_emu` wide, in whole pixels (at least one).
+fn chart_crisp_px(width_emu: i64) -> i64 {
+    ((width_emu + CHART_PX_EMU / 2) / CHART_PX_EMU).max(1)
+}
+
+/// The first pixel of a `w_px`-wide rule centred on `centre_emu`: the one holding the centre for a one-pixel rule, one more back for each
+/// further two pixels.
+fn chart_crisp_start_px(centre_emu: i64, w_px: i64) -> i64 {
+    (2 * centre_emu + CHART_PX_EMU - w_px * CHART_PX_EMU).div_euclid(2 * CHART_PX_EMU)
+}
+
+/// A major tick mark's length: 7/24 of the axis' text size (7 px beside 18 pt labels on `poi_line-chart`, 6 px beside 16 pt ones on `poi_aascu`
+/// slide 8, 3 px beside 8 pt ones on slide 7).
+fn chart_tick_len_emu(sz_centipt: i32) -> i64 {
+    i64::from(sz_centipt) * 127 * 7 / 24
+}
+
 /// One em at `sz_centipt`, in EMU (`sz_centipt * 127` — a centipoint is
 /// 127 EMU). This slice's own rough line height: chart labels are
 /// always one short line, never wrapped or leaded text.
@@ -6960,6 +6989,9 @@ struct ChartPaintCtx<'a> {
     /// The chart's axis labels sit where PowerPoint sets them against its plot ([`chart_layout::left_label_gap`] and its siblings) -- every 2-D axis
     /// chart, whether its plot came from [`crate::chart_layout`] or from the heuristics.
     exact: bool,
+    /// The value axis' gridlines are drawn (`c:majorGridlines` is there), and how wide ([`RawChart::gridline_width_emu`], else 0.75 pt).
+    gridlines: bool,
+    gridline_w_emu: i64,
     /// This chart's own resolved gridline/spoke colour
     /// ([`crate::chart::RawChart::gridline_color`], else
     /// [`CHART_GRIDLINE_DEFAULT_COLOR`]).
@@ -7104,6 +7136,42 @@ impl ChartPaintCtx<'_> {
             flip_h: false,
             flip_v: false,
         });
+    }
+
+    /// A crisp horizontal rule `width_emu` wide centred on `y`, from the pixel holding `x0` to the one holding `x1` inclusive ([`CHART_PX_EMU`]).
+    fn crisp_h(&mut self, y: i64, x0: i64, x1: i64, color: Rgba8, width_emu: i64) {
+        let w = chart_crisp_px(width_emu);
+        let row = chart_crisp_start_px(y, w);
+        let (a, b) = (x0.min(x1), x0.max(x1));
+        self.fill_rect(
+            chart_floor_px(a) * CHART_PX_EMU,
+            row * CHART_PX_EMU,
+            (chart_floor_px(b) + 1) * CHART_PX_EMU,
+            (row + w) * CHART_PX_EMU,
+            color,
+        );
+    }
+
+    /// [`Self::crisp_h`]'s vertical sibling: a rule centred on `x`, from the pixel holding `y0` to the one holding `y1` inclusive.
+    fn crisp_v(&mut self, x: i64, y0: i64, y1: i64, color: Rgba8, width_emu: i64) {
+        let w = chart_crisp_px(width_emu);
+        let col = chart_crisp_start_px(x, w);
+        let (a, b) = (y0.min(y1), y0.max(y1));
+        self.fill_rect(
+            col * CHART_PX_EMU,
+            chart_floor_px(a) * CHART_PX_EMU,
+            (col + w) * CHART_PX_EMU,
+            (chart_floor_px(b) + 1) * CHART_PX_EMU,
+            color,
+        );
+    }
+
+    /// A rectangle's outline as four crisp rules centred on its edges (a bar's outline, the plot's border).
+    fn crisp_outline(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba8, width_emu: i64) {
+        self.crisp_h(y0, x0, x1, color, width_emu);
+        self.crisp_h(y1, x0, x1, color, width_emu);
+        self.crisp_v(x0, y0, y1, color, width_emu);
+        self.crisp_v(x1, y0, y1, color, width_emu);
     }
 
     /// One axis-aligned gridline (`x0==x1` or `y0==y1`) — the identical
@@ -7747,14 +7815,15 @@ fn paint_value_gridlines(
     step: i64,
     horizontal_lines: bool,
     percent: bool,
-) {
+) -> Vec<i64> {
     let (px0, py0, px1, py1) = plot;
+    let mut ticks = Vec::new();
     let range = axis_max - axis_min;
     if range <= 0 {
-        return;
+        return ticks;
     }
     if step <= 0 {
-        return;
+        return ticks;
     }
     let mut v = axis_min;
     let mut guard = 0;
@@ -7763,18 +7832,114 @@ fn paint_value_gridlines(
         let label = format_axis_value(v, percent);
         if horizontal_lines {
             let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
-            ctx.axis_line(px0, y, px1, y, ctx.gridline_color);
+            ticks.push(y);
+            if ctx.gridlines {
+                ctx.crisp_h(y, px0, px1, ctx.gridline_color, ctx.gridline_w_emu);
+            }
             let tw = chart_text_width_emu(&label, ctx.val_sz, ctx.val_face());
             let (lx, ly) = ctx.left_label_origin(px0, y, tw, ctx.val_sz);
             ctx.val_text(lx, ly, &label);
         } else {
             let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
-            ctx.axis_line(x, py0, x, py1, ctx.gridline_color);
+            ticks.push(x);
+            if ctx.gridlines {
+                ctx.crisp_v(x, py0, py1, ctx.gridline_color, ctx.gridline_w_emu);
+            }
             let tw = chart_text_width_emu(&label, ctx.val_sz, ctx.val_face());
             let top = ctx.below_label_top(py1, ctx.val_sz);
             ctx.val_text(x - tw / 2, top, &label);
         }
         v += step;
+    }
+    ticks
+}
+
+/// The axes' own rules and major tick marks, over the series: a rule along each axis (the category axis where it crosses the value axis,
+/// `baseline`; the value axis at the plot's near edge) in the colour and width the file authors, else PowerPoint's own 1 px `868686`, and a tick
+/// at every `cat_ticks` / `val_ticks` coordinate, as long as [`TickMark`] says -- 7/24 of the axis' text size out from the rule, in, or both. All of
+/// it crisp ([`CHART_PX_EMU`]). Measured on `poi_line-chart`'s export (ticks out, rows 521-527 under the axis at row 520, columns 195-202 left of
+/// the axis at column 203) and `poi_aascu` slide 8's (no `majorTickMark`: the `cross` default).
+#[allow(clippy::too_many_arguments)] // the plot, the orientation, where the axes cross, both tick sets and the colour context: one fact each
+fn paint_axes_decor(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    horizontal_bars: bool,
+    baseline: i64,
+    cat_ticks: &[i64],
+    val_ticks: &[i64],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let rule = |line: &AxisLine| -> Option<(Rgba8, i64)> {
+        match line {
+            AxisLine::None => None,
+            AxisLine::Default => Some((CHART_GRIDLINE_DEFAULT_COLOR, CHART_PX_EMU)),
+            AxisLine::Styled(l) => {
+                resolve_chart_fill_ref(&l.color, clr_map, scheme).map(|c| (c, l.width_emu))
+            }
+        }
+    };
+    let half = CHART_PX_EMU / 2;
+    // Which way(s) a tick mark runs from its rule: (towards the plot, away from it).
+    let ways = |mark: TickMark| match mark {
+        TickMark::None => (false, false),
+        TickMark::In => (true, false),
+        TickMark::Out => (false, true),
+        TickMark::Cross => (true, true),
+    };
+    if let Some((color, w)) = rule(&chart.cat_axis_line) {
+        let len = chart_tick_len_emu(ctx.cat_sz);
+        let (inward, outward) = ways(chart.cat_tick_mark);
+        if horizontal_bars {
+            // the category axis stands at `baseline` (x), its ticks run along x at each category boundary (y)
+            ctx.crisp_v(baseline, py0, py1, color, w);
+            for &y in cat_ticks {
+                if outward {
+                    ctx.crisp_h(y, baseline - half - len, baseline - half, color, w);
+                }
+                if inward {
+                    ctx.crisp_h(y, baseline + half, baseline + half + len, color, w);
+                }
+            }
+        } else {
+            ctx.crisp_h(baseline, px0, px1, color, w);
+            for &x in cat_ticks {
+                if outward {
+                    ctx.crisp_v(x, baseline + half, baseline + half + len, color, w);
+                }
+                if inward {
+                    ctx.crisp_v(x, baseline - half - len, baseline - half, color, w);
+                }
+            }
+        }
+    }
+    if let Some((color, w)) = rule(&chart.val_axis_line) {
+        let len = chart_tick_len_emu(ctx.val_sz);
+        let (inward, outward) = ways(chart.val_tick_mark);
+        if horizontal_bars {
+            // the value axis runs along the bottom edge, its ticks hang from it at each gridline (x)
+            ctx.crisp_h(py1, px0, px1, color, w);
+            for &x in val_ticks {
+                if outward {
+                    ctx.crisp_v(x, py1 + half, py1 + half + len, color, w);
+                }
+                if inward {
+                    ctx.crisp_v(x, py1 - half - len, py1 - half, color, w);
+                }
+            }
+        } else {
+            ctx.crisp_v(px0, py0, py1, color, w);
+            for &y in val_ticks {
+                if outward {
+                    ctx.crisp_h(y, px0 - half - len, px0 - half, color, w);
+                }
+                if inward {
+                    ctx.crisp_h(y, px0 + half, px0 + half + len, color, w);
+                }
+            }
+        }
     }
 }
 
@@ -8086,7 +8251,8 @@ fn paint_bar_col(
     // Where each bar ends (its centre across, its end along the value axis) and whether it grows away from the axis' baseline, for the value labels.
     let mut label_anchors: Vec<(i64, i64, bool, i64)> = Vec::new();
     if !horizontal {
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
+        let val_ticks =
+            paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
         let slot_w = (px1 - px0) / n64;
         // Resolved once for the axis, not per label: one word too wide
         // for its slot turns all of them.
@@ -8106,8 +8272,24 @@ fn paint_bar_col(
                 let y_top = py1
                     - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(value_range));
                 let y_base = py1
-                    - round_emu(i128::from(t0) * i128::from(py1 - py0), i128::from(value_range));
-                ctx.fill_rect(bx0, y_top.min(y_base), bx1, y_top.max(y_base), series_colors[j]);
+                    - round_emu(
+                        i128::from(t0) * i128::from(py1 - py0),
+                        i128::from(value_range),
+                    );
+                ctx.fill_rect(
+                    bx0,
+                    y_top.min(y_base),
+                    bx1,
+                    y_top.max(y_base),
+                    series_colors[j],
+                );
+                paint_bar_outline(
+                    ctx,
+                    &chart.series[j],
+                    (bx0, y_top.min(y_base), bx1, y_top.max(y_base)),
+                    clr_map,
+                    scheme,
+                );
                 if chart_value_present(&chart.series[j], i) {
                     let up = y_top <= y_base;
                     label_anchors.push((
@@ -8128,8 +8310,20 @@ fn paint_bar_col(
                 cat_rot45,
             );
         }
+        let cat_ticks: Vec<i64> = (0..=n64)
+            .map(|i| px0 + round_emu(i128::from(i) * i128::from(px1 - px0), i128::from(n64)))
+            .collect();
+        let baseline = py1
+            - round_emu(
+                i128::from(t0) * i128::from(py1 - py0),
+                i128::from(value_range),
+            );
+        paint_axes_decor(
+            ctx, chart, plot, false, baseline, &cat_ticks, &val_ticks, clr_map, scheme,
+        );
     } else {
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false, false);
+        let val_ticks =
+            paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false, false);
         let slot_h = (py1 - py0) / n64;
         for i in 0..n {
             let row = n - 1 - i; // reversed -- see this function's own doc comment
@@ -8146,8 +8340,24 @@ fn paint_bar_col(
                 let x_end = px0
                     + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(value_range));
                 let x_base = px0
-                    + round_emu(i128::from(t0) * i128::from(px1 - px0), i128::from(value_range));
-                ctx.fill_rect(x_base.min(x_end), by0, x_base.max(x_end), by1, series_colors[j]);
+                    + round_emu(
+                        i128::from(t0) * i128::from(px1 - px0),
+                        i128::from(value_range),
+                    );
+                ctx.fill_rect(
+                    x_base.min(x_end),
+                    by0,
+                    x_base.max(x_end),
+                    by1,
+                    series_colors[j],
+                );
+                paint_bar_outline(
+                    ctx,
+                    &chart.series[j],
+                    (x_base.min(x_end), by0, x_base.max(x_end), by1),
+                    clr_map,
+                    scheme,
+                );
                 if chart_value_present(&chart.series[j], i) {
                     let right = x_end >= x_base;
                     label_anchors.push((
@@ -8164,8 +8374,35 @@ fn paint_bar_col(
             let (lx, ly) = ctx.left_label_origin(px0, cy, tw, ctx.cat_sz);
             ctx.cat_text(lx, ly, label);
         }
+        let cat_ticks: Vec<i64> = (0..=n64)
+            .map(|i| py0 + round_emu(i128::from(i) * i128::from(py1 - py0), i128::from(n64)))
+            .collect();
+        let baseline = px0
+            + round_emu(
+                i128::from(t0) * i128::from(px1 - px0),
+                i128::from(value_range),
+            );
+        paint_axes_decor(
+            ctx, chart, plot, true, baseline, &cat_ticks, &val_ticks, clr_map, scheme,
+        );
     }
     paint_clustered_value_labels(ctx, chart, horizontal, &label_anchors, clr_map, scheme);
+}
+
+/// A bar series' outline (`c:ser/c:spPr/a:ln`): crisp rules centred on the bar's edges, over its fill.
+fn paint_bar_outline(
+    ctx: &mut ChartPaintCtx,
+    ser: &crate::chart::RawChartSeries,
+    rect: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let Some(line) = &ser.outline else {
+        return;
+    };
+    if let Some(color) = resolve_chart_fill_ref(&line.color, clr_map, scheme) {
+        ctx.crisp_outline(rect.0, rect.1, rect.2, rect.3, color, line.width_emu);
+    }
 }
 
 /// A clustered bar chart's value labels (`c:dLbls/c:showVal`), at the outer end of each bar, PowerPoint's default for the type: a label's box is its
@@ -8379,7 +8616,7 @@ fn paint_bar_stacked(
     // Gridlines first, so every bar sits on top of them -- the same
     // paint order `paint_bar_col` establishes and for the same measured
     // reason (PowerPoint's own export shows unbroken blocks of colour).
-    paint_value_gridlines(
+    let val_ticks = paint_value_gridlines(
         ctx,
         plot,
         axis_min,
@@ -8472,6 +8709,7 @@ fn paint_bar_stacked(
                 (r, r)
             };
             ctx.fill_rect(rect.0, rect.1, rect.2, rect.3, series_colors[j]);
+            paint_bar_outline(ctx, &chart.series[j], rect, clr_map, scheme);
             label_anchors.push((anchor.0, anchor.1, anchor.2, anchor.3, v));
         }
 
@@ -8493,10 +8731,29 @@ fn paint_bar_stacked(
         }
     }
 
+    let (cat_ticks, baseline): (Vec<i64>, i64) = if horizontal {
+        (
+            (0..=n64)
+                .map(|i| py0 + round_emu(i128::from(i) * i128::from(py1 - py0), i128::from(n64)))
+                .collect(),
+            coord(0),
+        )
+    } else {
+        (
+            (0..=n64)
+                .map(|i| px0 + round_emu(i128::from(i) * i128::from(px1 - px0), i128::from(n64)))
+                .collect(),
+            coord(0),
+        )
+    };
+    paint_axes_decor(
+        ctx, chart, plot, horizontal, baseline, &cat_ticks, &val_ticks, clr_map, scheme,
+    );
+
     // Value labels (`c:dLbls/c:showVal`), centred in their own segment --
     // where PowerPoint puts a stacked chart's labels, since a segment has
-    // no free end to hang one off. `paint_bar_col` deliberately paints
-    // none (see `crate::chart::RawChart::bar_data_labels`).
+    // no free end to hang one off: the label's line box is centred on the
+    // segment's centre, like a value label on its gridline.
     if let Some(style) = &chart.bar_data_labels {
         let sz = style.sz_centipt.unwrap_or(ctx.label_sz);
         let bold = style.bold.unwrap_or(false);
@@ -8515,7 +8772,7 @@ fn paint_bar_stacked(
             let tw = chart_text_width_emu(&text, sz, face);
             ctx.text_styled(
                 (x0 + x1) / 2 - tw / 2,
-                (y0 + y1) / 2 - chart_text_half_h_emu(sz),
+                (y0 + y1) / 2 + chart_layout::centred_baseline_drop(sz) - chart_text_line_emu(sz),
                 &text,
                 sz,
                 color,
@@ -8638,7 +8895,23 @@ fn paint_line(
             cat_rot45,
         );
     }
-    paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
+    let val_ticks = paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
+    let n64 = n as i64;
+    let cat_ticks: Vec<i64> = if chart.cross_between_mid_cat {
+        (0..n).map(x_at).collect()
+    } else {
+        (0..=n64)
+            .map(|i| px0 + round_emu(i128::from(i) * i128::from(px1 - px0), i128::from(n64)))
+            .collect()
+    };
+    let baseline = py1
+        - round_emu(
+            i128::from((0 - axis_min).clamp(0, range)) * i128::from(py1 - py0),
+            i128::from(range),
+        );
+    paint_axes_decor(
+        ctx, chart, plot, false, baseline, &cat_ticks, &val_ticks, clr_map, scheme,
+    );
 }
 
 /// PowerPoint's width for a line series that authors none: 2.25 pt (measured on `poi_line-chart`'s export: three rows of ink).
@@ -11141,6 +11414,8 @@ fn chart_paint_additions(
             val_sz,
             val_bold,
             exact: has_axis && chart.three_d.is_none(),
+            gridlines: chart.value_axis_gridlines,
+            gridline_w_emu: chart.gridline_width_emu.unwrap_or(CHART_PX_EMU),
             gridline_color,
             shapes: &mut shapes,
             fills: &mut fills,
@@ -11205,6 +11480,15 @@ fn chart_paint_additions(
             }
         }
 
+        if let Some(border) = chart
+            .plot_area_border
+            .as_ref()
+            .filter(|_| chart.three_d.is_none())
+        {
+            if let Some(rgba) = resolve_chart_fill_ref(&border.color, clr_map, scheme) {
+                ctx.crisp_outline(plot.0, plot.1, plot.2, plot.3, rgba, border.width_emu);
+            }
+        }
         match chart.kind {
             ChartKind::BarCol { horizontal } => {
                 if let Some(three_d) = &chart.three_d {
@@ -25028,6 +25312,7 @@ mod chart_text_style_tests {
             marker_off_points: vec![],
             line_none: false,
             line_width_emu: None,
+            outline: None,
         };
         let chart_with = |markers: bool| {
             let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:marker val="MARK"/></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#;

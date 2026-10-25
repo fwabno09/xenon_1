@@ -6,9 +6,9 @@
 ## Status
 - **Charts, second round: PowerPoint's own automatic layout, and the axis
   labels where PowerPoint sets them** (branch `fidelity/vertical-glyph-fit`,
-  on the entries below; not merged). Six changes, A/B'd one at a time
-  over all 3,383 points (corpus 643.55 -> 623.39; `aascu` 5864 slide 8, the
-  worst chart slide, 14.37 -> 2.00):
+  on the entries below; not merged). Seven changes, A/B'd one at a time
+  over all 3,383 points (corpus 643.55 -> 613.65; the two worst chart slides,
+  `aascu` 5864 slides 8 and 7, 14.37 -> 1.86 and 11.3 -> 1.86):
 
   (1) `crates/xenon-core/src/chart_layout.rs` is the fitted layout of the
   first round turned into code, and `RawChart::auto_layout` says when it
@@ -102,17 +102,36 @@
   **2.00** (the plot, the gridlines at every integer, the labels below the
   bars, the two-line title all match), `cooper` slide 7 -0.09.
 
+  (7) **Chart rules are crisp** (`crisp_h/crisp_v/crisp_outline`,
+  `paint_axes_decor`, `paint_bar_outline`): PowerPoint snaps gridlines, axis
+  lines, tick marks, the plot's border and bar outlines to WHOLE pixels, each
+  in the pixel that holds the rule's centre (floor: slide 7's seven 0.25 pt
+  gridlines at y 83.72, 172.53, ... 616.61 are the rows 83, 172, ... 616;
+  `poi_line-chart`'s ten, and its bars' outlines at x 53.0 and 60.73, the
+  same) and one pixel wide however thin; the engine antialiased them across
+  two rows. Read now: the axes' own `c:spPr/a:ln` (colour and width, `a:noFill`
+  = none, absent = PowerPoint's 1 px 868686), `c:majorTickMark` (`cross` when
+  absent; a tick is 7/24 of the axis text's size past the rule), `c:delete`,
+  the plot area's `a:ln` (1 pt black round slide 7's plot), `majorGridlines`'
+  width and `c:ser/c:spPr/a:ln` (bar outlines); gridlines are drawn only when
+  `c:majorGridlines` is there. The stacked painter's value labels now centre
+  their line box on the segment like every other label. **-9.74, 15 slides,
+  1 worse by 0.015**: `aascu` slide 7 10.32 -> **1.86**, slide 11 -0.27,
+  slide 16 -0.21, `poi_line-chart` 0.48 -> 0.32, `poi_bar-chart` 0.36 -> 0.25,
+  the modern `poi_chart-*-bg` and `oxpt` samples -0.04..-0.10.
+
   Tooling: `chart_oracle.ps1` reports data-label rectangles (`dlbl`),
   `sweep_chart_dlbl.py`, the `chart_cmp_*.py` / `chart_ink_*.py` ink
   comparisons and `chart_eligibility.py` (README, "Chart text placement").
 
   **Next:** (a) per-point `c:dLbl` nudges (slide 8 authors one on two
-  series) and a line chart's data labels; (b) bar outlines, plot border, axis
-  lines and tick marks (`aascu` slide 7, and the sample line chart's last
-  visible difference); (c) the stacked painter's value labels still use the
-  old centring; (d) a title's `c:layout` x offset (`aascu` slide 16: 20 px),
-  rotated category labels and manual legend boxes; (e) the chart types the
-  layout does not cover (scatter, pie, radar, 3-D, secondary axes).
+  series) and a line chart's data labels; (b) a title's `c:layout` x offset
+  (`aascu` slide 16: 20 px), rotated category labels and manual legend boxes
+  (slides 16, 11, 9); (c) the chart types the layout does not cover (scatter,
+  pie, radar, 3-D with its own painter, secondary axes, combos: slide 11);
+  (d) the rest of the chart pool is small (about 50 blur over 22 slides, 26 of
+  it 3-D); the next big pools are Palatino text (`aascu` slide 3, 13.1), the
+  SmartArt text path and WordArt.
 - **Charts, first round: each axis at its own size and weight, an emptied
   title paints nothing, a line chart's points sit at their slots' centres,
   a line series is 2.25 pt wide with automatic markers** (branch

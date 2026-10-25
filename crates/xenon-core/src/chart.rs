@@ -475,6 +475,32 @@ pub struct ChartLine {
     pub width_emu: i64,
 }
 
+/// `c:majorTickMark@val`: where an axis' major tick marks go. ECMA's default, for an element that is absent, is `cross`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TickMark {
+    /// `none`.
+    None,
+    /// `in`: towards the plot.
+    In,
+    /// `out`: away from the plot.
+    Out,
+    /// `cross`: both ways.
+    #[default]
+    Cross,
+}
+
+/// How an axis' own line is authored (`c:catAx/c:spPr/a:ln`, `c:valAx/c:spPr/a:ln`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AxisLine {
+    /// Nothing authored: PowerPoint's default axis line (a 1 px rule in `868686`).
+    #[default]
+    Default,
+    /// `a:ln` with `a:noFill`: no axis line.
+    None,
+    /// `a:ln` with a solid fill and a width.
+    Styled(ChartLine),
+}
+
 /// `c:marker/c:symbol@val` — which glyph a line/scatter series paints at
 /// each of its own data points.
 ///
@@ -593,6 +619,8 @@ pub struct RawChartSeries {
     /// `c:ser/c:spPr/a:ln@w` in EMU, when authored (and positive): the line's own width. `None`: PowerPoint's default for a line series,
     /// 2.25 pt, which the painter supplies.
     pub line_width_emu: Option<i64>,
+    /// `c:ser/c:spPr/a:ln` with a solid fill: the outline of each of a bar series' bars (`poi_aascu` slide 7: 1 pt black). `None`: no outline.
+    pub outline: Option<ChartLine>,
 }
 
 /// One additional `c:plotArea` chart-type element beyond the first — the
@@ -922,6 +950,15 @@ pub struct RawChart {
     /// one value axis, both drawn with their labels at the edge of the plot (`c:tickLblPos` `nextTo` or `low`; not deleted, not titled, not
     /// crossing elsewhere, not in reverse order), no data table, and no manual layout or overlay on the plot area, the title or the legend.
     pub auto_layout: bool,
+    /// The category and the value axis' own lines, and their major tick marks (`c:majorTickMark`, `cross` when absent).
+    pub cat_axis_line: AxisLine,
+    pub val_axis_line: AxisLine,
+    pub cat_tick_mark: TickMark,
+    pub val_tick_mark: TickMark,
+    /// `c:plotArea/c:spPr/a:ln` with a solid fill: a rule round the plot's inside rectangle (`poi_aascu` slide 7: 1 pt black).
+    pub plot_area_border: Option<ChartLine>,
+    /// `c:majorGridlines/c:spPr/a:ln@w`, when authored: the gridlines' own width, EMU (`poi_aascu` slide 7: 0.25 pt). `None`: PowerPoint's 0.75 pt.
+    pub gridline_width_emu: Option<i64>,
     /// `c:catAx/c:tickLblPos val="low"`: the category labels stay at the plot's edge even where the category axis crosses the plot's middle (data
     /// below zero) -- without it, a negative value puts them beside the axis, inside the plot, where the automatic layout has no band for them.
     pub cat_labels_low: bool,
@@ -1386,6 +1423,24 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .is_some_and(|v| v.trim() == "midCat");
     let auto_layout = auto_layout_of(tree, chart, plot_area);
+    let first_axis = |tag: &[u8]| {
+        direct_children_by_local(tree, plot_area, tag)
+            .into_iter()
+            .next()
+    };
+    let (cat_axis, val_axis) = (first_axis(b"catAx"), first_axis(b"valAx"));
+    let cat_axis_line = axis_line_of(tree, cat_axis);
+    let val_axis_line = axis_line_of(tree, val_axis);
+    let cat_tick_mark = tick_mark_of(tree, cat_axis);
+    let val_tick_mark = tick_mark_of(tree, val_axis);
+    let plot_area_border = sp_pr_line(tree, plot_area);
+    let gridline_width_emu = val_axis
+        .and_then(|ax| direct_child_by_local(tree, ax, b"majorGridlines"))
+        .and_then(|g| direct_child_by_local(tree, g, b"spPr"))
+        .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+        .and_then(|ln| element_attr_utf8(tree, ln, b"w"))
+        .and_then(|w| w.trim().parse::<i64>().ok())
+        .filter(|w| *w > 0);
     let cat_labels_low = direct_children_by_local(tree, plot_area, b"catAx")
         .into_iter()
         .next()
@@ -1480,6 +1535,12 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         cat_style,
         cross_between_mid_cat,
         auto_layout,
+        cat_axis_line,
+        val_axis_line,
+        cat_tick_mark,
+        val_tick_mark,
+        plot_area_border,
+        gridline_width_emu,
         cat_labels_low,
         line_chart_markers,
         val_style,
@@ -2014,6 +2075,7 @@ fn parse_series_of(
             marker_off_points,
             line_none,
             line_width_emu,
+            outline: sp_pr_line(tree, ser),
         });
     }
     series
@@ -2324,6 +2386,50 @@ fn sp_pr_line(tree: &RawTree, node: usize) -> Option<ChartLine> {
         .filter(|w| *w > 0)
         .unwrap_or(DEFAULT_CHART_LINE_W_EMU);
     Some(ChartLine { color, width_emu })
+}
+
+/// `axis`' own `c:spPr/a:ln` -> [`AxisLine`]: absent is PowerPoint's default line, `a:noFill` no line, a solid fill a styled one.
+fn axis_line_of(tree: &RawTree, axis: Option<usize>) -> AxisLine {
+    let Some(axis) = axis else {
+        return AxisLine::Default;
+    };
+    if deleted(tree, axis) {
+        return AxisLine::None;
+    }
+    let Some(ln) = direct_child_by_local(tree, axis, b"spPr")
+        .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+    else {
+        return AxisLine::Default;
+    };
+    if direct_child_by_local(tree, ln, b"noFill").is_some() {
+        return AxisLine::None;
+    }
+    sp_pr_line(tree, axis).map_or(AxisLine::Default, AxisLine::Styled)
+}
+
+/// `c:delete val="1"` on an axis: it draws nothing at all (no line, no tick marks, no labels).
+fn deleted(tree: &RawTree, axis: usize) -> bool {
+    direct_child_by_local(tree, axis, b"delete")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+}
+
+/// `axis`' own `c:majorTickMark@val` -> [`TickMark`] (`cross` when absent, ECMA's default).
+fn tick_mark_of(tree: &RawTree, axis: Option<usize>) -> TickMark {
+    if axis.is_some_and(|ax| deleted(tree, ax)) {
+        return TickMark::None;
+    }
+    match axis
+        .and_then(|ax| direct_child_by_local(tree, ax, b"majorTickMark"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("none") => TickMark::None,
+        Some("in") => TickMark::In,
+        Some("out") => TickMark::Out,
+        _ => TickMark::Cross,
+    }
 }
 
 /// One `a:defRPr`/`a:rPr` element -> [`ChartTextStyle`]. The two carry
@@ -3043,6 +3149,70 @@ mod tests {
             r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>"#,
         );
         assert_eq!(worded.explicit_title.as_deref(), Some("Sales"));
+    }
+
+    /// **Axis lines, tick marks, the plot border, gridline width and a series' outline** are read as authored: `poi_aascu` slide 7 draws 0.25 pt black
+    /// axes and gridlines, a 1 pt black plot border and 1 pt black bar outlines; `poi_line-chart` authors `majorTickMark out` and nothing else (a
+    /// default axis line); the modern files turn the value axis line off with `a:noFill` and the tick marks with `none`.
+    /// REQ: CHT-REQ-9 (axis decoration)
+    #[test]
+    fn axis_lines_tick_marks_the_plot_border_and_series_outlines_are_read() {
+        let chart_of = |ser_sp: &str, cat: &str, val: &str, plot_sp: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/>{ser_sp}<c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/>{cat}</c:catAx><c:valAx><c:axId val="2"/>{val}</c:valAx>{plot_sp}</c:plotArea></c:chart></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses")
+        };
+        let plain = chart_of("", "", "", "");
+        assert_eq!(
+            (plain.cat_axis_line.clone(), plain.val_axis_line.clone()),
+            (AxisLine::Default, AxisLine::Default)
+        );
+        assert_eq!(
+            (plain.cat_tick_mark, plain.val_tick_mark),
+            (TickMark::Cross, TickMark::Cross),
+            "absent: ECMA's cross"
+        );
+        assert_eq!(
+            (
+                plain.plot_area_border.clone(),
+                plain.gridline_width_emu,
+                plain.series[0].outline.clone()
+            ),
+            (None, None, None)
+        );
+        let line = |w: i64| {
+            format!(r#"<a:ln w="{w}"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>"#)
+        };
+        let drawn = chart_of(
+            &format!("<c:spPr>{}</c:spPr>", line(12_681)),
+            &format!(
+                r#"<c:majorTickMark val="out"/><c:spPr>{}</c:spPr>"#,
+                line(3_170)
+            ),
+            r#"<c:majorGridlines><c:spPr><a:ln w="3170"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></c:spPr></c:majorGridlines><c:majorTickMark val="in"/><c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#,
+            &format!("<c:spPr>{}</c:spPr>", line(12_681)),
+        );
+        assert!(matches!(&drawn.cat_axis_line, AxisLine::Styled(l) if l.width_emu == 3_170));
+        assert_eq!(
+            drawn.val_axis_line,
+            AxisLine::None,
+            "a:noFill: no axis line"
+        );
+        assert_eq!(
+            (drawn.cat_tick_mark, drawn.val_tick_mark),
+            (TickMark::Out, TickMark::In)
+        );
+        assert_eq!(drawn.gridline_width_emu, Some(3_170));
+        assert_eq!(
+            drawn.plot_area_border.as_ref().map(|l| l.width_emu),
+            Some(12_681)
+        );
+        assert_eq!(
+            drawn.series[0].outline.as_ref().map(|l| l.width_emu),
+            Some(12_681)
+        );
     }
 
     /// **`auto_layout`**: whether [`crate::chart_layout`]'s rules describe the chart. They do for one category and one value axis, labelled next to
