@@ -124,6 +124,7 @@
 //! cannot drift from the real record shape it describes.
 #![forbid(unsafe_code)]
 
+pub(crate) mod advance_tables;
 pub mod bundle;
 /// Chart rendering (`c:chart`) — the fourth `p:graphicFrame` sub-kind
 /// carved out of the blanket unpaintable filter (after OLE placeholders,

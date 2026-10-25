@@ -319,8 +319,12 @@ pub enum FontFamily {
     Caladea,
     /// Arial/Helvetica substitute — see [`LIBERATION_SANS_REGULAR`].
     LiberationSans,
-    /// Lucida Sans Unicode substitute — see [`DEJAVU_SANS_REGULAR`].
+    /// Verdana and Arial Black's substitute -- see [`DEJAVU_SANS_REGULAR`].
     DejaVuSans,
+    /// Lucida Sans Unicode's stand-in: [`DEJAVU_SANS_REGULAR`] (and [`DEJAVU_SANS_ITALIC`], for the slanted runs PowerPoint synthesises) set at
+    /// Lucida's own advance widths, glyph by glyph (see [`lucida_metric_dejavu`]), in place of the uniform width ratio the family used to take.
+    /// Lucida has no bold of its own, so the bold combinations are the unedited DejaVu files (and its bold runs keep the regular face anyway).
+    DejaVuSansLucida,
 }
 
 /// Select the real bundled face for `family` matching a run's own
@@ -345,7 +349,7 @@ pub enum FontFamily {
 /// other four families are a plain 2x2 match against their own four
 /// constants, mirroring [`carlito_face`]'s own structure exactly.
 #[must_use]
-pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+pub fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
     match family {
         FontFamily::Carlito => carlito_face(bold, italic),
         FontFamily::Tinos => match (bold, italic) {
@@ -378,7 +382,77 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
             (false, true) => DEJAVU_SANS_ITALIC,
             (true, true) => DEJAVU_SANS_BOLD_ITALIC,
         },
+        FontFamily::DejaVuSansLucida => match (bold, italic) {
+            (false, false) => lucida_metric_dejavu(false),
+            (true, false) => DEJAVU_SANS_BOLD,
+            (false, true) => lucida_metric_dejavu(true),
+            (true, true) => DEJAVU_SANS_BOLD_ITALIC,
+        },
     }
+}
+
+/// `font` (an sfnt) with the advance width of each `(glyph id, advance)` of `advances` written over the glyph's entry of its `hmtx` table,
+/// the file otherwise untouched and the same length. `None` for bytes with no `hhea` / `hmtx` table to read (never a panic: REL-REQ-5).
+/// A glyph id with no `hmtx` entry of its own (the trailing glyphs share the last advance) is skipped.
+fn with_advances(font: &[u8], advances: &[(u16, u16)]) -> Option<Vec<u8>> {
+    let be16 = |at: usize| -> Option<usize> {
+        Some(usize::from(u16::from_be_bytes([
+            *font.get(at)?,
+            *font.get(at + 1)?,
+        ])))
+    };
+    let be32 = |at: usize| -> Option<usize> {
+        let b = font.get(at..at + 4)?;
+        usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok()
+    };
+    let table = |tag: &[u8; 4]| -> Option<usize> {
+        for i in 0..be16(4)? {
+            let entry = 12 + 16 * i;
+            if font.get(entry..entry + 4)? == tag {
+                return be32(entry + 8);
+            }
+        }
+        None
+    };
+    let hhea = table(b"hhea")?;
+    let hmtx = table(b"hmtx")?;
+    let metrics = be16(hhea + 34)?;
+    let mut out = font.to_vec();
+    for &(glyph, advance) in advances {
+        let glyph = usize::from(glyph);
+        if glyph < metrics {
+            let at = hmtx + 4 * glyph;
+            out.get_mut(at..at + 2)?
+                .copy_from_slice(&advance.to_be_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// DejaVu Sans Regular (or Oblique) set at Lucida Sans Unicode's advance widths ([`crate::advance_tables::LUCIDA_ON_DEJAVU`]: every glyph the
+/// two faces share by codepoint), built once. A uniform width ratio put a line's total width back and left each glyph in the wrong place, `e`
+/// and `a` 6% too wide and `i`, `l` and `f` 8% too narrow, about 3 px of pen error at 24 px; with Lucida's own advances the pen lands where
+/// PowerPoint's does, and every path that reads the font's advances (shaping, measuring, wrapping, the painter's pen walk) agrees without being
+/// told. The outlines are still DejaVu's. Lucida has no italic: PowerPoint slants its regular and the advances stay the regular's, so the
+/// oblique takes the same numbers under its own glyph ids. If an edit cannot be made the unedited face is returned.
+fn lucida_metric_dejavu(oblique: bool) -> &'static [u8] {
+    static REGULAR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static OBLIQUE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let (cell, face, table) = if oblique {
+        (
+            &OBLIQUE,
+            DEJAVU_SANS_ITALIC,
+            crate::advance_tables::LUCIDA_ON_DEJAVU_OBLIQUE,
+        )
+    } else {
+        (
+            &REGULAR,
+            DEJAVU_SANS_REGULAR,
+            crate::advance_tables::LUCIDA_ON_DEJAVU,
+        )
+    };
+    cell.get_or_init(|| with_advances(face, table).unwrap_or_else(|| face.to_vec()))
+        .as_slice()
 }
 
 /// What an authored `@typeface` attribute actually *is*.
@@ -624,17 +698,12 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
             103_954
         }
     } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
-        // One number for both weights: `authored_face_has_no_bold` keeps
-        // this family's bold runs on the regular substitute, so both are
-        // measured against the same face.
-        //
-        // **Below 100_000, unlike every other row**: DejaVu Sans
-        // (`font-intake-005`) is slightly WIDER than Lucida Sans
-        // Unicode, where the Liberation Sans this arm used to point at
-        // was 9% narrower. The correction therefore shrinks advances
-        // rather than growing them, and a reader who assumes these
-        // ratios are all > 1 will misread it.
-        96_620
+        // **No uniform ratio any more.** It was `96_620` for both weights (DejaVu Sans is slightly WIDER than Lucida Sans Unicode, so the
+        // one row of this table that shrank): right for the line's total and wrong for every glyph in it, `e` and `a` 6% too wide, `i`, `l` and `f`
+        // 8% too narrow, about 3 px of pen error at 24 px. The stand-in is now DejaVu Sans set at Lucida's own advances
+        // (`FontFamily::DejaVuSansLucida`), and a ratio on top of exact advances would shrink them a second time. The weight question is the same
+        // as before: `authored_face_has_no_bold` keeps Lucida's bold runs on the regular face.
+        100_000
     } else if t.eq_ignore_ascii_case("Garamond") {
         // **A serif reaching a sans fallback is the defect here**, and
         // the ratio is secondary: `Garamond` landed on Carlito as an
@@ -1376,7 +1445,10 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         // reason this one must not quietly become the generic default
         // again if that default ever moves.
         FontFamily::Carlito
-    } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode")
+    } else if trimmed.eq_ignore_ascii_case("Lucida Sans Unicode") {
+        // DejaVu Sans set at Lucida's own advance widths: see `FontFamily::DejaVuSansLucida`.
+        FontFamily::DejaVuSansLucida
+    } else if trimmed.eq_ignore_ascii_case("Verdana")
         // **`Verdana` is a Bitstream-Vera-shaped design, not an Arial
         // one**, and DejaVu Sans descends from Bitstream Vera. Every
         // metric says so: the advance ratio is `0.99975` regular and
@@ -1393,7 +1465,6 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         // heavier than PowerPoint's own export while matching its width
         // to 3px. Here the correction is ~1.00 and the stems are the
         // face's own.
-        || trimmed.eq_ignore_ascii_case("Verdana")
         // **`Arial Black` is a BLACK weight, and weight is what picks
         // its substitute.** It sat on the Arial arm because it is an
         // Arial by name; what it actually needs is the heaviest face
@@ -2767,7 +2838,7 @@ impl FontSet {
             FontFamily::Cousine => "Cousine",
             FontFamily::Caladea => "Caladea",
             FontFamily::LiberationSans => "Liberation Sans",
-            FontFamily::DejaVuSans => "DejaVu Sans",
+            FontFamily::DejaVuSans | FontFamily::DejaVuSansLucida => "DejaVu Sans",
         };
         if let Some(index) = self.faces.iter().position(|f| {
             f.family.eq_ignore_ascii_case(mapped_family) && f.bold == bold && f.italic == italic
@@ -3506,10 +3577,16 @@ mod tests {
     /// it occurs.
     #[test]
     fn typeface_width_scale_matches_the_measured_ratios() {
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", false, false), 96_620);
-        // Same ratio for its bold: its bold runs stay on the regular
-        // substitute face (`authored_face_has_no_bold`).
-        assert_eq!(typeface_width_scale_pct1000("Lucida Sans Unicode", true, false), 96_620);
+        // No uniform ratio for Lucida any more: its stand-in is set at Lucida's own advance widths glyph by glyph
+        // (`FontFamily::DejaVuSansLucida`), and a ratio on top of exact advances would shrink them again. It had `96_620`.
+        assert_eq!(
+            typeface_width_scale_pct1000("Lucida Sans Unicode", false, false),
+            100_000
+        );
+        assert_eq!(
+            typeface_width_scale_pct1000("Lucida Sans Unicode", true, false),
+            100_000
+        );
         // Both of Verdana's land within `1%` of no correction at all,
         // which is the reason it changed families: these are the numbers
         // of a face that genuinely matches, not of a correction that
@@ -3744,8 +3821,8 @@ mod tests {
     #[test]
     fn typeface_width_scale_trims_and_ignores_ascii_case() {
         assert_eq!(
-            typeface_width_scale_pct1000("  lucida sans UNICODE  ", false, false),
-            96_620
+            typeface_width_scale_pct1000("  cAmBrIa  ", false, false),
+            103_954
         );
         assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 99_184);
     }
@@ -3874,7 +3951,7 @@ mod tests {
     fn family_for_typeface_maps_lucida_sans_unicode_to_the_nearest_bundled_face() {
         assert_eq!(
             family_for_typeface("Lucida Sans Unicode"),
-            FontFamily::DejaVuSans
+            FontFamily::DejaVuSansLucida
         );
         // The Arial block is unchanged by THIS intake. `Arial Black` and
         // `Verdana` have since joined DejaVu Sans on their own merits --
@@ -3953,17 +4030,107 @@ mod tests {
         }
     }
 
-    /// **This family's width correction points the other way**, and that
-    /// is load-bearing: the Arial-metric rows in
-    /// [`typeface_width_scale_pct1000`] grow advances because the
-    /// substitute is narrower than the authored face, while DejaVu Sans
-    /// is slightly WIDER than Lucida Sans Unicode and has to be shrunk. A
-    /// later edit that "normalised" this row above `100_000` would
-    /// silently re-break every wrap this intake fixed.
+    /// **The Lucida stand-in is DejaVu Sans Regular set at Lucida Sans Unicode's own advance widths.** A uniform ratio put a line's total width
+    /// back and left every glyph where it was not: `e` and `a` 6% too wide, `i`, `l` and `f` 8% too narrow, 3 px of pen error on average at
+    /// 24 px. The numbers below are Lucida's advances (2048 to the em) against DejaVu's, on the glyphs the corpus sets most; the outlines are
+    /// still DejaVu's.
     #[test]
-    fn the_lucida_correction_shrinks_where_the_arial_metric_ones_grow() {
+    fn the_lucida_stand_in_is_dejavu_sans_set_at_lucidas_advances() {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let advance = |font: &[u8], text: &str| {
+            RustybuzzShaper.shape(font, text).expect("shaped").glyphs[0].x_advance
+        };
+        let stand_in = resolve_face(FontFamily::DejaVuSansLucida, false, false);
+        assert_eq!(
+            stand_in.len(),
+            DEJAVU_SANS_REGULAR.len(),
+            "the same file, its advance widths edited in place"
+        );
+        for (text, dejavu, lucida) in [
+            ("e", 1260, 1141),
+            ("a", 1255, 1131),
+            ("i", 569, 592),
+            ("f", 721, 753),
+            ("S", 1300, 1103),
+            ("m", 1995, 1912),
+            (" ", 651, 648),
+        ] {
+            assert_eq!(
+                advance(DEJAVU_SANS_REGULAR, text),
+                dejavu,
+                "DejaVu {text:?}"
+            );
+            assert_eq!(advance(stand_in, text), lucida, "Lucida stand-in {text:?}");
+        }
+        // A glyph Lucida does not have keeps DejaVu's advance (U+2800, the blank Braille pattern).
+        assert_eq!(
+            advance(stand_in, "\u{2800}"),
+            advance(DEJAVU_SANS_REGULAR, "\u{2800}")
+        );
+        // Lucida has no bold of its own: those combinations stay the unedited DejaVu files.
+        assert_eq!(
+            resolve_face(FontFamily::DejaVuSansLucida, true, false),
+            DEJAVU_SANS_BOLD
+        );
+        assert_eq!(
+            resolve_face(FontFamily::DejaVuSansLucida, true, true),
+            DEJAVU_SANS_BOLD_ITALIC
+        );
+        // The slanted runs PowerPoint synthesises from Lucida's regular keep its advances: the oblique takes the regular's numbers.
+        let oblique = resolve_face(FontFamily::DejaVuSansLucida, false, true);
+        assert_eq!(oblique.len(), DEJAVU_SANS_ITALIC.len());
+        for (text, lucida) in [
+            ("e", 1141),
+            ("a", 1131),
+            ("i", 592),
+            ("f", 753),
+            ("S", 1103),
+        ] {
+            assert_eq!(
+                advance(oblique, text),
+                lucida,
+                "Lucida oblique stand-in {text:?}"
+            );
+        }
+        // Verdana and Arial Black are other designs on the same files and keep them untouched.
+        assert_eq!(
+            resolve_face(family_for_typeface("Verdana"), false, false),
+            DEJAVU_SANS_REGULAR
+        );
+    }
+
+    /// `with_advances` edits one table in place and refuses what it cannot read: the bytes keep their length, a glyph with no `hmtx` entry of
+    /// its own is skipped, and a buffer that is no sfnt gives `None` rather than a panic (REL-REQ-5).
+    #[test]
+    fn with_advances_edits_hmtx_in_place_and_refuses_junk() {
+        assert!(with_advances(&[0u8; 12], &[(1, 100)]).is_none());
+        assert!(with_advances(&[], &[]).is_none());
+        let edited =
+            with_advances(DEJAVU_SANS_REGULAR, &[(72, 777), (u16::MAX, 5)]).expect("a real sfnt");
+        assert_eq!(edited.len(), DEJAVU_SANS_REGULAR.len());
+        let differing = edited
+            .iter()
+            .zip(DEJAVU_SANS_REGULAR)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            (1..=2).contains(&differing),
+            "one big-endian u16 changed (1260 -> 777 differs in at most both bytes): {differing}"
+        );
+    }
+
+    /// **This family's width correction pointed the other way** (DejaVu
+    /// Sans is slightly WIDER than Lucida Sans Unicode, so the uniform
+    /// ratio was `0.9662`, where the Arial-metric rows in
+    /// [`typeface_width_scale_pct1000`] grow advances because their
+    /// substitute is narrower) and **is gone**: the Lucida stand-in is set
+    /// at Lucida's own advance widths glyph by glyph, which a uniform
+    /// ratio on top of would shrink a second time. The Arial-metric rows
+    /// still grow, and Verdana's still sits just under `1.0`.
+    #[test]
+    fn the_lucida_ratio_is_gone_and_the_arial_metric_ones_still_grow() {
         let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false, false);
-        assert!(lucida < 100_000, "DejaVu Sans is wider than Lucida: {lucida}");
+        assert_eq!(lucida, 100_000, "exact advances need no ratio");
         for wider in ["Arial Black", "Tahoma", "Cambria", "Century Gothic"] {
             assert!(
                 typeface_width_scale_pct1000(wider, true, false) > 100_000,
