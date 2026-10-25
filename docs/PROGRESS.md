@@ -4,6 +4,20 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The 2-D grid for Times New Roman, Arial and Lucida Sans Unicode** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The same
+  `gen_outline_grid.py` run over the other faces' regular and bold tables
+  (`TIMES_NEW_ROMAN`, `TIMES_NEW_ROMAN_BOLD`, `ARIAL`, `ARIAL_BOLD`,
+  `LUCIDA_SANS_UNICODE`; 194-198 of 197-198 glyphs each; the fitted/base
+  distance left is 0.11 for Times, 0.05 for Arial, 0.07 for Lucida, against
+  0.05 for Calibri): **-8.75 over 186 slides** (585.523 -> 576.771; 179
+  better, 7 worse by 0.044 in all, none by more than 0.018), by dominant
+  face: Times New Roman -3.91 (54 slides, 6.4% of what they carried), Lucida
+  -2.54 (25 slides), Arial -2.16 (89 slides). The identical 45541/45545 decks
+  gain 0.12-0.22 a slide each. Data only (no engine code since the previous
+  entry); full workspace tests 3,481 passed, 0 failed. The italics and Courier
+  New remain.
+
 - **A 2-D residual grid per glyph, on top of the two 1-D warps: Calibri and
   Calibri Bold** (branch `fidelity/vertical-glyph-fit`, on the entries below;
   not merged). The outline warps move a glyph along x and along its height
