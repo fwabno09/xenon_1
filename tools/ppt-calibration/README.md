@@ -202,7 +202,7 @@ use: Calibri against Carlito agree to the unit on the letter, digit, space and p
 1 200 letter pairs), and disagree only on the 15 pairs holding a hyphen-minus -- Calibri, in all four weights and Light, has no kerning there, Carlito
 has up to -160 units (`xenon_core::fonts::kern_exemptions_for_font`). Arial/Liberation Sans and Times New Roman/Tinos agree on every class;
 Cambria/Caladea differ on hyphen and space pairs (taking them out is corpus-neutral); Verdana/DejaVu Sans, Tahoma/Liberation Sans and Georgia (no
-kerning at all, where the generic fallback Carlito has 261 letter pairs) differ pair by pair.
+kerning at all, where the generic fallback Carlito has 261 letter pairs) differ pair by pair. **Lucida Sans Unicode** (`XENON_PAIR_FONT=l_10646.ttf gen_pair_list.py corpus_pairs.csv OUT.csv 2`, 1 829 pairs, 100 pt): PowerPoint sets NO kerning on any pair (every pair is its first character's plain advance), where DejaVu Sans kerns 131 of them (`Te` -348 units, `r.` -188 ... on 15 500 corpus letter-pair uses): the stand-in is exempt from every pair (`KernExemptions::every_pair`, -20.08).
 
 Character positions (`measure_char_lefts.ps1`, `char_advances.rs`, `report_char_lefts.py`): the same oracle on a whole styled line instead of a pair --
 `Characters(i, 1).BoundLeft` for every character i of one text box holding the runs of a RUNS csv (`bold,underline,cps`) in one face at one size

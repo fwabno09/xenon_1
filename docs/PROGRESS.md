@@ -4,6 +4,69 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint sets no kerning in Lucida Sans Unicode, so its stand-in kerns
+  no pair** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). The pair-kerning oracle (`measure_pair_kerning.ps1`, 100 pt, the
+  corpus's own 1,829 pairs and 148 characters): in Lucida Sans Unicode every
+  pair is its first character's plain advance, kern 0, all 1,829. The DejaVu
+  Sans under the stand-in kerns 131 of them -- `Te` -348 font units, `r.`
+  -188, `Fo` -73, `re` -45, `ex` -36 -- on 15,500 corpus occurrences of letter
+  pairs, 0.033 em a pair on average: "Rev. Dr. Robert Schuller" ended 10 px
+  short over 486 px (`aascu` 5864 slide 34), and every line of Lucida text
+  drifted left along its length. (`report_pair_kerning.py` against
+  `pair_kern.rs` on `DejaVuSans.ttf`; units are 2048ths of an em on both.)
+
+  LANDED: `KernExemptions::every_pair`, told from the face's BYTES (the only
+  thing the shaping seam is handed): `kern_exemptions_for_font` answers it for
+  the derived Lucida face by address, without building the face (the
+  `OnceLock` is a module static now and `is_lucida_metric_dejavu` asks it).
+  Plain DejaVu Sans (Verdana) keeps its kerning, and so does every other face.
+  Test `the_lucida_stand_in_gets_every_pair_its_plain_advance_back` pins six
+  pairs, premise included.
+
+  **Measured over all 3,383 points: 22 slides change, all 22 better (-20.08,
+  corpus 669.40 -> 649.32).** `aascu` 5864 slide 6 6.37 -> 2.16 (-4.21),
+  `GeomLec1` slide 14 3.64 -> 1.10 (-2.54), `aascu` slide 14 4.10 -> 1.85,
+  slide 2 2.78 -> 1.15, `GeomLec1` slide 8 -1.26. Full workspace: 3,456
+  passed, 0 failed.
+
+  **Left in the Lucida decks:** the SmartArt text of `GeomLec1` slide 9
+  (PowerPoint lays it out again from the data model: smaller and lighter than
+  the cached drawing's 24 pt bold), the charts of `aascu` 5864 (slides 5 to 9,
+  11, 16: per-series data labels, bold axis text, auto-scaled axes, bar
+  outlines, rotated category labels), hinted small text.
+- **A bold run of a one-weight face is each glyph smeared to the right**
+  (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  Lucida Sans Unicode has one weight and PowerPoint bolds it itself. The
+  engine drew a bold Lucida run in the regular's weight (selecting DejaVu's
+  real bold had cost +51 over 16 slides, and a stroke-based faux bold, tried
+  before the warp, found nothing).
+
+  **Measured on PowerPoint's own exports of the face** (`gen_width_decks.py`
+  styles `lu_r` / `lu_b` at 10 to 96 pt, `report_synth_style.py`; and a throw-
+  away fit: the regular's export shifted right by `a`, united with itself,
+  against the bold export, the best `a` per size). The bold is NOT a symmetric
+  thickening: left edges and the pen stay, every glyph grows to the RIGHT, by
+  **1.5 px at every size PowerPoint hints (10 to 22 pt, 13 to 29 px to the em;
+  1.25 and 1.75 were worse by 5 to 10%) and by a 64th of the em above it**
+  (0.5 to 0.75 px at 23 to 32 pt, 1.0 at 36 and 48 pt, 2.0 at 96 pt). Ink area
+  x1.5 to x1.75 at 10 pt, x1.16 to x1.19 from 24 pt up. Symmetric boxes and
+  disks were never in the best six at any size; the string extents grow only
+  by the smear at the last glyph.
+
+  LANDED: `GlyphZones::synthetic_bold` (true for `LUCIDA_SANS_UNICODE` only; a
+  test pins it to `fonts::authored_face_has_no_bold` for every face the table
+  answers) and `paint_glyph_run` appending a copy of the glyph's path shifted
+  by `synthetic_bold_smear(ppem)` to it: two contours wound the same way, so
+  the winding fill is their union. Test `a_synthetic_bold_run_is_each_glyph_
+  smeared_to_the_right` on Ahem's one-em squares (the rasteriser covers a
+  pixel in quarters, so it checks to an eighth).
+
+  **Measured over all 3,383 points: 16 slides change, 11 better, 5 worse (+0.26
+  at most), net -2.99 (corpus 672.39 -> 669.40).** `GeomLec1` slides 12 and 13
+  -1.07, -0.93. The worse ones are slides whose bold text is something else's
+  problem: slide 9's SmartArt text is `b="1"` in the data model and draws
+  lighter in PowerPoint's own layout (a SmartArt text-path question).
 - **A Lucida italic run is the regular stand-in sheared by PowerPoint's own
   0.342, not DejaVu Oblique's 0.194** (branch `fidelity/vertical-glyph-fit`,
   on the entries below; not merged). Lucida Sans Unicode has no italic file:
