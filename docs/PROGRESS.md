@@ -4,6 +4,26 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Arial's italics get their warps; Cambria's, measured, are left out**
+  (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  Arial Italic and Arial Bold Italic on Liberation Sans Italic and Bold
+  Italic, fitted the way the other italics are (the engine's shift of 24 and
+  29 thousandths of an em taken back out of the real glyph first), 198 glyphs
+  each; the generator's `ITALICS` holds all eight faces now. The selector
+  rows: the upright Arial zones with the italic file, and Arial Bold Italic's
+  own zones with the bold italic file. **Measured over all 3,383 points: 30
+  slides change, 27 better (-7.16), none worse; net -7.16 (corpus 738.01 ->
+  730.85).** Arial slides -6.95 over 28 (-20% of their blur): `alterman`
+  slides 7, 3, 6, 8, 16 (-0.69, -0.65, -0.60, -0.49, -0.40), the deck whose
+  italic shift started this line of work.
+
+  **Cambria, measured and not wired:** the x-and-y warp for Cambria and
+  Cambria Bold on Caladea (198 glyphs each, fitted-to-base distance 0.16 and
+  0.17) changes 9 slides for a net +0.03: eight better by -0.39 in all, and
+  `tdf114848` slide 2 worse by +0.42, the WordArt slide whose text is bent by
+  a preset warp the glyph warp then moves again. Nothing of it was kept;
+  `UNWIRED` still names Cambria for the generator.
+
 - **The six italic faces get their warps** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). An italic
   run draws from the substitute's italic file (Carlito Italic, Tinos Italic,
