@@ -75,8 +75,10 @@ ITALICS = {
     "TIMES_NEW_ROMAN_BOLD_ITALIC": (os.path.join(WIN, "timesbi.ttf"), 0, os.path.join(ASSETS, "tinos", "Tinos-BoldItalic.ttf"), (11, 0)),
     "COURIER_NEW_ITALIC": (os.path.join(WIN, "couri.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-Italic.ttf"), (66, 0)),
     "COURIER_NEW_BOLD_ITALIC": (os.path.join(WIN, "courbi.ttf"), 0, os.path.join(ASSETS, "cousine", "Cousine-BoldItalic.ttf"), (62, 0)),
+    "ARIAL_ITALIC": (os.path.join(WIN, "ariali.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-Italic.ttf"), (24, 0)),
+    "ARIAL_BOLD_ITALIC": (os.path.join(WIN, "arialbi.ttf"), 0, os.path.join(ASSETS, "liberation-sans", "LiberationSans-BoldItalic.ttf"), (29, 0)),
 }
-# fitted as an AFFINE map Cambria measured WORSE over the corpus (+0.45 over 9 slides): not wired, and not tried as a warp
+# Cambria: +0.45 over 9 slides as an AFFINE fit, +0.03 as a warp (eight slides -0.39, the WordArt slide `tdf114848` 2 +0.42): not wired
 UNWIRED = {
     "CAMBRIA": (os.path.join(WIN, "cambria.ttc"), 0, os.path.join(ASSETS, "caladea", "Caladea-Regular.ttf")),
     "CAMBRIA_BOLD": (os.path.join(WIN, "cambriab.ttf"), 0, os.path.join(ASSETS, "caladea", "Caladea-Bold.ttf")),
