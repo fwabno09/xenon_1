@@ -7053,6 +7053,30 @@ impl ChartPaintCtx<'_> {
         id
     }
 
+    /// One series line segment at a real width and with round caps and joins, so consecutive segments of one polyline meet without a
+    /// notch -- a line series' stroke (the hairline of [`Self::diagonal_segment`] is a gridline's or a spoke's).
+    fn series_segment(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        color: Rgba8,
+        width_emu: i64,
+    ) -> ObjectId {
+        let id = self.diagonal_segment(x0, y0, x1, y1, color);
+        self.widths.push((id, width_emu));
+        self.styles.push((
+            id,
+            StrokeStyle {
+                cap: xenon_raster::backend::LineCap::Round,
+                join: xenon_raster::backend::LineJoin::Round,
+                ..StrokeStyle::default()
+            },
+        ));
+        id
+    }
+
     /// A stroke-only axis-aligned rectangle at a real, authored width —
     /// the chart-space outline (`c:chartSpace/c:spPr/a:ln`), and the
     /// only chart element with a width of its own.
@@ -8365,12 +8389,7 @@ fn paint_line(
         })
         .collect();
 
-    let x_at = |i: usize| -> i64 {
-        if n <= 1 {
-            return (px0 + px1) / 2;
-        }
-        px0 + round_emu(i128::from(i as i64) * i128::from(px1 - px0), i128::from((n - 1) as i64))
-    };
+    let x_at = |i: usize| -> i64 { line_point_x(i, n, px0, px1, chart.cross_between_mid_cat) };
     let y_at = |v: i64| -> i64 {
         let vc = v.clamp(axis_min, axis_max);
         py1 - round_emu(i128::from(vc - axis_min) * i128::from(py1 - py0), i128::from(range))
@@ -8378,21 +8397,51 @@ fn paint_line(
 
     for (j, ser) in chart.series.iter().enumerate() {
         let color = series_colors[j];
+        let width = ser.line_width_emu.unwrap_or(CHART_SERIES_LINE_W_EMU);
         let mut prev: Option<(i64, i64)> = None;
         for i in 0..n {
             let v = ser.values.get(i).copied().unwrap_or(0);
             let pt = (x_at(i), y_at(v));
-            if let Some((px, py)) = prev {
-                ctx.diagonal_segment(px, py, pt.0, pt.1, color);
+            if let (Some((px, py)), false) = (prev, ser.line_none) {
+                ctx.series_segment(px, py, pt.0, pt.1, color, width);
             }
             prev = Some(pt);
         }
     }
+    // Markers: a series' own `c:marker` wins; with the chart's `c:marker val="1"` and none of its own it takes PowerPoint's automatic
+    // symbol for its position.
+    for (j, ser) in chart.series.iter().enumerate() {
+        let Some((symbol, size_pt, fill, outline)) =
+            series_marker(chart, ser, j, series_colors[j], clr_map, scheme)
+        else {
+            continue;
+        };
+        for i in 0..n {
+            let plotted = ser
+                .present
+                .get(i)
+                .copied()
+                .unwrap_or(ser.present.is_empty());
+            if !plotted || ser.marker_off_points.contains(&i) {
+                continue;
+            }
+            let v = ser.values.get(i).copied().unwrap_or(0);
+            ctx.marker_symbol(
+                x_at(i),
+                y_at(v),
+                size_pt * EMU_PER_POINT,
+                symbol,
+                fill,
+                outline,
+            );
+        }
+    }
 
-    // A line/scatter chart's categories sit ON their tick, not in the
-    // middle of a slot, so the width each one has to itself is the
-    // tick-to-tick spacing.
-    let tick_slot = if n > 1 {
+    // Between ticks (`c:crossBetween val="between"`) a category owns its whole slot; on a tick (`midCat`) the width each one has to
+    // itself is the tick-to-tick spacing.
+    let tick_slot = if !chart.cross_between_mid_cat {
+        (px1 - px0) / (n as i64).max(1)
+    } else if n > 1 {
         (px1 - px0) / (n as i64 - 1)
     } else {
         px1 - px0
@@ -8411,6 +8460,75 @@ fn paint_line(
         );
     }
     paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
+}
+
+/// PowerPoint's width for a line series that authors none: 2.25 pt (measured on `poi_line-chart`'s export: three rows of ink).
+const CHART_SERIES_LINE_W_EMU: i64 = 28_575;
+
+/// PowerPoint's AUTOMATIC marker symbols, in series order (Excel's cycle: diamond, square, triangle, x, star, circle; the last
+/// three paint as circles here, the only shape [`MarkerSymbol::Other`] has), and their size in points.
+const CHART_AUTO_MARKERS: [MarkerSymbol; 6] = [
+    MarkerSymbol::Diamond,
+    MarkerSymbol::Square,
+    MarkerSymbol::Triangle,
+    MarkerSymbol::Other,
+    MarkerSymbol::Other,
+    MarkerSymbol::Circle,
+];
+const CHART_AUTO_MARKER_SIZE_PT: i64 = 5;
+
+/// The marker a line series is drawn with: its own `c:marker` (symbol, size, fill, ring), else -- when the chart's `c:marker val="1"`
+/// turns them on -- the automatic symbol of its position in the series' own colour. `None` for no marker.
+fn series_marker(
+    chart: &RawChart,
+    ser: &crate::chart::RawChartSeries,
+    index: usize,
+    color: Rgba8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<(MarkerSymbol, i64, Rgba8, Option<Rgba8>)> {
+    match &ser.marker {
+        Some(marker) if matches!(marker.symbol, MarkerSymbol::None) => None,
+        Some(marker) => {
+            let fill = marker.fill.as_ref().map_or(color, |f| {
+                resolve_chart_color(Some(f), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme)
+            });
+            let outline = marker.outline.as_ref().map(|f| {
+                resolve_chart_color(Some(f), 0, ChartPalette::AUTHORED_ONLY, clr_map, scheme)
+            });
+            Some((
+                marker.symbol,
+                marker.size_pt.unwrap_or(CHART_MARKER_DEFAULT_SIZE_PT),
+                fill,
+                outline,
+            ))
+        }
+        None if chart.line_chart_markers => Some((
+            CHART_AUTO_MARKERS[index % CHART_AUTO_MARKERS.len()],
+            CHART_AUTO_MARKER_SIZE_PT,
+            color,
+            None,
+        )),
+        None => None,
+    }
+}
+
+/// The x of point `i` of `n` on a line chart whose plot spans `px0..px1`: the CENTRE of its category slot when the value axis crosses
+/// between categories (`c:crossBetween val="between"`, PowerPoint's own default for a line chart: `poi_line-chart`'s export starts its
+/// line at 1/8 of the plot width), on its tick when it crosses ON one (`midCat`: the first point on the left edge, the last on the right).
+fn line_point_x(i: usize, n: usize, px0: i64, px1: i64, mid_cat: bool) -> i64 {
+    if n <= 1 {
+        return (px0 + px1) / 2;
+    }
+    let (i, n) = (i as i64, n as i64);
+    if mid_cat {
+        px0 + round_emu(i128::from(i) * i128::from(px1 - px0), i128::from(n - 1))
+    } else {
+        px0 + round_emu(
+            i128::from(2 * i + 1) * i128::from(px1 - px0),
+            i128::from(2 * n),
+        )
+    }
 }
 
 /// ECMA's own documented default for `c:marker/c:size@val`
@@ -8523,7 +8641,8 @@ fn paint_combo_overlays(
                     }
                     let pt = (x_at(i), y_at(ser.values.get(i).copied().unwrap_or(0)));
                     if let Some((qx, qy)) = prev {
-                        ctx.diagonal_segment(qx, qy, pt.0, pt.1, color);
+                        let width = ser.line_width_emu.unwrap_or(CHART_SERIES_LINE_W_EMU);
+                        ctx.series_segment(qx, qy, pt.0, pt.1, color, width);
                     }
                     prev = Some(pt);
                 }
@@ -24387,6 +24506,86 @@ mod chart_text_style_tests {
     /// `c:chartSpace` and no title style, and PowerPoint draws its
     /// title at 21.6pt -- 120%. `poi_chart-slide-bg.pptx` authors
     /// `sz="1862"` on `c:title` itself, and that is what shows.
+    /// A line series with no `c:marker` of its own takes PowerPoint's automatic symbol for its position when the chart switches markers on
+    /// (diamond, square, triangle, ...), at 5 pt; one that authors a symbol keeps it and its size; `none` stays none; and a chart with the
+    /// switch off draws no marker for a series that authors none.
+    /// REQ: CHT-REQ-7 (line markers)
+    #[test]
+    fn a_line_series_takes_the_automatic_marker_of_its_position_only_when_the_chart_turns_them_on()
+    {
+        use crate::chart::{ChartMarker, RawChartSeries};
+        let series = |marker: Option<ChartMarker>| RawChartSeries {
+            name: None,
+            values: vec![1],
+            x_values: None,
+            color: None,
+            present: vec![true],
+            marker,
+            marker_off_points: vec![],
+            line_none: false,
+            line_width_emu: None,
+        };
+        let chart_with = |markers: bool| {
+            let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:marker val="MARK"/></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#;
+            let xml = String::from_utf8_lossy(xml).replace("MARK", if markers { "1" } else { "0" });
+            let tree = xenon_xml::rawtree::RawTree::parse(
+                xml.as_bytes(),
+                &xenon_xml::guard::XmlLimits::default(),
+            )
+            .expect("parses");
+            crate::chart::parse_chart_space(&tree).expect("parses")
+        };
+        let clr_map = ClrMap::default();
+        let scheme = ColorScheme::default();
+        let on = chart_with(true);
+        let off = chart_with(false);
+        let pick = |chart: &RawChart, marker: Option<ChartMarker>, i: usize| {
+            series_marker(chart, &series(marker), i, Rgba8::BLACK, &clr_map, &scheme)
+                .map(|(symbol, size, _, _)| (symbol, size))
+        };
+        assert_eq!(pick(&on, None, 0), Some((MarkerSymbol::Diamond, 5)));
+        assert_eq!(pick(&on, None, 1), Some((MarkerSymbol::Square, 5)));
+        assert_eq!(pick(&on, None, 2), Some((MarkerSymbol::Triangle, 5)));
+        assert_eq!(
+            pick(&on, None, 6),
+            Some((MarkerSymbol::Diamond, 5)),
+            "the cycle repeats"
+        );
+        assert_eq!(pick(&off, None, 0), None);
+        let own = ChartMarker {
+            symbol: MarkerSymbol::Square,
+            size_pt: Some(9),
+            fill: None,
+            outline: None,
+        };
+        assert_eq!(
+            pick(&on, Some(own.clone()), 0),
+            Some((MarkerSymbol::Square, 9))
+        );
+        let none = ChartMarker {
+            symbol: MarkerSymbol::None,
+            ..own
+        };
+        assert_eq!(pick(&on, Some(none), 0), None);
+    }
+
+    /// A line chart's point `i` of `n` sits at the centre of its slot when the value axis crosses BETWEEN categories (the default) and on
+    /// its tick when it crosses on one (`midCat`): four points over a plot of 800 land at 100, 300, 500, 700 and at 0, 267, 533, 800.
+    /// REQ: CHT-REQ-7 (line geometry)
+    #[test]
+    fn line_points_sit_at_slot_centres_between_ticks_and_on_the_ticks_at_mid_cat() {
+        let between: Vec<i64> = (0..4).map(|i| line_point_x(i, 4, 0, 800, false)).collect();
+        assert_eq!(between, vec![100, 300, 500, 700]);
+        let on_ticks: Vec<i64> = (0..4).map(|i| line_point_x(i, 4, 0, 800, true)).collect();
+        assert_eq!(on_ticks, vec![0, 267, 533, 800]);
+        assert_eq!(
+            line_point_x(0, 1, 100, 300, false),
+            200,
+            "one point: the middle"
+        );
+        assert_eq!(line_point_x(0, 1, 100, 300, true), 200);
+    }
+
     #[test]
     fn chart_title_size_is_the_authored_one_else_120_percent_of_the_labels() {
         let auto = ChartTextStyle::default();

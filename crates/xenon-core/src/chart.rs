@@ -590,6 +590,9 @@ pub struct RawChartSeries {
     /// connecting polyline anyway would draw a red zig-zag across a chart
     /// PowerPoint renders as loose dots.
     pub line_none: bool,
+    /// `c:ser/c:spPr/a:ln@w` in EMU, when authored (and positive): the line's own width. `None`: PowerPoint's default for a line series,
+    /// 2.25 pt, which the painter supplies.
+    pub line_width_emu: Option<i64>,
 }
 
 /// One additional `c:plotArea` chart-type element beyond the first — the
@@ -912,6 +915,13 @@ pub struct RawChart {
     /// axes of a chart routinely differ (`poi_aascu` slide 8: categories 20 pt bold, values 16 pt bold; slide 9: 10 pt and 20 pt), so the
     /// painter reads these two for the label class each one owns.
     pub cat_style: ChartTextStyle,
+    /// `c:valAx/c:crossBetween@val == "midCat"`: the value axis crosses the category axis ON a tick, so a line chart's first and last
+    /// points sit on the plot's edges. `false` for `between` (and for an absent element): the axis crosses BETWEEN two categories and
+    /// every point sits at the centre of its slot -- what PowerPoint writes for an ordinary line chart.
+    pub cross_between_mid_cat: bool,
+    /// `c:lineChart/c:marker@val == "1"`: markers are on for the chart, so a series that authors no `c:marker` of its own is drawn with
+    /// PowerPoint's AUTOMATIC symbol for its position (diamond, square, triangle, ...). `false` for any other chart type.
+    pub line_chart_markers: bool,
     /// The value axis' own text style: `c:valAx/c:txPr` over `c:chartSpace`'s (see [`Self::cat_style`]).
     pub val_style: ChartTextStyle,
     /// The chart title's own style — `c:title`'s own `c:txPr` over
@@ -1358,6 +1368,16 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     };
     let cat_style = axis_style_of(b"catAx");
     let val_style = axis_style_of(b"valAx");
+    let line_chart_markers = matches!(kind, ChartKind::Line)
+        && direct_child_by_local(tree, type_node, b"marker")
+            .and_then(|n| element_attr_utf8(tree, n, b"val"))
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    let cross_between_mid_cat = direct_children_by_local(tree, plot_area, b"valAx")
+        .into_iter()
+        .next()
+        .and_then(|axis| direct_child_by_local(tree, axis, b"crossBetween"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_some_and(|v| v.trim() == "midCat");
     let bar_data_labels = bar_data_labels.map(|style| style.or(&space_style));
     let title_style = direct_child_by_local(tree, chart, b"title")
         .map(|t| tx_pr_style(tree, t))
@@ -1437,6 +1457,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         bar_data_labels_integer,
         label_style,
         cat_style,
+        cross_between_mid_cat,
+        line_chart_markers,
         val_style,
         title_style,
         // Only `load_chart` can see the chart part's own rel graph; a
@@ -1749,6 +1771,11 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, Vec<ChartTitlePara
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .as_deref()
         == Some("1");
+    // A `c:title/c:tx/c:rich` is AUTHORED text even when it holds none: the title was emptied, and paints nothing.
+    let rich_authored = direct_child_by_local(tree, chart, b"title")
+        .and_then(|title| direct_child_by_local(tree, title, b"tx"))
+        .and_then(|tx| direct_child_by_local(tree, tx, b"rich"))
+        .is_some();
     let paras = direct_child_by_local(tree, chart, b"title")
         .and_then(|title| {
             let tx = direct_child_by_local(tree, title, b"tx")?;
@@ -1821,7 +1848,7 @@ fn title_of(tree: &RawTree, chart: usize) -> (Option<String>, Vec<ChartTitlePara
         .map(|p| p.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let explicit_title = (!joined.is_empty()).then_some(joined);
+    let explicit_title = (rich_authored || !joined.is_empty()).then_some(joined);
     (explicit_title, paras, auto_title_deleted)
 }
 
@@ -1922,6 +1949,11 @@ fn parse_series_of(
         let line_none = direct_child_by_local(tree, ser, b"spPr")
             .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
             .is_some_and(|ln| direct_child_by_local(tree, ln, b"noFill").is_some());
+        let line_width_emu = direct_child_by_local(tree, ser, b"spPr")
+            .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+            .and_then(|ln| element_attr_utf8(tree, ln, b"w"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|w| *w > 0);
         let value_tag: &[u8] = if matches!(kind, ChartKind::Scatter) {
             b"yVal"
         } else {
@@ -1945,6 +1977,7 @@ fn parse_series_of(
             marker,
             marker_off_points,
             line_none,
+            line_width_emu,
         });
     }
     series
@@ -2899,6 +2932,83 @@ mod tests {
         assert_eq!(bare.cat_style.bold, None);
         assert_eq!(bare.label_style.sz_centipt, Some(1000));
         assert_eq!(bare.legend_style.sz_centipt, Some(1600));
+    }
+
+    /// **A `c:title` whose `c:tx/c:rich` holds no text is an EMPTIED title: PowerPoint paints nothing for it, where a `c:title` with no
+    /// `c:tx` at all is the auto title** (the lone series' name, or "Chart Title"). `poi_aascu` slide 9's chart authors a rich title that
+    /// is one empty paragraph (`a:endParaRPr` only); PowerPoint's export shows no title, and this renderer painted the series name
+    /// ("Total Enrollment (Millions)") across the slide's own heading.
+    /// REQ: CHT-REQ-9 (chart title)
+    #[test]
+    fn an_emptied_rich_title_is_no_title_where_a_bare_title_element_is_the_auto_title() {
+        let chart_of = |title: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart>{title}<c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses")
+        };
+        let emptied = chart_of(
+            r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US" sz="2000"/></a:p></c:rich></c:tx><c:layout/></c:title>"#,
+        );
+        assert_eq!(
+            emptied.explicit_title.as_deref(),
+            Some(""),
+            "authored, and empty"
+        );
+        assert!(emptied.title_paras.is_empty());
+        let bare = chart_of(r#"<c:title><c:layout/></c:title>"#);
+        assert_eq!(bare.explicit_title, None, "no c:tx: the auto title applies");
+        let worded = chart_of(
+            r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>"#,
+        );
+        assert_eq!(worded.explicit_title.as_deref(), Some("Sales"));
+    }
+
+    /// **`c:valAx/c:crossBetween`** says where a line chart's points sit: `between` (what PowerPoint writes for every ordinary line chart)
+    /// puts each point at the CENTRE of its category slot, `midCat` on the tick, so the first and last points are on the plot's edges.
+    /// `poi_line-chart`'s export starts its line at 1/8 of the plot width, not at the left edge. The default is `between`.
+    /// REQ: CHT-REQ-7 (line geometry)
+    #[test]
+    fn the_value_axis_says_whether_line_points_sit_between_ticks_or_on_them() {
+        let chart_of = |cross: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:lineChart><c:valAx>{cross}</c:valAx></c:plotArea></c:chart></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses")
+        };
+        assert!(!chart_of(r#"<c:crossBetween val="between"/>"#).cross_between_mid_cat);
+        assert!(chart_of(r#"<c:crossBetween val="midCat"/>"#).cross_between_mid_cat);
+        assert!(!chart_of("").cross_between_mid_cat, "absent: between");
+    }
+
+    /// **A line series' own width and the chart's marker switch.** `c:ser/c:spPr/a:ln@w` is the line's width in EMU (absent: PowerPoint's
+    /// 2.25 pt default is the painter's); `c:lineChart/c:marker@val="1"` says every series without a `c:marker` of its own gets
+    /// PowerPoint's automatic symbol (`poi_aascu` slide 9: diamonds on a series that authors none).
+    /// REQ: CHT-REQ-7 (line geometry)
+    #[test]
+    fn a_line_series_keeps_its_width_and_the_chart_keeps_its_marker_switch() {
+        let chart_of = |marker_flag: &str, ln: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/>{ln}<c:val><c:numRef><c:f>x</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser>{marker_flag}</c:lineChart></c:plotArea></c:chart></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses")
+        };
+        let wide = chart_of(
+            r#"<c:marker val="1"/>"#,
+            r#"<c:spPr><a:ln w="57150"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></c:spPr>"#,
+        );
+        assert_eq!(wide.series[0].line_width_emu, Some(57_150));
+        assert!(wide.line_chart_markers);
+        let plain = chart_of("", "");
+        assert_eq!(
+            plain.series[0].line_width_emu, None,
+            "absent: the painter's default"
+        );
+        assert!(!plain.line_chart_markers);
+        assert!(!chart_of(r#"<c:marker val="0"/>"#, "").line_chart_markers);
     }
 
     /// A non-bar chart never consults the two fields, so they stay at a
