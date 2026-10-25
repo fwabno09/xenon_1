@@ -13311,7 +13311,7 @@ mod tests {
         );
         assert_eq!(
             styles[1].family,
-            FontFamily::Caladea,
+            FontFamily::CaladeaCambria,
             "run 1's own \"Cambria\" must resolve independently, not run 0's Cousine"
         );
         assert_eq!(
@@ -13611,8 +13611,8 @@ mod tests {
         };
         let face = word_art_run_face(&shape, &run, &scheme);
         assert!(
-            face.is_some_and(|f| f == crate::fonts::CALADEA_REGULAR),
-            "the theme's Cambria is painted in the bundled Caladea, so the fit must measure there"
+            face.is_some_and(|f| f == crate::fonts::resolve_face(FontFamily::CaladeaCambria, false, false)),
+            "the theme's Cambria is painted in the bundled Caladea (at Cambria's advances), so the fit must measure there"
         );
         assert!(
             face.is_some_and(|f| f != CARLITO_REGULAR),

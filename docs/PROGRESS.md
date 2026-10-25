@@ -4,6 +4,50 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Palatino and Cambria are set at their own advance widths, glyph by
+  glyph** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). Two more typefaces whose bundled stand-in had been fitted with ONE
+  uniform width ratio get the Lucida treatment: the real face's advance for
+  every glyph it shares by codepoint with the stand-in, written over a copy
+  of the stand-in's `hmtx` once (`fonts::with_advances`, `derived_face`), so
+  shaping, measuring, wrapping and the painter's pen walk read the right
+  numbers with no ratio threaded through the 64 sites that carry one. The
+  tables (`advance_tables.rs`, generated) come from
+  `tools/ppt-calibration/gen_advance_table.py`, now generic: each table is
+  (real face file, stand-in file) scaled to the stand-in's units per em, and
+  a `.ttc` collection is read at font number 0 (Cambria lives in one).
+  Neither ratio survives (`typeface_width_scale_pct1000` is 100 000 for
+  both). A/B'd one at a time over all 3,383 points (corpus 613.648 ->
+  605.295; full workspace tests 3,475 passed, 0 failed):
+
+  (1) **Palatino Linotype -> `FontFamily::TinosPalatino`** (Tinos at
+  `pala/palab/palai/palabi` advances, 1,044 glyphs per weight; it was Tinos at
+  1.11338 regular / 1.07628 bold). Palatino is a wider, rounder design than
+  Times (every lowercase letter 4 to 14% wider, `i` and `l` most), so the
+  ratio put each LINE's total right and every glyph in the wrong place.
+  **-4.164, one slide** (`aascu` 5864 slide 3, the only slide it touches:
+  13.064 -> 8.900).
+
+  (2) **Cambria -> `FontFamily::CaladeaCambria`** (Caladea at
+  `cambria.ttc/cambriab/cambriai/cambriaz` advances, 429 to 434 glyphs per
+  weight; it was Caladea at 1.03954 regular / 1.01968 bold, and the pairing
+  had been taken for metric-compatible because the vertical metrics agree).
+  Cambria's digits are tabular (0.5537 em each, where Caladea's `1` is
+  0.3620), its round lowercase is up to 10% wider and `M` narrower.
+  **-4.189, 9 slides, none worse** (`cooper` table slides 13-16 -0.70 to
+  -0.88 each, `lo_sd_tdf114848` and its slides 2-5 -0.02 to -0.39).
+  Kerning was checked first with the pair oracle (`gen_pair_list.py`, which
+  now reads `.ttc` collections): Cambria's pairs mostly agree with Caladea's
+  GPOS, so the stand-in's kerning is kept (Lucida needed the opposite:
+  PowerPoint sets none there).
+
+  What is left on `aascu` slide 3 (8.9): Tinos's OUTLINES are narrower than
+  Palatino's advances (visible gaps between letters), the x-height differs,
+  and one line still breaks before a different word than PowerPoint's
+  ("olds-it" against a break before "it"). That is the outline-warp lever
+  that paid for Calibri / Times / Arial (rule 26) and has no Palatino fit
+  yet; Cambria's earlier fit was neutral, so it is not wired for it.
+
 - **Charts, second round: PowerPoint's own automatic layout, and the axis
   labels where PowerPoint sets them** (branch `fidelity/vertical-glyph-fit`,
   on the entries below; not merged). Seven changes, A/B'd one at a time

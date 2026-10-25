@@ -23755,8 +23755,11 @@ mod build_glyph_runs_wrapping_tests {
         );
         let r = run(Some("Cambria"), &mut cell);
         assert!(
-            is(table_run_face(&r, None, false, false), crate::fonts::CALADEA_REGULAR),
-            "Cambria is substituted with Caladea"
+            is(
+                table_run_face(&r, None, false, false),
+                crate::fonts::resolve_face(crate::fonts::FontFamily::CaladeaCambria, false, false)
+            ),
+            "Cambria is substituted with Caladea set at Cambria's own advances"
         );
         let r = run(Some("Arial"), &mut cell);
         assert!(
@@ -23779,10 +23782,11 @@ mod build_glyph_runs_wrapping_tests {
     /// substituted family set its lines at the substitute's own width.
     ///
     /// `Test_Examples/pptx/poi_aascu.org_hbcu_leadershipsummit_cooper_
-    /// .pptx` slide15 is the fixture: its body cells author
-    /// `<a:latin typeface="Cambria"/>`, substituted with Caladea at a
-    /// measured `1.03954`, so the text sat 4% narrow and every body cell
-    /// fitted one more word per line than PowerPoint's own export.
+    /// .pptx` slide15 is the fixture: its body cells author a face whose
+    /// substitute is narrower than it (then `Cambria` on Caladea at a
+    /// measured `1.03954`, now an exact-advance face and `Tahoma` here),
+    /// so the text sat 4% narrow and every body cell fitted one more
+    /// word per line than PowerPoint's own export.
     #[test]
     fn table_run_width_scale_follows_the_resolved_family() {
         let mut cell = table_cell("x", Some(1200), Default::default(), None);
@@ -23790,22 +23794,25 @@ mod build_glyph_runs_wrapping_tests {
             cell.paragraphs[0].runs[0].typeface = tf.map(str::to_string);
             cell.paragraphs[0].runs[0].clone()
         };
-        let cambria = run(Some("Cambria"), &mut cell);
+        let cambria = run(Some("Tahoma"), &mut cell);
         assert_eq!(
             table_run_width_scale_pct1000(&cambria, None, false),
-            crate::fonts::typeface_width_scale_pct1000("Cambria", false, false),
+            crate::fonts::typeface_width_scale_pct1000("Tahoma", false, false),
             "the run's own family decides the ratio"
         );
         assert_ne!(
             table_run_width_scale_pct1000(&cambria, None, false),
             100_000,
-            "and Cambria really does need one, or this test proves nothing"
+            "and Tahoma really does need one, or this test proves nothing"
         );
         assert_eq!(
             table_run_width_scale_pct1000(&cambria, None, true),
-            crate::fonts::typeface_width_scale_pct1000("Cambria", true, false),
+            crate::fonts::typeface_width_scale_pct1000("Tahoma", true, false),
             "weight-keyed, exactly as the table it reads is"
         );
+        // Cambria is set at its own advances, so it takes no ratio at all
+        let own = run(Some("Cambria"), &mut cell);
+        assert_eq!(table_run_width_scale_pct1000(&own, None, false), 100_000);
         // A run naming no face takes the THEME's ratio, the same tier
         // `table_run_face` takes its family from.
         let bare = run(None, &mut cell);
@@ -23865,7 +23872,7 @@ mod build_glyph_runs_wrapping_tests {
         assert!(
             is(
                 table_run_face(&owned, Some("Arial"), false, false),
-                crate::fonts::CALADEA_REGULAR
+                crate::fonts::resolve_face(crate::fonts::FontFamily::CaladeaCambria, false, false)
             ),
             "a run that names its own family beats the theme"
         );

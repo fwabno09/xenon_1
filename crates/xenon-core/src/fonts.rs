@@ -326,6 +326,12 @@ pub enum FontFamily {
     /// for the slanted runs (by [`typeface_italic_correction`]'s 0.342, measured), so the italic combinations are this same face, and the bold
     /// ones are the unedited DejaVu files (its bold runs keep the regular face anyway).
     DejaVuSansLucida,
+    /// Palatino Linotype's stand-in: [`TINOS_REGULAR`] and its three siblings set at the real face's own advance widths, glyph by glyph, in each of
+    /// Palatino's four weights (see [`palatino_metric_tinos`]), in place of the uniform width ratio (`1.113` regular, `1.076` bold) it used to take.
+    TinosPalatino,
+    /// Cambria's stand-in: [`CALADEA_REGULAR`] and its three siblings set at Cambria's own advance widths (see [`cambria_metric_caladea`]), in place of
+    /// the uniform ratio (`1.0395` regular, `1.0197` bold) it used to take.
+    CaladeaCambria,
 }
 
 /// Select the real bundled face for `family` matching a run's own
@@ -388,6 +394,8 @@ pub fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u
             (true, false) => DEJAVU_SANS_BOLD,
             (true, true) => DEJAVU_SANS_BOLD_ITALIC,
         },
+        FontFamily::TinosPalatino => palatino_metric_tinos(bold, italic),
+        FontFamily::CaladeaCambria => cambria_metric_caladea(bold, italic),
     }
 }
 
@@ -443,6 +451,86 @@ pub(crate) fn lucida_metric_dejavu() -> &'static [u8] {
                 .unwrap_or_else(|| DEJAVU_SANS_REGULAR.to_vec())
         })
         .as_slice()
+}
+
+/// The four weights of a stand-in set at an authored face's advance widths, each built once: `bases[i]` with `tables[i]` written over its `hmtx`
+/// (see [`with_advances`]), `i` = bold + 2 x italic. A face whose edit cannot be made is the unedited stand-in.
+type DerivedFaces = [std::sync::OnceLock<Vec<u8>>; 4];
+
+fn derived_face(
+    cells: &'static DerivedFaces,
+    bases: [&'static [u8]; 4],
+    tables: [&'static [(u16, u16)]; 4],
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
+    let i = usize::from(bold) + 2 * usize::from(italic);
+    cells[i]
+        .get_or_init(|| with_advances(bases[i], tables[i]).unwrap_or_else(|| bases[i].to_vec()))
+        .as_slice()
+}
+
+/// Tinos set at Palatino Linotype's advance widths, one face per weight ([`crate::advance_tables`]: every glyph the real face shares by codepoint
+/// with Tinos, from `pala.ttf`, `palab.ttf`, `palai.ttf` and `palabi.ttf`). Palatino is a wider, rounder design than Times (every lowercase letter
+/// is 4 to 14% wider, `i` and `l` most), so the ratio it used to take, `1.113`, put the line's total width right and every glyph in the wrong
+/// place; with its own advances the pen lands where PowerPoint's does. The outlines are still Tinos's.
+pub(crate) fn palatino_metric_tinos(bold: bool, italic: bool) -> &'static [u8] {
+    use crate::advance_tables::{
+        PALATINO_BOLD_ITALIC_ON_TINOS_BOLD_ITALIC, PALATINO_BOLD_ON_TINOS_BOLD,
+        PALATINO_ITALIC_ON_TINOS_ITALIC, PALATINO_ON_TINOS,
+    };
+    static FACES: DerivedFaces = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    derived_face(
+        &FACES,
+        [TINOS_REGULAR, TINOS_BOLD, TINOS_ITALIC, TINOS_BOLD_ITALIC],
+        [
+            PALATINO_ON_TINOS,
+            PALATINO_BOLD_ON_TINOS_BOLD,
+            PALATINO_ITALIC_ON_TINOS_ITALIC,
+            PALATINO_BOLD_ITALIC_ON_TINOS_BOLD_ITALIC,
+        ],
+        bold,
+        italic,
+    )
+}
+
+/// Caladea set at Cambria's advance widths, one face per weight (`cambria.ttc`, `cambriab.ttf`, `cambriai.ttf`, `cambriaz.ttf`, scaled to Caladea's
+/// 1000 units per em). Caladea is Cambria's Croscore substitute and shares its vertical metrics almost exactly, which made the pairing look
+/// metric-compatible; the advances are not: Cambria's digits are tabular (`0.5537` em each, Caladea's `1` is `0.3620`) and its round lowercase is up
+/// to 10% wider, where `M` goes the other way. The ratio it used to take (`1.0395` regular, `1.0197` bold) fixed a line's total and no glyph in it.
+pub(crate) fn cambria_metric_caladea(bold: bool, italic: bool) -> &'static [u8] {
+    use crate::advance_tables::{
+        CAMBRIA_BOLD_ITALIC_ON_CALADEA_BOLD_ITALIC, CAMBRIA_BOLD_ON_CALADEA_BOLD,
+        CAMBRIA_ITALIC_ON_CALADEA_ITALIC, CAMBRIA_ON_CALADEA,
+    };
+    static FACES: DerivedFaces = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    derived_face(
+        &FACES,
+        [
+            CALADEA_REGULAR,
+            CALADEA_BOLD,
+            CALADEA_ITALIC,
+            CALADEA_BOLD_ITALIC,
+        ],
+        [
+            CAMBRIA_ON_CALADEA,
+            CAMBRIA_BOLD_ON_CALADEA_BOLD,
+            CAMBRIA_ITALIC_ON_CALADEA_ITALIC,
+            CAMBRIA_BOLD_ITALIC_ON_CALADEA_BOLD_ITALIC,
+        ],
+        bold,
+        italic,
+    )
 }
 
 /// [`lucida_metric_dejavu`]'s storage: a module static so that [`is_lucida_metric_dejavu`] can ask without building the face.
@@ -674,30 +762,11 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) -> i32 {
     let t = typeface.trim_ascii();
     if t.eq_ignore_ascii_case("Cambria") {
-        // **The one pairing that was assumed metric-identical and is
-        // not.** Caladea is Cambria's Croscore substitute and shares its
-        // vertical metrics almost exactly (cap height 0.6670 em against
-        // 0.6665, x-height 0.4670 against 0.4668), which is what made the
-        // assumption easy to believe; the advances are a different
-        // matter. Cambria's digits are TABULAR, every one `0.5537` em,
-        // where Caladea's are proportional (`1` is `0.3620`), and its
-        // round lowercase is wider throughout (`e`/`o` both `1.106`).
-        //
-        // `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide3 is where it
-        // showed: a `rightArrow` 202.5px wide whose text rectangle
-        // leaves 166.4px of content, holding "Arrow + Texture" at the
-        // deck's own 18pt default. Cambria sets that string in 170.5px
-        // and wraps; Caladea sets it in 162.6px and does not. PowerPoint
-        // and LibreOffice both break it over two lines; this engine kept
-        // it on one.
-        //
-        // Exact match only, so `Cambria Math` -- a different family,
-        // five references in this corpus -- is untouched.
-        if bold {
-            101_968
-        } else {
-            103_954
-        }
+        // **No uniform ratio any more.** It was `1.03954` regular and `1.01968` bold: right for a line's total and wrong for every glyph in it
+        // (Cambria's digits are tabular, `0.5537` em each, where Caladea's `1` is `0.3620`; its round lowercase is wider throughout and `M` narrower).
+        // The stand-in is now Caladea set at Cambria's own advances (`FontFamily::CaladeaCambria`), and a ratio on top of exact advances would
+        // widen them a second time.
+        100_000
     } else if t.eq_ignore_ascii_case("Lucida Sans Unicode") {
         // **No uniform ratio any more.** It was `96_620` for both weights (DejaVu Sans is slightly WIDER than Lucida Sans Unicode, so the
         // one row of this table that shrank): right for the line's total and wrong for every glyph in it, `e` and `a` 6% too wide, `i`, `l` and `f`
@@ -735,35 +804,11 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // here rather than discovered later.
         95_274
     } else if t.eq_ignore_ascii_case("Palatino Linotype") {
-        // **The width was the part nothing here had measured**, and it
-        // is visible directly in PowerPoint's own export rather than
-        // only in the font files. PowerPoint sets this slide's 32pt
-        // title in 671px of ink; this engine set it in 594px, `1.1296`
-        // short. Measured on the faces themselves over the same string:
-        // `1.1291`. The body agrees line for line -- "progress is
-        // possible." is 330px against our 299 (`1.1037`) where the
-        // faces predict `1.1013`.
-        //
-        // **On its own this ratio is worth `-0.191`, and that is the
-        // point.** Carlito plus this ratio measures 16.557 against the
-        // 16.748 that was there; the serif family plus this ratio plus
-        // the vertical-metric row measures 15.210. No one of the three
-        // reaches it -- the ratio alone leaves a sans, the family alone
-        // *regresses* by 2.750, and the row alone does nothing for
-        // Carlito (16.557 -> 16.709, slightly worse, because Carlito's
-        // own ascent already sat near the renormalised Palatino one).
-        //
-        // Measured over the 412 characters this corpus actually sets in
-        // the family, weighted by occurrence and split by the weight
-        // each run authors, which is why the two numbers are far apart:
-        // the bold text here is one 32pt title line, not a sample of the
-        // whole slide. Tinos, not the nearer-on-paper Caladea: `15.210`
-        // against `15.620` with everything else held equal.
-        if bold {
-            107_628
-        } else {
-            111_338
-        }
+        // **No uniform ratio any more.** It was `1.11338` regular and `1.07628` bold, measured on the title and the body of `poi_aascu...5864` slide 3
+        // (PowerPoint sets the 32 pt title in 671 px of ink where Tinos set 594): right for a line's total and wrong for every glyph in it (Palatino's
+        // lowercase is 4 to 14% wider than Times's, `i` and `l` most). The stand-in is now Tinos set at Palatino's own advances
+        // (`FontFamily::TinosPalatino`), and a ratio on top of exact advances would widen them a second time.
+        100_000
     } else if t.eq_ignore_ascii_case("Trebuchet MS") {
         // **The second arm whose nearer-looking candidate lost, and it
         // lost the same way `Segoe UI`'s did.** On the raw ratio
@@ -1424,16 +1469,19 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     } else if trimmed.eq_ignore_ascii_case("Times New Roman")
         || trimmed.eq_ignore_ascii_case("Times")
         || trimmed.eq_ignore_ascii_case("Garamond")
-        || trimmed.eq_ignore_ascii_case("Palatino Linotype")
     {
         FontFamily::Tinos
+    } else if trimmed.eq_ignore_ascii_case("Palatino Linotype") {
+        // Tinos set at Palatino's own advance widths: see `FontFamily::TinosPalatino`.
+        FontFamily::TinosPalatino
     } else if trimmed.eq_ignore_ascii_case("Courier New")
         || trimmed.eq_ignore_ascii_case("Courier")
         || trimmed.eq_ignore_ascii_case("Consolas")
     {
         FontFamily::Cousine
     } else if trimmed.eq_ignore_ascii_case("Cambria") {
-        FontFamily::Caladea
+        // Caladea set at Cambria's own advance widths: see `FontFamily::CaladeaCambria`.
+        FontFamily::CaladeaCambria
     } else if trimmed.eq_ignore_ascii_case("Franklin Gothic Medium")
         || trimmed.eq_ignore_ascii_case("Franklin Gothic Book")
         || trimmed.eq_ignore_ascii_case("Segoe UI")
@@ -2847,9 +2895,9 @@ impl FontSet {
         // table-driven mapping.
         let mapped_family = match family_for_typeface(trimmed) {
             FontFamily::Carlito => "Carlito",
-            FontFamily::Tinos => "Tinos",
+            FontFamily::Tinos | FontFamily::TinosPalatino => "Tinos",
             FontFamily::Cousine => "Cousine",
-            FontFamily::Caladea => "Caladea",
+            FontFamily::Caladea | FontFamily::CaladeaCambria => "Caladea",
             FontFamily::LiberationSans => "Liberation Sans",
             FontFamily::DejaVuSans | FontFamily::DejaVuSansLucida => "DejaVu Sans",
         };
@@ -3367,7 +3415,7 @@ mod tests {
         assert_eq!(family_for_typeface("Times"), FontFamily::Tinos);
         assert_eq!(family_for_typeface("Courier New"), FontFamily::Cousine);
         assert_eq!(family_for_typeface("Courier"), FontFamily::Cousine);
-        assert_eq!(family_for_typeface("Cambria"), FontFamily::Caladea);
+        assert_eq!(family_for_typeface("Cambria"), FontFamily::CaladeaCambria);
         assert_eq!(family_for_typeface("Arial"), FontFamily::LiberationSans);
         assert_eq!(family_for_typeface("Helvetica"), FontFamily::LiberationSans);
     }
@@ -3381,7 +3429,10 @@ mod tests {
 
     #[test]
     fn family_for_typeface_trims_leading_and_trailing_ascii_whitespace() {
-        assert_eq!(family_for_typeface("  Cambria  "), FontFamily::Caladea);
+        assert_eq!(
+            family_for_typeface("  Cambria  "),
+            FontFamily::CaladeaCambria
+        );
     }
 
     #[test]
@@ -3737,17 +3788,27 @@ mod tests {
         assert_eq!(typeface_width_scale_pct1000("Garamond", false, false), 95_274);
         assert_eq!(typeface_width_scale_pct1000("Garamond", true, false), 95_274);
 
-        assert_eq!(family_for_typeface("Palatino Linotype"), FontFamily::Tinos);
-        assert_eq!(family_for_typeface("  palatino linotype  "), FontFamily::Tinos);
+        assert_eq!(
+            family_for_typeface("Palatino Linotype"),
+            FontFamily::TinosPalatino
+        );
+        assert_eq!(
+            family_for_typeface("  palatino linotype  "),
+            FontFamily::TinosPalatino
+        );
         assert_eq!(
             typeface_win_ascent_descent_ratios_pct1000("Palatino Linotype"),
             Some((104_980, 29_932))
         );
-        // Tinos sets this text ~11% narrow regular and ~8% narrow bold,
-        // each measured on the runs that actually author that weight.
-        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", false, false), 111_338);
-        assert_eq!(typeface_width_scale_pct1000("Palatino Linotype", true, false), 107_628);
-        assert_eq!(typeface_width_scale_pct1000("  palatino linotype  ", false, false), 111_338);
+        // Tinos is set at Palatino's own advances now (`FontFamily::TinosPalatino`): no uniform ratio on top.
+        assert_eq!(
+            typeface_width_scale_pct1000("Palatino Linotype", false, false),
+            100_000
+        );
+        assert_eq!(
+            typeface_width_scale_pct1000("Palatino Linotype", true, false),
+            100_000
+        );
         // Exact, not prefix: "Palatino" alone is a different family.
         assert_eq!(typeface_width_scale_pct1000("Palatino", false, false), 100_000);
 
@@ -3826,13 +3887,25 @@ mod tests {
     /// weights take different numbers, as `Verdana`'s and `Tahoma`'s do.
     #[test]
     fn the_cambria_pairing_is_not_metric_identical() {
-        assert_eq!(typeface_width_scale_pct1000("Cambria", false, false), 103_954);
-        assert_eq!(typeface_width_scale_pct1000("Cambria", true, false), 101_968);
+        // ... and so its stand-in is Caladea set at Cambria's own advances, with no uniform ratio on top.
         assert_eq!(
-            family_for_typeface("Cambria"),
-            FontFamily::Caladea,
-            "the family is unchanged -- only the residual is new"
+            typeface_width_scale_pct1000("Cambria", false, false),
+            100_000
         );
+        assert_eq!(
+            typeface_width_scale_pct1000("Cambria", true, false),
+            100_000
+        );
+        assert_eq!(family_for_typeface("Cambria"), FontFamily::CaladeaCambria);
+        // The digits are Cambria's own tabular ones: every `0`..`9` is `0.5537` em wide, where Caladea's proportional `1` is `0.3620`.
+        let face = resolve_face(FontFamily::CaladeaCambria, false, false);
+        let plain = resolve_face(FontFamily::Caladea, false, false);
+        assert_ne!(
+            face.as_ptr(),
+            plain.as_ptr(),
+            "a derived face is its own bytes"
+        );
+        assert_eq!(face.len(), plain.len(), "the edit is in place");
         // Exact match, like every other row: `Cambria Math` is a
         // different family and must not pick this correction up.
         for other in ["Cambria Math", "Cambria Bold", "Cambrian"] {
@@ -3850,7 +3923,7 @@ mod tests {
     fn typeface_width_scale_trims_and_ignores_ascii_case() {
         assert_eq!(
             typeface_width_scale_pct1000("  cAmBrIa  ", false, false),
-            103_954
+            100_000
         );
         assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 99_184);
     }
@@ -3962,7 +4035,7 @@ mod tests {
         // Every other family measured one number over mixed-case corpus
         // text and still carries exactly that, whichever case it is
         // handed -- the new key changes nothing it was not measured for.
-        for name in ["Cambria", "Verdana", "Tahoma", "Arial Narrow", "Garamond"] {
+        for name in ["Verdana", "Tahoma", "Arial Narrow", "Garamond"] {
             assert_eq!(
                 typeface_width_scale_pct1000(name, false, true),
                 typeface_width_scale_pct1000(name, false, false),
@@ -4149,7 +4222,7 @@ mod tests {
     fn the_lucida_ratio_is_gone_and_the_arial_metric_ones_still_grow() {
         let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false, false);
         assert_eq!(lucida, 100_000, "exact advances need no ratio");
-        for wider in ["Arial Black", "Tahoma", "Cambria", "Century Gothic"] {
+        for wider in ["Arial Black", "Tahoma", "Century Gothic"] {
             assert!(
                 typeface_width_scale_pct1000(wider, true, false) > 100_000,
                 "{wider} bold is corrected upward"

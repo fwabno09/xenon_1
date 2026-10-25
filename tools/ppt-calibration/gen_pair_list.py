@@ -11,7 +11,7 @@ from fontTools.ttLib import TTFont
 src, out = sys.argv[1], sys.argv[2]
 min_count = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 import os
-cmap = set(TTFont(os.environ.get("XENON_PAIR_FONT", r"C:\Windows\Fonts\calibri.ttf")).getBestCmap().keys())   # analysis only, nothing copied
+cmap = set(TTFont(os.environ.get("XENON_PAIR_FONT", r"C:\Windows\Fonts\calibri.ttf"), fontNumber=0).getBestCmap().keys())   # analysis only, nothing copied
 
 
 def ok(cp):
