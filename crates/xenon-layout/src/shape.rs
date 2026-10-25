@@ -145,17 +145,22 @@ pub trait Shaper {
 pub struct KernExemptions {
     /// A pair with U+002D HYPHEN-MINUS on either side.
     pub hyphen_minus: bool,
+    /// EVERY pair: the face PowerPoint draws sets no kerning at all, so whatever the bundled face kerns is spurious. Lucida Sans Unicode: of
+    /// the corpus's 1 829 pairs not one is kerned in PowerPoint (`measure_pair_kerning.ps1`, 100 pt), where the DejaVu Sans that stands in
+    /// for it kerns 131 of them -- `Te` -348 font units, `Fo` -73, `re` -45, `ex` -36 -- on 15 500 corpus occurrences of letter pairs alone.
+    pub every_pair: bool,
 }
 
 impl KernExemptions {
     /// Every pair keeps the kerning the font has.
     pub const NONE: Self = Self {
         hyphen_minus: false,
+        every_pair: false,
     };
 
     /// Whether a pair holding `c` is exempt.
     fn exempts(self, c: char) -> bool {
-        self.hyphen_minus && c == '-'
+        self.every_pair || (self.hyphen_minus && c == '-')
     }
 }
 

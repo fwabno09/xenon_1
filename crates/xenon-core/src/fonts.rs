@@ -437,12 +437,23 @@ fn with_advances(font: &[u8], advances: &[(u16, u16)]) -> Option<Vec<u8>> {
 /// regular and keeps the advances, so the slanted runs are this face too ([`typeface_italic_correction`] has the lean). If an edit cannot be
 /// made the unedited face is returned.
 pub(crate) fn lucida_metric_dejavu() -> &'static [u8] {
-    static FACE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    FACE.get_or_init(|| {
-        with_advances(DEJAVU_SANS_REGULAR, crate::advance_tables::LUCIDA_ON_DEJAVU)
-            .unwrap_or_else(|| DEJAVU_SANS_REGULAR.to_vec())
+    LUCIDA_FACE
+        .get_or_init(|| {
+            with_advances(DEJAVU_SANS_REGULAR, crate::advance_tables::LUCIDA_ON_DEJAVU)
+                .unwrap_or_else(|| DEJAVU_SANS_REGULAR.to_vec())
+        })
+        .as_slice()
+}
+
+/// [`lucida_metric_dejavu`]'s storage: a module static so that [`is_lucida_metric_dejavu`] can ask without building the face.
+static LUCIDA_FACE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Whether `font_bytes` IS the Lucida stand-in (the very slice [`lucida_metric_dejavu`] returned: the shaping seam is handed it by address). A face
+/// that was never built is no run's face, so nothing is built to find out.
+fn is_lucida_metric_dejavu(font_bytes: &[u8]) -> bool {
+    LUCIDA_FACE.get().is_some_and(|face| {
+        face.len() == font_bytes.len() && std::ptr::eq(face.as_ptr(), font_bytes.as_ptr())
     })
-    .as_slice()
 }
 
 /// What an authored `@typeface` attribute actually *is*.
@@ -1511,9 +1522,18 @@ pub(crate) fn is_bundled_face(font_bytes: &[u8], faces: &[&[u8]]) -> bool {
 /// The face is told from its BYTES, because that is all the shaping seam is handed. Carlito is also where the generic fallback sends
 /// the names with no arm of their own (Franklin Gothic, Segoe UI, Trebuchet MS, ...); nothing is measured for those, and they take
 /// the same exemption.
+///
+/// **The Lucida stand-in ([`lucida_metric_dejavu`]) is exempt from every pair**: Lucida Sans Unicode sets no kerning in PowerPoint
+/// (none of the corpus's 1 829 pairs, [`xenon_layout::shape::KernExemptions::every_pair`]), and the DejaVu Sans under it kerns 131 of them.
 #[must_use]
 pub fn kern_exemptions_for_font(font_bytes: &[u8]) -> xenon_layout::shape::KernExemptions {
     use xenon_layout::shape::KernExemptions;
+    if is_lucida_metric_dejavu(font_bytes) {
+        return KernExemptions {
+            hyphen_minus: false,
+            every_pair: true,
+        };
+    }
     if is_bundled_face(
         font_bytes,
         &[
@@ -1523,7 +1543,10 @@ pub fn kern_exemptions_for_font(font_bytes: &[u8]) -> xenon_layout::shape::KernE
             CARLITO_BOLD_ITALIC,
         ],
     ) {
-        KernExemptions { hyphen_minus: true }
+        KernExemptions {
+            hyphen_minus: true,
+            every_pair: false,
+        }
     } else {
         KernExemptions::NONE
     }
@@ -5698,6 +5721,30 @@ mod tests {
             .unwrap()
             .glyphs[0]
             .x_advance
+    }
+
+    /// **PowerPoint sets no kerning at all in Lucida Sans Unicode** (`measure_pair_kerning.ps1` over the corpus's own 1 829 pairs, 100 pt: the
+    /// distance between two characters is the first one's plain advance, every time), and the DejaVu Sans that stands in for it kerns 131 of
+    /// them -- `Te` -348 font units, `Fo` -73, `re` -45, `ex` -36 -- which pulled "Rev. Dr. Robert Schuller" 10 px short over its 486 px
+    /// (`poi_aascu` 5864 slide 34). So the Lucida stand-in gives EVERY pair its plain advance back; plain DejaVu (Verdana) keeps its kerning.
+    #[test]
+    fn the_lucida_stand_in_gets_every_pair_its_plain_advance_back() {
+        use xenon_layout::shape::KernExemptions;
+        let face = resolve_face(FontFamily::DejaVuSansLucida, false, false);
+        let exempt = kern_exemptions_for_font(face);
+        for pair in ["Te", "Fo", "re", "ex", "ft", "r."] {
+            let plain = first_advance(face, pair, false, KernExemptions::NONE);
+            assert!(
+                first_advance(face, pair, true, KernExemptions::NONE) < plain,
+                "premise: DejaVu kerns {pair:?}"
+            );
+            assert_eq!(first_advance(face, pair, true, exempt), plain, "{pair:?}");
+        }
+        assert_eq!(
+            kern_exemptions_for_font(DEJAVU_SANS_REGULAR),
+            KernExemptions::NONE,
+            "Verdana's DejaVu keeps its kerning"
+        );
     }
 
     /// **Calibri sets no kerning on a pair holding a hyphen-minus, and Carlito has it** (`TextRange.Characters(i, 1).BoundLeft` over the
