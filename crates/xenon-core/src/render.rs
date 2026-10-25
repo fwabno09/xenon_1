@@ -6557,21 +6557,80 @@ fn chart_value_axis_authored(
 /// so never reaches this number at all.
 const CHART_AUTHORED_RANGE_INTERVALS: i64 = 10;
 
-fn chart_value_axis(values: impl Iterator<Item = i64>, target_intervals: i64) -> (i64, i64, i64) {
-    let mut data_min = 0i64;
-    let mut data_max = 0i64;
+/// Excel's AUTOMATIC value axis, which PowerPoint's charts run: `(axis_min, axis_max, major unit)` for the data `values`, at most `max_intervals`
+/// intervals ([`chart_tick_budget`]).
+///
+/// **Measured on 150 synthetic charts through PowerPoint's own chart object model** (`sweep_chart_axis.py`: single series of one to 12,000, data
+/// spanning zero, all below it, and clustered near a high value): the axis covers the data plus 5% of its range on each side, rounded OUT to a
+/// multiple of the major unit, which is the smallest `1`, `2` or `5` times a power of ten that leaves no more than `max_intervals` intervals.
+///
+/// * data at or above zero: the axis starts at 0 unless the data sit within a sixth of their top (`(max - min) / max <= 1/6`), when it starts half
+///   the range below the lowest value (`95..100` -> 92..101, `60..70` -> 54..72); the top is `max + 5%` of the range from zero (`24` -> 25.2 ->
+///   30 at a unit of 5, where "the first tick above the data" said 25);
+/// * data below zero throughout: the axis ends at 0 and starts 5% of the data's depth below it (`-3..-1` -> -3.5..0);
+/// * data spanning zero: 5% of the data's range each way (`-2.1..3.3` -> -2.37..3.57 -> `-3..4`; the previous rule said -5..4).
+fn chart_value_axis(values: impl Iterator<Item = i64>, max_intervals: i64) -> (i64, i64, i64) {
+    let (mut data_min, mut data_max) = (i64::MAX, i64::MIN);
     for v in values {
         data_min = data_min.min(v);
         data_max = data_max.max(v);
     }
-    let axis_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
-    let span = data_max - axis_min;
-    if span <= 0 {
-        return (axis_min, axis_min + VALUE_MICROS_SCALE, VALUE_MICROS_SCALE);
+    let unit = (0, VALUE_MICROS_SCALE, VALUE_MICROS_SCALE);
+    if data_min > data_max || (data_min == 0 && data_max == 0) {
+        return unit;
     }
-    let step = nice_ceil(span / target_intervals.max(1)).max(1);
-    let axis_max = axis_min + (span / step + 1) * step;
-    (axis_min, axis_max, step)
+    let range = data_max - data_min;
+    let (lo, hi) = if data_min >= 0 {
+        if range * 6 > data_max || range == 0 {
+            (0, data_max + data_max / 20)
+        } else {
+            (data_min - range / 2, data_max + range / 20)
+        }
+    } else if data_max <= 0 {
+        (data_min + data_min / 20, 0)
+    } else {
+        (data_min - range / 20, data_max + range / 20)
+    };
+    let step = chart_nice_step(hi - lo, max_intervals);
+    (
+        lo.div_euclid(step) * step,
+        -(-hi).div_euclid(step) * step,
+        step,
+    )
+}
+
+/// The smallest `1`, `2` or `5` times a power of ten (in value micros) that carries `span` in at most `max_intervals` intervals.
+fn chart_nice_step(span: i64, max_intervals: i64) -> i64 {
+    let n = max_intervals.max(1);
+    let mut decade: i64 = 1;
+    loop {
+        for mantissa in [1_i64, 2, 5] {
+            let m = decade.saturating_mul(mantissa);
+            if span <= n.saturating_mul(m) || m >= i64::MAX / 100 {
+                return m;
+            }
+        }
+        decade = decade.saturating_mul(10);
+    }
+}
+
+/// How many intervals PowerPoint lets a value axis carry: ten at most, and fewer when the labels would crowd. Over the plot's length along the axis
+/// and the labels' size: `(length - 14 pt) / (1.12 sz)` for a vertical axis, and `length / (3 sz + 7 pt)` for a horizontal one (a bar chart's values:
+/// each interval needs three em and a margin), each rounded down and held between 2 and 10. Fitted on 208 synthetic column charts (heights 120 to 500 pt,
+/// text 8 to 20 pt: the budget stood at 8, 6, 3 and 2 at 120 pt and 8 and 5 at 200 pt for 14 and 20 pt text) and 234 bar charts (widths 200 to 720 pt,
+/// labels of one to five digits: the digits do not matter), and checked against `poi_bar-chart` (311 pt of 18 pt text: five intervals); every cell fits.
+fn chart_tick_budget(axis_len_emu: i64, sz_centipt: i32, horizontal: bool) -> i64 {
+    let sz = i128::from(sz_centipt) * 127;
+    let len = i128::from(axis_len_emu);
+    let pt = i128::from(EMU_PER_POINT);
+    let n = if sz <= 0 {
+        10
+    } else if horizontal {
+        len / (3 * sz + 7 * pt)
+    } else {
+        (len - 14 * pt) * 100 / (sz * 112)
+    };
+    i64::try_from(n.clamp(2, 10)).unwrap_or(10)
 }
 
 fn chart_value_axis_range(values: impl Iterator<Item = i64>) -> (i64, i64) {
@@ -7995,7 +8054,11 @@ fn paint_bar_col(
     }
     let (axis_min, axis_max, value_step) = chart_value_axis_authored(
         chart_axis_values(chart),
-        if horizontal { 5 } else { 9 },
+        chart_tick_budget(
+            if horizontal { px1 - px0 } else { py1 - py0 },
+            ctx.val_sz,
+            horizontal,
+        ),
         chart.value_axis_min,
         chart.value_axis_max,
         chart.value_axis_major_unit,
@@ -8020,6 +8083,8 @@ fn paint_bar_col(
         })
         .collect();
 
+    // Where each bar ends (its centre across, its end along the value axis) and whether it grows away from the axis' baseline, for the value labels.
+    let mut label_anchors: Vec<(i64, i64, bool, i64)> = Vec::new();
     if !horizontal {
         paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true, false);
         let slot_w = (px1 - px0) / n64;
@@ -8043,6 +8108,15 @@ fn paint_bar_col(
                 let y_base = py1
                     - round_emu(i128::from(t0) * i128::from(py1 - py0), i128::from(value_range));
                 ctx.fill_rect(bx0, y_top.min(y_base), bx1, y_top.max(y_base), series_colors[j]);
+                if chart_value_present(&chart.series[j], i) {
+                    let up = y_top <= y_base;
+                    label_anchors.push((
+                        (bx0 + bx1) / 2,
+                        y_top,
+                        up,
+                        chart.series[j].values.get(i).copied().unwrap_or(0),
+                    ));
+                }
             }
             paint_category_label(
                 ctx,
@@ -8074,6 +8148,15 @@ fn paint_bar_col(
                 let x_base = px0
                     + round_emu(i128::from(t0) * i128::from(px1 - px0), i128::from(value_range));
                 ctx.fill_rect(x_base.min(x_end), by0, x_base.max(x_end), by1, series_colors[j]);
+                if chart_value_present(&chart.series[j], i) {
+                    let right = x_end >= x_base;
+                    label_anchors.push((
+                        (by0 + by1) / 2,
+                        x_end,
+                        right,
+                        chart.series[j].values.get(i).copied().unwrap_or(0),
+                    ));
+                }
             }
             let label = &chart.categories[i];
             let tw = chart_text_width_emu(label, ctx.cat_sz, ctx.cat_face());
@@ -8082,6 +8165,75 @@ fn paint_bar_col(
             ctx.cat_text(lx, ly, label);
         }
     }
+    paint_clustered_value_labels(ctx, chart, horizontal, &label_anchors, clr_map, scheme);
+}
+
+/// A clustered bar chart's value labels (`c:dLbls/c:showVal`), at the outer end of each bar, PowerPoint's default for the type: a label's box is its
+/// text plus 3 pt either side across and a line plus 3 pt down, 3 pt beyond the bar's end and centred on the bar, with the text's baseline
+/// `0.75 pt + 1.0155 sz` below the box's top ([`chart_layout::title_first_baseline`]); a bar that runs the other way (a negative value) gets its label
+/// on the far side of its end. Measured on 28 synthetic charts' data labels (the object model's `DataLabel` rectangles and PowerPoint's own exports:
+/// column and bar charts, one to three series, 8 to 20 pt, positive and negative values). `anchors` are `(centre across, end along, grows up/right,
+/// value)` per bar; a chart whose labels sit anywhere else (`c:dLblPos`) paints none.
+fn paint_clustered_value_labels(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    horizontal: bool,
+    anchors: &[(i64, i64, bool, i64)],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let Some(style) = chart
+        .bar_data_labels
+        .as_ref()
+        .filter(|_| chart.bar_data_labels_outside)
+    else {
+        return;
+    };
+    let sz = style.sz_centipt.unwrap_or(ctx.label_sz);
+    let bold = style.bold.unwrap_or(false);
+    let color = style
+        .color
+        .as_ref()
+        .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+        .unwrap_or(Rgba8::BLACK);
+    let face = ctx.label_face_weighted(bold);
+    let pt3 = 3 * EMU_PER_POINT;
+    let box_h = chart_layout::line_height(sz) + pt3;
+    for &(across, end, grows, v) in anchors {
+        let text = if chart.bar_data_labels_integer {
+            format_value_micros(round_half_away_to_unit(v))
+        } else {
+            format_value_micros(v)
+        };
+        let tw = chart_text_width_emu(&text, sz, face);
+        let box_w = tw + 2 * pt3;
+        let (left, top) = if horizontal {
+            let left = if grows { end + pt3 } else { end - pt3 - box_w };
+            (left, across - box_h / 2)
+        } else {
+            let top = if grows { end - pt3 - box_h } else { end + pt3 };
+            (across - box_w / 2, top)
+        };
+        let baseline = top + chart_layout::title_first_baseline(sz);
+        ctx.text_styled(
+            left + pt3,
+            baseline - chart_text_line_emu(sz),
+            &text,
+            sz,
+            color,
+            bold,
+            face,
+        );
+    }
+}
+
+/// Whether series `ser` plots a value at category `i` (a point the file cached none for is a gap).
+fn chart_value_present(ser: &crate::chart::RawChartSeries, i: usize) -> bool {
+    ser.present
+        .get(i)
+        .copied()
+        .unwrap_or(ser.present.is_empty())
+        && i < ser.values.len()
 }
 
 /// One value-axis tick label: a bare number, or an integer percentage
@@ -8201,8 +8353,14 @@ fn paint_bar_stacked(
         return;
     }
     let percent = matches!(chart.bar_grouping, BarGrouping::PercentStacked);
-    let (axis_min, axis_max, value_step) =
-        bar_stacked_axis(chart, if horizontal { 5 } else { 9 });
+    let (axis_min, axis_max, value_step) = bar_stacked_axis(
+        chart,
+        chart_tick_budget(
+            if horizontal { px1 - px0 } else { py1 - py0 },
+            ctx.val_sz,
+            horizontal,
+        ),
+    );
     let value_range = axis_max - axis_min;
     if value_range <= 0 {
         return;
@@ -8391,7 +8549,7 @@ fn paint_line(
     }
     let (axis_min, axis_max, value_step) = chart_value_axis_authored(
         chart_axis_values(chart),
-        9,
+        chart_tick_budget(py1 - py0, ctx.val_sz, false),
         chart.value_axis_min,
         chart.value_axis_max,
         chart.value_axis_major_unit,
@@ -8600,7 +8758,7 @@ fn paint_combo_overlays(
     }
     let (axis_min, axis_max, _step) = chart_value_axis_authored(
         chart_axis_values(chart),
-        9,
+        chart_tick_budget(py1 - py0, ctx.val_sz, false),
         chart.value_axis_min,
         chart.value_axis_max,
         chart.value_axis_major_unit,
@@ -8731,7 +8889,8 @@ fn paint_scatter(
         .collect();
 
     let all_y = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (y_min, y_max, y_step) = chart_value_axis(all_y, 9);
+    let (y_min, y_max, y_step) =
+        chart_value_axis(all_y, chart_tick_budget(py1 - py0, ctx.val_sz, false));
     let y_range = y_max - y_min;
     let (x_min, x_max, x_step) = chart_value_axis(series_x.iter().flatten().copied(), 5);
     let x_range = x_max - x_min;
@@ -10142,12 +10301,7 @@ fn paint_legend(
 
 /// The value axis' tick labels exactly as the painters set them -- the axis the chart's own painter computes (stacked totals, authored bounds
 /// and all) -- one per gridline.
-fn chart_value_tick_labels(chart: &RawChart) -> Vec<String> {
-    let target = if matches!(chart.kind, ChartKind::BarCol { horizontal: true }) {
-        5
-    } else {
-        9
-    };
+fn chart_value_tick_labels(chart: &RawChart, target: i64) -> Vec<String> {
     let stacked = matches!(chart.kind, ChartKind::BarCol { .. })
         && matches!(
             chart.bar_grouping,
@@ -10191,8 +10345,9 @@ struct ExactLayoutIn<'a> {
 
 /// PowerPoint's own automatic layout of this chart ([`crate::chart_layout`]) -- the plot, the title box and the legend box, from the frame's
 /// top-left corner -- or `None` when the chart is not one the model covers and the heuristics place it: anything but a plain column, bar or
-/// between-ticks line chart whose categories and values are labelled next to the axes ([`RawChart::auto_layout`]), a chart with a combo overlay,
-/// a negative value (the category axis then runs through the plot), a corner legend, a title over a top legend, or category labels that turn.
+/// between-ticks line chart whose categories and values are labelled at the plot's edges ([`RawChart::auto_layout`]), a chart with a combo overlay,
+/// a negative value without `tickLblPos="low"` on the category axis (the category axis then runs through the plot, its labels with it), a corner
+/// legend, a title over a top legend, or category labels that turn.
 fn chart_exact_layout(inp: &ExactLayoutIn) -> Option<chart_layout::Layout> {
     use chart_layout::{AxisChart, Inputs, LegendItem as Entry, LegendSide, LegendSpec, TitleLine};
     let chart = inp.chart;
@@ -10211,7 +10366,9 @@ fn chart_exact_layout(inp: &ExactLayoutIn) -> Option<chart_layout::Layout> {
         ChartKind::Line if !chart.cross_between_mid_cat => AxisChart::Line,
         _ => return None,
     };
-    if chart_axis_values(chart).any(|v| v < 0) || chart.value_axis_min.is_some_and(|m| m < 0) {
+    if !chart.cat_labels_low
+        && (chart_axis_values(chart).any(|v| v < 0) || chart.value_axis_min.is_some_and(|m| m < 0))
+    {
         return None;
     }
     let side = match inp.legend_pos {
@@ -10242,20 +10399,14 @@ fn chart_exact_layout(inp: &ExactLayoutIn) -> Option<chart_layout::Layout> {
             sz_centipt: l.sz_centipt,
         })
         .collect();
-    let ticks = chart_value_tick_labels(chart);
     let tick_w = |t: &String| chart_text_width_emu(t, inp.val_sz, inp.val_face);
-    let (left_label_w, last_value_label_w) = match kind {
-        AxisChart::Bar => (
-            chart
-                .categories
-                .iter()
-                .map(|c| chart_text_width_emu(c, inp.cat_sz, inp.cat_face))
-                .max()
-                .unwrap_or(0),
-            ticks.last().map_or(0, tick_w),
-        ),
-        AxisChart::Col | AxisChart::Line => (ticks.iter().map(tick_w).max().unwrap_or(0), 0),
-    };
+    let horizontal = matches!(kind, AxisChart::Bar);
+    let cat_w = chart
+        .categories
+        .iter()
+        .map(|c| chart_text_width_emu(c, inp.cat_sz, inp.cat_face))
+        .max()
+        .unwrap_or(0);
     let mut layout_in = Inputs {
         frame_w: inp.frame.2 - inp.frame.0,
         frame_h: inp.frame.3 - inp.frame.1,
@@ -10264,11 +10415,36 @@ fn chart_exact_layout(inp: &ExactLayoutIn) -> Option<chart_layout::Layout> {
         legend,
         cat_sz_centipt: inp.cat_sz,
         val_sz_centipt: inp.val_sz,
-        left_label_w,
-        last_value_label_w,
+        left_label_w: 0,
+        last_value_label_w: 0,
         cat_lines: 1,
     };
-    let first = chart_layout::layout(&layout_in)?;
+    // The value axis' tick budget depends on how long the plot is along it, and the plot on the widest value label (the labels at the left) or the
+    // last one (a bar chart's): start from a full budget and settle -- a vertical axis' length does not depend on its labels, and a horizontal
+    // one's moves by half a label.
+    let mut budget = 10;
+    let mut first = None;
+    for _ in 0..4 {
+        let ticks = chart_value_tick_labels(chart, budget);
+        (layout_in.left_label_w, layout_in.last_value_label_w) = if horizontal {
+            (cat_w, ticks.last().map_or(0, tick_w))
+        } else {
+            (ticks.iter().map(tick_w).max().unwrap_or(0), 0)
+        };
+        let laid = chart_layout::layout(&layout_in)?;
+        let len = if horizontal {
+            laid.inside.w
+        } else {
+            laid.inside.h
+        };
+        let settled = chart_tick_budget(len, inp.val_sz, horizontal);
+        first = Some(laid);
+        if settled == budget {
+            break;
+        }
+        budget = settled;
+    }
+    let first = first?;
     if matches!(kind, AxisChart::Bar) {
         return Some(first);
     }
@@ -10716,11 +10892,11 @@ fn chart_paint_additions(
                 );
                 let percent = matches!(chart.bar_grouping, BarGrouping::PercentStacked);
                 let (amin, amax, step) = if stacked {
-                    bar_stacked_axis(chart, 9)
+                    bar_stacked_axis(chart, 10)
                 } else {
                     chart_value_axis(
                         chart.series.iter().flat_map(|s| s.values.iter().copied()),
-                        9,
+                        10,
                     )
                 };
                 let mut out = Vec::new();
@@ -24953,7 +25129,7 @@ mod chart_text_style_tests {
         let chart = sample_bar_chart();
         assert!(chart.auto_layout);
         assert_eq!(
-            chart_value_tick_labels(&chart),
+            chart_value_tick_labels(&chart, 5),
             vec!["0", "2", "4", "6", "8", "10"],
             "a horizontal bar chart's value axis divides 8.2 into fives"
         );
@@ -24994,6 +25170,11 @@ mod chart_text_style_tests {
         let mut negative = chart.clone();
         negative.series[0].values[0] = -1_000_000;
         assert!(sample_bar_layout(&negative).is_none(), "a negative value");
+        negative.cat_labels_low = true;
+        assert!(
+            sample_bar_layout(&negative).is_some(),
+            "a negative value, its category labels kept at the plot's edge"
+        );
         let mut corner = chart.clone();
         corner.legend = Some(LegendPos::TopRight);
         assert!(sample_bar_layout(&corner).is_none(), "a corner legend");
@@ -25302,6 +25483,100 @@ mod chart_text_style_tests {
             ),
             vec!["Explores".to_string(), "purposefully".to_string()],
         );
+    }
+
+    /// **Excel's automatic value axis** is what PowerPoint draws when nothing is authored: the data plus 5% of their range each way, rounded OUT to a
+    /// multiple of the smallest `1`/`2`/`5` x 10^k major unit that leaves at most ten intervals. Every row is PowerPoint's own answer, read through the
+    /// chart object model on a synthetic chart (`sweep_chart_axis.py`): `(min, max, major)` for the data. The previous rule said `-5..4` for
+    /// `-2.1..3.3` and stopped at the first tick above the data (`24` -> 25 where PowerPoint draws 30 by fives).
+    /// REQ: CHT-REQ-7 (value axis range)
+    #[test]
+    fn the_automatic_value_axis_is_the_one_powerpoint_picks() {
+        let m = VALUE_MICROS_SCALE as f64;
+        let axis = |data: &[f64]| {
+            let (lo, hi, step) = chart_value_axis(data.iter().map(|&v| (v * m).round() as i64), 10);
+            [lo as f64 / m, hi as f64 / m, step as f64 / m]
+        };
+        let rows: &[(&[f64], [f64; 3])] = &[
+            (&[0.37, 0.185], [0.0, 0.4, 0.05]),
+            (&[0.9, 0.45], [0.0, 1.0, 0.1]),
+            (&[1.0, 0.5], [0.0, 1.2, 0.2]),
+            (&[2.5, 1.25], [0.0, 3.0, 0.5]),
+            (&[4.9, 2.45], [0.0, 6.0, 1.0]),
+            (&[8.2, 4.1], [0.0, 9.0, 1.0]),
+            (&[8.9, 4.45], [0.0, 10.0, 1.0]),
+            (&[10.0, 5.0], [0.0, 12.0, 2.0]),
+            (&[24.0, 12.0], [0.0, 30.0, 5.0]),
+            (&[49.0, 24.5], [0.0, 60.0, 10.0]),
+            (&[999.0, 499.5], [0.0, 1200.0, 200.0]),
+            (&[12000.0, 6000.0], [0.0, 14000.0, 2000.0]),
+            // below zero, across it and above it
+            (&[-2.1, 3.3, 0.6], [-3.0, 4.0, 1.0]),
+            (&[-1.0, 1.0, 0.0], [-1.5, 1.5, 0.5]),
+            (&[-12.0, 8.0, -2.0], [-15.0, 10.0, 5.0]),
+            (&[-50.0, 120.0, 35.0], [-60.0, 140.0, 20.0]),
+            (&[-3.0, -1.0, -2.0], [-3.5, 0.0, 0.5]),
+            (&[-8.5, -2.2, -5.35], [-9.0, 0.0, 1.0]),
+            (&[-100.0, 30.0, -35.0], [-120.0, 40.0, 20.0]),
+            // data within a sixth of their top: the axis does not start at zero
+            (&[95.0, 100.0], [92.0, 101.0, 1.0]),
+            (&[60.0, 70.0], [54.0, 72.0, 2.0]),
+            (&[50.0, 100.0], [0.0, 120.0, 20.0]),
+        ];
+        for (data, want) in rows {
+            let got = axis(data);
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                "{data:?}: {got:?} against PowerPoint's {want:?}"
+            );
+        }
+    }
+
+    /// How many intervals a value axis may carry: ten, fewer when the labels would crowd -- PowerPoint's own answers from 442 synthetic charts
+    /// (`sweep_chart_axis.py`) as `(length pt, text pt, intervals)`, vertical then horizontal (`poi_bar-chart`: 311 pt of 18 pt text, five).
+    /// REQ: CHT-REQ-7 (value axis range)
+    #[test]
+    fn the_interval_budget_follows_the_room_and_the_text_size() {
+        let pt = EMU_PER_POINT as f64;
+        let budget = |len: f64, sz: i32, horizontal: bool| {
+            chart_tick_budget((len * pt) as i64, sz * 100, horizontal)
+        };
+        for (len, sz, n) in [
+            (87.7, 8, 8),
+            (83.8, 10, 6),
+            (74.0, 14, 3),
+            (59.2, 20, 2),
+            (154.0, 14, 8),
+            (139.2, 20, 5),
+            (283.8, 10, 10),
+            (439.2, 20, 10),
+        ] {
+            assert_eq!(
+                budget(len, sz, false),
+                n,
+                "vertical {len} pt of {sz} pt text"
+            );
+        }
+        for (len, sz, n) in [
+            (162.7, 8, 5),
+            (157.8, 10, 4),
+            (147.9, 14, 3),
+            (284.7, 8, 9),
+            (277.8, 10, 7),
+            (267.9, 14, 5),
+            (253.0, 20, 3),
+            (427.9, 14, 8),
+            (413.0, 20, 6),
+            (658.1, 20, 9),
+            (311.362, 18, 5),
+            (440.3, 10, 10),
+        ] {
+            assert_eq!(
+                budget(len, sz, true),
+                n,
+                "horizontal {len} pt of {sz} pt text"
+            );
+        }
     }
 
     /// An authored `0..1` range gets ten intervals, not the auto path's

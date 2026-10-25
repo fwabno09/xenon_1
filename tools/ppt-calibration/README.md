@@ -250,6 +250,12 @@ the text at 25.25 pt, 2 pt + 0.0557 x in and 1.1442 x text + 27 pt apart in a ro
 (not modelled). A clustered bar's data label (`sweep_chart_dlbl.py`, the `dlbl` part of `chart_oracle.ps1`): text + 6 by line + 3 pt, 3 pt beyond the bar's end
 (below it for a negative value, left of it for a negative horizontal bar), centred on the bar; a line chart's sits right of its point (6.5 pt) centred on it.
 `chart_eligibility.py` lists why each chart of the corpus is or is not covered by the fitted layout.
+Automatic value axis (`sweep_chart_axis.py`, `sweep_chart_axis_height.py`, `sweep_chart_axis_width.py`, `sweep_chart_axis_digits.py`, `fit_chart_axis_budget.py`):
+the axis is the data plus 5% of its range each way, rounded OUT to a multiple of the smallest 1/2/5 x 10^k major unit that leaves at most N intervals; zero-based
+unless the data sit within a sixth of their top (`(max - min) / max <= 1/6`: then half the range below the lowest value), ending at 0 for data below zero
+(`-2.1..3.3` -> -3..4, `24` -> 0..30 by 5, `95..100` -> 92..101); N = min(10, floor((L - 14 pt) / (1.12 sz))) for a vertical axis of plot height L and
+floor(L / (3 sz + 7 pt)) for a horizontal one (the digits of the labels do not matter), held between 2 and 10; 442 synthetic charts, every cell fits.
+Clustered data labels (`sweep_chart_dlbl.py`, `chart_cmp_dlbl.py`): see above.
 
 Line audit (`pp_lines_batch.ps1`, `pp_lines_run.py`, `corpus_points.py`, `render_dump.py`, `line_audit.py`): PowerPoint's own line layout for the whole
 corpus, still without pixels. `pp_lines_run.py` copies every deck that has a ground truth into `deck_copies/` and has `pp_lines_batch.ps1` open the

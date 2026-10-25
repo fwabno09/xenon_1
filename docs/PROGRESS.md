@@ -6,9 +6,9 @@
 ## Status
 - **Charts, second round: PowerPoint's own automatic layout, and the axis
   labels where PowerPoint sets them** (branch `fidelity/vertical-glyph-fit`,
-  on the entries below; not merged). Four changes, A/B'd one at a time
-  over all 3,383 points (corpus 643.55 -> 634.65; full workspace 3,472
-  passed, 0 failed before change 4, whose lib and chart tests pass):
+  on the entries below; not merged). Six changes, A/B'd one at a time
+  over all 3,383 points (corpus 643.55 -> 623.39; `aascu` 5864 slide 8, the
+  worst chart slide, 14.37 -> 2.00):
 
   (1) `crates/xenon-core/src/chart_layout.rs` is the fitted layout of the
   first round turned into code, and `RawChart::auto_layout` says when it
@@ -75,18 +75,44 @@
   1.51 -> 0.48, `poi_scatter-chart` 1.84 -> 0.93, `poi_bar-chart` 1.05 ->
   0.36; pie and radar +0.01).
 
+  (5) **Clustered-bar data labels** (`c:dLbls/c:showVal`, which only the
+  stacked painter drew): measured on 28 synthetic charts (the object model's
+  `DataLabel` rectangles and PowerPoint's PNGs): the box is the text + 6 by a
+  line + 3 pt, 3 pt beyond the bar's end (below it for a negative value, left
+  of it for a negative horizontal bar), centred on the bar, its text's
+  baseline 0.75 pt + 1.0155 sz below the box top; a line chart's sits 6.5 pt
+  right of its point (not painted yet). The engine's ink lands within a
+  pixel of PowerPoint's. Alone it was +0.31 (slide 8's plot was still wrong:
+  bars and labels both off); `RawChart::bar_data_labels_outside` keeps
+  `c:dLblPos` other than `outEnd` unpainted.
+
+  (6) **Excel's automatic value axis** (`chart_value_axis` rewritten,
+  `chart_tick_budget` new): 442 synthetic charts through the object model's
+  `MinimumScale/MaximumScale/MajorUnit`: the axis is the data plus 5% of its
+  range each way, rounded OUT to a multiple of the smallest 1/2/5 x 10^k
+  major unit that leaves at most N intervals (`24` -> 0..30 by 5, where the
+  first-tick-above rule said 25; `-2.1..3.3` -> -3..4, where it said -5..4);
+  zero-based unless the data sit within a sixth of their top (`95..100` ->
+  92..101); N = min(10, floor((L - 14 pt) / (1.12 sz))) for a vertical axis
+  of plot height L and floor(L / (3 sz + 7 pt)) for a horizontal one
+  (`poi_bar-chart`: 311 pt of 18 pt text, five intervals; the digits of the
+  labels do not matter). With `catAx tickLblPos="low"` (`RawChart::
+  cat_labels_low`) a chart with negative values stays in the exact layout.
+  Together with (5): **-11.26, 2 slides**: `aascu` 5864 slide 8 13.17 ->
+  **2.00** (the plot, the gridlines at every integer, the labels below the
+  bars, the two-line title all match), `cooper` slide 7 -0.09.
+
   Tooling: `chart_oracle.ps1` reports data-label rectangles (`dlbl`),
   `sweep_chart_dlbl.py`, the `chart_cmp_*.py` / `chart_ink_*.py` ink
   comparisons and `chart_eligibility.py` (README, "Chart text placement").
 
-  **Next:** (a) Excel's automatic value axis for data below zero (`aascu`
-  slide 8: min -2.1, max 3.3 -> -3..4: the first multiples of the major unit
-  beyond data -/+ 5% of the range), with `tickLblPos="low"` and negative values
-  admitted to the exact layout; (b) clustered-bar data labels (measured: the
-  box is text + 6 by line + 3 pt, 3 pt beyond the bar's end, centred on the
-  bar; `aascu` slide 8 authors them on every series); (c) bar outlines, plot
-  border, axis lines and tick marks (`aascu` slide 7); (d) the stacked
-  painter's value labels still use the old centring.
+  **Next:** (a) per-point `c:dLbl` nudges (slide 8 authors one on two
+  series) and a line chart's data labels; (b) bar outlines, plot border, axis
+  lines and tick marks (`aascu` slide 7, and the sample line chart's last
+  visible difference); (c) the stacked painter's value labels still use the
+  old centring; (d) a title's `c:layout` x offset (`aascu` slide 16: 20 px),
+  rotated category labels and manual legend boxes; (e) the chart types the
+  layout does not cover (scatter, pie, radar, 3-D, secondary axes).
 - **Charts, first round: each axis at its own size and weight, an emptied
   title paints nothing, a line chart's points sit at their slots' centres,
   a line series is 2.25 pt wide with automatic markers** (branch

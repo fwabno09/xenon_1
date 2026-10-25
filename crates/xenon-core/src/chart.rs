@@ -893,14 +893,13 @@ pub struct RawChart {
     /// shown — [`Chart3D::data_labels`]' 2-D counterpart, read by the
     /// same [`data_labels_of`].
     ///
-    /// **Only the stacked painter consults it.** A clustered bar chart
-    /// that authors `c:showVal` still paints no labels: label placement
-    /// around a free-standing bar (inside/outside end, and the collision
-    /// avoidance PowerPoint applies when two clustered bars' labels
-    /// meet) is a separate piece of work, and 18 of this corpus' 21
-    /// clustered/standard chart slides are already measured against
-    /// PowerPoint without them.
+    /// A stacked bar chart's labels are centred in their segments; a clustered one's hang off the outer end of each bar
+    /// ([`Self::bar_data_labels_outside`], PowerPoint's default position for a clustered bar: its box 3 pt beyond the bar's end, centred on the
+    /// bar). Per-point `c:dLbl` nudges and the collision avoidance PowerPoint applies when two clustered bars' labels meet are not modelled.
     pub bar_data_labels: Option<ChartTextStyle>,
+    /// The value labels' `c:dLblPos` is `outEnd` or absent (the clustered default): they hang off the bars' outer ends. Any other position
+    /// (`ctr`, `inEnd`, `inBase`) is not placed, and such a chart paints no clustered labels.
+    pub bar_data_labels_outside: bool,
     /// [`Self::bar_data_labels`]' number format is a whole-number one --
     /// the same `c:dLbls/c:numFmt@formatCode`-then-cache rule
     /// [`Chart3D::data_labels_integer`] uses.
@@ -920,9 +919,12 @@ pub struct RawChart {
     /// every point sits at the centre of its slot -- what PowerPoint writes for an ordinary line chart.
     pub cross_between_mid_cat: bool,
     /// PowerPoint lays this chart out by its AUTOMATIC rules and nothing adds a band to them ([`crate::chart_layout`]): one category axis and
-    /// one value axis, both drawn with their labels next to the axis (not deleted, not titled, not moved by `c:tickLblPos` or `c:crosses`,
-    /// not in reverse order), no data table, and no manual layout or overlay on the plot area, the title or the legend.
+    /// one value axis, both drawn with their labels at the edge of the plot (`c:tickLblPos` `nextTo` or `low`; not deleted, not titled, not
+    /// crossing elsewhere, not in reverse order), no data table, and no manual layout or overlay on the plot area, the title or the legend.
     pub auto_layout: bool,
+    /// `c:catAx/c:tickLblPos val="low"`: the category labels stay at the plot's edge even where the category axis crosses the plot's middle (data
+    /// below zero) -- without it, a negative value puts them beside the axis, inside the plot, where the automatic layout has no band for them.
+    pub cat_labels_low: bool,
     /// `c:lineChart/c:marker@val == "1"`: markers are on for the chart, so a series that authors no `c:marker` of its own is drawn with
     /// PowerPoint's AUTOMATIC symbol for its position (diamond, square, triangle, ...). `false` for any other chart type.
     pub line_chart_markers: bool,
@@ -1331,15 +1333,16 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     // chart-type element, and both are meaningless off a bar chart:
     // `c:lineChart`/`c:areaChart` author their own `c:grouping` with a
     // different member set (`ST_Grouping`), which nothing here reads.
-    let (bar_grouping, bar_data_labels, bar_data_labels_integer) =
+    let (bar_grouping, bar_data_labels, bar_data_labels_integer, bar_data_labels_outside) =
         if matches!(kind, ChartKind::BarCol { .. }) {
             (
                 bar_grouping_of(tree, type_node),
                 data_labels_of(tree, type_node),
                 data_labels_integer_of(tree, type_node),
+                data_labels_outside_of(tree, type_node),
             )
         } else {
-            (BarGrouping::Clustered, None, false)
+            (BarGrouping::Clustered, None, false, false)
         };
     // Label/title character style, resolved down the same element
     // chain PowerPoint itself inherits along: the category axis' own
@@ -1383,6 +1386,12 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .is_some_and(|v| v.trim() == "midCat");
     let auto_layout = auto_layout_of(tree, chart, plot_area);
+    let cat_labels_low = direct_children_by_local(tree, plot_area, b"catAx")
+        .into_iter()
+        .next()
+        .and_then(|ax| direct_child_by_local(tree, ax, b"tickLblPos"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_some_and(|v| v.trim() == "low");
     let bar_data_labels = bar_data_labels.map(|style| style.or(&space_style));
     // The chart space's text size is NOT the title's: PowerPoint sets a title that authors no size at 120% of it (`poi_line-chart`, `poi_bar-chart`
     // and `poi_scatter-chart` put `sz="1800"` on the chart space and draw their titles at 21.6 pt -- the title rectangle is 29.365 pt tall, 1.2207 x
@@ -1466,10 +1475,12 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         bar_grouping,
         bar_data_labels,
         bar_data_labels_integer,
+        bar_data_labels_outside,
         label_style,
         cat_style,
         cross_between_mid_cat,
         auto_layout,
+        cat_labels_low,
         line_chart_markers,
         val_style,
         title_style,
@@ -1657,6 +1668,19 @@ fn data_labels_of(tree: &RawTree, type_node: usize) -> Option<ChartTextStyle> {
         .and_then(|n| element_attr_utf8(tree, n, b"val"))
         .is_some_and(|v| matches!(v.trim(), "1" | "true"));
     show_val.then(|| tx_pr_style(tree, d_lbls))
+}
+
+/// [`RawChart::bar_data_labels_outside`]'s reader: the same `c:dLbls` [`data_labels_of`] reads (the first series', else the chart-type
+/// element's) says `outEnd` for `c:dLblPos`, or nothing.
+fn data_labels_outside_of(tree: &RawTree, type_node: usize) -> bool {
+    direct_children_by_local(tree, type_node, b"ser")
+        .into_iter()
+        .next()
+        .and_then(|ser| direct_child_by_local(tree, ser, b"dLbls"))
+        .or_else(|| direct_child_by_local(tree, type_node, b"dLbls"))
+        .and_then(|d| direct_child_by_local(tree, d, b"dLblPos"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"))
+        .is_none_or(|v| v.trim() == "outEnd")
 }
 
 /// `XENON_CHART_TRACE`: one line to stderr per chart part this module
@@ -2424,7 +2448,7 @@ fn auto_layout_of(tree: &RawTree, chart: usize, plot_area: usize) -> bool {
             && direct_child_by_local(tree, ax, b"title").is_none()
             && direct_child_by_local(tree, ax, b"dispUnits").is_none()
             && direct_child_by_local(tree, ax, b"crossesAt").is_none()
-            && attr(b"tickLblPos").is_none_or(|v| v.trim() == "nextTo")
+            && attr(b"tickLblPos").is_none_or(|v| matches!(v.trim(), "nextTo" | "low"))
             && attr(b"crosses").is_none_or(|v| v.trim() == "autoZero")
             && orientation.is_none_or(|v| v.trim() == "minMax")
     };
@@ -3062,8 +3086,16 @@ mod tests {
             "a titled value axis"
         );
         assert!(
-            !chart_of(r#"<c:tickLblPos val="low"/>"#, "", "", "", ""),
-            "labels moved to the low side"
+            chart_of(r#"<c:tickLblPos val="low"/>"#, "", "", "", ""),
+            "labels at the low edge are still at the plot's edge"
+        );
+        assert!(
+            !chart_of(r#"<c:tickLblPos val="high"/>"#, "", "", "", ""),
+            "labels moved to the far side"
+        );
+        assert!(
+            !chart_of(r#"<c:tickLblPos val="none"/>"#, "", "", "", ""),
+            "no labels"
         );
         assert!(
             !chart_of(
