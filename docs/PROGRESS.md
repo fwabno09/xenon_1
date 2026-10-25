@@ -4,6 +4,55 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Charts, first round: each axis at its own size and weight, an emptied
+  title paints nothing, a line chart's points sit at their slots' centres,
+  a line series is 2.25 pt wide with automatic markers** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The
+  three worst slides of the corpus after the Lucida work were charts
+  (`aascu` 5864 slides 8, 7, 16; 24 chart slides carry 73.2 of blur, 3.1 a
+  slide), so charts got their own laboratory first, then four fixes.
+
+  **THE CHART LAB** (`tools/ppt-calibration/`, run from a scratch copy):
+  PowerPoint's chart object model is readable on copies of a deck
+  (`chart_oracle.ps1`: `Shape.Chart` plot-area inside and outer rectangles,
+  title and legend rectangles, value-axis scale, tick-label fonts, group gap
+  and overlap; 30 charts a minute, no Excel needed) and
+  `gen_chart_decks.py` writes SYNTHETIC chart decks (one slide per case,
+  cached literals, no workbook) that PowerPoint lays out and reproduces
+  `poi_bar-chart`'s rectangles to 3 decimals, so `chart_sweep.py` plus the
+  `sweep_chart_*.py` scripts turn a layout question into a table in two
+  minutes. Findings that hold for every rectangle it reports: **the object
+  model's origin is 4 pt inside the frame** (the title is centred on W/2 only
+  after the shift; the plot's left margin 7 + 4 = 11 pt is the engine's
+  `CHART_PLOT_MARGIN_EMU`); `ChartTitle.Font.Size` reports the chart default,
+  not the run's size; and kerned Carlito advances equal PowerPoint's text
+  widths to 0.005 pt. UPPER BOUNDS from forcing PowerPoint's own numbers into
+  the engine (a throwaway worktree): the exact plot rectangle on the 15
+  auto-layout charts is worth -6.2 and the exact axis scale only matters on
+  slide 8; the rest of the chart blur is text and decoration.
+
+  **Landed:** (1) `RawChart::cat_style` / `val_style`, the legend's and the
+  data labels' fall back to the chart space's, `label_style` no longer has
+  the legend in its chain; the painter reads each axis' own size and weight
+  (value labels, category labels, radar's rim, the reserves) and an authored
+  `rot="-2700000"` hangs its labels like the automatic 45 degrees (-3.53:
+  `aascu` slides 9, 16, 7; slide 8 +0.24 until its plot rectangle is exact).
+  (2) A `c:title/c:tx/c:rich` with no text is an emptied title (-1.30,
+  slide 9: the series name was painted over the slide's heading). (3)
+  `c:valAx/c:crossBetween` ("between", the default: points at slot centres;
+  `midCat`: on the ticks): `poi_line-chart`'s export starts its line at 1/8
+  of the plot width (-0.70). (4) Line series 2.25 pt, round joins,
+  `a:ln@w`, `a:noFill` honoured, and `c:lineChart/c:marker val="1"` gives a
+  series with no marker of its own the automatic symbol of its position
+  (diamond, square, triangle, ...) at 5 pt (-0.24). Corpus 649.32 -> 643.55;
+  full workspace 3,462 passed, 0 failed.
+
+  **Next (the fitted layout model is in the gap-map memory note):** an exact
+  automatic layout from the fitted rules -- title rectangle (top 2, height
+  lines x 1.2207 sz + 3, width text + 6, wrap limit 0.8 W - 7.5), legend
+  rectangle, plot outer (margins 7 / 11 / 15) and inside (label bands: left
+  textW + 0.9275 sz - 4.5, bottom 1.856 sz - 4.5 + lines x 1.2207 sz, top
+  max(0, 0.61 sz - 6), right half the last label for bar and scatter).
 - **PowerPoint sets no kerning in Lucida Sans Unicode, so its stand-in kerns
   no pair** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). The pair-kerning oracle (`measure_pair_kerning.ps1`, 100 pt, the
