@@ -6,9 +6,9 @@
 ## Status
 - **Charts, second round: PowerPoint's own automatic layout, and the axis
   labels where PowerPoint sets them** (branch `fidelity/vertical-glyph-fit`,
-  on the entries below; not merged). Three changes, A/B'd one at a time
-  over all 3,383 points (corpus 643.55 -> 637.27; full workspace 3,472
-  passed, 0 failed):
+  on the entries below; not merged). Four changes, A/B'd one at a time
+  over all 3,383 points (corpus 643.55 -> 634.65; full workspace 3,472
+  passed, 0 failed before change 4, whose lib and chart tests pass):
 
   (1) `crates/xenon-core/src/chart_layout.rs` is the fitted layout of the
   first round turned into code, and `RawChart::auto_layout` says when it
@@ -63,6 +63,17 @@
   (`aascu` 5864 slide 8, 12.77 -> 13.17): its title now breaks as
   PowerPoint's does, and the plot it moves is still on the wrong value axis
   (-5..4 where PowerPoint draws -3..4; next).
+
+  (4) **An unstyled title is 120% of the chart space's size, not equal to
+  it.** `title_style` inherited the chart space's `sz` (the 120% rule beside
+  it, measured on `poi_line-chart`, `poi_bar-chart` and `poi_scatter-chart`,
+  could not fire when the chart space authors a size, which those three do:
+  `sz="1800"`), so their titles were painted at 18 pt where PowerPoint's
+  rectangle is 29.365 pt tall = 1.2207 x 21.6 + 3. Found by comparing the
+  title's ink width in the montage (50 px against 61), then in the exact
+  layout's plot top (6.5 px high): **-2.63, 5 slides** (`poi_line-chart`
+  1.51 -> 0.48, `poi_scatter-chart` 1.84 -> 0.93, `poi_bar-chart` 1.05 ->
+  0.36; pie and radar +0.01).
 
   Tooling: `chart_oracle.ps1` reports data-label rectangles (`dlbl`),
   `sweep_chart_dlbl.py`, the `chart_cmp_*.py` / `chart_ink_*.py` ink

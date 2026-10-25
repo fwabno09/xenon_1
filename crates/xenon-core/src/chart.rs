@@ -1384,10 +1384,16 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         .is_some_and(|v| v.trim() == "midCat");
     let auto_layout = auto_layout_of(tree, chart, plot_area);
     let bar_data_labels = bar_data_labels.map(|style| style.or(&space_style));
-    let title_style = direct_child_by_local(tree, chart, b"title")
+    // The chart space's text size is NOT the title's: PowerPoint sets a title that authors no size at 120% of it (`poi_line-chart`, `poi_bar-chart`
+    // and `poi_scatter-chart` put `sz="1800"` on the chart space and draw their titles at 21.6 pt -- the title rectangle is 29.365 pt tall, 1.2207 x
+    // 21.6 + 3), which the renderer applies to a title with no size here. Weight, colour and face do fall back to the chart space's.
+    let title_own = direct_child_by_local(tree, chart, b"title")
         .map(|t| tx_pr_style(tree, t))
-        .unwrap_or_default()
-        .or(&space_style);
+        .unwrap_or_default();
+    let title_style = ChartTextStyle {
+        sz_centipt: title_own.sz_centipt,
+        ..title_own.or(&space_style)
+    };
     let gridline_color = major_gridline_color(tree, plot_area);
     let chart_space_border = sp_pr_line(tree, tree.root_index());
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
@@ -2940,9 +2946,8 @@ mod tests {
         let chart = parse_chart_space(&tree).expect("parses");
         assert_eq!(chart.label_style.sz_centipt, Some(1800));
         assert_eq!(
-            chart.title_style.sz_centipt,
-            Some(1800),
-            "an unstyled title inherits the same document-level default"
+            chart.title_style.sz_centipt, None,
+            "an unstyled title takes none of the chart space's size: PowerPoint sets it at 120% of it (21.6 pt over 18)"
         );
     }
 
