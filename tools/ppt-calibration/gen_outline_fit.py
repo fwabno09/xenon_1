@@ -1,26 +1,35 @@
-"""Per-glyph horizontal warp of a bundled substitute face onto the real face PowerPoint draws: crates/xenon-core/src/outline_fit.rs.
+"""Per-glyph warp of a bundled substitute face onto the real face PowerPoint draws: crates/xenon-core/src/outline_fit.rs.
 
 usage: python -I gen_outline_fit.py OUT.rs [FACE ...]      (default: the wired faces, `FACES`; the `UNWIRED` ones only by name; needs the real faces in C:\\Windows\\Fonts: analysis only, nothing of them is copied)
 
 The substitutes are metric-compatible (every glyph has the real face's advance) and not outline-identical: Calibri's 'f' reaches 35 font units
-further right than Carlito's, Carlito's '@' is 14% narrower (1429 against 1656 units), and inside a glyph a stem or a bowl sits a few hundredths
-of an em off. A glyph's ink is moved along x only: x' = x + D(x), D piecewise linear through NODES nodes placed at the SUBSTITUTE's own ink-mass
-quantiles (2% to 98%) and constant beyond the outer two. Both faces are drawn at EM px to the em (rendered at 4x and averaged down), and the shifts
-are the ones that minimise the squared distance between the Gaussian-blurred renders of the real glyph and of the warped substitute, summed over the
-blur radii of 14, 20, 28, 44, 64 and 90 ppem slides (sigma = 2 slide px, which is what the corpus metric sees; the large sizes keep a title's glyphs
-honest where the blur no longer hides a wiggle): L-BFGS-B with the analytic gradient. The slope of the warp is kept between SLOPE[0] and SLOPE[1],
-and RHO times the identity distance penalises its mean squared departure from 1 (RHO 0.5 keeps the median glyph's slopes within 0.70..1.32 for a
-distance 4% above the unpenalised fit's). A glyph that the warp improves by less than MIN_GAIN is left out. The table is keyed by the SUBSTITUTE's
-glyph id; its units are 2048ths of an em.
+further right than Carlito's, Carlito's '@' is 14% narrower (1429 against 1656 units), and inside a glyph a stem, a bowl or a crossbar sits a few
+hundredths of an em off. A glyph's ink is moved along each axis separately: x' = x + D(x) and, on the height above the baseline, h' = h + E(h);
+D and E are piecewise linear through NODES nodes placed at the SUBSTITUTE's own ink-mass quantiles (2% to 98%) of its column and its row profile
+and constant beyond the outer two. The engine applies E first and then its face-level vertical fit (the five landmark heights, `VerticalFit`),
+so E is fitted AFTER that fit's unhinted form: the substitute's cap, x, ascender and descender heights are first mapped onto the real face's, the
+way the engine does it at a size PowerPoint does not hint, and E is what is left of the vertical difference between the two faces' glyphs.
+Both faces are drawn at EM px to the em (rendered at 4x and averaged down), and the shifts are the ones that minimise the squared distance between
+the Gaussian-blurred renders of the real glyph and of the warped substitute, summed over the blur radii of 14, 20, 28, 44, 64 and 90 ppem slides
+(sigma = 2 slide px, which is what the corpus metric sees; the large sizes keep a title's glyphs honest where the blur no longer hides a wiggle):
+L-BFGS-B with the analytic gradient. E is fitted first, D on the result; E can be held at zero shift at the five landmark heights (a penalty of PIN times the starting distance per px squared) so that a glyph's flat
+top stays on the row the vertical fit snaps its landmark to below 29.5 ppem; that measured WORSE over the corpus (PIN 10: -43.29 against -51.98 for
+Calibri's two tables, and the 60810 deck's small text regressed all the same), so PIN is 0. The slope of each warp is kept between SLOPE[0] and SLOPE[1], and RHO times
+the starting distance penalises its mean squared departure from 1 (RHO 0.5 keeps the median glyph's slopes within 0.70..1.32 for a distance 4%
+above the unpenalised fit's). A glyph that the two warps improve by less than MIN_GAIN is left out. The table is keyed by the SUBSTITUTE's glyph id;
+its units are 2048ths of an em.
 
-An earlier version fitted x_real = a * x_substitute + b per glyph by the ink-mass quantiles (-58.04 over the corpus for Calibri alone); a direct
-search of the same two parameters on this objective removes 4 points more of the blurred distance (of the identity's) than that fit did, 9 nodes 21
-more, 13 nodes 23 (Calibri, its 30 most frequent characters).
+History: an affine fit x_real = a * x_substitute + b per glyph by the ink-mass quantiles took -58.04 over the corpus for Calibri alone; the 13-node
+x-warp took 35.91 more; the height warp E, and the x-warp refitted on its result, 51.98 more (Calibri -40.57, Times New Roman -9.52, Courier New
+-0.54). The proxy that pointed at it (the share of the unmoved glyph's blurred L1 distance that is left, Calibri's 24 most frequent characters):
+x-warp alone 0.53..0.64, a face-level height map and the x-warp 0.39..0.41, a per-glyph height warp added another 0.15..0.22.
 """
-import concurrent.futures
+import hashlib
+import json
 import os
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 from fontTools.ttLib import TTFont
@@ -35,6 +44,7 @@ WIN = r"C:\Windows\Fonts"
 NODES = 13
 SLOPE = (0.3, 3.0)
 RHO = 0.5
+PIN = 0.0
 MIN_GAIN = 0.03
 EM = 100          # the fit's scale, px to the em
 HI = 400          # drawn at 4x and averaged down: no hinting and no pixel phase at the scale that matters
@@ -98,23 +108,34 @@ def area_up(g, r, shape):
 
 
 def ink_nodes(img, qs):
-    """Continuous x (pixel edges) of the ink-mass quantiles `qs` of the column profile."""
+    """Continuous coordinate (pixel edges) of the ink-mass quantiles `qs` of the column profile of `img`."""
     col = img.sum(0)
     cum = np.concatenate([[0.0], np.cumsum(col)])
     return np.interp(qs * cum[-1], cum, np.arange(len(col) + 1, dtype=np.float64))
 
 
-def warp_columns(img, nodes, disp):
-    """`img` resampled so the ink at continuous x = nodes[k] lands at nodes[k] + disp[k]; also the source index of every column."""
-    n_cols = img.shape[1]
-    xc = np.arange(n_cols, dtype=np.float64) + 0.5
+def centres(n):
+    return np.arange(n, dtype=np.float64) + 0.5
+
+
+def pull_back(xc, nodes, disp):
+    """For each output coordinate in `xc`, the source coordinate of the warp that moves nodes[k] to nodes[k] + disp[k] (constant shift beyond them)."""
     tgt = nodes + disp
     src = np.interp(xc, tgt, nodes)
     lo = xc < tgt[0]
     hi = xc > tgt[-1]
     src[lo] = xc[lo] - disp[0]
     src[hi] = xc[hi] - disp[-1]
-    idx = src - 0.5
+    return src
+
+
+def warp_columns(img, nodes, disp, xc=None):
+    """`img` resampled along its columns: the output column centred at coordinate xc[j] (default: its own centre) takes its ink from pull_back(xc[j]).
+    Also the left source index of every column."""
+    n_cols = img.shape[1]
+    if xc is None:
+        xc = centres(n_cols)
+    idx = pull_back(xc, nodes, disp) - 0.5
     i0 = np.clip(np.floor(idx).astype(int), 0, n_cols - 2)
     f = np.clip(idx - i0, 0.0, 1.0).astype(np.float32)
     out = img[:, i0] * (1.0 - f) + img[:, i0 + 1] * f
@@ -122,9 +143,12 @@ def warp_columns(img, nodes, disp):
     return out, i0
 
 
-def objective(img_sub, real_blur, nodes, disp):
+def objective(img_sub, real_blur, nodes, disp, xc=None):
     """Squared distance of the blurred renders (in full-resolution pixels) and its gradient with respect to the node shifts."""
-    w, i0 = warp_columns(img_sub, nodes, disp)
+    n_cols = img_sub.shape[1]
+    if xc is None:
+        xc = centres(n_cols)
+    w, i0 = warp_columns(img_sub, nodes, disp, xc)
     cost = 0.0
     g_w = np.zeros_like(w)
     for sigma, r, rb in real_blur:
@@ -132,8 +156,6 @@ def objective(img_sub, real_blur, nodes, disp):
         cost += float((res * res).sum()) * r * r
         g_w += area_up(2.0 * blur(res, sigma / r), r, w.shape) * (r * r)    # the blur is symmetric: its adjoint is itself
     col_grad = (g_w * (img_sub[:, i0 + 1] - img_sub[:, i0])).sum(0).astype(np.float64)
-    n_cols = img_sub.shape[1]
-    xc = np.arange(n_cols, dtype=np.float64) + 0.5
     tgt = nodes + disp
     k_n = len(nodes)
     dsrc = np.zeros((k_n, n_cols))
@@ -152,15 +174,16 @@ def objective(img_sub, real_blur, nodes, disp):
     return cost, dsrc @ col_grad
 
 
-def fit_glyph(real_img, sub_img):
-    """(nodes, shifts) in px and the fitted / identity squared distance, or None for an empty render."""
-    if real_img.sum() < 1.0 or sub_img.sum() < 1.0:
-        return None
+def blurred_targets(img):
+    return [(s, work_scale(s), blur(area_down(img, work_scale(s)), s / work_scale(s))) for s in SIGMAS]
+
+
+def fit_axis(real_blur, sub_img, c_ref, xc=None, pins=()):
+    """Node positions and shifts (px) of the warp along the columns of `sub_img` that best matches the real glyph's blurred renders. The warp is held
+    near zero shift at the coordinates in `pins` (PIN times the starting distance per px squared)."""
     nodes = ink_nodes(sub_img, np.linspace(0.02, 0.98, NODES))
     for k in range(1, NODES):                       # a flat stretch of the quantile function (a gap in the ink) still needs a distinct node
         nodes[k] = max(nodes[k], nodes[k - 1] + 0.6)
-    real_blur = [(s, work_scale(s), blur(area_down(real_img, work_scale(s)), s / work_scale(s))) for s in SIGMAS]
-    c0 = objective(sub_img, real_blur, nodes, np.zeros(NODES))[0]
     gaps = np.diff(nodes)
     lo = np.concatenate([[-40.0], gaps * SLOPE[0]])
     hi = np.concatenate([[40.0], gaps * SLOPE[1]])
@@ -169,18 +192,55 @@ def fit_glyph(real_img, sub_img):
     def shifts_of(x):
         return nodes[0] + x[0] + np.concatenate([[0.0], np.cumsum(x[1:])]) - nodes
 
+    def pinned(shifts):
+        cost, g = 0.0, np.zeros(NODES)
+        for r in pins:
+            if r <= nodes[0]:
+                k, t = 0, 0.0
+            elif r >= nodes[-1]:
+                k, t = NODES - 2, 1.0
+            else:
+                k = int(np.searchsorted(nodes, r, side="right") - 1)
+                t = (r - nodes[k]) / (nodes[k + 1] - nodes[k])
+            at = shifts[k] * (1.0 - t) + shifts[k + 1] * t
+            cost += PIN * c_ref * at * at
+            g[k] += 2.0 * PIN * c_ref * at * (1.0 - t)
+            g[k + 1] += 2.0 * PIN * c_ref * at * t
+        return cost, g
+
     def fun(x):
-        cost, g = objective(sub_img, real_blur, nodes, shifts_of(x))
+        shifts = shifts_of(x)
+        cost, g = objective(sub_img, real_blur, nodes, shifts, xc)
+        pc, pg = pinned(shifts)
+        cost, g = cost + pc, g + pg
         gx = np.zeros_like(x)
         gx[0] = g.sum()
         gx[1:] = np.cumsum(g[::-1])[::-1][1:]
         sl = x[1:] / gaps                           # the warp's slope in each segment
-        cost += RHO * c0 * float(np.mean((sl - 1.0) ** 2))
-        gx[1:] += RHO * c0 * 2.0 * (sl - 1.0) / gaps / len(gaps)
+        cost += RHO * c_ref * float(np.mean((sl - 1.0) ** 2))
+        gx[1:] += RHO * c_ref * 2.0 * (sl - 1.0) / gaps / len(gaps)
         return cost, gx
 
     res = minimize(fun, x0, jac=True, method="L-BFGS-B", bounds=list(zip(lo, hi)), options=dict(maxiter=150, ftol=1e-9, gtol=1e-7))
-    return nodes, shifts_of(res.x), c0, float(res.fun)
+    return nodes, shifts_of(res.x)
+
+
+def landmarks(path, index):
+    """Heights, in em, of the five knots of the engine's vertical fit: the descender, the baseline, the x-height, the cap height and the ascender
+    (the bottom of 'p', the tops of 'x', 'H' and 'l'; `xenon_raster::glyph::face_zones` measures the substitute's the same way)."""
+    tt = TTFont(path, fontNumber=index)
+    cmap, glyf, upem = tt.getBestCmap(), tt["glyf"], tt["head"].unitsPerEm
+    top = lambda ch: glyf[cmap[ord(ch)]].yMax / upem
+    return [glyf[cmap[ord("p")]].yMin / upem, 0.0, top("x"), top("H"), top("l")]
+
+
+def face_map(real, index, sub):
+    """The engine's unhinted vertical fit as a warp along the ROWS of a glyph image: (nodes, shifts) in px, rows ascending downward."""
+    src, dst = landmarks(sub, 0), landmarks(real, index)
+    assert all(b > a for a, b in zip(src, src[1:])), f"{sub}: landmark heights not ascending {src}"
+    nodes = np.array([OY - h * EM for h in src[::-1]])
+    shifts = np.array([(s - d) * EM for s, d in zip(src[::-1], dst[::-1])])
+    return nodes, shifts
 
 
 _FONTS = {}
@@ -189,23 +249,42 @@ _FONTS = {}
 def _fonts(real_path, index, sub_path):
     key = (real_path, index, sub_path)
     if key not in _FONTS:
-        _FONTS[key] = (ImageFont.truetype(real_path, HI, index=index), ImageFont.truetype(sub_path, HI))
+        _FONTS[key] = (ImageFont.truetype(real_path, HI, index=index), ImageFont.truetype(sub_path, HI), face_map(real_path, index, sub_path))
     return _FONTS[key]
 
 
 def fit_one(job):
-    """One glyph: (gid, node_fu list, shift_fu list, fitted / identity distance) or None."""
+    """One glyph: (gid, x nodes, x shifts, y nodes, y shifts in 2048ths of an em, fitted / base distance) or None."""
     real_path, index, sub_path, cp, gid = job
-    real, sub = _fonts(real_path, index, sub_path)
+    real, sub, (m_nodes, m_shifts) = _fonts(real_path, index, sub_path)
     ch = chr(cp)
-    got = fit_glyph(render(real, ch), render(sub, ch))
-    if got is None:
+    r_img, s_img = render(real, ch), render(sub, ch)
+    if r_img.sum() < 1.0 or s_img.sum() < 1.0:
         return None
-    nodes, shifts, c0, c1 = got
-    if c0 <= 0.0 or c1 / c0 > 1.0 - MIN_GAIN:
+    # rows play the columns' part in the vertical fit: work on the transposed images
+    rt, st = np.ascontiguousarray(r_img.T), np.ascontiguousarray(s_img.T)
+    zc = pull_back(centres(st.shape[1]), m_nodes, m_shifts)        # where the engine's vertical fit looks for each output row
+    real_t = blurred_targets(rt)
+    base = warp_columns(st, m_nodes, m_shifts)[0]                  # the substitute after the face-level fit alone: what the engine draws without a table
+    c_base = sum(float(((blur(area_down(base, r), s / r) - rb) ** 2).sum()) * r * r for s, r, rb in real_t)
+    if c_base <= 0.0:
+        return None
+    y_nodes, y_shifts = fit_axis(real_t, st, c_base, xc=zc, pins=m_nodes)   # the landmark heights stay where the vertical fit (hinted or not) puts them
+    s_y = warp_columns(st, y_nodes, y_shifts, zc)[0]               # E first, then the face-level fit
+    s_y = np.ascontiguousarray(s_y.T)
+    real_b = blurred_targets(r_img)
+    c_y = objective(s_y, real_b, np.array([0.0, 1.0]), np.zeros(2))[0]
+    x_nodes, x_shifts = fit_axis(real_b, s_y, c_y)
+    c_end = objective(s_y, real_b, x_nodes, x_shifts)[0]
+    if c_end / c_base > 1.0 - MIN_GAIN:
         return None
     to_fu = 2048.0 / EM
-    return gid, [int(round((n - OX) * to_fu)) for n in nodes], [int(round(s * to_fu)) for s in shifts], c1 / c0
+    # the height of a row r is (OY - r) / EM and a shift of d rows down is -d / EM in height; ascending heights run the other way down the rows
+    yn = [int(round((OY - n) * to_fu)) for n in y_nodes[::-1]]
+    ys = [int(round(-s * to_fu)) for s in y_shifts[::-1]]
+    xn = [int(round((n - OX) * to_fu)) for n in x_nodes]
+    xs = [int(round(s * to_fu)) for s in x_shifts]
+    return gid, xn, xs, yn, ys, c_end / c_base
 
 
 def jobs_for(real_path, index, sub_path):
@@ -214,6 +293,66 @@ def jobs_for(real_path, index, sub_path):
     sub_cmap, real_cmap = sub_tt.getBestCmap(), real_tt.getBestCmap()
     order = sub_tt.getGlyphOrder()
     return [(real_path, index, sub_path, cp, order.index(sub_cmap[cp])) for cp in CODEPOINTS if cp in sub_cmap and cp in real_cmap]
+
+
+def cache_dir(face):
+    """Results are kept per glyph as they come (jsonl), under a tag of the fit's own constants: a run that is interrupted, or loses a worker, is
+    resumed by running it again, and a changed constant starts afresh."""
+    tag = hashlib.sha1(repr((NODES, SLOPE, RHO, PIN, MIN_GAIN, EM, HI, PPEMS, W, H, OX, OY)).encode()).hexdigest()[:10]
+    path = os.path.join(os.environ.get("XENON_FIT_CACHE", tempfile.gettempdir()), "xenon_outline_fit", tag, face)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def read_cache(path):
+    done = {}
+    for name in sorted(os.listdir(path)):
+        if name.endswith(".jsonl"):
+            with open(os.path.join(path, name), encoding="ascii") as fh:
+                for line in fh:
+                    try:
+                        i, r = json.loads(line)
+                    except ValueError:                      # the line a killed worker was writing
+                        continue
+                    done[i] = r
+    return done
+
+
+def worker(face, k, n):
+    """One worker process: the glyphs k, k + n, k + 2n, ... of `face` not yet in the cache, appended to its own file as each is fitted."""
+    real, index, sub = {**FACES, **UNWIRED}[face]
+    jobs = jobs_for(real, index, sub)
+    path = cache_dir(face)
+    done = read_cache(path)
+    with open(os.path.join(path, f"w{k}_{os.getpid()}.jsonl"), "a", encoding="ascii") as fh:
+        for i in range(k, len(jobs), n):
+            if i not in done:
+                fh.write(json.dumps([i, fit_one(jobs[i])]) + chr(10))
+                fh.flush()
+
+
+def run_jobs(face, jobs, workers):
+    """fit_one over `jobs` on `workers` separate processes (plain subprocesses: a pool of the multiprocessing kind loses its workers on a busy Windows
+    machine with `The handle is invalid`); a worker that dies costs a retry of what it had not written, not the run."""
+    path = cache_dir(face)
+    for attempt in range(6):
+        if len(read_cache(path)) >= len(jobs):
+            break
+        procs = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--worker", face, str(k), str(workers)], stdin=subprocess.DEVNULL)
+                 for k in range(workers)]
+        for p in procs:
+            p.wait()
+        left = len(jobs) - len(read_cache(path))
+        if left:
+            print(f"  {left} jobs left after attempt {attempt + 1}, retrying", flush=True)
+    done = read_cache(path)
+    rows, seen = [], set()
+    for i in sorted(done):                          # two codepoints can share a glyph (a hyphen and a soft hyphen): the first one's row is the glyph's
+        r = done[i]
+        if r is not None and r[0] not in seen:
+            seen.add(r[0])
+            rows.append(r)
+    return rows
 
 
 def rust_rows(rows):
@@ -226,30 +365,29 @@ def main():
     parts = [
         "//! GENERATED by `tools/ppt-calibration/gen_outline_fit.py` -- do not edit by hand.",
         "//!",
-        "//! Per-glyph horizontal warp of a bundled substitute face onto the real face PowerPoint draws (see the generator for the method).",
-        "//! Each table is keyed by the SUBSTITUTE's glyph id; a glyph's `nodes` are positions in 2048ths of an em from its origin, ascending,",
-        "//! and `shifts` how far the ink at each node moves, in the same unit.",
+        "//! Per-glyph warp of a bundled substitute face onto the real face PowerPoint draws (see the generator for the method).",
+        "//! Each table is keyed by the SUBSTITUTE's glyph id; a glyph's `nodes` are x positions in 2048ths of an em from its origin, ascending,",
+        "//! and `shifts` how far the ink at each node moves; `y_nodes` are heights above the baseline, ascending, and `y_shifts` how far the ink",
+        "//! at each moves up, in the same unit.",
         "",
         "use xenon_raster::backend::OutlineFit;",
         "",
     ]
-    with concurrent.futures.ProcessPoolExecutor(max_workers=min(10, os.cpu_count() or 1)) as pool:
-        for name in wanted:
-            real, index, sub = {**FACES, **UNWIRED}[name]
-            results = [r for r in pool.map(fit_one, jobs_for(real, index, sub), chunksize=4) if r is not None]
-            results.sort(key=lambda r: r[0])
-            mean_ratio = sum(r[3] for r in results) / max(len(results), 1)
-            parts.append(f"pub static {name}: OutlineFit = OutlineFit {{")
-            parts.append("    gids: &[" + ", ".join(str(r[0]) for r in results) + "],")
-            parts.append("    nodes: &[")
-            parts.append(rust_rows([r[1] for r in results]))
+    for name in wanted:
+        real, index, sub = {**FACES, **UNWIRED}[name]
+        results = run_jobs(name, jobs_for(real, index, sub), min(8, os.cpu_count() or 1))
+        results.sort(key=lambda r: r[0])
+        mean_ratio = sum(r[5] for r in results) / max(len(results), 1)
+        parts.append("#[rustfmt::skip]")
+        parts.append(f"pub static {name}: OutlineFit = OutlineFit {{")
+        parts.append("    gids: &[" + ", ".join(str(r[0]) for r in results) + "],")
+        for field, k in (("nodes", 1), ("shifts", 2), ("y_nodes", 3), ("y_shifts", 4)):
+            parts.append(f"    {field}: &[")
+            parts.append(rust_rows([r[k] for r in results]))
             parts.append("    ],")
-            parts.append("    shifts: &[")
-            parts.append(rust_rows([r[2] for r in results]))
-            parts.append("    ],")
-            parts.append("};")
-            parts.append("")
-            print(name, len(results), "glyphs, mean fitted/identity distance %.3f" % mean_ratio, flush=True)
+        parts.append("};")
+        parts.append("")
+        print(name, len(results), "glyphs, mean fitted/base distance %.3f" % mean_ratio, flush=True)
     with open(out, "w", encoding="ascii", newline="\n") as fh:
         fh.write("\n".join(parts))
     # the repository's own formatting, so the checked-in file is what `rustfmt` leaves
@@ -257,4 +395,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
+        worker(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+    else:
+        main()

@@ -478,9 +478,9 @@ mod tests {
     }
 
     /// The warp says what it was measured to say: Calibri's `f` stands 13 to 35 font units RIGHT of Carlito's, so the Carlito glyph moves right
-    /// across its whole width, and Carlito's `@` is narrower (1429 against 1656 units wide) and reaches Calibri's left edge 204 units further
-    /// out, so its left edge moves left and its right edge right. Also the table is keyed by THIS file's glyph ids: a re-numbered file would
-    /// move the wrong glyphs and fail here first.
+    /// on average across the width of its ink (a hook or a crossbar may give some of it back), and Carlito's `@` is narrower (1429 against 1656
+    /// units wide) and reaches Calibri's left edge 204 units further out, so its left edge moves left and its right edge right. Also the table is
+    /// keyed by THIS file's glyph ids: a re-numbered file would move the wrong glyphs and fail here first.
     #[test]
     fn the_calibri_warp_moves_f_right_and_widens_the_at_sign() {
         use xenon_layout::shape::{RustybuzzShaper, Shaper};
@@ -492,10 +492,13 @@ mod tests {
         let f = crate::outline_fit::CALIBRI
             .get(gid("f"))
             .expect("f is warped");
-        for x in [0.06, 0.15, 0.25] {
-            let moved = f.map(x) - x;
-            assert!(moved > 10.0 * unit, "f at {x} em moves right: {moved}");
-        }
+        let samples: Vec<f32> = (0..12).map(|k| 0.05 + 0.02 * k as f32).collect();
+        let mean_shift = samples.iter().map(|&x| f.map(x) - x).sum::<f32>() / samples.len() as f32;
+        assert!(
+            mean_shift > 3.0 * unit,
+            "f moves right across its ink: {} units",
+            mean_shift / unit
+        );
         let at = crate::outline_fit::CALIBRI
             .get(gid("@"))
             .expect("@ is warped");
@@ -507,6 +510,53 @@ mod tests {
             at.map(0.77) - 0.77 > 10.0 * unit,
             "@'s right edge moves right"
         );
+    }
+
+    /// Every row of every generated table is a warp that can be drawn: the five parallel arrays have one entry per glyph, the glyph ids ascend
+    /// (the lookup is a binary search), and along each axis the nodes strictly ascend and no segment's slope, `1 + shift step / node step`,
+    /// reaches zero or turns the glyph inside out.
+    #[test]
+    fn every_outline_fit_row_is_a_monotone_warp() {
+        use crate::outline_fit as fit;
+        let tables = [
+            ("CALIBRI", &fit::CALIBRI),
+            ("CALIBRI_BOLD", &fit::CALIBRI_BOLD),
+            ("TIMES_NEW_ROMAN", &fit::TIMES_NEW_ROMAN),
+            ("TIMES_NEW_ROMAN_BOLD", &fit::TIMES_NEW_ROMAN_BOLD),
+            ("COURIER_NEW", &fit::COURIER_NEW),
+            ("COURIER_NEW_BOLD", &fit::COURIER_NEW_BOLD),
+        ];
+        for (name, t) in tables {
+            let n = t.gids.len();
+            assert!(n > 100, "{name}: a table of {n} glyphs");
+            assert_eq!(
+                [
+                    t.nodes.len(),
+                    t.shifts.len(),
+                    t.y_nodes.len(),
+                    t.y_shifts.len()
+                ],
+                [n; 4],
+                "{name}: one row per glyph in each array"
+            );
+            assert!(
+                t.gids.windows(2).all(|w| w[0] < w[1]),
+                "{name}: gids ascend"
+            );
+            for (axis, nodes, shifts) in [("x", t.nodes, t.shifts), ("y", t.y_nodes, t.y_shifts)] {
+                for (g, (ns, ss)) in t.gids.iter().zip(nodes.iter().zip(shifts)) {
+                    for k in 1..ns.len() {
+                        let step = f32::from(ns[k] - ns[k - 1]);
+                        assert!(step > 0.0, "{name} glyph {g} {axis}: nodes ascend");
+                        let slope = 1.0 + f32::from(ss[k] - ss[k - 1]) / step;
+                        assert!(
+                            slope > 0.1,
+                            "{name} glyph {g} {axis} segment {k}: slope {slope}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Highest and lowest point of an outline made of straight edges (the `H`

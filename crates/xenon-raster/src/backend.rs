@@ -299,22 +299,28 @@ impl GlyphZones {
 /// Nodes per glyph in an [`OutlineFit`].
 pub const OUTLINE_FIT_NODES: usize = 13;
 
-/// A bundled face's per-glyph HORIZONTAL warp onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has
-/// the real face's advance, and they are not outline-identical: Calibri's `f` stands 24 font units right of Carlito's (13 at its left edge, 35 at its
-/// right), Carlito's `@` is 14% narrower (1429 against 1656 font units), and inside a glyph a stem or a bowl sits a few hundredths of an em off.
-/// A glyph's ink is moved along x only, by a shift that is linear between [`OUTLINE_FIT_NODES`] nodes placed at the substitute's own ink-mass
-/// quantiles and constant beyond the first and the last (`tools/ppt-calibration/gen_outline_fit.py` has the method and the data's source; nothing
-/// of the real face is shipped but these numbers).
+/// A bundled face's per-glyph warp onto the authored face it stands in for. The substitutes are metric-compatible, so every glyph has the real
+/// face's advance, and they are not outline-identical: Calibri's `f` stands 24 font units right of Carlito's (13 at its left edge, 35 at its right),
+/// Carlito's `@` is 14% narrower (1429 against 1656 font units), and inside a glyph a stem, a bowl or a crossbar sits a few hundredths of an em off.
+/// A glyph's ink is moved along each axis on its own: `x` by a shift that is linear between [`OUTLINE_FIT_NODES`] nodes placed at the substitute's
+/// own ink-mass quantiles of its columns, and the height above the baseline by one that is linear between nodes at the quantiles of its rows, each
+/// constant beyond the first and the last node (`tools/ppt-calibration/gen_outline_fit.py` has the method and the data's source; nothing of the real
+/// face is shipped but these numbers). The height warp comes BEFORE the run's face-level vertical fit ([`crate::glyph::VerticalFit`]), which it was
+/// fitted under.
 ///
 /// Parallel arrays keyed by the SUBSTITUTE's glyph id, `gids` ascending; a glyph that is not listed is not moved.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OutlineFit {
     /// The substitute's glyph ids, ascending.
     pub gids: &'static [u16],
-    /// Each glyph's node positions, in 2048ths of an em from its origin, strictly ascending.
+    /// Each glyph's x node positions, in 2048ths of an em from its origin, strictly ascending.
     pub nodes: &'static [[i16; OUTLINE_FIT_NODES]],
-    /// The shift of each node, in 2048ths of an em.
+    /// The shift of each x node, in 2048ths of an em.
     pub shifts: &'static [[i16; OUTLINE_FIT_NODES]],
+    /// Each glyph's height node positions, in 2048ths of an em above the baseline, strictly ascending.
+    pub y_nodes: &'static [[i16; OUTLINE_FIT_NODES]],
+    /// The shift of each height node (up positive), in 2048ths of an em.
+    pub y_shifts: &'static [[i16; OUTLINE_FIT_NODES]],
 }
 
 impl OutlineFit {
@@ -322,27 +328,57 @@ impl OutlineFit {
     #[must_use]
     pub fn get(&self, glyph_id: u16) -> Option<GlyphWarp> {
         let k = self.gids.binary_search(&glyph_id).ok()?;
-        let (nodes, shifts) = (self.nodes.get(k)?, self.shifts.get(k)?);
+        let em = |row: &[i16; OUTLINE_FIT_NODES]| row.map(|v| f32::from(v) / 2048.0);
         Some(GlyphWarp {
-            nodes: nodes.map(|n| f32::from(n) / 2048.0),
-            shifts: shifts.map(|s| f32::from(s) / 2048.0),
+            nodes: em(self.nodes.get(k)?),
+            shifts: em(self.shifts.get(k)?),
+            y_nodes: em(self.y_nodes.get(k)?),
+            y_shifts: em(self.y_shifts.get(k)?),
         })
     }
 }
 
-/// One glyph's horizontal warp ([`OutlineFit::get`]): positions and shifts in whatever unit `x` is measured in (em from `get`, device pixels after
+/// One glyph's warp ([`OutlineFit::get`]): positions and shifts in whatever unit the outline is measured in (em from `get`, device pixels after
 /// [`Self::scaled`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlyphWarp {
     nodes: [f32; OUTLINE_FIT_NODES],
     shifts: [f32; OUTLINE_FIT_NODES],
+    y_nodes: [f32; OUTLINE_FIT_NODES],
+    y_shifts: [f32; OUTLINE_FIT_NODES],
+}
+
+/// `v + D(v)`, with `D` linear between `nodes` (strictly ascending) and constant beyond the first and the last.
+fn warp_axis(nodes: &[f32; OUTLINE_FIT_NODES], shifts: &[f32; OUTLINE_FIT_NODES], v: f32) -> f32 {
+    let last = OUTLINE_FIT_NODES - 1;
+    if v <= nodes[0] {
+        return v + shifts[0];
+    }
+    if v >= nodes[last] {
+        return v + shifts[last];
+    }
+    // the first node past `v` ends the segment `v` is in; `v` lies strictly between the first and the last node, so the index is 1..=last
+    let hi = nodes.partition_point(|&n| n <= v).min(last);
+    let lo = hi - 1;
+    let t = (v - nodes[lo]) / (nodes[hi] - nodes[lo]);
+    v + shifts[lo] + (shifts[hi] - shifts[lo]) * t
 }
 
 impl GlyphWarp {
-    /// A warp from its nodes (strictly ascending) and their shifts.
+    /// A warp from its x nodes (strictly ascending) and their shifts, and its height nodes (strictly ascending) and theirs.
     #[must_use]
-    pub const fn new(nodes: [f32; OUTLINE_FIT_NODES], shifts: [f32; OUTLINE_FIT_NODES]) -> Self {
-        Self { nodes, shifts }
+    pub const fn new(
+        nodes: [f32; OUTLINE_FIT_NODES],
+        shifts: [f32; OUTLINE_FIT_NODES],
+        y_nodes: [f32; OUTLINE_FIT_NODES],
+        y_shifts: [f32; OUTLINE_FIT_NODES],
+    ) -> Self {
+        Self {
+            nodes,
+            shifts,
+            y_nodes,
+            y_shifts,
+        }
     }
 
     /// The same warp for an outline measured in `scale` units to the em (device pixels at `ppem`).
@@ -351,24 +387,22 @@ impl GlyphWarp {
         Self {
             nodes: self.nodes.map(|n| n * scale),
             shifts: self.shifts.map(|s| s * scale),
+            y_nodes: self.y_nodes.map(|n| n * scale),
+            y_shifts: self.y_shifts.map(|s| s * scale),
         }
     }
 
     /// `x` moved by the warp: `x + D(x)`, with `D` linear between the nodes and constant beyond the first and the last.
     #[must_use]
     pub fn map(&self, x: f32) -> f32 {
-        let last = OUTLINE_FIT_NODES - 1;
-        if x <= self.nodes[0] {
-            return x + self.shifts[0];
-        }
-        if x >= self.nodes[last] {
-            return x + self.shifts[last];
-        }
-        // the first node past `x` ends the segment `x` is in; `x` lies strictly between the first and the last node, so the index is 1..=last
-        let hi = self.nodes.partition_point(|&n| n <= x).min(last);
-        let lo = hi - 1;
-        let t = (x - self.nodes[lo]) / (self.nodes[hi] - self.nodes[lo]);
-        x + self.shifts[lo] + (self.shifts[hi] - self.shifts[lo]) * t
+        warp_axis(&self.nodes, &self.shifts, x)
+    }
+
+    /// A height above the baseline (up positive) moved by the warp: `h + E(h)`, `E` linear between the nodes and constant beyond the first and
+    /// the last.
+    #[must_use]
+    pub fn map_y(&self, height: f32) -> f32 {
+        warp_axis(&self.y_nodes, &self.y_shifts, height)
     }
 }
 
@@ -5075,6 +5109,20 @@ mod tests {
                 [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
                 [-10; OUTLINE_FIT_NODES],
             ],
+            y_nodes: &[
+                [
+                    0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200,
+                ],
+                [
+                    0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200,
+                ],
+            ],
+            y_shifts: &[
+                [
+                    0, -10, -20, -30, -40, -50, -60, -70, -80, -90, -100, -110, -120,
+                ],
+                [7; OUTLINE_FIT_NODES],
+            ],
         };
         let em = |fu: f32| fu / 2048.0;
         let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
@@ -5099,6 +5147,14 @@ mod tests {
         assert!(
             close(flat.map(0.25), 0.25 - em(10.0)),
             "a flat row moves every x alike"
+        );
+        assert!(
+            close(ramp.map_y(em(150.0)), em(135.0)),
+            "heights have a row of their own"
+        );
+        assert!(
+            close(flat.map_y(0.25), 0.25 + em(7.0)),
+            "a flat height row moves every height alike"
         );
         assert!(
             FIT.get(8).is_none() && FIT.get(10).is_none(),

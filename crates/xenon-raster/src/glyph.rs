@@ -222,8 +222,8 @@ struct PathPen {
     /// italic shear term: the shear is a function of `y` and models a
     /// slant, which a width correction must not also scale.
     x_scale: f32,
-    /// The glyph's own horizontal warp onto the authored face's outline, in device pixels, or `None`: applied to the outline's `x` before the
-    /// run's width stretch and never to the faux-italic shear term, for the same reason `x_scale` is not.
+    /// The glyph's own warp onto the authored face's outline, in device pixels, or `None`: its `x` part is applied to the outline's `x` before the
+    /// run's width stretch and never to the faux-italic shear term, for the same reason `x_scale` is not; its height part comes before `fit`.
     outline: Option<GlyphWarp>,
 }
 
@@ -233,7 +233,10 @@ impl PathPen {
         self.origin_x + x * self.x_scale + self.skew_kx * y
     }
 
+    /// A point's height above the baseline after the glyph's own height warp and then the run's face-level vertical fit, the order the warp was
+    /// fitted under.
     fn fitted_y(&self, y: f32) -> f32 {
+        let y = self.outline.as_ref().map_or(y, |warp| warp.map_y(y));
         self.fit.map_or(y, |fit| fit.map(y))
     }
 }
@@ -358,8 +361,8 @@ pub fn glyph_path_at_corrected(
     )
 }
 
-/// [`glyph_path_at_corrected`] with the glyph's horizontal outline warp applied: every point's `x` (before the run's width stretch) moves by the
-/// warp, given in em. `None` is exactly [`glyph_path_at_corrected`], byte for byte.
+/// [`glyph_path_at_corrected`] with the glyph's outline warp applied: every point's `x` (before the run's width stretch) and its height above the
+/// baseline (before the run's vertical fit) move by the warp, given in em. `None` is exactly [`glyph_path_at_corrected`], byte for byte.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // `glyph_path_at_corrected`'s nine plus the outline fit
 pub fn glyph_path_at_fitted(
@@ -667,8 +670,8 @@ mod tests {
         );
     }
 
-    /// A glyph warp moves every point's x (here by the same 0.05 em at every node, so by 5 px at 100 ppem) and leaves y alone; `None` is the
-    /// unwarped path.
+    /// A glyph warp moves every point's x (here by the same 0.05 em at every node, so by 5 px at 100 ppem) and its height (0.03 em up, so 3 px up
+    /// at 100 ppem: device y, which grows downward, is 3 smaller) and nothing else; `None` is the unwarped path.
     #[test]
     fn an_outline_warp_moves_every_x_and_none_changes_nothing() {
         fn xs_and_ys(path: &GlyphPath) -> (Vec<f32>, Vec<f32>) {
@@ -708,7 +711,12 @@ mod tests {
         for (k, n) in nodes.iter_mut().enumerate() {
             *n = -0.5 + k as f32 * 0.25; // spans the glyph's whole em
         }
-        let warp = GlyphWarp::new(nodes, [0.05; crate::backend::OUTLINE_FIT_NODES]);
+        let warp = GlyphWarp::new(
+            nodes,
+            [0.05; crate::backend::OUTLINE_FIT_NODES],
+            nodes,
+            [0.03; crate::backend::OUTLINE_FIT_NODES],
+        );
         let moved = glyph_path_at_fitted(
             ahem,
             gid,
@@ -727,7 +735,9 @@ mod tests {
         for (x, m) in px.iter().zip(&mx) {
             assert!((m - (x + 5.0)).abs() < 1e-3, "{x} -> {m}");
         }
-        assert_eq!(py, my, "heights are not touched");
+        for (y, m) in py.iter().zip(&my) {
+            assert!((m - (y - 3.0)).abs() < 1e-3, "{y} -> {m}");
+        }
     }
 
     #[test]
