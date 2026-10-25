@@ -68,9 +68,12 @@ fn main() {
         println!("{:.6} {:.6} {:.6} {:.6} {:.6}", r[0], r[1], r[2], r[3], r[4]);
         return;
     }
-    println!("font {path} engine {engine_name}");
-    println!("ppem  | unhinted cap xh asc desc dig | hinted cap xh asc desc dig");
-    for ppem in 8u32..=72 {
+    let csv = engine_name == "csv";
+    if !csv {
+        println!("font {path} engine {engine_name}");
+        println!("ppem  | unhinted cap xh asc desc dig | hinted cap xh asc desc dig");
+    }
+    for ppem in (if csv { 6u32 } else { 8 })..=(if csv { 135 } else { 72 }) {
         let mut un = Vec::new();
         let mut hi = Vec::new();
         let engine = if engine_name == "auto" { Engine::Auto(None) } else { Engine::Interpreter };
@@ -95,6 +98,10 @@ fn main() {
                 Err(_) => false,
             };
             hi.push(if !ok { f32::NAN } else if ch == 'p' { -h.min_y } else { h.max_y });
+        }
+        if csv {
+            println!("{ppem} {} {} {} {}", hi[0], hi[1], hi[2], hi[3]);
+            continue;
         }
         println!(
             "{ppem:3}   | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2}",

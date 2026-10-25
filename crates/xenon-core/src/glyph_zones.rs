@@ -278,6 +278,22 @@ pub static CAMBRIA_BOLD: GlyphZones = GlyphZones {
     ],
 };
 
+/// Lucida Sans Unicode (its only weight: its bold and italic runs are PowerPoint's own synthesis and keep these heights).
+pub static LUCIDA_SANS_UNICODE: GlyphZones = GlyphZones {
+    units: [1480, 1086, 1579, 395],
+    decoration: [205, 102, 579, 102],
+    deltas: [
+        // cap height `H`
+        "44344334433433443344344334433433443344344334433433443344344334433433443344344334433433443344344334433443443344344334433443443344",
+        // x-height `x`
+        "34343444434343434343444444343434343434444443434343434344444434343434343444434343434343444444343434343434444443434343434344444434",
+        // ascender `l`
+        "34433344334433444334433443344433443344333443344334433344334433444334433443344433443344333443344334443344334433444334433443334433",
+        // descender `p`
+        "44433444333443334433344433444334443334433344333444334443344433444333443334433344433444334443334433344333444334443344433444333443",
+    ],
+};
+
 /// The hinted zones of the typeface a run is authored in, or `None` when none were
 /// measured (every other typeface, which keeps drawing exactly as before).
 ///
@@ -325,6 +341,8 @@ pub fn typeface_glyph_zones(
         } else {
             &CAMBRIA
         }
+    } else if is("Lucida Sans Unicode") {
+        &LUCIDA_SANS_UNICODE
     } else {
         return None;
     })
@@ -412,7 +430,7 @@ mod tests {
     use super::*;
     use crate::fonts::CARLITO_REGULAR;
 
-    const ALL: [(&str, &GlyphZones); 14] = [
+    const ALL: [(&str, &GlyphZones); 15] = [
         ("CALIBRI", &CALIBRI),
         ("CALIBRI_BOLD", &CALIBRI_BOLD),
         ("CALIBRI_LIGHT", &CALIBRI_LIGHT),
@@ -427,6 +445,7 @@ mod tests {
         ("COURIER_NEW_BOLD", &COURIER_NEW_BOLD),
         ("CAMBRIA", &CAMBRIA),
         ("CAMBRIA_BOLD", &CAMBRIA_BOLD),
+        ("LUCIDA_SANS_UNICODE", &LUCIDA_SANS_UNICODE),
     ];
 
     /// A run gets an outline fit only on the bundled file it was fitted on: the fit is keyed by glyph id of THAT file, so a run whose text the
@@ -696,6 +715,17 @@ mod tests {
         assert_eq!(CALIBRI.height_px(3, 24), 4.0, "descender");
     }
 
+    /// Lucida Sans Unicode, read through the same interpreter: at 24 px to the em its capital is 17 rows (unhinted 17.3), its x-height 13 (12.7),
+    /// its ascender 19 (18.5) and its descender 5 (4.6) -- where DejaVu Sans, which stands in for it, is 0.7290 / 0.5469 / 0.7598 / 0.2080 em.
+    #[test]
+    fn lucida_at_24_px_is_the_heights_the_interpreter_reaches() {
+        assert_eq!(LUCIDA_SANS_UNICODE.height_px(0, 24), 17.0, "capital");
+        assert_eq!(LUCIDA_SANS_UNICODE.height_px(1, 24), 13.0, "x-height");
+        assert_eq!(LUCIDA_SANS_UNICODE.height_px(2, 24), 19.0, "ascender");
+        assert_eq!(LUCIDA_SANS_UNICODE.height_px(3, 24), 5.0, "descender");
+        assert_eq!(LUCIDA_SANS_UNICODE.decoration, [205, 102, 579, 102], "post and OS/2 strokes of l_10646.ttf");
+    }
+
     /// Plain rounding of the unhinted heights is NOT the answer: at 15 px
     /// Calibri's capital is `9.52` unhinted, which rounds to 10, and PowerPoint
     /// (and the interpreter) draw 9; at 53 px it is `33.64` and they draw 33.
@@ -812,6 +842,15 @@ mod tests {
             typeface_glyph_zones("Courier New", true, true).unwrap(),
             &COURIER_NEW_BOLD
         ));
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(
+                same(
+                    typeface_glyph_zones("Lucida Sans Unicode", bold, italic).unwrap(),
+                    &LUCIDA_SANS_UNICODE
+                ),
+                "Lucida has one weight: bold={bold} italic={italic}"
+            );
+        }
         assert!(same(
             typeface_glyph_zones("Cambria", true, false).unwrap(),
             &CAMBRIA_BOLD
@@ -854,6 +893,8 @@ mod tests {
             "Courier New CE",
             "Verdana",
             "Tahoma",
+            "Lucida Sans",
+            "Lucida Grande",
             "",
         ] {
             assert!(
