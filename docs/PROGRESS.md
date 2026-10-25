@@ -4,6 +4,35 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The six italic faces get their warps** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). An italic
+  run draws from the substitute's italic file (Carlito Italic, Tinos Italic,
+  Cousine Italic and their bold italics), whose glyph ids are not the upright
+  file's, and the engine moves it by an `ItalicCorrection` (a shift and a
+  shear, measured earlier) AFTER the warp. So the generator fits an italic
+  glyph against the real italic with that correction taken back out of the
+  real glyph, row by row (`uncorrect`: every row moved left by the shift plus
+  the shear times its height), and the table is keyed by the italic file's
+  ids. Fitted-to-base blurred distance: 0.19 for Calibri Italic and Bold
+  Italic, 0.29 to 0.31 Times New Roman, 0.20 and 0.28 Courier New (the upright
+  faces: 0.11 to 0.30).
+
+  LANDED: six more rows in `outline_fit_for_zones` (the zones are the upright
+  weight's: Calibri's, Calibri Bold's, Times New Roman Italic and Bold
+  Italic's own, Courier New's and Bold's) and six tables of 197 glyphs each,
+  produced by `python -I gen_outline_fit.py` (the italics are now in its
+  default set). **Measured over all 3,383 points: 300 slides change, 162
+  better by more than 0.005 (-4.04), 1 worse (+0.015); net -4.29 (corpus
+  742.30 -> 738.01).** Calibri italic slides -3.04 over 287, the first slide
+  of `aascu` 5864 (set in Times) -0.82 on its own, `elektronik` slide 14
+  -0.61. Small because italic text is rare (alterman, the deck that motivated
+  the shift and shear, gained nothing here: its italics are Arial's, no italic
+  Arial table yet).
+
+  **Left:** Arial Italic and Bold Italic (a pair of tables on Liberation Sans
+  Italic, with the correction of 24 and 29 thousandths of an em), Cambria
+  (generating).
+
 - **Arial gets the x-and-y warp; the affine fit that measured worse for it was
   telling nothing about the warp** (branch `fidelity/vertical-glyph-fit`, on
   the entries below; not merged). The Arial / Liberation Sans pair was the one
