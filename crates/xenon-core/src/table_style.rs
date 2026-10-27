@@ -1417,10 +1417,9 @@ const MEDIUM_STYLE_2_ACCENT_1: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
 /// fill where 1 pt straddles two (`poi_customGeo` slide 30's column rules
 /// land at rgb(167, 192, 222), the precise midpoint of `accent1` and
 /// white). PowerPoint also draws the `firstRow`/`lastRow` separator at
-/// 38100 EMU (3 pt) — measured, 4 px of pure white — which this engine's
-/// per-table [`crate::render`] border model has no slot to express, so it
-/// is knowingly left at the uniform 1 pt rather than approximated
-/// elsewhere.
+/// 38100 EMU (3 pt) — measured, 4 px of pure white; the grid painter
+/// takes it from the part ([`part_separators`]) and the entry below
+/// carries it.
 ///
 /// **Unknown GUIDs return [`None`] on purpose.** A wrong fill is worse
 /// than no fill, because no fill at least reads as "unstyled". The other
@@ -1437,15 +1436,17 @@ pub fn builtin_table_style(style_id: &str) -> Option<TableStyleEntry> {
 }
 
 /// [`builtin_table_style`]'s own resolution wrapper, so a caller does not
-/// have to spell the "file first, built-in second" order itself.
+/// have to spell the order itself.
 ///
-/// Order matters and is deliberate: a definition the *file* carries wins
-/// over the built-in of the same name. That is the conservative half of
-/// PowerPoint's real behaviour — real PowerPoint appears to prefer its own
-/// built-in even over a file that redefines the GUID (see
-/// [`read_tc_tx_style`]'s doc comment for the fixture that shows it) — and
-/// going further than "fill the gap where the file defines nothing" would
-/// change decks that are already correct, on no measurement demanding it.
+/// **A built-in GUID takes PowerPoint's own definition, not the file's.**
+/// Real PowerPoint uses its own definition of a built-in table style even over a file that redefines the GUID
+/// (see [`read_tc_tx_style`]'s doc comment): `poi_table-with-different-font-colors.pptx` carries a hand-edited
+/// `{5C22544A-...}` that authors `FFFF00` for `firstRow` text, `0000FF` for `lastRow` and `777777` for `wholeTbl`, and
+/// PowerPoint's own export paints the header and the last row WHITE and the body black, the stock `lt1` / `dk1`. The built-in
+/// table is measured on that very deck (and on `poi_customGeo` slide 30), the header and last-row 3 pt separators included,
+/// so it is now what that GUID resolves to; before, the file's body won and its literal colours were dropped by a proxy
+/// (`read_tc_tx_style`'s "scheme colours only") that left the header text black. A GUID with no built-in entry is the
+/// file's, as before.
 ///
 /// [`Cow`] rather than a reference because a built-in is synthesized on
 /// demand and owns itself, while a file-authored entry is borrowed from
@@ -1455,14 +1456,15 @@ pub fn resolve_table_style<'a>(
     list: Option<&'a TableStyleList>,
     style_id: Option<&str>,
 ) -> Option<std::borrow::Cow<'a, TableStyleEntry>> {
-    if let Some(entry) = list.and_then(|l| l.style_for(style_id)) {
-        return Some(std::borrow::Cow::Borrowed(entry));
-    }
     // Only an *authored* id may reach the built-in table. A table that
     // names no style at all resolves no style, `def` included --
     // `TableStyleList::style_for`'s own doc comment has the fixture that
     // pinned that down, and routing `None` here would undo it.
-    builtin_table_style(style_id?).map(std::borrow::Cow::Owned)
+    if let Some(builtin) = style_id.and_then(builtin_table_style) {
+        return Some(std::borrow::Cow::Owned(builtin));
+    }
+    list.and_then(|l| l.style_for(style_id))
+        .map(std::borrow::Cow::Borrowed)
 }
 
 /// A `a:schemeClr val="<name>"` fill, optionally under one `a:tint`.
@@ -1495,6 +1497,15 @@ fn white_grid() -> [Option<BorderChoice>; BORDER_EDGES] {
         });
     }
     edges
+}
+
+/// `part` with its `edge` redrawn `lt1` at `width_emu`.
+fn with_edge(mut part: TableStylePart, edge: BorderEdge, width_emu: i64) -> TableStylePart {
+    part.bdr[edge.index()] = Some(BorderChoice {
+        fill: scheme_fill("lt1", None),
+        width_emu,
+    });
+    part
 }
 
 /// An `accent1`-filled part: white bold text over the flat accent, the
@@ -1533,8 +1544,9 @@ fn medium_style_2_accent_1() -> TableStyleEntry {
         band2_h: TableStylePart::default(),
         band1_v: band,
         band2_v: TableStylePart::default(),
-        first_row: accent_part(),
-        last_row: accent_part(),
+        // the header's bottom and a total row's top are 3 pt (38100 EMU) lines, 4 px of pure white in PowerPoint's export
+        first_row: with_edge(accent_part(), BorderEdge::Bottom, 38_100),
+        last_row: with_edge(accent_part(), BorderEdge::Top, 38_100),
         first_col: accent_part(),
         last_col: accent_part(),
         // The four corner parts are left empty: nothing in this corpus
@@ -2047,6 +2059,52 @@ mod tests {
             part_separators(None, table(true, true), &clr_map, &scheme, &m),
             PartSeparators::default()
         );
+    }
+
+    /// **A built-in GUID takes PowerPoint's own definition.** `poi_table-with-different-font-colors.pptx` hand-edits its `{5C22544A-...}` entry to
+    /// author `firstRow` text as a literal `FFFF00` and PowerPoint's export paints the header WHITE, the stock `lt1`. The file's entry, read as the
+    /// file has it, leaves the header text black (a literal there is not applied, so it falls through to `wholeTbl`); the resolved style is the built-in and gives `lt1`.
+    #[test]
+    fn a_built_in_guid_resolves_to_powerpoints_definition_not_the_files_edit() {
+        let xml = String::from_utf8(real_fixture_table_styles_xml()).unwrap();
+        let first_row = xml.find("<a:firstRow>").expect("a firstRow part");
+        let tx = xml[first_row..]
+            .find("<a:schemeClr val=\"lt1\"/></a:tcTxStyle>")
+            .map(|i| first_row + i)
+            .expect("firstRow's own text colour");
+        let edited = format!(
+            "{}<a:srgbClr val=\"FFFF00\"/></a:tcTxStyle>{}",
+            &xml[..tx],
+            &xml[tx + "<a:schemeClr val=\"lt1\"/></a:tcTxStyle>".len()..]
+        );
+        let tree = RawTree::parse(edited.as_bytes(), &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        let m = StyleMatrixLists::default();
+        let header = pos(0, 0, 4, 3, true, false);
+        let colour = |style: &TableStyleEntry| {
+            resolve_cell_text_style(Some(style), header, &clr_map, &scheme, &m)
+                .color
+                .map(|c| (c.r, c.g, c.b))
+        };
+        let files = list.style_for(Some(MEDIUM_STYLE_2_ACCENT_1)).unwrap();
+        assert_eq!(
+            colour(files),
+            Some((0, 0, 0)),
+            "the edited entry's literal colour is not applied: the header falls through to wholeTbl's black"
+        );
+        let resolved = resolve_table_style(Some(&list), Some(MEDIUM_STYLE_2_ACCENT_1)).unwrap();
+        assert_eq!(
+            colour(&resolved),
+            Some((255, 255, 255)),
+            "PowerPoint's own header text is lt1"
+        );
+        // a GUID with no built-in entry is the file's (here, as for any unknown id, the list's `def`), and no id is no style
+        let other =
+            resolve_table_style(Some(&list), Some("{00000000-0000-0000-0000-000000000000}"))
+                .unwrap();
+        assert!(matches!(other, std::borrow::Cow::Borrowed(_)));
+        assert!(resolve_table_style(Some(&list), None).is_none());
     }
 
     #[test]

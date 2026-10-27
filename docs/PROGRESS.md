@@ -4,6 +4,36 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A built-in table-style GUID takes PowerPoint's own definition, not the
+  file's, and the built-in carries the 3 pt header and total-row separators
+  (3 slides, all better, corpus 545.624 -> 544.136)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). Two halves
+  of one gap. (1) `resolve_table_style` took the file's `a:tblStyle` body first
+  and the built-in only where the file had none; the engine's own notes already
+  recorded that PowerPoint does the opposite for a built-in id
+  (`read_tc_tx_style`: `poi_table-with-different-font-colors.pptx` hand-edits its
+  `{5C22544A-...}` to `FFFF00` header text, `0000FF` last-row text and `777777`
+  body text, and PowerPoint's export paints the header and the last row WHITE and
+  the body black, the stock `lt1` / `dk1`), and kept a proxy for it (a literal
+  colour in a style's text is not applied) that left that deck's header text
+  black. The built-in table has the measured Medium Style 2 - Accent 1 since the
+  `poi_customGeo` slide 30 ticket, so a built-in GUID now resolves to it first; an
+  id with no built-in entry is the file's, as before. (2) The built-in itself had
+  the header's bottom and the total row's top at the uniform 1 pt ("knowingly
+  left", its old doc comment says, for want of a slot): with the grid painter
+  taking part-level separators (previous entry) it carries them, 38100 EMU, as
+  `with_edge`. **Corpus, all 3,383 points: 3,380 byte-identical, 3 changed, all
+  better (-1.49):** `poi_table-with-different-font-colors` slide 1 1.067 -> 0.505
+  and slide 2 1.130 -> 0.481 (white header and last-row text, as in the export),
+  `poi_customGeo` slide 30 (a stub `tableStyles.xml`, so it always used the
+  built-in, which had no 3 pt line) 1.098 -> 0.821. Test:
+  `a_built_in_guid_resolves_to_powerpoints_definition_not_the_files_edit` (the real
+  fixture's style with `firstRow`'s text colour edited to a literal: the file's
+  entry leaves the header text black, the resolved style gives `lt1`; another id is
+  the file's, no id is no style). Full workspace with the local corpus linked:
+  3,493 passed, 11 failed, the same 11 real-file tests that fail at the parent
+  commit, none new.
+
 - **A table style's header-row separator is drawn at the style's width: the
   3 pt white line under a header is 4 px, not 1 (11 slides, all better, corpus
   547.963 -> 545.623; four of them now ahead of LibreOffice)** (branch
