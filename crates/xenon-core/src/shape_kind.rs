@@ -791,6 +791,20 @@ pub enum PresetTextRect {
         /// own length as a fraction of `ss = min(w, h)`.
         adj2: i32,
     },
+    /// `homePlate`'s own `<a:rect l="l" t="t" r="ir" b="b"/>` with `a = pin 0 adj maxAdj`, `dx1 = ss * a / 100000`, `x1 = r - dx1` and
+    /// `ir = (x1 + r) / 2`: the box with HALF of the point's depth taken off its pointed side, the whole height kept. Like [`Self::RightArrow`]
+    /// it is not centred, so a centred line moves away from the point as well as wrapping earlier.
+    ///
+    /// Measured on `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide 9's four SmartArt `homePlate`s (`dsp:sp` of
+    /// `drawing1.xml`, `<a:avLst/>`, rotated 180 degrees, `dsp:txXfrm` the shape's own box, 24 pt bold centred lines): PowerPoint centres the first
+    /// box's second line 12.0 px right of the box's centre -- `dx1 / 4` with `dx1 = ss / 2` = 48.2 px -- and breaks the third box's first line
+    /// before "at" (the whole box was 13 pt too wide for that). SmartArt's own text rectangle does not carry this: it is the whole box
+    /// here, so [`crate::diagram`] applies it to the drawing shape's text box.
+    HomePlate {
+        /// ECMA's `adj` in raw Pct1000 units (default [`HOME_PLATE_DEFAULT_ADJ`]) -- the point's depth as a fraction of `ss = min(w, h)`, the guide
+        /// [`PathKind::HomePlate`]'s own `adj` carries; pinned at evaluation time the way the outline pins it.
+        adj: i32,
+    },
 }
 
 /// `1/sqrt(2)` as an exact rational, to sixteen significant decimal
@@ -945,6 +959,9 @@ pub fn preset_name_text_rect(prst: &str, av_lst_text: &str) -> PresetTextRect {
             adj1: extract_named_adj_guide_value(av_lst_text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
             adj2: extract_named_adj_guide_value(av_lst_text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
         },
+        "homePlate" => PresetTextRect::HomePlate {
+            adj: extract_adj_guide_value(av_lst_text).unwrap_or(HOME_PLATE_DEFAULT_ADJ),
+        },
         _ => PresetTextRect::BoundingBox,
     }
 }
@@ -1057,6 +1074,14 @@ pub fn preset_text_rect_insets_emu(
             let dx2 = round_emu(i128::from(y1) * i128::from(dx1), i128::from(hd2).max(1));
             (0, y1, (dx1 - dx2).max(0), y1)
         }
+        // `r = ir = (x1 + r) / 2 = r - dx1 / 2` with `dx1 = ss * a / 100000` and `a` pinned to `maxAdj = 50000 * w / ss` as the outline pins it:
+        // the right INSET is half the point's depth, `ss * a / 200000`; the other three edges are the box's own.
+        PresetTextRect::HomePlate { adj } => {
+            let ss_emu = w_emu.min(h_emu);
+            let max_adj = round_emu(50_000 * i128::from(w_emu), i128::from(ss_emu).max(1));
+            let a = i128::from(i64::from(adj).clamp(0, max_adj));
+            (0, 0, round_emu(i128::from(ss_emu) * a, 200_000), 0)
+        }
     }
 }
 
@@ -1087,11 +1112,17 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// comment for the full two-stage account.
 const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
 
-/// `homePlate`'s own `<a:avLst>` default, as ECMA-376 states it
-/// (`<a:gd name="adj" fmla="val 16667"/>`). Applied only when a
-/// shape authors no `adj` of its own; `poi_45541_Footer.pptx`
-/// slide3 authors `25000` and so never reaches this.
-const HOME_PLATE_DEFAULT_ADJ: i32 = 16_667;
+/// `homePlate`'s own `<a:avLst>` default `adj`: `50000` of the shape's short side, a point whose edges run at 45 degrees on a box at least as wide
+/// as it is tall. Applied only when a shape authors no `adj` of its own.
+///
+/// **Measured, after being `16667`**: this arm was first written from a remembered `16667`, which no fixture could contradict --
+/// `poi_45541_Footer.pptx` slide3 authors `25000`. `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide 9 draws four SmartArt
+/// `homePlate`s with an empty `<a:avLst/>` (`ppt/diagrams/drawing1.xml`, rotated 180 degrees), and PowerPoint's export has their points at about 45
+/// degrees where `16667` drew near-vertical slashes. The text rectangle it sets their lines in ([`PresetTextRect::HomePlate`]) tells the same story
+/// to the pixel: the first box's second line is centred 12.0 px off the box's centre, which is `dx1 / 4` at `adj = 50000` (`dx1` = 48.2 px) and
+/// would be 4 px at `16667`. The `maxAdj` bound (`50000 * w / ss`, in `xenon_raster::scene::PathKind::home_plate_points` and the rect below) is
+/// not measured by anything in the corpus.
+const HOME_PLATE_DEFAULT_ADJ: i32 = 50_000;
 
 /// `rightBrace`'s own `<a:avLst>` default `adj1` — the corner radius as a
 /// fraction of `ss = min(w, h)`. Both corpus decks author
@@ -4184,9 +4215,11 @@ mod tests {
     /// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- an empty
     /// guide list, so the preset's own default `adj` applies. Before this
     /// round `chevron` was absent from the match entirely and silently
-    /// `homePlate` is mapped, and defaults to the `16667` ECMA-376
-    /// states -- before this arm existed it fell through to
-    /// `PathKind::Rect` and painted a plain square.
+    /// `homePlate` is mapped, and defaults to `50000` of its short side
+    /// (a 45-degree point; it carried `16667` until PowerPoint's own
+    /// export of `GeomLec1` slide 9 said otherwise -- see
+    /// `HOME_PLATE_DEFAULT_ADJ`) -- before this arm existed it fell through
+    /// to `PathKind::Rect` and painted a plain square.
     #[test]
     fn prst_geom_kind_maps_home_plate_and_defaults_its_adj() {
         for xml in [
@@ -4195,7 +4228,7 @@ mod tests {
         ] {
             assert_eq!(
                 prst_geom_kind(&bag_with(xml)),
-                Some(PathKind::HomePlate { adj: 16_667 }),
+                Some(PathKind::HomePlate { adj: 50_000 }),
                 "absent guide must resolve to this preset's own default"
             );
         }
@@ -6243,5 +6276,47 @@ mod tests {
         // The surviving column: 202.5px box -> 185.6px rect, centred on
         // x 92.8 rather than the box's own 101.25.
         assert_eq!(1_928_826 - l - r, 1_768_090);
+    }
+
+    /// `homePlate`'s text rectangle is its box less half the point's depth on the pointed side (`r = ir = (x1 + r) / 2`, `x1 = r - ss * a / 100000`),
+    /// the whole of it on the left, top and bottom. `GeomLec1` slide 9's first SmartArt box is 5602582 x 918921 EMU (441.1 x 72.4 pt): at the default
+    /// `adj` the point is `ss / 2` = 459460.5 EMU deep (48.2 px) and the rect loses half of that.
+    #[test]
+    fn a_home_plates_text_rect_loses_half_its_points_depth_on_the_pointed_side() {
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="homePlate"><a:avLst/></a:prstGeom>"#
+            )),
+            PresetTextRect::HomePlate { adj: 50_000 },
+            "the default adj"
+        );
+        assert_eq!(
+            prst_geom_text_rect(&bag_with(
+                br#"<a:prstGeom prst="homePlate"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#
+            )),
+            PresetTextRect::HomePlate { adj: 25_000 },
+            "an authored adj"
+        );
+        assert_eq!(
+            preset_text_rect_insets_emu(
+                PresetTextRect::HomePlate { adj: 50_000 },
+                5_602_582,
+                918_921
+            ),
+            (0, 0, 229_730, 0),
+            "a quarter of ss = 918921 on the right (229730.25)"
+        );
+        // A deeper point than the box allows pins to `maxAdj`, as the outline does: the rect never loses more than a quarter of the width.
+        let (_, _, r, _) = preset_text_rect_insets_emu(
+            PresetTextRect::HomePlate { adj: 400_000 },
+            1_000_000,
+            1_000_000,
+        );
+        assert_eq!(r, 250_000);
+        assert_eq!(
+            preset_text_rect_insets_emu(PresetTextRect::HomePlate { adj: 50_000 }, 0, 918_921),
+            (0, 0, 0, 0),
+            "no box, no inset"
+        );
     }
 }

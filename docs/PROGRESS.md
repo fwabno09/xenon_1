@@ -4,6 +4,36 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`homePlate` (PowerPoint's Pentagon) rests at a 45-degree point, and a SmartArt `homePlate` sets its text in the
+  preset's own text rectangle (2 slides, corpus 531.845 -> 528.401)** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 9 (5.44), four SmartArt
+  `homePlate` boxes (`<a:avLst/>`, rotated 180 degrees so the point faces left, 24 pt bold Lucida centred lines).
+  The diff showed two things at once. **The default `adj` was wrong**: this engine carried `16667`, written from a
+  remembered preset (the only fixtures with an authored `adj`, `poi_45541_*` slide 3, say `25000`, so nothing could
+  contradict it) and drew near-vertical slashes where PowerPoint's export has the points at 45 degrees: the default is
+  `50000` of the short side. **And PowerPoint does not set the text in the whole box**: `dsp:txXfrm` IS the shape's box
+  in these drawings, yet PowerPoint centres the first box's second line (`point to another.`, the same 257 px of ink as
+  ours) 12.0 px to the RIGHT of where the box's width centres it, and breaks the third box's first line before `at` (we
+  fitted it, 13 pt too much room). That is the preset's own text rectangle, `r = ir = (x1 + r) / 2`: half the point's
+  depth (`dx1 = ss / 2` = 48.2 px in the first box, so the centre moves `dx1 / 4` = 12.05 px) off the pointed side --
+  which also confirms the default: at `16667` it would be 4 px. New `PresetTextRect::HomePlate { adj }` (map, insets:
+  `ss * a / 200000` on the right, `a` pinned as the outline pins it), applied to a drawing shape in
+  `diagram::home_plate_text_box` ON TOP of the layout engine's `txXfrm` by intersection (a rectangle the layout engine
+  already pulled in further stays), carried from the shape's frame to the page's by the shape's own turn: a half turn
+  or a flip puts the point (and the inset) on the page's left, both undo each other, any other turn is left alone
+  rather than guessed at. The ordinary `p:sp` text path takes the same variant: `poi_bug65228` slide 1's own
+  `homePlate` (default `adj`, two centred `wrap="none"` lines) is the second slide that moved; the three
+  `poi_45541_*` bands author `adj` 25000 and carry no text. **Corpus, all 3,383 points: 3,381 byte-identical, 2 changed:** `GeomLec1`
+  slide 9 5.441 -> 2.268, `poi_bug65228` 0.364 -> 0.093. Tests: `shape_kind` (default `adj` 50 000, the text rect map
+  and insets `229 730` EMU for the first box, the `maxAdj` pin), `diagram` (`home_plate_text_box`: half turn, no turn,
+  flip, both, no `txXfrm`, a tighter layout rectangle, a quarter turn, another preset) and
+  `tests/render_home_plate_e2e.rs` (the first box's second line spans x 374..630 as in the export, was 362..618; the
+  third box's first line ends at 743, was 749 with `at`; red before, +-3 px). The `maxAdj` bound (`50000 * w / ss`) is
+  unchanged and measured by nothing in the corpus. **Left on this slide**: the double-line (`cmpd="thickThin"`,
+  4.3 pt) white outline PowerPoint draws around the boxes and the circles is one stroke here (the thin rings left in the
+  difference map). Full workspace with the local corpus linked: 3,515 passed, 11 failed, the same 11 real-file tests
+  that fail at the parent commit, none new.
+
 - **A bold chart label in a face with one weight is the regular face smeared a pixel to the right, not the stand-in's
   bold file (1 slide, corpus 533.472 -> 531.845)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). **Found from the worst-slide list**: `poi_aascu` slide 5 (4.04), a 3-D column chart in Lucida Sans Unicode

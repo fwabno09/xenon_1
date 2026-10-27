@@ -108,7 +108,9 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::image::resolve_embed_bytes;
-use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
+use crate::shape_kind::{
+    preset_name_kind, preset_text_rect_insets_emu, slide_diagram_frames, PresetTextRect,
+};
 use crate::table::CellTextDirection;
 use crate::text::{
     TextInsets, DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU,
@@ -595,7 +597,7 @@ pub fn resolve_slide_diagrams(
                     _ => None,
                 };
             }
-            let resolved = shapes
+            let mut resolved: Vec<ResolvedDiagramShape> = shapes
                 .into_iter()
                 .map(|s| ResolvedDiagramShape {
                     off_emu: s.off_emu,
@@ -679,9 +681,61 @@ pub fn resolve_slide_diagrams(
                     line_width_emu: s.line_width_emu,
                 })
                 .collect();
+            // PowerPoint sets a `homePlate`'s text in the preset's own text rectangle, which the layout engine's `dsp:txXfrm` does not carry.
+            for shape in &mut resolved {
+                shape.text_box_emu = home_plate_text_box(
+                    shape.kind,
+                    shape.off_emu,
+                    shape.ext_emu,
+                    shape.rot_60kdeg,
+                    shape.flip_h,
+                    shape.text_box_emu,
+                );
+            }
             Some((frame_id, resolved))
         })
         .collect()
+}
+
+/// A half turn in `a:xfrm@rot`'s 60000ths of a degree.
+const HALF_TURN_60KDEG: i64 = 10_800_000;
+
+/// The text box of a `homePlate` drawing shape: the layout engine's own `dsp:txXfrm` rectangle (the shape's box when it writes none) less the preset's
+/// own text-rectangle inset, which PowerPoint applies on top of it -- `GeomLec1` slide 9's four boxes carry a `dsp:txXfrm` that IS the shape's box,
+/// and PowerPoint sets their lines in the box less half the point's depth on the pointed side
+/// ([`crate::shape_kind::PresetTextRect::HomePlate`]: 12.0 px off the centre in the first box, the third box's first line one word shorter).
+///
+/// The inset is in the SHAPE's frame and the text box is in the page's, so it is carried across by the shape's own turn: a half turn puts the point on
+/// the page's left, a flip on its own does the same, both undo each other. Any other turn is left as the layout engine wrote it rather than guessed
+/// at, as is every other preset and a text box the layout engine already pulled in further than the preset does.
+fn home_plate_text_box(
+    kind: PathKind,
+    off: (i64, i64),
+    ext: (i64, i64),
+    rot_60kdeg: i64,
+    flip_h: bool,
+    text_box: Option<((i64, i64), (i64, i64))>,
+) -> Option<((i64, i64), (i64, i64))> {
+    let PathKind::HomePlate { adj } = kind else {
+        return text_box;
+    };
+    let turn = rot_60kdeg.rem_euclid(2 * HALF_TURN_60KDEG);
+    if turn != 0 && turn != HALF_TURN_60KDEG {
+        return text_box;
+    }
+    let (_, _, inset, _) =
+        preset_text_rect_insets_emu(PresetTextRect::HomePlate { adj }, ext.0, ext.1);
+    let (box_off, box_ext) = text_box.unwrap_or((off, ext));
+    let (mut left, mut right) = (box_off.0, box_off.0 + box_ext.0);
+    if flip_h ^ (turn == HALF_TURN_60KDEG) {
+        left = left.max(off.0 + inset);
+    } else {
+        right = right.min(off.0 + ext.0 - inset);
+    }
+    if right <= left {
+        return text_box;
+    }
+    Some(((left, box_off.1), (right - left, box_ext.1)))
 }
 
 /// The typeface a `dsp:style/a:fontRef` span names: its `@idx` (`minor` / `major`) looked up in the deck's font scheme.
@@ -2334,6 +2388,57 @@ mod tests {
             (got.r, got.g, got.b, got.a),
             (0xF7, 0x96, 0x46, 255),
             "accent5 offset onto accent6 by the authored triple"
+        );
+    }
+
+    /// A `homePlate` drawing shape's text box loses half the point's depth on its pointed side, in the PAGE's frame: a half turn carries the point (and so
+    /// the inset) to the left, the way `GeomLec1` slide 9's four boxes are authored (`a:xfrm rot="10800000"`, `dsp:txXfrm` the shape's own box). Any
+    /// other turn, and any other preset, keeps the layout engine's rectangle.
+    #[test]
+    fn a_home_plates_text_box_is_inset_on_its_pointed_side_in_the_pages_frame() {
+        let off = (1_190_278, 2_090_747);
+        let ext = (5_918_736, 1_271_063);
+        let plate = PathKind::HomePlate { adj: 50_000 };
+        // The third box of `GeomLec1` slide 9: ss = 1271063, so the point is 635531.5 deep and the rect loses 317766 of it.
+        let turned = home_plate_text_box(plate, off, ext, 10_800_000, false, Some((off, ext)));
+        assert_eq!(
+            turned,
+            Some(((off.0 + 317_766, off.1), (ext.0 - 317_766, ext.1)))
+        );
+        // Pointing right: the right edge comes in instead.
+        let upright = home_plate_text_box(plate, off, ext, 0, false, Some((off, ext)));
+        assert_eq!(upright, Some((off, (ext.0 - 317_766, ext.1))));
+        // A flip puts the point on the other side, and a half turn on top of it puts it back.
+        let flipped = home_plate_text_box(plate, off, ext, 0, true, Some((off, ext)));
+        assert_eq!(flipped, turned);
+        let both = home_plate_text_box(plate, off, ext, 10_800_000, true, Some((off, ext)));
+        assert_eq!(both, upright);
+        // No `dsp:txXfrm`: the shape's own box is the one that loses it.
+        assert_eq!(
+            home_plate_text_box(plate, off, ext, 10_800_000, false, None),
+            turned
+        );
+        // A text rectangle the layout engine already pulled in further keeps its own edge.
+        let inner = ((off.0 + 400_000, off.1), (ext.0 - 600_000, ext.1));
+        assert_eq!(
+            home_plate_text_box(plate, off, ext, 10_800_000, false, Some(inner)),
+            Some(inner)
+        );
+        // A quarter turn, or another preset: untouched.
+        assert_eq!(
+            home_plate_text_box(plate, off, ext, 5_400_000, false, Some((off, ext))),
+            Some((off, ext))
+        );
+        assert_eq!(
+            home_plate_text_box(
+                PathKind::Rect,
+                off,
+                ext,
+                10_800_000,
+                false,
+                Some((off, ext))
+            ),
+            Some((off, ext))
         );
     }
 }

@@ -1587,7 +1587,9 @@ pub enum PathKind {
     /// chevrons beside it already drew correctly, which is what made the
     /// gap visible.
     HomePlate {
-        /// The shape's own resolved `adj` guide (default `16667`),
+        /// The shape's own resolved `adj` guide (default `50000`: a
+        /// 45-degree point, measured on `GeomLec1` slide 9's export --
+        /// `xenon_core::shape_kind`'s `HOME_PLATE_DEFAULT_ADJ`),
         /// unclamped — [`Self::home_plate_points`] applies the `maxAdj`
         /// bound, the same split every adjustable preset here uses.
         adj: i32,
