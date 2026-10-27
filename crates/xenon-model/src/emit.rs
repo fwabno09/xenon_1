@@ -831,6 +831,81 @@ impl LnWrite {
     }
 }
 
+/// One shape's `a:avLst` adjustment guides, by ECMA name.
+///
+/// Four named fields rather than a map, because ECMA names them
+/// `adj`, `adj1`, `adj2`, `adj3` and no preset in this engine's own
+/// drawable set reaches further. A fifth would be a field, not a
+/// redesign.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdjustWrite {
+    /// `<a:gd name="adj" …>`.
+    pub adj: Option<i32>,
+    /// `<a:gd name="adj1" …>`.
+    pub adj1: Option<i32>,
+    /// `<a:gd name="adj2" …>`.
+    pub adj2: Option<i32>,
+    /// `<a:gd name="adj3" …>`.
+    pub adj3: Option<i32>,
+}
+
+impl AdjustWrite {
+    /// True when this edit writes nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.adj.is_none() && self.adj1.is_none() && self.adj2.is_none() && self.adj3.is_none()
+    }
+
+    /// The guides this edit writes, in ECMA's own order.
+    pub(crate) fn named(&self) -> impl Iterator<Item = (&'static str, i32)> + '_ {
+        [
+            ("adj", self.adj),
+            ("adj1", self.adj1),
+            ("adj2", self.adj2),
+            ("adj3", self.adj3),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|v| (name, v)))
+    }
+
+    /// This edit's value for one guide name, if it writes it.
+    pub(crate) fn value_for(&self, name: &[u8]) -> Option<i32> {
+        match name {
+            b"adj" => self.adj,
+            b"adj1" => self.adj1,
+            b"adj2" => self.adj2,
+            b"adj3" => self.adj3,
+            _ => None,
+        }
+    }
+}
+
+/// One shape's `p:cNvPr` identity attributes.
+///
+/// NOT `Copy`: three owned strings. [`EditKind`] gave up its own `Copy`
+/// derive two batches ago, so this costs nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityWrite {
+    /// `@name` — what the shape is called in an editor's selection
+    /// list. Not an identifier: ECMA puts no uniqueness rule on it, and
+    /// this engine's own object ids are derived elsewhere entirely.
+    pub name: Option<String>,
+    /// `@descr` — the alt text a screen reader announces.
+    pub descr: Option<String>,
+    /// `@title` — the alt-text title. Separate from `descr` because
+    /// PowerPoint's own Alt Text pane has had both; a caller may set
+    /// either alone.
+    pub title: Option<String>,
+}
+
+impl IdentityWrite {
+    /// True when this edit writes nothing at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.descr.is_none() && self.title.is_none()
+    }
+}
+
 /// `a:prstDash@val` (ECMA `ST_PresetLineDashVal`), all eleven presets.
 ///
 /// **Here rather than in [`crate::tree`], deliberately.** That module is
@@ -1100,6 +1175,19 @@ pub enum EditKind {
     ShapeFill {
         /// The new fill value.
         write: FillWrite,
+    },
+    /// Write one shape's `a:prstGeom/a:avLst` adjustment guides — the
+    /// yellow handle. Guides this edit does not name keep whatever the
+    /// document had.
+    ShapeAdjust {
+        /// The guides to write, by ECMA name.
+        edit: AdjustWrite,
+    },
+    /// Write one shape's `p:cNvPr` identity attributes — its name in
+    /// the selection list, and its alt text.
+    ShapeIdentity {
+        /// Which attributes to write, and to what.
+        edit: IdentityWrite,
     },
     /// Replace one shape's own `p:spPr` geometry child — "Change Shape".
     /// `preset` is an `a:prstGeom@prst` name, already validated by the
@@ -2860,6 +2948,227 @@ fn emit_sp_pr_geometry(tree: &RawTree, sp_pr_node: usize, preset: &str) -> Optio
     Some(wrap_element(tree, sp_pr_node, &out))
 }
 
+/// One element attribute's raw value, read off the tree.
+fn elem_attr<'a>(tree: &'a RawTree, node: usize, want: &[u8]) -> Option<&'a [u8]> {
+    match &tree.node(node).kind {
+        RawKind::Element { attrs, .. } => attrs
+            .iter()
+            .find(|a| a.name.as_slice() == want)
+            .map(|a| a.value_raw.as_slice()),
+        _ => None,
+    }
+}
+
+/// One element's local name, read off the tree (the node counterpart of
+/// [`element_local_name`], which reads serialized bytes).
+fn node_local_name<'a>(tree: &'a RawTree, node: usize) -> Option<&'a [u8]> {
+    match &tree.node(node).kind {
+        RawKind::Element { name, .. } => Some(match name.iter().position(|b| *b == b':') {
+            Some(colon) => &name[colon + 1..],
+            None => name.as_slice(),
+        }),
+        _ => None,
+    }
+}
+
+/// `<a:gd name="…" fmla="val N"/>`.
+fn render_gd_xml(name: &str, value: i32) -> Vec<u8> {
+    format!(r#"<a:gd name="{name}" fmla="val {value}"/>"#).into_bytes()
+}
+
+/// One shape's `a:prstGeom@prst`, read off its `p:spPr`.
+///
+/// `None` when there is no `a:prstGeom` -- a custom-geometry shape or
+/// one with no geometry child at all.
+pub(crate) fn shape_preset_name(tree: &RawTree, sp_pr_node: usize) -> Option<String> {
+    let geom = sp_pr_children(tree, sp_pr_node)
+        .iter()
+        .copied()
+        .find(|&c| node_local_name(tree, c) == Some(b"prstGeom"))?;
+    let raw = elem_attr(tree, geom, b"prst")?;
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+/// `p:spPr/a:prstGeom/a:avLst` ([`EditKind::ShapeAdjust`]) — the yellow
+/// handle.
+///
+/// Rebuilds the geometry child in place, keeping its own start tag (and
+/// so its `@prst`) byte for byte, and replacing only its `a:avLst`.
+/// Guides the edit does not name are carried across **verbatim**, whole
+/// `a:gd` elements rather than re-rendered from a parsed `@fmla`: a
+/// guide's formula is a little expression language (`val`, `pin`,
+/// `*/`, …) and this op has no business re-spelling one it was not
+/// asked about.
+///
+/// `None` when the shape has no `a:prstGeom` — a custom-geometry or
+/// geometry-less shape has no adjustment handles, and the orchestrator
+/// turns that into a refusal rather than inventing one.
+fn emit_sp_pr_adjust(tree: &RawTree, sp_pr_node: usize, edit: &AdjustWrite) -> Option<Vec<u8>> {
+    let children = sp_pr_children(tree, sp_pr_node);
+    let geom_node = children
+        .iter()
+        .copied()
+        .find(|&c| node_local_name(tree, c) == Some(b"prstGeom"))?;
+
+    // The existing guides, in document order, each either kept verbatim
+    // or replaced by this edit's own value.
+    let mut gds: Vec<Vec<u8>> = Vec::new();
+    let mut replaced: Vec<&[u8]> = Vec::new();
+    let av_lst = sp_pr_children(tree, geom_node)
+        .iter()
+        .copied()
+        .find(|&c| node_local_name(tree, c) == Some(b"avLst"));
+    if let Some(av_lst) = av_lst {
+        for &gd in sp_pr_children(tree, av_lst) {
+            if node_local_name(tree, gd) != Some(b"gd") {
+                // Not a guide: `a:avLst` holds only `a:gd` in ECMA, so
+                // this is something a future revision added. Verbatim.
+                gds.push(raw_bytes(tree, gd));
+                continue;
+            }
+            match elem_attr(tree, gd, b"name") {
+                Some(name) => match edit.value_for(name) {
+                    Some(value) => {
+                        gds.push(render_gd_xml(&String::from_utf8_lossy(name), value));
+                        replaced.push(name);
+                    }
+                    None => gds.push(raw_bytes(tree, gd)),
+                },
+                None => gds.push(raw_bytes(tree, gd)),
+            }
+        }
+    }
+    // Whatever this edit named and the document did not already carry.
+    for (name, value) in edit.named() {
+        if !replaced.iter().any(|seen| *seen == name.as_bytes()) {
+            gds.push(render_gd_xml(name, value));
+        }
+    }
+
+    let mut av_bytes = Vec::with_capacity(48);
+    if gds.is_empty() {
+        av_bytes.extend_from_slice(b"<a:avLst/>");
+    } else {
+        av_bytes.extend_from_slice(b"<a:avLst>");
+        for gd in &gds {
+            av_bytes.extend_from_slice(gd);
+        }
+        av_bytes.extend_from_slice(b"</a:avLst>");
+    }
+
+    // The geometry's own other children (ECMA gives `CT_PresetGeometry2D`
+    // only `a:avLst`, so in practice there are none) stay where they are.
+    let mut geom_content = Vec::with_capacity(av_bytes.len() + 32);
+    let mut placed = false;
+    for &child in sp_pr_children(tree, geom_node) {
+        if Some(child) == av_lst {
+            geom_content.extend_from_slice(&av_bytes);
+            placed = true;
+            continue;
+        }
+        geom_content.extend_from_slice(&raw_bytes(tree, child));
+    }
+    if !placed {
+        geom_content.extend_from_slice(&av_bytes);
+    }
+    let new_geom = wrap_element(tree, geom_node, &geom_content);
+
+    let mut out = Vec::with_capacity(new_geom.len() + 128);
+    for &child in children {
+        if child == geom_node {
+            out.extend_from_slice(&new_geom);
+        } else {
+            out.extend_from_slice(&raw_bytes(tree, child));
+        }
+    }
+    Some(wrap_element(tree, sp_pr_node, &out))
+}
+
+/// `p:cNvPr`'s own start tag, rebuilt around whichever identity
+/// attributes this edit writes — the many-attribute counterpart of
+/// [`build_start_tag_with_replaced_attr`], which handles exactly one.
+///
+/// Same table shape and same guard as [`build_body_pr_start_tag`]: the
+/// table is built from the EDIT, so a `None` entry means "not this
+/// edit's business" and must copy the document's own value through
+/// rather than delete it. Setting a name must not erase an alt text.
+fn build_cnvpr_identity_start_tag(
+    tree: &RawTree,
+    elem_node: usize,
+    edit: &IdentityWrite,
+) -> Vec<u8> {
+    let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
+        return Vec::new();
+    };
+
+    let escaped = |v: &Option<String>| v.as_deref().map(|s| escape_attr_value(s).into_bytes());
+    let table: [(&[u8], Option<Vec<u8>>); 3] = [
+        (b"name", escaped(&edit.name)),
+        (b"descr", escaped(&edit.descr)),
+        (b"title", escaped(&edit.title)),
+    ];
+
+    let mut seen = [false; 3];
+    let mut out = Vec::with_capacity(96);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
+            Some(idx) if table[idx].1.is_some() => {
+                seen[idx] = true;
+                if let Some(value) = &table[idx].1 {
+                    push_attr(&mut out, table[idx].0, value);
+                }
+            }
+            _ => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    for (idx, (attr_name, value)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let Some(value) = value {
+                push_attr(&mut out, attr_name, value);
+            }
+        }
+    }
+    out.push(b'>');
+    out
+}
+
+/// One shape's `p:cNvPr` identity attributes ([`EditKind::ShapeIdentity`]).
+///
+/// A BYTE SPLICE around the one element that changes, exactly the shape
+/// [`clone_shape_with_new_id`] already uses for `p:cNvPr@id` -- the
+/// shape's own bytes up to `p:cNvPr`, the rebuilt `p:cNvPr`, then the
+/// rest. Everything else in `p:sp` (its `p:nvSpPr` wrapper, `p:spPr`,
+/// `p:style`, `p:txBody`) is reproduced verbatim without being walked
+/// at all, which is both the cheapest and the most obviously loss-free
+/// way to change three attributes four levels down.
+fn emit_shape_identity(tree: &RawTree, shape: &Shape, edit: &IdentityWrite) -> Option<Vec<u8>> {
+    let nv_node = first_element_child(tree, shape.at.node)?;
+    let cnvpr_node = first_element_child(tree, nv_node)?;
+
+    let start_tag = build_cnvpr_identity_start_tag(tree, cnvpr_node, edit);
+    let content = original_run_props_content(tree, cnvpr_node);
+    let new_cnvpr = wrap_run_props(tree, cnvpr_node, &start_tag, &content);
+
+    let shape_span = tree.node(shape.at.node).span;
+    let cnvpr_span = tree.node(cnvpr_node).span;
+    let before = tree.bytes(Span {
+        start: shape_span.start,
+        end: cnvpr_span.start,
+    });
+    let after = tree.bytes(Span {
+        start: cnvpr_span.end,
+        end: shape_span.end,
+    });
+
+    let mut out = Vec::with_capacity(before.len() + new_cnvpr.len() + after.len());
+    out.extend_from_slice(before);
+    out.extend_from_slice(&new_cnvpr);
+    out.extend_from_slice(after);
+    Some(out)
+}
+
 // -------------------------------------------------------- shape-line splice
 
 /// Rebuild `a:ln`'s own START-TAG bytes around a mutated `@w` — the `a:ln`
@@ -3519,6 +3828,24 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
                 &merged_content(&items, &shape.unknown),
             ))
         }
+        EditKind::ShapeAdjust { edit } => {
+            let sp_pr = shape.sp_pr.as_ref()?;
+            let sp_pr_bytes = emit_sp_pr_adjust(tree, sp_pr.at.node, edit)?;
+            let mut items = vec![RawTypedChild {
+                ordinal: Some(sp_pr.at.ordinal),
+                bytes: sp_pr_bytes,
+            }];
+            if let Some(body) = &shape.body {
+                items.push(raw_typed(tree, body.at));
+            }
+            Some(wrap_element(
+                tree,
+                shape.at.node,
+                &merged_content(&items, &shape.unknown),
+            ))
+        }
+        // Not a typed/bag merge at all -- see `emit_shape_identity`.
+        EditKind::ShapeIdentity { edit } => emit_shape_identity(tree, shape, edit),
         EditKind::ShapeGeometry { preset } => {
             let sp_pr = shape.sp_pr.as_ref()?;
             let sp_pr_bytes = emit_sp_pr_geometry(tree, sp_pr.at.node, preset)?;

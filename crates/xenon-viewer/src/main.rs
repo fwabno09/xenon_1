@@ -2923,7 +2923,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 57,
+            ops.len() >= 60,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -2974,6 +2974,7 @@ mod tests {
             51 => "fifty-one",
             56 => "fifty-six",
             57 => "fifty-seven",
+            60 => "sixty",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         assert!(
@@ -3035,6 +3036,101 @@ mod tests {
             seen.len()
         );
     }
+
+    /// **The page's copy of the adjust-guide table matches the
+    /// engine's.**
+    ///
+    /// The panel enables one handle box per guide the selected shape's
+    /// preset defines, which means it needs the same table
+    /// `xenon_model::edit::preset_adjust_guides` holds -- and the
+    /// engine does not publish that table over HTTP, so the page keeps
+    /// a copy. A copy that drifted would grey out a handle that works,
+    /// or offer one the engine then refuses.
+    ///
+    /// Parsed out of the page rather than re-typed here, so this test
+    /// is checking the literal the browser actually runs.
+    #[test]
+    fn the_pages_adjust_guide_table_matches_the_engines() {
+        let key = "const ADJUST_GUIDES = {";
+        let from = UI_HTML.find(key).expect("the page keeps a guide table") + key.len();
+        let len = UI_HTML[from..].find("};").expect("a closed object literal");
+        let body = &UI_HTML[from..from + len];
+
+        // `preset: ["a", "b"],` — one entry per preset with handles.
+        let mut page: Vec<(String, Vec<String>)> = Vec::new();
+        for entry in body.split(']') {
+            let Some((head, guides)) = entry.split_once('[') else {
+                continue;
+            };
+            let preset = head
+                .trim_matches(|c: char| c == ',' || c.is_whitespace() || c == ':')
+                .to_string();
+            if preset.is_empty() {
+                continue;
+            }
+            page.push((
+                preset,
+                guides
+                    .split(',')
+                    .map(|g| g.trim().trim_matches('"').to_string())
+                    .filter(|g| !g.is_empty())
+                    .collect(),
+            ));
+        }
+        assert!(
+            page.len() >= 10,
+            "the scan found only {} presets; it is no longer matching the page",
+            page.len()
+        );
+
+        for (preset, guides) in &page {
+            let engine = xenon_core::shape_kind::preset_adjust_guides(preset)
+                .unwrap_or_else(|| panic!("the page lists {preset}, the engine does not know it"));
+            assert_eq!(
+                guides.as_slice(),
+                engine,
+                "{preset}: the page offers {guides:?}, the engine defines {engine:?}"
+            );
+        }
+
+        // And the other direction: every preset the shape menu offers
+        // and the engine gives handles to must be in the page's table,
+        // or the panel would grey out a handle that works.
+        for op in engine_supported_ops() {
+            if op != "set_shape_geometry" {
+                continue;
+            }
+            // The menu's own values are the option list; check each.
+            for (preset, _) in SHAPE_MENU_PRESETS.iter().map(|p| (*p, ())) {
+                let engine = xenon_core::shape_kind::preset_adjust_guides(preset)
+                    .unwrap_or_else(|| panic!("{preset} is in the shape menu but has no table row"));
+                let listed = page
+                    .iter()
+                    .find(|(p, _)| p == preset)
+                    .map(|(_, g)| g.clone())
+                    .unwrap_or_default();
+                assert_eq!(
+                    listed.as_slice(),
+                    engine,
+                    "{preset}: the page's table says {listed:?}, the engine {engine:?}"
+                );
+            }
+        }
+    }
+
+    /// The presets the page's "Change to" menu offers, read out of the
+    /// page itself.
+    static SHAPE_MENU_PRESETS: std::sync::LazyLock<Vec<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            let key = "<select id=\"geoPreset\">";
+            let from = UI_HTML.find(key).expect("the shape menu") + key.len();
+            let len = UI_HTML[from..].find("</select>").expect("a closed menu");
+            UI_HTML[from..from + len]
+                .split("<option value=\"")
+                .skip(1)
+                .filter_map(|o| o.split('"').next())
+                .collect()
+        });
 
     /// Every op name the engine admits, asked of the engine itself.
     ///

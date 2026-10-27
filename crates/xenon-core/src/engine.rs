@@ -146,8 +146,10 @@ use xenon_model::edit::{
     set_shape_picture_fill_and_reserialize_recording, ImageFormat,
     set_paragraph_bullet_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
     set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
-    set_shape_fill_and_reserialize_recording,
-    set_shape_geometry_and_reserialize_recording, set_shape_line_and_reserialize_recording,
+    set_shape_adjust_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
+    set_shape_geometry_and_reserialize_recording,
+    set_shape_identity_and_reserialize_recording, set_shape_line_and_reserialize_recording,
+    AdjustWrite, IdentityWrite,
     set_shape_shadow_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
     set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
     NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
@@ -2800,6 +2802,42 @@ impl Engine {
         self.adopt_mutation("set_shape_line", bytes, unit)
     }
 
+    /// `set_shape_adjust`: move one shape's adjustment handles.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part or shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a shape with no preset geometry or a
+    /// guide its preset does not define.
+    pub fn set_shape_adjust(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        edit: AdjustWrite,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_adjust_and_reserialize_recording(&self.current, part_name, shape_id, edit)
+                .map_err(|e| map_edit_error("set_shape_adjust", &e))?;
+        self.adopt_mutation("set_shape_adjust", bytes, unit)
+    }
+
+    /// `set_shape_name`/`set_shape_alt_text`: write one shape's
+    /// `p:cNvPr` identity attributes.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part or shape that does not resolve.
+    pub fn set_shape_identity(
+        &mut self,
+        stage: &str,
+        part_name: &str,
+        shape_id: ObjectId,
+        edit: IdentityWrite,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_shape_identity_and_reserialize_recording(&self.current, part_name, shape_id, edit)
+                .map_err(|e| map_edit_error(stage, &e))?;
+        self.adopt_mutation(stage, bytes, unit)
+    }
+
     /// `set_shape_geometry`: change which preset shape one `p:sp` is
     /// drawn as, keeping its position, size, fill, outline and text.
     ///
@@ -3632,6 +3670,16 @@ impl Engine {
             TxnOp::SetLineAttr { op, line, .. } => {
                 let (part, shape_id) = one(target, op.name())?;
                 self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
+            TxnOp::SetShapeAdjust { edit, .. } => {
+                let (part, shape_id) = one(target, "set_shape_adjust")?;
+                self.set_shape_adjust(part, shape_id, *edit)?;
+                Ok(None)
+            }
+            TxnOp::SetShapeIdentity { op, edit, .. } => {
+                let (part, shape_id) = one(target, op.name())?;
+                self.set_shape_identity(op.name(), part, shape_id, edit.clone())?;
                 Ok(None)
             }
             TxnOp::SetShapeGeometry { preset, .. } => {
@@ -4693,6 +4741,222 @@ mod tests {
             aft < clr && clr < sz && sz < font && font < bullet,
             "a:spcAft < a:buClr < a:buSzPct < a:buFont < a:buChar:\n{xml}"
         );
+    }
+
+    /// **The adjust-guide table covers every guide the renderer reads.**
+    ///
+    /// `xenon_model::edit::preset_adjust_guides` is what the FORMAT
+    /// defines, asked of PowerPoint (see that function's own doc
+    /// comment). `shape_kind` is what this RENDERER honours, which is a
+    /// subset: `triangle` has an `adj` the renderer ignores. Containment
+    /// is therefore the invariant worth pinning, and it is the one that
+    /// matters -- a guide the renderer reads but the table omits would
+    /// be a real, working handle that `set_shape_adjust` refuses.
+    ///
+    /// The model crate sits below this one and cannot see `shape_kind`,
+    /// so here is the only place the two can be compared at all.
+    #[test]
+    fn the_adjust_guide_table_covers_what_the_renderer_reads() {
+        use crate::shape_kind::preset_name_kind;
+        let mut honoured = 0usize;
+        let with = |guide: &str| format!(r#"<a:gd name="{guide}" fmla="val 31234"/>"#);
+        for preset in crate::transaction::SUPPORTED_GEOMETRIES {
+            let Some(defined) = xenon_model::edit::preset_adjust_guides(preset) else {
+                panic!("{preset} is offered by set_shape_geometry but unknown to the guide table");
+            };
+            let bare = preset_name_kind(preset, "");
+            for guide in ["adj", "adj1", "adj2", "adj3"] {
+                if preset_name_kind(preset, &with(guide)) != bare {
+                    honoured += 1;
+                    assert!(
+                        defined.contains(&guide),
+                        "{preset}/{guide} changes what the renderer draws, but the \
+                         guide table does not list it -- set_shape_adjust would \
+                         refuse a handle that works"
+                    );
+                }
+            }
+        }
+        // Containment is vacuous if the renderer honours nothing. It
+        // honours eight guides across six presets today.
+        assert!(
+            honoured >= 8,
+            "only {honoured} guides reached the renderer; this test is not \
+             exercising what it claims to"
+        );
+    }
+
+    /// The handle moves, and the guides it was not asked about survive.
+    #[test]
+    fn an_adjust_writes_one_guide_and_keeps_the_others() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        let txn = format!(
+            r#"{{"ops":[
+                {{"set_shape_geometry":{{"target":"{shape}","preset":"snip2SameRect"}}}},
+                {{"set_shape_adjust":{{"target":"{shape}","adj1":40000}}}},
+                {{"set_shape_adjust":{{"target":"{shape}","adj2":12345}}}}
+            ]}}"#
+        );
+        engine.apply_transaction(&txn).expect("all three must apply");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        // The second adjust did not erase the first: separate ops, one
+        // `a:avLst`, and only the named guide is rewritten.
+        assert!(xml.contains(r#"<a:gd name="adj1" fmla="val 40000"/>"#), "{xml}");
+        assert!(xml.contains(r#"<a:gd name="adj2" fmla="val 12345"/>"#), "{xml}");
+        assert_eq!(xml.matches("<a:avLst").count(), 1, "one guide list:\n{xml}");
+        // And the geometry itself is untouched by an adjust.
+        assert!(xml.contains(r#"<a:prstGeom prst="snip2SameRect">"#), "{xml}");
+    }
+
+    /// A guide the shape's own preset does not define is refused.
+    ///
+    /// Written, it would be an `a:gd` no consumer reads, and the op
+    /// would be reporting a success nothing acts on -- the failure mode
+    /// several ops in this engine genuinely have and this one need not.
+    #[test]
+    fn an_adjust_guide_the_preset_does_not_define_is_refused() {
+        let shape = "5329802510274a490de252469825e827";
+        for (setup, op, why) in [
+            (
+                "ellipse",
+                r#""adj":30000"#,
+                "an ellipse has no adjustment handle at all",
+            ),
+            (
+                "roundRect",
+                r#""adj2":30000"#,
+                "a rounded rectangle has adj, not adj2",
+            ),
+            (
+                "snip2SameRect",
+                r#""adj3":30000"#,
+                "snip2SameRect has adj1 and adj2, not adj3",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_shape_geometry":{{"target":"{shape}","preset":"{setup}"}}}}]}}"#
+                ))
+                .expect("the setup geometry applies");
+            assert!(
+                engine
+                    .apply_transaction(&format!(
+                        r#"{{"ops":[{{"set_shape_adjust":{{"target":"{shape}",{op}}}}}]}}"#
+                    ))
+                    .is_err(),
+                "{why}"
+            );
+        }
+
+        // And naming no guide at all.
+        let mut engine = open_real_fixture("one-title.pptx");
+        assert!(
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_shape_adjust":{{"target":"{shape}"}}}}]}}"#
+                ))
+                .is_err(),
+            "an adjust that names no guide must be refused"
+        );
+    }
+
+    /// **A name does not clobber an alt text, and neither clobbers the
+    /// id.**
+    ///
+    /// `p:cNvPr` is the one element three different ops write: these
+    /// two, and `duplicate_shape`'s own `@id` rewrite. The identity
+    /// start tag is built from the EDIT rather than from a lifted
+    /// struct, which is the shape that erased untouched attributes when
+    /// `a:bodyPr` first got one.
+    #[test]
+    fn name_and_alt_text_do_not_erase_one_another() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        for op in [
+            format!(r#"{{"set_shape_name":{{"target":"{shape}","name":"Headline"}}}}"#),
+            format!(
+                r#"{{"set_shape_alt_text":{{"target":"{shape}","description":"The talk's title","title":"Title"}}}}"#
+            ),
+            format!(r#"{{"set_shape_name":{{"target":"{shape}","name":"Headline 2"}}}}"#),
+        ] {
+            engine
+                .apply_transaction(&format!(r#"{{"ops":[{op}]}}"#))
+                .unwrap_or_else(|e| panic!("{op} must apply: {e}"));
+        }
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        assert!(xml.contains(r#"name="Headline 2""#), "{xml}");
+        assert!(
+            xml.contains(r#"descr="The talk&apos;s title""#)
+                || xml.contains(r#"descr="The talk's title""#),
+            "the alt text survived the later rename:\n{xml}"
+        );
+        assert!(xml.contains(r#"title="Title""#), "{xml}");
+        // The shape still has its authored id -- an identity edit must
+        // not touch the one attribute that is an identifier.
+        assert!(xml.contains(r#"<p:cNvPr id="2""#), "{xml}");
+    }
+
+    /// An empty string CLEARS, and is accepted -- a decorative shape
+    /// should be able to have no description.
+    #[test]
+    fn an_empty_alt_text_clears_rather_than_being_refused() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_alt_text":{{"target":"{shape}","description":"something"}}}}]}}"#
+            ))
+            .expect("set it");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_alt_text":{{"target":"{shape}","description":""}}}}]}}"#
+            ))
+            .expect("clearing it is a real request, not a malformed op");
+
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        assert!(xml.contains(r#"descr="""#), "{xml}");
+        assert!(!xml.contains(r#"descr="something""#), "{xml}");
+    }
+
+    /// Each of the three declares the part it dirtied.
+    #[test]
+    fn the_adjust_and_identity_ops_declare_the_part_they_dirty() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, what) in [
+            (
+                format!(
+                    r#"{{"ops":[
+                        {{"set_shape_geometry":{{"target":"{shape}","preset":"roundRect"}}}},
+                        {{"set_shape_adjust":{{"target":"{shape}","adj":25000}}}}
+                    ]}}"#
+                ),
+                "adjust",
+            ),
+            (
+                format!(r#"{{"ops":[{{"set_shape_name":{{"target":"{shape}","name":"Boxy"}}}}]}}"#),
+                "name",
+            ),
+            (
+                format!(
+                    r#"{{"ops":[{{"set_shape_alt_text":{{"target":"{shape}","description":"d"}}}}]}}"#
+                ),
+                "alt text",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            let result = engine.apply_transaction(&txn).expect("applies");
+            assert!(
+                result.contains("/ppt/slides/slide1.xml"),
+                "{what} rewrote the slide but declared no dirty part: {result}"
+            );
+        }
     }
 
     /// **Every preset this op accepts is one the renderer draws.**

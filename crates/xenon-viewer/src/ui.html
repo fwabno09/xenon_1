@@ -1048,6 +1048,16 @@
         <div class="btnRow">
           <button id="applyGeometry">Change shape</button>
         </div>
+        <div class="fieldGrid">
+          <label for="adjA">Handle</label><input id="adjA" type="number" step="1000" placeholder="adj">
+          <label for="adj1">Handle 1</label><input id="adj1" type="number" step="1000" placeholder="adj1">
+          <label for="adj2">Handle 2</label><input id="adj2" type="number" step="1000" placeholder="adj2">
+          <label for="adj3">Handle 3</label><input id="adj3" type="number" step="1000" placeholder="adj3">
+        </div>
+        <div class="hint" id="adjNote"></div>
+        <div class="btnRow">
+          <button id="applyAdjust">Move handles</button>
+        </div>
         <details class="why"><summary>About changing the shape</summary>
           <p>The box keeps its place, size, fill, outline and text and is drawn as a
           different preset &mdash; PowerPoint&rsquo;s <em>Change Shape</em>.</p>
@@ -1056,7 +1066,17 @@
           and shows correctly. A preset it has no path for would save and then appear as a
           plain rectangle, so the op refuses those rather than reporting a success you cannot
           see.</p>
-          <p>Adjustment handles are reset. They are named per shape &mdash; a rounded
+          <p>The <em>handles</em> are the yellow dots PowerPoint puts on a shape: a rounded
+          rectangle&rsquo;s corner radius, a smiley&rsquo;s mouth. Which ones a shape has is
+          the format&rsquo;s business and the boxes above follow it &mdash; the list came from
+          asking PowerPoint itself, not from a table someone typed. Values are thousandths
+          of a percent and each preset pins its own range, so a smiley&rsquo;s mouth is
+          legitimately negative.</p>
+          <p>Measured against this build, the preview honours the handles on rounded
+          rectangles, both snipped-corner rectangles, the smiley and curved connectors
+          3&ndash;5. A triangle&rsquo;s <code>adj</code> is real in the file and PowerPoint
+          moves its apex; this renderer draws a fixed triangle.</p>
+          <p>Changing the shape resets the handles. They are named per shape &mdash; a rounded
           rectangle&rsquo;s corner radius and a smiley&rsquo;s mouth curve are both
           &ldquo;adj&rdquo; &mdash; so carrying one shape&rsquo;s across to another would
           apply a number to a parameter it was never about.</p>
@@ -1138,6 +1158,30 @@
           see, because every shape this engine draws is a closed path and a cap only shows
           on a free end. Stealth, diamond and oval markers, and the arrow size, are written
           faithfully and drawn as nothing and as the default. PowerPoint honours all of it.</p>
+        </details>
+
+        <h2>Name &amp; alt text</h2>
+        <div class="fieldGrid">
+          <label for="spName">Name</label><input id="spName" type="text" placeholder="e.g. Headline">
+          <label for="spDescr">Alt text</label><input id="spDescr" type="text" placeholder="what it says or shows">
+          <label for="spTitle">Alt title</label><input id="spTitle" type="text" placeholder="a short label">
+        </div>
+        <div class="btnRow">
+          <button id="applyName">Name</button>
+          <button id="applyAltText">Alt text</button>
+        </div>
+        <details class="why"><summary>About names and alt text</summary>
+          <p>The <em>name</em> is what an editor&rsquo;s selection list calls this shape. It
+          is not an identifier &mdash; the engine&rsquo;s own ids are derived separately and
+          renaming a shape does not move it.</p>
+          <p><em>Alt text</em> is what a screen reader announces. Nothing on this page draws
+          it, and that is the point: it is for the reader who cannot see the slide. An empty
+          value clears it, which is the right answer for a shape that is purely decorative.</p>
+          <p>These two boxes start blank for every shape, including one that already has alt
+          text: the engine&rsquo;s model view does not report it back yet, so a blank box
+          means <em>unknown</em> rather than <em>empty</em>. Only a box you have typed in is
+          sent, so selecting a shape and pressing <em>Alt&nbsp;text</em> cannot wipe what is
+          already there.</p>
         </details>
 
         <h2>Arrange</h2>
@@ -1586,6 +1630,8 @@
       <span>Fill &amp; outline</span>
       <span>Line dashes &amp; arrowheads</span>
       <span>Change the shape</span>
+      <span>Adjustment handles</span>
+      <span>Names &amp; alt text</span>
       <span>Gradients</span>
       <span>Picture fills</span>
       <span>Drop shadow</span>
@@ -1601,7 +1647,7 @@
     </div>
 
     <div class="startFoot">
-      Fifty-seven editing operations, all of them the engine&rsquo;s own, including gradient
+      Sixty editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1617,7 +1663,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · add slides, titles and slide backgrounds (the engine’s fifty-seven ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
+  <span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · add slides, titles and slide backgrounds (the engine’s sixty ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span>
 </footer>
 
 <script>
@@ -2914,6 +2960,18 @@ async function selectShape(id, quiet) {
     + (x ? ` · xfrm from ${x.provenance}` : " · no xfrm on this shape");
   setXfrmFields(x);
 
+  $("spName").value = selectedShape.name || "";
+  // The alt-text boxes are NOT prefilled, because the engine's model
+  // view does not report `p:cNvPr@descr`/`@title` yet -- a blank box
+  // here means "unknown", not "the document says empty", and filling
+  // it with "" would be the page asserting something it has not been
+  // told. The `touched` flag below is what keeps an untouched box from
+  // being sent at all.
+  $("spDescr").value = "";
+  $("spTitle").value = "";
+  delete $("spDescr").dataset.touched;
+  delete $("spTitle").dataset.touched;
+  paintAdjust();
   if (!selectedShape.has_text) {
     $("textWrap").hidden = true;
     selectedText = null;
@@ -3577,6 +3635,97 @@ async function applyLang() {
 
 /// Arrows: either end, or both. A size with no end is refused by the
 /// engine, so it is not sent at all unless an end goes with it.
+/// Which `a:avLst` guides each preset defines.
+///
+/// A copy of `xenon_model::edit::preset_adjust_guides`, which is itself
+/// PowerPoint's own answer rather than anyone's recollection. A copy
+/// because the engine does not publish the table over HTTP; kept in
+/// step by `the_pages_adjust_guide_table_matches_the_engines`, which
+/// reads this literal out of the page and holds it against the real
+/// one. A preset absent here has no handles.
+const ADJUST_GUIDES = {
+  roundRect: ["adj"], snip1Rect: ["adj"], triangle: ["adj"], smileyFace: ["adj"],
+  snip2SameRect: ["adj1", "adj2"], leftArrow: ["adj1", "adj2"], rightArrow: ["adj1", "adj2"],
+  curvedConnector3: ["adj1"], curvedConnector4: ["adj1", "adj2"],
+  curvedConnector5: ["adj1", "adj2", "adj3"],
+};
+
+/// The guides this build's RENDERER acts on, measured per preset
+/// against an unedited render. A subset of the above: a triangle's
+/// `adj` is real in the file and invisible here.
+const ADJUST_DRAWN = ["roundRect", "snip1Rect", "snip2SameRect", "smileyFace",
+                      "curvedConnector3", "curvedConnector4", "curvedConnector5"];
+
+/// Enable the handle boxes the selected shape actually has, fill them
+/// from the document, and say in one line what the preview will show.
+function paintAdjust() {
+  const geo = selectedShape && selectedShape.geometry;
+  const preset = geo && geo.kind === "preset" ? geo.preset : null;
+  const defined = (preset && ADJUST_GUIDES[preset]) || [];
+  // `geometry.adjust` is a map of guide name to value, straight from
+  // the model view.
+  const authored = (geo && geo.adjust) || {};
+
+  for (const [id, guide] of [["adjA", "adj"], ["adj1", "adj1"], ["adj2", "adj2"], ["adj3", "adj3"]]) {
+    const box = $(id);
+    const has = defined.includes(guide);
+    box.disabled = !has;
+    // Only ever REPLACE a value the user has not typed over: refilling
+    // on every repaint would fight them mid-edit.
+    if (!has) box.value = "";
+    else if (document.activeElement !== box && authored[guide] !== undefined) {
+      box.value = authored[guide];
+    }
+  }
+
+  const note = $("adjNote");
+  if (!preset) {
+    note.textContent = "This shape has no preset geometry, so it has no handles.";
+  } else if (defined.length === 0) {
+    note.textContent = `${preset} has no adjustment handles.`;
+  } else {
+    note.textContent = `${preset} has ${defined.join(", ")}`
+      + (ADJUST_DRAWN.includes(preset) ? " \u2014 drawn here." : " \u2014 saved, but this preview draws the shape fixed.");
+  }
+}
+
+async function applyAdjust() {
+  if (!selectedId) return;
+  const op = { target: selectedId };
+  for (const [id, guide] of [["adjA", "adj"], ["adj1", "adj1"], ["adj2", "adj2"], ["adj3", "adj3"]]) {
+    if ($(id).disabled) continue;
+    const v = intOrNull(id);
+    if (v !== null) op[guide] = v;
+  }
+  if (Object.keys(op).length === 1) {
+    logEdit("set_shape_adjust: type a value into one of this shape's handles", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_adjust: op }] }, "set_shape_adjust");
+}
+
+async function applyAltText() {
+  if (!selectedId) return;
+  const op = { target: selectedId };
+  // Blank is a REAL value here -- it clears -- so these two are sent
+  // whenever their box is not identical to what the document has.
+  // Simplest honest rule: send whichever boxes the user has touched,
+  // and require at least one.
+  const descr = $("spDescr").value;
+  const title = $("spTitle").value;
+  if ($("spDescr").dataset.touched === "1") op.description = descr;
+  if ($("spTitle").dataset.touched === "1") op.title = title;
+  if (Object.keys(op).length === 1) {
+    logEdit("set_shape_alt_text: edit the alt text or the alt title first", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_alt_text: op }] }, "set_shape_alt_text");
+}
+
+for (const id of ["spDescr", "spTitle"]) {
+  $(id).addEventListener("input", () => { $(id).dataset.touched = "1"; });
+}
+
 async function applyArrows() {
   if (!selectedId) return;
   const op = { target: selectedId };
@@ -4043,6 +4192,10 @@ $("applyCap").addEventListener("click", () =>
 $("applyArrows").addEventListener("click", applyArrows);
 $("applyGeometry").addEventListener("click", () =>
   shapeOp("set_shape_geometry", selectedId, { preset: $("geoPreset").value }));
+$("applyAdjust").addEventListener("click", applyAdjust);
+$("applyName").addEventListener("click", () =>
+  shapeOp("set_shape_name", selectedId, { name: $("spName").value }));
+$("applyAltText").addEventListener("click", applyAltText);
 $("applyBulSz").addEventListener("click", applyBulSz);
 $("applyBulClr").addEventListener("click", applyBulClr);
 $("applyBulFont").addEventListener("click", applyBulFont);

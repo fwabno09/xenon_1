@@ -100,6 +100,7 @@ use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradient
 // `a:ln`'s own style vocabularies -- write-only, so they come from the
 // edit surface rather than from `tree` (see `crate::tree::LnProps`).
 use xenon_model::edit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
+use xenon_model::edit::{AdjustWrite, IdentityWrite};
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{
     AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind,
@@ -398,7 +399,42 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_run_language",
     // "Change Shape".
     "set_shape_geometry",
+    // The yellow handle, and the two things every editor's Selection
+    // Pane and Alt Text pane write.
+    "set_shape_adjust",
+    "set_shape_name",
+    "set_shape_alt_text",
 ];
+
+/// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
+///
+/// Two ops over one `IdentityWrite`, the same one-variant-many-names
+/// shape the attribute families use -- and two rather than one because
+/// they are two different panes in every editor that has them. A
+/// shape's NAME is a label for the person arranging the slide; its ALT
+/// TEXT is what a screen reader says to someone who cannot see it.
+/// Folding them into one op would invite setting one and clobbering the
+/// other, which is exactly what `build_cnvpr_identity_start_tag`'s own
+/// guard exists to prevent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityOp {
+    /// `set_shape_name{target, name}` — `p:cNvPr@name`.
+    Name,
+    /// `set_shape_alt_text{target, description?, title?}` —
+    /// `p:cNvPr@descr` and `@title`. Both optional individually, at
+    /// least one required.
+    AltText,
+}
+
+impl IdentityOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            IdentityOp::Name => "set_shape_name",
+            IdentityOp::AltText => "set_shape_alt_text",
+        }
+    }
+}
 
 /// `set_shape_geometry`'s accepted presets.
 ///
@@ -570,7 +606,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.14";
+pub(crate) const OP_SET_VERSION: &str = "0.15";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -759,6 +795,20 @@ pub(crate) enum TxnOp {
         target: String,
         shape_hex: String,
         line: ShapeLineEdit,
+    },
+    /// `set_shape_adjust{target, adj?, adj1?, adj2?, adj3?}` — the
+    /// yellow handle. Each guide optional, at least one required.
+    SetShapeAdjust {
+        target: String,
+        shape_hex: String,
+        edit: AdjustWrite,
+    },
+    /// One of the two `p:cNvPr` identity ops.
+    SetShapeIdentity {
+        op: IdentityOp,
+        target: String,
+        shape_hex: String,
+        edit: IdentityWrite,
     },
     /// `set_shape_geometry{target, preset}` — "Change Shape": the box
     /// keeps its place, size, fill, outline and text and is drawn as a
@@ -1202,6 +1252,8 @@ impl TxnOp {
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetLineAttr { op, .. } => op.name(),
+            TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
+            TxnOp::SetShapeIdentity { op, .. } => op.name(),
             TxnOp::SetShapeGeometry { .. } => "set_shape_geometry",
             TxnOp::SetShapeGradient { .. } => "set_shape_gradient",
             TxnOp::SetShapePictureFill { .. } => "set_shape_picture_fill",
@@ -1240,6 +1292,8 @@ impl TxnOp {
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetLineAttr { target, .. }
+            | TxnOp::SetShapeAdjust { target, .. }
+            | TxnOp::SetShapeIdentity { target, .. }
             | TxnOp::SetShapeGeometry { target, .. }
             | TxnOp::SetShapeGradient { target, .. }
             | TxnOp::SetShapePictureFill { target, .. }
@@ -1347,6 +1401,8 @@ impl TxnOp {
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetLineAttr { shape_hex, .. }
+            | TxnOp::SetShapeAdjust { shape_hex, .. }
+            | TxnOp::SetShapeIdentity { shape_hex, .. }
             | TxnOp::SetShapeGeometry { shape_hex, .. }
             | TxnOp::SetShapeGradient { shape_hex, .. }
             | TxnOp::SetShapePictureFill { shape_hex, .. }
@@ -1632,6 +1688,9 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_line_join" => parse_set_line_attr(index, body, LineAttrOp::Join),
         "set_shape_line_arrows" => parse_set_line_attr(index, body, LineAttrOp::Arrows),
         "set_shape_geometry" => parse_set_shape_geometry(index, body),
+        "set_shape_adjust" => parse_set_shape_adjust(index, body),
+        "set_shape_name" => parse_set_shape_identity(index, body, IdentityOp::Name),
+        "set_shape_alt_text" => parse_set_shape_identity(index, body, IdentityOp::AltText),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
         "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
         "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
@@ -2808,6 +2867,102 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
         target,
         shape_hex,
         line,
+    })
+}
+
+/// `set_shape_adjust{target, adj?, adj1?, adj2?, adj3?}` — the yellow
+/// handle.
+///
+/// **The values are not range-checked here**, and that is not an
+/// oversight. An adjustment guide's meaning is per preset: a rounded
+/// rectangle's `adj` is a corner radius in thousandths of a percent of
+/// the shorter side, clamped by the preset's own `pin 0 adj 50000`; a
+/// smiley's is a mouth curvature whose own pin runs -4653..=4653 and is
+/// legitimately NEGATIVE. There is no range this grammar could enforce
+/// that would be right for both, and the presets apply their own pins
+/// at evaluation. What IS checked, in the model, is that the guide
+/// belongs to the shape's preset at all.
+fn parse_set_shape_adjust(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_adjust", body)?;
+    let target = required_string(index, "set_shape_adjust", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let guide = |field: &str| -> Result<Option<i32>, XnError> {
+        match integer_field(index, "set_shape_adjust", &fields, field)? {
+            None => Ok(None),
+            Some(v) => Ok(Some(i32::try_from(v).map_err(|_| {
+                rejected(
+                    index,
+                    "set_shape_adjust",
+                    Some(&target),
+                    &format!("{field} {v} is outside i32"),
+                )
+            })?)),
+        }
+    };
+
+    let edit = AdjustWrite {
+        adj: guide("adj")?,
+        adj1: guide("adj1")?,
+        adj2: guide("adj2")?,
+        adj3: guide("adj3")?,
+    };
+    if edit.is_empty() {
+        return Err(rejected(
+            index,
+            "set_shape_adjust",
+            Some(&target),
+            "names no guide to set (adj/adj1/adj2/adj3 are each optional, \
+             but at least one is required)",
+        ));
+    }
+    Ok(TxnOp::SetShapeAdjust {
+        target,
+        shape_hex,
+        edit,
+    })
+}
+
+/// The two `p:cNvPr` identity ops.
+///
+/// **An empty string is accepted here**, unlike `set_run_font`'s
+/// typeface or `set_run_language`'s tag. `p:cNvPr@name` is explicitly
+/// allowed to be empty by ECMA, and clearing an alt text is a real
+/// thing to want -- a decorative shape SHOULD have no description, and
+/// a reader with no way to remove one would be stuck with whatever a
+/// generator put there. Omitting the field entirely is still a
+/// malformed op; `""` is a request.
+fn parse_set_shape_identity(index: usize, body: &str, op: IdentityOp) -> Result<TxnOp, XnError> {
+    let name = op.name();
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let mut edit = IdentityWrite::default();
+    match op {
+        IdentityOp::Name => {
+            edit.name = Some(required_string(index, name, &fields, "name")?);
+        }
+        IdentityOp::AltText => {
+            edit.descr = optional_string(index, name, &fields, "description")?;
+            edit.title = optional_string(index, name, &fields, "title")?;
+            if edit.is_empty() {
+                return Err(rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names neither description nor title (both are optional, \
+                     but at least one is required)",
+                ));
+            }
+        }
+    }
+
+    Ok(TxnOp::SetShapeIdentity {
+        op,
+        target,
+        shape_hex,
+        edit,
     })
 }
 
@@ -4155,6 +4310,9 @@ mod tests {
                 "set_shape_line_arrows",
                 "set_run_language",
                 "set_shape_geometry",
+                "set_shape_adjust",
+                "set_shape_name",
+                "set_shape_alt_text",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4209,7 +4367,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.14");
+        assert_eq!(OP_SET_VERSION, "0.15");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

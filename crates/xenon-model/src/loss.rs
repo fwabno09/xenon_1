@@ -840,6 +840,31 @@ pub enum EditOpKind {
     /// them deliberately; see
     /// [`crate::emit::emit_sp_pr_geometry`]'s own doc comment.
     ShapeGeometrySet,
+    /// [`crate::edit::set_shape_adjust_and_reserialize_recording`] --
+    /// the yellow handle. Contract: within the target shape's own
+    /// `p:spPr/a:prstGeom`, the `a:avLst` and the `a:gd` elements under
+    /// it, inserted, removed or their `@name`/`@fmla` changed.
+    ///
+    /// **`@prst` itself is deliberately NOT in the contract.** This op
+    /// rebuilds the geometry element in place and keeps its start tag
+    /// byte for byte, so a delta naming `@prst` means something went
+    /// wrong -- it is exactly the failure this contract should report
+    /// rather than excuse.
+    ShapeAdjustSet,
+    /// [`crate::edit::set_shape_identity_and_reserialize_recording`].
+    /// Contract: an attribute add/change on the target shape's own
+    /// `p:nvSpPr/p:cNvPr@name`, `@descr` or `@title`.
+    ///
+    /// No insertion clause: `p:cNvPr` is a required child in ECMA, this
+    /// op never creates one, and a shape without it is refused before
+    /// any bytes are produced.
+    ///
+    /// `@id` is NOT here, which matters: that attribute is what
+    /// `duplicate_shape` rewrites, and the two ops touch the same
+    /// element. A delta naming `@id` under this op would be this op
+    /// having changed a shape's identity, and the contract says so by
+    /// not covering it.
+    ShapeIdentitySet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3202,6 +3227,18 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ln_srgb && attr_touch("val"))
         }
         EditOpKind::ShapeLineWidthSet => fresh_ln || (delta.path == ln && attr_touch("w")),
+        EditOpKind::ShapeAdjustSet => {
+            let prst_geom = format!("{sp_pr}/a:prstGeom#0");
+            let av_lst = format!("{prst_geom}/a:avLst#0");
+            (delta.path == prst_geom && (inserted_tag("a:avLst") || removed_tag("a:avLst")))
+                || (delta.path == av_lst && (inserted_tag("a:gd") || removed_tag("a:gd")))
+                || delta.path.starts_with(&format!("{av_lst}/a:gd"))
+        }
+        EditOpKind::ShapeIdentitySet => {
+            let cnvpr = format!("{target_path}/p:nvSpPr#0/p:cNvPr#0");
+            delta.path == cnvpr
+                && (attr_touch("name") || attr_touch("descr") || attr_touch("title"))
+        }
         EditOpKind::ShapeGeometrySet => {
             let prst_geom = format!("{sp_pr}/a:prstGeom#0");
             (delta.path == sp_pr
