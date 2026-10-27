@@ -4,6 +4,34 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint repairs a table row whose merges do not add up: a span
+  nothing continues is dropped, a short row is padded with bordered empty
+  cells** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). `Test_Examples/pptx/poi_LIBRE_OFFICE-100610-0.pptx` slide 8 is a
+  twelve-column table whose last row authors ten `a:tc`: nine plain cells and
+  a tenth with `gridSpan="3"` that is followed by NO `hMerge` continuation
+  cells. The engine honoured the span, so the label ("Vermelho") sat in a box
+  three columns wide on one line and the row ended two columns short. Read
+  off PowerPoint's own export of the slide: the label is set in ONE column and
+  wraps ("Vermel" / "ho"), and two empty cells with black 1 pt borders on all
+  four edges follow it, so the row is twelve cells wide again. The rule the
+  export shows is a repair at load: a `gridSpan` of N is kept only when the
+  N - 1 cells after it are `hMerge` continuations (the table's first row:
+  `gridSpan="12"` and eleven `hMerge` cells, untouched), otherwise the span
+  becomes 1; and a row shorter than `a:tblGrid` is padded with empty cells
+  carrying the black 1 pt borders PowerPoint draws on them (no fill, default
+  margins, no paragraphs). `repair_rows` runs once, right after the rows are
+  parsed in `table_in_graphic_frame_bag`, so every later stage (height,
+  wrapping, borders, painting) sees a rectangular table. Corpus, all 3,383
+  ground-truth slides: **1 slide changes, `poi_LIBRE_OFFICE-100610-0` slide 8
+  6.102 -> 1.292 (-4.81), corpus 561.544 -> 556.734**, nothing else moves by a
+  pixel (no other deck authors a span without its continuation or a short
+  row). One new test builds the three cases from synthetic `a:tbl` XML (a
+  continued span kept, a span with nothing to continue it dropped and its row
+  padded to the grid's width, a plain short row padded) and pins the padding
+  cell's borders; full workspace tests 3,483 passed, 0 failed, fmt and
+  clippy clean on the changed lines.
+
 - **The 2-D grid gets finer (8 x 10 nodes, penalty 0.1) and reaches every
   face, italics and Courier included** (branch `fidelity/vertical-glyph-fit`,
   on the entries below; not merged). The 4 x 6 grids of the two entries below

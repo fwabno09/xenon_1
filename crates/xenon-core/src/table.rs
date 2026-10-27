@@ -66,7 +66,7 @@ use xenon_model::tree::{AlignKind, AnchorKind, PctOrPts};
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
-use crate::theme::{color_ref_in, shape_ln_dash_in, FillRef};
+use crate::theme::{color_ref_in, shape_ln_dash_in, FillColorRef, FillRef, Rgb};
 use xenon_raster::backend::DashPattern;
 
 /// A cell's own directly-authored `a:tc/a:tcPr/a:fill` override — an
@@ -554,7 +554,8 @@ pub fn table_in_graphic_frame_bag(bag: &UnknownBag) -> Option<RawTable> {
         return None;
     }
 
-    let rows = parse_rows(&tbl_text[grid_end..]);
+    let mut rows = parse_rows(&tbl_text[grid_end..]);
+    repair_rows(&mut rows, col_widths_emu.len());
     let tbl_pr = parse_tbl_pr(tbl_text);
 
     Some(RawTable {
@@ -661,6 +662,59 @@ fn parse_rows(rest_of_tbl: &str) -> Vec<RawTableRow> {
         rest = &rest[tr_end..];
     }
     rows
+}
+
+/// **PowerPoint repairs a row whose merges do not add up**, and so does this. A `gridSpan` cell whose next `gridSpan - 1` cells are not all
+/// `hMerge` continuations loses its span (nothing continues it), and a row with fewer cells than the grid has columns gets empty cells appended
+/// to reach it: `Test_Examples/pptx/poi_LIBRE_OFFICE-100610-0.pptx` slide 8 has a ten-cell row for a twelve-column grid whose last cell is
+/// `gridSpan="3"` with no continuation, and PowerPoint's own export sets it in ONE column (the label wraps) with two bordered empty cells after
+/// it. A well-formed table (every span continued, every row full) is untouched.
+fn repair_rows(rows: &mut [RawTableRow], grid_cols: usize) {
+    for row in rows {
+        for i in 0..row.cells.len() {
+            let span = row.cells[i].grid_span;
+            if span > 1 {
+                let continued = row
+                    .cells
+                    .get(i + 1..i + span)
+                    .is_some_and(|rest| rest.iter().all(|c| c.h_merge));
+                if !continued {
+                    row.cells[i].grid_span = 1;
+                }
+            }
+        }
+        while row.cells.len() < grid_cols {
+            row.cells.push(padding_cell());
+        }
+    }
+}
+
+/// The cell [`repair_rows`] appends: no text, no fill, and a black 1 pt line on all four edges (what PowerPoint draws for it: `a:tcPr`-less
+/// cells of a table with no style are gridded).
+fn padding_cell() -> RawTableCell {
+    let black = || {
+        Some(RawCellBorder {
+            color: Some(FillRef {
+                base: FillColorRef::Srgb(Rgb { r: 0, g: 0, b: 0 }),
+                transforms: Vec::new(),
+            }),
+            width_emu: 12_700,
+            dash: DashPattern::Solid,
+        })
+    };
+    RawTableCell {
+        paragraphs: Vec::new(),
+        margins: RawTableCellMargins::default(),
+        grid_span: 1,
+        row_span: 1,
+        h_merge: false,
+        v_merge: false,
+        vert: CellTextDirection::Horz,
+        anchor: AnchorKind::Top,
+        direct_fill: None,
+        direct_borders: [black(), black(), black(), black()],
+        has_direct_border: true,
+    }
 }
 
 /// Repeated `a:tc` within one `a:tr`'s own span.
@@ -1427,6 +1481,68 @@ mod tests {
     /// not resolve a size here).
     fn real_fixture_graphic_xml() -> Vec<u8> {
         br#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId></a:tblPr><a:tblGrid><a:gridCol w="2052228"/><a:gridCol w="2052228"/></a:tblGrid><a:tr h="370840"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Col head 1</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Col head 2</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr><a:tr h="370840"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Cell text 1</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Cell text 2</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#.to_vec()
+    }
+
+    /// **PowerPoint repairs a row whose merges do not add up.** `Test_Examples/pptx/poi_LIBRE_OFFICE-100610-0.pptx` slide 8 (a 12-column table) has a
+    /// row of ten `a:tc`: nine plain cells and a tenth `gridSpan="3"` with NO `hMerge` continuation cells after it. PowerPoint's own export sets that
+    /// label ("Vermelho") in ONE column, wrapped ("Vermel" / "ho"), and appends two empty cells with black 1 pt borders to bring the row to twelve:
+    /// the span is dropped where nothing continues it, and a short row is padded. A span that IS continued (the table's first row: `gridSpan="12"`
+    /// and eleven `hMerge` cells) is untouched.
+    #[test]
+    fn a_span_with_no_continuation_cells_loses_its_span_and_a_short_row_is_padded() {
+        let tc = |attrs: &str, text: &str| {
+            format!(
+                "<a:tc{attrs}><a:txBody><a:bodyPr/><a:p><a:r><a:rPr lang=\"en-US\"/><a:t>{text}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"
+            )
+        };
+        let row = |cells: Vec<String>| format!("<a:tr h=\"370840\">{}</a:tr>", cells.concat());
+        let xml = format!(
+            "<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>{}</a:tblGrid>{}{}{}</a:tbl></a:graphicData></a:graphic>",
+            "<a:gridCol w=\"960120\"/>".repeat(4),
+            // a span that IS continued
+            row(vec![
+                tc(" gridSpan=\"4\"", "title"),
+                tc(" hMerge=\"1\"", ""),
+                tc(" hMerge=\"1\"", ""),
+                tc(" hMerge=\"1\"", ""),
+            ]),
+            // a span nothing continues: three cells for a grid of four
+            row(vec![tc("", "a"), tc("", "b"), tc(" gridSpan=\"2\"", "c")]),
+            // a plain short row
+            row(vec![tc("", "a"), tc("", "b")]),
+        );
+        let table = table_in_graphic_frame_bag(&bag_with(xml.as_bytes())).expect("parses");
+        let spans =
+            |r: usize| -> Vec<usize> { table.rows[r].cells.iter().map(|c| c.grid_span).collect() };
+        assert_eq!(spans(0), vec![4, 1, 1, 1], "a continued span is kept");
+        assert!(table.rows[0].cells[1..].iter().all(|c| c.h_merge));
+        assert_eq!(
+            spans(1),
+            vec![1, 1, 1, 1],
+            "a span with nothing to continue it is dropped and the row padded to the grid's four"
+        );
+        assert_eq!(table.rows[1].cells.len(), 4);
+        assert_eq!(table.rows[2].cells.len(), 4, "a short row is padded too");
+        // the cells it adds are empty, unfilled and bordered in black on all four edges (1 pt), as PowerPoint draws them
+        let pad = &table.rows[2].cells[3];
+        assert!(
+            pad.paragraphs.is_empty() && pad.direct_fill.is_none() && !pad.h_merge && !pad.v_merge
+        );
+        for edge in &pad.direct_borders {
+            let border = edge.as_ref().expect("a border on every edge");
+            assert_eq!(border.width_emu, 12_700);
+            assert!(matches!(
+                border.color.as_ref().map(|c| &c.base),
+                Some(crate::theme::FillColorRef::Srgb(crate::theme::Rgb {
+                    r: 0,
+                    g: 0,
+                    b: 0
+                }))
+            ));
+        }
+        assert!(pad.has_direct_border);
+        // the cells that were authored keep their own text
+        assert_eq!(table.rows[1].cells[2].paragraphs[0].runs[0].text, "c");
     }
 
     #[test]
