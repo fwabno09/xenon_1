@@ -4,6 +4,46 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Century Gothic is set at its own advance widths, per glyph, and with no
+  pair kerning (6 slides, 5 better, corpus 544.136 -> 541.065)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). Found from
+  the LibreOffice side again: `poi_themes` slide 4 ("Austin" theme, Century
+  Gothic for both theme fonts) was behind it by 0.37. PowerPoint sets the bold
+  italic title "Austin Theme" in 340 px of ink (119 to 459), this engine ended it
+  at 478, and the regular text in the green box was 230 px wide against
+  PowerPoint's 243. The family reached Liberation Sans at ONE uniform ratio
+  (`1.02506`, both weights), and Century Gothic is a geometric design whose glyphs
+  scatter 14.7% RMS around any single scalar: over a pangram its regular cut is
+  `1.0661` of Liberation Sans and its bold `1.0099` (`m` 5.7% wider in the bold,
+  `i` 13.7% narrower), so the bold title came out 5% wide and the regular body
+  5% narrow. It is now the recipe of the Lucida / Palatino / Cambria tickets:
+  `FontFamily::LiberationSansCenturyGothic` = each of the four Liberation Sans
+  files with the real face's advance widths written over its `hmtx`
+  (`gen_advance_table.py` gained four tables from `GOTHIC.TTF`, `GOTHICB.TTF`,
+  `GOTHICI.TTF`, `GOTHICBI.TTF`, 652 glyphs each; the regenerated
+  `advance_tables.rs` starts with the old file byte for byte), the ratio row is
+  retired to 100 000 (a ratio on exact advances would distort them twice), and
+  the stand-in is exempt from every kerning pair (`KernExemptions::every_pair`):
+  the real files have NO `kern` table and NO `GPOS`, so PowerPoint has no pair to
+  set, where the Liberation Sans under the stand-in kerns `AV`, `Te`, `To`, `Wa`,
+  `Yo`, `r.`. **Corpus, all 3,383 points: 3,377 byte-identical, 6 changed:**
+  `poi_themes` slide 4 1.153 -> 0.526, slide 5 2.724 -> 1.227, slide 6 1.141 ->
+  0.658, slide 7 0.892 -> 0.426, `lo_sd_tdf160591` 0.155 -> 0.151,
+  `lo_sd_tdf123684` 0.597 -> 0.605 (+0.008: the one slide that did not gain; its
+  letterforms, not its widths, are what is left). The advances alone were -2.972,
+  the pair exemption a further -0.099. Against LibreOffice: 22 behind (was 23),
+  10 tied, 3,351 ahead. What is left on these slides is the letterforms
+  (Century Gothic's single-storey `a`, perfectly round `o`), which no bundled
+  face has. Tests: `century_gothic_is_liberation_sans_set_at_its_own_advances`
+  (routing, ratio 100 000 in all four weights, "Austin Theme" = 13 179 / 13 188
+  design units in the derived faces), `the_century_gothic_stand_in_gets_every_pair_its_plain_advance_back`
+  (all four weights, premise asserted: plain Liberation Sans kerns the pairs, the
+  Arial one keeps its kerning) and `tests/render_century_gothic_e2e.rs` (the
+  title's ink columns and the box text's width against PowerPoint's export: the
+  parent render was 19 px too long and 13 px too narrow). Full workspace with the
+  local corpus linked: 3,496 passed, 11 failed, the same 11 real-file tests that
+  fail at the parent commit, none new.
+
 - **A built-in table-style GUID takes PowerPoint's own definition, not the
   file's, and the built-in carries the 3 pt header and total-row separators
   (3 slides, all better, corpus 545.624 -> 544.136)** (branch

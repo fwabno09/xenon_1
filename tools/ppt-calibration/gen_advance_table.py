@@ -66,6 +66,26 @@ TABLES = {
         os.path.join(WIN, "cambriaz.ttf"),
         os.path.join(ASSETS, "caladea", "Caladea-BoldItalic.ttf"),
     ),
+    "CENTURY_GOTHIC_ON_LIBERATION_SANS": (
+        "Century Gothic Regular's advance widths on Liberation Sans Regular's glyph ids",
+        os.path.join(WIN, "GOTHIC.TTF"),
+        os.path.join(ASSETS, "liberation-sans", "LiberationSans-Regular.ttf"),
+    ),
+    "CENTURY_GOTHIC_BOLD_ON_LIBERATION_SANS_BOLD": (
+        "Century Gothic Bold's advance widths on Liberation Sans Bold's glyph ids",
+        os.path.join(WIN, "GOTHICB.TTF"),
+        os.path.join(ASSETS, "liberation-sans", "LiberationSans-Bold.ttf"),
+    ),
+    "CENTURY_GOTHIC_ITALIC_ON_LIBERATION_SANS_ITALIC": (
+        "Century Gothic Italic's advance widths on Liberation Sans Italic's glyph ids",
+        os.path.join(WIN, "GOTHICI.TTF"),
+        os.path.join(ASSETS, "liberation-sans", "LiberationSans-Italic.ttf"),
+    ),
+    "CENTURY_GOTHIC_BOLD_ITALIC_ON_LIBERATION_SANS_BOLD_ITALIC": (
+        "Century Gothic Bold Italic's advance widths on Liberation Sans Bold Italic's glyph ids",
+        os.path.join(WIN, "GOTHICBI.TTF"),
+        os.path.join(ASSETS, "liberation-sans", "LiberationSans-BoldItalic.ttf"),
+    ),
 }
 
 

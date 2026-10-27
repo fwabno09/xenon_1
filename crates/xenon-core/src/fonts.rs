@@ -332,6 +332,9 @@ pub enum FontFamily {
     /// Cambria's stand-in: [`CALADEA_REGULAR`] and its three siblings set at Cambria's own advance widths (see [`cambria_metric_caladea`]), in place of
     /// the uniform ratio (`1.0395` regular, `1.0197` bold) it used to take.
     CaladeaCambria,
+    /// Century Gothic's stand-in: [`LIBERATION_SANS_REGULAR`] and its three siblings set at the real face's own advance widths, glyph by glyph, in each of
+    /// its four weights (see [`century_gothic_metric_liberation`]), in place of the uniform width ratio (`1.025`, both weights) it used to take.
+    LiberationSansCenturyGothic,
 }
 
 /// Select the real bundled face for `family` matching a run's own
@@ -396,6 +399,7 @@ pub fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'static [u
         },
         FontFamily::TinosPalatino => palatino_metric_tinos(bold, italic),
         FontFamily::CaladeaCambria => cambria_metric_caladea(bold, italic),
+        FontFamily::LiberationSansCenturyGothic => century_gothic_metric_liberation(bold, italic),
     }
 }
 
@@ -531,6 +535,54 @@ pub(crate) fn cambria_metric_caladea(bold: bool, italic: bool) -> &'static [u8] 
         bold,
         italic,
     )
+}
+
+/// Liberation Sans set at Century Gothic's advance widths, one face per weight ([`crate::advance_tables`]: every glyph the real face shares by codepoint
+/// with Liberation Sans, from `GOTHIC.TTF`, `GOTHICB.TTF`, `GOTHICI.TTF` and `GOTHICBI.TTF`). Century Gothic is a geometric design: its round letters
+/// are wide (`m` 5.7% wider than Arial's in the bold, `o` and `e` wider in the regular) and its `i`, `l` and `t` narrow, the regular cut 6.6% wider than
+/// Liberation Sans over a pangram and the bold 1.0%, so the single ratio it used to take (`1.025`) set the bold title of `poi_themes` slide 4 5% too wide
+/// and its regular body 5% too narrow; with its own advances the pen lands where PowerPoint's does. The outlines are still Liberation Sans's.
+pub(crate) fn century_gothic_metric_liberation(bold: bool, italic: bool) -> &'static [u8] {
+    use crate::advance_tables::{
+        CENTURY_GOTHIC_BOLD_ITALIC_ON_LIBERATION_SANS_BOLD_ITALIC,
+        CENTURY_GOTHIC_BOLD_ON_LIBERATION_SANS_BOLD,
+        CENTURY_GOTHIC_ITALIC_ON_LIBERATION_SANS_ITALIC, CENTURY_GOTHIC_ON_LIBERATION_SANS,
+    };
+    derived_face(
+        &CENTURY_GOTHIC_FACES,
+        [
+            LIBERATION_SANS_REGULAR,
+            LIBERATION_SANS_BOLD,
+            LIBERATION_SANS_ITALIC,
+            LIBERATION_SANS_BOLD_ITALIC,
+        ],
+        [
+            CENTURY_GOTHIC_ON_LIBERATION_SANS,
+            CENTURY_GOTHIC_BOLD_ON_LIBERATION_SANS_BOLD,
+            CENTURY_GOTHIC_ITALIC_ON_LIBERATION_SANS_ITALIC,
+            CENTURY_GOTHIC_BOLD_ITALIC_ON_LIBERATION_SANS_BOLD_ITALIC,
+        ],
+        bold,
+        italic,
+    )
+}
+
+/// [`century_gothic_metric_liberation`]'s storage: a module static so that [`is_century_gothic_metric_liberation`] can ask without building a face.
+static CENTURY_GOTHIC_FACES: DerivedFaces = [
+    std::sync::OnceLock::new(),
+    std::sync::OnceLock::new(),
+    std::sync::OnceLock::new(),
+    std::sync::OnceLock::new(),
+];
+
+/// Whether `font_bytes` IS one of the four Century Gothic stand-ins (the very slice [`century_gothic_metric_liberation`] returned: the shaping seam is
+/// handed it by address). A face that was never built is no run's face, so nothing is built to find out.
+fn is_century_gothic_metric_liberation(font_bytes: &[u8]) -> bool {
+    CENTURY_GOTHIC_FACES.iter().any(|cell| {
+        cell.get().is_some_and(|face| {
+            face.len() == font_bytes.len() && std::ptr::eq(face.as_ptr(), font_bytes.as_ptr())
+        })
+    })
 }
 
 /// [`lucida_metric_dejavu`]'s storage: a module static so that [`is_lucida_metric_dejavu`] can ask without building the face.
@@ -728,7 +780,7 @@ pub fn authored_face_has_no_bold(typeface: &str) -> bool {
 /// | `Calibri Light` | Carlito | `0.9869` |
 /// | `Arial Narrow` | Liberation Sans | `0.8202` |
 /// | `Consolas` | Cousine | `0.9162` |
-/// | `Century Gothic` | Liberation Sans | `1.0251` |
+/// | `Century Gothic` | Liberation Sans | retired: its own advances, `FontFamily::LiberationSansCenturyGothic` (was `1.0251`) |
 /// | `Tahoma` | Liberation Sans | `0.9968` |
 /// | `Tahoma` **bold** | Liberation Sans Bold | `1.0583` |
 /// | `Franklin Gothic Medium` | Carlito **Bold** | `1.0225` |
@@ -910,53 +962,16 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
         // did not line up at all.
         91_619
     } else if t.eq_ignore_ascii_case("Century Gothic") {
-        // One number: this family's bold is a real cut but no corpus run
-        // authors `@b` on it, so only the regular pairing is measured and
-        // only it is claimed. Applying the regular ratio to a bold run is
-        // the smaller error than leaving it at `1.0000`, which is why
-        // this is unconditional rather than `if bold { 100_000 }`.
-        //
-        // **Chosen for the smallest residual, not the closest shapes.**
-        // Century Gothic is a geometric design and none of the three
-        // bundled sans faces is near it per glyph -- the RMS advance
-        // error after the best scalar is 14.7% against Liberation Sans,
-        // 15.1% against DejaVu Sans and 16.0% against the Carlito this
-        // name used to reach as an unknown family. Liberation Sans needs
-        // the smallest correction of the three (`1.0251` against DejaVu
-        // Sans' `0.8890` and Carlito's `1.1053`), so it distorts the
-        // tracking least, and its vertical metrics are a near-tie with
-        // DejaVu Sans' on the two numbers a width ratio cannot touch:
-        // cap height 0.6880 em against Century Gothic's own 0.7183 and
-        // x-height 0.5283 against 0.5312, where Carlito is 0.6416 and
-        // 0.4775 -- about 10% short on both.
-        //
-        // `poi_themes.pptx` slide4 is the fixture: its "Austin" theme
-        // names Century Gothic for both slots, and PowerPoint's own
-        // export sets "Austin Theme" in 235px of ink where this engine
-        // set 211 -- 10% narrow, with LibreOffice matching PowerPoint at
-        // 235.
-        //
-        // **A later, independent re-measurement of this row disagreed
-        // with it, and the corpus sided with the row.** Summing `hmtx`
-        // advances over the slide text of all three decks that name this
-        // family, weighted by character frequency, gives `1.07622`
-        // against Liberation Sans -- five points above what ships here,
-        // and the same `1.07622` for the italic cut, whose advances
-        // match the regular's. A/B of exactly that number over all 3 383
-        // ground-truth points: **`+0.2598`**, and split down the middle
-        // rather than uniformly -- `poi_themes` slide7 `-0.302` and
-        // slide6 `-0.224` against slide5 `+0.439`, slide4 `+0.146` and
-        // `lo_sd_tdf160591` `+0.177`.
-        //
-        // That split IS the 15% per-glyph scatter above, seen from the
-        // other side: with a residual that large, the best scalar is a
-        // property of WHICH TEXT a slide sets, not of the family, and an
-        // advance sum weighted by one corpus's character mix is not the
-        // same question as "what renders best". Neither number is wrong
-        // about what it measures; the one that ships is the one measured
-        // against renders. Re-deriving this row from advances alone and
-        // "correcting" it would cost a quarter of a blur point.
-        102_506
+        // **No uniform ratio any more.** It was `1.02506` for both weights, chosen as the smallest correction of the three sans faces (Liberation
+        // Sans, against DejaVu Sans' `0.8890` and Carlito's `1.1053`, at 14.7% / 15.1% / 16.0% RMS advance error after the best scalar): right for a
+        // line's total for the mix of text it was measured on and wrong for every glyph in it. The regular cut is `1.0661` of Liberation Sans over a
+        // pangram and the bold `1.0099`, so `poi_themes.pptx` slide 4 set "Austin Theme" (bold italic) 5% wide and its regular body 5% narrow, where
+        // LibreOffice, with the real face, matched PowerPoint. A re-derived scalar did not help either (`1.07622` over the slide text cost `+0.2598` over
+        // the corpus, split down the middle: the best scalar depends on WHICH TEXT a slide sets). The stand-in is now Liberation Sans set at Century
+        // Gothic's own advances (`FontFamily::LiberationSansCenturyGothic`), and a ratio on top of exact advances would distort them a second time.
+        // Its verticals stay a near-tie with the other candidates (cap height 0.6880 em against Century Gothic's own 0.7183, x-height 0.5283 against
+        // 0.5312, where Carlito is 0.6416 and 0.4775).
+        100_000
     } else if t.eq_ignore_ascii_case("Franklin Gothic Medium") {
         // **One number, because this name always lands in the bold
         // face.** `"Medium"` is one of [`typeface_is_heavy`]'s own
@@ -1120,7 +1135,7 @@ pub fn typeface_width_scale_pct1000(typeface: &str, bold: bool, all_caps: bool) 
 /// | `Arial`              | [`FontFamily::LiberationSans`]    |
 /// | `Helvetica`          | [`FontFamily::LiberationSans`]    |
 /// | `Tahoma`             | [`FontFamily::LiberationSans`]    |
-/// | `Century Gothic`     | [`FontFamily::LiberationSans`]    |
+/// | `Century Gothic`     | [`FontFamily::LiberationSansCenturyGothic`] |
 /// | `Arial Narrow`       | [`FontFamily::LiberationSans`]    |
 /// | `Lucida Sans Unicode`| [`FontFamily::DejaVuSans`]        |
 /// | `Verdana`            | [`FontFamily::DejaVuSans`]        |
@@ -1533,10 +1548,12 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         || trimmed.eq_ignore_ascii_case("Arial Black")
     {
         FontFamily::DejaVuSans
+    } else if trimmed.eq_ignore_ascii_case("Century Gothic") {
+        // Liberation Sans set at Century Gothic's own advance widths: see `FontFamily::LiberationSansCenturyGothic`.
+        FontFamily::LiberationSansCenturyGothic
     } else if trimmed.eq_ignore_ascii_case("Arial")
         || trimmed.eq_ignore_ascii_case("Helvetica")
         || trimmed.eq_ignore_ascii_case("Tahoma")
-        || trimmed.eq_ignore_ascii_case("Century Gothic")
         || trimmed.eq_ignore_ascii_case("Arial Narrow")
     {
         FontFamily::LiberationSans
@@ -1573,10 +1590,12 @@ pub(crate) fn is_bundled_face(font_bytes: &[u8], faces: &[&[u8]]) -> bool {
 ///
 /// **The Lucida stand-in ([`lucida_metric_dejavu`]) is exempt from every pair**: Lucida Sans Unicode sets no kerning in PowerPoint
 /// (none of the corpus's 1 829 pairs, [`xenon_layout::shape::KernExemptions::every_pair`]), and the DejaVu Sans under it kerns 131 of them.
+/// **So are the four Century Gothic stand-ins ([`century_gothic_metric_liberation`])**: the real files (`GOTHIC.TTF`, `GOTHICB.TTF`, `GOTHICI.TTF`,
+/// `GOTHICBI.TTF`) hold no `kern` table and no `GPOS` at all, and the Liberation Sans under them kerns `AV`, `Te`, `To`, `Wa`, `Yo` and `r.` like Arial.
 #[must_use]
 pub fn kern_exemptions_for_font(font_bytes: &[u8]) -> xenon_layout::shape::KernExemptions {
     use xenon_layout::shape::KernExemptions;
-    if is_lucida_metric_dejavu(font_bytes) {
+    if is_lucida_metric_dejavu(font_bytes) || is_century_gothic_metric_liberation(font_bytes) {
         return KernExemptions {
             hyphen_minus: false,
             every_pair: true,
@@ -2898,7 +2917,9 @@ impl FontSet {
             FontFamily::Tinos | FontFamily::TinosPalatino => "Tinos",
             FontFamily::Cousine => "Cousine",
             FontFamily::Caladea | FontFamily::CaladeaCambria => "Caladea",
-            FontFamily::LiberationSans => "Liberation Sans",
+            FontFamily::LiberationSans | FontFamily::LiberationSansCenturyGothic => {
+                "Liberation Sans"
+            }
             FontFamily::DejaVuSans | FontFamily::DejaVuSansLucida => "DejaVu Sans",
         };
         if let Some(index) = self.faces.iter().position(|f| {
@@ -3928,35 +3949,58 @@ mod tests {
         assert_eq!(typeface_width_scale_pct1000("VERDANA", true, false), 99_184);
     }
 
-    /// **`Lucida Sans Unicode` is the one name that leaves the Liberation
-    /// Sans block**, and it must not drift back: `font-intake-005` moved
-    /// it to DejaVu Sans on a measurement (`-29.125` blur over the 49
-    /// ground-truth points its three decks own), and routing it back to
-    /// an Arial-metric face would undo that silently -- the two families
-    /// differ by 4.8% in cap height and roughly 5.5 points of RMS advance
-    /// error against the real face, neither of which a reader would spot
-    /// in a diff.
-    /// **`Century Gothic` is routed for the smallest residual**, not for
-    /// the closest letterforms -- it is a geometric design and no bundled
-    /// sans is near it per glyph (RMS advance error after the best scalar
-    /// is 14.7% against Liberation Sans, 15.1% against DejaVu Sans, 16.0%
-    /// against the Carlito it used to reach as an unknown family).
-    /// Liberation Sans needs the smallest correction of the three, so it
-    /// distorts tracking least, and is a near-tie with DejaVu Sans on the
-    /// verticals a ratio cannot touch.
+    /// **`Century Gothic` is Liberation Sans set at the real face's own advance widths**, one derived face per weight
+    /// ([`FontFamily::LiberationSansCenturyGothic`]). It is a geometric design and no bundled sans is near it per glyph (RMS advance error 14.7% after the
+    /// best scalar against Liberation Sans), so the uniform ratio it used to take (`1.02506`, both weights) fixed a line's total for one text mix and
+    /// left every glyph in the wrong place: the regular cut is 6.6% wider than Liberation Sans over a pangram, the bold only 1.0% (`m` is 5.7% wider, `i`
+    /// 13.7% narrower), so the bold title of `poi_themes` slide 4 came out 5% too wide and its regular body 5% too narrow, and LibreOffice, which has the
+    /// real face, beat this engine there.
     #[test]
-    fn century_gothic_reaches_liberation_sans_with_the_smallest_residual() {
+    fn century_gothic_is_liberation_sans_set_at_its_own_advances() {
+        const WEIGHTS: [(bool, bool); 4] =
+            [(false, false), (true, false), (false, true), (true, true)];
         for name in ["Century Gothic", "  century gothic  "] {
-            assert_eq!(family_for_typeface(name), FontFamily::LiberationSans, "{name}");
-            assert_eq!(typeface_width_scale_pct1000(name, false, false), 102_506, "{name}");
-            // One number: no corpus run authors `@b` on this family, so
-            // only the regular pairing is measured, and applying it to a
-            // bold run is the smaller error than leaving it uncorrected.
-            assert_eq!(typeface_width_scale_pct1000(name, true, false), 102_506, "{name}");
+            assert_eq!(
+                family_for_typeface(name),
+                FontFamily::LiberationSansCenturyGothic,
+                "{name}"
+            );
+            for (bold, italic) in WEIGHTS {
+                assert_eq!(
+                    typeface_width_scale_pct1000(name, bold, italic),
+                    100_000,
+                    "{name}: exact advances need no ratio on top"
+                );
+            }
         }
         // Exact, not prefix: a different family must not pick it up.
         assert_eq!(typeface_width_scale_pct1000("Century Schoolbook", false, false), 100_000);
         assert_eq!(family_for_typeface("Century"), FontFamily::Carlito);
+        assert_eq!(
+            family_for_typeface("Century Gothic Bold"),
+            FontFamily::Carlito
+        );
+
+        // Each weight is its own edited copy of the matching Liberation Sans file: another address, the same length (the edit is in place).
+        for (bold, italic) in WEIGHTS {
+            let derived = resolve_face(FontFamily::LiberationSansCenturyGothic, bold, italic);
+            let plain = resolve_face(FontFamily::LiberationSans, bold, italic);
+            assert_ne!(
+                derived.as_ptr(),
+                plain.as_ptr(),
+                "a derived face is its own bytes"
+            );
+            assert_eq!(derived.len(), plain.len());
+        }
+        // The advances are Century Gothic's own (`GOTHIC.TTF` / `GOTHICB.TTF`, read once for the table, nothing of them copied). "Austin Theme" is
+        // 13 179 design units regular and 13 188 bold against Liberation Sans' 12 635 and 13 541: the bold title was 2.6% too wide for the real face
+        // before the ratio and 5.2% after, the regular text 4.3% too narrow. The italics share the regular's and the bold's advances.
+        let derived =
+            |bold, italic| resolve_face(FontFamily::LiberationSansCenturyGothic, bold, italic);
+        assert_eq!(advance_sum(derived(false, false), "Austin Theme"), 13_179);
+        assert_eq!(advance_sum(derived(true, false), "Austin Theme"), 13_188);
+        assert_eq!(advance_sum(derived(false, true), "Austin Theme"), 13_179);
+        assert_eq!(advance_sum(derived(true, true), "Austin Theme"), 13_188);
     }
 
     /// **The two Franklin Gothic names reach Carlito by an arm of their
@@ -4222,7 +4266,8 @@ mod tests {
     fn the_lucida_ratio_is_gone_and_the_arial_metric_ones_still_grow() {
         let lucida = typeface_width_scale_pct1000("Lucida Sans Unicode", false, false);
         assert_eq!(lucida, 100_000, "exact advances need no ratio");
-        for wider in ["Arial Black", "Tahoma", "Century Gothic"] {
+        // (`Century Gothic` stood in this list until it, too, was set at its own advances: `FontFamily::LiberationSansCenturyGothic`.)
+        for wider in ["Arial Black", "Tahoma"] {
             assert!(
                 typeface_width_scale_pct1000(wider, true, false) > 100_000,
                 "{wider} bold is corrected upward"
@@ -5817,6 +5862,36 @@ mod tests {
             kern_exemptions_for_font(DEJAVU_SANS_REGULAR),
             KernExemptions::NONE,
             "Verdana's DejaVu keeps its kerning"
+        );
+    }
+
+    /// **Century Gothic's files hold no kerning at all**: `GOTHIC.TTF`, `GOTHICB.TTF`, `GOTHICI.TTF` and `GOTHICBI.TTF` have neither a `kern` table nor a `GPOS`, so
+    /// PowerPoint has no pair to set (the same finding `measure_pair_kerning.ps1` made for Lucida Sans Unicode), and the Liberation Sans that stands in for it kerns
+    /// `AV`, `Te`, `To`, `Wa`, `Yo` and `r.` like Arial. The Century Gothic stand-ins give EVERY pair its plain advance back; plain Liberation Sans (Arial) keeps its
+    /// kerning.
+    #[test]
+    fn the_century_gothic_stand_in_gets_every_pair_its_plain_advance_back() {
+        use xenon_layout::shape::KernExemptions;
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let face = resolve_face(FontFamily::LiberationSansCenturyGothic, bold, italic);
+            let exempt = kern_exemptions_for_font(face);
+            for pair in ["AV", "Te", "To", "Wa", "Yo", "r."] {
+                let plain = first_advance(face, pair, false, KernExemptions::NONE);
+                assert!(
+                    first_advance(face, pair, true, KernExemptions::NONE) < plain,
+                    "premise: Liberation Sans kerns {pair:?} (bold {bold}, italic {italic})"
+                );
+                assert_eq!(
+                    first_advance(face, pair, true, exempt),
+                    plain,
+                    "{pair:?} (bold {bold}, italic {italic})"
+                );
+            }
+        }
+        assert_eq!(
+            kern_exemptions_for_font(LIBERATION_SANS_REGULAR),
+            KernExemptions::NONE,
+            "Arial's Liberation Sans keeps its kerning"
         );
     }
 
