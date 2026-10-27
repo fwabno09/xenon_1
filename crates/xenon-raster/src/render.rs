@@ -647,13 +647,37 @@ fn feather_image_soft_edge(image: &mut ImagePaint, quad: &QuadPath, rad_emu: i64
     );
 }
 
+/// How many device pixels wide and high `quad` is, when a picture will be shown 1:1 in it: an axis-aligned quad and a picture with no `a:srcRect`
+/// crop. A WMF is then decoded AT that size ([`crate::wmf::decode_wmf_at`]) so it is played back at the resolution it is displayed in, as GDI does for
+/// PowerPoint's own export. `None` for anything else (a rotated quad, a cropped picture), which keeps the fixed canvas and the exact drawing.
+fn picture_device_size(quad: &QuadPath, crop: &ImageCrop) -> Option<(u32, u32)> {
+    if crop.l_pct1000 != 0 || crop.t_pct1000 != 0 || crop.r_pct1000 != 0 || crop.b_pct1000 != 0 {
+        return None;
+    }
+    let [a, b, c, d] = quad.corners;
+    let upright = (b.1 - a.1).abs() < 0.01
+        && (d.0 - a.0).abs() < 0.01
+        && (c.0 - b.0).abs() < 0.01
+        && (c.1 - d.1).abs() < 0.01;
+    if !upright {
+        return None;
+    }
+    let (w, h) = ((b.0 - a.0).abs().round(), (d.1 - a.1).abs().round());
+    if !(w >= 1.0 && h >= 1.0) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((w as u32, h as u32))
+}
+
 fn decode_paintable_image(
     raw_bytes: &[u8],
     crop: ImageCrop,
     scale_fx: i64,
     metafile_faces: &dyn crate::wmf::WmfFaces,
+    device: Option<(u32, u32)>,
 ) -> Option<ImagePaint> {
-    decode_real_image(raw_bytes, crop, scale_fx, metafile_faces).or_else(|| {
+    decode_real_image(raw_bytes, crop, scale_fx, metafile_faces, device).or_else(|| {
         crate::placeholder::sniff_metafile(raw_bytes)
             .map(|_kind| crate::placeholder::metafile_placeholder())
     })
@@ -674,6 +698,7 @@ fn decode_real_image(
     crop: ImageCrop,
     scale_fx: i64,
     metafile_faces: &dyn crate::wmf::WmfFaces,
+    device: Option<(u32, u32)>,
 ) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
@@ -694,7 +719,7 @@ fn decode_real_image(
         // the same resolver, or the two would disagree and a control
         // whose label the gate could paint would land on the hatch
         // placeholder instead.
-        .or_else(|| crate::wmf::decode_wmf(raw_bytes, metafile_faces))
+        .or_else(|| crate::wmf::decode_wmf_at(raw_bytes, metafile_faces, device))
         // EMF sits beside WMF and before the metafile-hatch fallback,
         // the same position and for the same reason: a real decode of
         // the record stream beats a deterministic placeholder, and each
@@ -1249,7 +1274,13 @@ fn paint_scene(
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
                     .and_then(|(_, raw_bytes, crop)| {
-                        decode_real_image(raw_bytes, *crop, scale_fx, metafile_faces)
+                        decode_real_image(
+                            raw_bytes,
+                            *crop,
+                            scale_fx,
+                            metafile_faces,
+                            picture_device_size(&quad, crop),
+                        )
                     });
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
@@ -1342,8 +1373,14 @@ fn paint_scene(
             .iter()
             .find(|(id, _, _)| *id == src.id)
             .and_then(|(_, raw_bytes, crop)| {
-                    decode_paintable_image(raw_bytes, *crop, scale_fx, metafile_faces)
-                })
+                decode_paintable_image(
+                    raw_bytes,
+                    *crop,
+                    scale_fx,
+                    metafile_faces,
+                    picture_device_size(&quad, crop),
+                )
+            })
             .map(|mut img| {
                 // `a:softEdge` on a PICTURE: the ring stack below is a
                 // solid-fill model and cannot express this, so the
@@ -5343,7 +5380,7 @@ fn paint_glyph_run(
     let text_image = run
         .text_image
         .as_ref()
-        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces))
+        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces, None))
         .map(|img| {
             let anchor = if quad_is_upright(&corners) {
                 (left_frac_sub, top_frac_sub)

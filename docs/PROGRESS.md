@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A metafile is played back the way GDI does, at the pixels it is shown in:
+  whole-pixel rules, rectangles and polygons on rounded device coordinates,
+  integer pen widths, whole-pixel font sizes and baselines (7 slides, none
+  worse, corpus 541.065 -> 534.927; the worst repeated slide 3.740 -> 1.743 in
+  each of its three decks)** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). **Found from the biggest repeated slide.**
+  `poi_45541_Header` / `_Footer` and `poi_45545_Comment` slide 8 is one OLE frame
+  over the whole slide whose preview is a 38 KB standard WMF (`image2.wmf`, window
+  2938 x 2203, no placeable header; 21 polylines, 41 polygons, 106 rectangles, 136
+  text records, 68 `Webdings` dots). PowerPoint draws it through GDI at the
+  pixels of the export, and the engine had drawn it anti-aliased at fractional
+  positions on a canvas it then resampled. Measured on PowerPoint's own picture
+  (`region_blur.py` splits the 3.74: grid lines and the text hugging them 45%,
+  the 65 dots 38%, the rest 17%): (1) a logical coordinate maps to a device
+  pixel as `round_half_up((v - org) * canvas / ext)`, each vertex on its own;
+  (2) the table's rules are 2-point polylines with a **4-unit pen (1.31 px)**
+  and PowerPoint draws each as ONE pure-black row/column at the rounded
+  device coordinate (the pen's device width is its scaled width rounded, never
+  below 1; `y = 823` is 268.98 and its rule is row 269); (3) a `Rectangle` with a
+  wide pen (the 12-unit red frame, 4 px): the four corners round to device
+  pixels FIRST ((354, 266) and (552, 570)), the pen is centred on `L`, `T`,
+  `R - 1` and `B - 1`, and an even width puts its extra pixel on the LOW side
+  (`c - 2 ..= c + 1`): columns 352..=355 and 549..=552, rows 264..=267 and
+  567..=570 (the engine's frame was one pixel off on the left and top and two on
+  the right and bottom); (4) a polygon with a `PS_NULL` pen fills whole pixels
+  from rounded vertices (the 3 px border: columns 929..=931); (5) a font is drawn
+  in a whole number of pixels (`lfHeight -41` is 13.4 px and GDI draws 13) with
+  its reference point and baseline on whole device pixels; (6) a `Webdings` disc
+  is exactly the em tall on whole rows (rows `B - 10 ..= B + 2` at 13 ppem) and
+  `ppem + 1.63` px wide in linear coverage, starting at the reference point
+  (14.63 at 13 ppem, 17.63 at 16: sd 0.00 over the 40 dark dots; ClearType's
+  filter and gamma). **The canvas**: `wmf::decode_wmf_at(bytes, faces,
+  Some((w, h)))` plays a metafile on a canvas of the display size (the picture's
+  whole-pixel quad when it is axis-aligned and uncropped:
+  `render::picture_device_size`); `None` keeps the fixed 960-px canvas and the exact
+  drawing, which is also what a metafile with a `META_STRETCHDIB` photograph
+  (`poi_tika-2605` 1.413 -> 1.443 at display size: the blit does not resample
+  like PowerPoint's when it shrinks) and one with a flipped window (`poi_customGeo`
+  s28 and `cooper` s11 both got worse) keep. **Corpus, all 3,383 points: 3,376
+  byte-identical, 7 changed, all better (-6.14):** the three twin slides 3.740 ->
+  1.743 (-1.998 each), `lo_sd_activex_picture` 0.699 -> 0.602, `lo_sd_control_
+  background_color` 0.425 -> 0.398, `lo_sd_activex_fontproperties` 0.277 -> 0.270,
+  `poi_ae.ac.uaeu...GeomLec1` s10 1.353 -> 1.339. On the twins the blur splits
+  now: lines 1.68 -> 0.11, dots 1.43 -> 1.17, the rest 0.63 -> 0.47. **Open**:
+  ClearType (text and the dots carry R/B colour fringes and a gamma the engine's
+  grey coverage lacks: the dots and the labels are what is left on these slides);
+  the EMF decoder (`emf.rs`) has its own copy of these primitives and was not
+  touched (`poi_aascu` 5864 s10 3.62, `elektronik` x3, `bug54570`); the other WMF
+  slides decline before drawing (`poi_alterman_security` s16, 4.13, at
+  `META_CREATEPALETTE`, `poi_bug64693` at a `META_DIBSTRETCHBLT` form: the
+  unmerged `fidelity/wmf-palette-records` and `fidelity/wmf-bug64693-decode`).
+  Tests: six unit tests in `wmf.rs` (the rounding, the crisp rule, the red frame's
+  four bands, the polygon's columns, the disc's rows and width, the two guards) and
+  `tests/render_metafile_gdi_e2e.rs` (58 pins read from the export, 23 of which
+  the parent render fails). Full workspace with the local corpus linked: 3,506
+  passed, 11 failed, the same 11 real-file tests that fail at the parent commit,
+  none new.
+
 - **Century Gothic is set at its own advance widths, per glyph, and with no
   pair kerning (6 slides, 5 better, corpus 544.136 -> 541.065)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). Found from

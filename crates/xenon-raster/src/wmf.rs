@@ -288,6 +288,9 @@ use tiny_skia::{
 /// sibling format.
 pub const MAX_CANVAS_SIDE: u32 = 960;
 
+/// The longest side a device-sized canvas ([`decode_wmf_at`]) may have: a picture shown larger than this is played back at this size and scaled.
+const MAX_DEVICE_SIDE: u32 = 4096;
+
 /// Aldus Placeable Metafile header magic (`0x9AC6CDD7` little-endian) --
 /// the same constant [`crate::placeholder::sniff_metafile`] already
 /// recognizes by name; duplicated here (not imported) because that
@@ -309,6 +312,48 @@ const META_HEADER_SIZE_WORDS: u16 = 9;
 
 /// The `META_SETROP2` binary raster operations this module implements.
 ///
+/// `META_STRETCHDIB`, the record a Photoshop-made metafile carries its photograph in.
+const META_STRETCHDIB: u16 = 0x0F43;
+
+/// The parameters of the first record with function `function`: a header walk and nothing else, `None` on anything malformed or absent.
+fn first_record(bytes: &[u8], function: u16) -> Option<&[u8]> {
+    let mut at = if bytes.len() >= 4 && bytes[0..4] == WMF_PLACEABLE_MAGIC_LE {
+        PLACEABLE_HEADER_LEN
+    } else {
+        0
+    };
+    at += 18;
+    while let Some(head) = bytes.get(at..at + 6) {
+        let words = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let f = u16::from_le_bytes([head[4], head[5]]);
+        let end = usize::try_from(words)
+            .ok()
+            .and_then(|w| w.checked_mul(2))
+            .and_then(|b| at.checked_add(b))?;
+        if f == function {
+            return bytes.get(at + 6..end);
+        }
+        if words < 3 || f == META_EOF {
+            return None;
+        }
+        at = end;
+    }
+    None
+}
+
+/// Whether the metafile holds at least one record with function `function`.
+fn has_record(bytes: &[u8], function: u16) -> bool {
+    first_record(bytes, function).is_some()
+}
+
+/// Whether the window extent (`META_SETWINDOWEXT`, `(Y, X)` as two `i16`) is negative on either axis.
+fn window_is_flipped(bytes: &[u8]) -> bool {
+    first_record(bytes, 0x020C).is_some_and(|p| {
+        p.len() >= 4
+            && (i16::from_le_bytes([p[0], p[1]]) < 0 || i16::from_le_bytes([p[2], p[3]]) < 0)
+    })
+}
+
 /// `R2_COPYPEN` (GDI's own default) simply paints the source. The other
 /// three are not a generality either -- they are the three halves of the
 /// standard Windows *drop-shadow* idiom, and all three occur together in
@@ -900,6 +945,8 @@ struct DcState {
     /// clip region with everything else, so `META_SAVEDC`'s plain copy
     /// already has the right semantics. See [`ClipRect`].
     clip: Option<ClipRect>,
+    /// Whether the canvas is the destination itself (see [`decode_wmf_at`]): only then is GDI's whole-pixel playback ([`gdi_playback`]) the right model.
+    device_canvas: bool,
 }
 
 /// A rectangular clip region, in **canvas-normalized** coordinates:
@@ -987,6 +1034,7 @@ impl Default for DcState {
             brush: BrushState::Solid { rgb: [255, 255, 255] },
             poly_fill_mode: POLYFILLMODE_ALTERNATE,
             rop2: R2_COPYPEN,
+            device_canvas: false,
             font: None,
             text_color: [0, 0, 0],
             bk_mode: BKMODE_OPAQUE,
@@ -1174,6 +1222,202 @@ fn pen_width_px(dc: &DcState, canvas_w: u32) -> Option<f32> {
             Some(((f64::from(width_logical) * scale) as f32).max(1.0))
         }
     }
+}
+
+/// GDI's logical -> device mapping of ONE coordinate: `(v - org) * canvas / ext`, rounded to the nearest whole device pixel (halves up). `None` for a
+/// flipped or empty extent: a flipped window keeps the fixed canvas and the exact path (see [`decode_wmf_at`]).
+fn gdi_device(v: i32, org: i32, canvas: u32, ext: i32) -> Option<i32> {
+    if ext <= 0 {
+        return None;
+    }
+    let num = i64::from(v - org) * i64::from(canvas);
+    let den = i64::from(ext);
+    i32::try_from((2 * num + den).div_euclid(2 * den)).ok()
+}
+
+/// The current pen's width in WHOLE device pixels, the way GDI draws it: a hairline is one pixel, and any other width is its logical width scaled and
+/// rounded, never below one. `None` for `PS_NULL`.
+fn gdi_pen_px(dc: &DcState, canvas_w: u32) -> Option<i32> {
+    match dc.pen {
+        PenState::Null => None,
+        PenState::Solid { hairline: true, .. } => Some(1),
+        PenState::Solid {
+            width_logical,
+            hairline: false,
+            ..
+        } => {
+            let scaled = round_ratio(
+                i128::from(width_logical) * i128::from(canvas_w),
+                i128::from(dc.window_ext.0),
+            );
+            i32::try_from(scaled.max(1)).ok()
+        }
+    }
+}
+
+/// Whether a record paints the way GDI does at device resolution: whole pixels from rounded device coordinates, integer pen widths, no anti-aliasing.
+/// Only on a device-sized canvas and for the plain `COPYPEN` + solid-or-null-brush case; everything else keeps the exact path.
+fn gdi_playback(dc: &DcState) -> bool {
+    dc.device_canvas
+        && dc.rop2 == R2_COPYPEN
+        && !matches!(dc.brush, BrushState::Pattern { .. })
+        && dc.window_ext.0 > 0
+        && dc.window_ext.1 > 0
+}
+
+/// Fills the whole-pixel rectangle `[x0, x1) x [y0, y1)` with `rgb`, never anti-aliased.
+fn fill_device_rect(pm: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, rgb: [u8; 3]) {
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let Some(rect) = Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32) else {
+        return;
+    };
+    let mut paint = solid_paint(rgb);
+    paint.anti_alias = false;
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    if let Some(path) = pb.finish() {
+        pm.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+/// A GDI straight pen stroke between two whole device pixels, axis-aligned: every pixel from one centre to the other, `width` pixels thick and centred on
+/// the line (an even width puts the extra pixel on the low side: a 4 px pen on pixel `c` covers `c - 2 ..= c + 1`). `false` for a slanted segment, which the
+/// caller strokes the exact way.
+fn gdi_axis_segment(
+    pm: &mut Pixmap,
+    a: (i32, i32),
+    b: (i32, i32),
+    width: i32,
+    rgb: [u8; 3],
+) -> bool {
+    let lo = width / 2;
+    let hi = (width - 1) / 2;
+    if a.1 == b.1 {
+        let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+        fill_device_rect(pm, x0 - lo, a.1 - lo, x1 + hi + 1, a.1 + hi + 1, rgb);
+        true
+    } else if a.0 == b.0 {
+        let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+        fill_device_rect(pm, a.0 - lo, y0 - lo, a.0 + hi + 1, y1 + hi + 1, rgb);
+        true
+    } else {
+        false
+    }
+}
+
+/// `META_RECTANGLE` the way GDI draws it at device resolution. The four corners are mapped to whole device pixels with rounding; the brush fills
+/// `[L, R) x [T, B)` and the pen is centred on the lines `L`, `T`, `R - 1` and `B - 1` (the right and bottom edges are exclusive). Measured on the 12-unit
+/// red frame of `poi_45541_Header` slide 8: corners (354, 266) and (552, 570), a 4 px pen, bands 352..=355, 264..=267, 549..=552 and 567..=570.
+fn paint_box_gdi(
+    pm: &mut Pixmap,
+    cw: u32,
+    ch: u32,
+    dc: &DcState,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> Option<()> {
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    let dx = |v: i32| gdi_device(v, dc.window_org.0, cw, dc.window_ext.0);
+    let dy = |v: i32| gdi_device(v, dc.window_org.1, ch, dc.window_ext.1);
+    let (l, r) = (left.min(right), left.max(right));
+    let (t, b) = (top.min(bottom), top.max(bottom));
+    if let Some(rgb) = brush_rgb(dc) {
+        fill_device_rect(pm, dx(l)?, dy(t)?, dx(r)?, dy(b)?, rgb);
+    }
+    if let (Some(rgb), Some(width)) = (pen_rgb(dc), gdi_pen_px(dc, cw)) {
+        let (x0, x1) = (dx(l)?, dx(r)? - 1);
+        let (y0, y1) = (dy(t)?, dy(b)? - 1);
+        gdi_axis_segment(pm, (x0, y0), (x1, y0), width, rgb);
+        gdi_axis_segment(pm, (x0, y1), (x1, y1), width, rgb);
+        gdi_axis_segment(pm, (x0, y0), (x0, y1), width, rgb);
+        gdi_axis_segment(pm, (x1, y0), (x1, y1), width, rgb);
+    }
+    Some(())
+}
+
+/// `META_POLYGON` / `META_POLYPOLYGON` the way GDI draws it at device resolution: every vertex mapped to a whole device pixel with rounding, the brush
+/// fills the polygon by pixel centres (never anti-aliased), and the pen strokes each edge: whole-pixel segments when it is axis-aligned, the exact stroke
+/// through the pixel centres when it is slanted.
+fn paint_polygon_gdi(
+    pm: &mut Pixmap,
+    cw: u32,
+    ch: u32,
+    dc: &DcState,
+    subpaths: &[Vec<(i32, i32)>],
+) -> Option<()> {
+    if dc.rop2 == R2_NOP {
+        return Some(());
+    }
+    let mut dev: Vec<Vec<(i32, i32)>> = Vec::with_capacity(subpaths.len());
+    for pts in subpaths {
+        let mut one = Vec::with_capacity(pts.len());
+        for &(x, y) in pts {
+            one.push((
+                gdi_device(x, dc.window_org.0, cw, dc.window_ext.0)?,
+                gdi_device(y, dc.window_org.1, ch, dc.window_ext.1)?,
+            ));
+        }
+        dev.push(one);
+    }
+    if let Some(rgb) = brush_rgb(dc) {
+        let mut pb = PathBuilder::new();
+        for pts in &dev {
+            let Some(&(fx, fy)) = pts.first() else {
+                continue;
+            };
+            pb.move_to(fx as f32, fy as f32);
+            for &(x, y) in &pts[1..] {
+                pb.line_to(x as f32, y as f32);
+            }
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = solid_paint(rgb);
+            paint.anti_alias = false;
+            pm.fill_path(
+                &path,
+                &paint,
+                fill_rule_for(dc.poly_fill_mode),
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    if let (Some(rgb), Some(width)) = (pen_rgb(dc), gdi_pen_px(dc, cw)) {
+        for pts in &dev {
+            for (i, &a) in pts.iter().enumerate() {
+                let b = pts[(i + 1) % pts.len()];
+                if !gdi_axis_segment(pm, a, b, width, rgb) {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(a.0 as f32 + 0.5, a.1 as f32 + 0.5);
+                    pb.line_to(b.0 as f32 + 0.5, b.1 as f32 + 0.5);
+                    if let Some(path) = pb.finish() {
+                        let stroke = Stroke {
+                            width: width as f32,
+                            ..Stroke::default()
+                        };
+                        pm.stroke_path(
+                            &path,
+                            &solid_paint(rgb),
+                            &stroke,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 fn solid_paint(rgb: [u8; 3]) -> Paint<'static> {
@@ -1786,7 +2030,12 @@ fn paint_ext_text(
     // single-axis choice `pen_width_px` already discloses, made on the
     // axis this record actually cares about.
     let em_logical = f64::from(font.height.unsigned_abs().min(i32::MAX as u32));
-    let ppem = (em_logical * f64::from(ch) / f64::from(dc.window_ext.1.abs())) as f32;
+    let mut ppem = (em_logical * f64::from(ch) / f64::from(dc.window_ext.1.abs())) as f32;
+    // GDI draws text in a font of a whole number of pixels, and a text record's reference point sits on a whole device pixel.
+    let gdi_text = gdi_playback(dc) && font.escapement == 0;
+    if gdi_text {
+        ppem = ppem.round().max(1.0);
+    }
     if !(ppem.is_finite() && ppem > 0.0) {
         return None;
     }
@@ -1841,7 +2090,11 @@ fn paint_ext_text(
     for (byte, advance) in text.iter().zip(dx.iter()) {
         let lx = f64::from(start_x) + pen * cos_a;
         let ly = baseline - pen * sin_a;
-        let (ox, oy) = map_point_f64(dc, cw, ch, lx, ly);
+        let (mut ox, mut oy) = map_point_f64(dc, cw, ch, lx, ly);
+        if gdi_text {
+            ox = ox.round();
+            oy = oy.round();
+        }
         match font.symbol_marks.and_then(|t| symbol_mark_for(t, *byte)) {
             Some(mark) => marks.push((mark, ox, oy)),
             None => glyphs.push((char::from(*byte), ox, oy)),
@@ -1851,7 +2104,7 @@ fn paint_ext_text(
     let angle = if rotated { angle_deg } else { 0.0 };
     let paint = solid_paint(dc.text_color);
     paint_glyph_run(pm, face, ppem, &glyphs, angle, &paint, clip.as_ref())?;
-    paint_symbol_marks(pm, ppem, &marks, angle, &paint, clip.as_ref())
+    paint_symbol_marks(pm, ppem, &marks, angle, &paint, clip.as_ref(), gdi_text)
 }
 
 /// Fills a run of [`SymbolMark`]s, each at its own canvas-space baseline
@@ -1883,16 +2136,25 @@ fn paint_symbol_marks(
     angle_deg: f64,
     paint: &Paint<'_>,
     clip: Option<&Mask>,
+    gdi: bool,
 ) -> Option<()> {
     for &(mark, ox, oy) in marks {
         let (x0, y0, x1, y1) = mark.box_em();
         let scale = ppem / em_units_f32();
         let left = (x0 as f32).mul_add(scale, ox);
-        let right = (x1 as f32).mul_add(scale, ox);
+        let mut right = (x1 as f32).mul_add(scale, ox);
         // The mark's `y` runs up from the baseline; the canvas's runs
         // down, so the box's own top edge is its larger `y`.
-        let top = (-(y1 as f32)).mul_add(scale, oy);
-        let bottom = (-(y0 as f32)).mul_add(scale, oy);
+        let mut top = (-(y1 as f32)).mul_add(scale, oy);
+        let mut bottom = (-(y0 as f32)).mul_add(scale, oy);
+        if gdi {
+            // GDI's bitmap for the mark: the rows run from the baseline row up by the rounded height above it and down by the rounded depth below it.
+            top = oy - ((y1 as f32) * scale).round();
+            bottom = oy + (-(y0 as f32) * scale).round();
+            if matches!(mark, SymbolMark::FilledEllipse { .. }) {
+                right += GDI_DISC_EXTRA_PX;
+            }
+        }
         let Some(rect) = Rect::from_ltrb(
             left.min(right),
             top.min(bottom),
@@ -1918,6 +2180,11 @@ fn paint_symbol_marks(
     }
     Some(())
 }
+
+/// How much wider than its em PowerPoint's export paints a `Webdings` disc, in pixels of linear coverage across the disc's middle row: 14.63 px at 13 ppem and
+/// 17.63 px at 16 (every dark dot of `poi_45541_Header` slide 8, sd 0.00), starting at the text reference point, and exactly the em tall. ClearType's filter
+/// and gamma add that coverage on the right of the disc; the rows keep the em.
+const GDI_DISC_EXTRA_PX: f32 = 1.63;
 
 /// [`crate::backend::SYMBOL_BULLET_UNITS_PER_EM`] as the `f32` divisor
 /// [`paint_symbol_marks`] scales by -- named rather than cast inline so
@@ -2080,6 +2347,28 @@ fn stroke_polyline(
     let Some(&(fx, fy)) = pts.first() else {
         return Some(());
     };
+    if gdi_playback(dc) {
+        if let Some(px_width) = gdi_pen_px(dc, cw) {
+            let dev: Option<Vec<(i32, i32)>> = pts
+                .iter()
+                .map(|&(x, y)| {
+                    Some((
+                        gdi_device(x, dc.window_org.0, cw, dc.window_ext.0)?,
+                        gdi_device(y, dc.window_org.1, ch, dc.window_ext.1)?,
+                    ))
+                })
+                .collect();
+            // All-or-nothing: a polyline with any slanted segment is stroked the exact way as a whole.
+            if let Some(dev) =
+                dev.filter(|d| d.windows(2).all(|w| w[0].0 == w[1].0 || w[0].1 == w[1].1))
+            {
+                for w in dev.windows(2) {
+                    gdi_axis_segment(pm, w[0], w[1], px_width, rgb);
+                }
+                return Some(());
+            }
+        }
+    }
     let mut pb = PathBuilder::new();
     let (x0, y0) = map_point(dc, cw, ch, fx, fy);
     pb.move_to(x0, y0);
@@ -2433,9 +2722,15 @@ fn ensure_canvas<'a>(
     canvas_w: &mut u32,
     canvas_h: &mut u32,
     window_ext: (i32, i32),
+    device: Option<(u32, u32)>,
 ) -> Option<&'a mut Pixmap> {
     if canvas.is_none() {
-        let (w, h) = canvas_dims(window_ext)?;
+        let (mut w, mut h) = canvas_dims(window_ext)?;
+        // A device-sized canvas IS the destination: the picture is played back at the pixels it will be shown in, as GDI does.
+        if let Some((dw, dh)) = device {
+            w = dw.clamp(1, MAX_DEVICE_SIDE);
+            h = dh.clamp(1, MAX_DEVICE_SIDE);
+        }
         *canvas = Some(Pixmap::new(w, h)?);
         *canvas_w = w;
         *canvas_h = h;
@@ -2497,12 +2792,31 @@ fn refuse_text(why: &str) -> Option<()> {
 /// [`decode_gif`](crate::image::decode_gif) already establish.
 #[must_use]
 pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
+    decode_wmf_at(bytes, faces, None)
+}
+
+/// [`decode_wmf`] for a metafile that will be shown `device` pixels wide and high: the canvas IS that many pixels, so the metafile is played back at the
+/// resolution it is displayed in, which is what GDI does for PowerPoint's own export -- whole-pixel coordinates, integer pen widths, no anti-aliasing
+/// (see [`gdi_playback`]). `None` keeps the fixed canvas and the exact (anti-aliased) drawing, which is the only honest model when the destination
+/// size is unknown and the canvas will be resampled.
+#[must_use]
+pub fn decode_wmf_at(
+    bytes: &[u8],
+    faces: &dyn WmfFaces,
+    device: Option<(u32, u32)>,
+) -> Option<ImagePaint> {
     // `at` is the record the decode last *entered*, so that a refusal
     // inside an implemented arm (which returns through `?` from deep in a
     // helper) is still attributable. Purely diagnostic: nothing here
     // changes what is decoded or painted.
     let mut at = None;
-    let out = decode_wmf_inner(bytes, faces, &mut at);
+    // Two kinds of file keep the fixed canvas and the exact drawing. A `META_STRETCHDIB` photograph (`poi_tika-2605`'s Photoshop preview) is stretched by
+    // this module's own blit, which does not resample the way PowerPoint does when it SHRINKS a picture: played back at the display size it scored
+    // 1.413 -> 1.443. A flipped window (a placeable header's `-1004` extent: `poi_customGeo` slide 28, `poi_aascu` `cooper` slide 11) is not a case the
+    // measured rules cover: played back at the display size they scored 1.864 -> 1.871 and 1.880 -> 1.931.
+    let device =
+        device.filter(|_| !has_record(bytes, META_STRETCHDIB) && !window_is_flipped(bytes));
+    let out = decode_wmf_inner(bytes, faces, device, &mut at);
     if out.is_none() {
         match at {
             Some((index, func)) => trace_decline(func, index, "record refused by its own handler"),
@@ -2515,6 +2829,7 @@ pub fn decode_wmf(bytes: &[u8], faces: &dyn WmfFaces) -> Option<ImagePaint> {
 fn decode_wmf_inner(
     bytes: &[u8],
     faces: &dyn WmfFaces,
+    device: Option<(u32, u32)>,
     at: &mut Option<(usize, u16)>,
 ) -> Option<ImagePaint> {
     let mut cur = WmfCursor::new(bytes);
@@ -2532,7 +2847,10 @@ fn decode_wmf_inner(
         return None;
     }
 
-    let mut dc = DcState::default();
+    let mut dc = DcState {
+        device_canvas: device.is_some(),
+        ..DcState::default()
+    };
     let mut dc_stack: Vec<DcState> = Vec::new();
     let mut objects: Vec<Option<GdiObject>> = Vec::new();
     let mut canvas: Option<Pixmap> = None;
@@ -2640,7 +2958,13 @@ fn decode_wmf_inner(
                 let y = pc.i16_le()?;
                 let x = pc.i16_le()?;
                 let to = (i32::from(x), i32::from(y));
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 stroke_line(pm, canvas_w, canvas_h, &dc, dc.current_pos, to)?;
                 dc.current_pos = to;
             }
@@ -2657,8 +2981,27 @@ fn decode_wmf_inner(
                 let top = pc.i16_le()?;
                 let left = pc.i16_le()?;
                 let ellipse = rd_function == 0x0418;
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                if let Some(rect) = box_rect(
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
+                if !ellipse && gdi_playback(&dc) {
+                    paint_box_gdi(
+                        pm,
+                        canvas_w,
+                        canvas_h,
+                        &dc,
+                        (
+                            i32::from(left),
+                            i32::from(top),
+                            i32::from(right),
+                            i32::from(bottom),
+                        ),
+                    )?;
+                } else if let Some(rect) = box_rect(
                     &dc,
                     canvas_w,
                     canvas_h,
@@ -2703,7 +3046,13 @@ fn decode_wmf_inner(
                 let right = i32::from(pc.i16_le()?);
                 let top = i32::from(pc.i16_le()?);
                 let left = i32::from(pc.i16_le()?);
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 if let Some(rect) = box_rect(&dc, canvas_w, canvas_h, left, top, right, bottom) {
                     let start = map_point(&dc, canvas_w, canvas_h, x_start, y_start);
                     let end = map_point(&dc, canvas_w, canvas_h, x_end, y_end);
@@ -2766,8 +3115,19 @@ fn decode_wmf_inner(
                 if pts.len() < 2 {
                     return None;
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
-                paint_polygon(pm, canvas_w, canvas_h, &dc, std::slice::from_ref(&pts))?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
+                let at_device = gdi_playback(&dc)
+                    && paint_polygon_gdi(pm, canvas_w, canvas_h, &dc, std::slice::from_ref(&pts))
+                        .is_some();
+                if !at_device {
+                    paint_polygon(pm, canvas_w, canvas_h, &dc, std::slice::from_ref(&pts))?;
+                }
             }
             0x0325 => {
                 // META_POLYLINE
@@ -2778,7 +3138,13 @@ fn decode_wmf_inner(
                 if pts.len() < 2 {
                     return None;
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 stroke_polyline(pm, canvas_w, canvas_h, &dc, &pts)?;
             }
             0x0538 => {
@@ -2812,7 +3178,13 @@ fn decode_wmf_inner(
                     return None;
                 }
                 let subpaths = read_poly_polygon(params)?;
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 paint_polygon(pm, canvas_w, canvas_h, &dc, &subpaths)?;
             }
             0x02FA => {
@@ -3044,7 +3416,13 @@ fn decode_wmf_inner(
                 // than dropping the record.
                 let (left, right) = (x_left.min(x_left + width), x_left.max(x_left + width));
                 let (top, bottom) = (y_left.min(y_left + height), y_left.max(y_left + height));
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 if let Some(rect) = box_rect(&dc, canvas_w, canvas_h, left, top, right, bottom) {
                     match dc.brush {
                         // The overwhelmingly common case, byte-for-byte
@@ -3131,7 +3509,13 @@ fn decode_wmf_inner(
                 for _ in 0..str_len {
                     dx.push(pc.i16_le()?);
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 paint_ext_text(pm, canvas_w, canvas_h, &dc, x, y, rect, &text, &dx)?;
             }
             0x0940 => {
@@ -3178,7 +3562,13 @@ fn decode_wmf_inner(
                 {
                     return None;
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 let rect = box_rect(
                     &dc,
                     canvas_w,
@@ -3255,7 +3645,13 @@ fn decode_wmf_inner(
                 {
                     return None;
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 let rect = box_rect(
                     &dc,
                     canvas_w,
@@ -3328,7 +3724,13 @@ fn decode_wmf_inner(
                 {
                     return None;
                 }
-                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                let pm = ensure_canvas(
+                    &mut canvas,
+                    &mut canvas_w,
+                    &mut canvas_h,
+                    dc.window_ext,
+                    device,
+                )?;
                 let rect = box_rect(
                     &dc,
                     canvas_w,
@@ -6410,5 +6812,246 @@ mod tests {
                 assert_eq!(fast.data(), masked.data(), "rect {i} ({l},{t})-({r},{b})");
             }
         }
+    }
+
+    // ---------------------------------------------------------------
+    // GDI playback at the display's own resolution (`decode_wmf_at`).
+    //
+    // Every number below is read from PowerPoint's own 960 x 720 export
+    // of `Test_Examples/pptx/poi_45541_Header.pptx` slide 8, whose
+    // preview metafile has a 2938 x 2203 window: 0.32675 px per logical
+    // unit across, 0.32683 down.
+    // ---------------------------------------------------------------
+
+    /// `records` between a `2938 x 2203` window and `META_EOF`, the real preview's own extent.
+    fn gdi_wmf(records: &[Vec<u8>], n_objects: u16) -> Vec<u8> {
+        let mut all = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(2203, 2938)), // SETWINDOWEXT (Y, X)
+        ];
+        all.extend(records.iter().cloned());
+        all.push(record(0x0000, &[]));
+        wrap(&all, n_objects)
+    }
+
+    fn gdi_decode(wmf: &[u8], faces: &dyn WmfFaces) -> ImagePaint {
+        decode_wmf_at(wmf, faces, Some((960, 720))).expect("decodes at the display size")
+    }
+
+    /// `META_POLYLINE` / `META_POLYGON` params: the count, then `(x, y)` pairs.
+    fn pack_points(points: &[(i16, i16)]) -> Vec<u8> {
+        let mut v = (points.len() as i16).to_le_bytes().to_vec();
+        for &(x, y) in points {
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+        }
+        v
+    }
+
+    /// Whether pixel `(x, y)` was painted at all.
+    fn painted(img: &ImagePaint, x: u32, y: u32) -> bool {
+        px(img, x, y)[3] != 0
+    }
+
+    /// GDI maps a logical coordinate to a device pixel by rounding it, halves up; a flipped or empty extent is not mapped.
+    #[test]
+    fn gdi_device_rounds_half_up_and_leaves_a_flipped_axis_to_the_exact_path() {
+        // The real window: 1384 -> 452.2, 1383 -> 451.9, 1230 -> 401.9.
+        assert_eq!(gdi_device(1384, 0, 960, 2938), Some(452));
+        assert_eq!(gdi_device(1383, 0, 960, 2938), Some(452));
+        assert_eq!(gdi_device(1230, 0, 960, 2938), Some(402));
+        assert_eq!(gdi_device(1228, 0, 960, 2938), Some(401));
+        // Exactly half: 2.5 -> 3, 7.5 -> 8, -2.5 -> -2.
+        assert_eq!(gdi_device(1, 0, 10, 4), Some(3));
+        assert_eq!(gdi_device(3, 0, 10, 4), Some(8));
+        assert_eq!(gdi_device(-1, 0, 10, 4), Some(-2));
+        assert_eq!(gdi_device(900, 1000, 960, -2000), None);
+        assert_eq!(gdi_device(0, 0, 960, 0), None);
+    }
+
+    /// The table's 1 px rules are polylines with a 4-unit pen (1.3 px): PowerPoint draws each as ONE pure-black row, at the ROUNDED device coordinate
+    /// (`y = 823` is 268.98 and its rule is row 269, `y = 929` is 303.62 and its rule row 304). The exact path smears the same line over two rows.
+    #[test]
+    fn a_polyline_with_a_four_unit_pen_is_one_crisp_row_at_the_rounded_device_coordinate() {
+        let wmf = gdi_wmf(
+            &[
+                record(0x02FA, &pack_pen(0, 4, [0, 0, 0])),
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x0325, &pack_points(&[(520, 823), (2846, 823)])),
+                record(0x0325, &pack_points(&[(520, 929), (2846, 929)])),
+            ],
+            1,
+        );
+        let img = gdi_decode(&wmf, &NoFaces);
+        assert_eq!((img.width, img.height), (960, 720));
+        for row in [269, 304] {
+            assert_eq!(
+                px(&img, 500, row),
+                [0, 0, 0, 255],
+                "the rule's own row {row}"
+            );
+            assert!(!painted(&img, 500, row - 1), "nothing above row {row}");
+            assert!(!painted(&img, 500, row + 1), "nothing below row {row}");
+        }
+        // Without a display size the same bytes keep the exact, anti-aliased line: row 268 carries some of it.
+        let exact = decode_wmf(&wmf, &NoFaces).expect("decodes");
+        assert!(
+            painted(&exact, 500, 268),
+            "the exact line spills onto the row above"
+        );
+    }
+
+    /// The 12-unit red frame (`Rectangle (1082, 814, 1690, 1745)`, hollow brush) is 4 px wide on every side in PowerPoint's export: the corners round to the
+    /// device pixels (354, 266) and (552, 570), the pen is centred on `L`, `T`, `R - 1` and `B - 1`, and an even width puts its extra pixel on the LOW side
+    /// (`c - 2 ..= c + 1`): columns 352..=355 and 549..=552, rows 264..=267 and 567..=570.
+    #[test]
+    fn a_four_pixel_pen_rectangle_is_centred_on_its_rounded_corners_with_the_far_edges_one_pixel_in(
+    ) {
+        let wmf = gdi_wmf(
+            &[
+                record(0x02FC, &pack_brush(1, [0, 0, 0], 0)), // BS_HOLLOW
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x02FA, &pack_pen(0, 12, [255, 0, 0])),
+                record(0x012D, &(1u16).to_le_bytes()),
+                record(0x041B, &pack_i16_quad(1745, 1690, 814, 1082)),
+            ],
+            2,
+        );
+        let img = gdi_decode(&wmf, &NoFaces);
+        for (x0, x1) in [(352, 355), (549, 552)] {
+            assert!(!painted(&img, x0 - 1, 400), "left of the band {x0}..={x1}");
+            for x in x0..=x1 {
+                assert_eq!(px(&img, x, 400), [255, 0, 0, 255], "band column {x}");
+            }
+            assert!(!painted(&img, x1 + 1, 400), "right of the band {x0}..={x1}");
+        }
+        for (y0, y1) in [(264, 267), (567, 570)] {
+            assert!(!painted(&img, 450, y0 - 1), "above the band {y0}..={y1}");
+            for y in y0..=y1 {
+                assert_eq!(px(&img, 450, y), [255, 0, 0, 255], "band row {y}");
+            }
+            assert!(!painted(&img, 450, y1 + 1), "below the band {y0}..={y1}");
+        }
+        // The interior is the hollow brush's: nothing.
+        assert!(!painted(&img, 450, 400));
+    }
+
+    /// A `PS_NULL`-pen polygon (the table's right-hand 3 px border: vertices x = 2842..2851 -> 928.6 and 931.6) fills the whole pixel columns 929..=931, as
+    /// PowerPoint's export has it, not 928..=931 with soft edges.
+    #[test]
+    fn a_null_pen_polygon_fills_whole_pixel_columns() {
+        let wmf = gdi_wmf(
+            &[
+                record(0x02FC, &pack_brush(0, [0, 0, 0], 0)),
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x02FA, &pack_pen(5, 1, [0, 0, 0])), // PS_NULL
+                record(0x012D, &(1u16).to_le_bytes()),
+                record(
+                    0x0324,
+                    &pack_points(&[(2851, 661), (2842, 661), (2842, 1700), (2851, 1700)]),
+                ),
+            ],
+            2,
+        );
+        let img = gdi_decode(&wmf, &NoFaces);
+        assert!(!painted(&img, 928, 432));
+        for x in 929..=931 {
+            assert_eq!(px(&img, x, 432), [0, 0, 0, 255], "column {x}");
+        }
+        assert!(!painted(&img, 932, 432));
+    }
+
+    /// A `Webdings` disc at 13 ppem (`lfHeight -41` is 13.4 px, and GDI draws a font of 13): on the whole baseline row 542 (`y = 1658` is 541.9) its rows run
+    /// 532..=544 (10 above the baseline row, 2 below it and the row of the baseline itself), the box starts at the reference point `x = 420` (`1286` is
+    /// 420.2) and is 14.63 px wide -- ClearType's coverage on the right -- where an exact em would be 13.4.
+    #[test]
+    fn a_webdings_disc_has_whole_pixel_rows_and_the_measured_width() {
+        let wmf = gdi_wmf(
+            &[
+                record(0x0102, &(BKMODE_TRANSPARENT).to_le_bytes()),
+                record(0x012E, &TA_BASELINE.to_le_bytes()),
+                record(0x02FB, &pack_font_charset("Webdings", -41, 2)),
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x0209, &0x0099_3333u32.to_le_bytes()), // RGB (51, 51, 153)
+                record(0x0A32, &pack_exttextout(1658, 1286, "n", 0, None, Some(41))),
+            ],
+            1,
+        );
+        let img = gdi_decode(&wmf, &MarkFaces);
+        assert!(!painted(&img, 427, 531), "above the disc");
+        assert!(painted(&img, 427, 532), "the disc's first row");
+        assert!(painted(&img, 427, 544), "the disc's last row");
+        assert!(!painted(&img, 427, 545), "below the disc");
+        // The middle row is solid through the box and ends on a partial pixel: [420.0, 434.63).
+        assert!(!painted(&img, 419, 538));
+        for x in 421..=433 {
+            assert_eq!(
+                px(&img, x, 538),
+                [51, 51, 153, 255],
+                "column {x} of the middle row"
+            );
+        }
+        let edge = px(&img, 434, 538)[3];
+        assert!(
+            0 < edge && edge < 255,
+            "column 434 holds the last 0.63 px: alpha {edge}"
+        );
+        assert!(!painted(&img, 435, 538));
+    }
+
+    /// A metafile whose preview is a photograph (`META_STRETCHDIB`) or whose window is flipped keeps the fixed canvas even when asked for the display size:
+    /// the photograph's own blit does not resample like PowerPoint's when it shrinks (`poi_tika-2605` slide 5 scored 1.413 -> 1.443 played back at the display
+    /// size), and the measured rules do not cover a flipped window (`poi_customGeo` slide 28 and `cooper` slide 11 got worse).
+    #[test]
+    fn a_metafile_with_a_stretchdib_photograph_or_a_flipped_window_keeps_the_fixed_canvas() {
+        let mut recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+        ];
+        recs.push(record(0x0F43, &[0u8; 22]));
+        recs.push(record(0x0000, &[]));
+        let wmf = wrap(&recs, 0);
+        assert!(has_record(&wmf, META_STRETCHDIB));
+        assert!(!has_record(
+            &build_solid_rect_wmf([1, 2, 3]),
+            META_STRETCHDIB
+        ));
+        assert!(!has_record(&[], META_STRETCHDIB), "junk is no record");
+        assert!(!window_is_flipped(&gdi_wmf(&[], 0)));
+        let flipped = wrap(
+            &[
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(-1004, 871)), // (Y, X): a negative height
+                record(0x0000, &[]),
+            ],
+            0,
+        );
+        assert!(window_is_flipped(&flipped));
+        // The same polyline decodes to the exact, anti-aliased line when the window is flipped, even asked for the display size.
+        let line = |y_ext: i16| {
+            wrap(
+                &[
+                    record(0x020B, &pack_i16_pair(0, 0)),
+                    record(0x020C, &pack_i16_pair(y_ext, 100)),
+                    record(0x02FA, &pack_pen(0, 4, [0, 0, 0])),
+                    record(0x012D, &(0u16).to_le_bytes()),
+                    record(0x0325, &pack_points(&[(10, 50), (90, 50)])),
+                    record(0x0000, &[]),
+                ],
+                1,
+            )
+        };
+        let at_display = decode_wmf_at(&line(100), &NoFaces, Some((200, 200))).expect("decodes");
+        assert_eq!(
+            (at_display.width, at_display.height),
+            (200, 200),
+            "an unflipped window plays at the display size"
+        );
+        let kept = decode_wmf_at(&line(-100), &NoFaces, Some((200, 200))).expect("decodes");
+        assert_eq!(
+            (kept.width, kept.height),
+            (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE),
+            "a flipped one keeps the fixed canvas"
+        );
     }
 }
