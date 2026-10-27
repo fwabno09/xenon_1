@@ -134,6 +134,57 @@ fn real_world_geomlec1_slide11_rtl_paragraphs_hang_their_bullets_off_the_right_e
     }
 }
 
+/// The rightmost dark-ink column in rows `y0..y1` among the columns left of `x_max` -- a bulleted first line's TEXT edge, the mark standing to its right.
+fn ink_right_of_text(img: &(u32, u32, Vec<u8>), y0: u32, y1: u32, x_max: u32) -> Option<u32> {
+    let (w, _, px) = img;
+    (y0..y1)
+        .flat_map(|y| (0..x_max.min(*w)).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = ((y * w + x) * 4) as usize;
+            765 - (u32::from(px[i]) + u32::from(px[i + 1]) + u32::from(px[i + 2])) > 200
+        })
+        .map(|(x, _)| x)
+        .max()
+}
+
+/// **A wrapped, bulleted right-to-left paragraph's FIRST line stops one space inside the margin its other lines end on.** PowerPoint's export of this
+/// slide: the first body paragraph's first line ("Thankfully, the 5th postulate is equivalent") has its last ink at x = 850 where its second line ends at
+/// 860, and the second wrapped paragraph's ("Given a line D and a point P not on that") at 827 where the next ends at 840 -- about 0.3 em (a space of
+/// the 28 pt face, 10 to 13 px) of step. This engine hung the break space past the margin there as it does on every other line and ended both lines flush
+/// with the rest (862, 839). The same step in PowerPoint's own lab, the bullet face and margins irrelevant: `tools/ppt-calibration/gen_bullet_decks.py`.
+#[test]
+fn real_world_geomlec1_slide11_rtl_first_lines_stop_one_space_inside_the_right_margin() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+    else {
+        return;
+    };
+    let img = render_slide(&bytes, "slide11.xml");
+    assert_eq!((img.0, img.1), (960, 720));
+    // (rows of the first line, the columns left of its mark, the export's rightmost TEXT ink column).
+    for ((y0, y1), x_max, want, what) in [
+        (
+            (158, 205),
+            870,
+            850,
+            "level 1: 'Thankfully, the 5th postulate is equivalent'",
+        ),
+        (
+            (405, 451),
+            845,
+            827,
+            "level 2: 'Given a line D and a point P not on that'",
+        ),
+    ] {
+        let right = ink_right_of_text(&img, y0, y1, x_max)
+            .unwrap_or_else(|| panic!("{what}: no text ink in rows {y0}..{y1}"));
+        assert!(
+            right.abs_diff(want) <= 3,
+            "{what}: the text ends at x={right}, PowerPoint's export has {want}"
+        );
+    }
+}
+
 /// `lo_sd_rightToLeftParagraph`: a LibreOffice-authored text box
 /// (`x 232..392` px, default insets) whose one paragraph is
 /// `<a:pPr marL="457200" indent="-457200" algn="r" rtl="1">` with a

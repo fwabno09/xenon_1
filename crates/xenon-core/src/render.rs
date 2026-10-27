@@ -13794,6 +13794,9 @@ fn build_glyph_runs(
         let (para_mar_l_emu, para_mar_r_emu) =
             resolved_paragraph_margins(shape_id, paragraph_index, paragraph_aligns);
         let para_rtl = resolved_paragraph_rtl(shape_id, paragraph_index, paragraph_aligns);
+        // A right-to-left paragraph that paints a bullet aligns its first line WITH the break space the wrap ate -- see `apply_paragraph_alignment`.
+        let rtl_bulleted =
+            para_rtl && paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets);
         // Only an UNBULLETED paragraph's own first line takes `@indent`
         // directly; a bulleted one's text is tabbed to `marL` while the
         // bullet mark itself takes `marL + indent` (applied in the bullet
@@ -14073,6 +14076,7 @@ fn build_glyph_runs(
                                     0
                                 },
                                 para_rtl,
+                                rtl_bulleted && seg_idx == 0 && idx == 0,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -14109,6 +14113,7 @@ fn build_glyph_runs(
                             para_mar_r_emu,
                             seg_first_line_indent_emu,
                             para_rtl,
+                            false,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -14156,6 +14161,7 @@ fn build_glyph_runs(
                                     0
                                 },
                                 para_rtl,
+                                rtl_bulleted && seg_idx == 0 && idx == 0,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -14180,6 +14186,7 @@ fn build_glyph_runs(
                             para_mar_r_emu,
                             seg_first_line_indent_emu,
                             para_rtl,
+                            false,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -16140,6 +16147,7 @@ fn apply_paragraph_alignment(
     margin_r_emu: i64,
     first_line_indent_emu: i64,
     rtl: bool,
+    keeps_break_space: bool,
 ) {
     // Every line starts at the shape's own left text inset PLUS this
     // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
@@ -16290,7 +16298,16 @@ fn apply_paragraph_alignment(
     // a line ending in a visible glyph (the overwhelmingly common case,
     // bit-for-bit unchanged) and `0` for an entirely-blank line (nothing
     // visible to center).
-    let hanging_emu = if ends_at_a_soft_wrap || !insets.wrap_none {
+    //
+    // **One line is the exception: the first line of a right-to-left paragraph that paints a bullet (`keeps_break_space`).** It is aligned WITH its
+    // trailing space, which stops its visible text about a space (0.3 em) inside the margin every other line ends on. Measured in PowerPoint's own lab
+    // (`tools/ppt-calibration/gen_bullet_decks.py`, Lucida Sans Unicode at 18, 28 and 40 pt, four hanging margin pairs, three bullet faces: 5 to 7, 9 to
+    // 13 and 16 to 19 px of step, the same for every bullet and margin) and on `GeomLec1` slide 11's two wrapped paragraphs (850 against 860 and 827
+    // against 840). The same paragraph without its bullet, a first line closed by `a:br` or by the paragraph, and every left-to-right paragraph have no
+    // step: the space hangs there as it does on every continuation line.
+    let hanging_emu = if keeps_break_space {
+        0
+    } else if ends_at_a_soft_wrap || !insets.wrap_none {
         trailing_space_advance_emu(entries)
     } else {
         0
@@ -22719,6 +22736,96 @@ mod build_glyph_runs_wrapping_tests {
             glyph_runs[0].1.line_start_offset_emu, 400_000,
             "and the same paragraph left-to-right still starts at marL"
         );
+    }
+
+    /// **A right-to-left paragraph that paints a bullet keeps its FIRST line's break space in the right-alignment width.** PowerPoint's own lab
+    /// (`tools/ppt-calibration/gen_bullet_decks.py`: Lucida Sans Unicode at 18, 28 and 40 pt, four hanging `marL`/`indent` pairs, three bullet faces,
+    /// every one `rtl="1" algn="r"`): the first line of a wrapped paragraph ends about one space (0.3 em) INSIDE the margin the continuation lines end on
+    /// -- 5 to 7, 9 to 13 and 16 to 19 px, the engine 0 -- while the same paragraph with no bullet, a first line closed by `a:br` or by the paragraph, and
+    /// every left-to-right paragraph have no such step. `GeomLec1` slide 11's body (the master's own `marL="365760" indent="-256032" algn="r" rtl="1"`)
+    /// shows it on both its wrapped paragraphs. So the line's visible text is right-aligned WITH its trailing space on that line, instead of letting the
+    /// space hang past the margin as every other line does.
+    #[test]
+    fn build_glyph_runs_keeps_a_bulleted_rtl_paragraphs_first_line_break_space_in_its_alignment_width(
+    ) {
+        let shape_id = ObjectId::from_key("rtl_first_line_space#1");
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+        let run = run_with_text(shape_id, 0, 0, text, 1800);
+        let scene = scene_with_shape_width(shape_id, 2_400_000);
+        let aligns = |rtl: bool, indent_emu: i64| {
+            [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align: AlignKind::Right,
+                margin_l_emu: 365_760,
+                margin_r_emu: 0,
+                indent_emu,
+                rtl,
+            }]
+        };
+        // The right edge of every TEXT line's visible ink (a bullet mark is the entry that seats itself on another line's baseline), and the space the
+        // FIRST line ends in.
+        let edges = |rtl: bool, bulleted: bool| -> (Vec<i64>, i64) {
+            let bullets = if bulleted {
+                vec![char_bullet_for(shape_id, 0, "\u{2022}")]
+            } else {
+                Vec::new()
+            };
+            let indent_emu = if bulleted { -256_032 } else { 0 };
+            let runs = build_glyph_runs(
+                vec![run.clone()],
+                &[],
+                &aligns(rtl, indent_emu),
+                &[],
+                &[],
+                &bullets,
+                &scene,
+            );
+            let mut lines: std::collections::BTreeMap<u32, Vec<(ObjectId, GlyphRunPaint)>> =
+                Default::default();
+            for (id, g) in runs {
+                if g.baseline_from_line_index.is_none() {
+                    lines.entry(g.line_index).or_default().push((id, g));
+                }
+            }
+            let space = trailing_space_advance_emu(&lines[&0]);
+            let edges = lines
+                .values()
+                .map(|line| {
+                    let width: i64 = line
+                        .iter()
+                        .map(|(_, g)| g.glyphs.iter().map(|x| x.x_advance).sum::<i64>())
+                        .sum();
+                    line[0].1.line_start_offset_emu + width - trailing_space_advance_emu(line)
+                })
+                .collect();
+            (edges, space)
+        };
+        let (rtl_bulleted, space) = edges(true, true);
+        assert!(
+            rtl_bulleted.len() > 2,
+            "the premise: this wraps ({rtl_bulleted:?})"
+        );
+        assert!(
+            space > 0,
+            "and its first line ends in the space the break ate"
+        );
+        assert_eq!(
+            rtl_bulleted[0],
+            rtl_bulleted[1] - space,
+            "the first line stops one space inside the margin the next line ends on"
+        );
+        assert_eq!(
+            rtl_bulleted[1], rtl_bulleted[2],
+            "every other line is flush with it (the space hangs)"
+        );
+        for (rtl, bulleted, what) in [(true, false, "no bullet"), (false, true, "left to right")] {
+            let (flush, _) = edges(rtl, bulleted);
+            assert_eq!(
+                flush[0], flush[1],
+                "{what}: no step on the first line ({flush:?})"
+            );
+        }
     }
 
     /// Mirroring moves a line's box, it does not resize it: the same

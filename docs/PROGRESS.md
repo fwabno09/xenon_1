@@ -4,6 +4,34 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The first line of a wrapped, bulleted right-to-left paragraph is aligned WITH its break space, so it ends about a
+  space inside the margin (1 slide, corpus 528.401 -> 525.501)** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 11 (4.48), a text-only slide whose master makes
+  every body paragraph `marL="365760" indent="-256032" algn="r" rtl="1"`. The line audit showed the engine's lines the
+  same width as PowerPoint's and every continuation line exact, but the FIRST line of both wrapped paragraphs 12 px to
+  the right of PowerPoint's ("Thankfully, the 5th postulate is equivalent" ends at 850, ours 862). **A lab, not a
+  guess**: `gen_bullet_decks.py` (45 slides: three bullet faces x five `marL`/`indent` pairs x 18, 28 and 40 pt, each a
+  wrapped paragraph in a right-to-left right-aligned box AND a left-to-right one, Lucida Sans Unicode, zero insets) and
+  `report_bullets.py` (the first line's text start against the second's, PowerPoint's export and this engine's render
+  side by side); two more small decks for what the step does and does not depend on. **Left to right is already exact**
+  (every case agrees to a pixel). **Right to left: the first line stops 5 to 7, 9 to 13 and 16 to 19 px inside the line
+  below at 18, 28 and 40 pt -- 0.3 em, a space -- the same for every bullet face and size and every margin pair; the
+  engine had 0.** It does NOT happen with no bullet (the first line hangs at `marL + indent` as before), when the first
+  line is closed by `a:br`, for a one-line paragraph, or for Hebrew text (an RTL run); leading spaces make no
+  difference. So the first line is right-aligned WITH the trailing space its wrap ate, where every other line lets that
+  space hang past the margin: `apply_paragraph_alignment` gains `keeps_break_space`, passed for the first line of a
+  paragraph that is right-to-left and paints a bullet (the two wrapped call sites; a line nothing closed has no break
+  space). After: the lab agrees to +-1 px at 28 and 40 pt (+-2 at 18 pt). **Corpus, all 3,383 points: 3,382
+  byte-identical, 1 changed:** `GeomLec1` slide 11 4.484 -> 1.583. Tests: `build_glyph_runs_keeps_a_bulleted_rtl_
+  paragraphs_first_line_break_space_in_its_alignment_width` (the first line's visible edge is the next line's less
+  one space, the other lines flush, no bullet and left to right have no step; red without the flag) and
+  `render_rtl_e2e.rs` `real_world_geomlec1_slide11_rtl_first_lines_stop_one_space_inside_the_right_margin` (the two
+  first lines' text edges 850 and 827 as in the export, 862 and 839 before; +-3). **Open**: an RTL bullet with NO hang
+  (`marL="0" indent="0"`, the mark inline) is 1 to 15 px off in the lab (Verdana's U+25E6 is drawn from another face),
+  not in the corpus; the underlined line on this slide still drops letters in the difference map. Full workspace
+  with the local corpus linked: 3,517 passed, 11 failed, the same 11 real-file tests that fail at the parent commit,
+  none new.
+
 - **`homePlate` (PowerPoint's Pentagon) rests at a 45-degree point, and a SmartArt `homePlate` sets its text in the
   preset's own text rectangle (2 slides, corpus 531.845 -> 528.401)** (branch `fidelity/vertical-glyph-fit`, on the
   entries below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 9 (5.44), four SmartArt
