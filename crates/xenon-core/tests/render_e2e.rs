@@ -10028,11 +10028,16 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // PowerPoint antialiases a table's grid rather than snapping it, see
     // that field's own doc comment for the measured pixels). This table's
     // own top edge resolves to y = 435.599 device px, so a 1px border
-    // centred there covers 90.1% of row 435 and 9.9% of row 436, and the
-    // header/data divider at y = 474.53 covers 97% of row 474 and 3% of
-    // row 475. The arithmetic is checkable by hand from the values below,
-    // which is the point: each pixel is exactly `border over whatever was
-    // already there`, at that coverage.
+    // centred there covers 90.1% of row 435 and 9.9% of row 436. The
+    // arithmetic is checkable by hand from the values below, which is the
+    // point: each pixel is exactly `border over whatever was already
+    // there`, at that coverage. The header/data divider is NOT a 1px line
+    // any more: it is the style's `a:firstRow` bottom border, 3 pt (38100
+    // EMU), which PowerPoint's own export draws as 4 px of pure white
+    // centred on y = 474.53 (rows 473, 474 and 475 are [255, 255, 255]
+    // there, row 472 [123, 161, 206], row 476 [243, 245, 249]); those two
+    // pins were the 1px arithmetic (97% / 3%) until the engine drew the
+    // style's border at its own width, and are updated to the export.
     //
     // **The property this test actually guards -- "the fill must paint
     // underneath the border, never over it" -- is preserved and, if
@@ -10054,14 +10059,13 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     );
     assert_eq!(
         px(150, 474),
-        [249, 251, 252, 255],
-        "row divider, majority share (97%) over the header fill"
+        [255, 255, 255, 255],
+        "row divider: the 3 pt header separator is pure white, as in the export"
     );
     assert_eq!(
         px(150, 475),
-        [209, 217, 232, 255],
-        "row divider, minority share (3%) over the data-row fill 0xD0D8E8 \
-         -- again strictly lighter than that fill"
+        [255, 255, 255, 255],
+        "row divider: still inside the 4 px white line, as in the export"
     );
     for (x, y, fill) in [(150u32, 436u32, [0x4F, 0x81, 0xBD]), (150, 475, [0xD0, 0xD8, 0xE8])] {
         let got = px(x, y);

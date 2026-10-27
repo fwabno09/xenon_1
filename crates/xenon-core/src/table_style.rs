@@ -1059,6 +1059,97 @@ pub fn resolve_cell_border_opinion(
     Some(Some((color, width_emu)))
 }
 
+/// One border edge's opinion, [`resolve_cell_border_opinion`]'s own return shape: `None` -- the style is silent, `Some(None)` -- explicitly not
+/// drawn, `Some(Some((colour, width in EMU)))` -- a line.
+pub type EdgeOpinion = Option<Option<(ResolvedColor, i64)>>;
+
+/// The separators a table style's PART-level borders draw on a grid line two cells share: the line under the header row (`a:firstRow`'s own
+/// `a:bottom`), above the total row (`a:lastRow`'s `a:top`), right of the first column (`a:firstCol`'s `a:right`) and left of the last (`a:lastCol`'s
+/// `a:left`). Each is `None` unless the part has an opinion that DIFFERS from what an interior cell would draw there, so a style whose edges all agree
+/// is the uniform grid it always was.
+///
+/// `Medium Style 2 - Accent 1`, the default table style of PowerPoint, draws every line `lt1` at 1 pt (12700 EMU) except these two: `a:firstRow` and
+/// `a:lastRow` author a 3 pt (38100 EMU) white line, 4 px of pure white in PowerPoint's export, under the header and over a total row.
+/// `poi_present1.pptx` is a one-row table in that style: its blue ends at `y = 183.75` where a 1 pt line would leave it at 184.9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PartSeparators {
+    /// The line below the first row, when `a:tblPr@firstRow` is set.
+    pub first_row_bottom: EdgeOpinion,
+    /// The line above the last row, when `a:tblPr@lastRow` is set (and there are two rows).
+    pub last_row_top: EdgeOpinion,
+    /// The line to the right of the first column, when `a:tblPr@firstCol` is set.
+    pub first_col_right: EdgeOpinion,
+    /// The line to the left of the last column, when `a:tblPr@lastCol` is set (and there are two columns).
+    pub last_col_left: EdgeOpinion,
+}
+
+/// [`PartSeparators`] of `style` for a table whose flags and size are those of `table` (its `row_idx` and `col_idx` are not read).
+///
+/// The part-level lines are evaluated at the cell that owns them, the first row's bottom at row 0 with only the first-row part applying, and so on,
+/// and compared with what an unflagged interior cell draws on `insideH` / `insideV` (what the grid uses everywhere else).
+#[must_use]
+pub fn part_separators(
+    style: Option<&TableStyleEntry>,
+    table: CellPosition,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
+) -> PartSeparators {
+    let interior = CellPosition {
+        row_idx: 0,
+        col_idx: 0,
+        first_row_flag: false,
+        last_row_flag: false,
+        first_col_flag: false,
+        last_col_flag: false,
+        ..table
+    };
+    let opinion = |pos: CellPosition, edge: BorderEdge| {
+        resolve_cell_border_opinion(style, pos, edge, clr_map, scheme, matrix)
+    };
+    let plain_h = opinion(interior, BorderEdge::InsideH);
+    let plain_v = opinion(interior, BorderEdge::InsideV);
+    let differing = |part: EdgeOpinion, plain: EdgeOpinion| {
+        if part.is_some() && part != plain {
+            part
+        } else {
+            None
+        }
+    };
+    let mut out = PartSeparators::default();
+    if table.first_row_flag && table.row_count >= 1 {
+        let pos = CellPosition {
+            first_row_flag: true,
+            ..interior
+        };
+        out.first_row_bottom = differing(opinion(pos, BorderEdge::Bottom), plain_h);
+    }
+    if table.last_row_flag && table.row_count >= 2 {
+        let pos = CellPosition {
+            row_idx: table.row_count - 1,
+            last_row_flag: true,
+            ..interior
+        };
+        out.last_row_top = differing(opinion(pos, BorderEdge::Top), plain_h);
+    }
+    if table.first_col_flag && table.col_count >= 1 {
+        let pos = CellPosition {
+            first_col_flag: true,
+            ..interior
+        };
+        out.first_col_right = differing(opinion(pos, BorderEdge::Right), plain_v);
+    }
+    if table.last_col_flag && table.col_count >= 2 {
+        let pos = CellPosition {
+            col_idx: table.col_count - 1,
+            last_col_flag: true,
+            ..interior
+        };
+        out.last_col_left = differing(opinion(pos, BorderEdge::Left), plain_v);
+    }
+    out
+}
+
 /// [`crate::theme::color_ref_in`]'s structural sibling: the same
 /// `EG_ColorChoice` grammar (`a:schemeClr`/`a:srgbClr`/`a:sysClr`/
 /// `a:prstClr`, base color plus its own ordered LR-A2 transform-op
@@ -1901,6 +1992,61 @@ mod tests {
         assert_eq!(m.fills[2], None);
         assert_eq!(m.lines.len(), 3);
         assert_eq!(m.lines[0].as_ref().map(|(_, w)| *w), Some(6350));
+    }
+
+    /// **The header row's 3 pt separator.** `Medium Style 2 - Accent 1` (the real fixture's own `tableStyles.xml` entry) draws every grid line `lt1` at
+    /// 1 pt except `a:firstRow`'s `a:bottom` and `a:lastRow`'s `a:top`, 38100 EMU: 4 px of pure white in PowerPoint's export. They are the style's
+    /// part-level separators when the table's flags are on, and only then; an interior line is the plain 1 pt one and so is not reported.
+    #[test]
+    fn part_separators_finds_the_three_point_lines_under_a_header_and_over_a_total_row() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        let m = StyleMatrixLists::default();
+        let table = |first_row: bool, last_row: bool| CellPosition {
+            row_idx: 0,
+            col_idx: 0,
+            row_count: 4,
+            col_count: 3,
+            first_row_flag: first_row,
+            last_row_flag: last_row,
+            first_col_flag: false,
+            last_col_flag: false,
+            band_row_flag: true,
+            band_col_flag: false,
+        };
+        let line = |op: EdgeOpinion| op.flatten().map(|(c, w)| ((c.r, c.g, c.b), w));
+        let both = part_separators(Some(&style), table(true, true), &clr_map, &scheme, &m);
+        assert_eq!(line(both.first_row_bottom), Some(((255, 255, 255), 38_100)));
+        assert_eq!(line(both.last_row_top), Some(((255, 255, 255), 38_100)));
+        assert_eq!(
+            both.first_col_right, None,
+            "the style has no first-column line"
+        );
+        // the flags are the table's: a header row with no `firstRow` flag is an ordinary row
+        let none = part_separators(Some(&style), table(false, false), &clr_map, &scheme, &m);
+        assert_eq!(none, PartSeparators::default());
+        let header_only = part_separators(Some(&style), table(true, false), &clr_map, &scheme, &m);
+        assert_eq!(
+            line(header_only.first_row_bottom),
+            Some(((255, 255, 255), 38_100))
+        );
+        assert_eq!(header_only.last_row_top, None);
+        // a one-row table is its own header: the line under it is the first row's bottom; with a `lastRow` flag too there is no second row to put a top on
+        let one_row = CellPosition {
+            row_count: 1,
+            ..table(true, true)
+        };
+        let single = part_separators(Some(&style), one_row, &clr_map, &scheme, &m);
+        assert_eq!(
+            line(single.first_row_bottom),
+            Some(((255, 255, 255), 38_100))
+        );
+        assert_eq!(single.last_row_top, None);
+        // no style, no separators
+        assert_eq!(
+            part_separators(None, table(true, true), &clr_map, &scheme, &m),
+            PartSeparators::default()
+        );
     }
 
     #[test]

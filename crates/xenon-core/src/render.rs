@@ -3320,6 +3320,10 @@ pub struct TableGridBorders {
     /// Indexed in [`BorderEdge`] order. `Some(None)` means the style says
     /// draw nothing here; `None` means no opinion, use the fallback.
     edges: [Option<Option<Rgba8>>; 6],
+    /// The style's part-level separators (the line under a header row, over a
+    /// total row, beside a first or last column) where they differ from the
+    /// plain interior line, with their widths.
+    parts: crate::table_style::PartSeparators,
 }
 
 impl TableGridBorders {
@@ -3341,6 +3345,61 @@ impl TableGridBorders {
             Some(paint) => paint,
             None => Some(GRID_LINE_FALLBACK),
         }
+    }
+
+    /// A part-level separator's paint and its own width (EMU): `Some((paint, width))` when the style has one for
+    /// this line, `None` when the ordinary edge line is the answer.
+    fn separator(opinion: crate::table_style::EdgeOpinion) -> Option<(Option<Rgba8>, Option<i64>)> {
+        let rgba = |c: xenon_layout::color::ResolvedColor| Rgba8 {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            a: 255,
+        };
+        match opinion? {
+            Some((c, w)) => Some((Some(rgba(c)), Some(w))),
+            None => Some((None, None)),
+        }
+    }
+
+    /// The paint and explicit width of horizontal grid line `j` (the line above row `j`; `row_count` is the bottom
+    /// edge): the style's separator under a first row or over a last row where it has one, else the plain `edge`
+    /// line at no explicit width.
+    fn horizontal(
+        &self,
+        edge: BorderEdge,
+        j: usize,
+        first_row: bool,
+        last_row: bool,
+        row_count: usize,
+    ) -> (Option<Rgba8>, Option<i64>) {
+        let part = if first_row && j == 1 {
+            self.parts.first_row_bottom
+        } else if last_row && row_count >= 2 && j + 1 == row_count {
+            self.parts.last_row_top
+        } else {
+            None
+        };
+        Self::separator(part).unwrap_or_else(|| (self.edge(edge), None))
+    }
+
+    /// [`Self::horizontal`]'s transpose for vertical grid line `i`.
+    fn vertical(
+        &self,
+        edge: BorderEdge,
+        i: usize,
+        first_col: bool,
+        last_col: bool,
+        col_count: usize,
+    ) -> (Option<Rgba8>, Option<i64>) {
+        let part = if first_col && i == 1 {
+            self.parts.first_col_right
+        } else if last_col && col_count >= 2 && i + 1 == col_count {
+            self.parts.last_col_left
+        } else {
+            None
+        };
+        Self::separator(part).unwrap_or_else(|| (self.edge(edge), None))
     }
 }
 
@@ -3491,12 +3550,13 @@ fn resolve_table_run_appearances(
 fn resolve_grid_segment(
     own: Option<Option<(Rgba8, i64, StrokeStyle)>>,
     from_style: Option<Rgba8>,
+    style_width: Option<i64>,
     style_default: StrokeStyle,
 ) -> Option<(Rgba8, Option<i64>, StrokeStyle)> {
     match own {
         Some(Some((color, width, style))) => Some((color, (width > 0).then_some(width), style)),
         Some(None) => None,
-        None => from_style.map(|c| (c, None, style_default)),
+        None => from_style.map(|c| (c, style_width.filter(|w| *w > 0), style_default)),
     }
 }
 
@@ -3658,6 +3718,21 @@ fn resolve_table_grid_borders(
                 a: 255,
             }));
         }
+        // The part-level separators: the header row's 3 pt bottom line and its kin, which a line two cells share
+        // takes from the cell that owns it (the table's own flags, not an interior cell's).
+        borders.parts = crate::table_style::part_separators(
+            Some(style),
+            CellPosition {
+                first_row_flag: table.tbl_pr.first_row,
+                last_row_flag: table.tbl_pr.last_row,
+                first_col_flag: table.tbl_pr.first_col,
+                last_col_flag: table.tbl_pr.last_col,
+                ..pos
+            },
+            clr_map,
+            scheme,
+            style_matrix,
+        );
         out.push((*frame_id, borders));
     }
     out
@@ -5168,10 +5243,19 @@ fn table_cell_paint_additions(
             // only decide a boundary no cell speaks about. Deciding
             // here instead skipped every real border on a table
             // styled "No Style, No Grid".
-            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
+            let (style_paint, style_width) =
+                borders.map_or((Some(GRID_LINE_FALLBACK), None), |b| {
+                    b.vertical(
+                        edge,
+                        i,
+                        table.tbl_pr.first_col,
+                        table.tbl_pr.last_col,
+                        col_count,
+                    )
+                });
             if row_count == 0 {
                 let Some((paint, width, style)) =
-                    resolve_grid_segment(None, style_paint, grid_line_style)
+                    resolve_grid_segment(None, style_paint, style_width, grid_line_style)
                 else {
                     continue;
                 };
@@ -5199,8 +5283,9 @@ fn table_cell_paint_additions(
             // lost to -- whichever row happened to come first. Rows that
             // agree coalesce, so a boundary no cell speaks about is still
             // emitted as the single full-height line it always was.
-            let row_paint =
-                |r: usize| resolve_grid_segment(own_v(r, i), style_paint, grid_line_style);
+            let row_paint = |r: usize| {
+                resolve_grid_segment(own_v(r, i), style_paint, style_width, grid_line_style)
+            };
             let mut r = 0usize;
             while r < row_count {
                 if hidden_v[r][i] {
@@ -5254,10 +5339,19 @@ fn table_cell_paint_additions(
             // only decide a boundary no cell speaks about. Deciding
             // here instead skipped every real border on a table
             // styled "No Style, No Grid".
-            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
+            let (style_paint, style_width) =
+                borders.map_or((Some(GRID_LINE_FALLBACK), None), |b| {
+                    b.horizontal(
+                        edge,
+                        j,
+                        table.tbl_pr.first_row,
+                        table.tbl_pr.last_row,
+                        row_count,
+                    )
+                });
             if col_count == 0 {
                 let Some((paint, width, style)) =
-                    resolve_grid_segment(None, style_paint, grid_line_style)
+                    resolve_grid_segment(None, style_paint, style_width, grid_line_style)
                 else {
                     continue;
                 };
@@ -5280,8 +5374,9 @@ fn table_cell_paint_additions(
             }
             // [`own_v`]'s transpose -- see the vertical loop's own
             // comment for why every column is asked, not just the first.
-            let col_paint =
-                |c: usize| resolve_grid_segment(own_h(j, c), style_paint, grid_line_style);
+            let col_paint = |c: usize| {
+                resolve_grid_segment(own_h(j, c), style_paint, style_width, grid_line_style)
+            };
             let mut c = 0usize;
             while c < col_count {
                 if hidden_h[j][c] {

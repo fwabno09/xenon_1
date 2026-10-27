@@ -4,6 +4,54 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A table style's header-row separator is drawn at the style's width: the
+  3 pt white line under a header is 4 px, not 1 (11 slides, all better, corpus
+  547.963 -> 545.623; four of them now ahead of LibreOffice)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from
+  the LibreOffice side.** `poi_present1` is a one-row table in `Medium Style 2 -
+  Accent 1`, PowerPoint's default table style, header flag on: PowerPoint's blue
+  ends at `y = 183.75`, LibreOffice's at 183.80 and this engine's at 185.07.
+  The style draws every line `lt1` at 1 pt except `a:firstRow`'s `a:bottom` and
+  `a:lastRow`'s `a:top`, 38100 EMU (3 pt): 4 px of pure white centred on the
+  cell's bottom edge, which covers the last 1.6 px of the blue. The engine's
+  grid painter had been written for a model with no slot for it (the old
+  doc comments on `builtin_table_style` and `resolve_table_grid_borders` say so
+  in as many words: "the rule lands white at 1pt rather than white at 3pt"):
+  `resolve_table_grid_borders` kept each edge's colour and dropped its width
+  (`|(c, _w)|`), and one line was resolved per edge from an interior, unflagged
+  cell, so a part's own border never reached a line two cells share.
+  `table_style::part_separators` now evaluates the four part-level lines at the
+  cell that owns each (the first row's bottom with only the first-row part
+  applying, the last row's top, the first column's right, the last column's
+  left), keeps one only where it DIFFERS from what an interior cell draws on
+  `insideH` / `insideV` (so a style whose edges all agree is the uniform grid it
+  always was, byte for byte), and `TableGridBorders` carries them: the painter
+  takes line `j = 1` from `firstRow` (`j = row_count - 1` from `lastRow`, `i = 1`
+  from `firstCol`, `i = col_count - 1` from `lastCol`; a one-row table's bottom
+  edge is its first row's bottom) and paints it at the style's width through the
+  same per-line width the cells' own `a:lnB` use (`resolve_grid_segment` gained
+  the style width). **Corpus, all 3,383 points: 3,372 byte-identical, 11 changed,
+  11 better, none worse (-2.34 in all):** `poi_table-with-different-font-colors`
+  1.617 -> 1.067, `lo_sd_tdf144092-emptyShapeTextProps` 0.258 -> 0.031,
+  `aascu...5864` slide 25 -0.295, `poi_shapes_s5` -0.276, `poi_table_test2` -0.187,
+  `poi_shapes` -0.170, `poi_table_test` 0.200 -> 0.049, `python-pptx_test_slides`
+  -0.118, `poi_highlight-test-case` -0.123, `poi_table-with-theme` 0.182 ->
+  0.066, `poi_present1` 0.174 -> 0.049. Against LibreOffice: `table_test`,
+  `table-with-theme`, `table-with-different-font-colors`, `tdf144092` and others
+  move ahead. Tests: `part_separators_finds_the_three_point_lines_under_a_header_
+  and_over_a_total_row` (the real fixture's style; flags off, header only, a one-row
+  table, no style) and `tests/render_table_separator_e2e.rs` (ten pixels down
+  `x = 600` of `poi_present1`'s export: the blue's last rows, the partial row, the
+  white after it; the parent render had solid blue at `y = 184` and a faint row
+  at 185). The partial row at the blue's end is checked loosely (+-50): the
+  engine's row boundary is 0.25 px off PowerPoint's there (PowerPoint's white
+  starts at 183.75, this engine's at about 183.5). One existing real-file test
+  pinned the old 1 px divider by hand arithmetic (`real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`:
+  97% / 3% over the fills at y = 474 and 475 on `python-pptx_test_slides`); PowerPoint's export has
+  rows 473, 474 and 475 pure white there, so its two pins are updated to the export, deliberately,
+  not re-baselined. Full workspace with the local corpus linked: 3,492 passed, 11 failed, the same
+  11 real-file tests that fail at the parent commit, none new.
+
 - **A shape's picture fill is cropped by its `a:srcRect` and `a:stretch/
   a:fillRect` (`lo_sd_tdf134210` 0.237 -> 0.049, level with LibreOffice;
   corpus 548.151 -> 547.963)** (branch `fidelity/vertical-glyph-fit`, on the
