@@ -113,6 +113,8 @@ engine is within +-1.5 px of the export on strings up to 800 px, kerning agrees,
 `report_rect_edges.py` (the edges of a filled rectangle at a fractional position land on WHOLE pixels in the export, exactly where this
 engine's whole-pixel quads put them: fills are not drawn from the exact quad).
 
+Shape placement (positive, landed): `gen_shape_aa_decks.py` + `report_shape_aa.py` (64 shapes per kind on every eighth-pixel phase: an axis-aligned shape of any preset has its left/top rounded to the nearest pixel, a rect rotated 7.5 or 15 degrees is not snapped and sits at a constant (+0.094, +0.157) px from its exact geometry, curved/slanted axis-aligned shapes carry a further small offset after the snap), `gen_rot_offset_decks.py` + `report_rot_offset.py` (rect/ellipse/triangle/diamond at 5..85 degrees, 40/60 px: (+0.093, +0.156) at every angle) and `gen_rot_size_decks.py` + `report_rot_size.py` (fractional sizes and positions: no rounding of either; mass within 0.2% of the exact area). Rule: `xenon_raster::render::slanted_shape_quad`, (+3/32, +5/32) px on the exact quad of a shape rotated by anything but a multiple of 90 degrees. The three reports read this engine's render the same way (`xenon render deck.pptx --slide N --scale 1.0`).
+
 Exact line spacing (`a:lnSpc/a:spcPts`) -- `python gen_line_spacing_decks.py lnx exact` writes spacings as NEGATIVE hundredths of a point
 (meta spacing -2000 = 20 pt) and the same joiner reads them. Result: an exact line is the percentage of the 1.2 em box it is,
 `S / (1.2 size)` (`text::exact_spacing_as_pct1000`), pitch `S`, first baseline where that percentage puts it (`0.75 S` past the type's own

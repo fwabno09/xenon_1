@@ -1181,6 +1181,13 @@ fn paint_scene(
         // whole-pixel snapping earns everywhere else. A fix for that
         // slide has to be narrower than "fills go subpixel".
         let subpixel_quad = quad_subpx_f32(quad_subpx).map_or(quad, |c| QuadPath { corners: c });
+        // **A shape rotated by anything but a multiple of 90 degrees is not on the pixel grid at all.** PowerPoint does not snap it (an axis-aligned
+        // one does) and draws it a fixed `(+3/32, +5/32)` px from its exact geometry: see [`slanted_shape_quad`]. Fills, outlines and arrowheads all
+        // follow the quad, so they get the exact corners, moved.
+        let (quad, subpixel_quad) = match slanted_shape_quad(&subpixel_quad) {
+            Some(placed) => (placed, placed),
+            None => (quad, subpixel_quad),
+        };
         // SPEC-17 OLE/embedded-object "framed placeholder": checked
         // before any of `fill`/`gradient`/`images`/`stroke`/`glyph_runs`
         // and, when it matches, replaces every one of them for this node
@@ -5028,6 +5035,34 @@ fn glyph_offset_px_fine(cum_fine: i64, scale_fx: i64) -> i64 {
     let num = i128::from(cum_fine) * i128::from(scale_fx) + (per_px / 2) * i128::from(SCALE_FX_ONE);
     let den = per_px * i128::from(SCALE_FX_ONE);
     i64::try_from(num.div_euclid(den)).unwrap_or(i64::MAX)
+}
+
+/// Where PowerPoint puts a shape rotated by anything but a multiple of 90 degrees, from the exact (1/256 px) quad of its geometry: the same corners
+/// moved `(+3/32, +5/32)` px, or `None` for a shape whose edges are axis-aligned (those snap to whole pixels, which the whole-pixel quad already
+/// does).
+///
+/// **Measured against PowerPoint's own export, not fitted to the corpus.** `tools/ppt-calibration/gen_shape_aa_decks.py` puts 64 shapes of one kind
+/// on every eighth-pixel phase of a pixel in x and in y, and `gen_rot_offset_decks.py` rotates squares, ellipses, triangles and diamonds 5 to 85
+/// degrees about whole-pixel centres, in two sizes. In the export a rectangle at 0 or 90 degrees lands on whole pixels (the phase pattern is the
+/// rounding of its left/top, `0, -1/8, -1/4, -3/8, -1/2, +3/8, +1/4, +1/8`), and a shape at ANY other angle sits at a constant offset from its exact
+/// geometry whatever its phase (a spread of 0.001 px over the 64 phases): `(+0.093, +0.156)` px for the coverage-weighted centroid, at every one of the
+/// 17 angles for rect, ellipse, triangle and diamond alike (+-0.01; a 45 degree square alone reads `(+0.063, +0.126)`). That is `(3/32, 5/32)`.
+/// The corpus says the same: over 92 flat-coloured shapes of the shape-gallery slides PowerPoint's centroid is `+0.11 px` lower than this engine's,
+/// with a spread of 0.04, where LibreOffice is exact like this engine was.
+///
+/// Before this the four corners were rounded to whole pixels one by one, which jittered a rotated shape by 0.1 px (a spread of 0.098 over the phases)
+/// and left it 0.16 px above PowerPoint's.
+fn slanted_shape_quad(exact: &QuadPath) -> Option<QuadPath> {
+    const OFFSET_X: f32 = 0.093_75;
+    const OFFSET_Y: f32 = 0.156_25;
+    const EPS: f32 = 1e-3;
+    let [(x0, y0), (x1, y1), _, _] = exact.corners;
+    if (x1 - x0).abs() < EPS || (y1 - y0).abs() < EPS {
+        return None;
+    }
+    Some(QuadPath {
+        corners: exact.corners.map(|(x, y)| (x + OFFSET_X, y + OFFSET_Y)),
+    })
 }
 
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
@@ -11966,6 +12001,99 @@ mod tests {
             assert!((shadow_sigma_px(blur_px) - want).abs() < 0.01, "{blur_px}");
         }
         assert_eq!(shadow_sigma_px(0.0), 0.0);
+    }
+
+    /// The coverage-weighted centroid of a black square of `side_px` rotated by `rot_60kdeg` about the whole-pixel centre `(60, 60)` of a 120 px
+    /// slide, as this engine renders it.
+    fn rotated_square_centroid(side_px: i64, rot_60kdeg: i32) -> (f64, f64) {
+        let id = ObjectId::from_key("spun#1");
+        let to_emu = |px: i64| px * EMU_PER_PX_AT_SCALE_1;
+        let off = (to_emu(60 - side_px / 2), to_emu(60 - side_px / 2));
+        let ext = (to_emu(side_px), to_emu(side_px));
+        let transform = Affine2Fx::IDENTITY.compose(&shape_local_transform(
+            off.0, off.1, ext.0, ext.1, rot_60kdeg, false, false,
+        ));
+        let spun = ResolvedShape {
+            id,
+            transform,
+            local_off: off,
+            local_ext: ext,
+            rot_60kdeg: i64::from(rot_60kdeg),
+            flip_h: false,
+            flip_v: false,
+        };
+        let resolved = ResolvedScene {
+            slide_w_emu: 120 * EMU_PER_PX_AT_SCALE_1,
+            slide_h_emu: 120 * EMU_PER_PX_AT_SCALE_1,
+            shapes: vec![spun],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let black = Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+                &resolved,
+                &[(id, black)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                None, None, None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                &crate::wmf::NoFaces,
+                None,
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let (mut mass, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+        for y in 0..120usize {
+            for x in 0..120usize {
+                let w = (255.0 - f64::from(buf[(y * 120 + x) * 4])) / 255.0;
+                mass += w;
+                sx += w * (x as f64 + 0.5);
+                sy += w * (y as f64 + 0.5);
+            }
+        }
+        (sx / mass, sy / mass)
+    }
+
+    /// **A shape rotated by anything but a multiple of 90 degrees is not snapped to the pixel grid, and PowerPoint draws it `(+3/32, +5/32)` px
+    /// from where its exact geometry puts it.** `tools/ppt-calibration/gen_rot_offset_decks.py` rotates squares, ellipses, triangles and diamonds
+    /// 5 to 85 degrees about whole-pixel centres (40 and 60 px): the export's coverage-weighted centroid is `(+0.093, +0.156)` from the exact one
+    /// at every angle (+-0.01; a 45 degree square alone reads `(+0.063, +0.126)`), while an axis-aligned shape just lands on whole pixels
+    /// (`gen_shape_aa_decks.py`). This engine put a rotated shape's four corners on whole pixels, a jitter of about 0.1 px, and no offset.
+    #[test]
+    fn a_rotated_shape_sits_three_thirty_seconds_right_and_five_down_of_its_exact_geometry() {
+        for (side, rot_deg) in [(40, 15), (40, 30), (40, 75), (60, 15), (60, 20), (60, 50)] {
+            let (cx, cy) = rotated_square_centroid(side, rot_deg * 60_000);
+            assert!(
+                (cx - 60.093_75).abs() < 0.02 && (cy - 60.156_25).abs() < 0.02,
+                "{side} px square rotated {rot_deg} degrees has its centroid at ({cx:.3}, {cy:.3}), PowerPoint's is (60.094, 60.156)"
+            );
+        }
     }
 
     #[test]

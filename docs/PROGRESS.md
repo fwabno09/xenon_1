@@ -4,6 +4,58 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A shape rotated by anything but a multiple of 90 degrees is not on the pixel
+  grid: PowerPoint draws it at its exact geometry plus (+3/32, +5/32) px
+  (corpus 554.047 -> 548.477, -5.57 over 149 slides; slides behind LibreOffice
+  129 -> 29)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). **Found from the LibreOffice side.** 100 of the 129 slides that
+  LibreOffice still beat were SIXTEEN distinct `gslides_*_shape_gallery_*`
+  slides repeated across the decks (0.04 to 0.06 against LibreOffice's 0.038
+  to 0.053), four flat shapes each, three of them rotated. The coverage-
+  weighted centroid of each shape in PowerPoint's export, against this
+  engine's and LibreOffice's: PowerPoint sits `+0.11` px LOWER than the engine
+  (92 shapes, spread 0.04) where LibreOffice is exact like the engine; a best
+  global shift of the engine's render against the export was dy `+0.125` on
+  five of six gallery slides. **Controlled decks, exported through PowerPoint**
+  (`gen_shape_aa_decks.py`, `gen_rot_offset_decks.py`, `gen_rot_size_decks.py`,
+  with `report_shape_aa.py`, `report_rot_offset.py`, `report_rot_size.py`):
+  (1) an AXIS-ALIGNED shape of any preset (rect, ellipse, triangle, diamond,
+  roundRect, and a rect rotated 90 degrees) has its left and top rounded to the
+  nearest whole pixel (the offset by eighth-pixel phase is `0, -1/8, -1/4, -3/8,
+  -1/2, +3/8, +1/4, +1/8`), its size kept; (2) a shape rotated by ANYTHING
+  ELSE (5 to 85 degrees, rect / ellipse / triangle / diamond, 40 and 60 px,
+  fractional sizes and positions) is not snapped at all: its coverage mass is
+  the exact area to +-0.2% and its coverage-weighted centroid is a CONSTANT
+  `(+0.093, +0.157)` px from the exact centre at every angle, size and phase
+  (spread 0.001; `(3/32, 5/32)` = 0.09375, 0.15625; a 45 degree square alone
+  reads (+0.063, +0.126)). The engine put each rotated corner on a whole
+  pixel one by one (`quad_px`), a jitter of 0.1 px (spread 0.098 over the
+  phases) and no offset. `slanted_shape_quad` takes the exact 1/256 px quad
+  (`quad_subpx`) of a shape whose first edge is neither horizontal nor
+  vertical, moves its corners `(+3/32, +5/32)` and uses it for the shape's
+  fills, outlines and arrowheads (text, which keeps `quad_px`, is untouched);
+  the engine's centroid on the same decks is now `(+0.092, +0.158)`, spread
+  0.001, mass within 0.02% of the exact area. **Corpus, all 3,383 points: 3,234
+  byte-identical, 149 changed: 147 better (-5.648 in all, the shape galleries
+  from 0.056 to 0.0045, `lo_sd_group-rot` -0.053, `Vertiefungsvortrag_
+  elektronik` slide 12 -0.128), 2 worse (+0.079: `poi_smartart-rotated-text`
+  +0.076, `lo_oox_camera-rotation-revolution-nonwps` +0.003)**. Against
+  LibreOffice (`lo_run.py`): behind 129 -> 29, ahead 3,245 -> 3,345, the margin
+  behind 5.23 -> 4.73. The SmartArt slide is a pre-existing discrepancy the
+  corner rounding used to hide: the engine's `hexagon` is 0.6 to 1.8% bigger in
+  area than PowerPoint's unrotated and 3.5% bigger rotated and exact (the
+  hexagon preset's guide arithmetic is the next thing to check there). **Not
+  modelled, measured**: a curved or slanted AXIS-ALIGNED shape has a further
+  offset after its snap (ellipse `(+0.066, +0.130)`, diamond `(0, +0.124)`,
+  triangle `(0, +0.038)`, roundRect `(+0.023, +0.043)`: an anti-aliasing bias
+  of the export's rasteriser on slanted and curved edges, which a rectangle's
+  whole-pixel edges do not show), and the strokes of rotated shapes and diagonal
+  lines have not been swept. Test: `a_rotated_shape_sits_three_thirty_seconds_
+  right_and_five_down_of_its_exact_geometry` (40 and 60 px squares at 15, 20, 30,
+  50 and 75 degrees; the centroid was (59.992, 60.006) before, PowerPoint's is
+  (60.094, 60.156)). Full workspace with the local corpus linked: 3,484 passed,
+  11 failed, the same 11 real-file tests that fail at the parent commit, none new.
+
 - **An ellipse is round: eight cubic Beziers instead of `push_oval` on a unit
   circle (`lo_sd_crop-to-shape` 0.440 -> 0.095, past LibreOffice's 0.105;
   corpus 555.176 -> 554.047, -1.13 over 318 slides)** (branch
