@@ -45,6 +45,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_layout::guides::Guides;
 use xenon_layout::math::round_emu;
+use xenon_layout::placeholder::resolve_placeholder_property;
 use xenon_raster::scene::{
     arc_to_points_emu, CustomContour, CustomPath, PathFillMode, PathKind, CUSTOM_ARC_STEPS_60K,
     CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
@@ -2530,6 +2531,63 @@ pub fn slide_path_kinds(
     (kinds, paths)
 }
 
+/// What [`slide_path_kinds`] returns: the kinds, and the [`CustomPath`] vertex data of the entries that are [`PathKind::CustomPolygon`].
+pub type PathKindTables = (Vec<(ObjectId, PathKind)>, Vec<(ObjectId, CustomPath)>);
+
+/// [`slide_path_kinds`] for a slide whose placeholders inherit their geometry: a top-level `p:sp` or `p:pic` linked to a placeholder (`p:ph`)
+/// whose own `p:spPr` has no `a:prstGeom` and no `a:custGeom` takes the `a:prstGeom` of its matching layout placeholder, else of the master's
+/// (LR-A1 step 3, the same walk its `a:xfrm` takes through [`xenon_layout::placeholder::resolve_placeholder_xfrm`]). A shape with a geometry of
+/// its own keeps it, even a plain `rect`.
+///
+/// **What the real file says.** `Test_Examples/pptx/lo_sd_customshape-bitmapfill-srcrect.pptx` slide 1 is one `p:pic` with `<p:ph idx="1"/>` and an
+/// empty `p:spPr`; its layout's placeholder 1 is `prstGeom prst="roundRect"` with `adj` 10813, and PowerPoint's export, like LibreOffice's, clips the
+/// picture to that rounded rectangle, where this engine read only the slide's own `p:spPr`, found nothing and drew it square-cornered (0.331 against
+/// LibreOffice's 0.051). Only the preset half of the choice group is inherited here: an inherited `a:custGeom` would need the placeholder's
+/// resolved extent for its guides and no fixture has one.
+#[must_use]
+pub fn slide_path_kinds_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_tree: Option<&ShapeTree>,
+) -> PathKindTables {
+    let (mut kinds, paths) = slide_path_kinds(tree);
+    for node in &tree.shapes {
+        let (id, ph, sp_pr) = match node {
+            ShapeNode::Shape(s) => (s.id, s.ph.as_ref(), s.sp_pr.as_ref()),
+            ShapeNode::Picture(p) => (p.id, p.ph.as_ref(), p.sp_pr.as_ref()),
+            ShapeNode::Connector(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => continue,
+        };
+        let Some(ph) = ph else {
+            continue;
+        };
+        if sp_pr.is_some_and(|p| bag_has_own_geometry(&p.unknown)) {
+            continue;
+        }
+        let inherited = resolve_placeholder_property(ph, layout_tree, master_tree, |candidate| {
+            candidate
+                .sp_pr
+                .as_ref()
+                .and_then(|p| prst_geom_kind(&p.unknown))
+        });
+        if let Some((kind, _level)) = inherited {
+            if kind != PathKind::Rect {
+                kinds.push((id, kind));
+            }
+        }
+    }
+    (kinds, paths)
+}
+
+/// Whether a `p:spPr` bag carries an `a:prstGeom` or an `a:custGeom` of its own.
+fn bag_has_own_geometry(sp_pr_bag: &UnknownBag) -> bool {
+    sp_pr_bag.entries().iter().any(|e| {
+        matches!(
+            element_local_name(&e.bytes),
+            Some(b"prstGeom") | Some(b"custGeom")
+        )
+    })
+}
+
 /// A `p:spPr`'s own authored extent in EMU, or `(0, 0)` when it declares
 /// no `a:xfrm`/`a:ext` (a placeholder inheriting its box from the
 /// layout/master). `(0, 0)` makes [`cust_geom_path`]'s own
@@ -3186,7 +3244,7 @@ mod tests {
             assert_eq!(preset_name_kind(prst, "<a:avLst/>"), PathKind::Rect, "{prst}");
         }
     }
-    use xenon_model::tree::{ChildRef, Picture, Shape, SpPr, SrcRect};
+    use xenon_model::tree::{ChildRef, PhRef, Picture, Shape, SpPr, SrcRect};
     use xenon_xml::emit::Anchor;
 
     fn at() -> ChildRef {
@@ -4250,6 +4308,110 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    /// A layout/master placeholder: [`shape_node`] linked as the placeholder `ph`.
+    fn placeholder_shape_node(id_key: &str, ph: &PhRef, prst_geom: Option<&[u8]>) -> ShapeNode {
+        let ShapeNode::Shape(mut s) = shape_node(id_key, prst_geom) else {
+            unreachable!("shape_node builds a Shape")
+        };
+        s.ph = Some(ph.clone());
+        ShapeNode::Shape(s)
+    }
+
+    fn tree_of(shapes: Vec<ShapeNode>) -> ShapeTree {
+        ShapeTree {
+            shapes,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    const ROUND_RECT_10813: &[u8] =
+        br#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 10813"/></a:avLst></a:prstGeom>"#;
+
+    /// **A placeholder with no geometry of its own takes its layout's, as it takes its box.** `Test_Examples/pptx/
+    /// lo_sd_customshape-bitmapfill-srcrect.pptx` slide 1 is one `p:pic` with `<p:ph idx="1"/>` and an empty `p:spPr`; its layout's placeholder
+    /// 1 carries `a:prstGeom prst="roundRect"` (`adj` 10813), and PowerPoint's export clips the picture to that rounded rectangle where this
+    /// engine drew it square-cornered: [`slide_path_kinds`] reads only the slide's own `p:spPr`.
+    #[test]
+    fn a_placeholder_with_no_geometry_of_its_own_inherits_its_layouts() {
+        let ph = PhRef {
+            ph_type: None,
+            idx: Some(1),
+        };
+        let mut pic = picture_node("p#1", None);
+        if let ShapeNode::Picture(p) = &mut pic {
+            p.ph = Some(ph.clone());
+        }
+        let slide = tree_of(vec![pic]);
+        let layout = tree_of(vec![placeholder_shape_node(
+            "l#1",
+            &ph,
+            Some(ROUND_RECT_10813),
+        )]);
+        let (kinds, _) = slide_path_kinds_with_chain(&slide, Some(&layout), None);
+        assert_eq!(
+            kinds,
+            vec![(
+                ObjectId::from_key("p#1"),
+                PathKind::RoundRect {
+                    radius_pct1000: 10_813
+                }
+            )]
+        );
+        // a shape placeholder inherits the same way
+        let mut text = shape_node("s#1", None);
+        if let ShapeNode::Shape(s) = &mut text {
+            s.ph = Some(ph.clone());
+        }
+        let (kinds, _) = slide_path_kinds_with_chain(&tree_of(vec![text]), Some(&layout), None);
+        assert_eq!(kinds.len(), 1, "a shape placeholder too");
+    }
+
+    /// An explicit geometry, even the default `rect`, is the shape's own and is never replaced; a shape that is not a placeholder has nothing
+    /// to inherit; the walk goes layout, then master, and skips a level whose placeholder has no geometry.
+    #[test]
+    fn inheritance_stops_at_the_shapes_own_geometry_and_walks_layout_then_master() {
+        let ph = PhRef {
+            ph_type: None,
+            idx: Some(1),
+        };
+        let layout = tree_of(vec![placeholder_shape_node(
+            "l#1",
+            &ph,
+            Some(ROUND_RECT_10813),
+        )]);
+        let mut own_rect = shape_node("s#1", Some(br#"<a:prstGeom prst="rect"/>"#));
+        let mut own_ellipse = shape_node("s#2", Some(br#"<a:prstGeom prst="ellipse"/>"#));
+        for node in [&mut own_rect, &mut own_ellipse] {
+            if let ShapeNode::Shape(s) = node {
+                s.ph = Some(ph.clone());
+            }
+        }
+        let plain = shape_node("s#3", None);
+        let slide = tree_of(vec![own_rect, own_ellipse, plain]);
+        let (kinds, _) = slide_path_kinds_with_chain(&slide, Some(&layout), None);
+        assert_eq!(
+            kinds,
+            vec![(ObjectId::from_key("s#2"), PathKind::Ellipse)],
+            "an own rect stays a rect, an own ellipse stays an ellipse, a non-placeholder inherits nothing"
+        );
+        // the master supplies it when the layout's placeholder has no geometry
+        let mut bare = shape_node("s#4", None);
+        if let ShapeNode::Shape(s) = &mut bare {
+            s.ph = Some(ph.clone());
+        }
+        let bare_layout = tree_of(vec![placeholder_shape_node("l#2", &ph, None)]);
+        let master = tree_of(vec![placeholder_shape_node(
+            "m#1",
+            &ph,
+            Some(br#"<a:prstGeom prst="ellipse"/>"#),
+        )]);
+        let (kinds, _) =
+            slide_path_kinds_with_chain(&tree_of(vec![bare]), Some(&bare_layout), Some(&master));
+        assert_eq!(kinds, vec![(ObjectId::from_key("s#4"), PathKind::Ellipse)]);
     }
 
     #[test]

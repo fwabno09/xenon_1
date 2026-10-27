@@ -68,7 +68,7 @@ use crate::presentation::{
 };
 use crate::shape_kind::{
     slide_chart_frames, slide_hidden_ids, slide_ole_object_ids, slide_path_kinds,
-    slide_tables, slide_unpaintable_ids,
+    slide_path_kinds_with_chain, slide_tables, slide_unpaintable_ids,
 };
 use crate::table::{RawTable, RawTableCell};
 use crate::table_style::{
@@ -1139,7 +1139,8 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
-    let (mut kinds, mut custom_paths) = slide_path_kinds(&lifted.tree);
+    let (mut kinds, mut custom_paths) =
+        slide_path_kinds_with_chain(&lifted.tree, layout_tree.as_ref(), master_tree.as_ref());
 
     let mut strokes = resolve_slide_strokes_with_chain(
         &lifted.tree,

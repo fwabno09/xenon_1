@@ -4,6 +4,37 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A placeholder with no geometry of its own inherits its layout's, then the
+  master's (`lo_sd_customshape-bitmapfill-srcrect` 0.331 -> 0.005, past
+  LibreOffice's 0.051; corpus 548.477 -> 548.151)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The slide
+  is one `p:pic` with `<p:ph idx="1"/>` and an empty `p:spPr`: a picture
+  dropped into a content placeholder. Its box comes from the layout's
+  placeholder 1 (`resolve_placeholder_xfrm`), and so does its geometry in
+  PowerPoint (`a:prstGeom prst="roundRect"`, `adj` 10813: the export clips the
+  picture to the rounded rectangle, its corners white) and in LibreOffice;
+  `slide_path_kinds` read only the slide shape's own `p:spPr`, found no
+  geometry and left the picture square-cornered. `slide_path_kinds_with_chain`
+  adds the same LR-A1 step 3 walk the other properties take
+  (`resolve_placeholder_property`: the layout's placeholder, else the master's,
+  idx first and then type) for a top-level `p:sp` or `p:pic` that is a
+  placeholder and carries no `a:prstGeom` and no `a:custGeom` of its own; a
+  shape with a geometry of its own keeps it, even a plain `rect`, and a shape
+  that is not a placeholder inherits nothing. Only the preset half of the
+  choice group is inherited (an inherited `a:custGeom` needs the
+  placeholder's resolved extent for its guides, and no fixture has one).
+  **Corpus, all 3,383 points: 3,382 byte-identical, one changed** (this slide,
+  -0.326): no other slide in the corpus has a placeholder that takes a
+  non-rectangular preset from its layout or master. Tests: two in
+  `shape_kind.rs` (a picture and a text placeholder inherit the layout's
+  `roundRect`; an own `rect` and an own `ellipse` are kept, a non-placeholder
+  inherits nothing, the master supplies it when the layout's placeholder has
+  none) and `tests/render_ph_geometry_e2e.rs` (twelve white pixels in the
+  picture box's corners and seven red ones inside, read off PowerPoint's
+  export; the twelve were red before). Full workspace with the local corpus
+  linked: 3,487 passed, 11 failed, the same 11 real-file tests that fail at the
+  parent commit, none new.
+
 - **A shape rotated by anything but a multiple of 90 degrees is not on the pixel
   grid: PowerPoint draws it at its exact geometry plus (+3/32, +5/32) px
   (corpus 554.047 -> 548.477, -5.57 over 149 slides; slides behind LibreOffice
