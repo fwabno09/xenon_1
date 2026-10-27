@@ -4,6 +4,40 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A literal Tab goes to its stop: default stops every `defTabSz`, `a:tabLst` stops (left, right, centre), the hanging
+  indent's `marL` (6 slides, none worse, corpus 525.500 -> 518.259)** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 4 (3.23), four lines that start
+  `\tPoint?`, `\t line ?`...: the engine deleted every Tab, so each line began at the margin where PowerPoint starts it
+  one inch in. The engine's only tab rule was a hanging indent's `marL` (`tab_advance_emu`), whose doc records that
+  the obvious next rule, "the next multiple of the one-inch interval", was tried and **withdrawn** (`customGeo` slide 46
+  got worse: it authors a `tabLst` stop and the invented interval pushed the line past its wrap width) and names
+  `a:tabLst` as the honest next step. **Measured on a lab, not guessed**: `gen_tab_decks.py` (28 one-line paragraphs: default
+  stops with `marL` 0 / 36 / 72 / 108 pt, one to three leading Tabs, text before the Tab, `defTabSz` 36 / 72 / 144 pt,
+  hanging indents, custom stops left / right / centre, two custom stops, a custom stop before `marL`) and `report_tabs.py`
+  (the ink edge of the A that ends each line, PowerPoint's export beside this engine's render). **The rules**: default
+  stops are every `defTabSz` from the TEXT ORIGIN (the inset edge, not `marL`) and exist only PAST the last custom stop
+  (the earlier attempt's mistake: with a custom stop at 180 pt there is no stop at 72 or 144, and a second Tab goes to
+  216, the next multiple of 72, not to 180 + 72); a Tab goes to the next stop STRICTLY past the pen (a pen standing on a
+  stop goes to the one after it); `marL` is a left stop while the pen is short of it; a right stop ends the text after
+  the Tab on it, a centre stop centres it. **After: all 28 cases agree with PowerPoint to 0.0 pt.** Implementation: a
+  Tab now always leaves a PLACEHOLDER glyph in the shaped run (the font's space, `ShapedGlyphEmu::is_tab`, marked in
+  its otherwise unused `y_advance`; `shape_with_tab_markers`, used by `text.rs`'s run shaping, `reshape_glyphs_kerned`
+  and the existing `shape_emu_with_tabs_kerned`); a paragraph's `ParagraphTabs` (`defTabSz` through the same tiers as
+  the margins, `a:tabLst` from the paragraph's own `a:pPr`) rides `ResolvedParagraphAlign`; and
+  `expand_tab_stops` gives each placeholder its real advance in `apply_paragraph_alignment`, line by line, from the pen's
+  actual position (so alignment sees the width). Left-to-right lines only. **Corpus, all 3,383 points: 3,377
+  byte-identical, 6 changed, all better:** `customGeo` s46 3.133 -> 0.304, `GeomLec1` s4 3.232 -> 0.641, `cooper` s10
+  1.121 -> 0.372 and s11 1.880 -> 1.521, `ececapstone` s9 1.318 -> 0.710, `customGeo` s25 0.927 -> 0.824. Tests:
+  `next_stop_follows_powerpoints_default_custom_and_hanging_stops` (one assertion per lab case),
+  `paragraph_tabs_sorts_the_list_and_defaults_the_interval`, `build_glyph_runs_gives_a_tab_the_distance_to_its_stop`
+  (default, `marL`, on-a-stop, hanging, custom, right-aligned), the updated `xenon-layout` placeholder test, and
+  `tests/render_tab_stops_e2e.rs` (`GeomLec1` s4's four lines' ink edges and `customGeo` s46's three date columns, +-4
+  px; red before). **Open**: wrapping does not yet count a Tab's width (a wrapped paragraph's fill still measures it
+  with the `marL` stop only), right-to-left paragraphs, decimal stops (treated as left), `a:tabLst` authored on a
+  style level (`lvlNpPr`, 2 slides in the corpus), and the other tab slides' remaining error (`PB001`, `aptia`,
+  `bug64693` author custom stops but no Tab character on the slides measured). Full workspace with the local corpus
+  linked: 3,522 passed, 11 failed, the same 11 real-file tests that fail at the parent commit, none new.
+
 - **The first line of a wrapped, bulleted right-to-left paragraph is aligned WITH its break space, so it ends about a
   space inside the margin (1 slide, corpus 528.401 -> 525.501)** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 11 (4.48), a text-only slide whose master makes

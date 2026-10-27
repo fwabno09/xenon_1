@@ -420,6 +420,20 @@ pub struct ShapedGlyphEmu {
     pub y_offset: i64,
 }
 
+/// The `y_advance` of the placeholder glyph a literal Tab leaves in a shaped line ([`ShapedGlyphEmu::is_tab`]). Nothing reads a glyph's `y_advance`
+/// (horizontal text only, always `0` otherwise), so it is the one field that can carry the mark without touching a struct literal anywhere; the value is
+/// far from any real vertical advance and small enough that a sum of them cannot overflow.
+pub const TAB_MARKER_Y_ADVANCE: i64 = 1 << 40;
+
+impl ShapedGlyphEmu {
+    /// Whether this is a Tab's placeholder (the font's space glyph, drawn as nothing): its `x_advance` is whatever the shaping stage could know -- the
+    /// hanging indent's `marL` stop, else `0` -- and the line pass in `xenon-core` gives it the real distance to the next stop.
+    #[must_use]
+    pub fn is_tab(&self) -> bool {
+        self.y_advance == TAB_MARKER_Y_ADVANCE
+    }
+}
+
 /// LR-A3 step 3's own formula: `advance_EMU = round_emu(advance_units *
 /// sz_centipt * 127 / upem)` — the spec's own "exact integer factor 127
 /// = 12700/100" folded straight into the numerator so `round_emu` stays
@@ -651,10 +665,9 @@ mod tests {
         assert_eq!(Fixed.shape_kerned(&[], "x", true), Fixed.shape(&[], "x"));
     }
 
-    /// A Tab reaching no stop contributes no glyph and no advance, so a
-    /// paragraph whose Tabs reach nothing shapes exactly as it did
-    /// before Tabs were handled at all -- the property that keeps every
-    /// untabbed and every unreachable-stop paragraph byte-identical.
+    /// A Tab reaching no stop contributes no advance, so a paragraph whose Tabs reach nothing sets exactly as it did before Tabs were handled at all --
+    /// what remains of it is a zero-advance placeholder per Tab ([`ShapedGlyphEmu::is_tab`]) for the line pass to find; every other glyph is the stripped
+    /// text's, unchanged.
     #[test]
     fn shape_emu_with_tabs_is_the_old_behaviour_when_no_stop_is_reached() {
         let upem = 1000u16;
@@ -669,7 +682,18 @@ mod tests {
                 .collect::<Vec<_>>();
             let got = shape_emu_with_tabs(font_test_data::AHEM, text, sz, upem, 0)
                 .expect("Ahem shapes");
-            assert_eq!(got, stripped, "{text:?} must shape as it always did");
+            let tabs = got.iter().filter(|g| g.is_tab()).count();
+            assert_eq!(
+                tabs,
+                text.matches('\t').count(),
+                "{text:?}: one placeholder per Tab"
+            );
+            assert!(
+                got.iter().filter(|g| g.is_tab()).all(|g| g.x_advance == 0),
+                "{text:?}: and none of them moves the pen"
+            );
+            let visible: Vec<_> = got.into_iter().filter(|g| !g.is_tab()).collect();
+            assert_eq!(visible, stripped, "{text:?} must shape as it always did");
         }
     }
 
@@ -1052,32 +1076,20 @@ pub fn tab_advance_emu(pen_emu: i64, mar_l_emu: i64) -> i64 {
     }
 }
 
-/// Shape `text` into EMU glyphs **with its Tabs turned into real
-/// advances** wherever one reaches a stop.
+/// Shape `text` into EMU glyphs **with each of its Tabs left as a placeholder** ([`ShapedGlyphEmu::is_tab`]), advanced to the hanging indent's `marL`
+/// stop where one is reached.
 ///
-/// [`shapeable_text`] removes a Tab outright so it can never become a
-/// paintable box, which is correct about the mark and wrong about the
-/// space: PowerPoint paints no glyph for a Tab *and* moves the pen to
-/// the next stop. This keeps the first half and adds the second.
+/// [`shapeable_text`] removes a Tab outright so it can never become a paintable box, which is correct about the mark and wrong about the space:
+/// PowerPoint paints no glyph for a Tab *and* moves the pen to the next stop. This keeps the first half and adds the second.
 ///
-/// **The Tab is carried by the font's own SPACE glyph**, re-advanced to
-/// the stop. A space has no outline, so painting it draws exactly the
-/// nothing a Tab must draw, while staying an ordinary glyph to every
-/// downstream consumer -- no sentinel to special-case, and in particular
-/// not glyph 0, whose `.notdef` box is the very mark [`shapeable_text`]
-/// exists to keep off the page.
+/// **The Tab is carried by the font's own SPACE glyph**, re-advanced to the stop. A space has no outline, so painting it draws exactly the nothing a Tab
+/// must draw, while staying an ordinary glyph to every downstream consumer -- and in particular not glyph 0, whose `.notdef` box is the very mark
+/// [`shapeable_text`] exists to keep off the page. It is ALWAYS there, even where the stop it can know of is none (advance `0`): the line pass that
+/// knows the pen's real position, the paragraph's tab list and its default interval (`xenon-core`'s `expand_tab_stops`) finds it by
+/// [`ShapedGlyphEmu::is_tab`] and sets the real advance. A face whose space cannot be shaped (REL-REQ-5; never true of the bundled families) leaves no
+/// placeholder, and so no Tab.
 ///
-/// A Tab that reaches no stop ([`tab_advance_emu`] returning `0`)
-/// contributes **no glyph at all**, so a paragraph whose Tabs reach
-/// nothing shapes byte-for-byte as it did before this function existed.
-/// A face whose space cannot be shaped (REL-REQ-5; never true of the
-/// bundled families) does the same.
-///
-/// `pen_emu` is measured from the start of `text`, so the stop is exact
-/// whenever `text` begins at its line's own text origin. **That is the
-/// authored shape of every tabbed paragraph in this corpus** -- all 33
-/// put their Tab in the first run of the line -- and it is the stated
-/// narrowing otherwise.
+/// `pen_emu` is measured from the start of `text`, so the `marL` stop is exact whenever `text` begins at its line's own text origin.
 #[must_use]
 pub fn shape_emu_with_tabs(
     font_bytes: &[u8],
@@ -1099,16 +1111,31 @@ pub fn shape_emu_with_tabs_kerned(
     mar_l_emu: i64,
     kerning: bool,
 ) -> Option<Vec<ShapedGlyphEmu>> {
-    let shape_segment = |s: &str| -> Option<Vec<ShapedGlyphEmu>> {
-        Some(
-            RustybuzzShaper
-                .shape_kerned(font_bytes, &shapeable_text(s), kerning)?
-                .glyphs
-                .iter()
-                .map(|g| g.to_emu(i64::from(sz_centipt), upem))
-                .collect(),
-        )
-    };
+    shape_with_tab_markers(
+        text,
+        |s: &str| -> Option<Vec<ShapedGlyphEmu>> {
+            Some(
+                RustybuzzShaper
+                    .shape_kerned(font_bytes, &shapeable_text(s), kerning)?
+                    .glyphs
+                    .iter()
+                    .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+                    .collect(),
+            )
+        },
+        mar_l_emu,
+    )
+}
+
+/// `text` shaped segment by segment (`shape_segment` shapes one Tab-free piece), a Tab placeholder ([`ShapedGlyphEmu::is_tab`]) between every two:
+/// [`shape_emu_with_tabs_kerned`]'s own loop, for callers whose shaping is not a plain `shape_kerned` (the exemptions of a substitute face, a run's
+/// tracking). Text with no Tab is `shape_segment(text)` untouched.
+#[must_use]
+pub fn shape_with_tab_markers(
+    text: &str,
+    mut shape_segment: impl FnMut(&str) -> Option<Vec<ShapedGlyphEmu>>,
+    mar_l_emu: i64,
+) -> Option<Vec<ShapedGlyphEmu>> {
     if !text.contains('\t') {
         return shape_segment(text);
     }
@@ -1118,18 +1145,16 @@ pub fn shape_emu_with_tabs_kerned(
     let mut first = true;
     for segment in text.split('\t') {
         if !first {
-            let advance = tab_advance_emu(pen_emu, mar_l_emu);
-            if advance > 0 {
-                if let Some(space) = space {
-                    out.push(ShapedGlyphEmu {
-                        x_advance: advance,
-                        y_advance: 0,
-                        x_offset: 0,
-                        y_offset: 0,
-                        ..space
-                    });
-                    pen_emu = pen_emu.saturating_add(advance);
-                }
+            if let Some(space) = space {
+                let advance = tab_advance_emu(pen_emu, mar_l_emu);
+                out.push(ShapedGlyphEmu {
+                    x_advance: advance,
+                    y_advance: TAB_MARKER_Y_ADVANCE,
+                    x_offset: 0,
+                    y_offset: 0,
+                    ..space
+                });
+                pen_emu = pen_emu.saturating_add(advance);
             }
         }
         first = false;

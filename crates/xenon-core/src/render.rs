@@ -13797,6 +13797,7 @@ fn build_glyph_runs(
         // A right-to-left paragraph that paints a bullet aligns its first line WITH the break space the wrap ate -- see `apply_paragraph_alignment`.
         let rtl_bulleted =
             para_rtl && paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets);
+        let para_tabs = resolved_paragraph_tabs(shape_id, paragraph_index, paragraph_aligns);
         // Only an UNBULLETED paragraph's own first line takes `@indent`
         // directly; a bulleted one's text is tabbed to `marL` while the
         // bullet mark itself takes `marL + indent` (applied in the bullet
@@ -14077,6 +14078,7 @@ fn build_glyph_runs(
                                 },
                                 para_rtl,
                                 rtl_bulleted && seg_idx == 0 && idx == 0,
+                                para_tabs,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -14114,6 +14116,7 @@ fn build_glyph_runs(
                             seg_first_line_indent_emu,
                             para_rtl,
                             false,
+                            para_tabs,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -14162,6 +14165,7 @@ fn build_glyph_runs(
                                 },
                                 para_rtl,
                                 rtl_bulleted && seg_idx == 0 && idx == 0,
+                                para_tabs,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -14187,6 +14191,7 @@ fn build_glyph_runs(
                             seg_first_line_indent_emu,
                             para_rtl,
                             false,
+                            para_tabs,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -16088,6 +16093,60 @@ fn resolved_paragraph_rtl(
         .is_some_and(|a| a.rtl)
 }
 
+fn resolved_paragraph_tabs(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> crate::text::ParagraphTabs {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or(crate::text::ParagraphTabs::DEFAULT, |a| a.tabs)
+}
+
+/// **Give every Tab on one assembled line its real advance.** A literal Tab reaches the painter as a placeholder glyph
+/// ([`xenon_layout::shape::ShapedGlyphEmu::is_tab`], the font's space, drawn as nothing) whose advance only the LINE can know: it is the distance from the
+/// pen to the next stop ([`crate::text::ParagraphTabs::next_stop`]), and the pen is where the line starts (`start_pen_emu`, from the text origin: `marL`
+/// plus the first line's indent) plus everything before the Tab. A left stop moves the text after the Tab to the stop; a right stop ends it there, a centre stop
+/// centres it on the stop (the text after the Tab, up to the next Tab or the end of the line); a stop the pen has already passed, or text too wide for a right
+/// or centre stop, advances nothing. Measured on PowerPoint's own lab, `tools/ppt-calibration/gen_tab_decks.py` (28 cases, every one agreeing to a pixel).
+///
+/// Left-to-right lines only: a right-to-left paragraph measures its tabs from the right edge, which nothing here has measured.
+fn expand_tab_stops(
+    entries: &mut [(ObjectId, GlyphRunPaint)],
+    tabs: crate::text::ParagraphTabs,
+    mar_l_emu: i64,
+    start_pen_emu: i64,
+) {
+    use xenon_model::tree::TabAlignKind;
+    let positions: Vec<(usize, usize)> = entries
+        .iter()
+        .enumerate()
+        .flat_map(|(e, (_, g))| (0..g.glyphs.len()).map(move |i| (e, i)))
+        .collect();
+    let mut pen = start_pen_emu;
+    for (at, &(e, i)) in positions.iter().enumerate() {
+        if entries[e].1.glyphs[i].is_tab() {
+            if let Some((stop, align)) = tabs.next_stop(pen, mar_l_emu) {
+                let after: i64 = positions[at + 1..]
+                    .iter()
+                    .map(|&(e2, i2)| entries[e2].1.glyphs[i2])
+                    .take_while(|g| !g.is_tab())
+                    .map(|g| g.x_advance)
+                    .sum();
+                let room = stop.saturating_sub(pen);
+                let advance = match align {
+                    TabAlignKind::Left | TabAlignKind::Decimal => room,
+                    TabAlignKind::Right => room.saturating_sub(after),
+                    TabAlignKind::Center => room.saturating_sub(after / 2),
+                };
+                entries[e].1.glyphs[i].x_advance = advance.max(0);
+            }
+        }
+        pen = pen.saturating_add(entries[e].1.glyphs[i].x_advance);
+    }
+}
+
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
 /// fully assembled **line**'s own resolved [`AlignKind`] and the owning
 /// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
@@ -16148,7 +16207,21 @@ fn apply_paragraph_alignment(
     first_line_indent_emu: i64,
     rtl: bool,
     keeps_break_space: bool,
+    tabs: crate::text::ParagraphTabs,
 ) {
+    // Tabs first: a line's width, and so every alignment below, includes the distance its Tabs move the pen.
+    if !rtl
+        && entries
+            .iter()
+            .any(|(_, g)| g.glyphs.iter().any(|x| x.is_tab()))
+    {
+        expand_tab_stops(
+            entries,
+            tabs,
+            margin_l_emu,
+            margin_l_emu.saturating_add(first_line_indent_emu),
+        );
+    }
     // Every line starts at the shape's own left text inset PLUS this
     // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
     // `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own doc comment
@@ -17684,18 +17757,26 @@ fn reshape_glyphs_kerned(
     kerning: bool,
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned_except(
-        font_bytes,
-        &xenon_layout::shape::shapeable_text(text),
-        kerning,
-        crate::fonts::kern_exemptions_for_font(font_bytes),
-    )?;
-    Some(
-        shaped
-            .glyphs
-            .iter()
-            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
-            .collect(),
+    // A literal Tab leaves its placeholder glyph ([`xenon_layout::shape::ShapedGlyphEmu::is_tab`]) for `expand_tab_stops`; text with no Tab is one
+    // `shape_kerned_except` of it, as before.
+    xenon_layout::shape::shape_with_tab_markers(
+        text,
+        |segment| {
+            let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned_except(
+                font_bytes,
+                &xenon_layout::shape::shapeable_text(segment),
+                kerning,
+                crate::fonts::kern_exemptions_for_font(font_bytes),
+            )?;
+            Some(
+                shaped
+                    .glyphs
+                    .iter()
+                    .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+                    .collect(),
+            )
+        },
+        0,
     )
 }
 
@@ -18756,6 +18837,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         // `wrap="none"`, exactly as the real fixture authors it.
         let insets = [(
@@ -19431,6 +19513,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -19833,6 +19916,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20042,6 +20126,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20071,6 +20156,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: mar_r,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20105,6 +20191,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_r_emu: 0,
                 indent_emu: 0,
                 rtl: false,
+                tabs: crate::text::ParagraphTabs::DEFAULT,
             }];
             let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
             let expected = match align {
@@ -20134,6 +20221,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20161,6 +20249,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -20201,6 +20290,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -20278,6 +20368,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -20341,6 +20432,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs =
             build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
@@ -20400,6 +20492,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         // No insets entry at all -- `TextInsets::ZERO`, whose
         // `wrap_none` is `false`: a wrapping shape.
@@ -20446,6 +20539,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -20475,6 +20569,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -20680,6 +20775,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -20721,6 +20817,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -20756,6 +20853,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -20802,6 +20900,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
@@ -22636,6 +22735,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: -342_900,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
@@ -22674,6 +22774,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: -256_032,
             rtl: true,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
@@ -22721,6 +22822,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 150_000,
             indent_emu: 0,
             rtl: true,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &rtl, &[], &[], &[], &scene);
         assert_eq!(
@@ -22735,6 +22837,88 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu, 400_000,
             "and the same paragraph left-to-right still starts at marL"
+        );
+    }
+
+    /// **A literal Tab on a line gets the distance to the next stop** (`expand_tab_stops`): default one-inch stops from the text origin, the hanging
+    /// indent's `marL`, a custom stop, a right-aligned one -- each with the number PowerPoint's own lab has (`tools/ppt-calibration/gen_tab_decks.py`).
+    #[test]
+    fn build_glyph_runs_gives_a_tab_the_distance_to_its_stop() {
+        use crate::text::ParagraphTabs;
+        use xenon_model::tree::TabAlignKind;
+        let shape_id = ObjectId::from_key("tab_stops#1");
+        let sz = 1800;
+        let shape_text = |text: &str| {
+            let mut run = run_with_text(shape_id, 0, 0, "A", sz);
+            run.text = text.to_string();
+            run.glyphs_emu = xenon_layout::shape::shape_with_tab_markers(
+                text,
+                |segment| Some(shape_glyphs_emu(segment, sz, CARLITO_REGULAR)),
+                0,
+            )
+            .expect("shapes");
+            run
+        };
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        // The first Tab's advance (and the width of what follows it) for a paragraph of `text` with these margins and stops.
+        let advance = |text: &str, marl: i64, indent: i64, tabs: ParagraphTabs| -> (i64, i64) {
+            let aligns = [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align: AlignKind::Left,
+                margin_l_emu: marl,
+                margin_r_emu: 0,
+                indent_emu: indent,
+                rtl: false,
+                tabs,
+            }];
+            let runs =
+                build_glyph_runs(vec![shape_text(text)], &[], &aligns, &[], &[], &[], &scene);
+            let glyphs = &runs[0].1.glyphs;
+            let at = glyphs
+                .iter()
+                .position(|g| g.is_tab())
+                .expect("the Tab placeholder");
+            let after: i64 = glyphs[at + 1..].iter().map(|g| g.x_advance).sum();
+            (glyphs[at].x_advance, after)
+        };
+        let default = ParagraphTabs::DEFAULT;
+        assert_eq!(
+            advance("\tA", 0, 0, default).0,
+            914_400,
+            "a leading Tab: the first inch"
+        );
+        assert_eq!(
+            advance("\tA", 457_200, 0, default).0,
+            457_200,
+            "marL 36 pt: on to 72 pt"
+        );
+        assert_eq!(
+            advance("\tA", 914_400, 0, default).0,
+            914_400,
+            "a pen ON a stop goes to the next one"
+        );
+        assert_eq!(
+            advance("\tA", 457_200, -457_200, default).0,
+            457_200,
+            "a hanging indent: the first line starts at 0 and its Tab reaches marL"
+        );
+        let mut custom = ParagraphTabs::DEFAULT;
+        custom.stops[0] = (2_286_000, TabAlignKind::Left);
+        custom.count = 1;
+        assert_eq!(
+            advance("\tA", 0, 0, custom).0,
+            2_286_000,
+            "a custom stop (180 pt), no default stop before it"
+        );
+        let mut right = ParagraphTabs::DEFAULT;
+        right.stops[0] = (2_286_000, TabAlignKind::Right);
+        right.count = 1;
+        let (gap, a_width) = advance("\tA", 0, 0, right);
+        assert_eq!(
+            gap + a_width,
+            2_286_000,
+            "a right-aligned stop ends the text after the Tab on it"
         );
     }
 
@@ -22761,6 +22945,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_r_emu: 0,
                 indent_emu,
                 rtl,
+                tabs: crate::text::ParagraphTabs::DEFAULT,
             }]
         };
         // The right edge of every TEXT line's visible ink (a bullet mark is the entry that seats itself on another line's baseline), and the space the
@@ -22846,6 +23031,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_r_emu: 91_440,
                 indent_emu: 0,
                 rtl,
+                tabs: crate::text::ParagraphTabs::DEFAULT,
             }]
         };
         let lines = |rtl| {
@@ -22881,6 +23067,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: -342_900,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -22935,6 +23122,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_r_emu: 0,
                 indent_emu: indent,
                 rtl: false,
+                tabs: crate::text::ParagraphTabs::DEFAULT,
             }];
             let glyph_runs =
                 build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
@@ -23002,6 +23190,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let bullets = [char_bullet_for(shape_id, 0, "•")];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
@@ -23063,6 +23252,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let first_line_glyphs = |bullets: &[ResolvedParagraphBullet]| {
             let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
@@ -23113,6 +23303,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: indent,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
         let bullets = [char_bullet_for(shape_id, 0, "\u{2022}")];
@@ -23169,6 +23360,7 @@ mod build_glyph_runs_wrapping_tests {
                 margin_r_emu: 0,
                 indent_emu: indent,
                 rtl: false,
+                tabs: crate::text::ParagraphTabs::DEFAULT,
             }];
             let bullets = if marked {
                 vec![char_bullet_for(shape_id, 0, "\u{2022}")]
@@ -23224,6 +23416,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: 0,
             indent_emu: indent,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs = build_glyph_runs(runs, &[], &aligns, &[], &[], &[], &scene);
         let last_line = glyph_runs
@@ -23306,6 +23499,7 @@ mod build_glyph_runs_wrapping_tests {
             margin_r_emu: mar_r,
             indent_emu: 0,
             rtl: false,
+            tabs: crate::text::ParagraphTabs::DEFAULT,
         }];
         let glyph_runs =
             build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);

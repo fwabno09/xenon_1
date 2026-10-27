@@ -138,7 +138,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, CapsKind, ColorSpec,
     ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
-    UnderlineKind, WrapKind,
+    TabAlignKind, UnderlineKind, WrapKind,
 };
 use xenon_raster::backend::{TextDecoration, TextWarpBand, TextWarpPreset};
 use xenon_raster::glyph::font_summary;
@@ -2016,6 +2016,115 @@ pub struct ResolvedParagraphAlign {
     /// shared attribute reader parses an integer); PowerPoint and
     /// LibreOffice both write `1`.
     pub rtl: bool,
+    /// Where this paragraph's literal Tabs stop ([`ParagraphTabs`]): `defTabSz` through the same tiers as the margins, `a:tabLst` from the paragraph's
+    /// own `a:pPr`.
+    pub tabs: ParagraphTabs,
+}
+
+/// The most custom tab stops one paragraph's [`ParagraphTabs`] keeps (PowerPoint's ruler allows 32; the widest list in the corpus has three).
+pub const MAX_TAB_STOPS: usize = 8;
+
+/// One inch in EMU: PowerPoint's default tab interval (`a:pPr@defTabSz` when nothing authors it).
+pub const DEFAULT_TAB_SIZE_EMU: i64 = 914_400;
+
+/// Where one paragraph's literal Tabs stop -- measured on PowerPoint's own lab (`tools/ppt-calibration/gen_tab_decks.py` + `report_tabs.py`, 28 cases):
+///
+/// * the **default stops** are every `defTabSz` (`default_emu`) from the TEXT ORIGIN -- the text body's left inset edge, not `marL` -- and exist only
+///   PAST the paragraph's last custom stop: a paragraph with `<a:tab pos="180pt"/>` has no stop at 72 pt, a second Tab goes to the next default stop after
+///   180 pt (216), not to 180 + 72;
+/// * a Tab goes to the NEXT stop strictly past the pen: a pen standing exactly on a stop (`marL` 72 pt, a leading Tab) goes to the one after it (144);
+/// * the hanging indent's `marL` is a left stop while the pen is still short of it (`marL="108pt" indent="-36pt"`, `Q:<Tab>` lands on 108);
+/// * a custom stop's alignment (`l`, `r`, `ctr`) places the text after the Tab against the stop (its right edge, its centre).
+///
+/// `Copy` so the type rides [`ResolvedParagraphAlign`] unchanged: a fixed array of [`MAX_TAB_STOPS`], the first `count` valid, ascending by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParagraphTabs {
+    /// `a:pPr@defTabSz`, resolved through the same tiers as the margins; [`DEFAULT_TAB_SIZE_EMU`] when nothing authors it (or it is not positive).
+    pub default_emu: i64,
+    /// `a:pPr/a:tabLst`: the custom stops `(pos, alignment)` from the text origin, ascending; only the first [`Self::count`] are valid.
+    pub stops: [(i64, TabAlignKind); MAX_TAB_STOPS],
+    /// How many of [`Self::stops`] are valid.
+    pub count: u8,
+}
+
+impl ParagraphTabs {
+    /// No custom stop, the one-inch default interval: what a paragraph that authors nothing about tabs has.
+    pub const DEFAULT: Self = Self {
+        default_emu: DEFAULT_TAB_SIZE_EMU,
+        stops: [(0, TabAlignKind::Left); MAX_TAB_STOPS],
+        count: 0,
+    };
+
+    /// The valid custom stops.
+    #[must_use]
+    pub fn custom(&self) -> &[(i64, TabAlignKind)] {
+        &self.stops[..usize::from(self.count).min(MAX_TAB_STOPS)]
+    }
+
+    /// The stop a Tab reaches from `pen_emu` (measured from the text origin): the smallest stop STRICTLY past the pen among the custom stops, the
+    /// hanging indent's `mar_l_emu` (a left stop) and the default stops past the last custom one. `None` only for a pen so far out that no stop is
+    /// representable (REL-REQ-5: never a panic).
+    #[must_use]
+    pub fn next_stop(&self, pen_emu: i64, mar_l_emu: i64) -> Option<(i64, TabAlignKind)> {
+        let mut best: Option<(i64, TabAlignKind)> = None;
+        let mut consider = |pos: i64, align: TabAlignKind| {
+            if pos > pen_emu && best.map_or(true, |(b, _)| pos < b) {
+                best = Some((pos, align));
+            }
+        };
+        for &(pos, align) in self.custom() {
+            consider(pos, align);
+        }
+        consider(mar_l_emu, TabAlignKind::Left);
+        if self.default_emu > 0 {
+            let floor = self
+                .custom()
+                .iter()
+                .map(|&(pos, _)| pos)
+                .fold(pen_emu, i64::max);
+            if let Some(next) = floor
+                .div_euclid(self.default_emu)
+                .checked_add(1)
+                .and_then(|k| k.checked_mul(self.default_emu))
+            {
+                consider(next, TabAlignKind::Left);
+            }
+        }
+        best
+    }
+}
+
+impl Default for ParagraphTabs {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// One paragraph's own `a:pPr/a:tabLst`, as [`ParagraphTabs`] keeps it: the first [`MAX_TAB_STOPS`] stops with a non-negative position, sorted, and
+/// `default_emu` as given (callers pass the resolved `defTabSz`).
+fn paragraph_tabs(para: &Paragraph, default_emu: i64) -> ParagraphTabs {
+    let mut tabs = ParagraphTabs::DEFAULT;
+    if default_emu > 0 {
+        tabs.default_emu = default_emu;
+    }
+    let mut stops: Vec<(i64, TabAlignKind)> = para
+        .props
+        .as_ref()
+        .and_then(|p| p.tab_lst.as_ref())
+        .map(|list| {
+            list.stops
+                .iter()
+                .filter(|stop| stop.pos >= 0)
+                .map(|stop| (stop.pos, stop.algn.unwrap_or(TabAlignKind::Left)))
+                .collect()
+        })
+        .unwrap_or_default();
+    stops.sort_by_key(|&(pos, _)| pos);
+    for (slot, stop) in tabs.stops.iter_mut().zip(stops.iter()) {
+        *slot = *stop;
+    }
+    tabs.count = u8::try_from(stops.len().min(MAX_TAB_STOPS)).unwrap_or(0);
+    tabs
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -2070,6 +2179,10 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 margin_r_emu,
                 indent_emu,
                 rtl: para.props.as_ref().and_then(|p| p.rtl).unwrap_or(false),
+                tabs: paragraph_tabs(
+                    para,
+                    para.props.as_ref().and_then(|p| p.def_tab_sz).unwrap_or(0),
+                ),
             })
         })
         .collect()
@@ -2319,6 +2432,9 @@ fn resolve_shape_paragraph_aligns_with_chain(
             // the master's `p:bodyStyle` levels.
             let rtl =
                 resolve_attr_emu("rtl", b"rtl", direct.and_then(|p| p.rtl.map(i64::from))) != 0;
+            // `@defTabSz` rides the same tiers (an unauthored one resolves to `0`, which [`paragraph_tabs`] reads as the one-inch default).
+            let def_tab_emu =
+                resolve_attr_emu("defTabSz", b"defTabSz", direct.and_then(|p| p.def_tab_sz));
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
@@ -2327,6 +2443,7 @@ fn resolve_shape_paragraph_aligns_with_chain(
                 margin_r_emu,
                 indent_emu,
                 rtl,
+                tabs: paragraph_tabs(para, def_tab_emu),
             })
         })
         .collect()
@@ -6624,17 +6741,27 @@ fn resolve_paragraph_text_runs(
                 })
                 .unwrap_or(placeholder_kern_centipt);
             let kerning = kern_centipt > 0 && sz_centipt >= kern_centipt;
-            let shaped = RustybuzzShaper.shape_kerned_except(
-                CARLITO_REGULAR,
-                &shapeable_text(&display_text),
-                kerning,
-                crate::fonts::kern_exemptions_for_font(CARLITO_REGULAR),
+            // A literal Tab leaves its placeholder glyph in the shaped run ([`xenon_layout::shape::ShapedGlyphEmu::is_tab`], advance `0`): the
+            // line pass (`render::expand_tab_stops`) gives it the distance to the next stop. A run with no Tab shapes exactly as before.
+            let glyphs_emu = xenon_layout::shape::shape_with_tab_markers(
+                &display_text,
+                |segment| {
+                    let shaped = RustybuzzShaper.shape_kerned_except(
+                        CARLITO_REGULAR,
+                        &shapeable_text(segment),
+                        kerning,
+                        crate::fonts::kern_exemptions_for_font(CARLITO_REGULAR),
+                    )?;
+                    Some(
+                        shaped
+                            .glyphs
+                            .iter()
+                            .map(|g| g.to_emu(i64::from(sz_centipt), upem))
+                            .collect(),
+                    )
+                },
+                0,
             )?;
-            let glyphs_emu = shaped
-                .glyphs
-                .iter()
-                .map(|g| g.to_emu(i64::from(sz_centipt), upem))
-                .collect();
             Some(ResolvedTextRun {
                 shape_id: shape.id,
                 paragraph_index,
@@ -13759,5 +13886,133 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    /// `ParagraphTabs::next_stop`, one assertion per PowerPoint lab case (`tools/ppt-calibration/gen_tab_decks.py`: every number is the edge PowerPoint's export
+    /// has for the text after the Tab, in points from the text origin).
+    #[test]
+    fn next_stop_follows_powerpoints_default_custom_and_hanging_stops() {
+        const PT: i64 = 12_700;
+        let default = ParagraphTabs::DEFAULT;
+        let stop = |tabs: &ParagraphTabs, pen_pt: f64, mar_l_pt: i64| {
+            tabs.next_stop((pen_pt * PT as f64) as i64, mar_l_pt * PT)
+                .map(|(pos, _)| pos / PT)
+        };
+        // Default stops every 72 pt from the text origin; the next one STRICTLY past the pen (a pen on a stop goes to the one after it).
+        assert_eq!(stop(&default, 0.0, 0), Some(72), "a leading Tab");
+        assert_eq!(stop(&default, 36.0, 36), Some(72), "marL 36 pt");
+        assert_eq!(
+            stop(&default, 72.0, 72),
+            Some(144),
+            "marL 72 pt: the pen is ON a stop"
+        );
+        assert_eq!(stop(&default, 108.0, 108), Some(144), "marL 108 pt");
+        assert_eq!(
+            stop(&default, 235.2, 0),
+            Some(288),
+            "16 letters of text first (the pen at 235 pt)"
+        );
+        // The hanging indent's marL is a stop while the pen is short of it.
+        assert_eq!(
+            stop(&default, 0.0, 36),
+            Some(36),
+            "marL 36 pt, hanging: a leading Tab"
+        );
+        assert_eq!(
+            stop(&default, 96.6, 108),
+            Some(108),
+            "marL 108 pt, hanging: after a short label"
+        );
+        assert_eq!(
+            stop(&default, 111.0, 18),
+            Some(144),
+            "marL 18 pt, hanging: a long label is past it"
+        );
+        // A smaller `defTabSz`.
+        let small = ParagraphTabs {
+            default_emu: 36 * PT,
+            ..ParagraphTabs::DEFAULT
+        };
+        assert_eq!(stop(&small, 0.0, 0), Some(36));
+        assert_eq!(
+            stop(&small, 117.6, 0),
+            Some(144),
+            "pen at 117.6 pt: 108 is behind it"
+        );
+        // Custom stops: no default stop BEFORE the last custom one; after it, the next multiple of the interval.
+        let mut custom = ParagraphTabs::DEFAULT;
+        custom.stops[0] = (180 * PT, TabAlignKind::Left);
+        custom.count = 1;
+        assert_eq!(
+            stop(&custom, 0.0, 0),
+            Some(180),
+            "no default stop at 72 or 144"
+        );
+        assert_eq!(
+            stop(&custom, 180.0, 0),
+            Some(216),
+            "past the custom stop: the default interval (3 x 72), not 180 + 72"
+        );
+        assert_eq!(stop(&custom, 216.0, 0), Some(288));
+        assert_eq!(
+            stop(&custom, 66.0, 36),
+            Some(180),
+            "marL 36 is behind a label that ends at 66 pt"
+        );
+        let mut two = ParagraphTabs::DEFAULT;
+        two.stops[0] = (36 * PT, TabAlignKind::Left);
+        two.stops[1] = (180 * PT, TabAlignKind::Right);
+        two.count = 2;
+        assert_eq!(stop(&two, 0.0, 0), Some(36));
+        assert_eq!(
+            two.next_stop(36 * PT, 0),
+            Some((180 * PT, TabAlignKind::Right)),
+            "the second stop keeps its alignment"
+        );
+        // A custom stop BEFORE the pen (and before marL): the defaults start after it.
+        let mut early = ParagraphTabs::DEFAULT;
+        early.stops[0] = (20 * PT, TabAlignKind::Left);
+        early.count = 1;
+        assert_eq!(stop(&early, 36.0, 36), Some(72));
+    }
+
+    /// `paragraph_tabs` keeps a paragraph's own `a:tabLst` sorted, at most [`MAX_TAB_STOPS`] of them, and falls back to one inch for a missing or
+    /// non-positive `defTabSz`.
+    #[test]
+    fn paragraph_tabs_sorts_the_list_and_defaults_the_interval() {
+        use xenon_model::tree::{TabList, TabStop};
+        let stop = |pos: i64, algn: Option<TabAlignKind>| TabStop {
+            pos,
+            algn,
+            unknown_attrs: Vec::new(),
+            at: at(),
+        };
+        let mut props = para_props_with_align(None);
+        props.tab_lst = Some(TabList {
+            stops: vec![
+                stop(2_286_000, Some(TabAlignKind::Right)),
+                stop(457_200, None),
+                stop(-5, None),
+            ],
+            at: at(),
+        });
+        let mut para = para_with_align(None, Vec::new());
+        para.props = Some(props);
+        let tabs = paragraph_tabs(&para, 0);
+        assert_eq!(tabs.default_emu, DEFAULT_TAB_SIZE_EMU);
+        assert_eq!(
+            tabs.custom(),
+            &[
+                (457_200, TabAlignKind::Left),
+                (2_286_000, TabAlignKind::Right)
+            ],
+            "sorted, the negative position dropped, a missing alignment is left"
+        );
+        assert_eq!(paragraph_tabs(&para, 457_200).default_emu, 457_200);
+        assert_eq!(paragraph_tabs(&para, -1).default_emu, DEFAULT_TAB_SIZE_EMU);
+        assert_eq!(
+            paragraph_tabs(&para_with_align(None, Vec::new()), 0),
+            ParagraphTabs::DEFAULT
+        );
     }
 }
