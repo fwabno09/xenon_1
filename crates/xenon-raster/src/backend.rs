@@ -2884,21 +2884,64 @@ fn quad_ellipse_transform(quad: &QuadPath) -> Transform {
 }
 
 /// The ellipse inscribed in `quad`'s true parallelogram: a unit circle
-/// (Bezier-approximated by [`PathBuilder::push_oval`]) with
-/// [`quad_ellipse_transform`] applied to its control points — exact,
-/// not an approximation, since cubic Beziers are affine-invariant (the
-/// image of a Bezier curve under an affine map is exactly the Bezier
-/// curve of the mapped control points). The control points are
-/// transformed into device space *before* filling/stroking (rather than
-/// passing the transform to `fill_path`/`stroke_path` directly), so a
-/// hairline `width_px` stroke stays a constant device-pixel width
-/// regardless of the quad's aspect ratio — the same posture
-/// [`quad_path`]'s already-device-space corners give `fill_quad`/
+/// ([`push_unit_circle`]) with [`quad_ellipse_transform`] applied to its
+/// control points — exact, not an approximation, since cubic Beziers are
+/// affine-invariant (the image of a Bezier curve under an affine map is
+/// exactly the Bezier curve of the mapped control points). The control
+/// points are transformed into device space *before* filling/stroking
+/// (rather than passing the transform to `fill_path`/`stroke_path`
+/// directly), so a hairline `width_px` stroke stays a constant
+/// device-pixel width regardless of the quad's aspect ratio — the same
+/// posture [`quad_path`]'s already-device-space corners give `fill_quad`/
 /// `stroke_quad`.
+///
+/// **Not [`PathBuilder::push_oval`] on the unit circle, which this used to
+/// be.** `push_oval` is conics split into quadratic Beziers at a tolerance
+/// of 0.25 in the path's OWN units, so on a radius-1 circle it is eight
+/// quads, each bulging `+0.31%` of the radius at its middle, and scaling
+/// the path up scales the bulge with it: 1.6 px on the 528 px semi-axis of
+/// `lo_sd_crop-to-shape`'s ellipse-cropped picture, where PowerPoint and
+/// LibreOffice are round to 0.02%. Built at device size `push_oval` would
+/// have split finer, but the affine-invariance above needs the unit circle,
+/// so the unit circle itself is now eight cubics.
 fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
-    pb.push_oval(Rect::from_xywh(-1.0, -1.0, 2.0, 2.0)?);
+    push_unit_circle(&mut pb);
     pb.finish()?.transform(quad_ellipse_transform(quad))
+}
+
+/// The unit circle as eight cubic Beziers, one per 45 degrees, round to about
+/// a millionth of the radius. It starts at the rightmost point and runs
+/// toward `+y` (clockwise on screen), as `push_oval` did, because a dashed
+/// outline's phase starts there.
+///
+/// Each cubic goes from `p` to `q`, 45 degrees on, with its handles along the
+/// circle's tangents there (`(-y, x)`) at the length `(4 / 3) * tan(pi / 16)`.
+fn push_unit_circle(pb: &mut PathBuilder) {
+    use std::f32::consts::FRAC_1_SQRT_2 as C;
+    const HANDLE: f32 = 0.265_216_5;
+    let points = [
+        (1.0, 0.0),
+        (C, C),
+        (0.0, 1.0),
+        (-C, C),
+        (-1.0, 0.0),
+        (-C, -C),
+        (0.0, -1.0),
+        (C, -C),
+    ];
+    pb.move_to(1.0, 0.0);
+    for (&(px, py), &(qx, qy)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        pb.cubic_to(
+            px - HANDLE * py,
+            py + HANDLE * px,
+            qx + HANDLE * qy,
+            qy - HANDLE * qx,
+            qx,
+            qy,
+        );
+    }
+    pb.close();
 }
 
 /// A closed straight-edge polygon inscribed in `quad`'s true
@@ -3013,11 +3056,11 @@ fn quad_curve_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tiny_
 /// The standard cubic-Bezier constant for a one-quarter-turn circular (or,
 /// scaled per axis, elliptical) arc: `4/3 * (sqrt(2) - 1)`. The same
 /// value every mainstream 2D graphics library uses for this exact
-/// approximation (including, internally, `tiny_skia::PathBuilder::
-/// push_oval` — [`quad_ellipse_path`]'s own building block) — not
-/// independently re-derived here, just reused for
+/// approximation — not independently re-derived here, just reused for
 /// [`quad_round_rect_path`]'s own hand-built corner arcs, which need a
-/// *per-axis* radius `push_oval` itself has no parameter for.
+/// *per-axis* radius `PathBuilder::push_oval` itself has no parameter for.
+/// (`tiny_skia`'s own `push_oval` is NOT a four-cubic circle: it is conics
+/// split into quads, see [`quad_ellipse_path`].)
 pub(crate) const QUARTER_ARC_KAPPA: f32 = 0.552_284_75;
 
 /// A closed rounded-rectangle path inscribed in `quad`'s true
@@ -5646,6 +5689,100 @@ mod tests {
             px(10, 10),
             [0, 0, 0, 255],
             "the ellipse's center must be filled"
+        );
+    }
+
+    /// The largest departure of a path's curves from the ellipse centred at `(cx, cy)` with semi-axes `(a, b)`, as a fraction of the
+    /// radius: every curve is sampled 64 times and the point's normalised radius `sqrt(((x - cx) / a)^2 + ((y - cy) / b)^2)` compared with 1.
+    fn max_ellipse_departure(path: &tiny_skia::Path, cx: f32, cy: f32, a: f32, b: f32) -> f32 {
+        use tiny_skia::PathSegment;
+        let mut cur = (0.0f32, 0.0f32);
+        let mut worst = 0.0f32;
+        let mut check = |x: f32, y: f32| {
+            let r = (((x - cx) / a).powi(2) + ((y - cy) / b).powi(2)).sqrt();
+            worst = worst.max((r - 1.0).abs());
+        };
+        for seg in path.segments() {
+            match seg {
+                PathSegment::MoveTo(p) | PathSegment::LineTo(p) => {
+                    check(p.x, p.y);
+                    cur = (p.x, p.y);
+                }
+                PathSegment::QuadTo(c, p) => {
+                    for i in 1..=64 {
+                        let t = i as f32 / 64.0;
+                        let u = 1.0 - t;
+                        check(
+                            u * u * cur.0 + 2.0 * u * t * c.x + t * t * p.x,
+                            u * u * cur.1 + 2.0 * u * t * c.y + t * t * p.y,
+                        );
+                    }
+                    cur = (p.x, p.y);
+                }
+                PathSegment::CubicTo(c1, c2, p) => {
+                    for i in 1..=64 {
+                        let t = i as f32 / 64.0;
+                        let u = 1.0 - t;
+                        let (w0, w1, w2, w3) =
+                            (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                        check(
+                            w0 * cur.0 + w1 * c1.x + w2 * c2.x + w3 * p.x,
+                            w0 * cur.1 + w1 * c1.y + w2 * c2.y + w3 * p.y,
+                        );
+                    }
+                    cur = (p.x, p.y);
+                }
+                PathSegment::Close => {}
+            }
+        }
+        worst
+    }
+
+    /// **An ellipse is round at any size.** The path used to be tiny-skia's `push_oval` on a UNIT circle scaled up afterwards, and `push_oval` is
+    /// conics split into quads at a tolerance of 0.25 *units*: on a radius-1 circle that is eight quads, each bulging `+0.31%` of the radius
+    /// at its middle (1.6 px on the 528 px semi-axis of `lo_sd_crop-to-shape`'s ellipse-cropped picture, where PowerPoint and LibreOffice
+    /// are round to 0.02%). Eight cubic Beziers are round to a millionth, so the departure is held to 0.002% here: a circle of radius 300
+    /// px and a 1000 x 400 ellipse.
+    #[test]
+    fn an_ellipse_path_is_round_to_a_few_millionths_at_any_size() {
+        let circle = QuadPath {
+            corners: [(0.0, 0.0), (600.0, 0.0), (600.0, 600.0), (0.0, 600.0)],
+        };
+        let path = quad_ellipse_path(&circle).expect("a circle path");
+        let worst = max_ellipse_departure(&path, 300.0, 300.0, 300.0, 300.0);
+        assert!(worst < 2.0e-5, "the circle departs from round by {worst}");
+        let wide = QuadPath {
+            corners: [(10.0, 20.0), (1010.0, 20.0), (1010.0, 420.0), (10.0, 420.0)],
+        };
+        let path = quad_ellipse_path(&wide).expect("an ellipse path");
+        let worst = max_ellipse_departure(&path, 510.0, 220.0, 500.0, 200.0);
+        assert!(worst < 2.0e-5, "the ellipse departs from round by {worst}");
+    }
+
+    /// The path still starts at the ellipse's rightmost point and runs toward the bottom (clockwise on screen): the start and direction
+    /// `push_oval` drew, which a dashed outline's phase depends on.
+    #[test]
+    fn an_ellipse_path_starts_at_the_right_and_runs_clockwise() {
+        use tiny_skia::PathSegment;
+        let quad = QuadPath {
+            corners: [(100.0, 50.0), (500.0, 50.0), (500.0, 250.0), (100.0, 250.0)],
+        };
+        let path = quad_ellipse_path(&quad).expect("an ellipse path");
+        let mut segments = path.segments();
+        let Some(PathSegment::MoveTo(start)) = segments.next() else {
+            panic!("the path opens with a move");
+        };
+        assert!(
+            (start.x - 500.0).abs() < 1e-3 && (start.y - 150.0).abs() < 1e-3,
+            "starts at the right-hand extreme, got {start:?}"
+        );
+        let first_end = match segments.next() {
+            Some(PathSegment::CubicTo(_, _, p) | PathSegment::QuadTo(_, p)) => p,
+            other => panic!("the first curve ends at a point, got {other:?}"),
+        };
+        assert!(
+            first_end.x < 500.0 && first_end.y > 150.0,
+            "heads toward the bottom first, ends at {first_end:?}"
         );
     }
 

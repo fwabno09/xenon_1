@@ -4,6 +4,47 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **An ellipse is round: eight cubic Beziers instead of `push_oval` on a unit
+  circle (`lo_sd_crop-to-shape` 0.440 -> 0.095, past LibreOffice's 0.105;
+  corpus 555.176 -> 554.047, -1.13 over 318 slides)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  `quad_ellipse_path` built every ellipse as `PathBuilder::push_oval` of the
+  radius-1 circle and scaled its control points up to the shape (a cubic is
+  affine-invariant, which is why the unit circle). tiny-skia's `push_oval` is
+  not cubics: it is conics split into quadratic Beziers by `AutoConicToQuads`
+  at a tolerance of 0.25 in the path's OWN units, never fewer than two quads
+  per quarter, so on a radius-1 circle it is eight quads, each bulging
+  `(cos 22.5 deg + 1 / cos 22.5 deg) / 2 - 1 = +0.3136%` of the radius at its
+  middle, and the scale-up scales the bulge: 1.6 px on the 528 px semi-axis
+  of the ellipse-cropped picture that exposed it. **Found by measuring the
+  silhouette.** `lo_sd_crop-to-shape` is one 1056 x 594 px picture clipped to
+  an `ellipse` on a black photo; its difference map against PowerPoint's
+  export was a one-pixel rim around the whole outline while LibreOffice's was
+  clean. The coverage-weighted left edge of every 30th row, as the normalised
+  radius rho of the exact ellipse the shape's EMU box defines
+  (`sqrt(((x - cx) / a)^2 + ((y - cy) / b)^2)`): PowerPoint 1.0000 +- 0.0003,
+  LibreOffice 1.0001, **this engine up to 1.0034, in a ripple whose peaks sit
+  at the parametric angles +-22.5 and +-67.5 degrees (the middle of each 45
+  degree quad) and whose zeros are the vertices**. The same bulge was in every
+  ellipse, fill, outline, picture clip and gradient, `lo_sd_crop-to-shape`
+  being merely the largest one in the corpus. `push_unit_circle` builds the
+  unit circle as eight cubics (handle `(4 / 3) tan(pi / 16) = 0.2652165`,
+  round to about a millionth), starting at the rightmost point and running
+  toward +y exactly as `push_oval` did (a dashed outline's phase starts
+  there; pinned by a test). Corpus, all 3,383 points: 3,065 byte-identical, 318
+  changed, **292 better (-1.189 in all), 21 worse (+0.059 in all, the worst
+  `aascu...5864` slide 14 +0.014), 5 equal to four decimals, -1.129 in all**.
+  Against LibreOffice (`lo_run.py`): `lo_sd_crop-to-shape` goes from behind to
+  ahead, four ties on the shape-gallery slides become wins and
+  `lo_sd_slide-section-test_s13` slips from ahead to behind by a hair, so the
+  count behind stays 129 and its margin falls from 5.68 to 5.23. Tests: two in
+  `backend.rs`: `an_ellipse_path_is_round_to_a_few_millionths_at_any_size` (the
+  path's curves sampled 64 times each, a circle of radius 300 and a 1000 x 400
+  ellipse held to 2e-5 of the radius; the quads departed by 0.0031 before) and
+  `an_ellipse_path_starts_at_the_right_and_runs_clockwise`. Full workspace with
+  the local corpus linked: 3,483 passed, 11 failed, the same 11 real-file tests
+  that fail at the parent commit, none new.
+
 - **A picture-filled run of text repeats its tile at a whole-pixel period,
   from the shape's exact corner, with the tile resampled to that size
   (`lo_oox_tdf139618_WordArtBitmapFill` 9.410 -> 7.853, -1.56)** (branch
