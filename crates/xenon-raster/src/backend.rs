@@ -948,6 +948,19 @@ pub enum TextWarpPreset {
     /// the band is flush with the rect's **bottom** at the centre and
     /// rises towards both edges, so the line dips in the middle.
     CanDown,
+    /// `textTriangle` — one band on the rect's bottom edge whose top edge
+    /// is a tent: `a * h` below the rect's top at either side edge, flush
+    /// with it at the horizontal centre, straight between (`a = adj /
+    /// 100000`). Measured in PowerPoint on a row of capital H's: top =
+    /// `a * h * |2t - 1|`, bottom = `h`, at `adj` 25000, 50000 and 75000.
+    Triangle,
+    /// `textTriangleInverted` — one band flush with the rect's top whose
+    /// bottom edge is a point: `a * h` down at either side edge, the
+    /// rect's bottom at the centre, straight between: bottom = `h * (1 -
+    /// (1 - a) * |2t - 1|)`, `a = adj / 100000`, measured at `adj` 0,
+    /// 25000, 50000, 75000 and 100000 (where it is the rect's whole
+    /// height, a plain band).
+    TriangleInverted,
 }
 
 /// One period of the wave [`TextWarpPreset::Wave1`] and its three
@@ -3423,6 +3436,20 @@ impl TextWarpBand {
                 } else {
                     let lower = h - a * bulge;
                     (lower - band, lower)
+                }
+            }
+            TextWarpPreset::Triangle | TextWarpPreset::TriangleInverted => {
+                let h = frame_h;
+                let a = self.adj.clamp(0, 100_000) as f32 / 100_000.0;
+                let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
+                // `|2t - 1|`: 1 at either rect edge, 0 at the centre, and
+                // extrapolated (not clamped) past the edges like every
+                // other envelope here.
+                let v = (2.0 * t - 1.0).abs();
+                if self.preset == TextWarpPreset::Triangle {
+                    (a * v * h, h)
+                } else {
+                    (0.0, h * (1.0 - (1.0 - a) * v))
                 }
             }
         }
@@ -8836,6 +8863,73 @@ mod tests {
             band: 0,
         }
         .envelope_at(t * SLIDE2_W, SLIDE2_W, SLIDE2_H)
+    }
+
+    /// `textTriangle` and `textTriangleInverted`, against the stems of a row of capital H's PowerPoint itself laid out in a 700 x 300 px frame
+    /// (`tools/ppt-calibration/gen_warp_decks.py` + `report_warp_envelope.py`: the flat tops and bottoms of the stems ARE the envelope). Every pair
+    /// is `(x / w, edge / h)` read from the export; the stems quantise `h` to a third of a percent.
+    #[test]
+    fn triangle_envelopes_match_the_stems_powerpoint_laid_out() {
+        const W: f32 = 700.0;
+        const H: f32 = 300.0;
+        let edge = |preset, adj, t: f32| {
+            TextWarpBand {
+                preset,
+                adj,
+                band: 0,
+            }
+            .envelope_at(t * W, W, H)
+        };
+        let near = |got: f32, want: f32, what: &str| {
+            assert!(
+                (got / H - want).abs() < 0.006,
+                "{what}: {} h, PowerPoint's {want} h",
+                got / H
+            );
+        };
+        // `textTriangleInverted`: flat top, bottom a point -- `a` of the height at either side edge, the whole height at the centre.
+        for (adj, t, bottom) in [
+            (50_000, 0.1179, 0.6167),
+            (50_000, 0.4279, 0.9267),
+            (50_000, 0.6764, 0.8233),
+            (50_000, 0.9864, 0.5133),
+            (25_000, 0.1079, 0.4133),
+            (25_000, 0.2179, 0.5767),
+            (25_000, 0.5664, 0.9000),
+            (25_000, 0.8779, 0.4333),
+            (75_000, 0.0693, 0.7867),
+            (75_000, 0.2064, 0.8533),
+            (75_000, 0.7793, 0.8600),
+            (0, 0.4193, 0.8400),
+            (0, 0.7121, 0.5767),
+            (100_000, 0.4136, 1.0),
+        ] {
+            let (top, lower) = edge(TextWarpPreset::TriangleInverted, adj, t);
+            assert_eq!(top, 0.0, "inverted top at adj {adj}");
+            near(lower, bottom, &format!("inverted bottom, adj {adj}, t {t}"));
+        }
+        // `textTriangle`: flat bottom, top a tent -- `a` of the height down at either side edge, flush with the rect at the centre.
+        for (adj, t, top) in [
+            (50_000, 0.0693, 0.4300),
+            (50_000, 0.2064, 0.2933),
+            (50_000, 0.3236, 0.1767),
+            (50_000, 0.6221, 0.1233),
+            (50_000, 0.8979, 0.4000),
+            (25_000, 0.1707, 0.1667),
+            (25_000, 0.4136, 0.0433),
+            (25_000, 0.8979, 0.2000),
+            (75_000, 0.2050, 0.4433),
+        ] {
+            let (upper, lower) = edge(TextWarpPreset::Triangle, adj, t);
+            near(upper, top, &format!("triangle top, adj {adj}, t {t}"));
+            assert_eq!(lower, H, "triangle bottom at adj {adj}");
+        }
+        // Past the rect's edge the point keeps going (extrapolated, like every envelope here), never clamped into a kink.
+        let (_, below) = edge(TextWarpPreset::TriangleInverted, 50_000, -0.1);
+        assert!(
+            below < 0.5 * H,
+            "the bottom edge keeps falling away past the left edge: {below}"
+        );
     }
 
     /// The four wave presets' envelopes, against the ink PowerPoint

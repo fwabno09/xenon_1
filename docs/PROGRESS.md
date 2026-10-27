@@ -4,6 +4,44 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`textTriangle` and `textTriangleInverted` WordArt are modelled, from PowerPoint's
+  own layout of a controlled deck (1 slide, corpus 534.927 -> 533.472)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). `lo_sd_tdf114848`
+  slide 1 sets a 54 pt Cambria line under `textTriangleInverted`: PowerPoint's
+  baseline runs from y = 649 at the left down to 680 under the middle and back up
+  to 650, and the engine painted the line flat (4.47 blur over the line's region).
+  **The measurement is a lab, not the one slide**: `gen_warp_decks.py` writes a deck
+  with one frame of known size per case holding a row of capital H's (flat tops and
+  bottoms, vertical stems) under a preset and an `adj`; `report_warp_envelope.py`
+  reads each stem's ink top and bottom in PowerPoint's export, which IS the
+  envelope at the stem's x (the exporter harness runs it; ~1 minute a deck).
+  Results, as fractions of the frame (`t = x / w`, `a = adj / 100000`, default
+  50 000): **`textTriangleInverted`: top 0, bottom `h * (1 - (1 - a) * |2t - 1|)`**
+  (the side edges at `a` of the height, the point at the full height; adj 0, 25 000,
+  50 000, 75 000 and 100 000 all measured, 100 000 being a plain band);
+  **`textTriangle`: top `h * a * |2t - 1|`, bottom `h`** (adj 25 000, 50 000 and
+  75 000 measured: the two are NOT mirror images in `adj`). The same lab found the
+  fit rule the engine already follows (the line's ink, plus the advance of a
+  trailing space, fills the frame's width; insets and `spAutoFit` do not enter) and
+  that two paragraphs get one band each (not modelled: such a shape declines, as
+  before). New `TextWarpPreset::Triangle` / `TriangleInverted` (envelope in
+  `xenon-raster::backend`, names, default and band count in `xenon-core::text`).
+  **Corpus, all 3,383 points: 3,382 byte-identical, 1 changed:** `lo_sd_tdf114848`
+  5.883 -> 4.428 (the line's region 4.47 -> 3.02; what is left is the glyphs, the
+  gradient fill and a ~1% wider line than PowerPoint's). Tests:
+  `triangle_envelopes_match_the_stems_powerpoint_laid_out` (23 `(x/w, edge/h)`
+  pairs read from the lab exports), `the_triangle_presets_resolve_with_their_adj_and_one_band`
+  and `tests/render_word_art_triangle_e2e.rs` (the line's lowest ink row in four
+  windows against the export: 649/659/680/650; the parent render had 675 in all
+  four). **Open**: `textRingInside` / `textRingOutside` (`tdf114848` slide 2, the two
+  rings hold 3.0 of its 7.73) are a POLAR mapping, not a vertical envelope: the lab
+  shows two bands (the first half of the line on the upper arc, upright; the
+  second half on the lower arc, upside-down), the letters turning with the ring;
+  the other presets (`textChevron`, `textSlantUp`, `textFade*`, `textCascade*`,
+  `textInflate*`) are vertical envelopes and are one lab case each. Full workspace
+  with the local corpus linked: 3,509 passed, 11 failed, the same 11 real-file tests
+  that fail at the parent commit, none new.
+
 - **A metafile is played back the way GDI does, at the pixels it is shown in:
   whole-pixel rules, rectangles and polygons on rounded device coordinates,
   integer pen widths, whole-pixel font sizes and baselines (7 slides, none

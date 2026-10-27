@@ -4736,6 +4736,8 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         "textWave4" => TextWarpPreset::Wave4,
         "textCanUp" => TextWarpPreset::CanUp,
         "textCanDown" => TextWarpPreset::CanDown,
+        "textTriangle" => TextWarpPreset::Triangle,
+        "textTriangleInverted" => TextWarpPreset::TriangleInverted,
         _ => return None,
     };
     // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`, or `adj1` for the six
@@ -4749,6 +4751,7 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         TextWarpPreset::Wave1 | TextWarpPreset::Wave2 => WAVE_DEFAULT_ADJ,
         TextWarpPreset::DoubleWave1 | TextWarpPreset::Wave4 => DOUBLE_WAVE_DEFAULT_ADJ,
         TextWarpPreset::CanUp | TextWarpPreset::CanDown => CAN_DEFAULT_ADJ,
+        TextWarpPreset::Triangle | TextWarpPreset::TriangleInverted => TRIANGLE_DEFAULT_ADJ,
     });
     Some((preset, adj))
 }
@@ -4761,7 +4764,9 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
 /// what it does).
 fn warp_adj_guide_name(preset: TextWarpPreset) -> &'static str {
     match preset {
-        TextWarpPreset::DeflateInflate => "adj",
+        TextWarpPreset::DeflateInflate
+        | TextWarpPreset::Triangle
+        | TextWarpPreset::TriangleInverted => "adj",
         TextWarpPreset::Wave1
         | TextWarpPreset::Wave2
         | TextWarpPreset::DoubleWave1
@@ -4790,6 +4795,10 @@ const DOUBLE_WAVE_DEFAULT_ADJ: i32 = 6_500;
 /// measurement: the band sags `0.095 h` away from the rect edge it is
 /// flush with at the centre.
 const CAN_DEFAULT_ADJ: i32 = 9_500;
+
+/// `textTriangle` / `textTriangleInverted`'s own default `adj`: the side edges sit at half the rect's height (measured in PowerPoint, see
+/// [`xenon_raster::backend::TextWarpPreset::TriangleInverted`]).
+const TRIANGLE_DEFAULT_ADJ: i32 = 50_000;
 
 /// Every `(shape, paragraph)` in this slide's own shape tree that paints
 /// into a WordArt envelope band, with the band it paints into.
@@ -4857,7 +4866,9 @@ fn word_art_band_count(preset: TextWarpPreset) -> usize {
         | TextWarpPreset::DoubleWave1
         | TextWarpPreset::Wave4
         | TextWarpPreset::CanUp
-        | TextWarpPreset::CanDown => 1,
+        | TextWarpPreset::CanDown
+        | TextWarpPreset::Triangle
+        | TextWarpPreset::TriangleInverted => 1,
     }
 }
 
@@ -13426,6 +13437,34 @@ mod tests {
                 shape_word_art_warp(&shape),
                 Some((preset, adj)),
                 "{prst} with an empty avLst"
+            );
+        }
+    }
+
+    /// `textTriangle` / `textTriangleInverted` resolve with the default `adj` of 50 000 (the side edges at half the height), read their authored `adj`
+    /// under the name `adj`, and are one band for one line.
+    #[test]
+    fn the_triangle_presets_resolve_with_their_adj_and_one_band() {
+        for (prst, preset) in [
+            ("textTriangle", TextWarpPreset::Triangle),
+            ("textTriangleInverted", TextWarpPreset::TriangleInverted),
+        ] {
+            let shape = shape_with_prst_tx_warp(&format!(
+                "<a:prstTxWarp prst=\"{prst}\"><a:avLst/></a:prstTxWarp>"
+            ));
+            assert_eq!(
+                shape_word_art_warp(&shape),
+                Some((preset, 50_000)),
+                "{prst}"
+            );
+            assert_eq!(word_art_band_count(preset), 1, "{prst}");
+            let authored = shape_with_prst_tx_warp(&format!(
+                "<a:prstTxWarp prst=\"{prst}\"><a:avLst><a:gd name=\"adj\" fmla=\"val 25000\"/></a:avLst></a:prstTxWarp>"
+            ));
+            assert_eq!(
+                shape_word_art_warp(&authored),
+                Some((preset, 25_000)),
+                "{prst} with an authored adj"
             );
         }
     }
