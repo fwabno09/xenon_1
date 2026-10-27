@@ -453,3 +453,49 @@ fn a_charts_own_theme_override_supplies_its_minor_latin_slot() {
         "the deck's other chart frames declare no override at all, got {without_override}"
     );
 }
+
+/// Σ (255 - the mean of the channels) over the NEUTRAL pixels (channels within 25 of one another: black text, not the teal bars) of the region -- the
+/// ink of the labels in it, in grey levels.
+fn neutral_ink(width: u32, pixels: &[u8], region: (u32, u32, u32, u32)) -> f64 {
+    let (x0, y0, x1, y1) = region;
+    let mut ink = 0.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * width + x) * 4) as usize;
+            let (r, g, b) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+            if r.max(g).max(b) - r.min(g).min(b) < 25 {
+                ink += 255.0 - (f64::from(r) + f64::from(g) + f64::from(b)) / 3.0;
+            }
+        }
+    }
+    ink
+}
+
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 5: a 3-D column chart in Lucida Sans Unicode, bold 14 pt data labels (`dLbls`
+/// `b="1"`) and bold category labels (`catAx` `b="1"`, turned 45 degrees). Lucida has no bold file: PowerPoint smears the regular face a pixel to the right
+/// and keeps its advances (`tools/ppt-calibration/report_chart_bold.py`), where this renderer set the labels in DejaVu Sans Bold -- wider, and 19% and 55%
+/// more ink than PowerPoint's export in the two regions below (`PPTX_PNG's/poi_aascu..._5864/slide5.png`: 667 118 and 893 255 grey levels).
+/// REQ: CHT-REQ-1 (chart text weight on a real fixture)
+#[test]
+fn real_lucida_bold_chart_text_is_the_regular_face_smeared_not_the_dejavu_bold() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx")
+    else {
+        return;
+    };
+    let (w, h, pixels) = render_slide_n(&bytes, 5);
+    assert_eq!((w, h), (960, 720));
+    // (region, PowerPoint's ink, the least and the most of it this renderer may have). The data labels are the regular smeared 1 px (1.025 of PowerPoint's
+    // at this commit); the category labels are turned and stay the regular, unsmeared (0.926: PowerPoint's bold adds 18% there).
+    for (region, powerpoint, least, most) in [
+        ((70, 95, 640, 250), 667_118.0, 0.95, 1.08),
+        ((330, 548, 960, 640), 893_255.0, 0.85, 1.05),
+    ] {
+        let ink = neutral_ink(w, &pixels, region);
+        assert!(
+            (least * powerpoint..=most * powerpoint).contains(&ink),
+            "ink in {region:?} is {ink:.0} grey levels, PowerPoint's export has {powerpoint:.0} ({:.3}x)",
+            ink / powerpoint
+        );
+    }
+}

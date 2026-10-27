@@ -4,6 +4,43 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A bold chart label in a face with one weight is the regular face smeared a pixel to the right, not the stand-in's
+  bold file (1 slide, corpus 533.472 -> 531.845)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). **Found from the worst-slide list**: `poi_aascu` slide 5 (4.04), a 3-D column chart in Lucida Sans Unicode
+  with bold 14 pt data labels and bold category labels. Lucida ships no bold; slide text already keeps its bold runs
+  on the regular face (`authored_face_has_no_bold`) and smears it, but the CHART text asked `resolve_face(family, bold)`
+  and got DejaVu Sans Bold: wider than the line PowerPoint laid out and 1.19x (data labels) and 1.55x (category
+  labels) the ink of its export; the same chart with `b="0"` scored 2.65. **Measured, not guessed**: a lab,
+  `gen_chart_bold_decks.py` (copies of that deck with the data labels' size and weight replaced, 10 to 72 pt, 13 to 96 px
+  to the em) and `report_chart_bold.py` (PowerPoint's regular export against its bold one: the added ink over the ink
+  runs of the regular, an estimator that recovers a smear put in by this renderer to 3%). **PowerPoint smears the
+  regular glyph 1.08, 1.04, 1.04, 0.90, 1.16, 1.53 and 2.21 px to the right at 10, 14, 20, 28, 36, 48 and 72 pt**: a
+  device pixel up to an em of about 42 px, a 42nd of the em from there up (left edges stay: a shifted union fits the
+  bold labels with an error of 0.056 against 0.118 for the regular alone and 0.112 for a two-sided one). It is NOT the
+  slide-text law (1.5 px wherever PowerPoint hints): chart text is not hinted. New `GlyphRunPaint::unhinted_synthetic_bold`
+  (a field in all 49 literals), the law in `xenon-raster` (`chart_synthetic_bold_smear`), and in `xenon-core`
+  `chart_text_face` (the family's bold file, except Lucida's: the regular stand-in, so the regular's advances stay the
+  line's) used for every chart text role (title lines, category / value / legend faces, `label_face_weighted`);
+  `text_styled` sets the flag for exactly that face. **A label turned 45 degrees is deliberately not smeared**:
+  PowerPoint's bold adds only 17 to 22% of ink to a turned label at every size from 10 to 28 pt (a straight one 58% at
+  10 pt, 18% at 28; 10 to 13% at 90 degrees) and a shifted union fits it in no direction, while this renderer's
+  turned regular text is already 10% heavier than PowerPoint's, so it stays the regular face (the straight law on
+  it scored 2.50 on the slide, none 2.41). **Score against physics**: the slide's blur is least at a straight smear of
+  0.6 to 0.8 px (a sigma = 2 blur forgives lighter ink), but the ink, the sigma = 0 and the sigma = 0.7 comparisons
+  of the same labels all put it at 1.0 to 1.1 px, which is what PowerPoint does and what is used (the cost on the slide
+  is under 0.05). **Corpus, all 3,383 points: 3,382 byte-identical, 1 changed:** `poi_aascu...5864` slide 5 4.039 ->
+  2.413 (data labels' ink 1.187 -> 1.025 of PowerPoint's, category labels 1.552 -> 0.926). Tests: raster
+  `a_chart_labels_synthetic_bold_is_a_pixel_and_then_a_42nd_of_the_em` (Ahem squares at 14 to 96 px; red without the
+  pixel floor), core `a_bold_lucida_chart_text_is_the_regular_face_and_any_other_family_its_bold_file`, and
+  `chart_e2e.rs` `real_lucida_bold_chart_text_is_the_regular_face_smeared_not_the_dejavu_bold` (the two label
+  regions' ink against the export: red, 1.187x, with the old selection). **Open**: `text_rotated` (the 90 degree
+  labels) ignores the axis weight altogether (regular face, `bold: false`): PowerPoint bolds them, but no corpus
+  chart has a bold 90 degree category axis (census: only `aascu` slides 5 and 7 turn bold labels, and slide 7's
+  face is not Lucida); the Lucida slides' own ink is on PowerPoint's (median 1.002 over 38 slides), the bold-text
+  ones (`GeomLec1` slides 9, 12, 13, `aascu` slide 32) being 4 to 5% light: the slide-text smear (1.5 px) is worth
+  re-measuring with the run-count estimator. Full workspace with the local corpus linked: 3,512 passed, 11
+  failed, the same 11 real-file tests that fail at the parent commit, none new.
+
 - **`textTriangle` and `textTriangleInverted` WordArt are modelled, from PowerPoint's
   own layout of a controlled deck (1 slide, corpus 534.927 -> 533.472)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). `lo_sd_tdf114848`

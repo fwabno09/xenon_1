@@ -633,6 +633,13 @@ pub struct GlyphRunPaint {
     /// available. `false` paints exactly as this type always has (fill
     /// only) in either case.
     pub bold: bool,
+    /// The run's face has ONE weight and PowerPoint bolds it itself, in text it does not hint: a chart's (a bold label in Lucida Sans Unicode). With
+    /// [`Self::bold`] and a [`Self::font_bytes`] of the REGULAR face each glyph is drawn together with a copy of itself shifted right, so every stem
+    /// grows to the right while the left edges and the pen stay where they were -- what [`GlyphZones::synthetic_bold`] does for fitted slide text, which
+    /// smears 1.5 px wherever PowerPoint hints (below [`GlyphZones::HINTED_BELOW_PPEM`]). A chart label's smear is a device pixel up to an em of 42 px and
+    /// a 42nd of the em above it (`crate::render::chart_synthetic_bold_smear`). Set for upright labels only: PowerPoint's bold adds less ink to a label turned
+    /// 45 degrees (18% against 58% at 10 pt), and this renderer's turned regular text is already 10% heavier than its regular, so a turned label stays regular.
+    pub unhinted_synthetic_bold: bool,
     /// The paragraph's own resolved `a:rPr@i`
     /// (`xenon_core::text::ResolvedRunStyle::italic`) — same "real
     /// weight file wins, faux transform is only the [`Self::font_bytes`]

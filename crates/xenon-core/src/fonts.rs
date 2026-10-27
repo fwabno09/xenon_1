@@ -590,7 +590,7 @@ static LUCIDA_FACE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
 /// Whether `font_bytes` IS the Lucida stand-in (the very slice [`lucida_metric_dejavu`] returned: the shaping seam is handed it by address). A face
 /// that was never built is no run's face, so nothing is built to find out.
-fn is_lucida_metric_dejavu(font_bytes: &[u8]) -> bool {
+pub(crate) fn is_lucida_metric_dejavu(font_bytes: &[u8]) -> bool {
     LUCIDA_FACE.get().is_some_and(|face| {
         face.len() == font_bytes.len() && std::ptr::eq(face.as_ptr(), font_bytes.as_ptr())
     })

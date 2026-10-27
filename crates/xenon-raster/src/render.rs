@@ -5237,11 +5237,16 @@ fn paint_glyph_run(
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
     // A face with ONE weight (`GlyphZones::synthetic_bold`) is bolded by PowerPoint itself: the regular's glyph and a copy of it a smear to its
-    // right, in one fill. The bold stroke above is the fallback for a run with no font of its own; this is for a real one.
-    let synthetic_bold_smear_px = (run.bold
-        && has_font_override
-        && run.glyph_zones.is_some_and(|zones| zones.synthetic_bold))
-    .then(|| synthetic_bold_smear(ppem));
+    // right, in one fill. The bold stroke above is the fallback for a run with no font of its own; this is for a real one. A chart's text is not
+    // hinted whatever its size and has a law of its own (`GlyphRunPaint::unhinted_synthetic_bold`).
+    let synthetic_bold_smear_px = if !(run.bold && has_font_override) {
+        None
+    } else if run.glyph_zones.is_some_and(|zones| zones.synthetic_bold) {
+        Some(synthetic_bold_smear(ppem))
+    } else {
+        run.unhinted_synthetic_bold
+            .then(|| chart_synthetic_bold_smear(ppem))
+    };
     let apply_faux_italic = !has_font_override && run.italic;
     // **PowerPoint's fitted text** (`GlyphRunPaint::glyph_zones`): the
     // substitute's glyph heights land on the heights the authored face reaches,
@@ -5896,6 +5901,19 @@ fn synthetic_bold_smear(ppem: f32) -> f32 {
     } else {
         ppem * SYNTHETIC_BOLD_SMEAR_EM
     }
+}
+
+/// How far PowerPoint smears the glyphs of a synthetic bold CHART label (`GlyphRunPaint::unhinted_synthetic_bold`) to the right, in device pixels:
+/// [`CHART_SYNTHETIC_BOLD_SMEAR_FLOOR_PX`] while an em is under 42 px, and from there a [`CHART_SYNTHETIC_BOLD_SMEAR_EM`] of the em. Read off PowerPoint's
+/// own exports of Lucida Sans Unicode data labels, regular against bold (the added ink over the number of ink runs, which recovers a smear put in by this
+/// renderer to 3%; `tools/ppt-calibration/gen_chart_bold_decks.py`, `report_chart_bold.py`): 1.08, 1.04, 1.04, 0.90, 1.16, 1.53 and 2.21 px at 10, 14, 20,
+/// 28, 36, 48 and 72 pt (13 to 96 px to the em).
+const CHART_SYNTHETIC_BOLD_SMEAR_FLOOR_PX: f32 = 1.0;
+const CHART_SYNTHETIC_BOLD_SMEAR_EM: f32 = 1.0 / 42.0;
+
+/// The smear of a synthetic bold chart label at an em of `ppem` device pixels.
+fn chart_synthetic_bold_smear(ppem: f32) -> f32 {
+    (ppem * CHART_SYNTHETIC_BOLD_SMEAR_EM).max(CHART_SYNTHETIC_BOLD_SMEAR_FLOOR_PX)
 }
 
 /// `path` with every point moved `dx` pixels to the right (along the text's own x axis: the path is in the run's frame).
@@ -7664,6 +7682,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7812,6 +7831,7 @@ mod tests {
             text_image: None,
             highlight: None,
             baseline_from_line_index: None,
+            unhinted_synthetic_bold: false,
         };
         let render = |run: GlyphRunPaint| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8004,6 +8024,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8125,6 +8146,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8226,6 +8248,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8332,6 +8355,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8453,6 +8477,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -8540,6 +8565,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8648,6 +8674,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8895,6 +8922,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let rightmost_ink_column = |n: usize| -> u32 {
             let png = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -9011,6 +9039,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let large_run = GlyphRunPaint {
             width_scale_pct1000: 100_000,
@@ -9036,6 +9065,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -9197,6 +9227,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let text = run(TEXT_LINE, 0, 0, None);
         // Precisely what the old bullet pass produced: the exact-EMU solve
@@ -9409,6 +9440,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -9521,6 +9553,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -9638,6 +9671,7 @@ mod tests {
             symbol_bullet: None,
             warp: Some(band),
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let dark_rows = |png_bytes: &[u8]| -> (usize, usize) {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -9767,6 +9801,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -9869,6 +9904,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -10027,6 +10063,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -10166,6 +10203,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -10268,6 +10306,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -10301,6 +10340,119 @@ mod tests {
              the identical run with underline == None: plain={plain} \
              underlined={underlined}"
         );
+    }
+
+    /// **A chart label's synthetic bold is a smear of its own** (`GlyphRunPaint::unhinted_synthetic_bold`: Lucida Sans Unicode's chart text, measured on
+    /// PowerPoint's regular and bold exports of the same labels at 10 to 72 pt): a device pixel while an em is under 42 px, a 42nd of the em from there up.
+    /// Ahem's glyphs are one-em squares, so the smear is how much more ink a row of one has. A run that is not bold, and one that is bold but not flagged
+    /// (a face with a bold file of its own), are not smeared.
+    #[test]
+    fn a_chart_labels_synthetic_bold_is_a_pixel_and_then_a_42nd_of_the_em() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let square =
+            crate::glyph::glyph_id_for_char(font_test_data::AHEM, 'X').expect("Ahem has an X");
+        // (size in centipoints, the glyph's em in px at 96 dpi, the smear): 14 px and 40 px take the one-pixel floor, 48, 64 and 96 px a 42nd of the em.
+        for (sz_centipt, ppem, smear) in [
+            (1050i32, 14.0f32, 1.0f32),
+            (3000, 40.0, 1.0),
+            (3600, 48.0, 48.0 / 42.0),
+            (4800, 64.0, 64.0 / 42.0),
+            (7200, 96.0, 96.0 / 42.0),
+        ] {
+            let glyph = xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: u32::from(square),
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            };
+            // The ink on the middle row of the glyph, in pixels of width.
+            let ink = |bold: bool, flagged: bool| -> f32 {
+                let run = GlyphRunPaint {
+                    width_scale_pct1000: 100_000,
+                    glyph_zones: None,
+                    italic_correction: None,
+                    outline_fit: None,
+                    text_top_emu: 0,
+                    line_index: 0,
+                    sz_centipt,
+                    color: Rgba8::BLACK,
+                    bold,
+                    italic: false,
+                    font_bytes: Some(font_test_data::AHEM),
+                    underline: TextDecoration::None,
+                    strike: TextDecoration::None,
+                    baseline_shift_pct1000: 0,
+                    line_start_offset_emu: 0,
+                    line_top_offset_emu: 0,
+                    baseline_from_line_index: None,
+                    glyphs: vec![glyph],
+                    shadow: None,
+                    highlight: None,
+                    symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
+                    unhinted_synthetic_bold: flagged,
+                };
+                let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                    &resolved,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    SCALE_FX_ONE,
+                    Rgba8::WHITE,
+                    &[],
+                    &[(id, run)],
+                    font_test_data::AHEM,
+                )
+                .expect("renders");
+                let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes[..]));
+                let mut reader = decoder.read_info().expect("valid PNG");
+                let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+                reader.next_frame(&mut buf).expect("decode frame");
+                let dark = |x: usize, y: usize| 1.0 - f32::from(buf[(y * 200 + x) * 4]) / 255.0;
+                let rows: Vec<usize> = (0..200)
+                    .filter(|&y| (0..200).any(|x| dark(x, y) > 0.0))
+                    .collect();
+                assert!(!rows.is_empty(), "{sz_centipt}: the glyph paints");
+                let middle = rows[rows.len() / 2];
+                (0..200).map(|x| dark(x, middle)).sum()
+            };
+            let plain = ink(false, false);
+            assert!(
+                (plain - ppem).abs() < 0.2,
+                "{sz_centipt}: Ahem's square is an em wide: {plain} px of ink against {ppem}"
+            );
+            // The rasteriser covers a pixel in quarters: the smear to within an eighth.
+            let bold = ink(true, true);
+            assert!(
+                (bold - plain - smear).abs() < 0.13,
+                "{sz_centipt}: a synthetic bold chart glyph is {smear} px wider: plain {plain}, bold {bold}"
+            );
+            assert!(
+                (ink(true, false) - plain).abs() < f32::EPSILON,
+                "{sz_centipt}: a bold run of a face with a bold of its own is not smeared"
+            );
+            assert!(
+                (ink(false, true) - plain).abs() < f32::EPSILON,
+                "{sz_centipt}: a run that is not bold is not smeared"
+            );
+        }
     }
 
     /// **A synthetic bold run is each glyph smeared to the right** (`GlyphZones::synthetic_bold`: what PowerPoint does to a face with one
@@ -10373,6 +10525,7 @@ mod tests {
                     symbol_bullet: None,
                     warp: None,
                     text_image: None,
+                    unhinted_synthetic_bold: false,
                 };
                 let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
                     &resolved,
@@ -10482,6 +10635,7 @@ mod tests {
                 symbol_bullet: None,
                 warp: None,
                 text_image: None,
+                unhinted_synthetic_bold: false,
             };
             let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
                 &resolved,
@@ -10606,6 +10760,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
             &resolved,
@@ -10707,6 +10862,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -10816,6 +10972,7 @@ mod tests {
             warp: None,
             text_image: None,
             baseline_from_line_index: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |highlight: Option<Rgba8>| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -10966,6 +11123,7 @@ mod tests {
                     warp: None,
                     text_image: None,
                     baseline_from_line_index: None,
+                    unhinted_synthetic_bold: false,
                 },
             )],
             font_test_data::AHEM,
@@ -11051,6 +11209,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -11188,6 +11347,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -11313,6 +11473,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -11422,6 +11583,7 @@ mod tests {
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

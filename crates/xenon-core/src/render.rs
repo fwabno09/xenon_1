@@ -4950,6 +4950,7 @@ fn table_cell_paint_additions(
                                 symbol_bullet: None,
                                 warp: None,
                                 text_image: None,
+                                unhinted_synthetic_bold: false,
                             },
                         ));
                     }
@@ -5105,6 +5106,7 @@ fn table_cell_paint_additions(
                                 symbol_bullet: outline,
                                 warp: None,
                                 text_image: None,
+                                unhinted_synthetic_bold: false,
                             },
                         ));
                     }
@@ -6920,6 +6922,18 @@ fn chart_text_family(
         .map_or(FontFamily::Carlito, family_for_typeface)
 }
 
+/// The face chart text of `family` is measured and shaped with at weight `bold`: the family's own bold file -- except for Lucida Sans Unicode, which
+/// ships none. PowerPoint bolds that one by smearing the REGULAR face (`GlyphRunPaint::unhinted_synthetic_bold`, which `ChartPaintCtx::text_styled` sets
+/// for it), so the regular's advances stay the line's; DejaVu Sans Bold in its place measured wider than the line PowerPoint laid out and drew 1.19x
+/// (data labels) and 1.55x (category labels) the ink of its export on `poi_aascu` slide 5.
+fn chart_text_face(family: FontFamily, bold: bool) -> &'static [u8] {
+    resolve_face(
+        family,
+        bold && family != FontFamily::DejaVuSansLucida,
+        false,
+    )
+}
+
 /// Shaped text width in EMU at `sz_centipt` in `face` — used only to
 /// horizontally center a category/legend label against its own anchor
 /// point (a bar's own slot center, a data point's own x position, a
@@ -7148,9 +7162,10 @@ impl ChartPaintCtx<'_> {
     /// legend entry whose own style asks for bold selects the real bold
     /// file of the same family, exactly as ordinary shape text does
     /// (`text_run_to_glyph_run`), rather than taking a faux-bold stroke
-    /// over the regular one.
+    /// over the regular one (see [`chart_text_face`] for the one family
+    /// that has none).
     fn label_face_weighted(&self, bold: bool) -> &'static [u8] {
-        resolve_face(self.label_family, bold, false)
+        chart_text_face(self.label_family, bold)
     }
 
     /// The face a category label is measured and shaped with: the chart's label family at the category axis' own weight.
@@ -7552,6 +7567,7 @@ impl ChartPaintCtx<'_> {
                 text_image: None,
                 highlight: None,
                 baseline_from_line_index: None,
+                unhinted_synthetic_bold: false,
             },
         ));
         id
@@ -7569,6 +7585,11 @@ impl ChartPaintCtx<'_> {
     /// [`CHART_ROT_LABEL_CAP_MID_PCT`]; it rotates about its own centre
     /// ([`shape_local_transform`]), so the centre is solved for from the
     /// rotated end vector `(W/2, cap_mid - H/2)`.
+    ///
+    /// **A bold Lucida label stays the regular face here, unsmeared**
+    /// ([`chart_text_face`]): PowerPoint's bold adds 18% ink to a turned
+    /// label at 10 pt (a straight one 58%), and this renderer's turned
+    /// regular text is already 10% heavier than PowerPoint's.
     fn text_rotated_45(
         &mut self,
         end_x: i64,
@@ -7633,6 +7654,7 @@ impl ChartPaintCtx<'_> {
                 text_image: None,
                 highlight: None,
                 baseline_from_line_index: None,
+                unhinted_synthetic_bold: false,
             },
         ));
         id
@@ -7703,7 +7725,10 @@ impl ChartPaintCtx<'_> {
     /// (`text_run_to_glyph_run`). `xenon_raster::render::
     /// paint_glyph_run` applies its faux-bold stroke only when
     /// `font_bytes` is `None`, so passing the real file is also what
-    /// keeps a bold chart title from being double-weighted.
+    /// keeps a bold chart title from being double-weighted. The one
+    /// face with no bold file, Lucida Sans Unicode, is handed over as its
+    /// regular and flagged (`unhinted_synthetic_bold`): the painter
+    /// smears it the way PowerPoint does ([`chart_text_face`]).
     fn text_styled(
         &mut self,
         x: i64,
@@ -7771,6 +7796,7 @@ impl ChartPaintCtx<'_> {
                 text_image: None,
                 highlight: None,
                 baseline_from_line_index: None,
+                unhinted_synthetic_bold: bold && crate::fonts::is_lucida_metric_dejavu(face),
             },
         ));
         id
@@ -11188,12 +11214,11 @@ fn chart_paint_additions(
                         // `c:title/c:txPr`, else the chart's own theme
                         // chain -- is the fallback for one that does not,
                         // which is every auto-generated title.
-                        let face = resolve_face(
+                        let face = chart_text_face(
                             para.style.latin.as_deref().map_or(title_family, |tf| {
                                 family_for_typeface(tf)
                             }),
                             bold,
-                            false,
                         );
                         chart_wrap_lines(&para.text, sz, wrap_emu, face)
                             .into_iter()
@@ -11224,12 +11249,12 @@ fn chart_paint_additions(
                 chart.val_style.bold.unwrap_or(false),
             )
         };
-        let cat_face = resolve_face(label_family, cat_bold, false);
-        let val_face = resolve_face(label_family, val_bold, false);
+        let cat_face = chart_text_face(label_family, cat_bold);
+        let val_face = chart_text_face(label_family, val_bold);
         // The legend's own size and weight, over the chart space's.
         let legend_sz = chart.legend_style.sz_centipt.unwrap_or(label_sz);
         let legend_bold = chart.legend_style.bold.unwrap_or(false);
-        let legend_face = resolve_face(label_family, legend_bold, false);
+        let legend_face = chart_text_face(label_family, legend_bold);
         let horizontal_bars = matches!(chart.kind, ChartKind::BarCol { horizontal: true });
         let label_gap_emu = chart_text_gap_emu(label_sz);
         let label_line_emu = chart_text_line_emu(label_sz);
@@ -12518,6 +12543,7 @@ fn diagram_shape_glyph_runs(
                         warp: None,
                         text_image: None,
                         baseline_from_line_index: None,
+                        unhinted_synthetic_bold: false,
                     },
                 ));
             }
@@ -12606,6 +12632,7 @@ fn diagram_shape_glyph_runs(
                 // mechanism `fix/bullet-baseline-ppem-rounding` added for
                 // it, so the diagram bullet uses it too.
                 baseline_from_line_index: Some(line_index),
+                unhinted_synthetic_bold: false,
             },
         ));
     }
@@ -15295,6 +15322,7 @@ fn build_glyph_runs(
                 symbol_bullet: bullet_outline,
                 warp: None,
                 text_image: None,
+                unhinted_synthetic_bold: false,
             },
         ));
     }
@@ -16931,6 +16959,7 @@ fn wrap_single_run_paragraph(
                     symbol_bullet: None,
                     warp: None,
                     text_image: None,
+                    unhinted_synthetic_bold: false,
                 },
             ));
         }
@@ -17244,6 +17273,7 @@ fn wrap_multi_run_paragraph(
                         symbol_bullet: None,
                         warp: None,
                         text_image: None,
+                        unhinted_synthetic_bold: false,
                     },
                 ));
             }
@@ -17598,6 +17628,7 @@ fn text_run_to_glyph_run(
             symbol_bullet: None,
             warp: None,
             text_image: None,
+            unhinted_synthetic_bold: false,
         },
     )
 }
@@ -24693,6 +24724,7 @@ mod justify_line_tests {
                 symbol_bullet: None,
                 warp: None,
                 text_image: None,
+                unhinted_synthetic_bold: false,
             },
         )
     }
@@ -25886,6 +25918,36 @@ mod chart_text_style_tests {
             series: Vec::new(),
         });
         assert!(sample_bar_layout(&combo).is_none(), "a combo overlay");
+    }
+
+    /// **A bold chart text in Lucida Sans Unicode is set in the REGULAR stand-in**: Lucida has no bold file, PowerPoint smears the regular
+    /// (`GlyphRunPaint::unhinted_synthetic_bold`, set by `ChartPaintCtx::text_styled` for exactly this face) and keeps its advances, where DejaVu Sans Bold
+    /// was wider and drew 1.2x to 1.6x the ink of PowerPoint's export. A family with a bold file of its own still takes it.
+    #[test]
+    fn a_bold_lucida_chart_text_is_the_regular_face_and_any_other_family_its_bold_file() {
+        let lucida = FontFamily::DejaVuSansLucida;
+        let regular = resolve_face(lucida, false, false);
+        assert!(std::ptr::eq(chart_text_face(lucida, false), regular));
+        assert!(
+            std::ptr::eq(chart_text_face(lucida, true), regular),
+            "bold Lucida keeps the regular face and its advances"
+        );
+        assert!(
+            crate::fonts::is_lucida_metric_dejavu(chart_text_face(lucida, true)),
+            "and it is the face `text_styled` recognises"
+        );
+        let carlito = FontFamily::Carlito;
+        assert!(std::ptr::eq(
+            chart_text_face(carlito, true),
+            resolve_face(carlito, true, false)
+        ));
+        assert!(!std::ptr::eq(
+            chart_text_face(carlito, true),
+            chart_text_face(carlito, false)
+        ));
+        assert!(!crate::fonts::is_lucida_metric_dejavu(chart_text_face(
+            carlito, true
+        )));
     }
 
     /// `poi_bar-chart.pptx`'s chart part (a horizontal bar chart, 18 pt text, a title, a right legend).
