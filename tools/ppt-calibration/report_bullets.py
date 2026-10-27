@@ -13,6 +13,7 @@ import csv
 import os
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 from PIL import Image
@@ -85,7 +86,7 @@ def measure(img, direction, y0, y1, size_pt):
 
 
 def engine_png(k):
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bu_tmp.png")
+    out = os.path.join(tempfile.gettempdir(), "report_bullets_render.png")
     subprocess.run([exe, "render", os.path.join(deck_dir, "bullets.pptx"), "--slide", str(k), "--scale", "1.0", "-o", out], capture_output=True, timeout=300)
     return grey(out)
 
