@@ -1800,16 +1800,27 @@ fn detects_an_unclaimed_line_width_bundled_into_the_same_fresh_ln_as_a_claimed_c
     );
 }
 
-/// `set_shape_shadow_and_reserialize`'s own doc comment states plainly that
-/// any OTHER `CT_EffectList` child already present ("`a:glow`/
-/// `a:reflection`/`a:softEdge`/…") "is discarded, not merged with" when a
-/// shadow is written. This is therefore a REAL, documented, single-call
-/// fidelity loss -- and `ShapeShadowSet`'s contract deliberately does not
-/// absorb it: the detector reports the vanished `a:glow` rather than
-/// laundering it into `explained` alongside the shadow the caller did ask
-/// for. Shape `id=9` carries exactly that pre-existing `a:glow`.
+/// **A sibling effect SURVIVES a shadow edit** -- and this test used to
+/// assert the opposite, which is the point worth recording.
+///
+/// `set_shape_shadow_and_reserialize` used to rebuild `a:effectLst`
+/// from the one `ShadowWrite` it was given, so writing a shadow onto a
+/// shape that already carried an `a:glow`, an `a:reflection` or an
+/// `a:softEdge` DELETED it. That was documented, and this test pinned
+/// it from the detector's side: the vanished `a:glow` had to be
+/// reported as unexplained rather than laundered into `explained`
+/// alongside the shadow the caller did ask for. The detector was
+/// right; the emitter was not.
+///
+/// It no longer happens. `crate::emit::render_effect_lst_bytes` carries
+/// every effect the edit does not name across verbatim, so a shadow
+/// edit against shape `id=9`'s pre-existing `a:glow` leaves it exactly
+/// where it was -- which means there is no `ElementRemoved` to detect
+/// and no loss to report. Asserted both ways round, because "the delta
+/// is absent" and "the contract absorbed it" look identical from the
+/// `unexplained` list alone.
 #[test]
-fn detects_a_wholesale_discarded_sibling_effect_as_unexplained() {
+fn a_sibling_effect_survives_a_shadow_edit() {
     let original = sppr_fixture_pkg();
     let target = shape_target(9);
     let edited = set_shape_shadow_and_reserialize(
@@ -1819,6 +1830,38 @@ fn detects_a_wholesale_discarded_sibling_effect_as_unexplained() {
         Some(shadow("000000", 50_800)),
     )
     .expect("edit must succeed");
+
+    // The glow is still in the slide, checked in the XML rather than
+    // inferred from an empty delta list. (The package is deflated, so
+    // a substring search over the .pptx bytes would prove nothing.)
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_xml = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+    let slide_xml = String::from_utf8_lossy(&slide_xml);
+    // Scoped to THIS shape: the fixture has several shadowed shapes, so
+    // a document-wide search would compare the glow against some other
+    // shape's `a:outerShdw` and prove nothing.
+    let from = slide_xml
+        .find(r#"name="ShadowWithGlow""#)
+        .expect("the fixture's glow-bearing shape");
+    let sp = &slide_xml[from..from + slide_xml[from..].find("</p:sp>").expect("its end")];
+    assert!(
+        sp.contains("<a:glow"),
+        "the pre-existing a:glow must survive a shadow edit:
+{sp}"
+    );
+    // And in ECMA's own order: CT_EffectList runs glow before outerShdw.
+    let glow = sp.find("<a:glow").expect("a:glow");
+    let shdw = sp.find("<a:outerShdw").expect("a:outerShdw");
+    assert!(glow < shdw, "a:glow must precede a:outerShdw:
+{sp}");
 
     let summary = detect_losses(
         &original,
@@ -1830,13 +1873,23 @@ fn detects_a_wholesale_discarded_sibling_effect_as_unexplained() {
     .expect("detect_losses must succeed");
 
     assert!(
-        summary
+        !summary
             .unexplained
             .iter()
             .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:glow")),
-        "the wholesale-discarded a:glow must be reported as unexplained \
-         fidelity loss, not absorbed by the shadow contract: {:?}",
+        "nothing removed the a:glow, so nothing should report it: {:?}",
         summary.unexplained
+    );
+    // And the contract did not quietly absorb it either -- `a:glow` is
+    // not in `ShapeShadowSet`'s clauses, so had it moved it would have
+    // landed in `unexplained`, not `explained`.
+    assert!(
+        !summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:glow")),
+        "the shadow contract must not cover a:glow at all: {:?}",
+        summary.explained
     );
     assert!(
         summary

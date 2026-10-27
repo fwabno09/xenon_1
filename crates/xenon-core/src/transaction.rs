@@ -404,6 +404,8 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_shape_adjust",
     "set_shape_name",
     "set_shape_alt_text",
+    // An effect this engine has always PAINTED and nothing could write.
+    "set_shape_soft_edge",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -606,7 +608,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.15";
+pub(crate) const OP_SET_VERSION: &str = "0.16";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -795,6 +797,13 @@ pub(crate) enum TxnOp {
         target: String,
         shape_hex: String,
         line: ShapeLineEdit,
+    },
+    /// `set_shape_soft_edge{target, radius_emu}` — feather the
+    /// shape's outline; `null` removes the effect.
+    SetShapeSoftEdge {
+        target: String,
+        shape_hex: String,
+        radius_emu: Option<i64>,
     },
     /// `set_shape_adjust{target, adj?, adj1?, adj2?, adj3?}` — the
     /// yellow handle. Each guide optional, at least one required.
@@ -1252,6 +1261,7 @@ impl TxnOp {
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetLineAttr { op, .. } => op.name(),
+            TxnOp::SetShapeSoftEdge { .. } => "set_shape_soft_edge",
             TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
             TxnOp::SetShapeIdentity { op, .. } => op.name(),
             TxnOp::SetShapeGeometry { .. } => "set_shape_geometry",
@@ -1292,6 +1302,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { target, .. }
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetLineAttr { target, .. }
+            | TxnOp::SetShapeSoftEdge { target, .. }
             | TxnOp::SetShapeAdjust { target, .. }
             | TxnOp::SetShapeIdentity { target, .. }
             | TxnOp::SetShapeGeometry { target, .. }
@@ -1401,6 +1412,7 @@ impl TxnOp {
             | TxnOp::SetParaAttr { shape_hex, .. }
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetLineAttr { shape_hex, .. }
+            | TxnOp::SetShapeSoftEdge { shape_hex, .. }
             | TxnOp::SetShapeAdjust { shape_hex, .. }
             | TxnOp::SetShapeIdentity { shape_hex, .. }
             | TxnOp::SetShapeGeometry { shape_hex, .. }
@@ -1689,6 +1701,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_line_arrows" => parse_set_line_attr(index, body, LineAttrOp::Arrows),
         "set_shape_geometry" => parse_set_shape_geometry(index, body),
         "set_shape_adjust" => parse_set_shape_adjust(index, body),
+        "set_shape_soft_edge" => parse_set_shape_soft_edge(index, body),
         "set_shape_name" => parse_set_shape_identity(index, body, IdentityOp::Name),
         "set_shape_alt_text" => parse_set_shape_identity(index, body, IdentityOp::AltText),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
@@ -2867,6 +2880,52 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
         target,
         shape_hex,
         line,
+    })
+}
+
+/// `set_shape_soft_edge{target, radius_emu}`.
+///
+/// **`radius_emu` is required but nullable**, the same distinction
+/// `set_paragraph_align`'s own `align` makes: omitting the field is a
+/// caller mistake, since this op exists only to set a radius, while
+/// `null` is a real request to remove the effect. Collapsing the two
+/// would make a typo indistinguishable from a deliberate clear.
+fn parse_set_shape_soft_edge(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_shape_soft_edge", body)?;
+    let target = required_string(index, "set_shape_soft_edge", &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+
+    let raw = last_field(&fields, "radius_emu").ok_or_else(|| {
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_soft_edge has no \"radius_emu\" field              (use null to remove the effect)"
+        ))
+    })?;
+    let radius_emu = if raw == "null" {
+        None
+    } else {
+        let v = integer_field(index, "set_shape_soft_edge", &fields, "radius_emu")?.ok_or_else(
+            || {
+                invalid_arg(&format!(
+                    "ops[{index}].set_shape_soft_edge.radius_emu must be an integer or null"
+                ))
+            },
+        )?;
+        if v < 0 {
+            return Err(XnError::new(
+                XnCode::Range,
+                "set_shape_soft_edge",
+                format!(
+                    "E_RANGE: set_shape_soft_edge target {target}: radius_emu {v} is                      negative -- a:softEdge@rad is ECMA ST_PositiveCoordinate"
+                ),
+            ));
+        }
+        Some(v)
+    };
+
+    Ok(TxnOp::SetShapeSoftEdge {
+        target,
+        shape_hex,
+        radius_emu,
     })
 }
 
@@ -4313,6 +4372,7 @@ mod tests {
                 "set_shape_adjust",
                 "set_shape_name",
                 "set_shape_alt_text",
+                "set_shape_soft_edge",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4367,7 +4427,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.15");
+        assert_eq!(OP_SET_VERSION, "0.16");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

@@ -508,6 +508,8 @@ pub use crate::emit::{GradientKindWrite, GradientStopWrite, GradientWrite};
 pub use crate::emit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
 // The adjustment-guide and identity writes, same posture.
 pub use crate::emit::{AdjustWrite, IdentityWrite};
+// The effect slot's own two signals.
+pub use crate::emit::{ShadowEdit, SoftEdgeEdit};
 use crate::tree::GraphicFrame;
 // Own line, same posture as the cluster above: [`SpPr`] is
 // [`find_transform_container_mut`]'s own return type, this slice's addition
@@ -743,6 +745,14 @@ pub enum EditError {
     /// rather than given a geometry it never had.
     ShapeHasNoPresetGeometry {
         shape_id: ObjectId,
+    },
+    /// `set_shape_soft_edge` was given a negative radius. ECMA makes
+    /// `a:softEdge@rad` a `ST_PositiveCoordinate`, so this is the
+    /// format's own bound rather than one invented here -- the same
+    /// posture [`EditError::InvalidShadowBlur`] takes one effect over.
+    InvalidSoftEdgeRadius {
+        shape_id: ObjectId,
+        radius_emu: i64,
     },
     /// `set_shape_adjust` named a guide the shape's own preset does not
     /// define. Written, it would be a `<a:gd>` no consumer reads; this
@@ -1615,6 +1625,15 @@ impl core::fmt::Display for EditError {
             EditError::ShapeHasNoPresetGeometry { shape_id } => write!(
                 f,
                 "shape {} has no a:prstGeom, so it has no adjustment handles",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidSoftEdgeRadius {
+                shape_id,
+                radius_emu,
+            } => write!(
+                f,
+                "shape {}: soft-edge radius {radius_emu} is negative -- a:softEdge@rad is \
+                 ECMA ST_PositiveCoordinate",
                 shape_id.to_hex()
             ),
             EditError::AdjustGuideNotOnPreset {
@@ -6570,6 +6589,111 @@ fn write_shape_fill(
     Ok((final_bytes, changeset))
 }
 
+// ------------------------------------------------ shape-soft-edge edit path
+
+/// **Write one shape's soft edge** — `p:spPr/a:effectLst/a:softEdge`,
+/// the effect that feathers a shape's outline into its background.
+///
+/// **This engine has always PAINTED it** (`xenon_core::theme`'s own
+/// `resolve_slide_soft_edges`, `xenon_raster::backend::SoftEdgePaint`)
+/// and nothing could ever write one. `a:softEdge` has exactly one
+/// attribute, `rad` in EMU, and no colour tier — unlike every other
+/// effect in `CT_EffectList`, which is why this primitive takes a bare
+/// radius rather than an edit struct.
+///
+/// `radius_emu: None` REMOVES the soft edge, the same shape
+/// [`set_shape_shadow_and_reserialize_recording`] takes for its own
+/// `None`. Every other effect on the shape is carried across untouched
+/// — see [`crate::emit::render_effect_lst_bytes`] for why that is worth
+/// saying out loud.
+///
+/// # Errors
+///
+/// [`EditError::InvalidSoftEdgeRadius`] for a negative radius (ECMA
+/// makes `@rad` a `ST_PositiveCoordinate`);
+/// [`EditError::UnsupportedExistingEffect`] for a shape carrying an
+/// `a:effectDag`, the same refusal the shadow primitive makes and for
+/// the same reason; plus the usual lookup, package and XML errors.
+pub fn set_shape_soft_edge_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    radius_emu: Option<i64>,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    if let Some(radius_emu) = radius_emu {
+        if radius_emu < 0 {
+            return Err(EditError::InvalidSoftEdgeRadius {
+                shape_id,
+                radius_emu,
+            });
+        }
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    {
+        let shape = find_shape(&lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?;
+        let sp_pr = shape
+            .sp_pr
+            .as_ref()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        let (_, existing_effect_dag) = crate::lift::scan_sp_pr_effect(&tree, sp_pr.at.node);
+        if existing_effect_dag.is_some() {
+            return Err(EditError::UnsupportedExistingEffect { shape_id });
+        }
+    };
+
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        &EditKind::ShapeEffects {
+            shadow: ShadowEdit::Untouched,
+            soft_edge: match radius_emu {
+                Some(radius_emu) => SoftEdgeEdit::Set { radius_emu },
+                None => SoftEdgeEdit::Clear,
+            },
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!("{part_name}: shape identity resolved during lookup but not during re-emit"),
+    })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(shape_pr_node_path(shape_id, "/effectLst/softEdge")),
+    )?;
+    Ok((final_bytes, changeset))
+}
+
 // --------------------------------------------------- shape-adjust edit path
 
 /// Which `a:avLst` guides a preset defines -- **asked of PowerPoint,
@@ -7848,7 +7972,23 @@ pub fn set_shape_shadow_and_reserialize_recording(
     };
 
     let new_part_bytes =
-        emit_edited_part(&tree, &lifted, shape_id, &EditKind::ShapeShadow { write }).ok_or_else(
+        emit_edited_part(
+            &tree,
+            &lifted,
+            shape_id,
+            &EditKind::ShapeEffects {
+                shadow: match write {
+                    Some(w) => ShadowEdit::Set(w),
+                    None => ShadowEdit::Clear,
+                },
+                // This op speaks only to the shadow. It used to rebuild
+                // `a:effectLst` from scratch, which silently dropped any
+                // other effect the shape carried; `Untouched` is what
+                // stops that.
+                soft_edge: SoftEdgeEdit::Untouched,
+            },
+        )
+        .ok_or_else(
             || EditError::Internal {
                 detail: format!(
                     "{part_name}: shape identity resolved during lookup but not during re-emit"

@@ -147,6 +147,7 @@ use xenon_model::edit::{
     set_paragraph_bullet_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
     set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
     set_shape_adjust_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
+    set_shape_soft_edge_and_reserialize_recording,
     set_shape_geometry_and_reserialize_recording,
     set_shape_identity_and_reserialize_recording, set_shape_line_and_reserialize_recording,
     AdjustWrite, IdentityWrite,
@@ -2802,6 +2803,28 @@ impl Engine {
         self.adopt_mutation("set_shape_line", bytes, unit)
     }
 
+    /// `set_shape_soft_edge`: feather one shape's outline, or
+    /// `None` to remove the effect.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part or shape that does not resolve,
+    /// `E_MUTATION_REJECTED` for a negative radius or an `a:effectDag`.
+    pub fn set_shape_soft_edge(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        radius_emu: Option<i64>,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = set_shape_soft_edge_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            radius_emu,
+        )
+        .map_err(|e| map_edit_error("set_shape_soft_edge", &e))?;
+        self.adopt_mutation("set_shape_soft_edge", bytes, unit)
+    }
+
     /// `set_shape_adjust`: move one shape's adjustment handles.
     ///
     /// # Errors
@@ -3670,6 +3693,11 @@ impl Engine {
             TxnOp::SetLineAttr { op, line, .. } => {
                 let (part, shape_id) = one(target, op.name())?;
                 self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
+            TxnOp::SetShapeSoftEdge { radius_emu, .. } => {
+                let (part, shape_id) = one(target, "set_shape_soft_edge")?;
+                self.set_shape_soft_edge(part, shape_id, *radius_emu)?;
                 Ok(None)
             }
             TxnOp::SetShapeAdjust { edit, .. } => {
@@ -4741,6 +4769,119 @@ mod tests {
             aft < clr && clr < sz && sz < font && font < bullet,
             "a:spcAft < a:buClr < a:buSzPct < a:buFont < a:buChar:\n{xml}"
         );
+    }
+
+    /// **A soft edge and a shadow share one element and survive each
+    /// other.**
+    ///
+    /// `a:effectLst` holds both, and until this batch the shadow op
+    /// rebuilt the whole element from its own payload -- so writing a
+    /// shadow onto a shape that had any other effect deleted it. The
+    /// two ops are sent in both orders here, because "the new one
+    /// preserves the old" and "the old one preserves the new" are
+    /// different claims and the bug was in the second direction.
+    #[test]
+    fn a_soft_edge_and_a_shadow_survive_each_other() {
+        let shape = "5329802510274a490de252469825e827";
+        for (first, second, order) in [
+            (
+                format!(r#"{{"set_shape_soft_edge":{{"target":"{shape}","radius_emu":76200}}}}"#),
+                format!(
+                    r#"{{"set_shape_shadow":{{"target":"{shape}","shadow":{{"color_rgb":"000000","alpha_pct1000":40000,"blur_emu":50800,"dist_emu":38100,"direction_60kdeg":2700000}}}}}}"#
+                ),
+                "soft edge then shadow",
+            ),
+            (
+                format!(
+                    r#"{{"set_shape_shadow":{{"target":"{shape}","shadow":{{"color_rgb":"000000","alpha_pct1000":40000,"blur_emu":50800,"dist_emu":38100,"direction_60kdeg":2700000}}}}}}"#
+                ),
+                format!(r#"{{"set_shape_soft_edge":{{"target":"{shape}","radius_emu":76200}}}}"#),
+                "shadow then soft edge",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            for op in [&first, &second] {
+                engine
+                    .apply_transaction(&format!(r#"{{"ops":[{op}]}}"#))
+                    .unwrap_or_else(|e| panic!("{order}: {op} must apply: {e}"));
+            }
+            let (bytes, _loss) = engine.serialize().expect("serialize");
+            let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+            assert!(
+                xml.contains(r#"<a:softEdge rad="76200"/>"#),
+                "{order}: the soft edge is missing:\n{xml}"
+            );
+            assert!(
+                xml.contains("<a:outerShdw"),
+                "{order}: the shadow is missing:\n{xml}"
+            );
+            // CT_EffectList's sequence puts outerShdw before softEdge,
+            // whichever order the caller asked in.
+            let shdw = xml.find("<a:outerShdw").expect("a:outerShdw");
+            let soft = xml.find("<a:softEdge").expect("a:softEdge");
+            assert!(
+                shdw < soft,
+                "{order}: a:outerShdw must precede a:softEdge:\n{xml}"
+            );
+            assert_eq!(
+                xml.matches("<a:effectLst").count(),
+                1,
+                "{order}: one effect list:\n{xml}"
+            );
+        }
+    }
+
+    /// `null` removes the effect, and removing the last one removes the
+    /// element rather than leaving an empty `<a:effectLst/>`.
+    #[test]
+    fn a_null_radius_removes_the_soft_edge_and_the_empty_list_with_it() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape = "5329802510274a490de252469825e827";
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_soft_edge":{{"target":"{shape}","radius_emu":76200}}}}]}}"#
+            ))
+            .expect("set it");
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        assert!(part_text(&bytes, "/ppt/slides/slide1.xml").contains("<a:softEdge"));
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_soft_edge":{{"target":"{shape}","radius_emu":null}}}}]}}"#
+            ))
+            .expect("clearing it is a real request");
+        let (bytes, _loss) = engine.serialize().expect("serialize");
+        let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
+        assert!(!xml.contains("<a:softEdge"), "{xml}");
+        assert!(
+            !xml.contains("<a:effectLst"),
+            "the last effect went, so the list should have gone with it:\n{xml}"
+        );
+    }
+
+    /// The field is required but nullable, and the radius is bounded by
+    /// the format rather than by this engine.
+    #[test]
+    fn the_soft_edge_op_refuses_a_missing_field_and_a_negative_radius() {
+        let shape = "5329802510274a490de252469825e827";
+        for (txn, why) in [
+            (
+                format!(r#"{{"ops":[{{"set_shape_soft_edge":{{"target":"{shape}"}}}}]}}"#),
+                "no radius_emu at all (null is how you remove it)",
+            ),
+            (
+                format!(
+                    r#"{{"ops":[{{"set_shape_soft_edge":{{"target":"{shape}","radius_emu":-1}}}}]}}"#
+                ),
+                "a negative radius -- a:softEdge@rad is ST_PositiveCoordinate",
+            ),
+        ] {
+            let mut engine = open_real_fixture("one-title.pptx");
+            assert!(
+                engine.apply_transaction(&txn).is_err(),
+                "{why} must be refused"
+            );
+        }
     }
 
     /// **The adjust-guide table covers every guide the renderer reads.**

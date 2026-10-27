@@ -1063,21 +1063,31 @@
           one.</p>
         </details>
 
-        <h2>Outline &amp; shadow</h2>
+        <h2>Outline, shadow &amp; edges</h2>
         <div class="fieldGrid">
           <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
           <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
+          <label for="softEdge">Soft edge</label><input id="softEdge" type="number" min="0" step="12700" placeholder="EMU">
         </div>
         <div class="btnRow">
           <button id="applyLine">Apply outline</button>
           <button id="shadowOn">Drop shadow</button>
           <button id="shadowOff">Remove shadow</button>
+          <button id="applySoftEdge">Soft edge</button>
+          <button id="clearSoftEdge">No soft edge</button>
         </div>
-        <details class="why"><summary>About outlines and shadows</summary>
-          <p>Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only &mdash; no dash,
-          cap or join, because the engine has no op for them.</p>
+        <details class="why"><summary>About outlines, shadows and edges</summary>
+          <p>Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only here; dashes,
+          corners, ends and arrowheads are in <em>Line style</em> below.</p>
           <p>The drop shadow is a fixed soft black one &mdash; the engine takes colour, alpha,
           blur, distance and angle, and this panel does not expose them yet.</p>
+          <p>A <em>soft edge</em> feathers the shape into whatever is behind it, over the
+          radius given in EMU. Measured against this build it is drawn, and the radius is
+          honoured &mdash; but only on a shape that has a <em>fill</em>: this renderer draws
+          neither a shadow nor a soft edge for an outline-only shape, so give it one first.</p>
+          <p>The shadow and the soft edge share one <code>a:effectLst</code> and no longer
+          displace each other. Setting one used to delete the other, and any glow or
+          reflection with it.</p>
         </details>
 
         <h2>Shape</h2>
@@ -1709,6 +1719,7 @@
       <span>Gradients</span>
       <span>Picture fills</span>
       <span>Drop shadow</span>
+      <span>Soft edges</span>
       <span>Layer order</span>
       <span>Group &amp; ungroup</span>
       <span>Duplicate &amp; delete</span>
@@ -1721,7 +1732,7 @@
     </div>
 
     <div class="startFoot">
-      Sixty editing operations, all of them the engine&rsquo;s own, including gradient
+      Sixty-one editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1737,7 +1748,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scopeRow"><button id="scopeMore" type="button" aria-expanded="false">scope</button><span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · add slides, titles and slide backgrounds (the engine’s sixty ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span></span>
+  <span id="scopeRow"><button id="scopeMore" type="button" aria-expanded="false">scope</button><span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · soft edges · add slides, titles and slide backgrounds (the engine’s sixty-one ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span></span>
 </footer>
 
 <script>
@@ -4380,6 +4391,13 @@ $("applyArrows").addEventListener("click", applyArrows);
 $("applyGeometry").addEventListener("click", () =>
   shapeOp("set_shape_geometry", selectedId, { preset: $("geoPreset").value }));
 $("applyAdjust").addEventListener("click", applyAdjust);
+$("applySoftEdge").addEventListener("click", () => {
+  const v = intOrNull("softEdge");
+  if (v === null || v < 0) { logEdit("type a soft-edge radius in EMU (12 700 = 1 pt)", "bad"); return; }
+  shapeOp("set_shape_soft_edge", selectedId, { radius_emu: v });
+});
+$("clearSoftEdge").addEventListener("click", () =>
+  shapeOp("set_shape_soft_edge", selectedId, { radius_emu: null }));
 $("applyName").addEventListener("click", () =>
   shapeOp("set_shape_name", selectedId, { name: $("spName").value }));
 $("applyAltText").addEventListener("click", applyAltText);

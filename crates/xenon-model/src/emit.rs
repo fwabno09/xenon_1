@@ -1093,6 +1093,43 @@ pub struct ShadowWrite {
     pub direction_60kdeg: u32,
 }
 
+/// What an effects edit does to `a:effectLst`'s own `a:outerShdw` slot.
+///
+/// Three states because all three are real and only one of them is a
+/// value: leave the slot alone, remove what is there, or write this.
+/// The same shape [`AlignEdit`] takes for `a:pPr@algn` one element
+/// over, and for the same reason -- an `Option<Option<T>>` would say
+/// it and read as a puzzle at every use site.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ShadowEdit {
+    /// This edit does not speak to the shadow.
+    #[default]
+    Untouched,
+    /// Remove `a:outerShdw`.
+    Clear,
+    /// Write this shadow.
+    Set(ShadowWrite),
+}
+
+/// The same three states for `a:effectLst`'s own `a:softEdge` slot.
+///
+/// `a:softEdge` has exactly one attribute, `rad` (ECMA
+/// `ST_PositiveCoordinate`, EMU) -- no colour tier, unlike every other
+/// effect -- so the `Set` arm carries a bare radius.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SoftEdgeEdit {
+    /// This edit does not speak to the soft edge.
+    #[default]
+    Untouched,
+    /// Remove `a:softEdge`.
+    Clear,
+    /// Write a soft edge of this radius, in EMU.
+    Set {
+        /// `a:softEdge@rad`.
+        radius_emu: i64,
+    },
+}
+
 /// Which of this module's six edit kinds a single [`emit_edited_part`]
 /// call is performing — run-style (`RunStyleEdit`'s own splice), run-text
 /// (`a:t`), shape-transform (`a:xfrm`), shape-fill (`p:spPr`'s own direct
@@ -1221,9 +1258,11 @@ pub enum EditKind {
     /// [`EditKind::ShapeFill`]/[`EditKind::ShapeLine`]'s own doc comments
     /// state — [`crate::emit::emit_sp_pr_effect`] re-derives `a:effectLst`'s
     /// own current state itself via [`crate::lift::scan_sp_pr_effect`].
-    ShapeShadow {
-        /// The new `EG_EffectProperties` value, or `None` to remove it.
-        write: Option<ShadowWrite>,
+    ShapeEffects {
+        /// What to do with `a:outerShdw`.
+        shadow: ShadowEdit,
+        /// What to do with `a:softEdge`.
+        soft_edge: SoftEdgeEdit,
     },
     /// Edit one paragraph's own `a:pPr@algn` — `paragraph_index` identifies
     /// it within the target shape's `p:txBody`; `align` is the new target
@@ -3582,18 +3621,128 @@ fn render_outer_shdw_bytes(write: ShadowWrite) -> Vec<u8> {
 /// one of "replace with a shadow", "remove an existing one", "insert a
 /// fresh one", and "nothing to do" without a separate branch per case (see
 /// that function's own doc comment).
-fn render_effect_lst_bytes(write: Option<ShadowWrite>) -> Vec<u8> {
-    match write {
-        None => Vec::new(),
-        Some(w) => {
-            let shdw = render_outer_shdw_bytes(w);
-            let mut out = Vec::with_capacity(shdw.len() + 28);
-            out.extend_from_slice(b"<a:effectLst>");
-            out.extend_from_slice(&shdw);
-            out.extend_from_slice(b"</a:effectLst>");
-            out
+/// `CT_EffectList`'s own `xsd:sequence`, which is what decides where a
+/// freshly-written effect goes among the ones already there.
+const EFFECT_ORDER: &[&[u8]] = &[
+    b"blur",
+    b"fillOverlay",
+    b"glow",
+    b"innerShdw",
+    b"outerShdw",
+    b"prstShdw",
+    b"reflection",
+    b"softEdge",
+];
+
+/// Where one effect element sits in [`EFFECT_ORDER`]; anything
+/// unrecognized sorts after all of them, which is where `a:extLst`-ish
+/// future content belongs anyway.
+fn effect_rank(local: Option<&[u8]>) -> usize {
+    local
+        .and_then(|name| EFFECT_ORDER.iter().position(|e| *e == name))
+        .unwrap_or(EFFECT_ORDER.len())
+}
+
+/// `<a:softEdge rad="…"/>`.
+fn render_soft_edge_bytes(radius_emu: i64) -> Vec<u8> {
+    format!(r#"<a:softEdge rad="{radius_emu}"/>"#).into_bytes()
+}
+
+/// `a:effectLst`'s own content, rebuilt around whichever slots this
+/// edit writes.
+///
+/// **This used to be shadow-only, and that was a quiet data loss.** The
+/// previous version rendered the whole element from one `ShadowWrite`,
+/// so setting a shadow on a shape that already carried an `a:softEdge`,
+/// an `a:glow` or a `a:reflection` DELETED it. No op could write those,
+/// so nothing in this engine could reach the bug -- but authored decks
+/// carry them all the time, and `set_shape_shadow` on such a shape threw
+/// them away. (The loss detector did report it, which is the system
+/// working; the edit was still wrong.) Now every effect this edit does
+/// not name is carried across verbatim.
+///
+/// Existing children keep their document ORDER rather than being
+/// re-sorted: a conformant document already has them in sequence, and
+/// re-emitting a non-conformant one in a different order would be a
+/// change this op was not asked to make and the loss contract would
+/// rightly flag. A freshly-written effect, having no position of its
+/// own, lands at its [`EFFECT_ORDER`] rank among the others.
+///
+/// Empty output means "no `a:effectLst` at all" -- clearing the last
+/// effect removes the element rather than leaving `<a:effectLst/>`,
+/// which is what the shadow primitive's own `None` has always done.
+fn render_effect_lst_bytes(
+    tree: &RawTree,
+    existing: Option<usize>,
+    shadow: ShadowEdit,
+    soft_edge: SoftEdgeEdit,
+) -> Vec<u8> {
+    // (rank, bytes) in the order they will be emitted.
+    let mut kept: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut saw_shadow = false;
+    let mut saw_soft_edge = false;
+
+    if let Some(effect_lst) = existing {
+        for &child in sp_pr_children(tree, effect_lst) {
+            let local = node_local_name(tree, child);
+            let rank = effect_rank(local);
+            match local {
+                Some(b"outerShdw") => {
+                    saw_shadow = true;
+                    match shadow {
+                        ShadowEdit::Untouched => kept.push((rank, raw_bytes(tree, child))),
+                        ShadowEdit::Clear => {}
+                        ShadowEdit::Set(w) => kept.push((rank, render_outer_shdw_bytes(w))),
+                    }
+                }
+                Some(b"softEdge") => {
+                    saw_soft_edge = true;
+                    match soft_edge {
+                        SoftEdgeEdit::Untouched => kept.push((rank, raw_bytes(tree, child))),
+                        SoftEdgeEdit::Clear => {}
+                        SoftEdgeEdit::Set { radius_emu } => {
+                            kept.push((rank, render_soft_edge_bytes(radius_emu)));
+                        }
+                    }
+                }
+                _ => kept.push((rank, raw_bytes(tree, child))),
+            }
         }
     }
+
+    // Anything this edit SETS that was not already there goes in at its
+    // own rank, before the first sibling that schema-follows it.
+    let mut insert = |rank: usize, bytes: Vec<u8>| {
+        let at = kept
+            .iter()
+            .position(|(r, _)| *r > rank)
+            .unwrap_or(kept.len());
+        kept.insert(at, (rank, bytes));
+    };
+    if let ShadowEdit::Set(w) = shadow {
+        if !saw_shadow {
+            insert(effect_rank(Some(b"outerShdw")), render_outer_shdw_bytes(w));
+        }
+    }
+    if let SoftEdgeEdit::Set { radius_emu } = soft_edge {
+        if !saw_soft_edge {
+            insert(
+                effect_rank(Some(b"softEdge")),
+                render_soft_edge_bytes(radius_emu),
+            );
+        }
+    }
+
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(b"<a:effectLst>");
+    for (_, bytes) in &kept {
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(b"</a:effectLst>");
+    out
 }
 
 /// `p:spPr`'s own `EG_EffectProperties` slot ([`EditKind::ShapeShadow`]) —
@@ -3645,12 +3794,13 @@ fn render_effect_lst_bytes(write: Option<ShadowWrite>) -> Vec<u8> {
 fn emit_sp_pr_effect(
     tree: &RawTree,
     sp_pr_node: usize,
-    write: Option<ShadowWrite>,
+    shadow: ShadowEdit,
+    soft_edge: SoftEdgeEdit,
 ) -> Option<Vec<u8>> {
     let (existing_effect_lst, _existing_effect_dag) =
         crate::lift::scan_sp_pr_effect(tree, sp_pr_node);
-    let new_bytes = render_effect_lst_bytes(write);
     let replace_node = existing_effect_lst.map(|e| e.node);
+    let new_bytes = render_effect_lst_bytes(tree, replace_node, shadow, soft_edge);
 
     let (existing_fill, existing_ln) = crate::lift::scan_sp_pr_fill_and_ln(tree, sp_pr_node);
     let insert_after_node = existing_ln
@@ -3878,9 +4028,9 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
                 &merged_content(&items, &shape.unknown),
             ))
         }
-        EditKind::ShapeShadow { write } => {
+        EditKind::ShapeEffects { shadow, soft_edge } => {
             let sp_pr = shape.sp_pr.as_ref()?;
-            let sp_pr_bytes = emit_sp_pr_effect(tree, sp_pr.at.node, *write)?;
+            let sp_pr_bytes = emit_sp_pr_effect(tree, sp_pr.at.node, *shadow, *soft_edge)?;
             let mut items = vec![RawTypedChild {
                 ordinal: Some(sp_pr.at.ordinal),
                 bytes: sp_pr_bytes,

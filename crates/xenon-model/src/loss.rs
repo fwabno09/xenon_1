@@ -865,6 +865,20 @@ pub enum EditOpKind {
     /// having changed a shape's identity, and the contract says so by
     /// not covering it.
     ShapeIdentitySet,
+    /// [`crate::edit::set_shape_soft_edge_and_reserialize_recording`].
+    /// Contract: `a:effectLst` itself inserted or removed under the
+    /// target shape's own `p:spPr`, and `a:softEdge` inserted, removed
+    /// or its `@rad` changed inside it.
+    ///
+    /// **`a:outerShdw` is NOT in this contract, deliberately.** The two
+    /// effects share one element and one emitter, and a soft-edge edit
+    /// carries the shadow across verbatim -- so a delta naming
+    /// `a:outerShdw` under this op would be precisely the bug the
+    /// rebuild was written to stop, and the contract reports it rather
+    /// than excusing it. The same holds in reverse for
+    /// [`EditOpKind::ShapeShadowSet`], which has never covered
+    /// `a:softEdge`.
+    ShapeSoftEdgeSet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3233,6 +3247,14 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             (delta.path == prst_geom && (inserted_tag("a:avLst") || removed_tag("a:avLst")))
                 || (delta.path == av_lst && (inserted_tag("a:gd") || removed_tag("a:gd")))
                 || delta.path.starts_with(&format!("{av_lst}/a:gd"))
+        }
+        EditOpKind::ShapeSoftEdgeSet => {
+            let soft_edge = format!("{effect_lst}/a:softEdge#0");
+            (delta.path == sp_pr
+                && (inserted_tag("a:effectLst") || removed_tag("a:effectLst")))
+                || (delta.path == effect_lst
+                    && (inserted_tag("a:softEdge") || removed_tag("a:softEdge")))
+                || (delta.path == soft_edge && attr_touch("rad"))
         }
         EditOpKind::ShapeIdentitySet => {
             let cnvpr = format!("{target_path}/p:nvSpPr#0/p:cNvPr#0");
