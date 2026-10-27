@@ -45,8 +45,9 @@ use crate::theme::{
     bg_blip_fill, bg_blip_fill_alpha_mod_fix, bg_blip_fill_fill_rect, bg_blip_fill_tile,
     bg_owner_level, bg_style_ref, bg_style_slot_blip_duotone, bg_style_slot_blip_embed,
     bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, element_local_name,
-    shape_blip_fill_alpha_mod_fix, shape_blip_fill_grayscl, shape_blip_fill_rid,
-    shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
+    shape_blip_fill_alpha_mod_fix, shape_blip_fill_fill_rect, shape_blip_fill_grayscl,
+    shape_blip_fill_rid, shape_blip_fill_src_rect, shape_blip_fill_tile, BgFillRect, BgTileInfo,
+    ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -174,14 +175,13 @@ fn collect_images(
             }
             ShapeNode::Shape(s) => {
                 if let Some(bytes) = resolve_shape_blip_fill_bytes(s, package, part_name) {
-                    // A shape's own direct `a:blipFill` has no modeled
-                    // `a:srcRect` at this layer yet (`Shape` carries no
-                    // `src_rect` field -- only `Picture` does); no crop
-                    // here, not a fabricated one, matches the module's
-                    // own "narrow first slice" posture. `a:grayscl` (if
-                    // any) is still read, the same [`shape_blip_fill_rid`]
-                    // `UnknownBag`-scanning mechanism `s.sp_pr`'s own
-                    // `a:blipFill` already goes through for the embed rid.
+                    // A shape's own direct `a:blipFill` carries no typed
+                    // `src_rect` (only `Picture` does), so its `a:srcRect`
+                    // and `a:stretch/a:fillRect` are read straight off the
+                    // `p:spPr` bag below, like `a:grayscl` here: the same
+                    // [`shape_blip_fill_rid`] `UnknownBag`-scanning
+                    // mechanism `s.sp_pr`'s own `a:blipFill` already goes
+                    // through for the embed rid.
                     let grayscale = s
                         .sp_pr
                         .as_ref()
@@ -216,10 +216,30 @@ fn collect_images(
                         .as_ref()
                         .and_then(|sp_pr| shape_blip_fill_alpha_mod_fix(&sp_pr.unknown))
                         .unwrap_or(ImageCrop::NONE.alpha_pct1000);
+                    // `a:blipFill/a:srcRect` and `a:stretch/a:fillRect`, folded into one source crop ([`blip_fill_crop`]); a tiled fill
+                    // authors neither (they are ECMA's `a:tile` and `a:stretch` alternatives) and the raster side ignores a crop on one.
+                    let src_rect = s
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| shape_blip_fill_src_rect(&sp_pr.unknown))
+                        .unwrap_or([0; 4]);
+                    let fill_rect = s
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| shape_blip_fill_fill_rect(&sp_pr.unknown))
+                        .map_or([0; 4], |r| {
+                            [r.l_pct1000, r.t_pct1000, r.r_pct1000, r.b_pct1000]
+                        });
+                    let [l_pct1000, t_pct1000, r_pct1000, b_pct1000] =
+                        blip_fill_crop(src_rect, fill_rect);
                     out.push((
                         s.id,
                         bytes,
                         ImageCrop {
+                            l_pct1000,
+                            t_pct1000,
+                            r_pct1000,
+                            b_pct1000,
                             grayscale,
                             tile,
                             alpha_pct1000,
@@ -957,6 +977,40 @@ pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
     })
 }
 
+/// A shape's direct `a:blipFill`: its `a:srcRect` (a SOURCE window, Pct1000 insets `[l, t, r, b]`) and its `a:stretch/a:fillRect` (the DESTINATION
+/// rect, inset from the shape's own box) folded into the one equivalent source crop `[l, t, r, b]` the raster path already implements.
+///
+/// The window `W` the `a:srcRect` leaves has `1 - s_near - s_far` of the image on each axis; the `a:fillRect` then stretches `W` over a rect `D` and
+/// the shape shows what lies under its own box, which is what [`fill_rect_as_crop`] works out as a crop OF `W` (`c_near`, `c_far`); of the whole
+/// image that is `s_near + c_near * (1 - s_near - s_far)` on the near side and likewise on the far one. With no `a:srcRect` (`s` all 0) it is
+/// [`fill_rect_as_crop`] itself, and with no `a:fillRect` it is the `a:srcRect` unchanged. An `a:srcRect` that leaves no window on an axis
+/// (`s_near + s_far >= 100%`) is returned as it is, REL-REQ-5: nothing to fold into.
+///
+/// `lo_sd_tdf134210.pptx`: an ellipse filled with a 156 x 238 portrait, `<a:srcRect/>` and `<a:fillRect t="-26000" b="-26000"/>`, is the head and
+/// shoulders PowerPoint paints, a `0, 17105, 0, 17105` crop; read as no crop at all it was the whole portrait squashed into the circle.
+pub(crate) fn blip_fill_crop(src_rect: [i32; 4], fill_rect: [i32; 4]) -> [i32; 4] {
+    let Some(c) = fill_rect_as_crop(fill_rect) else {
+        return src_rect;
+    };
+    let from_fill = [c.l_pct1000, c.t_pct1000, c.r_pct1000, c.b_pct1000];
+    let [s_l, s_t, s_r, s_b] = src_rect;
+    let fold = |s_near: i32, s_far: i32, c_near: i32, c_far: i32| -> (i32, i32) {
+        let window = 100_000i128 - i128::from(s_near) - i128::from(s_far);
+        if window <= 0 {
+            return (s_near, s_far);
+        }
+        let scaled =
+            |c: i32| i32::try_from(round_emu(i128::from(c) * window, 100_000)).unwrap_or(c);
+        (
+            s_near.saturating_add(scaled(c_near)),
+            s_far.saturating_add(scaled(c_far)),
+        )
+    };
+    let (l, r) = fold(s_l, s_r, from_fill[0], from_fill[2]);
+    let (t, b) = fold(s_t, s_b, from_fill[1], from_fill[3]);
+    [l, t, r, b]
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1237,6 +1291,107 @@ mod tests {
             images[0].1, media_bytes,
             "a shape's own direct blipFill must resolve the identical \
              byte-for-byte media bytes a p:pic would"
+        );
+    }
+
+    /// `shape_node_with_blip_fill`, with the whole `a:blipFill` authored by the caller.
+    fn shape_node_with_blip_fill_xml(id_key: &str, blip_fill: &str) -> ShapeNode {
+        let mut unknown = UnknownBag::new();
+        unknown.push(
+            xenon_xml::emit::Anchor::AtStart,
+            blip_fill.as_bytes().to_vec(),
+        );
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: Some(SpPr {
+                xfrm: None,
+                unknown_attrs: vec![],
+                unknown,
+                at: at(),
+            }),
+            body: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    fn crop_sides(c: &ImageCrop) -> [i32; 4] {
+        [c.l_pct1000, c.t_pct1000, c.r_pct1000, c.b_pct1000]
+    }
+
+    /// **A shape's picture fill is cropped like a picture is.** `lo_sd_tdf134210.pptx`: an ellipse filled with a portrait, `<a:srcRect/>` and
+    /// `<a:stretch><a:fillRect t="-26000" b="-26000"/></a:stretch>`: the image is stretched over a rect 52% taller than the shape and the shape
+    /// shows its middle, `-(-0.26) / (1 + 0.26 + 0.26) = 17105` Pct1000 off the top and the bottom, the head and shoulders in PowerPoint's export.
+    /// A `p:sp` fill reaches the raster crop through the same `ImageCrop` a `p:pic` does.
+    #[test]
+    fn a_shapes_picture_fill_carries_its_stretch_fill_rect_and_src_rect_as_a_crop() {
+        let (package, part_name) = package_with_one_image(b"raw bytes");
+        let crop_of = |blip_fill: &str| -> [i32; 4] {
+            let tree = ShapeTree {
+                shapes: vec![shape_node_with_blip_fill_xml("a#1", blip_fill)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            let images = resolve_slide_images(&tree, &package, part_name);
+            assert_eq!(images.len(), 1);
+            crop_sides(&images[0].2)
+        };
+        assert_eq!(
+            crop_of(
+                r#"<a:blipFill><a:blip r:embed="rId1"/><a:srcRect/><a:stretch><a:fillRect t="-26000" b="-26000"/></a:stretch></a:blipFill>"#
+            ),
+            [0, 17_105, 0, 17_105],
+            "the tdf134210 fill"
+        );
+        // an a:srcRect on its own is the crop, a negative inset the decal padding
+        assert_eq!(
+            crop_of(
+                r#"<a:blipFill><a:blip r:embed="rId1"/><a:srcRect l="4393" r="4393"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#
+            ),
+            [4_393, 0, 4_393, 0]
+        );
+        assert_eq!(
+            crop_of(r#"<a:blipFill><a:blip r:embed="rId1"/><a:srcRect t="-10000"/></a:blipFill>"#),
+            [0, -10_000, 0, 0]
+        );
+        // a fill with neither, or a bare fillRect, is no crop at all
+        assert_eq!(
+            crop_of(
+                r#"<a:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#
+            ),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            crop_of(r#"<a:blipFill><a:blip r:embed="rId1"/></a:blipFill>"#),
+            [0, 0, 0, 0]
+        );
+    }
+
+    /// Both together: the `a:srcRect` window is stretched over the `a:fillRect`'s rect, so the fill's crop is a crop of the WINDOW: `t = b = 10%`
+    /// leaves 80% of the image, and the 17105 the fill rect takes of it is `17105 * 0.8 = 13684` more on each side, `23684` of the whole image.
+    #[test]
+    fn a_src_rect_and_a_fill_rect_fold_into_one_crop() {
+        assert_eq!(
+            blip_fill_crop([0, 10_000, 0, 10_000], [0, -26_000, 0, -26_000]),
+            [0, 23_684, 0, 23_684]
+        );
+        assert_eq!(
+            blip_fill_crop([0, 0, 0, 0], [0, -26_000, 0, -26_000]),
+            [0, 17_105, 0, 17_105]
+        );
+        assert_eq!(
+            blip_fill_crop([3_000, 0, 5_000, 0], [0, 0, 0, 0]),
+            [3_000, 0, 5_000, 0]
+        );
+        // an a:srcRect with no window left on an axis is returned as it is
+        assert_eq!(
+            blip_fill_crop([60_000, 0, 50_000, 0], [-26_000, 0, -26_000, 0]),
+            [60_000, 0, 50_000, 0]
         );
     }
 

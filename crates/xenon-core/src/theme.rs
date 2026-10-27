@@ -791,6 +791,41 @@ pub fn shape_blip_fill_tile(sp_pr_bag: &UnknownBag) -> Option<BgTileInfo> {
     parse_tile_info_from_span(text)
 }
 
+/// A shape's own direct `a:blipFill/a:srcRect`: the four Pct1000 insets `[l, t, r, b]` (an absent attribute is `0`, ECMA's default; each is clamped to
+/// `-100_000..=100_000`, a negative inset being the decal padding `a:srcRect` allows), or `None` when the fill authors no `a:srcRect` at all.
+#[must_use]
+pub fn shape_blip_fill_src_rect(sp_pr_bag: &UnknownBag) -> Option<[i32; 4]> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let rect_start = find_tag_start(text, "srcRect")?;
+    let side = |attr: &str| -> i32 {
+        extract_own_attr(text, rect_start, attr)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(-100_000, 100_000)
+    };
+    Some([side("l"), side("t"), side("r"), side("b")])
+}
+
+/// A shape's own direct `a:blipFill/a:stretch/a:fillRect` (the DESTINATION rect inset from the shape's own box, the same four Pct1000 values
+/// [`bg_blip_fill_fill_rect`] reads for a background, clamped and with a jointly degenerate axis reset the same way), or `None` when the fill
+/// authors no `a:fillRect` at all.
+#[must_use]
+pub fn shape_blip_fill_fill_rect(sp_pr_bag: &UnknownBag) -> Option<BgFillRect> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    find_tag_start(text, "fillRect")?;
+    Some(parse_fill_rect_from_span(text))
+}
+
 /// Find the first recognized color-base element (`a:schemeClr`/
 /// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in

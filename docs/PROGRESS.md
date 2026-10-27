@@ -4,6 +4,39 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A shape's picture fill is cropped by its `a:srcRect` and `a:stretch/
+  a:fillRect` (`lo_sd_tdf134210` 0.237 -> 0.049, level with LibreOffice;
+  corpus 548.151 -> 547.963)** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). The slide is an 81 px ellipse filled with a 156 x
+  238 portrait: `<a:srcRect/>` and `<a:stretch><a:fillRect t="-26000"
+  b="-26000"/></a:stretch>`. The picture is stretched over a rect 52% taller
+  than the ellipse and the ellipse shows its middle, the head and shoulders in
+  PowerPoint's export; the engine read neither element off a `p:sp`'s fill
+  (`collect_images`' shape arm carried only the grayscale flag, the tile and
+  the alpha, its comment saying a shape's `a:srcRect` was not modelled at that
+  layer) and squashed the whole portrait into the circle, suit and tie and a
+  face half the size. `shape_blip_fill_src_rect` and `shape_blip_fill_fill_rect`
+  read them off the `p:spPr` bag (the latter with the clamping and the
+  degenerate-axis reset `bg_blip_fill_fill_rect` has), and `blip_fill_crop`
+  folds the two into the one source crop the raster path already implements: the
+  `a:srcRect` leaves a window of `1 - s_near - s_far` of the image on an axis,
+  the `a:fillRect` is a crop OF that window (`fill_rect_as_crop`, which only the
+  background and chart fills had been using), so the whole-image crop is
+  `s + c * (1 - s_near - s_far)` per side (a window of nothing is returned as the
+  `a:srcRect` alone). The motivating numbers: `t = b = -26000` is a `0, 17105,
+  0, 17105` crop; with an `a:srcRect t = b = 10%` as well it is `23684`.
+  **Corpus, all 3,383 points: 3,382 byte-identical, one changed** (this slide,
+  -0.188): it is the only slide whose shape-level picture fill authors a
+  non-trivial `a:srcRect` or `a:fillRect` (a census of every `p:sp` blip fill
+  finds five slides with one at all, one with a crop). Tests: two unit tests in
+  `image.rs` (the tdf134210 fill, an `a:srcRect` alone with its negative decal
+  inset, a bare `a:fillRect` and no rect being no crop; the fold, with both and
+  with a window of nothing) and `tests/render_shape_fill_crop_e2e.rs` (fourteen
+  smooth pixels inside the circle read off PowerPoint's export, within 20 on
+  every channel, the render within 9; the uncropped render was 50 to 180 off).
+  Full workspace with the local corpus linked: 3,490 passed, 11 failed, the same
+  11 real-file tests that fail at the parent commit, none new.
+
 - **A placeholder with no geometry of its own inherits its layout's, then the
   master's (`lo_sd_customshape-bitmapfill-srcrect` 0.331 -> 0.005, past
   LibreOffice's 0.051; corpus 548.477 -> 548.151)** (branch
