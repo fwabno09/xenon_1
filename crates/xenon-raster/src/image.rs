@@ -198,6 +198,140 @@ pub fn feather_premultiplied_edges(
     }
 }
 
+/// One output sample's taps along one axis of [`resample_tent`]: the first source index it reads and its weights, which sum to 1.
+fn tent_taps(src_n: usize, dst_n: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = src_n as f32 / dst_n as f32;
+    // Shrinking widens the tent to the destination pixel's whole footprint (an antialiased bilinear: every source pixel under it counts, the
+    // nearer to its centre the more); enlarging keeps the unit tent, which is plain bilinear.
+    let support = scale.max(1.0);
+    (0..dst_n)
+        .map(|i| {
+            let centre = (i as f32 + 0.5) * scale;
+            let first = (centre - support).floor().max(0.0) as usize;
+            let last = ((centre + support).ceil() as usize).min(src_n);
+            let mut weights: Vec<f32> = (first..last)
+                .map(|j| (1.0 - ((j as f32 + 0.5) - centre).abs() / support).max(0.0))
+                .collect();
+            let sum: f32 = weights.iter().sum();
+            if sum > 0.0 {
+                for w in &mut weights {
+                    *w /= sum;
+                }
+            }
+            (first, weights)
+        })
+        .collect()
+}
+
+/// A premultiplied RGBA8 picture resampled to `dst_w` x `dst_h` pixels by a separable tent filter (see [`tent_taps`]), or `None` for a degenerate
+/// size or a buffer that is not `src_w * src_h * 4` bytes.
+///
+/// What the tile of a picture-filled run of text is made of: PowerPoint repeats such a fill at a whole-pixel period, so the picture is brought to
+/// that size once, filtered, rather than minified by whatever the shader's two-tap bilinear does at the repeat (which aliases a fine pattern). The
+/// channels are filtered as they are, premultiplied (a weighted mean of premultiplied pixels is the premultiplied weighted mean), then rounded
+/// half up and kept within the alpha so the result is still a valid premultiplied picture. Every operation is a fixed-order `f32` sum, so the
+/// bytes are the same on every target.
+pub(crate) fn resample_tent(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    let (sw, sh, dw, dh) = (
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+    );
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || rgba.len() != sw.checked_mul(sh)?.checked_mul(4)?
+    {
+        return None;
+    }
+    let xs = tent_taps(sw, dw);
+    let ys = tent_taps(sh, dh);
+    // every source row brought to `dw` columns
+    let mut across = vec![0.0f32; dw * sh * 4];
+    for y in 0..sh {
+        let row = &rgba[y * sw * 4..(y + 1) * sw * 4];
+        for (x, (first, weights)) in xs.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for (k, w) in weights.iter().enumerate() {
+                let p = (first + k) * 4;
+                for c in 0..4 {
+                    acc[c] += w * f32::from(row[p + c]);
+                }
+            }
+            across[(y * dw + x) * 4..(y * dw + x) * 4 + 4].copy_from_slice(&acc);
+        }
+    }
+    // and then every column to `dh` rows
+    let mut out = vec![0u8; dw * dh * 4];
+    for (y, (first, weights)) in ys.iter().enumerate() {
+        for x in 0..dw {
+            let mut acc = [0.0f32; 4];
+            for (k, w) in weights.iter().enumerate() {
+                let p = ((first + k) * dw + x) * 4;
+                for c in 0..4 {
+                    acc[c] += w * across[p + c];
+                }
+            }
+            let o = (y * dw + x) * 4;
+            let alpha = (acc[3] + 0.5).clamp(0.0, 255.0) as u8;
+            out[o + 3] = alpha;
+            for c in 0..3 {
+                out[o + c] = ((acc[c] + 0.5).clamp(0.0, 255.0) as u8).min(alpha);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A premultiplied RGBA8 tile of `w` x `h` pixels, repeated, moved by a fraction of a pixel to the right and down: `frac_x_sub`/`frac_y_sub` are
+/// 1/256ths of a pixel in `0..256`. Each output pixel is the bilinear blend of the pixel at its own place and the one before it, the first column
+/// (row) taking its predecessor from the last (the tile wraps), so the repeat of the result is the repeat of the tile laid down a fraction of a
+/// pixel later, which is what bilinear sampling of the tile at a fractional origin gives.
+///
+/// What a pattern shader cannot do for a 1:1 tile: `tiny_skia` samples an identity-or-translate-only pattern with the nearest texel, whatever
+/// the filter asked for, so a fractional origin would be rounded away. Whole-pixel tiles can carry the fraction in their own pixels instead.
+/// Integer arithmetic throughout (weights in 1/256, product rounded half up), so the bytes are the same on every target; `None` for a buffer
+/// that is not `w * h * 4` bytes or a degenerate size.
+pub(crate) fn shift_tile_phase(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    frac_x_sub: u32,
+    frac_y_sub: u32,
+) -> Option<Vec<u8>> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let (fx, fy) = (frac_x_sub.min(256), frac_y_sub.min(256));
+    let (wx, wy) = ([256 - fx, fx], [256 - fy, fy]);
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..h {
+        let rows = [y, (y + h - 1) % h];
+        for x in 0..w {
+            let cols = [x, (x + w - 1) % w];
+            for c in 0..4 {
+                let mut acc = 0u32;
+                for (j, &row) in rows.iter().enumerate() {
+                    for (i, &col) in cols.iter().enumerate() {
+                        acc += wx[i] * wy[j] * u32::from(rgba[(row * w + col) * 4 + c]);
+                    }
+                }
+                out[(y * w + x) * 4 + c] = ((acc + 32_768) >> 16) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
 #[must_use]
 pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -2923,6 +3057,73 @@ mod tests {
     #[test]
     fn jpeg_jfif_aspect_only_units_are_not_a_physical_resolution() {
         assert_eq!(image_density(&jpeg_with_jfif_density(0, 1, 1)), None);
+    }
+
+    /// A tent resample is a weighted mean of the pixels under each destination pixel's footprint, so the expectations below are worked out
+    /// from that definition, not read off the code: four pixels `[0, 0, 255, 255]` brought to two have a footprint of two pixels, the tent
+    /// weights over the four centres are `(.75, .75, .25, 0)` for the first and `(0, .25, .75, .75)` for the second, and the means are
+    /// `63.75 / 1.75 = 36.4` and `382.5 / 1.75 = 218.6`.
+    #[test]
+    fn a_tent_resample_averages_the_footprint_of_each_destination_pixel() {
+        let px = |v: u8| [v, v, v, 255];
+        let src: Vec<u8> = [0u8, 0, 255, 255].into_iter().flat_map(px).collect();
+        let out = resample_tent(&src, 4, 1, 2, 1).expect("a valid resample");
+        assert_eq!(out, vec![36, 36, 36, 255, 219, 219, 219, 255]);
+    }
+
+    /// The same size is the identity (the unit tent is 1 at its own centre and 0 at the neighbours'), a flat picture stays flat at any size, and
+    /// a premultiplied pixel stays one: an opaque red pixel beside a transparent one makes a half-covered red pixel, `(128, 0, 0, 128)`, not a
+    /// red one at half the alpha.
+    #[test]
+    fn a_tent_resample_is_the_identity_at_the_same_size_and_keeps_premultiplied_pixels_valid() {
+        let src: Vec<u8> = (0u8..12)
+            .flat_map(|i| [i * 20, i * 7, 255 - i * 10, 255])
+            .collect();
+        assert_eq!(resample_tent(&src, 4, 3, 4, 3).expect("same size"), src);
+        let flat: Vec<u8> = [10u8, 20, 30, 255].repeat(7 * 5);
+        for (w, h) in [(3u32, 2u32), (7, 5), (11, 9), (1, 1)] {
+            let out = resample_tent(&flat, 7, 5, w, h).expect("a flat resample");
+            assert_eq!(out, [10u8, 20, 30, 255].repeat((w * h) as usize), "{w}x{h}");
+        }
+        let half = resample_tent(&[255, 0, 0, 255, 0, 0, 0, 0], 2, 1, 1, 1).expect("two to one");
+        assert_eq!(half, vec![128, 0, 0, 128]);
+    }
+
+    /// A degenerate size or a buffer of the wrong length declines.
+    #[test]
+    fn a_tent_resample_declines_a_degenerate_size_or_a_wrong_length_buffer() {
+        assert_eq!(resample_tent(&[0; 16], 2, 2, 0, 1), None);
+        assert_eq!(resample_tent(&[0; 16], 0, 2, 1, 1), None);
+        assert_eq!(resample_tent(&[0; 15], 2, 2, 1, 1), None);
+    }
+
+    /// A phase shift blends each pixel with the one before it, wrapping at the tile's edge: a four-pixel tile `[0, 100, 200, 100]` moved a
+    /// quarter of a pixel right is `0.75 * p[m] + 0.25 * p[m - 1]`, `[25, 75, 175, 125]` (the first takes its predecessor from the last), the
+    /// same on a column moved down, and no shift is the identity.
+    #[test]
+    fn a_tile_phase_shift_blends_each_pixel_with_its_predecessor_and_wraps() {
+        let px = |v: u8| [v, v, v, 255];
+        let tile: Vec<u8> = [0u8, 100, 200, 100].into_iter().flat_map(px).collect();
+        let want: Vec<u8> = [25u8, 75, 175, 125].into_iter().flat_map(px).collect();
+        assert_eq!(shift_tile_phase(&tile, 4, 1, 64, 0).expect("shifts"), want);
+        assert_eq!(shift_tile_phase(&tile, 1, 4, 0, 64).expect("shifts"), want);
+        assert_eq!(shift_tile_phase(&tile, 4, 1, 0, 0).expect("shifts"), tile);
+        // a flat tile stays flat whatever the shift, and a half pixel averages neighbours
+        let flat = [10u8, 20, 30, 255].repeat(6);
+        assert_eq!(
+            shift_tile_phase(&flat, 3, 2, 77, 201).expect("shifts"),
+            flat
+        );
+        let half = shift_tile_phase(&tile, 4, 1, 128, 0).expect("shifts");
+        assert_eq!(
+            half.iter().step_by(4).copied().collect::<Vec<u8>>(),
+            vec![50, 50, 150, 150]
+        );
+        assert_eq!(
+            shift_tile_phase(&tile, 4, 2, 0, 0),
+            None,
+            "a buffer of the wrong length declines"
+        );
     }
 
     /// REL-REQ-5: `image_density` is a parser fed untrusted bytes, so it

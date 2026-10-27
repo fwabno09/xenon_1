@@ -4,6 +4,63 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A picture-filled run of text repeats its tile at a whole-pixel period,
+  from the shape's exact corner, with the tile resampled to that size
+  (`lo_oox_tdf139618_WordArtBitmapFill` 9.410 -> 7.853, -1.56)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). The
+  fixture fills "Happy Birthday" (Arial Black, `prstTxWarp`
+  `textDeflateInflate`) with a 94 x 94 px JPEG that declares 150 DPI, tiled at
+  100%: `94 / 150 * 96 = 60.16` px at 96 DPI, which is the period every
+  shape and background fill in this engine repeats at, and which matches
+  PowerPoint for them. For TEXT it does not. Folding the export's glyph
+  interiors by a trial period peaks at **60.000** (correlation 0.3644, against
+  0.3547 at 60.125), and the pattern in the export is the picture resampled to
+  a 60 x 60 tile and laid on the shape's EXACT top-left (75.60, 75.55): fitted
+  origin (15.625, 15.625) mod 60, the 60.16 repeat drifting a whole tile in
+  six. Interior mean abs diff against the export: raw picture at 60.16 8.4, at
+  60.0 5.5, a 60 x 60 resampled tile 1.8 (a cubic 2.1, a Hamming window 1.8,
+  the measured picture-resampling family 2.5, a tent 2.3: within 0.1 blur of
+  each other on the slide, so the tent, the simplest). Three parts in
+  `xenon-raster`: `render::whole_pixel_text_tile` rounds the resolved period to
+  the nearest whole pixel (never below one, a tile over 4096 px keeps its
+  fraction) and resamples the picture to it with `image::resample_tent` (a
+  separable antialiased bilinear in premultiplied space, fixed-order `f32`);
+  the phase is the authored one plus the exact corner's offset from the
+  whole-pixel quad (`left_frac_sub`/`top_frac_sub`, 0 for a rotated shape);
+  and `image::shift_tile_phase` bakes the phase's FRACTION into the tile's
+  pixels (a wrapped bilinear blend, integer weights in 1/256), because
+  `tiny_skia` samples a 1:1 translate-only pattern with the nearest texel and
+  the first version, which only moved the grid's origin by that fraction,
+  changed not one pixel. The fitted origin of the engine's own render is now
+  the export's. Against the export, at 64 interior points chosen at least four
+  pixels inside the glyph in both renders: 31 of 64 within 40 code values
+  before (mean worst-channel diff 50.5), **64 of 64 within 20 after (mean
+  3.8)**. Only this slide has a tiled picture fill on text (the corpus census
+  finds three `a:tile` text fills, all on it), so everything else is
+  byte-identical by construction, and the full-corpus A/B confirms it: **3,382
+  of 3,383 renders byte-identical, one changed, corpus 556.734 -> 555.176**.
+  What is left on the slide is the glyphs, not the texture: with PowerPoint's
+  own glyph mask the texture alone would score 0.7, against 7.85 now. The
+  engine sets "Happy Birthday" in DejaVu Sans Bold at Arial Black's total
+  width, so the letters are 5 to 15 px off in places and a fifth too light
+  (ink 18.4% of the slide against 22.0%): Arial Black's own advances, the
+  first glyph's side bearing (PowerPoint's ink starts at the shape's left
+  edge, the engine's 14 px in) and an outline fit onto Arial Black are the
+  next tickets. **Tests:** four unit tests for `whole_pixel_text_tile` (period
+  snapped and picture resampled, nearest-pixel rounding per axis with a
+  one-pixel floor, whole period / no tile untouched, exact-corner phase with
+  its fraction baked into the pixels), four for `resample_tent` and
+  `shift_tile_phase` (worked from their definitions: `[0,0,255,255]` -> `[36,
+  219]`, identity, premultiplied validity, wrapped quarter-pixel shift), and
+  `tests/render_text_picture_tile_e2e.rs` (the 64 pins read off PowerPoint's
+  export; red before). Full workspace with the local corpus linked (the real-file
+  tests skip without it, and the scratch worktrees this branch was built in had
+  none until now): 3,481 passed, 11 failed -- the same 11 real-file tests that
+  fail at the parent commit (a chart theme override, the SmartArt org chart
+  refusal, two edit round-trips, the pptx2svg background and its underline,
+  a gradient-stroked outline, the hanging indent, the bug68703 table, the
+  tdf114848 bold WordArt and the alterman italic), none of them new.
+
 - **PowerPoint repairs a table row whose merges do not add up: a span
   nothing continues is dropped, a short row is padded with bordered empty
   cells** (branch `fidelity/vertical-glyph-fit`, on the entries below; not

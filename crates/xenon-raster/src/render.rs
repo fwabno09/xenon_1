@@ -768,6 +768,87 @@ fn resolve_tile_px(
     })
 }
 
+/// A tiled picture fill on **text** repeats at a whole number of device pixels: the resolved period rounded to the nearest pixel, the picture
+/// resampled to that size once, the phase kept.
+///
+/// A shape's tiled fill keeps the period its physical size works out to ([`resolve_tile_px`], in 1/256 px) and a slide background steps by
+/// exact EMU positions; both match PowerPoint's export. A run of text does not.
+/// `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx` fills "Happy Birthday" with a 94 px picture that declares 150 DPI, so its tile is
+/// `94 / 150 * 96 = 60.16` px; PowerPoint's own export repeats it every **60.0** (the correlation of the glyph interiors with a trial period
+/// peaks at 60.000, `0.3644`, against `0.3547` at 60.125) and the pattern is the picture resampled to 60 x 60, laid on the shape's exact
+/// top-left (75.60, 75.55). Against that export the glyph interiors are 8.4 code values off with the picture repeated at 60.16, 5.5 repeated at
+/// 60.0, and 1.8 with the tile resampled to 60 x 60 first. At 60.16 the pattern drifts a whole tile in six, so by the right-hand glyphs
+/// another part of it is painted. The kernel is a tent ([`crate::image::resample_tent`]); a cubic and a Hamming window are within 0.1 blur of
+/// it on that slide, so the simplest is used.
+///
+/// **The grid starts at the shape's EXACT top-left, not at the whole-pixel corner its quad is drawn at.** The same fit puts PowerPoint's
+/// origin at (15.625, 15.625) mod 60, the shape's own (75.60, 75.55) less one tile; this engine's quad sits at (76, 76), 0.4 px away, so
+/// `anchor_sub` -- the exact corner's offset from the quad's, in 1/256 px ([`shape_left_frac_sub`], [`shape_top_frac_sub`]) -- is added to the
+/// authored phase. A rotated shape's corner offset is not along its own axes, so it is passed as zero there. The phase's whole pixels move the
+/// grid; its fraction is **baked into the tile's pixels** ([`crate::image::shift_tile_phase`]), because the shader samples a 1:1 translate-only
+/// pattern with the nearest texel and would round a fractional origin away (the first version of this changed no pixel).
+///
+/// One fixture, so the rule is stated as far as it was measured: a period that rounds to nothing is a pixel, a tile larger than
+/// [`MAX_TEXT_TILE_PX`] keeps its fractional period (nothing to resample into), and an untiled fill is returned as it came.
+fn whole_pixel_text_tile(mut img: ImagePaint, anchor_sub: (i64, i64)) -> ImagePaint {
+    let Some(tile) = img.tile_px else {
+        return img;
+    };
+    let whole = |subpx: i64| {
+        (subpx + SUBPX_UNITS_PER_PX / 2)
+            .div_euclid(SUBPX_UNITS_PER_PX)
+            .max(1)
+    };
+    let (w, h) = (whole(tile.w_subpx), whole(tile.h_subpx));
+    let (Ok(dst_w), Ok(dst_h)) = (u32::try_from(w), u32::try_from(h)) else {
+        return img;
+    };
+    if w > MAX_TEXT_TILE_PX || h > MAX_TEXT_TILE_PX {
+        return img;
+    }
+    if (dst_w, dst_h) != (img.width, img.height) {
+        let Some(pixels) = crate::image::resample_tent(
+            &img.premultiplied_rgba,
+            img.width,
+            img.height,
+            dst_w,
+            dst_h,
+        ) else {
+            return img;
+        };
+        img.premultiplied_rgba = pixels;
+        img.width = dst_w;
+        img.height = dst_h;
+    }
+    let (tx, ty) = (tile.tx_subpx + anchor_sub.0, tile.ty_subpx + anchor_sub.1);
+    let (frac_x, frac_y) = (
+        tx.rem_euclid(SUBPX_UNITS_PER_PX),
+        ty.rem_euclid(SUBPX_UNITS_PER_PX),
+    );
+    if frac_x != 0 || frac_y != 0 {
+        if let (Ok(fx), Ok(fy)) = (u32::try_from(frac_x), u32::try_from(frac_y)) {
+            if let Some(pixels) = crate::image::shift_tile_phase(
+                &img.premultiplied_rgba,
+                img.width,
+                img.height,
+                fx,
+                fy,
+            ) {
+                img.premultiplied_rgba = pixels;
+            }
+        }
+    }
+    img.tile_px = Some(ImageTilePx {
+        w_subpx: w * SUBPX_UNITS_PER_PX,
+        h_subpx: h * SUBPX_UNITS_PER_PX,
+        tx_subpx: tx - frac_x,
+        ty_subpx: ty - frac_y,
+    });
+    img
+}
+
+/// The largest whole-pixel period [`whole_pixel_text_tile`] resamples a picture into, per axis.
+const MAX_TEXT_TILE_PX: i64 = 4096;
 
 /// Runs the whole paint pipeline (geometry resolution through every
 /// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
@@ -5227,7 +5308,15 @@ fn paint_glyph_run(
     let text_image = run
         .text_image
         .as_ref()
-        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces));
+        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces))
+        .map(|img| {
+            let anchor = if quad_is_upright(&corners) {
+                (left_frac_sub, top_frac_sub)
+            } else {
+                (0, 0)
+            };
+            whole_pixel_text_tile(img, anchor)
+        });
     // The shape's own local frame, the space `a:prstTxWarp`'s envelope is
     // defined over: `(0, 0)` at the un-rotated top-left corner, extending
     // `frame_w` x `frame_h` device px (`glyph_frame_transform`'s frame,
@@ -8565,6 +8654,123 @@ mod tests {
     /// Twenty exact advances reach 293.33px; twenty rounded ones reach
     /// 300px -- 6.67px too far right, in the same direction as the real
     /// file's own drift.
+    fn tile_test_image(w: u32, h: u32, tile: Option<ImageTilePx>) -> ImagePaint {
+        ImagePaint {
+            width: w,
+            height: h,
+            premultiplied_rgba: [10u8, 20, 30, 255].repeat((w * h) as usize),
+            crop: ImageCrop::NONE,
+            tile_px: tile,
+        }
+    }
+
+    /// **A tiled picture on text repeats at whole pixels**, the picture resampled to the period and the phase kept.
+    /// `lo_oox_tdf139618_WordArtBitmapFill`'s 94 px / 150 DPI picture is 60.16 px at 96 DPI and PowerPoint repeats it every 60.
+    #[test]
+    fn a_text_fills_tile_period_snaps_to_whole_pixels_and_its_picture_follows() {
+        let subpx_60_16 = (60.16 * SUBPX_UNITS_PER_PX as f64).round() as i64;
+        let tile = ImageTilePx {
+            w_subpx: subpx_60_16,
+            h_subpx: subpx_60_16,
+            tx_subpx: 300,
+            ty_subpx: -40,
+        };
+        let out = whole_pixel_text_tile(tile_test_image(94, 94, Some(tile)), (0, 0));
+        assert_eq!((out.width, out.height), (60, 60), "the picture is the tile");
+        assert_eq!(out.premultiplied_rgba, [10u8, 20, 30, 255].repeat(60 * 60));
+        assert_eq!(
+            out.tile_px,
+            Some(ImageTilePx {
+                w_subpx: 60 * SUBPX_UNITS_PER_PX,
+                h_subpx: 60 * SUBPX_UNITS_PER_PX,
+                tx_subpx: SUBPX_UNITS_PER_PX,
+                ty_subpx: -SUBPX_UNITS_PER_PX,
+            }),
+            "a whole period; the phase's whole pixels stay with the grid (300 -> 1 px, -40 -> -1 px), its fractions go into the pixels"
+        );
+    }
+
+    /// The period rounds to the NEAREST pixel, half up, on each axis separately, and never to nothing.
+    #[test]
+    fn a_text_fills_period_rounds_to_the_nearest_pixel_on_each_axis() {
+        let at = |w: f64, h: f64| {
+            let sub = |v: f64| (v * SUBPX_UNITS_PER_PX as f64).round() as i64;
+            let tile = ImageTilePx {
+                w_subpx: sub(w),
+                h_subpx: sub(h),
+                tx_subpx: 0,
+                ty_subpx: 0,
+            };
+            let out = whole_pixel_text_tile(tile_test_image(20, 20, Some(tile)), (0, 0));
+            let t = out.tile_px.expect("still tiled");
+            (
+                t.w_subpx / SUBPX_UNITS_PER_PX,
+                t.h_subpx / SUBPX_UNITS_PER_PX,
+            )
+        };
+        assert_eq!(at(60.49, 60.5), (60, 61));
+        assert_eq!(at(59.5, 163.84), (60, 164));
+        assert_eq!(
+            at(0.2, 0.49),
+            (1, 1),
+            "a period that rounds to nothing is a pixel"
+        );
+    }
+
+    /// A period that is already whole leaves the picture's bytes alone, and an untiled fill comes back as it went in.
+    #[test]
+    fn a_whole_period_or_no_tile_leaves_the_picture_untouched() {
+        let whole = ImageTilePx {
+            w_subpx: 20 * SUBPX_UNITS_PER_PX,
+            h_subpx: 20 * SUBPX_UNITS_PER_PX,
+            tx_subpx: 0,
+            ty_subpx: 0,
+        };
+        let img = tile_test_image(20, 20, Some(whole));
+        assert_eq!(whole_pixel_text_tile(img.clone(), (0, 0)), img);
+        let untiled = tile_test_image(20, 20, None);
+        assert_eq!(
+            whole_pixel_text_tile(untiled.clone(), (-102, -115)),
+            untiled
+        );
+    }
+
+    /// The grid starts at the shape's exact corner: the corner's offset from the whole-pixel quad is added to the authored phase, and its
+    /// fraction is in the tile's pixels. A four-pixel tile whose columns are `[0, 100, 200, 100]`, anchored a quarter pixel LEFT of the quad
+    /// (`-64` in 1/256 px): the grid begins one pixel left (`tx = -1 px`) and the bitmap is the tile moved three quarters right,
+    /// `0.25 * p[m] + 0.75 * p[m - 1]` = `[75, 25, 125, 175]`; checked against the definition (the exact origin is at -0.25, so device pixel `x`
+    /// samples the tile at `x + 0.25`, which is `0.75 * p[x] + 0.25 * p[x + 1]`, and the baked tile read at `x + 1` is that).
+    #[test]
+    fn a_text_fills_grid_starts_at_the_shapes_exact_corner() {
+        let columns: Vec<u8> = [0u8, 100, 200, 100]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        let img = ImagePaint {
+            width: 4,
+            height: 1,
+            premultiplied_rgba: columns,
+            crop: ImageCrop::NONE,
+            tile_px: Some(ImageTilePx {
+                w_subpx: 4 * SUBPX_UNITS_PER_PX,
+                h_subpx: SUBPX_UNITS_PER_PX,
+                tx_subpx: 0,
+                ty_subpx: 0,
+            }),
+        };
+        let out = whole_pixel_text_tile(img, (-64, 0));
+        let t = out.tile_px.expect("tiled");
+        assert_eq!((t.tx_subpx, t.ty_subpx), (-SUBPX_UNITS_PER_PX, 0));
+        assert_eq!(
+            out.premultiplied_rgba
+                .iter()
+                .step_by(4)
+                .copied()
+                .collect::<Vec<u8>>(),
+            vec![75, 25, 125, 175]
+        );
+    }
+
     #[test]
     fn a_runs_pen_sums_exact_emu_advances_not_per_glyph_rounded_pixels() {
         let id = ObjectId::from_key("a#1");
