@@ -154,6 +154,7 @@ use xenon_model::edit::{
     set_shape_identity_and_reserialize_recording, set_shape_line_and_reserialize_recording,
     AdjustWrite, IdentityWrite,
     read_slide_transition, set_shape_alpha_and_reserialize_recording,
+    read_notes_text, set_slide_notes_and_reserialize_recording,
     set_slide_transition_and_reserialize_recording, AlphaTarget, TransitionWrite,
     set_shape_shadow_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
     set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
@@ -1714,6 +1715,12 @@ impl Engine {
         // Read by the same function the transition ops write through, so
         // the view and the ops share one vocabulary.
         let transition = tree.and_then(read_slide_transition);
+        // The notes page this slide relates, read the way `set_slide_notes`
+        // writes it.
+        let notes = shape_find_rel_target(&self.package, part_name, "/notesSlide")
+            .and_then(|n| self.package.part(&n))
+            .and_then(|p| p.xml(&self.xml_limits).ok())
+            .and_then(read_notes_text);
 
         Ok(crate::model_view::slide_response_json(
             index,
@@ -1722,6 +1729,7 @@ impl Engine {
             self.slide_size_emu(),
             identity,
             transition.as_ref(),
+            notes.as_deref(),
             layout_ref.as_ref(),
             &shapes,
         ))
@@ -2919,6 +2927,247 @@ impl Engine {
         self.adopt_mutation(stage, bytes, unit)
     }
 
+    /// `set_slide_notes`: the slide's speaker notes, creating its notes
+    /// page (and the deck's notes master) when it has none.
+    ///
+    /// # Errors
+    /// `E_RANGE` past the last slide; `E_MUTATION_REJECTED` for text XML
+    /// cannot carry, or a deck with no theme for a new notes master.
+    pub fn set_slide_notes(&mut self, slide: u32, text: &str) -> Result<(), XnError> {
+        let (bytes, unit) = set_slide_notes_and_reserialize_recording(&self.current, slide, text)
+            .map_err(|e| map_edit_error("set_slide_notes", &e))?;
+        self.adopt_mutation("set_slide_notes", bytes, unit)
+    }
+
+    /// `align_shapes` / `distribute_shapes`: move several top-level shapes
+    /// on one slide together.
+    ///
+    /// **Measured the way PowerPoint measures**, which is not the same way
+    /// for both commands (found by running PowerPoint's own Align and
+    /// Distribute on the same deck and comparing every position):
+    ///
+    /// - ALIGN uses the axis-aligned box around what is DRAWN, so a
+    ///   rotated shape lines up by its visible corners -- against the
+    ///   targets' combined box, or the slide.
+    /// - DISTRIBUTE uses each shape's OWN, unrotated box: PowerPoint left a
+    ///   45-degree square where it was in a row whose unrotated boxes were
+    ///   already evenly spaced. Gaps are equal between the two outermost
+    ///   shapes, which stay put, or across the slide with both margins
+    ///   counted as gaps.
+    ///
+    /// Positions agree with PowerPoint's to within 1 EMU (its own values
+    /// are whole hundredths of a point).
+    ///
+    /// Moving only ever changes `a:off`. A placeholder that inherits its
+    /// position from the layout is given a transform of its own, with the
+    /// size (and any rotation) it already showed, so it keeps its shape.
+    ///
+    /// **Top-level shapes, connectors and groups only.** A shape inside a
+    /// group is positioned in the group's own coordinates, and pictures,
+    /// tables and charts cannot be moved by this engine yet; both are
+    /// refused rather than half-handled.
+    ///
+    /// # Errors
+    /// `E_MUTATION_REJECTED` for a target this cannot move, as above.
+    pub(crate) fn arrange_shapes(
+        &mut self,
+        part_name: &str,
+        ids: &[ObjectId],
+        op: crate::transaction::ArrangeOp,
+        to_slide: bool,
+    ) -> Result<(), XnError> {
+        use crate::transaction::{AlignEdge, ArrangeOp};
+        let stage = op.name();
+        let refuse = |why: String| {
+            XnError::new(
+                XnCode::MutationRejected,
+                stage,
+                format!("E_MUTATION_REJECTED: {why}"),
+            )
+        };
+        let raw = self
+            .package
+            .part(part_name)
+            .and_then(|p| p.xml(&self.xml_limits).ok())
+            .ok_or_else(|| refuse(format!("{part_name} could not be read")))?;
+        let mut diags = Vec::new();
+        let lifted = lift_part(raw, part_name, &mut diags)
+            .ok()
+            .flatten()
+            .ok_or_else(|| refuse(format!("{part_name} has no shapes")))?;
+        let layout_name =
+            shape_find_rel_target(&self.package, part_name, SHAPE_SLIDE_LAYOUT_REL_SUFFIX);
+        let layout_tree = layout_name
+            .as_deref()
+            .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
+        let master_tree = layout_name
+            .as_deref()
+            .and_then(|ln| shape_find_rel_target(&self.package, ln, SHAPE_SLIDE_MASTER_REL_SUFFIX))
+            .and_then(|n| shape_try_lift_named_part(&self.package, &n, &self.xml_limits));
+        let (slide_w, slide_h) = self.slide_size_emu();
+        let scene = resolve_scene_with_chain(
+            &lifted.tree,
+            layout_tree.as_ref(),
+            master_tree.as_ref(),
+            slide_w,
+            slide_h,
+        );
+
+        // Each target: its own transform (or the inherited one), and the
+        // box around what is drawn, (min_x, min_y, max_x, max_y).
+        struct Item {
+            id: ObjectId,
+            own: bool,
+            off: (i64, i64),
+            ext: (i64, i64),
+            rot: i64,
+            bbox: (i64, i64, i64, i64),
+            /// The shape's own box, unrotated.
+            own_box: (i64, i64, i64, i64),
+        }
+        let mut items = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let node = lifted.tree.shapes.iter().find(|n| n.id() == id).ok_or_else(|| {
+                refuse(format!(
+                    "shape {} is inside a group; only shapes at the top level of a slide \
+                     can be aligned or distributed",
+                    id.to_hex()
+                ))
+            })?;
+            let own = match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                    s.sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some()
+                }
+                ShapeNode::Group(g) => g.grp_sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some(),
+                ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {
+                    return Err(refuse(format!(
+                        "shape {} is a picture, table or chart, which this engine cannot move yet",
+                        id.to_hex()
+                    )))
+                }
+            };
+            let resolved = scene.shapes.iter().find(|r| r.id == id).ok_or_else(|| {
+                refuse(format!(
+                    "shape {} has no position, of its own or from its layout",
+                    id.to_hex()
+                ))
+            })?;
+            items.push(Item {
+                id,
+                own,
+                off: resolved.local_off,
+                ext: resolved.local_ext,
+                rot: resolved.rot_60kdeg,
+                bbox: resolved.device_aabb(),
+                own_box: (
+                    resolved.local_off.0,
+                    resolved.local_off.1,
+                    resolved.local_off.0 + resolved.local_ext.0,
+                    resolved.local_off.1 + resolved.local_ext.1,
+                ),
+            });
+        }
+
+        // How far each target moves.
+        let mut moves: Vec<(i64, i64)> = vec![(0, 0); items.len()];
+        let span = |vertical: bool, b: &(i64, i64, i64, i64)| if vertical { (b.1, b.3) } else { (b.0, b.2) };
+        match op {
+            ArrangeOp::Align(edge) => {
+                let vertical = matches!(edge, AlignEdge::Top | AlignEdge::Middle | AlignEdge::Bottom);
+                let (lo, hi) = if to_slide {
+                    (0, if vertical { slide_h } else { slide_w })
+                } else {
+                    items.iter().map(|it| span(vertical, &it.bbox)).fold(
+                        (i64::MAX, i64::MIN),
+                        |(lo, hi), (a, b)| (lo.min(a), hi.max(b)),
+                    )
+                };
+                for (it, mv) in items.iter().zip(moves.iter_mut()) {
+                    let (a, b) = span(vertical, &it.bbox);
+                    let d = match edge {
+                        AlignEdge::Left | AlignEdge::Top => lo - a,
+                        AlignEdge::Right | AlignEdge::Bottom => hi - b,
+                        // Centres compared doubled, and halved with
+                        // floor division: truncation toward zero would put
+                        // shapes either side of the line half an EMU
+                        // apart, depending on the sign of their move.
+                        AlignEdge::Center | AlignEdge::Middle => ((lo + hi) - (a + b)).div_euclid(2),
+                    };
+                    *mv = if vertical { (0, d) } else { (d, 0) };
+                }
+            }
+            ArrangeOp::Distribute { vertical } => {
+                let mut order: Vec<usize> = (0..items.len()).collect();
+                order.sort_by_key(|&i| {
+                    let (a, b) = span(vertical, &items[i].own_box);
+                    a + b
+                });
+                let sizes: Vec<i64> = order
+                    .iter()
+                    .map(|&i| {
+                        let (a, b) = span(vertical, &items[i].own_box);
+                        b - a
+                    })
+                    .collect();
+                let total: i64 = sizes.iter().sum();
+                let n = order.len() as i64;
+                let extent = if vertical { slide_h } else { slide_w };
+                // Relative to the slide, the margins count as gaps -- unless
+                // the shapes are bigger than the slide altogether. Then
+                // PowerPoint pins the outermost two to the slide's edges and
+                // overlaps the rest evenly, rather than pushing shapes off
+                // the slide (measured: four 2.6 in cards on a 7.5 in slide).
+                let overflow = to_slide && total > extent && n > 1;
+                let (start, end, gaps) = if to_slide && !overflow {
+                    (0, extent, n + 1)
+                } else if overflow {
+                    (0, extent, n - 1)
+                } else {
+                    let first = span(vertical, &items[order[0]].own_box).0;
+                    let last = span(vertical, &items[order[order.len() - 1]].own_box).1;
+                    (first, last, n - 1)
+                };
+                // Exact positions in f64, each rounded on its own, so the
+                // rounding never accumulates along the row.
+                let gap = (end - start - total) as f64 / gaps as f64;
+                let mut pos = start as f64 + if to_slide && !overflow { gap } else { 0.0 };
+                for (k, &i) in order.iter().enumerate() {
+                    let target = pos.round() as i64;
+                    let (a, _) = span(vertical, &items[i].own_box);
+                    moves[i] = if vertical { (0, target - a) } else { (target - a, 0) };
+                    pos += sizes[k] as f64 + gap;
+                }
+            }
+        }
+
+        let mut bytes = self.current.clone();
+        let mut unit = ChangeSet::new();
+        let mut changed = false;
+        for (it, (dx, dy)) in items.iter().zip(&moves) {
+            if *dx == 0 && *dy == 0 && it.own {
+                continue;
+            }
+            let edit = ShapeTransformEdit {
+                off: Some((it.off.0 + dx, it.off.1 + dy)),
+                ext: (!it.own).then_some(it.ext),
+                rot_60kdeg: (!it.own && it.rot != 0).then(|| i32::try_from(it.rot).unwrap_or(0)),
+                ..ShapeTransformEdit::default()
+            };
+            let (next, step) =
+                set_shape_transform_and_reserialize_recording(&bytes, part_name, it.id, edit)
+                    .map_err(|e| map_edit_error(stage, &e))?;
+            bytes = next;
+            unit.append(step).map_err(|e| {
+                map_edit_error(stage, &xenon_model::edit::EditError::ChangeSet(e))
+            })?;
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.adopt_mutation(stage, bytes, unit)
+    }
+
     /// `set_shape_fill_alpha` / `set_shape_line_alpha`: how opaque one
     /// shape's own solid fill or outline colour is.
     ///
@@ -3953,6 +4202,17 @@ impl Engine {
             TxnOp::SetSlideName { slide, name } => {
                 let part = slide_part(self, *slide, "set_slide_name")?;
                 self.set_slide_name(&part, name)?;
+                Ok(None)
+            }
+            TxnOp::SetSlideNotes { slide, text } => {
+                self.set_slide_notes(*slide, text)?;
+                Ok(None)
+            }
+            TxnOp::ArrangeShapes { op, to_slide, .. } => {
+                let (part, ids) = many(target, op.name())?;
+                let part = part.to_string();
+                let ids = ids.to_vec();
+                self.arrange_shapes(&part, &ids, *op, *to_slide)?;
                 Ok(None)
             }
             TxnOp::SetSlideTransition { op, slide, edit } => {
@@ -5477,6 +5737,178 @@ mod tests {
                 "{txn} declared no dirty part: {result}"
             );
         }
+    }
+
+    /// Speaker notes through the grammar: written, reported by the slide
+    /// view, replaced, and the parts they dirty declared.
+    #[test]
+    fn speaker_notes_round_trip_through_the_slide_view() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let before = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
+        assert!(before.contains(r#""notes":null"#), "{before}");
+
+        let result = engine
+            .apply_transaction(r#"{"ops":[{"set_slide_notes":{"slide":1,"text":"Say hello\nThen \"quote\""}}]}"#)
+            .expect("notes apply");
+        assert!(result.contains("/ppt/notesSlides/notesSlide1.xml"), "{result}");
+        assert!(result.contains("/ppt/notesMasters/notesMaster1.xml"), "{result}");
+        let view = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
+        assert!(view.contains(r#""notes":"Say hello\nThen \"quote\"""#), "{view}");
+
+        engine
+            .apply_transaction(r#"{"ops":[{"set_slide_notes":{"slide":1,"text":"Shorter"}}]}"#)
+            .expect("replace");
+        let view = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
+        assert!(view.contains(r#""notes":"Shorter""#), "{view}");
+        // Other slides have none.
+        let other = engine.model_view(r#"{"kind":"slide","index":0}"#).expect("view");
+        assert!(other.contains(r#""notes":null"#), "{other}");
+    }
+
+    /// Three shapes of the engine's own making, at known places; the last
+    /// one rotated 45 degrees. Returns the engine and the ids in order.
+    fn three_arrangeable_shapes() -> (Engine, Vec<String>) {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let add = |x: i64, y: i64, w: i64| {
+            format!(
+                r#"{{"add_shape":{{"slide":0,"kind":"rectangle","off_emu":{{"x":{x},"y":{y}}},"ext_emu":{{"cx":{w},"cy":1000000}}}}}}"#
+            )
+        };
+        let result = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{},{},{}]}}"#,
+                add(500_000, 2_000_000, 1_000_000),
+                add(4_000_000, 2_600_000, 2_000_000),
+                add(9_000_000, 1_500_000, 1_000_000)
+            ))
+            .expect("three shapes");
+        let ids: Vec<String> = result
+            .split("\"created\":\"")
+            .skip(1)
+            .map(|s| s[..32].to_string())
+            .collect();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{}","rot_60kdeg":2700000}}}}]}}"#,
+                ids[2]
+            ))
+            .expect("rotate");
+        (engine, ids)
+    }
+
+    fn off_of(engine: &mut Engine, id: &str) -> (i64, i64) {
+        let view = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+            .expect("shape view");
+        let num = |key: &str| -> i64 {
+            let at = view.find(key).expect(key) + key.len();
+            view[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect::<String>()
+                .parse()
+                .expect("number")
+        };
+        (num("\"x\":"), num("\"y\":"))
+    }
+
+    /// Align measures the DRAWN box. A 1,000,000-EMU square turned 45
+    /// degrees is drawn 207,107 EMU wider than its own box on each side,
+    /// so when lefts are aligned its drawn corner meets the line and its
+    /// own offset lands 207,107 EMU to the right of it.
+    #[test]
+    fn align_measures_what_is_drawn() {
+        let (mut engine, ids) = three_arrangeable_shapes();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"align_shapes":{{"targets":["{}","{}","{}"],"align":"left"}}}}]}}"#,
+                ids[0], ids[1], ids[2]
+            ))
+            .expect("align left");
+        let a = off_of(&mut engine, &ids[0]);
+        let b = off_of(&mut engine, &ids[1]);
+        let c = off_of(&mut engine, &ids[2]);
+        assert_eq!(a.0, 500_000, "the leftmost stays");
+        assert_eq!(b.0, 500_000);
+        // half-diagonal minus half-side: 707,107 - 500,000.
+        assert!((c.0 - 707_107).abs() <= 2, "rotated square's own left: {c:?}");
+        assert_eq!((a.1, b.1), (2_000_000, 2_600_000), "align left moves nothing vertically");
+
+        // One target aligns to the slide by default.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"align_shapes":{{"targets":["{}"],"align":"right"}}}}]}}"#,
+                ids[1]
+            ))
+            .expect("align one to the slide");
+        let b = off_of(&mut engine, &ids[1]);
+        assert_eq!(b.0, 12_192_000 - 2_000_000);
+    }
+
+    /// Distribute uses each shape's OWN box and equal gaps; the outermost
+    /// two stay put.
+    #[test]
+    fn distribute_spaces_own_boxes_evenly() {
+        let (mut engine, ids) = three_arrangeable_shapes();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"distribute_shapes":{{"targets":["{}","{}","{}"],"direction":"horizontal"}}}}]}}"#,
+                ids[0], ids[1], ids[2]
+            ))
+            .expect("distribute");
+        let a = off_of(&mut engine, &ids[0]);
+        let b = off_of(&mut engine, &ids[1]);
+        let c = off_of(&mut engine, &ids[2]);
+        assert_eq!(a.0, 500_000);
+        assert_eq!(c.0, 9_000_000);
+        // Span 500,000..10,000,000 holds 4,000,000 of shapes: two gaps of
+        // 2,750,000.
+        assert_eq!(b.0, 500_000 + 1_000_000 + 2_750_000);
+    }
+
+    /// What arrange cannot honestly do, it refuses, before anything runs.
+    #[test]
+    fn arrange_refuses_what_it_cannot_move() {
+        let (mut engine, ids) = three_arrangeable_shapes();
+        for (txn, code) in [
+            (
+                format!(r#"{{"align_shapes":{{"targets":["{}"],"align":"left","relative_to":"shapes"}}}}"#, ids[0]),
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                format!(r#"{{"distribute_shapes":{{"targets":["{}","{}"],"direction":"vertical","relative_to":"shapes"}}}}"#, ids[0], ids[1]),
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                format!(r#"{{"align_shapes":{{"targets":["{}","{}"],"align":"diagonal"}}}}"#, ids[0], ids[1]),
+                "E_INVALID_ARG",
+            ),
+            (
+                format!(r#"{{"distribute_shapes":{{"targets":["{}","{}","{}"],"direction":"sideways"}}}}"#, ids[0], ids[1], ids[2]),
+                "E_INVALID_ARG",
+            ),
+        ] {
+            let err = engine
+                .apply_transaction(&format!(r#"{{"ops":[{txn}]}}"#))
+                .expect_err(&txn);
+            assert_eq!(err.name(), code, "{txn}: {err}");
+        }
+
+        // A shape inside a group is refused with the reason.
+        let group = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{}","{}"]}}}}]}}"#,
+                ids[0], ids[1]
+            ))
+            .expect("group");
+        assert!(group.contains("created"), "{group}");
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"align_shapes":{{"targets":["{}","{}"],"align":"top"}}}}]}}"#,
+                ids[0], ids[2]
+            ))
+            .expect_err("a grouped shape");
+        assert!(err.to_string().contains("inside a group"), "{err}");
     }
 
     /// **A soft edge and a shadow share one element and survive each
@@ -7334,7 +7766,7 @@ mod tests {
                 "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":0,\
                  \"object_id\":\"{slide2_id}\",\"part_name\":\"{slide2_part}\",\
                  \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
-                 \"name\":null,\"hidden\":false,\"transition\":null,\
+                 \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_on_slide2}\",\"node_kind\":\"sp\"}}]}}"
             ),
@@ -7352,7 +7784,7 @@ mod tests {
                 "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":1,\
                  \"object_id\":\"{slide1_id}\",\"part_name\":\"{slide1_part}\",\
                  \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
-                 \"name\":null,\"hidden\":false,\"transition\":null,\
+                 \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_on_slide1}\",\"node_kind\":\"sp\"}},\
                  {{\"object_id\":\"{rect_on_slide1}\",\"node_kind\":\"sp\"}}]}}"
@@ -7463,7 +7895,7 @@ mod tests {
                 "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":0,\
                  \"object_id\":\"{slide_id}\",\"part_name\":\"/ppt/slides/slide1.xml\",\
                  \"slide_size_emu\":{{\"cx\":12192000,\"cy\":6858000}},\
-                 \"name\":null,\"hidden\":false,\"transition\":null,\
+                 \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\
                  \"part_name\":\"/ppt/slideLayouts/slideLayout1.xml\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_id}\",\"node_kind\":\"sp\"}}]}}"

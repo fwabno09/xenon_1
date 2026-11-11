@@ -422,6 +422,10 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     // The Transitions tab: how a slide enters, and when it moves on.
     "set_slide_transition",
     "set_slide_advance",
+    // The notes pane, and the Arrange menu's Align and Distribute.
+    "set_slide_notes",
+    "align_shapes",
+    "distribute_shapes",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -518,6 +522,58 @@ pub(crate) const SUPPORTED_SPLITS: &[(&str, (bool, bool))] = &[
     ("vertical_out", (true, false)),
     ("vertical_in", (true, true)),
 ];
+
+/// The six edges and centre lines `align_shapes` lines shapes up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlignEdge {
+    Left,
+    Center,
+    Right,
+    Top,
+    Middle,
+    Bottom,
+}
+
+/// `align_shapes`'s accepted values.
+pub(crate) const SUPPORTED_ALIGN_EDGES: &[(&str, AlignEdge)] = &[
+    ("left", AlignEdge::Left),
+    ("center", AlignEdge::Center),
+    ("right", AlignEdge::Right),
+    ("top", AlignEdge::Top),
+    ("middle", AlignEdge::Middle),
+    ("bottom", AlignEdge::Bottom),
+];
+
+/// What one [`TxnOp::ArrangeShapes`] does to its targets.
+///
+/// The two measure a rotated shape differently, because PowerPoint does
+/// (checked by running its own commands on the same deck): ALIGN by the
+/// box around what is drawn, so a 45-degree square lines up by the corner
+/// you see; DISTRIBUTE by each shape's own unrotated box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrangeOp {
+    /// `align_shapes`: move every target so the named edge or centre line
+    /// meets the same edge of the targets' combined box (or the slide's).
+    Align(AlignEdge),
+    /// `distribute_shapes`: space the targets so the gaps between them are
+    /// equal. Relative to the shapes, the two outermost stay where they
+    /// are; relative to the slide, the gaps to both slide edges count too
+    /// (PowerPoint's own two behaviours, measured).
+    Distribute {
+        /// Top to bottom rather than left to right.
+        vertical: bool,
+    },
+}
+
+impl ArrangeOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ArrangeOp::Align(_) => "align_shapes",
+            ArrangeOp::Distribute { .. } => "distribute_shapes",
+        }
+    }
+}
 
 /// `p:transition@spd`'s three steps.
 pub(crate) const SUPPORTED_TRANSITION_SPEEDS: &[(&str, TransitionSpeed)] = &[
@@ -696,7 +752,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.18";
+pub(crate) const OP_SET_VERSION: &str = "0.19";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -913,6 +969,15 @@ pub(crate) enum TxnOp {
         op: TransitionOp,
         slide: u32,
         edit: TransitionWrite,
+    },
+    /// `set_slide_notes{slide, text}` — the speaker notes.
+    SetSlideNotes { slide: u32, text: String },
+    /// `align_shapes` / `distribute_shapes` — several shapes moved
+    /// together, measured against each other or against the slide.
+    ArrangeShapes {
+        op: ArrangeOp,
+        targets: Vec<String>,
+        to_slide: bool,
     },
     /// `set_shape_soft_edge{target, radius_emu}` — feather the
     /// shape's outline; `null` removes the effect.
@@ -1392,6 +1457,28 @@ impl PartialEq for TxnOp {
                     edit: b_edit,
                 },
             ) => (a_op, a_slide, a_edit) == (b_op, b_slide, b_edit),
+            (
+                TxnOp::SetSlideNotes {
+                    slide: a_slide,
+                    text: a_text,
+                },
+                TxnOp::SetSlideNotes {
+                    slide: b_slide,
+                    text: b_text,
+                },
+            ) => (a_slide, a_text) == (b_slide, b_text),
+            (
+                TxnOp::ArrangeShapes {
+                    op: a_op,
+                    targets: a_targets,
+                    to_slide: a_slide,
+                },
+                TxnOp::ArrangeShapes {
+                    op: b_op,
+                    targets: b_targets,
+                    to_slide: b_slide,
+                },
+            ) => (a_op, a_targets, a_slide) == (b_op, b_targets, b_slide),
             _ => false,
         }
     }
@@ -1422,6 +1509,8 @@ impl TxnOp {
             TxnOp::SetSlideName { .. } => "set_slide_name",
             TxnOp::SetShapeAlpha { which, .. } => alpha_op_name(*which),
             TxnOp::SetSlideTransition { op, .. } => op.name(),
+            TxnOp::SetSlideNotes { .. } => "set_slide_notes",
+            TxnOp::ArrangeShapes { op, .. } => op.name(),
             TxnOp::SetShapeSoftEdge { .. } => "set_shape_soft_edge",
             TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
             TxnOp::SetShapeIdentity { op, .. } => op.name(),
@@ -1500,7 +1589,9 @@ impl TxnOp {
             | TxnOp::SetSlideSize { .. }
             | TxnOp::SetSlideHidden { .. }
             | TxnOp::SetSlideName { .. }
-            | TxnOp::SetSlideTransition { .. } => None,
+            | TxnOp::SetSlideTransition { .. }
+            | TxnOp::SetSlideNotes { .. }
+            | TxnOp::ArrangeShapes { .. } => None,
         }
     }
 
@@ -1525,7 +1616,8 @@ impl TxnOp {
             | TxnOp::DuplicateSlide { slide }
             | TxnOp::SetSlideHidden { slide, .. }
             | TxnOp::SetSlideName { slide, .. }
-            | TxnOp::SetSlideTransition { slide, .. } => Some(*slide),
+            | TxnOp::SetSlideTransition { slide, .. }
+            | TxnOp::SetSlideNotes { slide, .. } => Some(*slide),
             _ => None,
         }
     }
@@ -1562,7 +1654,7 @@ impl TxnOp {
     /// from silently not running.
     pub(crate) fn shape_hexes(&self) -> Option<&[String]> {
         match self {
-            TxnOp::GroupShapes { targets } => Some(targets),
+            TxnOp::GroupShapes { targets } | TxnOp::ArrangeShapes { targets, .. } => Some(targets),
             _ => None,
         }
     }
@@ -1613,7 +1705,9 @@ impl TxnOp {
             | TxnOp::SetSlideSize { .. }
             | TxnOp::SetSlideHidden { .. }
             | TxnOp::SetSlideName { .. }
-            | TxnOp::SetSlideTransition { .. } => None,
+            | TxnOp::SetSlideTransition { .. }
+            | TxnOp::SetSlideNotes { .. }
+            | TxnOp::ArrangeShapes { .. } => None,
         }
     }
 }
@@ -1886,6 +1980,9 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_line_alpha" => parse_set_shape_alpha(index, body, AlphaTarget::Line),
         "set_slide_transition" => parse_set_slide_transition(index, body),
         "set_slide_advance" => parse_set_slide_advance(index, body),
+        "set_slide_notes" => parse_set_slide_notes(index, body),
+        "align_shapes" => parse_align_shapes(index, body),
+        "distribute_shapes" => parse_distribute_shapes(index, body),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
         "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
         "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
@@ -3540,6 +3637,133 @@ fn parse_set_slide_advance(index: usize, body: &str) -> Result<TxnOp, XnError> {
     })
 }
 
+/// `set_slide_notes{slide, text}` — the slide's speaker notes, one
+/// paragraph per line. `""` is a request (clear the notes), so the field
+/// is required but may be empty.
+fn parse_set_slide_notes(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_slide_notes", body)?;
+    let slide = required_slide(index, "set_slide_notes", &fields)?;
+    let text = required_string(index, "set_slide_notes", &fields, "text")?;
+    Ok(TxnOp::SetSlideNotes { slide, text })
+}
+
+/// The `targets` array every multi-shape op takes: distinct shape ids,
+/// at least `min` of them.
+fn parse_target_list(
+    index: usize,
+    op: &str,
+    fields: &[(String, String)],
+    min: usize,
+    why: &str,
+) -> Result<Vec<String>, XnError> {
+    let raw = last_field(fields, "targets")
+        .ok_or_else(|| invalid_arg(&format!("ops[{index}].{op} has no \"targets\" field")))?;
+    let elements = array_elements(raw)
+        .map_err(|e| invalid_arg(&format!("ops[{index}].{op}.targets must be an array: {e}")))?;
+    let mut targets: Vec<String> = Vec::with_capacity(elements.len());
+    for (slot, element) in elements.iter().enumerate() {
+        let chars: Vec<char> = element.chars().collect();
+        let (hex, _) = parse_string(&chars, 0).map_err(|_| {
+            invalid_arg(&format!("ops[{index}].{op}.targets[{slot}] must be a JSON string"))
+        })?;
+        let hex = parse_shape_target(&hex)?;
+        if targets.contains(&hex) {
+            return Err(rejected(index, op, Some(&hex), "names the same shape twice"));
+        }
+        targets.push(hex);
+    }
+    if targets.len() < min {
+        return Err(rejected(
+            index,
+            op,
+            None,
+            &format!("names {} shape(s); {why}", targets.len()),
+        ));
+    }
+    Ok(targets)
+}
+
+/// `relative_to`: `"shapes"` or `"slide"`, or absent for the op's own
+/// default.
+fn parse_relative_to(index: usize, op: &str, fields: &[(String, String)]) -> Result<Option<bool>, XnError> {
+    match optional_string(index, op, fields, "relative_to")?.as_deref() {
+        None => Ok(None),
+        Some("slide") => Ok(Some(true)),
+        Some("shapes") => Ok(Some(false)),
+        Some(other) => Err(XnError::with_details(
+            XnCode::InvalidArg,
+            STAGE,
+            format!("ops[{index}].{op}.relative_to {other:?} is not a supported value"),
+            &named_list_detail("supported_relative_to", &["shapes", "slide"]),
+        )),
+    }
+}
+
+/// `align_shapes{targets, align, relative_to?}`.
+///
+/// One shape can only be aligned to the slide, so that is the default for
+/// one target and asking for `"shapes"` with one is refused; several
+/// default to aligning with each other, as in every editor.
+fn parse_align_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "align_shapes";
+    let fields = op_body_fields(index, OP, body)?;
+    let targets = parse_target_list(index, OP, &fields, 1, "aligning needs at least one")?;
+    let word = required_string(index, OP, &fields, "align")?;
+    let edge = lookup_or_reject(index, OP, &word, SUPPORTED_ALIGN_EDGES, "align", "supported_align")?;
+    let to_slide = parse_relative_to(index, OP, &fields)?.unwrap_or(targets.len() == 1);
+    if !to_slide && targets.len() < 2 {
+        return Err(rejected(
+            index,
+            OP,
+            None,
+            "one shape can only be aligned to the slide (relative_to \"slide\")",
+        ));
+    }
+    Ok(TxnOp::ArrangeShapes {
+        op: ArrangeOp::Align(edge),
+        targets,
+        to_slide,
+    })
+}
+
+/// `distribute_shapes{targets, direction, relative_to?}`.
+///
+/// Spacing shapes between the outermost two needs a third to move, so
+/// `"shapes"` takes at least three and is the default from three; fewer
+/// default to the slide.
+fn parse_distribute_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "distribute_shapes";
+    let fields = op_body_fields(index, OP, body)?;
+    let targets = parse_target_list(index, OP, &fields, 1, "distributing needs at least one")?;
+    let vertical = match required_string(index, OP, &fields, "direction")?.as_str() {
+        "horizontal" => false,
+        "vertical" => true,
+        other => {
+            return Err(XnError::with_details(
+                XnCode::InvalidArg,
+                STAGE,
+                format!("ops[{index}].{OP}.direction {other:?} is not a supported value"),
+                &named_list_detail("supported_directions", &["horizontal", "vertical"]),
+            ))
+        }
+    };
+    let to_slide = parse_relative_to(index, OP, &fields)?.unwrap_or(targets.len() < 3);
+    if !to_slide && targets.len() < 3 {
+        return Err(rejected(
+            index,
+            OP,
+            None,
+            "distributing between the outermost shapes needs at least three; \
+             use relative_to \"slide\" for fewer",
+        ));
+    }
+    Ok(TxnOp::ArrangeShapes {
+        op: ArrangeOp::Distribute { vertical },
+        targets,
+        to_slide,
+    })
+}
+
 /// `set_shape_geometry{target, preset}` — "Change Shape".
 fn parse_set_shape_geometry(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, "set_shape_geometry", body)?;
@@ -4896,6 +5120,9 @@ mod tests {
                 "set_shape_line_alpha",
                 "set_slide_transition",
                 "set_slide_advance",
+                "set_slide_notes",
+                "align_shapes",
+                "distribute_shapes",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4950,7 +5177,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.18");
+        assert_eq!(OP_SET_VERSION, "0.19");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -5031,6 +5258,51 @@ mod tests {
             },
             "null is a request to stop the timer, not an absent field"
         );
+    }
+
+    /// The 0.19 ops: notes, and the two arrange ops with their defaults
+    /// for `relative_to` (one target aligns to the slide; fewer than three
+    /// distribute across it).
+    #[test]
+    fn the_notes_and_arrange_ops_parse() {
+        let one = |json: &str| {
+            let mut ops = parse_transaction(&format!(r#"{{"ops":[{json}]}}"#))
+                .unwrap_or_else(|e| panic!("{json}: {e}"));
+            ops.remove(0)
+        };
+        assert_eq!(
+            one(r#"{"set_slide_notes":{"slide":2,"text":""}}"#),
+            TxnOp::SetSlideNotes { slide: 2, text: String::new() }
+        );
+        let other = "f".repeat(32);
+        assert_eq!(
+            one(&format!(r#"{{"align_shapes":{{"targets":["{HEX}"],"align":"middle"}}}}"#)),
+            TxnOp::ArrangeShapes {
+                op: ArrangeOp::Align(AlignEdge::Middle),
+                targets: vec![HEX.to_string()],
+                to_slide: true,
+            }
+        );
+        assert_eq!(
+            one(&format!(r#"{{"align_shapes":{{"targets":["{HEX}","{other}"],"align":"left"}}}}"#)),
+            TxnOp::ArrangeShapes {
+                op: ArrangeOp::Align(AlignEdge::Left),
+                targets: vec![HEX.to_string(), other.clone()],
+                to_slide: false,
+            }
+        );
+        assert_eq!(
+            one(&format!(r#"{{"distribute_shapes":{{"targets":["{HEX}","{other}"],"direction":"vertical"}}}}"#)),
+            TxnOp::ArrangeShapes {
+                op: ArrangeOp::Distribute { vertical: true },
+                targets: vec![HEX.to_string(), other],
+                to_slide: true,
+            }
+        );
+        assert!(parse_transaction(&format!(
+            r#"{{"ops":[{{"align_shapes":{{"targets":["{HEX}","{HEX}"],"align":"left"}}}}]}}"#
+        ))
+        .is_err(), "a shape named twice");
     }
 
     /// `add_shape` parses every field, including the two optional ones, and

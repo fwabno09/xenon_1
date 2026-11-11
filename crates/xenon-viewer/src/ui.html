@@ -881,6 +881,23 @@
     padding: 40px; pointer-events: none;
   }
   #presentMsg[hidden] { display: none; }
+  /* Speaker notes over the bottom of the slide show, for the presenter. */
+  #presentNotes {
+    position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%);
+    width: min(860px, calc(100% - 48px)); max-height: 34vh; overflow: auto;
+    padding: 14px 18px; border-radius: 12px; white-space: pre-wrap;
+    background: rgba(17, 21, 28, .92); border: 1px solid var(--line-2);
+    color: var(--ink); font-size: 15px; line-height: 1.5; box-shadow: var(--sh-3);
+  }
+  #presentNotes[hidden] { display: none; }
+  /* Prose, not a value: the panel's monospace field font would make
+     notes read like code. Two ids, to outrank `#edit textarea`. */
+  #edit #notesText {
+    min-height: 84px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 13px; line-height: 1.45;
+  }
+  .alignRow button { min-width: 0; }
+  .inlineCheck { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-dim); }
 </style>
 </head>
 <body>
@@ -995,6 +1012,16 @@
       <details class="why"><summary>About the slide</summary>
         <p>A title takes its position from the slide&rsquo;s layout. Layouts without a title placeholder cannot receive one.</p>
         <p>A hidden slide stays in the presentation and keeps its number, but is skipped in slide show. The slide name labels the slide itself and is separate from its title.</p>
+      </details>
+
+      <h2>Speaker notes</h2>
+      <textarea id="notesText" rows="4" placeholder="What to say on this slide"></textarea>
+      <div class="btnRow">
+        <button id="applyNotes" class="primary">Save notes</button>
+      </div>
+      <details class="why"><summary>About speaker notes</summary>
+        <p>Notes are for the presenter and never appear on the slide. Each line becomes a paragraph. In slide show, press <kbd>N</kbd> to show or hide them.</p>
+        <p>A presentation that has never had notes is given a notes page layout the first time, as PowerPoint does. Clearing the box empties the notes but keeps the page.</p>
       </details>
 
       <h2>Transition</h2>
@@ -1348,13 +1375,28 @@
           <button id="clearGroupSet">Clear</button>
           <button id="deleteShapeBtn" class="danger">Delete shape</button>
         </div>
-        <details class="why"><summary>About ordering and grouping</summary>
+        <div class="btnRow alignRow">
+          <button data-align="left" title="Align left edges">Left</button>
+          <button data-align="center" title="Align centres horizontally">Centre</button>
+          <button data-align="right" title="Align right edges">Right</button>
+          <button data-align="top" title="Align top edges">Top</button>
+          <button data-align="middle" title="Align centres vertically">Middle</button>
+          <button data-align="bottom" title="Align bottom edges">Bottom</button>
+        </div>
+        <div class="btnRow">
+          <button id="distH" title="Equal gaps from left to right">Distribute &harr;</button>
+          <button id="distV" title="Equal gaps from top to bottom">Distribute &varr;</button>
+          <label class="inlineCheck"><input id="arrangeToSlide" type="checkbox"> Relative to slide</label>
+        </div>
+        <div class="hint" id="arrangeNote"></div>
+        <details class="why"><summary>About ordering, grouping and aligning</summary>
           <p>Order is within the shape&rsquo;s own parent: a shape inside a group moves among
           that group&rsquo;s children, not to the front of the slide.</p>
           <p id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
           them, then group. Members must be top-level shapes on this slide, and each must have a
           position of its own &mdash; a placeholder that inherits its position from the layout (a
           title, say) is refused until you move it once, which gives it one.</p>
+          <p>Align and distribute act on the collected shapes, or on the selected shape alone against the slide. Aligning measures what is drawn, so a rotated shape lines up by its visible corners; distributing evens out the gaps, keeping the outermost two in place unless <em>Relative to slide</em> is ticked. Both match PowerPoint&rsquo;s own Align and Distribute. Pictures, tables and charts, and shapes inside a group, cannot be moved this way yet.</p>
         </details>
       </section>
 
@@ -1662,10 +1704,12 @@
   <img id="presentOld" class="pimg" alt="" hidden>
   <img id="presentImg" class="pimg" alt="">
   <div id="presentMsg" hidden></div>
+  <div id="presentNotes" hidden></div>
   <div id="presentBar">
     <button id="pPrev" aria-label="Previous slide">&#9664;</button>
     <span id="presentCount">-</span>
     <button id="pNext" aria-label="Next slide">&#9654;</button>
+    <button id="pNotes" title="Speaker notes (N)">Notes</button>
     <button id="pExit">Exit</button>
   </div>
 </div>
@@ -1745,6 +1789,8 @@
       <span>Transparency</span>
       <span>Hide shapes</span>
       <span>Transitions &amp; timings</span>
+      <span>Speaker notes</span>
+      <span>Align &amp; distribute</span>
       <span>Slide size</span>
       <span>Hide &amp; name slides</span>
       <span>Layer order</span>
@@ -1759,7 +1805,7 @@
     </div>
 
     <div class="startFoot">
-      Sixty-nine editing operations. Runs entirely on this computer; your files never leave
+      Seventy-two editing operations. Runs entirely on this computer; your files never leave
       it, and the presentation you open is never modified &mdash; saving writes a copy.
     </div>
   </div>
@@ -1791,11 +1837,12 @@
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
         <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
         <tr><td><kbd>?</kbd></td><td>This window</td></tr>
+        <tr><td><kbd>n</kbd></td><td>Speaker notes, during a slide show</td></tr>
         <tr><td><kbd>Esc</kbd></td><td>Cancel, close or leave the slide show</td></tr>
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, and time them to move on by themselves. Sixty-nine editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-two editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2884,7 +2931,8 @@ const OP_LABELS = {
   set_slide_size: "Slide size", set_slide_hidden: "Slide visibility", set_slide_name: "Slide name",
   set_shape_hidden: "Shape visibility", set_shape_fill_alpha: "Fill transparency",
   set_shape_line_alpha: "Outline transparency", set_slide_transition: "Transition",
-  set_slide_advance: "Slide timing",
+  set_slide_advance: "Slide timing", set_slide_notes: "Speaker notes",
+  align_shapes: "Aligned", distribute_shapes: "Distributed",
   reset_all: "All edits reset",
 };
 
@@ -3906,7 +3954,10 @@ async function refreshSlideFlags() {
         const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: n })));
         if (!res.ok) return;
         const v = await res.json();
-        next[n] = { hidden: !!v.hidden, name: v.name, transition: v.transition || null };
+        next[n] = {
+          hidden: !!v.hidden, name: v.name, transition: v.transition || null,
+          notes: typeof v.notes === "string" ? v.notes : null,
+        };
       } catch (e) { /* that slide stays unmarked; the next refresh retries */ }
     }));
     if (seq !== flagsSeq) return;
@@ -3921,6 +3972,8 @@ function paintSlideControls() {
   const f = slideFlags[current];
   $("toggleHidden").textContent = f && f.hidden ? "Show slide" : "Hide slide";
   paintTransitionControls(f ? f.transition : null);
+  if (document.activeElement !== $("notesText")) $("notesText").value = (f && f.notes) || "";
+  if (presenting) paintPresentNotes();
   if (document.activeElement !== $("slideName")) $("slideName").value = (f && f.name) || "";
   const cx = slideCx, cy = slideCy;
   const inch = (e) => String(Math.round(e / 914400 * 100) / 100);
@@ -4033,6 +4086,45 @@ async function applyAdvance() {
     on_click: $("advClick").checked,
     after_ms: secs === null ? null : Math.round(secs * 1000),
   } }] }, "set_slide_advance");
+}
+
+async function applyNotes() {
+  await postEdit({ ops: [{ set_slide_notes: { slide: current, text: $("notesText").value } }] },
+    "set_slide_notes");
+}
+
+/// Align and distribute act on the Ctrl-click collection when it holds two
+/// or more shapes, and otherwise on the selected shape against the slide --
+/// the same rule every editor's Arrange menu follows.
+function arrangeTargets() {
+  if (groupSet.size >= 2) return [...groupSet];
+  return selectedId ? [selectedId] : [];
+}
+
+function paintArrangeNote() {
+  const n = groupSet.size;
+  $("arrangeNote").textContent = n >= 2
+    ? `Acts on the ${n} collected shapes.`
+    : "Acts on the selected shape, against the slide. Ctrl-click shapes in the list to collect several.";
+}
+
+async function alignShapes(edge) {
+  const targets = arrangeTargets();
+  if (targets.length === 0) { logEdit("Select a shape first", "bad"); return; }
+  const op = { targets, align: edge };
+  if (targets.length === 1 || $("arrangeToSlide").checked) op.relative_to = "slide";
+  await postEdit({ ops: [{ align_shapes: op }] }, "align_shapes");
+}
+
+async function distributeShapes(direction) {
+  const targets = arrangeTargets();
+  const toSlide = $("arrangeToSlide").checked;
+  if (targets.length < (toSlide ? 1 : 3)) {
+    logEdit("Distribute: collect at least three shapes, or tick Relative to slide", "bad");
+    return;
+  }
+  const op = { targets, direction, relative_to: toSlide ? "slide" : "shapes" };
+  await postEdit({ ops: [{ distribute_shapes: op }] }, "distribute_shapes");
 }
 
 /// The next slide in `dir` (+1/-1) that is not hidden, starting from
@@ -4319,6 +4411,7 @@ async function applyBackground(kind) {
 const groupSet = new Set();
 
 function paintGroupSet() {
+  if ($("arrangeNote")) paintArrangeNote();
   const n = groupSet.size;
   $("groupBtn").textContent = `Group ${n} shape${n === 1 ? "" : "s"}`;
   $("groupBtn").disabled = n < 2;
@@ -4564,6 +4657,7 @@ async function presentShow(n) {
   clearAdvance();
   presentAt = Math.max(0, Math.min(n, slideCount - 1));
   $("presentCount").textContent = `${presentAt + 1} / ${slideCount}`;
+  paintPresentNotes();
   const msg = $("presentMsg");
   const want = presentAt;
   const seq = ++presentSeq;
@@ -4595,6 +4689,21 @@ async function presentShow(n) {
   // Warm the next one so a forward step is usually instant. Fire-and-forget,
   // and only forward, because that is the direction a presenter moves.
   if (presentAt + 1 < slideCount) fetch(`/api/slide?n=${presentAt + 1}&scale=1`).catch(() => {});
+}
+
+/// The current slide's notes in the slide-show overlay, when it is on.
+let presentNotesOn = false;
+function paintPresentNotes() {
+  const box = $("presentNotes");
+  const f = slideFlags[presentAt];
+  const text = f && f.notes ? f.notes : "";
+  box.textContent = text || "No notes for this slide.";
+  box.hidden = !presentNotesOn;
+}
+
+function togglePresentNotes() {
+  presentNotesOn = !presentNotesOn;
+  paintPresentNotes();
 }
 
 function presentNext() {
@@ -4932,6 +5041,14 @@ $("applyFillAlpha").addEventListener("click", () => alphaOp("set_shape_fill_alph
 $("applyLnAlpha").addEventListener("click", () => alphaOp("set_shape_line_alpha", "lnAlpha"));
 $("trEffect").addEventListener("change", () => paintTransitionDirs($("trDir").value));
 $("applyTransition").addEventListener("click", applyTransition);
+$("applyNotes").addEventListener("click", applyNotes);
+for (const b of document.querySelectorAll(".alignRow button")) {
+  b.addEventListener("click", () => alignShapes(b.dataset.align));
+}
+$("distH").addEventListener("click", () => distributeShapes("horizontal"));
+$("distV").addEventListener("click", () => distributeShapes("vertical"));
+$("pNotes").addEventListener("click", (e) => { e.stopPropagation(); togglePresentNotes(); });
+paintArrangeNote();
 $("applyAdvance").addEventListener("click", applyAdvance);
 $("applyAltText").addEventListener("click", applyAltText);
 $("applyBulSz").addEventListener("click", applyBulSz);
@@ -5075,6 +5192,7 @@ document.addEventListener("keydown", (e) => {
       case "Home": presentShow(nextShown(0, 1)); break;
       case "End": presentShow(nextShown(slideCount - 1, -1)); break;
       case "Escape": case "f": exitPresent(); break;
+      case "n": case "N": togglePresentNotes(); break;
       default: return;
     }
     flashPresentUi();
