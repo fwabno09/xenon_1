@@ -48,6 +48,13 @@ use xenon_model::package::Package;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
+/// The slide sizes PowerPoint itself writes, and the `p:sldSz@type` each
+/// carries -- re-exported so an API consumer offering a page-setup menu
+/// can offer exactly what `set_slide_size` accepts (ARCH-REQ-1: the
+/// viewer sees only this crate). See the original's own doc comment for
+/// how the table was obtained.
+pub use xenon_model::edit::SLIDE_SIZE_PRESETS;
+
 /// The App K "Typographic constants" table's default 16:9 slide size —
 /// used only as a fallback when `p:sldSz` cannot be found/parsed (a
 /// defensive default, not a claim about what any given file declares).

@@ -2923,7 +2923,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 61,
+            ops.len() >= 64,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -2976,6 +2976,7 @@ mod tests {
             57 => "fifty-seven",
             60 => "sixty",
             61 => "sixty-one",
+            64 => "sixty-four",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         assert!(
@@ -3132,6 +3133,59 @@ mod tests {
                 .filter_map(|o| o.split('"').next())
                 .collect()
         });
+
+    /// **The page-setup menu offers exactly the sizes the engine
+    /// accepts, at exactly the engine's dimensions.**
+    ///
+    /// The menu sends a preset NAME and also uses each option's
+    /// `data-cx`/`data-cy` to say which size the open deck already is.
+    /// Both halves have to agree with `SLIDE_SIZE_PRESETS` -- a name the
+    /// engine does not know is an op it will refuse, and a wrong
+    /// dimension makes the panel describe the deck incorrectly. Read out
+    /// of the page itself, in both directions.
+    #[test]
+    fn the_page_setup_menu_matches_the_engines_size_table() {
+        let key = "<select id=\"pageSize\">";
+        let from = UI_HTML.find(key).expect("the page-setup menu") + key.len();
+        let len = UI_HTML[from..].find("</select>").expect("a closed menu");
+        let menu: Vec<(String, i64, i64)> = UI_HTML[from..from + len]
+            .split("<option value=\"")
+            .skip(1)
+            .map(|o| {
+                let name = o.split('"').next().unwrap_or("").to_string();
+                let num = |attr: &str| -> i64 {
+                    o.split(attr)
+                        .nth(1)
+                        .and_then(|t| t.split('"').nth(1))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(-1)
+                };
+                (name, num("data-cx="), num("data-cy="))
+            })
+            .collect();
+
+        let table = xenon_core::presentation::SLIDE_SIZE_PRESETS;
+        assert_eq!(
+            menu.len(),
+            table.len(),
+            "the menu offers {} sizes, the engine {}",
+            menu.len(),
+            table.len()
+        );
+        for (name, _ty, cx, cy) in table {
+            let offered = menu
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .unwrap_or_else(|| panic!("the engine accepts {name:?} but the menu omits it"));
+            assert_eq!(
+                (offered.1, offered.2),
+                (*cx, *cy),
+                "{name}: the menu says {}x{}, the engine {cx}x{cy}",
+                offered.1,
+                offered.2
+            );
+        }
+    }
 
     /// Every op name the engine admits, asked of the engine itself.
     ///

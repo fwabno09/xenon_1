@@ -2987,6 +2987,110 @@ fn emit_sp_pr_geometry(tree: &RawTree, sp_pr_node: usize, preset: &str) -> Optio
     Some(wrap_element(tree, sp_pr_node, &out))
 }
 
+/// What one entry of an attribute table does to the attribute it names.
+///
+/// Three states, because all three are real: leave what the document
+/// has, write this, or take it out. REMOVE is not a theoretical case --
+/// `p:sldSz@type` names a slide-size preset, and changing the
+/// dimensions to something that is not a preset makes any surviving
+/// `@type` a false claim about the deck. PowerPoint itself writes no
+/// `@type` for its own default widescreen size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrEdit {
+    /// Copy the document's own value through, if it has one.
+    Keep,
+    /// Write these bytes.
+    Set(Vec<u8>),
+    /// Remove the attribute.
+    Remove,
+}
+
+/// Rebuild one element's start tag around an attribute table, keeping
+/// its name, its other attributes, their order, and whether it was
+/// authored self-closing.
+///
+/// The many-attribute, three-state counterpart of
+/// [`build_start_tag_with_replaced_attr`]. **Preserving the empty form
+/// is the part that matters here** and is why this is not that
+/// function with a loop: `p:sldSz` is authored `<p:sldSz cx=… cy=…/>`,
+/// and a builder that always closed with a bare `>` would turn it into
+/// an unclosed element.
+pub(crate) fn build_start_tag_with_attrs(
+    tree: &RawTree,
+    elem_node: usize,
+    table: &[(&[u8], AttrEdit)],
+) -> Vec<u8> {
+    let RawKind::Element {
+        attrs,
+        name,
+        empty_form,
+        ..
+    } = &tree.node(elem_node).kind
+    else {
+        // Not an element -- unreachable on any node index this module is
+        // ever handed, but total rather than panicking (REL-REQ-5).
+        return Vec::new();
+    };
+
+    let mut seen = vec![false; table.len()];
+    let mut out = Vec::with_capacity(96);
+    out.push(b'<');
+    out.extend_from_slice(name);
+    for attr in attrs {
+        match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
+            Some(idx) => {
+                seen[idx] = true;
+                match &table[idx].1 {
+                    AttrEdit::Keep => push_attr(&mut out, &attr.name, &attr.value_raw),
+                    AttrEdit::Set(value) => push_attr(&mut out, table[idx].0, value),
+                    AttrEdit::Remove => {}
+                }
+            }
+            None => push_attr(&mut out, &attr.name, &attr.value_raw),
+        }
+    }
+    for (idx, (attr_name, write)) in table.iter().enumerate() {
+        if !seen[idx] {
+            if let AttrEdit::Set(value) = write {
+                push_attr(&mut out, attr_name, value);
+            }
+        }
+    }
+    if *empty_form {
+        out.extend_from_slice(b"/>");
+    } else {
+        out.push(b'>');
+    }
+    out
+}
+
+/// One element's attributes rewritten, every other byte of the part
+/// reproduced verbatim.
+///
+/// A span splice around the START TAG alone — the same technique
+/// [`clone_shape_with_new_id`] uses around a whole `p:cNvPr`, narrowed
+/// to the one region that changes. Nothing else in the document is
+/// walked, re-emitted or re-indented, which is both the cheapest and
+/// the most obviously loss-free way to change an attribute on an
+/// element that may have an arbitrarily large subtree under it (a
+/// slide's `p:sld` root, for instance).
+pub(crate) fn part_with_rewritten_attrs(
+    tree: &RawTree,
+    elem_node: usize,
+    table: &[(&[u8], AttrEdit)],
+) -> Vec<u8> {
+    let RawKind::Element { start_tag, .. } = &tree.node(elem_node).kind else {
+        return tree.src().to_vec();
+    };
+    let new_tag = build_start_tag_with_attrs(tree, elem_node, table);
+    let src = tree.src();
+    let mut out = Vec::with_capacity(src.len() + new_tag.len());
+    out.extend_from_slice(&src[..start_tag.start]);
+    out.extend_from_slice(&new_tag);
+    out.extend_from_slice(&src[start_tag.end..]);
+    out
+}
+
 /// One element attribute's raw value, read off the tree.
 fn elem_attr<'a>(tree: &'a RawTree, node: usize, want: &[u8]) -> Option<&'a [u8]> {
     match &tree.node(node).kind {
@@ -4242,6 +4346,47 @@ fn emit_sp_tree(
     ))
 }
 
+/// `p:cSld`'s own TYPED children around a freshly emitted `p:spTree`:
+/// the tree itself, and -- when the slide has one -- its `p:bg`,
+/// verbatim at its own ordinal.
+///
+/// **Every emitter that rebuilds `p:cSld` must go through this, and
+/// none did.** `p:bg` used to live in [`LiftedPart::csld_unknown`] and
+/// came back for free with every merge. When
+/// `set_slide_background` needed to rewrite it, it was promoted into
+/// its own typed slot, [`LiftedPart::bg`] -- and from that day every
+/// OTHER path that rebuilt `p:cSld` from `[p:spTree] + csld_unknown`
+/// silently dropped the slide's background. Eight call sites, every
+/// shape edit among them: change one word of text on a slide with its
+/// own background, and the background was gone, with the op reporting
+/// success. It surfaced in a demo deck whose title slide came out white.
+///
+/// The same hazard this crate's own docs warn about for `a:ln` and the
+/// fill choice -- "typing it permanently removes it from the bag,
+/// breaking every consumer that relied on the bag" -- one level up, and
+/// this time it bit. `a_slide_background_survives_every_kind_of_shape_
+/// edit` in `xenon-core` runs one op from each of those paths against a
+/// slide that has a background.
+fn csld_typed_items(
+    tree: &RawTree,
+    lifted: &LiftedPart,
+    sp_tree_bytes: Vec<u8>,
+) -> Vec<RawTypedChild> {
+    let mut items = Vec::with_capacity(2);
+    if let Some(bg) = lifted.bg {
+        items.push(raw_typed(tree, bg));
+    }
+    items.push(RawTypedChild {
+        ordinal: Some(lifted.tree.at.ordinal),
+        bytes: sp_tree_bytes,
+    });
+    // `CT_CommonSlideData` puts `p:bg` first, so ordinal order IS
+    // schema order; sorting rather than assuming keeps that true for a
+    // document that authored them the other way round.
+    items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
+    items
+}
+
 /// Rebuild a whole part's bytes (root start tag through root end tag)
 /// around one already-mutated edit target, per this module's own doc
 /// comment. `lifted` must be the [`LiftedPart`] `lift_part` produced from
@@ -4284,10 +4429,7 @@ pub fn emit_edited_part(
     edit_kind: &EditKind,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree(tree, &lifted.tree, shape_id, edit_kind)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -4355,7 +4497,7 @@ pub fn emit_edited_part(
 /// [`synthesize_new_shape_xml`]'s own fresh `p:cNvPr@name` value is the
 /// one place this crate ever splices a genuinely open, caller-supplied
 /// string into an attribute.
-fn escape_attr_value(s: &str) -> String {
+pub(crate) fn escape_attr_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -4520,10 +4662,7 @@ pub fn emit_part_with_appended_shape(
     new_shape_bytes: Vec<u8>,
 ) -> Vec<u8> {
     let sp_tree_bytes = emit_sp_tree_with_appended_shape(tree, &lifted.tree, new_shape_bytes);
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -4804,10 +4943,7 @@ pub fn emit_part_with_paragraph_op(
     op: ParagraphOp<'_>,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = paragraph_op_sp_tree(tree, &lifted.tree, shape_id, op)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -5057,10 +5193,7 @@ pub fn emit_part_with_reordered_shape(
     shape_id: ObjectId,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_reordered(tree, &lifted.tree, shape_id)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -5252,10 +5385,7 @@ pub fn emit_part_with_deleted_shape(
     shape_id: ObjectId,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_with_deleted_shape(tree, &lifted.tree, shape_id)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -5774,10 +5904,7 @@ pub fn emit_part_with_duplicated_shape(
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes =
         emit_sp_tree_with_duplicated_shape(tree, &lifted.tree, shape_id, new_shape_bytes)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -6339,10 +6466,7 @@ pub fn emit_part_with_run_op(
     op: &RunOp,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_run_op(tree, &lifted.tree, shape_id, op)?;
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -6439,10 +6563,7 @@ pub(crate) fn synthesize_new_run_xml(text: &str) -> Vec<u8> {
 /// insertion, not a refactor of already-shipped, already-tested code paths
 /// nobody asked to touch.
 fn wrap_part_root(tree: &RawTree, lifted: &LiftedPart, sp_tree_bytes: Vec<u8>) -> Vec<u8> {
-    let csld_items = vec![RawTypedChild {
-        ordinal: Some(lifted.tree.at.ordinal),
-        bytes: sp_tree_bytes,
-    }];
+    let csld_items = csld_typed_items(tree, lifted, sp_tree_bytes);
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,

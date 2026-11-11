@@ -224,7 +224,20 @@
      the user is already looking at. Fading each in as it lands reads as
      the strip filling; popping in reads as flicker. */
   .thumb img { width: 100%; display: block; border-radius: 4px; animation: fadeIn .22s var(--ease) both; }
-  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center; }
+  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center;
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
+  /* A hidden slide is dimmed and struck through in the strip, the way
+     every editor marks one: still there, still numbered, skipped when
+     presented. */
+  .thumb.hiddenSlide img { opacity: .34; filter: grayscale(.6); }
+  .thumb.hiddenSlide .n { color: var(--ink-dim-2); text-decoration: line-through; }
+  .thumb .hiddenTag {
+    position: absolute; top: 6px; right: 6px; z-index: 1;
+    font-size: 9.5px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 99px;
+    background: rgba(15, 18, 23, .82); color: var(--ink-dim); border: 1px solid var(--line-2);
+  }
+  .thumb { position: relative; }
   .thumb .failed { font-size: 11px; color: var(--err); text-align: center; padding: 0 6px; }
   .thumb .pending { font-size: 11px; color: var(--ink-dim); }
 
@@ -933,16 +946,62 @@
       <div class="fieldGrid">
         <label for="bgHex">Background</label><input id="bgHex" type="text" placeholder="RRGGBB">
         <label for="titleText">Title</label><input id="titleText" type="text" value="Title">
+        <label for="slideName">Slide name</label><input id="slideName" type="text" placeholder="unnamed">
       </div>
       <div class="btnRow">
         <button id="applyBg">Apply background</button>
         <button id="clearBg">No background fill</button>
         <button id="addTitleBtn">Add title</button>
+        <button id="applySlideName">Name slide</button>
+        <button id="toggleHidden">Hide slide</button>
       </div>
       <details class="why"><summary>About backgrounds and titles</summary>
         <p>A title is positioned by the slide&rsquo;s layout, and both title
         placeholder kinds are matched (<code>title</code> and a Title Slide layout&rsquo;s
         <code>ctrTitle</code>); a layout with neither is refused.</p>
+        <p>A <em>hidden</em> slide stays in the deck and keeps its number, and is skipped
+        when the deck is presented &mdash; here as in PowerPoint. The strip shows it dimmed.
+        The <em>slide name</em> is the slide&rsquo;s own label, separate from any title text
+        on it; an empty name clears it.</p>
+      </details>
+
+      <h2>Page setup</h2>
+      <div class="fieldGrid">
+        <label for="pageSize">Slide size</label>
+        <select id="pageSize">
+          <option value="widescreen" data-cx="12192000" data-cy="6858000">Widescreen 16:9 &mdash; 13.33 &times; 7.5 in</option>
+          <option value="standard" data-cx="9144000" data-cy="6858000">Standard 4:3 &mdash; 10 &times; 7.5 in</option>
+          <option value="screen16x9" data-cx="9144000" data-cy="5143500">On-screen show 16:9 &mdash; 10 &times; 5.62 in</option>
+          <option value="screen16x10" data-cx="9144000" data-cy="5715000">On-screen show 16:10 &mdash; 10 &times; 6.25 in</option>
+          <option value="letter" data-cx="9144000" data-cy="6858000">Letter paper &mdash; 10 &times; 7.5 in</option>
+          <option value="A3" data-cx="12801600" data-cy="9601200">A3 paper &mdash; 14 &times; 10.5 in</option>
+          <option value="A4" data-cx="9906000" data-cy="6858000">A4 paper &mdash; 10.83 &times; 7.5 in</option>
+          <option value="B4ISO" data-cx="10826750" data-cy="8120063">B4 (ISO) paper &mdash; 11.84 &times; 8.88 in</option>
+          <option value="B5ISO" data-cx="7169150" data-cy="5376863">B5 (ISO) paper &mdash; 7.84 &times; 5.88 in</option>
+          <option value="B4JIS" data-cx="10972800" data-cy="8229600">B4 (JIS) paper &mdash; 12 &times; 9 in</option>
+          <option value="B5JIS" data-cx="7315200" data-cy="5486400">B5 (JIS) paper &mdash; 8 &times; 6 in</option>
+          <option value="ledger" data-cx="12179300" data-cy="9134475">Ledger paper &mdash; 13.32 &times; 9.99 in</option>
+          <option value="35mm" data-cx="10287000" data-cy="6858000">35 mm slides &mdash; 11.25 &times; 7.5 in</option>
+          <option value="overhead" data-cx="9144000" data-cy="6858000">Overhead &mdash; 10 &times; 7.5 in</option>
+          <option value="banner" data-cx="7315200" data-cy="914400">Banner &mdash; 8 &times; 1 in</option>
+          <option value="hagakiCard" data-cx="4572000" data-cy="2971800">Hagaki card &mdash; 5 &times; 3.25 in</option>
+        </select>
+      </div>
+      <div class="hint" id="pageNow"></div>
+      <div class="btnRow">
+        <button id="applyPageSize">Apply slide size</button>
+      </div>
+      <details class="why"><summary>About slide size</summary>
+        <p>This changes the size of <em>every</em> slide in the deck at once, and moves
+        nothing on any of them: PowerPoint offers to rescale content when the shape of the
+        page changes, and this does not. Content laid out for one size will sit where it was
+        on the new one.</p>
+        <p>The list, and the label each size is filed under, came from asking PowerPoint
+        itself. Two things in it are easy to get wrong: the default widescreen deck is
+        13.33&nbsp;&times;&nbsp;7.5&nbsp;in, not the older 10-inch &ldquo;on-screen
+        16:9&rdquo;; and several sizes share dimensions (Standard, Letter and Overhead are all
+        10&nbsp;&times;&nbsp;7.5&nbsp;in), so the size you pick is recorded by name rather
+        than guessed from its measurements.</p>
       </details>
 
       <h2>Slides</h2>
@@ -1720,6 +1779,8 @@
       <span>Picture fills</span>
       <span>Drop shadow</span>
       <span>Soft edges</span>
+      <span>Slide size</span>
+      <span>Hide &amp; name slides</span>
       <span>Layer order</span>
       <span>Group &amp; ungroup</span>
       <span>Duplicate &amp; delete</span>
@@ -1732,7 +1793,7 @@
     </div>
 
     <div class="startFoot">
-      Sixty-one editing operations, all of them the engine&rsquo;s own, including gradient
+      Sixty-four editing operations, all of them the engine&rsquo;s own, including gradient
       and picture fills. Nothing leaves this machine.
     </div>
   </div>
@@ -1748,7 +1809,7 @@
   <span><kbd>o</kbd> browse</span>
   <span><kbd>e</kbd> edit</span>
   <span><kbd>f</kbd> present</span>
-  <span id="scopeRow"><button id="scopeMore" type="button" aria-expanded="false">scope</button><span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · soft edges · add slides, titles and slide backgrounds (the engine’s sixty-one ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span></span>
+  <span id="scopeRow"><button id="scopeMore" type="button" aria-expanded="false">scope</button><span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · soft edges · slide size, hide slide and slide names · add slides, titles and slide backgrounds (the engine’s sixty-four ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span></span>
 </footer>
 
 <script>
@@ -1862,7 +1923,9 @@ function applyDeck(state) {
   $("editBtn").disabled = false;
   measureThumb();
   paintStrip();
+  slideFlags = [];
   showSlide(0);
+  refreshSlideFlags();
   setStatus(`${state.slide_count} slide${state.slide_count === 1 ? "" : "s"}`);
   $("nav").hidden = false;
   // **The reason arrow keys appeared dead after opening a deck.** The
@@ -1982,7 +2045,14 @@ function makeThumb(i) {
   if (cached) box.append(thumbImage(cached, i));
   else { box.append(textNode("div", "pending", "…")); requestThumb(i); }
 
-  btn.append(box, textNode("div", "n", String(i + 1)));
+  const flags = slideFlags[i];
+  const label = flags && flags.name ? `${i + 1} \u00b7 ${flags.name}` : String(i + 1);
+  btn.append(box, textNode("div", "n", label));
+  if (flags && flags.hidden) {
+    btn.classList.add("hiddenSlide");
+    btn.append(textNode("span", "hiddenTag", "hidden"));
+    btn.title = `Slide ${i + 1} is hidden: skipped when presenting`;
+  }
   btn.addEventListener("click", () => showSlide(i));
   return btn;
 }
@@ -2081,6 +2151,7 @@ async function showSlide(n) {
   paintStrip();
 
   $("counter").textContent = `${current + 1} / ${slideCount}`;
+  paintSlideControls();
   $("prevBtn").disabled = current === 0;
   $("nextBtn").disabled = current === slideCount - 1;
 
@@ -2816,14 +2887,21 @@ async function postEdit(txn, label) {
   // reason `/api/deck` reads the engine rather than a cache.
   try {
     const deck = await (await fetch("/api/deck")).json();
-    if (deck.open && deck.slide_count !== slideCount) {
+    // A size change resizes every thumbnail and every overlay box, so
+    // it has to re-measure exactly as a count change does.
+    const sizeChanged = deck.open
+      && (deck.slide_cx_emu !== slideCx || deck.slide_cy_emu !== slideCy);
+    if (deck.open && (deck.slide_count !== slideCount || sizeChanged)) {
       slideCount = deck.slide_count;
+      if (deck.slide_cx_emu > 0) slideCx = deck.slide_cx_emu;
+      if (deck.slide_cy_emu > 0) slideCy = deck.slide_cy_emu;
       measureThumb();
     }
   } catch (e) { /* the strip keeps its old count; the next open fixes it */ }
   paintStrip();
   await showSlide(current);
   await loadShapes();
+  await refreshSlideFlags();
   try { return JSON.parse(body); } catch (e) { return null; }
 }
 
@@ -3712,6 +3790,76 @@ async function applyBase() {
   await runOp("set_run_baseline", { baseline_pct1000: v });
 }
 
+// ---------------------------------------------------------------------------
+// Per-slide flags: which slides are hidden, and what each is called.
+//
+// Asked of the engine's own slide view, one small query per slide, and
+// refreshed after every edit -- the same "the server is the source of
+// truth" posture `/api/deck` takes. Nothing here renders; it decides
+// how the strip marks a slide and which slides presentation mode
+// skips.
+// ---------------------------------------------------------------------------
+let slideFlags = [];
+let flagsSeq = 0;
+
+async function refreshSlideFlags() {
+  const seq = ++flagsSeq;
+  const next = new Array(slideCount).fill(null);
+  for (let i = 0; i < slideCount; i += 6) {
+    await Promise.all(next.slice(i, i + 6).map(async (_, k) => {
+      const n = i + k;
+      try {
+        const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: n })));
+        if (!res.ok) return;
+        const v = await res.json();
+        next[n] = { hidden: !!v.hidden, name: v.name };
+      } catch (e) { /* that slide stays unmarked; the next refresh retries */ }
+    }));
+    if (seq !== flagsSeq) return;
+  }
+  slideFlags = next;
+  paintStrip();
+  paintSlideControls();
+}
+
+/// The "This slide" box follows the current slide.
+function paintSlideControls() {
+  const f = slideFlags[current];
+  $("toggleHidden").textContent = f && f.hidden ? "Show slide" : "Hide slide";
+  if (document.activeElement !== $("slideName")) $("slideName").value = (f && f.name) || "";
+  const cx = slideCx, cy = slideCy;
+  const inch = (e) => String(Math.round(e / 914400 * 100) / 100);
+  const match = [...$("pageSize").options].find(
+    (o) => Number(o.dataset.cx) === cx && Number(o.dataset.cy) === cy);
+  $("pageNow").textContent = `This deck is ${inch(cx)} \u00d7 ${inch(cy)} in`
+    + (match ? "." : " \u2014 a custom size.");
+  if (match && document.activeElement !== $("pageSize")) $("pageSize").value = match.value;
+}
+
+async function toggleHidden() {
+  const f = slideFlags[current];
+  const hidden = !(f && f.hidden);
+  await postEdit({ ops: [{ set_slide_hidden: { slide: current, hidden } }] }, "set_slide_hidden");
+}
+
+async function applySlideName() {
+  await postEdit({ ops: [{ set_slide_name: { slide: current, name: $("slideName").value } }] },
+    "set_slide_name");
+}
+
+async function applyPageSize() {
+  await postEdit({ ops: [{ set_slide_size: { preset: $("pageSize").value } }] }, "set_slide_size");
+}
+
+/// The next slide in `dir` (+1/-1) that is not hidden, starting from
+/// `from` itself; `from` again when every candidate is hidden.
+function nextShown(from, dir) {
+  for (let n = from; n >= 0 && n < slideCount; n += dir) {
+    if (!(slideFlags[n] && slideFlags[n].hidden)) return n;
+  }
+  return Math.max(0, Math.min(from - dir, slideCount - 1));
+}
+
 async function applyLang() {
   const lang = $("tLang").value.trim();
   if (!lang) { logEdit("name a language tag, e.g. en-GB", "bad"); return; }
@@ -4381,6 +4529,9 @@ $("applyAutofit").addEventListener("click", () =>
 $("applyULine").addEventListener("click", () =>
   runOp("set_run_underline", { underline: $("tULine").value }));
 $("applyLang").addEventListener("click", applyLang);
+$("toggleHidden").addEventListener("click", toggleHidden);
+$("applySlideName").addEventListener("click", applySlideName);
+$("applyPageSize").addEventListener("click", applyPageSize);
 $("applyDash").addEventListener("click", () =>
   shapeOp("set_shape_line_dash", selectedId, { dash: $("lnDash").value }));
 $("applyJoin").addEventListener("click", () =>
@@ -4512,8 +4663,8 @@ $("stage").addEventListener("click", (e) => {
 
 $("presentBtn").addEventListener("click", enterPresent);
 $("pExit").addEventListener("click", exitPresent);
-$("pPrev").addEventListener("click", (e) => { e.stopPropagation(); presentShow(presentAt - 1); });
-$("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentShow(presentAt + 1); });
+$("pPrev").addEventListener("click", (e) => { e.stopPropagation(); presentShow(nextShown(presentAt - 1, -1)); });
+$("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentShow(nextShown(presentAt + 1, 1)); });
 $("present").addEventListener("click", (e) => {
   // Clicking the slide advances, the way every presenter expects. The bar's
   // own buttons stopPropagation so they do not also advance.
@@ -4531,10 +4682,12 @@ document.addEventListener("keydown", (e) => {
   // Presentation mode owns the keyboard while it is up.
   if (presenting) {
     switch (e.key) {
-      case "ArrowRight": case "PageDown": case " ": case "Enter": presentShow(presentAt + 1); break;
-      case "ArrowLeft": case "PageUp": case "Backspace": presentShow(presentAt - 1); break;
-      case "Home": presentShow(0); break;
-      case "End": presentShow(slideCount - 1); break;
+      // Hidden slides are skipped, as in PowerPoint. Starting the show
+      // ON a hidden slide still shows it -- the presenter chose it.
+      case "ArrowRight": case "PageDown": case " ": case "Enter": presentShow(nextShown(presentAt + 1, 1)); break;
+      case "ArrowLeft": case "PageUp": case "Backspace": presentShow(nextShown(presentAt - 1, -1)); break;
+      case "Home": presentShow(nextShown(0, 1)); break;
+      case "End": presentShow(nextShown(slideCount - 1, -1)); break;
       case "Escape": case "f": exitPresent(); break;
       default: return;
     }

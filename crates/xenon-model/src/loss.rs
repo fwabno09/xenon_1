@@ -879,6 +879,15 @@ pub enum EditOpKind {
     /// [`EditOpKind::ShapeShadowSet`], which has never covered
     /// `a:softEdge`.
     ShapeSoftEdgeSet,
+    /// [`crate::edit::set_slide_show_and_reserialize_recording`].
+    /// Contract: an attribute add/change on the slide's own
+    /// `p:sld@show` -- one attribute on the part's root element, one
+    /// tree level ABOVE [`EditTarget::Part`]'s own `p:cSld` anchor.
+    SlideShowSet,
+    /// [`crate::edit::set_slide_name_and_reserialize_recording`].
+    /// Contract: an attribute add/change on the slide's own
+    /// `p:cSld@name`, which IS [`EditTarget::Part`]'s own anchor.
+    SlideNameSet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3433,6 +3442,10 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == new_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
+        EditOpKind::SlideShowSet => {
+            delta.path == parent_path(target_path) && attr_touch("show")
+        }
+        EditOpKind::SlideNameSet => delta.path == target_path && attr_touch("name"),
         EditOpKind::SlideBackgroundSet => {
             // Anchored at EditTarget::Part's own p:cSld path. bg/bg_pr/
             // bg_solid/bg_srgb mirror ShapeFillSet's own sp_pr/fill_solid/

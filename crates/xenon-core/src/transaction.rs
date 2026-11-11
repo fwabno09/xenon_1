@@ -101,6 +101,7 @@ use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradient
 // edit surface rather than from `tree` (see `crate::tree::LnProps`).
 use xenon_model::edit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
 use xenon_model::edit::{AdjustWrite, IdentityWrite};
+use xenon_model::edit::SLIDE_SIZE_PRESETS;
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{
     AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind,
@@ -406,6 +407,10 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_shape_alt_text",
     // An effect this engine has always PAINTED and nothing could write.
     "set_shape_soft_edge",
+    // The deck and its slides, rather than what is on them.
+    "set_slide_size",
+    "set_slide_hidden",
+    "set_slide_name",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -608,7 +613,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.16";
+pub(crate) const OP_SET_VERSION: &str = "0.17";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -798,6 +803,19 @@ pub(crate) enum TxnOp {
         shape_hex: String,
         line: ShapeLineEdit,
     },
+    /// `set_slide_size{preset}` or `{cx_emu, cy_emu, type?}` — the
+    /// whole deck's page setup. Not a slide target: `p:sldSz` lives on
+    /// `/ppt/presentation.xml` and governs every slide at once.
+    SetSlideSize {
+        cx_emu: i64,
+        cy_emu: i64,
+        size_type: Option<String>,
+    },
+    /// `set_slide_hidden{slide, hidden}` — skip this slide when the
+    /// deck is presented.
+    SetSlideHidden { slide: u32, hidden: bool },
+    /// `set_slide_name{slide, name}` — `p:cSld@name`.
+    SetSlideName { slide: u32, name: String },
     /// `set_shape_soft_edge{target, radius_emu}` — feather the
     /// shape's outline; `null` removes the effect.
     SetShapeSoftEdge {
@@ -1261,6 +1279,9 @@ impl TxnOp {
             TxnOp::SetParaAttr { op, .. } => op.name(),
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetLineAttr { op, .. } => op.name(),
+            TxnOp::SetSlideSize { .. } => "set_slide_size",
+            TxnOp::SetSlideHidden { .. } => "set_slide_hidden",
+            TxnOp::SetSlideName { .. } => "set_slide_name",
             TxnOp::SetShapeSoftEdge { .. } => "set_shape_soft_edge",
             TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
             TxnOp::SetShapeIdentity { op, .. } => op.name(),
@@ -1334,7 +1355,10 @@ impl TxnOp {
             | TxnOp::AddSlide
             | TxnOp::DeleteSlide { .. }
             | TxnOp::ReorderSlide { .. }
-            | TxnOp::DuplicateSlide { .. } => None,
+            | TxnOp::DuplicateSlide { .. }
+            | TxnOp::SetSlideSize { .. }
+            | TxnOp::SetSlideHidden { .. }
+            | TxnOp::SetSlideName { .. } => None,
         }
     }
 
@@ -1356,7 +1380,9 @@ impl TxnOp {
             // [`TxnOp::destination_slide_index`] is its second.
             | TxnOp::DeleteSlide { slide }
             | TxnOp::ReorderSlide { slide, .. }
-            | TxnOp::DuplicateSlide { slide } => Some(*slide),
+            | TxnOp::DuplicateSlide { slide }
+            | TxnOp::SetSlideHidden { slide, .. }
+            | TxnOp::SetSlideName { slide, .. } => Some(*slide),
             _ => None,
         }
     }
@@ -1439,7 +1465,10 @@ impl TxnOp {
             | TxnOp::AddSlide
             | TxnOp::DeleteSlide { .. }
             | TxnOp::ReorderSlide { .. }
-            | TxnOp::DuplicateSlide { .. } => None,
+            | TxnOp::DuplicateSlide { .. }
+            | TxnOp::SetSlideSize { .. }
+            | TxnOp::SetSlideHidden { .. }
+            | TxnOp::SetSlideName { .. } => None,
         }
     }
 }
@@ -1702,6 +1731,9 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_geometry" => parse_set_shape_geometry(index, body),
         "set_shape_adjust" => parse_set_shape_adjust(index, body),
         "set_shape_soft_edge" => parse_set_shape_soft_edge(index, body),
+        "set_slide_size" => parse_set_slide_size(index, body),
+        "set_slide_hidden" => parse_set_slide_hidden(index, body),
+        "set_slide_name" => parse_set_slide_name(index, body),
         "set_shape_name" => parse_set_shape_identity(index, body, IdentityOp::Name),
         "set_shape_alt_text" => parse_set_shape_identity(index, body, IdentityOp::AltText),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
@@ -2881,6 +2913,127 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
         shape_hex,
         line,
     })
+}
+
+/// `set_slide_size{preset}` or `set_slide_size{cx_emu, cy_emu, type?}`.
+///
+/// **Two forms, and exactly one of them per call.** A named preset is
+/// what a person wants ("make this widescreen") and carries the
+/// `p:sldSz@type` that goes with it; explicit EMU is what a tool wants.
+/// Mixing them would mean deciding which wins, so a call naming both is
+/// refused rather than resolved by a precedence rule nobody would
+/// remember.
+///
+/// **`type` cannot be derived from the dimensions**, which is why the
+/// explicit form takes it separately and leaves it off when not given.
+/// `screen4x3`, `letter` and `overhead` are all 9144000 x 6858000 in
+/// PowerPoint's own output, and PowerPoint writes NO type at all for
+/// its default widescreen size — see
+/// [`xenon_model::edit::SLIDE_SIZE_PRESETS`] for how that table was
+/// obtained.
+fn parse_set_slide_size(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_slide_size", body)?;
+    let preset = optional_string(index, "set_slide_size", &fields, "preset")?;
+    let cx = integer_field(index, "set_slide_size", &fields, "cx_emu")?;
+    let cy = integer_field(index, "set_slide_size", &fields, "cy_emu")?;
+    let size_type = optional_string(index, "set_slide_size", &fields, "type")?;
+
+    if preset.is_some() && (cx.is_some() || cy.is_some() || size_type.is_some()) {
+        return Err(rejected(
+            index,
+            "set_slide_size",
+            None,
+            "names both a preset and explicit dimensions; it is one or the other",
+        ));
+    }
+
+    if let Some(preset) = preset {
+        let found = SLIDE_SIZE_PRESETS
+            .iter()
+            .find(|(name, _, _, _)| *name == preset);
+        return match found {
+            Some((_, size_type, cx_emu, cy_emu)) => Ok(TxnOp::SetSlideSize {
+                cx_emu: *cx_emu,
+                cy_emu: *cy_emu,
+                size_type: size_type.map(str::to_string),
+            }),
+            None => {
+                let names: Vec<&str> = SLIDE_SIZE_PRESETS.iter().map(|(n, _, _, _)| *n).collect();
+                Err(XnError::with_details(
+                    XnCode::InvalidArg,
+                    STAGE,
+                    format!("ops[{index}].set_slide_size.preset {preset:?} is not a known size"),
+                    &named_list_detail("supported_slide_sizes", &names),
+                ))
+            }
+        };
+    }
+
+    let (Some(cx_emu), Some(cy_emu)) = (cx, cy) else {
+        return Err(rejected(
+            index,
+            "set_slide_size",
+            None,
+            "names neither a preset nor both of cx_emu and cy_emu",
+        ));
+    };
+    if cx_emu <= 0 || cy_emu <= 0 {
+        return Err(XnError::new(
+            XnCode::Range,
+            "set_slide_size",
+            format!("E_RANGE: set_slide_size: cx_emu {cx_emu} and cy_emu {cy_emu} must both be positive"),
+        ));
+    }
+    if let Some(t) = &size_type {
+        // The closed `ST_SlideSizeType` vocabulary, taken from the same
+        // table: a value outside it is schema-invalid.
+        if !SLIDE_SIZE_PRESETS
+            .iter()
+            .any(|(_, ty, _, _)| *ty == Some(t.as_str()))
+        {
+            let names: Vec<&str> = SLIDE_SIZE_PRESETS
+                .iter()
+                .filter_map(|(_, ty, _, _)| *ty)
+                .collect();
+            return Err(XnError::with_details(
+                XnCode::InvalidArg,
+                STAGE,
+                format!("ops[{index}].set_slide_size.type {t:?} is not an ECMA slide-size type"),
+                &named_list_detail("supported_slide_size_types", &names),
+            ));
+        }
+    }
+    Ok(TxnOp::SetSlideSize {
+        cx_emu,
+        cy_emu,
+        size_type,
+    })
+}
+
+/// `set_slide_hidden{slide, hidden}`.
+fn parse_set_slide_hidden(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_slide_hidden", body)?;
+    let slide = required_slide(index, "set_slide_hidden", &fields)?;
+    let hidden = bool_field(index, "set_slide_hidden", &fields, "hidden")?.ok_or_else(|| {
+        rejected(
+            index,
+            "set_slide_hidden",
+            None,
+            "names no hidden to set (hidden is required)",
+        )
+    })?;
+    Ok(TxnOp::SetSlideHidden { slide, hidden })
+}
+
+/// `set_slide_name{slide, name}`.
+///
+/// An empty name is accepted and clears the label, the same posture
+/// `set_shape_name` takes for `p:cNvPr@name`.
+fn parse_set_slide_name(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_slide_name", body)?;
+    let slide = required_slide(index, "set_slide_name", &fields)?;
+    let name = required_string(index, "set_slide_name", &fields, "name")?;
+    Ok(TxnOp::SetSlideName { slide, name })
 }
 
 /// `set_shape_soft_edge{target, radius_emu}`.
@@ -4373,6 +4526,9 @@ mod tests {
                 "set_shape_name",
                 "set_shape_alt_text",
                 "set_shape_soft_edge",
+                "set_slide_size",
+                "set_slide_hidden",
+                "set_slide_name",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4427,7 +4583,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.16");
+        assert_eq!(OP_SET_VERSION, "0.17");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

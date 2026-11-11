@@ -67,6 +67,18 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
     Some(preset_name_kind(&prst, text))
 }
 
+/// Which `a:avLst` adjustment guides a preset defines — re-exported
+/// from `xenon_model::edit` so an API consumer can ask without
+/// depending on the model crate directly (ARCH-REQ-1: `viewer -> api`
+/// is the only edge the viewer has).
+///
+/// **This is what the FORMAT defines, not what this module draws.**
+/// [`preset_name_kind`] below honours a subset: `triangle` has an
+/// `adj` the renderer ignores. A UI offering handles wants the former
+/// (so it does not grey out a handle PowerPoint will honour) and a
+/// disclosure about the latter.
+pub use xenon_model::edit::preset_adjust_guides;
+
 /// The `@prst` name -> [`PathKind`] mapping itself, factored out of
 /// [`prst_geom_kind`] (which still owns finding the `<a:prstGeom>` bag
 /// entry and extracting `@prst` from it) so [`crate::diagram`]'s
@@ -84,18 +96,6 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
 /// non-default guide override they cannot surface is not read), not a
 /// silent one; `crate::diagram`'s own doc comment carries it.
 #[must_use]
-/// Which `a:avLst` adjustment guides a preset defines — re-exported
-/// from `xenon_model::edit` so an API consumer can ask without
-/// depending on the model crate directly (ARCH-REQ-1: `viewer -> api`
-/// is the only edge the viewer has).
-///
-/// **This is what the FORMAT defines, not what this module draws.**
-/// [`preset_name_kind`] below honours a subset: `triangle` has an
-/// `adj` the renderer ignores. A UI offering handles wants the former
-/// (so it does not grey out a handle PowerPoint will honour) and a
-/// disclosure about the latter.
-pub use xenon_model::edit::preset_adjust_guides;
-
 pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
     let text = av_lst_text;
     match prst {

@@ -697,11 +697,26 @@ pub(crate) fn parse_slide_index(query_json: &str) -> Result<u32, XnError> {
 /// Field order and shape are pinned exactly by this module's and
 /// `crate::engine`'s own tests, the same posture every other
 /// `model_view` response in this module already documents.
+/// A slide's own two identity facts, read off its part's root.
+///
+/// `hidden` is `p:sld@show` inverted: ECMA's default when the attribute
+/// is absent is SHOWN, so absent reads `false` here. `name` is
+/// `p:cSld@name`, `None` when unauthored -- distinct from `Some("")`,
+/// which is an authored empty name and is reported as one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SlideIdentity<'a> {
+    /// `p:cSld@name`, verbatim (already unescaped by the parser).
+    pub name: Option<&'a str>,
+    /// `p:sld@show` is a false value.
+    pub hidden: bool,
+}
+
 pub(crate) fn slide_response_json(
     index: u32,
     object_id_hex: &str,
     part_name: &str,
     slide_size_emu: (i64, i64),
+    identity: SlideIdentity<'_>,
     layout_ref: Option<&SlideLayout>,
     shapes: &[ShapeNode],
 ) -> String {
@@ -721,12 +736,15 @@ pub(crate) fn slide_response_json(
         }
         shapes_json.push_str(&shape_node_summary_json(node));
     }
+    let name_json = identity.name.map_or_else(|| "null".to_string(), json_string);
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"slide\",\"index\":{index},\
          \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
+         \"name\":{name_json},\"hidden\":{},\
          \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
         json_string(object_id_hex),
-        json_string(part_name)
+        json_string(part_name),
+        identity.hidden
     )
 }
 
