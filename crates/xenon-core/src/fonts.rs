@@ -1546,6 +1546,25 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
         // export paints that word in 12,495 px of ink; the Liberation
         // Sans Bold arm painted 9,613, a quarter of it missing.
         || trimmed.eq_ignore_ascii_case("Arial Black")
+        // **`Microsoft YaHei UI` is reached through a METAFILE, not a
+        // slide run**, and it is the one face in this corpus whose
+        // substitution error is visible as a caption that is simply too
+        // short. `Test_Examples/pptx/poi_bug64693.pptx` embeds an OLE
+        // package whose WMF preview labels the icon with a
+        // `CREATEFONTINDIRECT` naming this face at `-15` height, and
+        // the label's bytes are Latin-1 accented letters, not CJK.
+        // Measured over that exact string at 15 px: the real
+        // `msyh.ttc` sets it in `118.00` px, DejaVu Sans in `121.00`
+        // (`+2.5%`), Liberation Sans `106.00`, Tinos `107.00`, and the
+        // unrecognized-name Carlito `93.00` -- `21%` short, which is
+        // exactly the `75` px of ink this engine drew against
+        // PowerPoint's own `95`.
+        //
+        // The name is the UI variant specifically. `Microsoft YaHei`
+        // proper is a different file with different advances and no
+        // corpus sample, so it stays on the fallback rather than
+        // borrowing a measurement taken on its sibling.
+        || trimmed.eq_ignore_ascii_case("Microsoft YaHei UI")
     {
         FontFamily::DejaVuSans
     } else if trimmed.eq_ignore_ascii_case("Century Gothic") {
