@@ -719,6 +719,7 @@ pub(crate) fn slide_response_json(
     slide_size_emu: (i64, i64),
     identity: SlideIdentity<'_>,
     transition: Option<&SlideTransitionView>,
+    notes: Option<&str>,
     layout_ref: Option<&SlideLayout>,
     shapes: &[ShapeNode],
 ) -> String {
@@ -740,10 +741,11 @@ pub(crate) fn slide_response_json(
     }
     let name_json = identity.name.map_or_else(|| "null".to_string(), json_string);
     let transition_json = transition.map_or_else(|| "null".to_string(), transition_json);
+    let notes_json = notes.map_or_else(|| "null".to_string(), json_string);
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"slide\",\"index\":{index},\
          \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
-         \"name\":{name_json},\"hidden\":{},\"transition\":{transition_json},\
+         \"name\":{name_json},\"hidden\":{},\"transition\":{transition_json},\"notes\":{notes_json},\
          \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
         json_string(object_id_hex),
         json_string(part_name),

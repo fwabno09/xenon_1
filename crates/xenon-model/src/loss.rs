@@ -902,6 +902,16 @@ pub enum EditOpKind {
     ShapeFillAlphaSet,
     /// The same, on the OUTLINE: `p:spPr/a:ln/a:solidFill`.
     ShapeLineAlphaSet,
+    /// [`crate::edit::set_slide_notes_and_reserialize_recording`] on a
+    /// slide that already has a notes page -- the in-place text edit,
+    /// anchored at the NOTES part's own `p:cSld` ([`EditTarget::Part`]).
+    /// Contract: anything inside a shape's `p:txBody` (the body
+    /// placeholder's paragraphs being replaced), a `p:txBody` inserted
+    /// into a shape that had none, or a `p:sp` appended to `p:spTree`
+    /// (a notes page with no body placeholder gains one). Creating a
+    /// notes page where there was none adds whole parts, which is the
+    /// container layer's business, not this part-level detector's.
+    SlideNotesSet,
     /// [`crate::edit::set_slide_transition_and_reserialize_recording`].
     /// Contract, at the slide's ROOT (one level above
     /// [`EditTarget::Part`]'s `p:cSld` anchor, as for
@@ -3496,6 +3506,14 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::ShapeHiddenSet => is_own_cnvpr(target_path, &delta.path) && attr_touch("hidden"),
         EditOpKind::ShapeFillAlphaSet => alpha_covers(&fill_solid),
         EditOpKind::ShapeLineAlphaSet => alpha_covers(&ln_solid),
+        EditOpKind::SlideNotesSet => {
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let in_shape = delta.path.strip_prefix(&format!("{sp_tree}/p:sp#"));
+            (delta.path == sp_tree && inserted_tag("p:sp"))
+                || in_shape.is_some_and(|rest| {
+                    rest.contains("/p:txBody#0") || (!rest.contains('/') && inserted_tag("p:txBody"))
+                })
+        }
         EditOpKind::SlideTransitionSet => {
             let root = parent_path(target_path);
             let transition = format!("{root}/p:transition#0");

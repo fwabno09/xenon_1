@@ -3188,6 +3188,47 @@ fn emit_sp_pr_adjust(tree: &RawTree, sp_pr_node: usize, edit: &AdjustWrite) -> O
         }
     }
 
+    // **A preset with several handles is written with ALL of them.**
+    // PowerPoint does exactly that -- move one handle and it saves every
+    // handle, the rest at their defaults -- and it needs it: a
+    // `snip2SameRect` carrying `adj1` alone is a file PowerPoint refuses
+    // to open. (Found when the viewer's demo deck, built entirely by this
+    // engine's own ops, would not open.) So the preset's guides are
+    // written in its own order, each from this edit, else the document,
+    // else the preset's default, and any other child the list held
+    // follows them unchanged.
+    let prst = elem_attr(tree, geom_node, b"prst").map(|v| String::from_utf8_lossy(v).into_owned());
+    if let Some(defaults) = prst.as_deref().and_then(crate::edit::preset_adjust_defaults) {
+        let mut existing: Vec<(Option<Vec<u8>>, Vec<u8>)> = Vec::new();
+        if let Some(av_lst) = av_lst {
+            for &child in sp_pr_children(tree, av_lst) {
+                let name = (node_local_name(tree, child) == Some(b"gd"))
+                    .then(|| elem_attr(tree, child, b"name").map(<[u8]>::to_vec))
+                    .flatten();
+                existing.push((name, raw_bytes(tree, child)));
+            }
+        }
+        let mut full: Vec<Vec<u8>> = Vec::with_capacity(defaults.len() + existing.len());
+        for (name, default) in defaults {
+            full.push(match edit.value_for(name.as_bytes()) {
+                Some(value) => render_gd_xml(name, value),
+                None => existing
+                    .iter()
+                    .find(|(n, _)| n.as_deref() == Some(name.as_bytes()))
+                    .map_or_else(|| render_gd_xml(name, *default), |(_, raw)| raw.clone()),
+            });
+        }
+        for (name, raw) in &existing {
+            let is_preset_guide = name
+                .as_deref()
+                .is_some_and(|n| defaults.iter().any(|(d, _)| d.as_bytes() == n));
+            if !is_preset_guide {
+                full.push(raw.clone());
+            }
+        }
+        gds = full;
+    }
+
     let mut av_bytes = Vec::with_capacity(48);
     if gds.is_empty() {
         av_bytes.extend_from_slice(b"<a:avLst/>");
