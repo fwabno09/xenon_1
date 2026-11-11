@@ -1385,8 +1385,9 @@ impl Engine {
     }
 
     /// API-REQ-18 / App L C.2's `compile_timeline`: parse this slide's
-    /// `p:timing` block through `xenon-anim` and return the Timeline IR
-    /// JSON document ([`crate::timeline::timeline_ir_json`]).
+    /// `p:transition` (plain or in PowerPoint's `mc:AlternateContent`
+    /// form) and `p:timing` block through `xenon-anim` and return the
+    /// Timeline IR JSON document ([`crate::timeline::timeline_ir_json`]).
     ///
     /// **`slide` is 0-based** — App L C.6's boundary-JSON rule ("indexes
     /// 0-based"), restated in spec07.tex's own API-REQ-4/5 paragraph as
@@ -1452,7 +1453,15 @@ impl Engine {
             .clone();
 
         let mut diags: Vec<xenon_anim::diag::Diagnostic> = Vec::new();
-        let flat = self.compile_slide_timing(&part_name, &xml_limits, &mut diags);
+        let lifted = self.lift_slide_for_timeline(&part_name, &xml_limits, &mut diags);
+        // `p:transition` before `p:timing`: CT_Slide's own order, so the
+        // diagnostics stay in document order.
+        let transition = lifted.as_ref().and_then(|l| {
+            xenon_anim::transition::compile_transition(&l.root_unknown, &xml_limits, &mut diags)
+        });
+        let flat = lifted
+            .as_ref()
+            .and_then(|l| self.compile_slide_timing(l, &part_name, &xml_limits, &mut diags));
         let (root, span_end, media_deps, requires_media_runtime) = match &flat {
             Some((node, span_end, media_deps, requires_media_runtime)) => (
                 Some(node),
@@ -1465,6 +1474,7 @@ impl Engine {
         Ok(crate::timeline::timeline_ir_json(
             slide,
             &part_name,
+            transition.as_ref(),
             root,
             span_end,
             media_deps,
@@ -1473,35 +1483,20 @@ impl Engine {
         ))
     }
 
-    /// `compile_timeline`'s middle step, split out so the error-free
-    /// "there is simply no timeline here" path and the three genuinely
-    /// different reasons for it stay readable: the part is missing from
-    /// the package, its XML will not re-parse, it lifts to no shape tree
-    /// at all, or it lifts fine but authors no `p:timing`. Only the middle
-    /// two are anomalies, and both push an `invalid-structure` diagnostic
-    /// rather than failing the call (see [`Engine::compile_timeline`]'s
-    /// own `# Errors` note for why an `Err` is not available here).
-    ///
-    /// The returned tuple's last two fields are [`xenon_anim::media::
-    /// collect_media_deps`]'s own return value (`media_deps`,
-    /// `requires_media_runtime`) — computed here, alongside `flatten`,
-    /// from the identical `root`/`lifted.tree` this function already has
-    /// in scope, against `self.package.rel_graph().edges_from(part_name)`
-    /// (cloned into owned [`RelEdge`]s: `xenon-anim`'s own ARCH-REQ-1 edge
-    /// stops at `xenon-model`, so it takes a plain `&[RelEdge]` rather
-    /// than the `Package`-only-constructible `RelGraph` itself — see
-    /// `xenon_anim::media`'s own top doc comment for the full reasoning).
-    fn compile_slide_timing(
+    /// `compile_timeline`'s first step: the slide part, lifted, or `None`
+    /// for one of three genuinely different reasons -- the part is missing
+    /// from the package, its XML will not re-parse, or it lifts to no
+    /// shape tree at all. All three are anomalies and push an
+    /// `invalid-structure` diagnostic rather than failing the call (see
+    /// [`Engine::compile_timeline`]'s own `# Errors` note for why an `Err`
+    /// is not available here); the IR then has neither a transition nor
+    /// nodes.
+    fn lift_slide_for_timeline(
         &self,
         part_name: &str,
         xml_limits: &XmlLimits,
         diags: &mut Vec<xenon_anim::diag::Diagnostic>,
-    ) -> Option<(
-        xenon_anim::flatten::FlatNode,
-        Option<u32>,
-        Vec<String>,
-        bool,
-    )> {
+    ) -> Option<xenon_model::tree::LiftedPart> {
         let Some(part) = self.package.part(part_name) else {
             diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
                 detail: format!("slide part {part_name} is named by the presentation but absent"),
@@ -1518,21 +1513,48 @@ impl Engine {
             }
         };
         let mut lift_diags = Vec::new();
-        let lifted = match xenon_model::lift::lift_part(tree, part_name, &mut lift_diags) {
-            Ok(Some(l)) => l,
+        match xenon_model::lift::lift_part(tree, part_name, &mut lift_diags) {
+            Ok(Some(l)) => Some(l),
             Ok(None) => {
                 diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
                     detail: format!("slide part {part_name} has no p:cSld/p:spTree to target"),
                 });
-                return None;
+                None
             }
             Err(e) => {
                 diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
                     detail: format!("slide part {part_name} failed to lift: {e}"),
                 });
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    /// `compile_timeline`'s timing step, over the part
+    /// [`Engine::lift_slide_for_timeline`] lifted: `None`, with no
+    /// diagnostic, when the slide authors no `p:timing`.
+    ///
+    /// The returned tuple's last two fields are [`xenon_anim::media::
+    /// collect_media_deps`]'s own return value (`media_deps`,
+    /// `requires_media_runtime`) — computed here, alongside `flatten`,
+    /// from the identical `root`/`lifted.tree` this function already has
+    /// in scope, against `self.package.rel_graph().edges_from(part_name)`
+    /// (cloned into owned [`RelEdge`]s: `xenon-anim`'s own ARCH-REQ-1 edge
+    /// stops at `xenon-model`, so it takes a plain `&[RelEdge]` rather
+    /// than the `Package`-only-constructible `RelGraph` itself — see
+    /// `xenon_anim::media`'s own top doc comment for the full reasoning).
+    fn compile_slide_timing(
+        &self,
+        lifted: &xenon_model::tree::LiftedPart,
+        part_name: &str,
+        xml_limits: &XmlLimits,
+        diags: &mut Vec<xenon_anim::diag::Diagnostic>,
+    ) -> Option<(
+        xenon_anim::flatten::FlatNode,
+        Option<u32>,
+        Vec<String>,
+        bool,
+    )> {
         let root = xenon_anim::node::compile_timing(
             &lifted.root_unknown,
             part_name,

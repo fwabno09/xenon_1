@@ -4,7 +4,8 @@
 //!
 //! **This module adds no compilation capability at all.** Every field
 //! below is a projection of something `xenon-anim` already computes
-//! (`xenon_anim::node::compile_timing` -> `xenon_anim::flatten::flatten`);
+//! (`xenon_anim::node::compile_timing` -> `xenon_anim::flatten::flatten`,
+//! and `xenon_anim::transition::compile_transition` for `transition`);
 //! this module's entire job is to turn that Rust tree into the versioned,
 //! byte-stable JSON document App L C.2 promises callers ("emits TimelineIR
 //! JSON with `ir_version`"), because until this run `xenon-anim` had **no
@@ -24,24 +25,25 @@
 //! `source.part`/`source.path` as one), and 4 on an edge (`edge`, `from`,
 //! `relation`, `delay_ms`) — about thirty in total.
 //!
-//! **This emitter fills thirteen of the ~thirty** — four at the document
-//! level (`ir_version`, `slide`, `nodes`, `media_deps`) plus nine on a
+//! **This emitter fills nineteen of the ~thirty** — five at the document
+//! level (`ir_version`, `slide`, `transition`, `nodes`, `media_deps`),
+//! all five inside `transition` (see [`push_transition`]), and nine on a
 //! node (`id`, `kind`, `target.object_id`, `duration_ms`, `repeat`,
-//! `children`, `trigger`, `reason`, `source.part`; 4 + 9 = 13, stated as
-//! explicit arithmetic because this paragraph's previous revisions said
-//! "seven" and then "nine" against the *same thirteen-item list*, a
-//! miscount nobody could audit) — plus the v1.9-only
+//! `children`, `trigger`, `reason`, `source.part`; 5 + 5 + 9 = 19, stated
+//! as explicit arithmetic because earlier revisions of this paragraph
+//! miscounted their own lists) — plus the v1.9-only
 //! `requires_media_runtime` envelope field (`specs/spec08.tex:124`;
 //! Appendix E §3's own document-level table has no row for it at all, so
 //! it is emitted as a named extension field, same posture as `span_end_ms`
-//! below). It does **not** emit `transition`, `edges`, `effect`, `class`,
-//! `delay_ms`, `dir`, `iterate`, or `autoreverse`, and it cannot: the
+//! below). It does **not** emit `edges`, `effect`, `class`, `delay_ms`,
+//! a node's `dir`, `iterate`, or `autoreverse`, and it cannot: the
 //! compiler behind it models none of them (see `xenon_anim`'s own
 //! top-level "What this slice deliberately does NOT do" list — typed
-//! effect classification against `effects_set_v0`, `p:transition`,
-//! `p:bldLst`, and keyframe/`tavLst` parsing are all still absent;
-//! `media_deps` collection closed as of
-//! `xenon_anim::media::collect_media_deps`, this round). Emitting a
+//! effect classification against `effects_set_v0`, `p:bldLst`, and
+//! keyframe/`tavLst` parsing are all still absent; `media_deps`
+//! collection closed as of `xenon_anim::media::collect_media_deps`, and
+//! `p:transition` — plain or in PowerPoint's `mc:AlternateContent` form —
+//! as of `xenon_anim::transition::compile_transition`). Emitting a
 //! `"class":"entrance"` or an `"effect":"fade"` here would be this layer
 //! inventing a classification no layer below it performed — exactly the
 //! kind of fabricated breadth this codebase's own scope notes exist to
@@ -108,7 +110,9 @@
 //! snake_case convention and deliberately match the compiler's own field
 //! names, the same choice `start_triggers`/`nav_triggers` already made),
 //! `approx` (the v1.9 mapping
-//! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks),
+//! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks,
+//! plus `approx:"opaque_as_cut"` with a `reason` on a `transition` whose
+//! effect is outside Appendix E's six kinds — see [`push_transition`]),
 //! `from_ctn_id` (see below), `diagnostics` (which Appendix E §3 omits
 //! but spec08.tex's own "Worked IR example" shows at the document level,
 //! `"diagnostics":[]`), and `requires_media_runtime` (named only by the
@@ -158,6 +162,7 @@ use xenon_anim::diag::Diagnostic;
 use xenon_anim::flatten::FlatNode;
 use xenon_anim::node::{CommonTimeNode, ContainerKind};
 use xenon_anim::time::{ClockValue, RepeatCount};
+use xenon_anim::transition::{TransitionClassification, TransitionInfo, TransitionKind};
 use xenon_anim::trigger::Trigger;
 
 use crate::error::json_string;
@@ -193,9 +198,15 @@ pub(crate) const IR_VERSION: &str = "0.1";
 /// never a missing key) on the "no `p:timing`" path too — the same
 /// "absence is empty, not null" posture `nodes`/`diagnostics` already
 /// take.
+///
+/// `transition` is [`xenon_anim::transition::compile_transition`]'s own
+/// result for the same slide, independent of `root` (a slide can have a
+/// transition and no `p:timing`, or the reverse); see [`push_transition`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn timeline_ir_json(
     slide_index: u32,
     part_name: &str,
+    transition: Option<&TransitionInfo>,
     root: Option<&FlatNode>,
     span_end: Option<u32>,
     media_deps: &[String],
@@ -207,6 +218,10 @@ pub(crate) fn timeline_ir_json(
     out.push_str(&json_string(IR_VERSION));
     out.push_str(",\"slide\":");
     out.push_str(&slide_index.to_string());
+    if let Some(t) = transition {
+        out.push_str(",\"transition\":");
+        push_transition(t, &mut out);
+    }
     out.push_str(",\"span_end_ms\":");
     push_opt_u32(span_end, &mut out);
     out.push_str(",\"nodes\":[");
@@ -232,6 +247,61 @@ pub(crate) fn timeline_ir_json(
     }
     out.push_str("]}");
     out
+}
+
+/// Appendix E's `Transition` object, keys in the schema's own order:
+/// `kind`, `dir`, `duration_ms`, `advance{on_click, after_ms}`.
+///
+/// - `kind` is always one of the schema's six. An opaque effect (a real
+///   ECMA-376 transition outside them, such as `p:zoom`) crosses as
+///   `"cut"` -- an instant change, inventing no motion -- followed by
+///   `"approx":"opaque_as_cut"` and the compiler's own `reason`, the same
+///   nearest-shape-plus-mark posture as `p:excl` -> `par` +
+///   `approx:"excl_as_par"`; its `unsupported-feature` diagnostic is
+///   already in `diagnostics`.
+/// - `dir` and `advance.after_ms` are optional in the schema and omitted
+///   when not authored.
+/// - `duration_ms` is required by the schema, but a slide authors a
+///   number only through PowerPoint's `p14:dur`; most give just the
+///   qualitative `spd`. Then it is an explicit `null` -- never a guess
+///   mapped from `spd`, and never a silently absent required key (the
+///   same posture as a node's unresolvable `"target":null`). An authored
+///   value crosses through [`push_clock_value`], like every other
+///   duration in this document.
+fn push_transition(t: &TransitionInfo, out: &mut String) {
+    out.push_str("{\"kind\":");
+    match &t.classification {
+        TransitionClassification::Typed { kind, dir } => {
+            out.push_str(match kind {
+                TransitionKind::None => "\"none\"",
+                TransitionKind::Cut => "\"cut\"",
+                TransitionKind::Fade => "\"fade\"",
+                TransitionKind::Push => "\"push\"",
+                TransitionKind::Wipe => "\"wipe\"",
+                TransitionKind::Split => "\"split\"",
+            });
+            if let Some(dir) = dir {
+                out.push_str(",\"dir\":");
+                out.push_str(&json_string(dir));
+            }
+        }
+        TransitionClassification::Opaque { reason } => {
+            out.push_str("\"cut\",\"approx\":\"opaque_as_cut\",\"reason\":");
+            out.push_str(&json_string(reason));
+        }
+    }
+    out.push_str(",\"duration_ms\":");
+    match &t.duration_ms {
+        Some(d) => push_clock_value(d, out),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"advance\":{\"on_click\":");
+    out.push_str(if t.advance.on_click { "true" } else { "false" });
+    if let Some(after) = &t.advance.after_ms {
+        out.push_str(",\"after_ms\":");
+        push_clock_value(after, out);
+    }
+    out.push_str("}}");
 }
 
 /// Emit `node` and then, recursively and in document order, its children
@@ -593,7 +663,7 @@ mod tests {
     #[test]
     fn absent_timing_tree_serializes_to_an_empty_but_versioned_document() {
         assert_eq!(
-            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, &[], false, &[]),
+            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, None, &[], false, &[]),
             r#"{"ir_version":"0.1","slide":4,"span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
         );
     }
@@ -631,7 +701,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &[], false, &diags),
+            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, None, &[], false, &diags),
             concat!(
                 r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":["#,
                 r#"{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"},"#,
@@ -659,7 +729,7 @@ mod tests {
             "/ppt/media/media2.mp3".to_string(),
         ];
         assert_eq!(
-            timeline_ir_json(2, "/ppt/slides/slide3.xml", None, None, &media_deps, true, &[]),
+            timeline_ir_json(2, "/ppt/slides/slide3.xml", None, None, None, &media_deps, true, &[]),
             concat!(
                 r#"{"ir_version":"0.1","slide":2,"span_end_ms":null,"nodes":[],"diagnostics":[],"#,
                 r#""requires_media_runtime":true,"media_deps":["/ppt/media/media1.mp4","/ppt/media/media2.mp3"]}"#
@@ -736,6 +806,91 @@ mod tests {
         );
     }
 
+    fn transition(
+        classification: TransitionClassification,
+        duration_ms: Option<ClockValue>,
+        on_click: bool,
+        after_ms: Option<ClockValue>,
+    ) -> TransitionInfo {
+        TransitionInfo {
+            classification,
+            duration_ms,
+            advance: xenon_anim::transition::Advance { on_click, after_ms },
+        }
+    }
+
+    /// A transition sits right after `slide`, Appendix E's own property
+    /// order, with every key filled and in the schema's order.
+    #[test]
+    fn a_transition_crosses_after_slide_with_every_key_in_schema_order() {
+        let t = transition(
+            TransitionClassification::Typed {
+                kind: TransitionKind::Push,
+                dir: Some("u".to_string()),
+            },
+            Some(ClockValue::Ms(2000)),
+            true,
+            Some(ClockValue::Ms(4000)),
+        );
+        assert_eq!(
+            timeline_ir_json(1, "/ppt/slides/slide2.xml", Some(&t), None, None, &[], false, &[]),
+            concat!(
+                r#"{"ir_version":"0.1","slide":1,"#,
+                r#""transition":{"kind":"push","dir":"u","duration_ms":2000,"advance":{"on_click":true,"after_ms":4000}},"#,
+                r#""span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
+            )
+        );
+    }
+
+    /// The optional keys are omitted when not authored; the required
+    /// `duration_ms` is an explicit null, never a number guessed from
+    /// `spd`.
+    #[test]
+    fn an_unauthored_duration_is_null_and_optional_keys_are_omitted() {
+        let mut out = String::new();
+        push_transition(
+            &transition(
+                TransitionClassification::Typed {
+                    kind: TransitionKind::None,
+                    dir: None,
+                },
+                None,
+                false,
+                None,
+            ),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            r#"{"kind":"none","duration_ms":null,"advance":{"on_click":false}}"#
+        );
+    }
+
+    /// An effect outside the six kinds stays inside the closed enum as an
+    /// instant change, marked and explained.
+    #[test]
+    fn an_opaque_transition_crosses_as_a_marked_cut_with_its_reason() {
+        let mut out = String::new();
+        push_transition(
+            &transition(
+                TransitionClassification::Opaque {
+                    reason: "unsupported-transition: p:zoom".to_string(),
+                },
+                Some(ClockValue::Ms(500)),
+                true,
+                None,
+            ),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            concat!(
+                r#"{"kind":"cut","approx":"opaque_as_cut","reason":"unsupported-transition: p:zoom","#,
+                r#""duration_ms":500,"advance":{"on_click":true}}"#
+            )
+        );
+    }
+
     /// The diagnostics array preserves the compiler's own emission order
     /// (document order), rather than sorting or de-duplicating: two
     /// diagnostics of the *same* class with different details must both
@@ -750,7 +905,7 @@ mod tests {
                 detail: "first".to_string(),
             },
         ];
-        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &[], false, &diags);
+        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, None, &[], false, &diags);
         let second = json.find("second").expect("both diagnostics present");
         let first = json.find("first").expect("both diagnostics present");
         assert!(

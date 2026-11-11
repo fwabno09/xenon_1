@@ -165,7 +165,7 @@ fn timeline_prints_the_partial_ir_caveat_to_stderr_on_success() {
     assert_eq!(exit_code(&output), 0);
     let stderr = stderr_str(&output);
     assert!(
-        stderr.contains("PARTIAL") && stderr.contains("transition"),
+        stderr.contains("PARTIAL") && stderr.contains("\"edges\""),
         "stderr must carry the partial-IR honesty caveat, got: {stderr:?}"
     );
     // stdout must stay exactly one JSON document (CLI-REQ-8): the caveat

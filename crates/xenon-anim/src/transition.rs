@@ -33,11 +33,11 @@
 //! (`p:cut`/`p:fade`/`p:push`/`p:wipe`/`p:split`/`p:blinds`/`p:checker`/
 //! `p:circle`/`p:comb`/`p:cover`/`p:diamond`/`p:dissolve`/`p:newsflash`/
 //! `p:plus`/`p:pull`/`p:random`/`p:randomBar`/`p:strips`/`p:wedge`/
-//! `p:wheel`/`p:zoom`/… plus later `p14:`/`p159:`-namespaced extension
+//! `p:wheel`/`p:zoom`/… plus later `p14:`/`p15:`-namespaced extension
 //! transitions such as `prism`, `vortex`, `gallery`, reached only via
-//! `mc:AlternateContent` — **not walked by this slice**, see
-//! [`classify_transition`]'s own doc comment), then an optional `p:sndAc`
-//! (a transition sound action, unrelated to visual kind); plus its own
+//! `mc:AlternateContent` — see "PowerPoint's wrapped form" below), then an
+//! optional `p:sndAc` (a transition sound action, unrelated to visual
+//! kind) and an optional `p:extLst`; plus its own
 //! `spd`/`advClick`/`advTm` attributes. `spd` (`"slow"`/`"med"`/`"fast"`, a
 //! *qualitative* speed) has no corresponding field anywhere in Appendix E's
 //! `Transition` JSON object at all — deliberately left unmodeled here, not
@@ -60,11 +60,49 @@
 //! [`TransitionInfo::duration_ms`] is `None`: this slice does not invent a
 //! numeric duration by mapping the qualitative `spd` enum onto a guessed
 //! millisecond value.
+//!
+//! ## PowerPoint's wrapped form, and which branch is read
+//!
+//! PowerPoint writes `p14:dur` only inside Markup Compatibility: any
+//! transition with a custom duration (and every effect newer than
+//! ECMA-376) is stored as
+//! `<mc:AlternateContent><mc:Choice Requires="p14"><p:transition … p14:dur=…>
+//! …</p:transition></mc:Choice><mc:Fallback><p:transition …>…</p:transition>
+//! </mc:Fallback></mc:AlternateContent>`, with no plain `p:transition` at
+//! all. So when the root bag holds no plain `p:transition`,
+//! [`compile_transition`] looks inside the first `mc:AlternateContent`
+//! that wraps one, and must pick a branch:
+//!
+//! - **The Fallback is the baseline.** Markup Compatibility hands it to
+//!   every consumer that does not understand the Choice's namespaces, and
+//!   this reader does not understand p14 or p15 as a whole (it has no idea
+//!   what `p14:vortex` or `p15:prstTrans` look like). For a newer effect
+//!   the Fallback holds the base effect PowerPoint itself chose as the
+//!   stand-in (`p14:vortex` -> `p:fade`), which is a better answer than an
+//!   opaque classification of the Choice.
+//! - **A Choice is read instead when it says the same thing as the
+//!   Fallback** — the same [`TransitionClassification`] and the same
+//!   [`Advance`] — so that the only thing it adds is the one p14 attribute
+//!   this reader does understand, `p14:dur`. That is PowerPoint's form for
+//!   a base effect with a custom duration (`<p:push dir="u"/>` in both
+//!   branches, `p14:dur="2000"` in the Choice), the common case, and the
+//!   only place a real deck's numeric duration ever lives; reading the
+//!   Fallback there would always report `duration_ms: None`. Choices are
+//!   tried in document order, as Markup Compatibility selects them.
+//! - **A wrapper with no Fallback** gives its first Choice, so a slide
+//!   that does have a transition never reads as having none; **one with
+//!   no Choice** gives its Fallback.
+//!
+//! Only the branch that is read contributes diagnostics. This agrees with
+//! `xenon_model::edit::read_slide_transition` (which reads the Fallback)
+//! on kind, direction and advance in every case; the two differ only in
+//! that this reader also keeps the duration when the Choice is the same
+//! transition.
 
 use crate::diag::Diagnostic;
 use crate::raw;
 use crate::time::{parse_clock_value_ms, ClockValue};
-use xenon_model::tree::{RawTree, UnknownBag, XmlLimits};
+use xenon_model::tree::{RawKind, RawTree, UnknownBag, XmlLimits};
 
 /// SPEC-08's `transitions_set_v0` — Appendix E's own closed, six-value
 /// `Transition.kind` enum (see this module's own top doc comment for the
@@ -114,20 +152,14 @@ pub enum TransitionKind {
 /// a visual transition element outside the six-value set (`p:zoom`,
 /// `p:cover`, `p:randomBar`, `p:blinds`, ... — all real, common PowerPoint
 /// transitions), there is no slot in the *published* IR schema to record
-/// that classification faithfully at all once serialization exists. This
-/// slice's answer: mirror `EffectClassification`'s own `Typed`/`Opaque`
-/// split at the Rust level regardless — this crate does not yet serialize
-/// IR JSON at all (see this crate's own top-level "What this slice
-/// deliberately does NOT do" doc-comment bullet), so no actual JSON-
-/// encoding decision is being made here, only a Rust-internal
-/// representation one. A future slice that *does* serialize this will have
-/// to face the schema's own gap head-on — pick one of (a) omitting
-/// `transition` from the serialized IR entirely for an opaque kind, (b)
-/// coercing to the closest typed `kind` as a lossy visual fallback (e.g.
-/// `"cut"`), or (c) proposing a schema amendment adding a seventh `"opaque"`
-/// member plus a `reason` property, matching `Node`'s own precedent — this
-/// slice does not pick among those, it only names the fork plainly so a
-/// future implementer doesn't have to rediscover it.
+/// that classification faithfully at all. This crate keeps the
+/// `Typed`/`Opaque` split at the Rust level regardless; the serializer
+/// (`xenon_core::timeline`) is where the JSON encoding is decided, and it
+/// takes the lossy-but-marked route: `"kind":"cut"` (an instant change,
+/// which invents no motion the slide did not author) plus
+/// `"approx":"opaque_as_cut"` and this variant's own `reason`, the same
+/// "nearest supported shape + an `approx` mark" posture the v1.9 mapping
+/// table already takes for `p:excl` -> `par` + `approx:"excl_as_par"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionClassification {
     /// The visual-effect child (if any) is one of the six
@@ -155,7 +187,9 @@ pub enum TransitionClassification {
     /// variant is built, same posture as
     /// [`crate::node::EffectClassification::Opaque`].
     Opaque {
-        /// Human-readable detail — `"unsupported-transition: p:{tag}"`.
+        /// Human-readable detail — `"unsupported-transition: {name}"`,
+        /// the element's name as authored (`p:zoom`, `p14:vortex`), so a
+        /// newer-namespace effect is never misnamed as a `p:` one.
         /// **Not** the identical `unsupported-effect:`/`broken-target:`
         /// prefix convention Appendix E's own `Node(kind=opaque).reason`
         /// documents (this module invents `unsupported-transition:` by
@@ -213,24 +247,69 @@ pub struct TransitionInfo {
 /// Locate and compile the one `p:transition` element (if any) for a slide,
 /// from its `LiftedPart::root_unknown` bag — the exact same lookup
 /// [`crate::node::compile_timing`] already performs for `p:timing`, this
-/// module's own closest structural analog.
+/// module's own closest structural analog. A plain `p:transition` wins;
+/// without one, the first `mc:AlternateContent` wrapping one is read, by
+/// the branch rule in this module's "PowerPoint's wrapped form" section.
 ///
 /// Returns `None` with no diagnostics pushed when no `p:transition` element
-/// is present at all — spec08.tex's own edge-case table: "Transition on
-/// only some slides -> per-slide transition present/absent accordingly"
-/// (AC-REQ-6). A `p:transition` element that **is** present, however
-/// minimal (`<p:transition/>`, no children, no attributes at all), always
-/// returns `Some` — see [`TransitionKind::None`]'s own doc comment for why
-/// that is a distinct, real, positively-compiled case rather than folded
-/// into this same `None`.
+/// is present at all, plain or wrapped — spec08.tex's own edge-case table:
+/// "Transition on only some slides -> per-slide transition present/absent
+/// accordingly" (AC-REQ-6). A `p:transition` element that **is** present,
+/// however minimal (`<p:transition/>`, no children, no attributes at all),
+/// always returns `Some` — see [`TransitionKind::None`]'s own doc comment
+/// for why that is a distinct, real, positively-compiled case rather than
+/// folded into this same `None`.
 #[must_use]
 pub fn compile_transition(
     root_unknown: &UnknownBag,
     limits: &XmlLimits,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<TransitionInfo> {
-    let transition_bytes = raw::find_element_bytes(root_unknown, b"transition", limits)?;
-    compile_transition_bytes(transition_bytes, limits, diags)
+    if let Some(transition_bytes) = raw::find_element_bytes(root_unknown, b"transition", limits) {
+        return compile_transition_bytes(transition_bytes, limits, diags);
+    }
+    root_unknown.entries().iter().find_map(|entry| {
+        let tree = RawTree::parse(&entry.bytes, limits).ok()?;
+        compile_wrapped_transition(&tree, tree.root_index(), diags)
+    })
+}
+
+/// One `mc:AlternateContent` element (`idx`), read by this module's
+/// "PowerPoint's wrapped form" rule; `None` when it is something else or
+/// wraps no `p:transition` in any branch.
+fn compile_wrapped_transition(
+    tree: &RawTree,
+    idx: usize,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<TransitionInfo> {
+    if raw::tag_local_name(tree, idx) != b"AlternateContent" {
+        return None;
+    }
+    let branch_transition = |branch: usize| raw::find_child(tree, branch, b"transition");
+    let choices: Vec<usize> = raw::find_children(tree, idx, b"Choice")
+        .into_iter()
+        .filter_map(branch_transition)
+        .collect();
+    let fallback = raw::find_child(tree, idx, b"Fallback").and_then(branch_transition);
+
+    let Some(fallback) = fallback else {
+        let first_choice = *choices.first()?;
+        return Some(compile_transition_node(tree, first_choice, diags));
+    };
+    let mut fallback_diags = Vec::new();
+    let fallback_info = compile_transition_node(tree, fallback, &mut fallback_diags);
+    for choice in choices {
+        let mut choice_diags = Vec::new();
+        let choice_info = compile_transition_node(tree, choice, &mut choice_diags);
+        if choice_info.classification == fallback_info.classification
+            && choice_info.advance == fallback_info.advance
+        {
+            diags.extend(choice_diags);
+            return Some(choice_info);
+        }
+    }
+    diags.extend(fallback_diags);
+    Some(fallback_info)
 }
 
 /// [`compile_transition`], starting from already-extracted `<p:transition
@@ -258,43 +337,47 @@ pub fn compile_transition_bytes(
             return None;
         }
     };
-    let root = tree.root_index();
+    Some(compile_transition_node(&tree, tree.root_index(), diags))
+}
 
-    let classification = classify_transition(&tree, root, diags);
+/// Compile one `p:transition` element (`idx`) already parsed into `tree` —
+/// the shared body of [`compile_transition_bytes`] (the element is the
+/// root) and the wrapped-form reader (the element sits inside an
+/// `mc:Choice`/`mc:Fallback`).
+fn compile_transition_node(
+    tree: &RawTree,
+    idx: usize,
+    diags: &mut Vec<Diagnostic>,
+) -> TransitionInfo {
+    let classification = classify_transition(tree, idx, diags);
     let duration_ms =
-        raw::attr(&tree, root, b"dur").map(|v| parse_clock_value_ms(&v, "p:transition@dur", diags));
-    let advance = parse_advance(&tree, root, diags);
+        raw::attr(tree, idx, b"dur").map(|v| parse_clock_value_ms(&v, "p:transition@dur", diags));
+    let advance = parse_advance(tree, idx, diags);
 
-    Some(TransitionInfo {
+    TransitionInfo {
         classification,
         duration_ms,
         advance,
-    })
+    }
 }
 
 /// Classify `idx`'s own `p:transition` element per
 /// [`TransitionClassification`]: its first direct element child whose local
-/// name is not `sndAc` (the transition sound action, unrelated to visual
-/// kind — real ECMA-376 `CT_SlideTransition`'s own `EG_SlideTransition`
-/// choice group is always the *first* child when present, `p:sndAc`
-/// always last, but this scan does not depend on that ordering holding —
-/// it simply skips every `sndAc` sibling it meets, in document order,
-/// same "don't assume, just scan" posture [`raw::find_element_bytes`]
-/// already takes for its own "skip non-matching siblings silently"
-/// behavior).
+/// name is neither `sndAc` (the transition sound action, unrelated to
+/// visual kind) nor `extLst` (the extension list, which
+/// `xenon_model::edit`'s transition op carries verbatim and can leave as
+/// the only child) — real ECMA-376 `CT_SlideTransition`'s own
+/// `EG_SlideTransition` choice group is always the *first* child when
+/// present, `p:sndAc`/`p:extLst` always after it, but this scan does not
+/// depend on that ordering holding — it simply skips every such sibling it
+/// meets, in document order, same "don't assume, just scan" posture
+/// [`raw::find_element_bytes`] already takes for its own "skip
+/// non-matching siblings silently" behavior.
 ///
-/// **Extension transitions not walked**: a `p14:`/`p159:`-namespaced
-/// exotic transition (`prism`, `vortex`, `gallery`, …) real PowerPoint
-/// reaches only via an `mc:AlternateContent`/`mc:Choice`/`mc:Fallback`
-/// wrapper is not specially unwrapped here — this module's own
-/// [`raw::element_children`] walk sees `mc:AlternateContent` itself as one
-/// opaque, unrecognized element local name (any well-formed
-/// `mc:Fallback`-only reading is exactly as "outside the six-value set" as
-/// a same-named unwrapped element would be), so it still classifies
-/// `Opaque` rather than panicking or silently skipping past it — just
-/// without this slice attempting to look *inside* the wrapper for a
-/// same-shaped legacy fallback element the way a full `mc:` processor
-/// would. Disclosed, not silently narrowed further than that.
+/// A newer-namespace effect (`p14:vortex`, `p15:prstTrans`) only reaches
+/// this function from a Choice that has no Fallback to defer to (see this
+/// module's "PowerPoint's wrapped form" section); it classifies `Opaque`
+/// under its authored name like any other unrecognized element.
 fn classify_transition(
     tree: &RawTree,
     idx: usize,
@@ -302,7 +385,7 @@ fn classify_transition(
 ) -> TransitionClassification {
     let effect_child = raw::element_children(tree, idx)
         .into_iter()
-        .find(|&c| raw::tag_local_name(tree, c) != b"sndAc");
+        .find(|&c| !matches!(raw::tag_local_name(tree, c), b"sndAc" | b"extLst"));
 
     let Some(child) = effect_child else {
         return TransitionClassification::Typed {
@@ -335,9 +418,12 @@ fn classify_transition(
                 raw::attr(tree, child, b"dir"),
             ),
         },
-        other => {
-            let tag = String::from_utf8_lossy(other).into_owned();
-            let reason = format!("unsupported-transition: p:{tag}");
+        _ => {
+            let name = match &tree.node(child).kind {
+                RawKind::Element { name, .. } => String::from_utf8_lossy(name).into_owned(),
+                _ => String::new(),
+            };
+            let reason = format!("unsupported-transition: {name}");
             diags.push(Diagnostic::UnsupportedFeature {
                 detail: reason.clone(),
             });
@@ -687,5 +773,214 @@ mod tests {
             "the common real-world case: only spd authored, no numeric duration anywhere"
         );
         assert!(diags.is_empty());
+    }
+
+    /// An extension list rides along on an edited transition and can be
+    /// its only child; it is not a visual effect.
+    #[test]
+    fn an_extlst_only_transition_is_kind_none_not_opaque() {
+        let (info, diags) = compile(
+            "<p:transition><p:extLst><p:ext uri=\"{X}\"/></p:extLst></p:transition>",
+        );
+        assert_eq!(
+            info.expect("present").classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::None,
+                dir: None
+            }
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    // -- PowerPoint's mc:AlternateContent form ------------------------------
+
+    /// `mc:AlternateContent` exactly as PowerPoint writes it around a
+    /// transition: the namespace declarations on the wrapper and the
+    /// Choice, `Requires="p14"`, `p14:dur` in the Choice only.
+    fn wrapped(choices: &[&str], fallback: Option<&str>) -> String {
+        let mut out = String::from(
+            "<mc:AlternateContent \
+             xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        );
+        for choice in choices {
+            out.push_str(choice);
+        }
+        if let Some(f) = fallback {
+            out.push_str("<mc:Fallback>");
+            out.push_str(f);
+            out.push_str("</mc:Fallback>");
+        }
+        out.push_str("</mc:AlternateContent>");
+        out
+    }
+
+    fn p14_choice(transition: &str) -> String {
+        format!(
+            "<mc:Choice xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" \
+             Requires=\"p14\">{transition}</mc:Choice>"
+        )
+    }
+
+    /// The common case, and the reason this form matters: a base effect
+    /// with a custom duration. Both branches name the same push, so the
+    /// Choice is read and its `p14:dur` survives.
+    #[test]
+    fn a_wrapped_base_effect_reads_the_choice_and_keeps_its_duration() {
+        let (info, diags) = compile(&wrapped(
+            &[&p14_choice(
+                "<p:transition spd=\"slow\" p14:dur=\"2000\" advTm=\"4000\">\
+                 <p:push dir=\"u\"/></p:transition>",
+            )],
+            Some("<p:transition spd=\"slow\" advTm=\"4000\"><p:push dir=\"u\"/></p:transition>"),
+        ));
+        let info = info.expect("a wrapped transition is a transition");
+        assert_eq!(
+            info.classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::Push,
+                dir: Some("u".to_string())
+            }
+        );
+        assert_eq!(info.duration_ms, Some(ClockValue::Ms(2000)));
+        assert_eq!(
+            info.advance,
+            Advance {
+                on_click: true,
+                after_ms: Some(ClockValue::Ms(4000))
+            }
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// A newer effect: the Choice holds `p14:vortex`, the Fallback the
+    /// `p:fade` PowerPoint chose as its stand-in. The branches disagree,
+    /// so the Fallback is read -- a typed fade, no duration (the Choice's
+    /// belongs to the vortex), and no diagnostic from the unread Choice.
+    #[test]
+    fn a_newer_effect_reads_the_fallback_stand_in_and_only_its_diagnostics() {
+        let (info, diags) = compile(&wrapped(
+            &[&p14_choice(
+                "<p:transition spd=\"slow\" p14:dur=\"3000\"><p14:vortex dir=\"r\"/></p:transition>",
+            )],
+            Some("<p:transition spd=\"slow\"><p:fade/></p:transition>"),
+        ));
+        let info = info.expect("present");
+        assert_eq!(
+            info.classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::Fade,
+                dir: None
+            }
+        );
+        assert_eq!(info.duration_ms, None);
+        assert!(diags.is_empty(), "the unread Choice must not report: {diags:?}");
+    }
+
+    /// The branches name the same effect but advance differently, so the
+    /// Choice is not "the Fallback plus a duration" and is not read.
+    #[test]
+    fn a_choice_that_advances_differently_is_not_read() {
+        let (info, _diags) = compile(&wrapped(
+            &[&p14_choice(
+                "<p:transition p14:dur=\"2000\" advTm=\"4000\"><p:fade/></p:transition>",
+            )],
+            Some("<p:transition advTm=\"5000\"><p:fade/></p:transition>"),
+        ));
+        let info = info.expect("present");
+        assert_eq!(info.advance.after_ms, Some(ClockValue::Ms(5000)));
+        assert_eq!(info.duration_ms, None);
+    }
+
+    /// Choices are tried in document order: a p15 Choice the reader
+    /// cannot match is passed over for a later p14 one that matches the
+    /// Fallback.
+    #[test]
+    fn a_later_choice_that_matches_the_fallback_is_read() {
+        let p15 = "<mc:Choice xmlns:p15=\"http://schemas.microsoft.com/office/powerpoint/2012/main\" \
+                   Requires=\"p15\"><p:transition p14:dur=\"1500\">\
+                   <p15:prstTrans prst=\"fallOver\"/></p:transition></mc:Choice>";
+        let (info, diags) = compile(&wrapped(
+            &[
+                p15,
+                &p14_choice("<p:transition p14:dur=\"1250\"><p:fade/></p:transition>"),
+            ],
+            Some("<p:transition><p:fade/></p:transition>"),
+        ));
+        let info = info.expect("present");
+        assert_eq!(
+            info.classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::Fade,
+                dir: None
+            }
+        );
+        assert_eq!(info.duration_ms, Some(ClockValue::Ms(1250)));
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// No Fallback to defer to: the first Choice is all there is, so a
+    /// newer effect classifies opaque under its own authored name.
+    #[test]
+    fn a_wrapper_with_no_fallback_reads_its_first_choice() {
+        let (info, diags) = compile(&wrapped(
+            &[&p14_choice(
+                "<p:transition p14:dur=\"3000\"><p14:vortex dir=\"r\"/></p:transition>",
+            )],
+            None,
+        ));
+        let info = info.expect("present");
+        assert_eq!(
+            info.classification,
+            TransitionClassification::Opaque {
+                reason: "unsupported-transition: p14:vortex".to_string()
+            }
+        );
+        assert_eq!(info.duration_ms, Some(ClockValue::Ms(3000)));
+        assert_eq!(
+            diags,
+            vec![Diagnostic::UnsupportedFeature {
+                detail: "unsupported-transition: p14:vortex".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_wrapper_with_only_a_fallback_reads_it() {
+        let (info, diags) = compile(&wrapped(
+            &[],
+            Some("<p:transition advClick=\"0\"><p:wipe dir=\"d\"/></p:transition>"),
+        ));
+        let info = info.expect("present");
+        assert_eq!(
+            info.classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::Wipe,
+                dir: Some("d".to_string())
+            }
+        );
+        assert!(!info.advance.on_click);
+        assert!(diags.is_empty());
+    }
+
+    /// A wrapper around something other than a transition is not one, and
+    /// a plain `p:transition` wins over a wrapped one.
+    #[test]
+    fn only_a_wrapped_transition_counts_and_a_plain_one_wins() {
+        let other = wrapped(&[&p14_choice("<p14:creationId val=\"1\"/>")], None);
+        let (info, diags) = compile(&other);
+        assert_eq!(info, None);
+        assert!(diags.is_empty());
+
+        let (info, _diags) = compile(&format!(
+            "{other}<p:transition><p:cut/></p:transition>{}",
+            wrapped(&[], Some("<p:transition><p:fade/></p:transition>"))
+        ));
+        assert_eq!(
+            info.expect("present").classification,
+            TransitionClassification::Typed {
+                kind: TransitionKind::Cut,
+                dir: None
+            }
+        );
     }
 }
