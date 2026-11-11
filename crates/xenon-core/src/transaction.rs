@@ -101,6 +101,9 @@ use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradient
 // edit surface rather than from `tree` (see `crate::tree::LnProps`).
 use xenon_model::edit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
 use xenon_model::edit::{AdjustWrite, IdentityWrite};
+use xenon_model::edit::{
+    AlphaTarget, TransitionEffect, TransitionSide, TransitionSpeed, TransitionWrite,
+};
 use xenon_model::edit::SLIDE_SIZE_PRESETS;
 // The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
 use xenon_model::tree::{
@@ -411,6 +414,14 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_slide_size",
     "set_slide_hidden",
     "set_slide_name",
+    // The Selection Pane's eye, and the Transparency slider every
+    // editor's Format Shape pane has for a fill and an outline.
+    "set_shape_hidden",
+    "set_shape_fill_alpha",
+    "set_shape_line_alpha",
+    // The Transitions tab: how a slide enters, and when it moves on.
+    "set_slide_transition",
+    "set_slide_advance",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -431,6 +442,11 @@ pub(crate) enum IdentityOp {
     /// `p:cNvPr@descr` and `@title`. Both optional individually, at
     /// least one required.
     AltText,
+    /// `set_shape_hidden{target, hidden}` — `p:cNvPr@hidden`, the
+    /// Selection Pane's eye. A third pane-shaped op on the same element,
+    /// and a third op rather than a field on either of the others for
+    /// the reason this enum gives.
+    Hidden,
 }
 
 impl IdentityOp {
@@ -439,9 +455,76 @@ impl IdentityOp {
         match self {
             IdentityOp::Name => "set_shape_name",
             IdentityOp::AltText => "set_shape_alt_text",
+            IdentityOp::Hidden => "set_shape_hidden",
         }
     }
 }
+
+/// The two transparency ops' names, one per [`AlphaTarget`]. A free
+/// function rather than a method because `AlphaTarget` is
+/// `xenon-model`'s.
+pub(crate) fn alpha_op_name(which: AlphaTarget) -> &'static str {
+    match which {
+        AlphaTarget::Fill => "set_shape_fill_alpha",
+        AlphaTarget::Line => "set_shape_line_alpha",
+    }
+}
+
+/// Which half of a slide's `p:transition` a [`TxnOp::SetSlideTransition`]
+/// writes.
+///
+/// Two ops over one `TransitionWrite` because every editor's Transitions
+/// tab has two groups -- the effect, and "Advance slide" -- and a caller
+/// changing one should not have to restate the other. Each op leaves the
+/// other's fields `None`, which the write primitive carries across.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransitionOp {
+    /// `set_slide_transition{slide, effect, direction?, through_black?,
+    /// speed?}`.
+    Effect,
+    /// `set_slide_advance{slide, on_click?, after_ms?}` — at least one.
+    Advance,
+}
+
+impl TransitionOp {
+    /// This op's name in the transaction grammar and in `supported_ops`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            TransitionOp::Effect => "set_slide_transition",
+            TransitionOp::Advance => "set_slide_advance",
+        }
+    }
+}
+
+/// `set_slide_transition`'s effects: the five base effects
+/// `xenon_anim` reads back, plus `none`. See
+/// `xenon_model::edit::TransitionEffect` for why the list stops there.
+pub(crate) const SUPPORTED_TRANSITIONS: &[&str] = &["none", "cut", "fade", "push", "wipe", "split"];
+
+/// The way a push or a wipe travels. `left` brings the new slide in
+/// from the right edge, moving left -- ECMA names the direction of
+/// travel, not the edge it starts from.
+pub(crate) const SUPPORTED_TRANSITION_SIDES: &[(&str, TransitionSide)] = &[
+    ("left", TransitionSide::Left),
+    ("up", TransitionSide::Up),
+    ("right", TransitionSide::Right),
+    ("down", TransitionSide::Down),
+];
+
+/// A split's four variants, as `(vertical, inward)`.
+pub(crate) const SUPPORTED_SPLITS: &[(&str, (bool, bool))] = &[
+    ("horizontal_out", (false, false)),
+    ("horizontal_in", (false, true)),
+    ("vertical_out", (true, false)),
+    ("vertical_in", (true, true)),
+];
+
+/// `p:transition@spd`'s three steps.
+pub(crate) const SUPPORTED_TRANSITION_SPEEDS: &[(&str, TransitionSpeed)] = &[
+    ("slow", TransitionSpeed::Slow),
+    ("medium", TransitionSpeed::Medium),
+    ("fast", TransitionSpeed::Fast),
+];
 
 /// `set_shape_geometry`'s accepted presets.
 ///
@@ -613,7 +696,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.17";
+pub(crate) const OP_SET_VERSION: &str = "0.18";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -816,6 +899,21 @@ pub(crate) enum TxnOp {
     SetSlideHidden { slide: u32, hidden: bool },
     /// `set_slide_name{slide, name}` — `p:cSld@name`.
     SetSlideName { slide: u32, name: String },
+    /// `set_shape_fill_alpha` / `set_shape_line_alpha{target,
+    /// alpha_pct1000}` — how opaque the shape's own solid fill or
+    /// outline colour is; `100000` is fully opaque.
+    SetShapeAlpha {
+        target: String,
+        shape_hex: String,
+        which: AlphaTarget,
+        alpha_pct1000: i64,
+    },
+    /// One of the two `p:transition` ops.
+    SetSlideTransition {
+        op: TransitionOp,
+        slide: u32,
+        edit: TransitionWrite,
+    },
     /// `set_shape_soft_edge{target, radius_emu}` — feather the
     /// shape's outline; `null` removes the effect.
     SetShapeSoftEdge {
@@ -1254,6 +1352,46 @@ impl PartialEq for TxnOp {
                 },
             ) => (a_slide, a_text) == (b_slide, b_text),
             (TxnOp::AddSlide, TxnOp::AddSlide) => true,
+            (
+                TxnOp::SetShapeIdentity {
+                    op: a_op,
+                    target: a_target,
+                    shape_hex: a_hex,
+                    edit: a_edit,
+                },
+                TxnOp::SetShapeIdentity {
+                    op: b_op,
+                    target: b_target,
+                    shape_hex: b_hex,
+                    edit: b_edit,
+                },
+            ) => (a_op, a_target, a_hex, a_edit) == (b_op, b_target, b_hex, b_edit),
+            (
+                TxnOp::SetShapeAlpha {
+                    target: a_target,
+                    shape_hex: a_hex,
+                    which: a_which,
+                    alpha_pct1000: a_alpha,
+                },
+                TxnOp::SetShapeAlpha {
+                    target: b_target,
+                    shape_hex: b_hex,
+                    which: b_which,
+                    alpha_pct1000: b_alpha,
+                },
+            ) => (a_target, a_hex, a_which, a_alpha) == (b_target, b_hex, b_which, b_alpha),
+            (
+                TxnOp::SetSlideTransition {
+                    op: a_op,
+                    slide: a_slide,
+                    edit: a_edit,
+                },
+                TxnOp::SetSlideTransition {
+                    op: b_op,
+                    slide: b_slide,
+                    edit: b_edit,
+                },
+            ) => (a_op, a_slide, a_edit) == (b_op, b_slide, b_edit),
             _ => false,
         }
     }
@@ -1282,6 +1420,8 @@ impl TxnOp {
             TxnOp::SetSlideSize { .. } => "set_slide_size",
             TxnOp::SetSlideHidden { .. } => "set_slide_hidden",
             TxnOp::SetSlideName { .. } => "set_slide_name",
+            TxnOp::SetShapeAlpha { which, .. } => alpha_op_name(*which),
+            TxnOp::SetSlideTransition { op, .. } => op.name(),
             TxnOp::SetShapeSoftEdge { .. } => "set_shape_soft_edge",
             TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
             TxnOp::SetShapeIdentity { op, .. } => op.name(),
@@ -1324,6 +1464,7 @@ impl TxnOp {
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetLineAttr { target, .. }
             | TxnOp::SetShapeSoftEdge { target, .. }
+            | TxnOp::SetShapeAlpha { target, .. }
             | TxnOp::SetShapeAdjust { target, .. }
             | TxnOp::SetShapeIdentity { target, .. }
             | TxnOp::SetShapeGeometry { target, .. }
@@ -1358,7 +1499,8 @@ impl TxnOp {
             | TxnOp::DuplicateSlide { .. }
             | TxnOp::SetSlideSize { .. }
             | TxnOp::SetSlideHidden { .. }
-            | TxnOp::SetSlideName { .. } => None,
+            | TxnOp::SetSlideName { .. }
+            | TxnOp::SetSlideTransition { .. } => None,
         }
     }
 
@@ -1382,7 +1524,8 @@ impl TxnOp {
             | TxnOp::ReorderSlide { slide, .. }
             | TxnOp::DuplicateSlide { slide }
             | TxnOp::SetSlideHidden { slide, .. }
-            | TxnOp::SetSlideName { slide, .. } => Some(*slide),
+            | TxnOp::SetSlideName { slide, .. }
+            | TxnOp::SetSlideTransition { slide, .. } => Some(*slide),
             _ => None,
         }
     }
@@ -1439,6 +1582,7 @@ impl TxnOp {
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetLineAttr { shape_hex, .. }
             | TxnOp::SetShapeSoftEdge { shape_hex, .. }
+            | TxnOp::SetShapeAlpha { shape_hex, .. }
             | TxnOp::SetShapeAdjust { shape_hex, .. }
             | TxnOp::SetShapeIdentity { shape_hex, .. }
             | TxnOp::SetShapeGeometry { shape_hex, .. }
@@ -1468,7 +1612,8 @@ impl TxnOp {
             | TxnOp::DuplicateSlide { .. }
             | TxnOp::SetSlideSize { .. }
             | TxnOp::SetSlideHidden { .. }
-            | TxnOp::SetSlideName { .. } => None,
+            | TxnOp::SetSlideName { .. }
+            | TxnOp::SetSlideTransition { .. } => None,
         }
     }
 }
@@ -1736,6 +1881,11 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_slide_name" => parse_set_slide_name(index, body),
         "set_shape_name" => parse_set_shape_identity(index, body, IdentityOp::Name),
         "set_shape_alt_text" => parse_set_shape_identity(index, body, IdentityOp::AltText),
+        "set_shape_hidden" => parse_set_shape_identity(index, body, IdentityOp::Hidden),
+        "set_shape_fill_alpha" => parse_set_shape_alpha(index, body, AlphaTarget::Fill),
+        "set_shape_line_alpha" => parse_set_shape_alpha(index, body, AlphaTarget::Line),
+        "set_slide_transition" => parse_set_slide_transition(index, body),
+        "set_slide_advance" => parse_set_slide_advance(index, body),
         "set_paragraph_bullet_size" => parse_set_para_attr(index, body, ParaAttrOp::BulletSize),
         "set_paragraph_bullet_color" => parse_set_para_attr(index, body, ParaAttrOp::BulletColor),
         "set_paragraph_bullet_font" => parse_set_para_attr(index, body, ParaAttrOp::BulletFont),
@@ -3050,7 +3200,7 @@ fn parse_set_shape_soft_edge(index: usize, body: &str) -> Result<TxnOp, XnError>
 
     let raw = last_field(&fields, "radius_emu").ok_or_else(|| {
         invalid_arg(&format!(
-            "ops[{index}].set_shape_soft_edge has no \"radius_emu\" field              (use null to remove the effect)"
+            "ops[{index}].set_shape_soft_edge has no \"radius_emu\" field (use null to remove the effect)"
         ))
     })?;
     let radius_emu = if raw == "null" {
@@ -3068,7 +3218,7 @@ fn parse_set_shape_soft_edge(index: usize, body: &str) -> Result<TxnOp, XnError>
                 XnCode::Range,
                 "set_shape_soft_edge",
                 format!(
-                    "E_RANGE: set_shape_soft_edge target {target}: radius_emu {v} is                      negative -- a:softEdge@rad is ECMA ST_PositiveCoordinate"
+                    "E_RANGE: set_shape_soft_edge target {target}: radius_emu {v} is negative -- a:softEdge@rad is ECMA ST_PositiveCoordinate"
                 ),
             ));
         }
@@ -3168,6 +3318,11 @@ fn parse_set_shape_identity(index: usize, body: &str, op: IdentityOp) -> Result<
                 ));
             }
         }
+        IdentityOp::Hidden => {
+            edit.hidden = Some(bool_field(index, name, &fields, "hidden")?.ok_or_else(|| {
+                rejected(index, name, Some(&target), "names no hidden to set (hidden is required)")
+            })?);
+        }
     }
 
     Ok(TxnOp::SetShapeIdentity {
@@ -3175,6 +3330,213 @@ fn parse_set_shape_identity(index: usize, body: &str, op: IdentityOp) -> Result<
         target,
         shape_hex,
         edit,
+    })
+}
+
+/// `set_shape_fill_alpha` / `set_shape_line_alpha{target,
+/// alpha_pct1000}`.
+///
+/// **Opacity, in the format's own unit**, the same `alpha_pct1000` the
+/// shadow op already takes: `100000` is opaque, `0` invisible. An
+/// editor's "Transparency 30%" is `70000` here. Required -- this op
+/// exists only to set it -- and range-checked before anything runs.
+fn parse_set_shape_alpha(index: usize, body: &str, which: AlphaTarget) -> Result<TxnOp, XnError> {
+    let name = alpha_op_name(which);
+    let fields = op_body_fields(index, name, body)?;
+    let target = required_string(index, name, &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let alpha_pct1000 = integer_field(index, name, &fields, "alpha_pct1000")?.ok_or_else(|| {
+        rejected(
+            index,
+            name,
+            Some(&target),
+            "names no alpha_pct1000 to set (required; 100000 is fully opaque)",
+        )
+    })?;
+    if !(0..=100_000).contains(&alpha_pct1000) {
+        return Err(XnError::new(
+            XnCode::Range,
+            name,
+            format!(
+                "E_RANGE: {name} target {target}: alpha_pct1000 {alpha_pct1000} is outside \
+                 0..=100000 (100000 is fully opaque)"
+            ),
+        ));
+    }
+    Ok(TxnOp::SetShapeAlpha {
+        target,
+        shape_hex,
+        which,
+        alpha_pct1000,
+    })
+}
+
+/// `set_slide_transition{slide, effect, direction?, through_black?,
+/// speed?}`.
+///
+/// **Each option is checked against the effect it belongs to**, rather
+/// than silently ignored on the others: a `direction` means something
+/// for a push, a wipe or a split and nothing at all for a fade, and
+/// `through_black` only for a cut or a fade. A caller who sent one where
+/// it does not apply has misunderstood something, and is told so. The
+/// effect REPLACES the old one wholesale, so an option not given takes
+/// ECMA's default (a push with no `direction` travels left). `speed`
+/// left out keeps the slide's own.
+fn parse_set_slide_transition(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "set_slide_transition";
+    let fields = op_body_fields(index, OP, body)?;
+    let slide = required_slide(index, OP, &fields)?;
+    let effect_word = required_string(index, OP, &fields, "effect")?;
+    if !SUPPORTED_TRANSITIONS.contains(&effect_word.as_str()) {
+        return Err(XnError::with_details(
+            XnCode::InvalidArg,
+            STAGE,
+            format!("ops[{index}].{OP}.effect {effect_word:?} is not a supported value"),
+            &named_list_detail("supported_transitions", SUPPORTED_TRANSITIONS),
+        ));
+    }
+    let direction = optional_string(index, OP, &fields, "direction")?;
+    let through_black = bool_field(index, OP, &fields, "through_black")?;
+    let refuse = |what: &str| {
+        Err(rejected(
+            index,
+            OP,
+            None,
+            &format!("{what} does not apply to a {effect_word:?} transition"),
+        ))
+    };
+
+    let effect = match effect_word.as_str() {
+        "push" | "wipe" => {
+            if through_black.is_some() {
+                return refuse("through_black");
+            }
+            let toward = match direction.as_deref() {
+                None => TransitionSide::Left,
+                Some(word) => lookup_or_reject(
+                    index,
+                    OP,
+                    word,
+                    SUPPORTED_TRANSITION_SIDES,
+                    "direction",
+                    "supported_directions",
+                )?,
+            };
+            if effect_word == "push" {
+                TransitionEffect::Push { toward }
+            } else {
+                TransitionEffect::Wipe { toward }
+            }
+        }
+        "split" => {
+            if through_black.is_some() {
+                return refuse("through_black");
+            }
+            let (vertical, inward) = match direction.as_deref() {
+                None => (false, false),
+                Some(word) => lookup_or_reject(
+                    index,
+                    OP,
+                    word,
+                    SUPPORTED_SPLITS,
+                    "direction",
+                    "supported_directions",
+                )?,
+            };
+            TransitionEffect::Split { vertical, inward }
+        }
+        other => {
+            if direction.is_some() {
+                return refuse("direction");
+            }
+            let through_black = through_black.unwrap_or(false);
+            match other {
+                "cut" => TransitionEffect::Cut { through_black },
+                "fade" => TransitionEffect::Fade { through_black },
+                _ => {
+                    if through_black {
+                        return refuse("through_black");
+                    }
+                    TransitionEffect::None
+                }
+            }
+        }
+    };
+
+    let speed = match optional_string(index, OP, &fields, "speed")? {
+        None => None,
+        Some(word) => Some(lookup_or_reject(
+            index,
+            OP,
+            &word,
+            SUPPORTED_TRANSITION_SPEEDS,
+            "speed",
+            "supported_speeds",
+        )?),
+    };
+
+    Ok(TxnOp::SetSlideTransition {
+        op: TransitionOp::Effect,
+        slide,
+        edit: TransitionWrite {
+            effect: Some(effect),
+            speed,
+            ..TransitionWrite::default()
+        },
+    })
+}
+
+/// `set_slide_advance{slide, on_click?, after_ms?}` — "Advance slide".
+///
+/// Both optional, at least one required. **`after_ms` is nullable**, and
+/// `null` is a request in its own right: stop advancing on a timer.
+/// Leaving it out keeps whatever timing the slide has. The ceiling is
+/// `advTm`'s own type (`xsd:unsignedInt`), not a policy invented here.
+fn parse_set_slide_advance(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "set_slide_advance";
+    let fields = op_body_fields(index, OP, body)?;
+    let slide = required_slide(index, OP, &fields)?;
+    let on_click = bool_field(index, OP, &fields, "on_click")?;
+    let after = match last_field(&fields, "after_ms") {
+        None => None,
+        Some("null") => Some(None),
+        Some(_) => {
+            let ms = integer_field(index, OP, &fields, "after_ms")?.ok_or_else(|| {
+                invalid_arg(&format!(
+                    "ops[{index}].{OP}.after_ms must be an integer or null"
+                ))
+            })?;
+            let ms = u32::try_from(ms).map_err(|_| {
+                XnError::new(
+                    XnCode::Range,
+                    OP,
+                    format!(
+                        "E_RANGE: {OP}: after_ms {ms} is outside 0..={} \
+                         (p:transition@advTm is xsd:unsignedInt)",
+                        u32::MAX
+                    ),
+                )
+            })?;
+            Some(Some(ms))
+        }
+    };
+    if on_click.is_none() && after.is_none() {
+        return Err(rejected(
+            index,
+            OP,
+            None,
+            "names neither on_click nor after_ms (both are optional, but at least one \
+             is required)",
+        ));
+    }
+    Ok(TxnOp::SetSlideTransition {
+        op: TransitionOp::Advance,
+        slide,
+        edit: TransitionWrite {
+            advance_on_click: on_click,
+            advance_after_ms: after,
+            ..TransitionWrite::default()
+        },
     })
 }
 
@@ -4529,6 +4891,11 @@ mod tests {
                 "set_slide_size",
                 "set_slide_hidden",
                 "set_slide_name",
+                "set_shape_hidden",
+                "set_shape_fill_alpha",
+                "set_shape_line_alpha",
+                "set_slide_transition",
+                "set_slide_advance",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -4583,8 +4950,87 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.17");
+        assert_eq!(OP_SET_VERSION, "0.18");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
+    }
+
+    /// The five ops of the 0.18 growth parse to exactly the values the
+    /// engine needs -- an effect's defaults filled in, each op leaving
+    /// the other half of `TransitionWrite` empty so the primitive keeps
+    /// what the slide has.
+    #[test]
+    fn the_visibility_transparency_and_transition_ops_parse() {
+        let one = |json: &str| {
+            let mut ops = parse_transaction(&format!(r#"{{"ops":[{json}]}}"#))
+                .unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(ops.len(), 1);
+            ops.remove(0)
+        };
+
+        assert_eq!(
+            one(&format!(r#"{{"set_shape_hidden":{{"target":"{HEX}","hidden":true}}}}"#)),
+            TxnOp::SetShapeIdentity {
+                op: IdentityOp::Hidden,
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                edit: IdentityWrite {
+                    hidden: Some(true),
+                    ..IdentityWrite::default()
+                },
+            }
+        );
+        assert_eq!(
+            one(&format!(
+                r#"{{"set_shape_line_alpha":{{"target":"{HEX}","alpha_pct1000":0}}}}"#
+            )),
+            TxnOp::SetShapeAlpha {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                which: AlphaTarget::Line,
+                alpha_pct1000: 0,
+            }
+        );
+        assert_eq!(
+            one(r#"{"set_slide_transition":{"slide":2,"effect":"push"}}"#),
+            TxnOp::SetSlideTransition {
+                op: TransitionOp::Effect,
+                slide: 2,
+                edit: TransitionWrite {
+                    effect: Some(TransitionEffect::Push {
+                        toward: TransitionSide::Left,
+                    }),
+                    ..TransitionWrite::default()
+                },
+            },
+            "a push with no direction travels left, ECMA's default"
+        );
+        assert_eq!(
+            one(r#"{"set_slide_transition":{"slide":0,"effect":"split","direction":"vertical_in","speed":"medium"}}"#),
+            TxnOp::SetSlideTransition {
+                op: TransitionOp::Effect,
+                slide: 0,
+                edit: TransitionWrite {
+                    effect: Some(TransitionEffect::Split {
+                        vertical: true,
+                        inward: true,
+                    }),
+                    speed: Some(TransitionSpeed::Medium),
+                    ..TransitionWrite::default()
+                },
+            }
+        );
+        assert_eq!(
+            one(r#"{"set_slide_advance":{"slide":1,"after_ms":null}}"#),
+            TxnOp::SetSlideTransition {
+                op: TransitionOp::Advance,
+                slide: 1,
+                edit: TransitionWrite {
+                    advance_after_ms: Some(None),
+                    ..TransitionWrite::default()
+                },
+            },
+            "null is a request to stop the timer, not an absent field"
+        );
     }
 
     /// `add_shape` parses every field, including the two optional ones, and

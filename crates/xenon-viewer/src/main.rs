@@ -2955,7 +2955,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 64,
+            ops.len() >= 69,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -3009,9 +3009,10 @@ mod tests {
             60 => "sixty",
             61 => "sixty-one",
             64 => "sixty-four",
+            69 => "sixty-nine",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
-        // Phrased for a reader ("Sixty-four editing operations"), so the
+        // Phrased for a reader ("Sixty-nine editing operations"), so the
         // check is case-blind and looks for that phrase rather than the
         // engine's own shorthand.
         assert!(

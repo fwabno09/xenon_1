@@ -546,6 +546,9 @@
     border: 2px solid var(--accent); background: rgba(91,157,255,.13);
     box-shadow: 0 0 0 1px rgba(0,0,0,.55);
   }
+  /* A hidden shape is not drawn, but stays findable: a dashed ghost of
+     its box, so it can be selected and shown again. */
+  #overlay .hit.ghost { border: 1px dashed rgba(230, 180, 80, .55); }
   #overlay .hit.sel::after {
     content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(91,157,255,.55);
     border-radius: 3px; pointer-events: none;
@@ -702,6 +705,7 @@
     text-transform: uppercase; letter-spacing: .4px;
   }
   .shapeRow.locked { opacity: .62; }
+  .shapeRow.isHidden .nm { opacity: .55; font-style: italic; }
   .shapeRow.inGroupSet { outline: 2px dashed var(--warn); outline-offset: -2px; }
   .shapeRow.locked .k { color: var(--warn); }
   .fieldGrid {
@@ -845,9 +849,17 @@
   #present {
     position: fixed; inset: 0; z-index: 60; background: #000;
     display: flex; align-items: center; justify-content: center; cursor: none;
+    overflow: hidden;
   }
   #present[hidden] { display: none; }
-  #present img { max-width: 100%; max-height: 100%; display: block; }
+  /* Two stacked engine images: the slide on screen and, during a
+     transition, the one it replaces. Each is the engine's PNG fitted by
+     the browser -- the transition moves and reveals them, it never draws. */
+  #present .pimg {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; display: block;
+  }
+  #present .pimg[hidden] { display: none; }
   #present.showUi { cursor: default; }
   #presentBar {
     position: fixed; left: 50%; bottom: 24px;
@@ -985,6 +997,39 @@
         <p>A hidden slide stays in the presentation and keeps its number, but is skipped in slide show. The slide name labels the slide itself and is separate from its title.</p>
       </details>
 
+      <h2>Transition</h2>
+      <div class="fieldGrid">
+        <label for="trEffect">Effect</label>
+        <select id="trEffect">
+          <option value="none">None</option>
+          <option value="fade">Fade</option>
+          <option value="push">Push</option>
+          <option value="wipe">Wipe</option>
+          <option value="split">Split</option>
+          <option value="cut">Cut</option>
+        </select>
+        <label for="trDir">Direction</label><select id="trDir"></select>
+        <label for="trSpeed">Speed</label>
+        <select id="trSpeed">
+          <option value="fast">Fast</option>
+          <option value="medium">Medium</option>
+          <option value="slow">Slow</option>
+        </select>
+        <label for="trBlack">Through black</label><input id="trBlack" type="checkbox">
+        <label for="advClick">On click</label><input id="advClick" type="checkbox" checked>
+        <label for="advAfter">After (s)</label><input id="advAfter" type="number" min="0" step="0.5" placeholder="never">
+      </div>
+      <div class="hint" id="trNow"></div>
+      <div class="btnRow">
+        <button id="applyTransition" class="primary">Apply transition</button>
+        <button id="applyAdvance">Apply timing</button>
+      </div>
+      <details class="why"><summary>About transitions</summary>
+        <p>A transition plays as this slide appears in slide show. Push and wipe come in from the side you choose; split opens out from the centre or closes in from the edges. <em>Through black</em> applies to fade and cut.</p>
+        <p><em>On click</em> lets a mouse click move to the next slide; the keyboard always can. <em>After</em> moves on by itself after that many seconds; leave it empty to wait for you.</p>
+        <p>Preview: slide show plays these transitions, at approximate speeds. Newer PowerPoint transitions, such as Vortex, play as the simpler effect saved alongside them.</p>
+      </details>
+
       <h2>Page setup</h2>
       <div class="fieldGrid">
         <label for="pageSize">Slide size</label>
@@ -1104,19 +1149,21 @@
             <option value="16200000">Bottom to top</option>
             <option value="">Radial</option>
           </select>
+          <label for="fillAlpha">Transparency</label><input id="fillAlpha" type="number" min="0" max="100" step="5" placeholder="%">
         </div>
         <div class="btnRow">
           <button id="applyFill" class="primary">Apply fill</button>
           <button id="applyGrad">Gradient</button>
           <button id="applyPic">Picture&hellip;</button>
           <button id="clearFill">No fill</button>
+          <button id="applyFillAlpha">Transparency</button>
           <input id="picFile" type="file" hidden
                  accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
         </div>
         <details class="why"><summary>About fills</summary>
           <p>A gradient runs from <em>Colour</em> to <em>Gradient to</em>; choose <em>Radial</em> for a burst from the centre. Pictures are embedded in the file.</p>
           <p>Gradients and pictures that use theme colours, cropping or effects are left as they are rather than flattened, and you are told when that happens.</p>
-          <p><em>No fill</em> makes the shape transparent; it does not restore the layout&rsquo;s fill.</p>
+          <p><em>No fill</em> makes the shape transparent; it does not restore the layout&rsquo;s fill. <em>Transparency</em> lets what is behind show through a solid colour: 0 is solid, 100 invisible. It needs a colour of the shape&rsquo;s own, so apply one first if the shape takes its fill from the theme.</p>
         </details>
 
         <h2>Outline, shadow &amp; edges</h2>
@@ -1124,6 +1171,7 @@
           <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
           <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
           <label for="softEdge">Soft edge</label><input id="softEdge" type="number" min="0" step="12700" placeholder="EMU">
+          <label for="lnAlpha">Transparency</label><input id="lnAlpha" type="number" min="0" max="100" step="5" placeholder="%">
         </div>
         <div class="btnRow">
           <button id="applyLine">Apply outline</button>
@@ -1131,9 +1179,10 @@
           <button id="shadowOff">Remove shadow</button>
           <button id="applySoftEdge">Soft edge</button>
           <button id="clearSoftEdge">No soft edge</button>
+          <button id="applyLnAlpha">Outline transparency</button>
         </div>
         <details class="why"><summary>About outline and effects</summary>
-          <p>Width is in EMU (12&nbsp;700 = 1&nbsp;pt). Dashes, corners and arrowheads are under <em>Line style</em>.</p>
+          <p>Width is in EMU (12&nbsp;700 = 1&nbsp;pt). Dashes, corners and arrowheads are under <em>Line style</em>. Transparency is a percentage: 0 is solid, 100 invisible.</p>
           <p><em>Drop shadow</em> adds a soft black shadow; <em>Soft edge</em> feathers the shape into its background over the given radius. Both can be used together.</p>
           <p>Preview: shadows and soft edges are shown on shapes that have a fill.</p>
         </details>
@@ -1267,7 +1316,7 @@
           <p>Preview: dashes and corners are shown, as are triangle and arrow ends on connectors. Line caps, other arrowhead styles and arrowhead size are saved but not shown.</p>
         </details>
 
-        <h2>Name &amp; alt text</h2>
+        <h2>Name, alt text &amp; visibility</h2>
         <div class="fieldGrid">
           <label for="spName">Name</label><input id="spName" type="text" placeholder="e.g. Headline">
           <label for="spDescr">Alt text</label><input id="spDescr" type="text" placeholder="what it says or shows">
@@ -1276,9 +1325,12 @@
         <div class="btnRow">
           <button id="applyName">Name</button>
           <button id="applyAltText">Alt text</button>
+          <button id="hideShape">Hide</button>
+          <button id="showShape">Show</button>
         </div>
         <details class="why"><summary>About names and alt text</summary>
-          <p>The name identifies the shape in selection lists. Alt text is read aloud by screen readers; leave it empty for purely decorative shapes.</p>
+          <p>The name identifies the shape in selection lists. Alt text is read aloud by screen readers; leave it empty for purely decorative shapes. Both work on pictures and groups as well as shapes.</p>
+          <p>A hidden shape stays in the file but is not shown, in the editor or in slide show. It is listed in italics, and its outline on the slide is dashed so it can be selected and shown again.</p>
           <p>The alt text fields start empty and send only what you type, so existing alt text is never overwritten by accident.</p>
         </details>
 
@@ -1607,7 +1659,8 @@
 </div>
 
 <div id="present" hidden>
-  <img id="presentImg" alt="">
+  <img id="presentOld" class="pimg" alt="" hidden>
+  <img id="presentImg" class="pimg" alt="">
   <div id="presentMsg" hidden></div>
   <div id="presentBar">
     <button id="pPrev" aria-label="Previous slide">&#9664;</button>
@@ -1689,6 +1742,9 @@
       <span>Picture fills</span>
       <span>Drop shadow</span>
       <span>Soft edges</span>
+      <span>Transparency</span>
+      <span>Hide shapes</span>
+      <span>Transitions &amp; timings</span>
       <span>Slide size</span>
       <span>Hide &amp; name slides</span>
       <span>Layer order</span>
@@ -1703,7 +1759,7 @@
     </div>
 
     <div class="startFoot">
-      Sixty-four editing operations. Runs entirely on this computer; your files never leave
+      Sixty-nine editing operations. Runs entirely on this computer; your files never leave
       it, and the presentation you open is never modified &mdash; saving writes a copy.
     </div>
   </div>
@@ -1739,7 +1795,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, change shape and move handles; fills, gradients and pictures; outlines, dashes, arrowheads, shadows and soft edges; names and alt text; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, and set their backgrounds and size. Sixty-four editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, and time them to move on by themselves. Sixty-nine editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2826,6 +2882,9 @@ const OP_LABELS = {
   add_slide: "Slide added", delete_slide: "Slide deleted", duplicate_slide: "Slide duplicated",
   reorder_slide: "Slide moved", add_title: "Title added", set_slide_background: "Background",
   set_slide_size: "Slide size", set_slide_hidden: "Slide visibility", set_slide_name: "Slide name",
+  set_shape_hidden: "Shape visibility", set_shape_fill_alpha: "Fill transparency",
+  set_shape_line_alpha: "Outline transparency", set_slide_transition: "Transition",
+  set_slide_advance: "Slide timing",
   reset_all: "All edits reset",
 };
 
@@ -2862,11 +2921,15 @@ function refusalReason(body) {
     // The engine names the object it refused on by its 32-digit id,
     // which identifies it exactly and means nothing to a reader; the
     // id stays in the full reply, one click away.
-    return String(rec.message || body)
+    const why = String(rec.message || body)
       .replace(/^E_[A-Z_]+:\s*/, "")
       .replace(/^[a-z_]+:\s*/, "")
       .replace(/^[a-z_]+ target [0-9a-f]{32}(?::p\d+(?::r\d+)?)?:\s*/i, "")
-      .replace(/^(?:shape|target|group)\s+[0-9a-f]{32}(?::p\d+(?::r\d+)?)?:\s*/i, "");
+      .replace(/^(?:shape|target|group)\s+[0-9a-f]{32}(?::p\d+(?::r\d+)?)?:\s*/i, "")
+      // "shape <id> has no ..." reads as "This shape has no ...".
+      .replace(/\b(?:shape|group)\s+[0-9a-f]{32}\b/gi, "this shape")
+      .replace(/\b[0-9a-f]{32}\b/g, "the selected item");
+    return why.charAt(0).toUpperCase() + why.slice(1);
   } catch (e) { return body; }
 }
 
@@ -3031,7 +3094,10 @@ function paintShapeList(pending) {
     b.className = "shapeRow" + (!asked || s.readable ? "" : " locked");
     b.setAttribute("aria-pressed", String(s.id === selectedId));
     b.style.marginLeft = (s.depth * 12) + "px";
-    const kind = kindLabel(s.kind) + (!asked ? " · loading…" : s.readable ? "" : " · view only");
+    const hidden = !!(s.info && s.info.hidden);
+    if (hidden) b.classList.add("isHidden");
+    const kind = kindLabel(s.kind) + (!asked ? " · loading…" : s.readable ? "" : " · view only")
+      + (hidden ? " · hidden" : "");
     b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
     b.dataset.id = s.id;
     b.addEventListener("click", (e) => {
@@ -3081,7 +3147,8 @@ function paintOverlay() {
     const x = s.info && s.info.xfrm;
     if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;
     const d = document.createElement("div");
-    d.className = "hit" + (s.id === selectedId ? " sel" : "");
+    d.className = "hit" + (s.id === selectedId ? " sel" : "")
+      + (s.info && s.info.hidden ? " ghost" : "");
     d.style.left = (100 * x.off.x / slideCx) + "%";
     d.style.top = (100 * x.off.y / slideCy) + "%";
     d.style.width = (100 * x.ext.cx / slideCx) + "%";
@@ -3839,7 +3906,7 @@ async function refreshSlideFlags() {
         const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: n })));
         if (!res.ok) return;
         const v = await res.json();
-        next[n] = { hidden: !!v.hidden, name: v.name };
+        next[n] = { hidden: !!v.hidden, name: v.name, transition: v.transition || null };
       } catch (e) { /* that slide stays unmarked; the next refresh retries */ }
     }));
     if (seq !== flagsSeq) return;
@@ -3853,6 +3920,7 @@ async function refreshSlideFlags() {
 function paintSlideControls() {
   const f = slideFlags[current];
   $("toggleHidden").textContent = f && f.hidden ? "Show slide" : "Hide slide";
+  paintTransitionControls(f ? f.transition : null);
   if (document.activeElement !== $("slideName")) $("slideName").value = (f && f.name) || "";
   const cx = slideCx, cy = slideCy;
   const inch = (e) => String(Math.round(e / 914400 * 100) / 100);
@@ -3876,6 +3944,95 @@ async function applySlideName() {
 
 async function applyPageSize() {
   await postEdit({ ops: [{ set_slide_size: { preset: $("pageSize").value } }] }, "set_slide_size");
+}
+
+// ---------------------------------------------------------------------------
+// Transitions and timing.
+//
+// The controls show what the engine's slide view reports, in the
+// grammar's own words, so what is displayed is what can be written back.
+// ---------------------------------------------------------------------------
+
+/// The direction choices each effect has, as (grammar value, label).
+/// ECMA names the way a push or wipe TRAVELS; people name the side it
+/// comes in from, so "left" is "From right".
+const TRANSITION_DIRS = {
+  push: [["up", "From bottom"], ["left", "From right"], ["down", "From top"], ["right", "From left"]],
+  wipe: [["left", "From right"], ["up", "From bottom"], ["right", "From left"], ["down", "From top"]],
+  split: [["horizontal_out", "Horizontal out"], ["horizontal_in", "Horizontal in"],
+          ["vertical_out", "Vertical out"], ["vertical_in", "Vertical in"]],
+};
+
+/// Rebuild the direction menu for the chosen effect, keeping `want` when
+/// that effect has it.
+function paintTransitionDirs(want) {
+  const effect = $("trEffect").value;
+  const dirs = TRANSITION_DIRS[effect] || [];
+  const sel = $("trDir");
+  sel.replaceChildren(...(dirs.length ? dirs : [["", "\u2014"]]).map(([v, label]) => {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = label;
+    return o;
+  }));
+  if (want && dirs.some(([v]) => v === want)) sel.value = want;
+  sel.disabled = dirs.length === 0;
+  const black = effect === "fade" || effect === "cut";
+  $("trBlack").disabled = !black;
+  if (!black) $("trBlack").checked = false;
+  $("trSpeed").disabled = effect === "none" || effect === "cut";
+}
+
+function transitionSummary(t) {
+  if (!t) return "No transition; advances on click.";
+  const effect = $("trEffect").querySelector(`option[value="${t.effect}"]`);
+  const dir = (TRANSITION_DIRS[t.effect] || []).find(([v]) => v === t.direction);
+  let text = effect ? effect.textContent : `${t.effect} (not editable here)`;
+  if (dir) text += " " + dir[1].toLowerCase();
+  if (t.through_black) text += " through black";
+  if (t.effect !== "none" && t.effect !== "cut") text += `, ${t.speed}`;
+  const when = [];
+  if (t.advance_on_click) when.push("on click");
+  if (t.advance_after_ms !== null) when.push(`after ${t.advance_after_ms / 1000} s`);
+  return `${text}; advances ${when.length ? when.join(" or ") : "by keyboard only"}.`;
+}
+
+function paintTransitionControls(t) {
+  $("trNow").textContent = "Current: " + transitionSummary(t);
+  // Never repaint a control the user is in the middle of changing.
+  const busy = ["trEffect", "trDir", "trSpeed", "trBlack", "advClick", "advAfter"]
+    .some((id) => document.activeElement === $(id));
+  if (busy) return;
+  const known = t && [...$("trEffect").options].some((o) => o.value === t.effect);
+  $("trEffect").value = known ? t.effect : "none";
+  paintTransitionDirs(t && t.direction);
+  $("trSpeed").value = t ? t.speed : "fast";
+  $("trBlack").checked = !!(t && t.through_black);
+  $("advClick").checked = !t || t.advance_on_click;
+  $("advAfter").value = t && t.advance_after_ms !== null ? t.advance_after_ms / 1000 : "";
+}
+
+async function applyTransition() {
+  const effect = $("trEffect").value;
+  const op = { slide: current, effect };
+  if (TRANSITION_DIRS[effect]) op.direction = $("trDir").value;
+  if (effect === "fade" || effect === "cut") op.through_black = $("trBlack").checked;
+  if (effect !== "none" && effect !== "cut") op.speed = $("trSpeed").value;
+  await postEdit({ ops: [{ set_slide_transition: op }] }, "set_slide_transition");
+}
+
+async function applyAdvance() {
+  const raw = $("advAfter").value.trim();
+  const secs = raw === "" ? null : Number(raw);
+  if (secs !== null && !(secs >= 0)) {
+    logEdit("Timing: enter a number of seconds, or leave it empty to wait for a click", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_slide_advance: {
+    slide: current,
+    on_click: $("advClick").checked,
+    after_ms: secs === null ? null : Math.round(secs * 1000),
+  } }] }, "set_slide_advance");
 }
 
 /// The next slide in `dir` (+1/-1) that is not hidden, starting from
@@ -4109,6 +4266,11 @@ function seedStyleFields() {
     props && props.color && props.color.srgb ? props.color.srgb : "";
   const fill = selectedShape && selectedShape.fill && selectedShape.fill.resolved;
   $("fillHex").value = fill && fill.srgb ? fill.srgb : "";
+  // Opacity 0-255 from the engine, shown as the percentage TRANSPARENCY
+  // an editor's slider uses. Only for a fill of the shape's own: a
+  // theme-style fill cannot take one, and a number here would invite it.
+  const own = selectedShape && selectedShape.fill && selectedShape.fill.provenance === "own";
+  $("fillAlpha").value = fill && own ? Math.round((255 - fill.alpha) / 255 * 100) : "";
   // The model view reports no resolved line colour, so the outline boxes
   // are left as the user set them rather than cleared to a guess.
   const para = selectedText && (selectedText.paragraphs || [])[pIdx()];
@@ -4335,6 +4497,21 @@ async function writeSaved() {
 let presenting = false;
 let presentAt = 0;
 let uiTimer = null;
+/// The slide actually on screen, which `presentAt` runs ahead of while the
+/// next one is fetched; -1 before the first is shown.
+let shownAt = -1;
+let presentSeq = 0;
+let swapSeq = 0;
+let advanceTimer = null;
+let running = [];
+
+/// ECMA names three speeds and no durations; these are close to what
+/// PowerPoint plays for each.
+const TRANSITION_MS = { fast: 500, medium: 750, slow: 1000 };
+/// A single black pixel, stretched over the screen as the "slide" the
+/// first one replaces: PowerPoint plays the opening slide's transition
+/// out of black.
+const BLACK_PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 
 /// Fullscreen, requested but never waited on.
 ///
@@ -4359,6 +4536,7 @@ async function enterPresent() {
   if (slideCount === 0) return;
   presenting = true;
   presentAt = current;
+  shownAt = -1;
   $("present").hidden = false;
   tryFullscreen(true);
   await presentShow(presentAt);
@@ -4367,6 +4545,9 @@ async function enterPresent() {
 
 async function exitPresent() {
   presenting = false;
+  clearAdvance();
+  finishTransition();
+  $("presentOld").hidden = true;
   $("present").hidden = true;
   tryFullscreen(false);
   if (presentAt !== current) await showSlide(presentAt);
@@ -4380,29 +4561,172 @@ function flashPresentUi() {
 
 async function presentShow(n) {
   if (!presenting) return;
+  clearAdvance();
   presentAt = Math.max(0, Math.min(n, slideCount - 1));
   $("presentCount").textContent = `${presentAt + 1} / ${slideCount}`;
   const msg = $("presentMsg");
-  const img = $("presentImg");
   const want = presentAt;
-  msg.hidden = false;
-  msg.textContent = `Drawing slide ${want + 1}…`;
+  const seq = ++presentSeq;
+  // Only a slow fetch earns a message: on a quick one it would flash
+  // across the transition.
+  const slow = setTimeout(() => {
+    if (seq !== presentSeq) return;
+    msg.hidden = false;
+    msg.textContent = `Drawing slide ${want + 1}\u2026`;
+  }, 300);
   try {
     const res = await fetch(`/api/slide?n=${want}&scale=1`);
-    if (!presenting || want !== presentAt) return;
-    if (!res.ok) { msg.textContent = await res.text(); img.removeAttribute("src"); return; }
+    if (!presenting || seq !== presentSeq) return;
+    if (!res.ok) {
+      msg.hidden = false;
+      msg.textContent = await res.text();
+      $("presentImg").removeAttribute("src");
+      return;
+    }
     const url = URL.createObjectURL(await res.blob());
-    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
-    img.dataset.url = url;
-    img.src = url;
-    img.alt = `Slide ${want + 1}`;
+    if (!presenting || seq !== presentSeq) { URL.revokeObjectURL(url); return; }
     msg.hidden = true;
+    await swapIn(url, want);
   } catch (e) {
-    if (presenting) msg.textContent = "Could not draw the slide: " + e;
+    if (presenting) { msg.hidden = false; msg.textContent = "Could not draw the slide: " + e; }
+  } finally {
+    clearTimeout(slow);
   }
   // Warm the next one so a forward step is usually instant. Fire-and-forget,
   // and only forward, because that is the direction a presenter moves.
   if (presentAt + 1 < slideCount) fetch(`/api/slide?n=${presentAt + 1}&scale=1`).catch(() => {});
+}
+
+function presentNext() {
+  const n = nextShown(presentAt + 1, 1);
+  if (n !== presentAt) presentShow(n);
+}
+
+function clearAdvance() {
+  if (advanceTimer !== null) clearTimeout(advanceTimer);
+  advanceTimer = null;
+}
+
+/// A slide timed to move on by itself does, unless the presenter has
+/// already moved.
+function scheduleAdvance() {
+  clearAdvance();
+  const t = slideFlags[shownAt] && slideFlags[shownAt].transition;
+  if (!presenting || !t || t.advance_after_ms === null) return;
+  const from = shownAt;
+  advanceTimer = setTimeout(() => {
+    advanceTimer = null;
+    if (presenting && presentAt === from) presentNext();
+  }, t.advance_after_ms);
+}
+
+/// Snap any transition in flight to its end.
+function finishTransition() {
+  for (const a of running) { try { a.finish(); } catch (e) { /* already done */ } }
+}
+
+/// Put `url` on screen as slide `want`, playing that slide's transition
+/// when moving forward (or starting the show), as PowerPoint does.
+///
+/// The outgoing slide moves to the back image and the incoming one takes
+/// the front; the transition only moves, fades and reveals those two
+/// engine images. `swapSeq` makes a swap that a quicker key press has
+/// overtaken leave the screen alone.
+async function swapIn(url, want) {
+  const my = ++swapSeq;
+  finishTransition();
+  const img = $("presentImg");
+  const old = $("presentOld");
+  const prevUrl = img.dataset.url || null;
+  const from = shownAt;
+  old.src = prevUrl || BLACK_PIXEL;
+  old.style.objectFit = prevUrl ? "" : "fill";
+  old.hidden = false;
+  img.src = url;
+  img.dataset.url = url;
+  img.alt = `Slide ${want + 1}`;
+  try { await img.decode(); } catch (e) { /* shown as soon as it loads */ }
+
+  const t = slideFlags[want] && slideFlags[want].transition;
+  const forward = from < 0 || want > from;
+  const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // This swap's own animations: an overtaken swap cleans up only these,
+  // never the newer swap's.
+  const anims = [];
+  running = anims;
+  if (my === swapSeq && t && forward && !still) await playTransition(t, img, old, anims);
+
+  for (const a of anims) a.cancel();
+  if (running === anims) running = [];
+  if (prevUrl && prevUrl !== url) URL.revokeObjectURL(prevUrl);
+  if (my !== swapSeq) return;
+  old.hidden = true;
+  old.removeAttribute("src");
+  old.style.objectFit = "";
+  img.style.zIndex = "";
+  old.style.zIndex = "";
+  shownAt = want;
+  scheduleAdvance();
+}
+
+/// One transition, as Web Animations on the two images.
+function playTransition(t, img, old, anims) {
+  const ms = TRANSITION_MS[t.speed] || TRANSITION_MS.fast;
+  const run = (el, frames, opts) => {
+    const a = el.animate(frames, { duration: ms, easing: "ease-in-out", fill: "both", ...opts });
+    anims.push(a);
+    return a.finished.catch(() => {});
+  };
+  // The incoming slide is on top unless a split closes in over it.
+  img.style.zIndex = "1";
+  old.style.zIndex = "0";
+  // A push moves by the slide's own on-screen size, not the window's,
+  // so the two slides travel edge to edge even when the screen's shape
+  // letterboxes them.
+  const box = $("present").getBoundingClientRect();
+  const nw = img.naturalWidth || box.width;
+  const nh = img.naturalHeight || box.height;
+  const fit = Math.min(box.width / nw, box.height / nh);
+  const w = nw * fit;
+  const h = nh * fit;
+  const slide = { left: [w, 0], right: [-w, 0], up: [0, h], down: [0, -h] };
+  const reveal = {
+    left: "inset(0 0 0 100%)", right: "inset(0 100% 0 0)",
+    up: "inset(100% 0 0 0)", down: "inset(0 0 100% 0)",
+  };
+  switch (t.effect) {
+    case "fade":
+      if (!t.through_black) return run(img, [{ opacity: 0 }, { opacity: 1 }]);
+      return Promise.all([
+        run(old, [{ opacity: 1 }, { opacity: 0 }], { duration: ms / 2 }),
+        run(img, [{ opacity: 0 }, { opacity: 1 }], { duration: ms / 2, delay: ms / 2 }),
+      ]);
+    case "cut":
+      if (!t.through_black) return Promise.resolve();
+      old.hidden = true;
+      return run(img, [{ opacity: 0 }, { opacity: 0, offset: 0.99 }, { opacity: 1 }],
+        { duration: 250, easing: "linear" });
+    case "push": {
+      const [x, y] = slide[t.direction] || slide.left;
+      return Promise.all([
+        run(img, [{ transform: `translate(${x}px, ${y}px)` }, { transform: "translate(0px, 0px)" }]),
+        run(old, [{ transform: "translate(0px, 0px)" }, { transform: `translate(${-x}px, ${-y}px)` }]),
+      ]);
+    }
+    case "wipe":
+      return run(img, [{ clipPath: reveal[t.direction] || reveal.left }, { clipPath: "inset(0 0 0 0)" }]);
+    case "split": {
+      const band = (t.direction || "").startsWith("vertical") ? "inset(0 50% 0 50%)" : "inset(50% 0 50% 0)";
+      if ((t.direction || "").endsWith("_in")) {
+        img.style.zIndex = "0";
+        old.style.zIndex = "1";
+        return run(old, [{ clipPath: "inset(0 0 0 0)" }, { clipPath: band }]);
+      }
+      return run(img, [{ clipPath: band }, { clipPath: "inset(0 0 0 0)" }]);
+    }
+    default:
+      return Promise.resolve();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4590,6 +4914,25 @@ $("clearSoftEdge").addEventListener("click", () =>
   shapeOp("set_shape_soft_edge", selectedId, { radius_emu: null }));
 $("applyName").addEventListener("click", () =>
   shapeOp("set_shape_name", selectedId, { name: $("spName").value }));
+$("hideShape").addEventListener("click", () =>
+  shapeOp("set_shape_hidden", selectedId, { hidden: true }));
+$("showShape").addEventListener("click", () =>
+  shapeOp("set_shape_hidden", selectedId, { hidden: false }));
+/// Transparency boxes hold the percentage people think in; the engine
+/// takes opacity in thousandths of a percent.
+function alphaOp(op, box) {
+  const t = intOrNull(box);
+  if (t === null || t < 0 || t > 100) {
+    logEdit("Transparency is a percentage from 0 (solid) to 100 (invisible)", "bad");
+    return;
+  }
+  shapeOp(op, selectedId, { alpha_pct1000: (100 - t) * 1000 });
+}
+$("applyFillAlpha").addEventListener("click", () => alphaOp("set_shape_fill_alpha", "fillAlpha"));
+$("applyLnAlpha").addEventListener("click", () => alphaOp("set_shape_line_alpha", "lnAlpha"));
+$("trEffect").addEventListener("change", () => paintTransitionDirs($("trDir").value));
+$("applyTransition").addEventListener("click", applyTransition);
+$("applyAdvance").addEventListener("click", applyAdvance);
 $("applyAltText").addEventListener("click", applyAltText);
 $("applyBulSz").addEventListener("click", applyBulSz);
 $("applyBulClr").addEventListener("click", applyBulClr);
@@ -4703,12 +5046,16 @@ $("stage").addEventListener("click", (e) => {
 $("presentBtn").addEventListener("click", enterPresent);
 $("pExit").addEventListener("click", exitPresent);
 $("pPrev").addEventListener("click", (e) => { e.stopPropagation(); presentShow(nextShown(presentAt - 1, -1)); });
-$("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentShow(nextShown(presentAt + 1, 1)); });
+$("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentNext(); });
 $("present").addEventListener("click", (e) => {
-  // Clicking the slide advances, the way every presenter expects. The bar's
-  // own buttons stopPropagation so they do not also advance.
+  // Clicking the slide advances, the way every presenter expects, skipping
+  // hidden slides as the keys do. The bar's own buttons stopPropagation so
+  // they do not also advance. A slide whose timing turns "On click" off
+  // waits for the keyboard or its timer, as in PowerPoint.
   if (e.target.closest("#presentBar")) return;
-  presentShow(presentAt + 1);
+  const t = slideFlags[presentAt] && slideFlags[presentAt].transition;
+  if (t && !t.advance_on_click) return;
+  presentNext();
 });
 $("present").addEventListener("mousemove", flashPresentUi);
 // Leaving fullscreen by the browser's own Esc must leave presentation mode
@@ -4723,7 +5070,7 @@ document.addEventListener("keydown", (e) => {
     switch (e.key) {
       // Hidden slides are skipped, as in PowerPoint. Starting the show
       // ON a hidden slide still shows it -- the presenter chose it.
-      case "ArrowRight": case "PageDown": case " ": case "Enter": presentShow(nextShown(presentAt + 1, 1)); break;
+      case "ArrowRight": case "PageDown": case " ": case "Enter": presentNext(); break;
       case "ArrowLeft": case "PageUp": case "Backspace": presentShow(nextShown(presentAt - 1, -1)); break;
       case "Home": presentShow(nextShown(0, 1)); break;
       case "End": presentShow(nextShown(slideCount - 1, -1)); break;

@@ -45,6 +45,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::emit::UnknownBag;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::diagram::diagram_data_rel_id_in_graphic_frame_bag;
 use crate::table::{table_in_graphic_frame_bag, RawTable};
@@ -664,6 +665,57 @@ fn collect_unpaintable(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
             ShapeNode::GraphicFrame(gf) => out.push(gf.id),
             ShapeNode::Group(g) => collect_unpaintable(&g.children, out),
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Whether one shape-tree node's own `p:cNvPr` says `hidden="1"` -- the
+/// Selection Pane's eye. PowerPoint draws no such shape, in the editor or
+/// in a slide show, and neither does this engine.
+///
+/// `node` is the element's arena index in `raw` (its lifted `at.node`).
+/// Found positionally, the way every `p:cNvPr` lookup in this workspace
+/// is: ECMA fixes the `p:nvXxPr` wrapper as each node kind's first child
+/// and `p:cNvPr` as that wrapper's first. A node whose markup does not
+/// follow that order reads as shown, which is the failure that draws
+/// too much rather than silently losing a shape.
+#[must_use]
+pub(crate) fn node_is_hidden(raw: &RawTree, node: usize) -> bool {
+    let first_element = |n: usize| match &raw.node(n).kind {
+        RawKind::Element { children, .. } => children
+            .iter()
+            .copied()
+            .find(|&c| matches!(raw.node(c).kind, RawKind::Element { .. })),
+        _ => None,
+    };
+    let Some(cnvpr) = first_element(node).and_then(first_element) else {
+        return false;
+    };
+    match &raw.node(cnvpr).kind {
+        RawKind::Element { attrs, .. } => attrs.iter().any(|a| {
+            a.name.as_slice() == b"hidden"
+                && matches!(
+                    xenon_xml::text::attr_value(&a.value_raw).as_deref(),
+                    Ok("1" | "true")
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// Remove every hidden node from `nodes` before anything is drawn,
+/// recursing into groups -- a hidden group hides everything in it, and a
+/// shape hidden inside a shown group is hidden all the same.
+///
+/// Applied to the trees a slide PAINTS from, never to the layout and
+/// master trees a placeholder inherits its position from: a placeholder
+/// on the slide still takes its geometry from a layout placeholder that
+/// is itself hidden there.
+pub(crate) fn drop_hidden_nodes(raw: &RawTree, nodes: &mut Vec<ShapeNode>) {
+    nodes.retain(|n| !node_is_hidden(raw, n.at().node));
+    for node in nodes.iter_mut() {
+        if let ShapeNode::Group(group) = node {
+            drop_hidden_nodes(raw, &mut group.children);
         }
     }
 }

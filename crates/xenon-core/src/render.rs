@@ -204,9 +204,10 @@ fn resolve_slide_scene_and_unpaintable(
         .map_err(|e| RenderSlideError::XmlParse(e.to_string()))?;
 
     let mut diags = Vec::new();
-    let lifted = lift_part(tree, part_name, &mut diags)
+    let mut lifted = lift_part(tree, part_name, &mut diags)
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
+    crate::shape_kind::drop_hidden_nodes(tree, &mut lifted.tree.shapes);
 
     let scene = xenon_layout::scene::resolve_scene(&lifted.tree, slide_w, slide_h);
     let unpaintable = slide_unpaintable_ids(&lifted.tree);
@@ -324,9 +325,10 @@ fn resolve_slide_scene_with_chain_and_unpaintable(
         .xml(&xml_limits)
         .map_err(|e| RenderSlideError::XmlParse(e.to_string()))?;
     let mut diags = Vec::new();
-    let lifted = lift_part(tree, part_name, &mut diags)
+    let mut lifted = lift_part(tree, part_name, &mut diags)
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
+    crate::shape_kind::drop_hidden_nodes(tree, &mut lifted.tree.shapes);
 
     let layout_name = find_rel_target(&package, part_name, SLIDE_LAYOUT_REL_SUFFIX);
     let layout_tree = layout_name
@@ -862,9 +864,14 @@ pub fn resolve_slide_scene_with_theme(
         .xml(&xml_limits)
         .map_err(|e| RenderSlideError::XmlParse(e.to_string()))?;
     let mut diags = Vec::new();
-    let lifted = lift_part(tree, part_name, &mut diags)
+    let mut lifted = lift_part(tree, part_name, &mut diags)
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
+    // The Selection Pane's eye: PowerPoint draws no shape whose `p:cNvPr`
+    // says `hidden="1"`. Dropped from the tree everything below paints
+    // from, so its fill, its text, its picture and its effects all go
+    // with it.
+    crate::shape_kind::drop_hidden_nodes(tree, &mut lifted.tree.shapes);
 
     let layout_name = find_rel_target(&package, part_name, SLIDE_LAYOUT_REL_SUFFIX);
     let layout_tree = layout_name
@@ -1669,12 +1676,13 @@ fn resolve_inherited_background_shapes(
     slide_h_emu: i64,
     presentation_raw: Option<&RawTree>,
 ) -> Option<InheritedBackgroundShapes> {
-    let bg_shapes: Vec<ShapeNode> = tree
+    let mut bg_shapes: Vec<ShapeNode> = tree
         .shapes
         .iter()
         .filter(|n| is_master_background_candidate(n))
         .cloned()
         .collect();
+    crate::shape_kind::drop_hidden_nodes(raw, &mut bg_shapes);
     if bg_shapes.is_empty() {
         return None;
     }

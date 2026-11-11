@@ -888,6 +888,29 @@ pub enum EditOpKind {
     /// Contract: an attribute add/change on the slide's own
     /// `p:cSld@name`, which IS [`EditTarget::Part`]'s own anchor.
     SlideNameSet,
+    /// [`crate::edit::set_shape_identity_and_reserialize_recording`] with
+    /// `hidden` set. Contract: `@hidden` added, changed or removed on the
+    /// target shape's own `p:cNvPr` -- and nothing else there, so a hide
+    /// that also renamed the shape is reported rather than absorbed.
+    ShapeHiddenSet,
+    /// [`crate::edit::set_shape_alpha_and_reserialize_recording`] on the
+    /// FILL. Contract: under whichever colour element sits in
+    /// `p:spPr/a:solidFill`, an `a:alpha` inserted or removed, an
+    /// `a:alphaMod`/`a:alphaOff` removed, or `a:alpha@val` changed. The
+    /// colour's own `@val` is deliberately NOT covered: this op never
+    /// changes which colour it is.
+    ShapeFillAlphaSet,
+    /// The same, on the OUTLINE: `p:spPr/a:ln/a:solidFill`.
+    ShapeLineAlphaSet,
+    /// [`crate::edit::set_slide_transition_and_reserialize_recording`].
+    /// Contract, at the slide's ROOT (one level above
+    /// [`EditTarget::Part`]'s `p:cSld` anchor, as for
+    /// [`EditOpKind::SlideShowSet`]): `p:transition` inserted or removed
+    /// there; an `mc:AlternateContent` removed there (PowerPoint's wrapped
+    /// form, which the primitive replaces with the plain element); or any
+    /// change inside `p:transition` itself -- its effect element, its
+    /// attributes, all of it being the op's own business.
+    SlideTransitionSet,
     /// [`crate::edit::set_shape_shadow_and_reserialize`] -- `p:spPr`'s own
     /// `EG_EffectProperties` slot, ONE variant covering both the
     /// `Some(edit)` write and the `None` removal
@@ -3192,6 +3215,31 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     // into ONE new element (crate::emit::emit_xfrm's own fresh-insert
     // branch) — see EditOpKind::ShapeOffsetSet's own doc comment.
     let fresh_xfrm = delta.path == sp_pr && inserted_tag("a:xfrm");
+    // Both transparency ops: `solid` is the a:solidFill path, and the
+    // colour inside it may be any colour choice -- one segment further in.
+    let alpha_covers = |solid: &str| {
+        let Some(rest) = delta.path.strip_prefix(&format!("{solid}/")) else {
+            return false;
+        };
+        let mut segments = rest.split('/');
+        let color_tag = segments
+            .next()
+            .and_then(|s| s.split('#').next())
+            .unwrap_or("");
+        if !is_color_choice_tag(color_tag) {
+            return false;
+        }
+        match segments.next() {
+            None => {
+                inserted_tag("a:alpha")
+                    || removed_tag("a:alpha")
+                    || removed_tag("a:alphaMod")
+                    || removed_tag("a:alphaOff")
+            }
+            Some("a:alpha#0") => segments.next().is_none() && attr_touch("val"),
+            Some(_) => false,
+        }
+    };
 
     match op {
         EditOpKind::RunColorSet => {
@@ -3266,8 +3314,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == soft_edge && attr_touch("rad"))
         }
         EditOpKind::ShapeIdentitySet => {
-            let cnvpr = format!("{target_path}/p:nvSpPr#0/p:cNvPr#0");
-            delta.path == cnvpr
+            is_own_cnvpr(target_path, &delta.path)
                 && (attr_touch("name") || attr_touch("descr") || attr_touch("title"))
         }
         EditOpKind::ShapeGeometrySet => {
@@ -3446,6 +3493,19 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             delta.path == parent_path(target_path) && attr_touch("show")
         }
         EditOpKind::SlideNameSet => delta.path == target_path && attr_touch("name"),
+        EditOpKind::ShapeHiddenSet => is_own_cnvpr(target_path, &delta.path) && attr_touch("hidden"),
+        EditOpKind::ShapeFillAlphaSet => alpha_covers(&fill_solid),
+        EditOpKind::ShapeLineAlphaSet => alpha_covers(&ln_solid),
+        EditOpKind::SlideTransitionSet => {
+            let root = parent_path(target_path);
+            let transition = format!("{root}/p:transition#0");
+            (delta.path == root
+                && (inserted_tag("p:transition")
+                    || removed_tag("p:transition")
+                    || removed_tag("mc:AlternateContent")))
+                || delta.path == transition
+                || delta.path.starts_with(&format!("{transition}/"))
+        }
         EditOpKind::SlideBackgroundSet => {
             // Anchored at EditTarget::Part's own p:cSld path. bg/bg_pr/
             // bg_solid/bg_srgb mirror ShapeFillSet's own sp_pr/fill_solid/
@@ -3656,6 +3716,22 @@ fn is_shape_node_tag(tag: &str) -> bool {
 /// is always at least one `p:sld#0/.../p:sp#k` deep) falls back to `""`
 /// rather than panicking (REL-REQ-5), a case this function's own one real
 /// caller never reaches in practice.
+/// Whether `path` is the target node's own `p:cNvPr`: the first child
+/// of whichever `p:nvXxPr` wrapper its kind has (`p:nvSpPr` for a shape,
+/// `p:nvCxnSpPr` for a connector).
+fn is_own_cnvpr(target_path: &str, path: &str) -> bool {
+    let Some(rest) = path
+        .strip_prefix(target_path)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return false;
+    };
+    matches!(
+        rest.split_once('/'),
+        Some((wrapper, "p:cNvPr#0")) if wrapper.starts_with("p:nv") && wrapper.ends_with("Pr#0")
+    )
+}
+
 fn parent_path(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }

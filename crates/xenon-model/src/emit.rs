@@ -896,13 +896,19 @@ pub struct IdentityWrite {
     /// PowerPoint's own Alt Text pane has had both; a caller may set
     /// either alone.
     pub title: Option<String>,
+    /// `@hidden` — the Selection Pane's eye. `Some(true)` writes
+    /// `hidden="1"`; `Some(false)` REMOVES the attribute rather than
+    /// writing `"0"`, because that is what PowerPoint itself leaves
+    /// behind when a shape is shown again (asked of PowerPoint: hide a
+    /// shape, show it, save -- the attribute is gone).
+    pub hidden: Option<bool>,
 }
 
 impl IdentityWrite {
     /// True when this edit writes nothing at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.descr.is_none() && self.title.is_none()
+        self.name.is_none() && self.descr.is_none() && self.title.is_none() && self.hidden.is_none()
     }
 }
 
@@ -1219,12 +1225,6 @@ pub enum EditKind {
     ShapeAdjust {
         /// The guides to write, by ECMA name.
         edit: AdjustWrite,
-    },
-    /// Write one shape's `p:cNvPr` identity attributes — its name in
-    /// the selection list, and its alt text.
-    ShapeIdentity {
-        /// Which attributes to write, and to what.
-        edit: IdentityWrite,
     },
     /// Replace one shape's own `p:spPr` geometry child — "Change Shape".
     /// `preset` is an `a:prstGeom@prst` name, already validated by the
@@ -3245,17 +3245,24 @@ fn build_cnvpr_identity_start_tag(
     };
 
     let escaped = |v: &Option<String>| v.as_deref().map(|s| escape_attr_value(s).into_bytes());
-    let table: [(&[u8], Option<Vec<u8>>); 3] = [
+    let table: [(&[u8], Option<Vec<u8>>); 4] = [
         (b"name", escaped(&edit.name)),
         (b"descr", escaped(&edit.descr)),
         (b"title", escaped(&edit.title)),
+        (b"hidden", (edit.hidden == Some(true)).then(|| b"1".to_vec())),
     ];
+    // The one attribute this builder ever DELETES: showing a shape again
+    // removes `@hidden` (see `IdentityWrite::hidden`).
+    let drop_hidden = edit.hidden == Some(false);
 
-    let mut seen = [false; 3];
+    let mut seen = [false; 4];
     let mut out = Vec::with_capacity(96);
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
+        if drop_hidden && attr.name.as_slice() == b"hidden" {
+            continue;
+        }
         match table.iter().position(|(n, _)| *n == attr.name.as_slice()) {
             Some(idx) if table[idx].1.is_some() => {
                 seen[idx] = true;
@@ -3277,39 +3284,18 @@ fn build_cnvpr_identity_start_tag(
     out
 }
 
-/// One shape's `p:cNvPr` identity attributes ([`EditKind::ShapeIdentity`]).
+/// One node's `p:cNvPr`, rebuilt around whichever identity attributes
+/// `edit` writes, its children (a click action, an extension list)
+/// carried verbatim.
 ///
-/// A BYTE SPLICE around the one element that changes, exactly the shape
-/// [`clone_shape_with_new_id`] already uses for `p:cNvPr@id` -- the
-/// shape's own bytes up to `p:cNvPr`, the rebuilt `p:cNvPr`, then the
-/// rest. Everything else in `p:sp` (its `p:nvSpPr` wrapper, `p:spPr`,
-/// `p:style`, `p:txBody`) is reproduced verbatim without being walked
-/// at all, which is both the cheapest and the most obviously loss-free
-/// way to change three attributes four levels down.
-fn emit_shape_identity(tree: &RawTree, shape: &Shape, edit: &IdentityWrite) -> Option<Vec<u8>> {
-    let nv_node = first_element_child(tree, shape.at.node)?;
-    let cnvpr_node = first_element_child(tree, nv_node)?;
-
+/// The caller splices it in place of the original element, so everything
+/// else in the node -- whatever KIND of node it is -- is reproduced
+/// without being walked at all, which is both the cheapest and the most
+/// obviously loss-free way to change a few attributes four levels down.
+pub(crate) fn cnvpr_with_identity(tree: &RawTree, cnvpr_node: usize, edit: &IdentityWrite) -> Vec<u8> {
     let start_tag = build_cnvpr_identity_start_tag(tree, cnvpr_node, edit);
     let content = original_run_props_content(tree, cnvpr_node);
-    let new_cnvpr = wrap_run_props(tree, cnvpr_node, &start_tag, &content);
-
-    let shape_span = tree.node(shape.at.node).span;
-    let cnvpr_span = tree.node(cnvpr_node).span;
-    let before = tree.bytes(Span {
-        start: shape_span.start,
-        end: cnvpr_span.start,
-    });
-    let after = tree.bytes(Span {
-        start: cnvpr_span.end,
-        end: shape_span.end,
-    });
-
-    let mut out = Vec::with_capacity(before.len() + new_cnvpr.len() + after.len());
-    out.extend_from_slice(before);
-    out.extend_from_slice(&new_cnvpr);
-    out.extend_from_slice(after);
-    Some(out)
+    wrap_run_props(tree, cnvpr_node, &start_tag, &content)
 }
 
 // -------------------------------------------------------- shape-line splice
@@ -4099,7 +4085,6 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
             ))
         }
         // Not a typed/bag merge at all -- see `emit_shape_identity`.
-        EditKind::ShapeIdentity { edit } => emit_shape_identity(tree, shape, edit),
         EditKind::ShapeGeometry { preset } => {
             let sp_pr = shape.sp_pr.as_ref()?;
             let sp_pr_bytes = emit_sp_pr_geometry(tree, sp_pr.at.node, preset)?;

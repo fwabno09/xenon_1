@@ -77,6 +77,7 @@
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{parse_string, skip_container, skip_value, skip_ws};
 use crate::presentation::SlideLayout;
+use xenon_model::edit::SlideTransitionView;
 use xenon_model::package::Package;
 use xenon_model::tree::{AlignKind, PhRef, Shape, ShapeNode};
 use xenon_raster::backend::TextDecoration;
@@ -631,6 +632,20 @@ pub(crate) fn parse_slide_index(query_json: &str) -> Result<u32, XnError> {
     }
 }
 
+/// A slide's own two identity facts, read off its part's root.
+///
+/// `hidden` is `p:sld@show` inverted: ECMA's default when the attribute
+/// is absent is SHOWN, so absent reads `false` here. `name` is
+/// `p:cSld@name`, `None` when unauthored -- distinct from `Some("")`,
+/// which is an authored empty name and is reported as one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SlideIdentity<'a> {
+    /// `p:cSld@name`, verbatim (already unescaped by the parser).
+    pub name: Option<&'a str>,
+    /// `p:sld@show` is a false value.
+    pub hidden: bool,
+}
+
 /// The `"slide"` query kind's response body (App L C.6.2: "`slide` \{index\}
 /// (shape tree with ObjectIds, resolved bounds if layout has run, authored
 /// properties)"), the second of API-REQ-4/5's six named kinds this `Engine`
@@ -697,26 +712,13 @@ pub(crate) fn parse_slide_index(query_json: &str) -> Result<u32, XnError> {
 /// Field order and shape are pinned exactly by this module's and
 /// `crate::engine`'s own tests, the same posture every other
 /// `model_view` response in this module already documents.
-/// A slide's own two identity facts, read off its part's root.
-///
-/// `hidden` is `p:sld@show` inverted: ECMA's default when the attribute
-/// is absent is SHOWN, so absent reads `false` here. `name` is
-/// `p:cSld@name`, `None` when unauthored -- distinct from `Some("")`,
-/// which is an authored empty name and is reported as one.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SlideIdentity<'a> {
-    /// `p:cSld@name`, verbatim (already unescaped by the parser).
-    pub name: Option<&'a str>,
-    /// `p:sld@show` is a false value.
-    pub hidden: bool,
-}
-
 pub(crate) fn slide_response_json(
     index: u32,
     object_id_hex: &str,
     part_name: &str,
     slide_size_emu: (i64, i64),
     identity: SlideIdentity<'_>,
+    transition: Option<&SlideTransitionView>,
     layout_ref: Option<&SlideLayout>,
     shapes: &[ShapeNode],
 ) -> String {
@@ -737,14 +739,33 @@ pub(crate) fn slide_response_json(
         shapes_json.push_str(&shape_node_summary_json(node));
     }
     let name_json = identity.name.map_or_else(|| "null".to_string(), json_string);
+    let transition_json = transition.map_or_else(|| "null".to_string(), transition_json);
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"slide\",\"index\":{index},\
          \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
-         \"name\":{name_json},\"hidden\":{},\
+         \"name\":{name_json},\"hidden\":{},\"transition\":{transition_json},\
          \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
         json_string(object_id_hex),
         json_string(part_name),
         identity.hidden
+    )
+}
+
+/// A slide's transition as the `"slide"` view reports it: `null` when the
+/// slide has none, else every fact `set_slide_transition` and
+/// `set_slide_advance` can set, in their own vocabulary, so what a caller
+/// reads is what it can write back.
+fn transition_json(t: &SlideTransitionView) -> String {
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"effect\":{},\"direction\":{},\"through_black\":{},\"speed\":{},\
+         \"advance_on_click\":{},\"advance_after_ms\":{}}}",
+        json_string(&t.effect),
+        opt(t.direction.map(json_string)),
+        t.through_black,
+        json_string(t.speed.name()),
+        t.advance_on_click,
+        opt(t.advance_after_ms.map(|ms| ms.to_string())),
     )
 }
 
@@ -1266,6 +1287,7 @@ pub(crate) fn shape_response_json(
     object_id_hex: &str,
     cnvpr_id: u32,
     name: &str,
+    hidden: bool,
     placeholder: Option<&PhRef>,
     xfrm: Option<&ShapeXfrmView>,
     geometry: &ShapeGeometryView,
@@ -1331,7 +1353,7 @@ pub(crate) fn shape_response_json(
     let diagnostic_ids_json: Vec<String> = diagnostic_ids.iter().map(|d| json_string(d)).collect();
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"shape\",\"object_id\":{},\"cnvpr_id\":{cnvpr_id},\
-         \"name\":{},\"placeholder\":{placeholder_json},\"xfrm\":{xfrm_json},\
+         \"name\":{},\"hidden\":{hidden},\"placeholder\":{placeholder_json},\"xfrm\":{xfrm_json},\
          \"geometry\":{geometry_json},\"fill\":{fill_json},\"has_text\":{has_text},\
          \"z_index\":{},\"diagnostic_ids\":[{}],\"source\":{{\"part\":{}}}}}",
         json_string(object_id_hex),
@@ -2101,7 +2123,7 @@ mod tests {
             provenance: "none".to_string(),
         };
         let json = shape_response_json(
-            "abc123", 2, "Orphan", None, None, &geom, &fill, false, None, &[],
+            "abc123", 2, "Orphan", false, None, None, &geom, &fill, false, None, &[],
             "/ppt/slides/slide1.xml",
         );
         assert!(json.contains("\"xfrm\":null"));
@@ -2137,6 +2159,7 @@ mod tests {
             "a3f09c1e5b7d2246889a0c4d1e2f3a4b",
             4,
             "Title 3",
+            true,
             Some(&ph),
             Some(&xfrm),
             &geom,
@@ -2150,7 +2173,7 @@ mod tests {
             json,
             "{\"modelview_version\":\"0.1\",\"kind\":\"shape\",\
              \"object_id\":\"a3f09c1e5b7d2246889a0c4d1e2f3a4b\",\"cnvpr_id\":4,\
-             \"name\":\"Title 3\",\"placeholder\":{\"type\":\"title\",\"idx\":null},\
+             \"name\":\"Title 3\",\"hidden\":true,\"placeholder\":{\"type\":\"title\",\"idx\":null},\
              \"xfrm\":{\"off\":{\"x\":838200,\"y\":365125},\
              \"ext\":{\"cx\":10515600,\"cy\":1325563},\"rot_60kdeg\":0,\
              \"flip_h\":false,\"flip_v\":false,\"provenance\":\"slide\"},\
