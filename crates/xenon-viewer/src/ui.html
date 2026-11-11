@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Xenon Viewer</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <!--
   VV-INV-2: this page loads NOTHING off-machine. No CDN, no webfont, no
   analytics, no external stylesheet. Every byte is served by the local
@@ -489,23 +490,36 @@
     display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
   }
   footer .sp { flex: 1; }
-  /* **The scope line, clamped -- not shortened.** It is the page's
-     honesty statement and every word of it is still in the document
-     and still read by `the_pages_scope_line_still_matches_what_the_
-     page_can_actually_do`. What changed is that it no longer spends
-     eight lines of the window saying so, which is how a statement
-     stops being read at all. One line, and a control that opens it. */
-  #scopeRow { flex-basis: 100%; display: flex; gap: 8px; align-items: baseline; min-width: 0; }
-  #scope { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #scopeRow.open #scope { white-space: normal; overflow: visible; }
-  #scopeMore {
-    flex: none; padding: 1px 8px; font-size: 10.5px; border-radius: 99px;
-    background: none; border-color: var(--line); color: var(--ink-dim); box-shadow: none;
+  #footVer { font: 11px ui-monospace, Consolas, monospace; color: var(--ink-dim-2); }
+  #aboutBtn { padding: 3px 11px; font-size: 11.5px; border-radius: 99px; }
+  #status { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* --- About ----------------------------------------------------------- */
+  .aboutSheet { width: min(620px, 100%); }
+  .aboutBrand { display: flex; gap: 14px; align-items: center; margin: 4px 0 14px; }
+  .aboutMark {
+    width: 46px; height: 46px; flex: none; border-radius: 12px;
+    display: grid; place-items: center; font-weight: 800; font-size: 22px; color: #fff;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    box-shadow: 0 6px 18px -6px rgba(91, 157, 255, .6);
   }
-  #scopeMore:hover:not(:disabled) {
-    background: var(--panel-2); border-color: var(--line-2); color: var(--ink);
-    transform: none; box-shadow: none;
+  .aboutName { font-size: 17px; font-weight: 650; }
+  .aboutName span { font: 12px ui-monospace, Consolas, monospace; color: var(--ink-dim); margin-left: 6px; }
+  .aboutLine { color: var(--ink-dim); font-size: 13px; margin-top: 2px; }
+  .aboutText { color: var(--ink-dim); font-size: 13px; line-height: 1.6; margin: 0 0 10px; }
+  .aboutScope { font-size: 12px; }
+  .aboutHead {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px; font-weight: 700;
+    color: var(--ink-dim-2); margin: 18px 0 8px;
   }
+  .keys { border-collapse: collapse; font-size: 13px; }
+  .keys td { padding: 4px 14px 4px 0; vertical-align: top; color: var(--ink-dim); }
+  .keys td:first-child { white-space: nowrap; }
+  .aboutLegal {
+    margin: 18px 0 2px; padding-top: 12px; border-top: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-dim-2);
+  }
+  #aboutSheet[hidden] { display: none; }
   kbd {
     background: linear-gradient(180deg, var(--panel-3), var(--panel-2));
     border: 1px solid var(--line-2); border-bottom-width: 2px;
@@ -732,6 +746,17 @@
     white-space: pre-wrap; word-break: break-word;
   }
   #editLog .bad { color: var(--err); }
+  .logEntry { padding: 3px 0; border-bottom: 1px solid rgba(255, 255, 255, .04); }
+  .logEntry:last-child { border-bottom: 0; }
+  .logEntry.hasRaw { cursor: pointer; }
+  .logEntry.hasRaw:hover .logLine { color: var(--ink); }
+  .logEntry.good .logLine::before { content: "\2713  "; color: var(--info); }
+  .logEntry.bad .logLine::before { content: "\2715  "; }
+  .logRaw {
+    margin: 4px 0 2px; padding: 6px 8px; border-radius: 6px; white-space: pre-wrap;
+    word-break: break-all; background: rgba(0, 0, 0, .35); color: var(--ink-dim);
+    font: 10.5px/1.5 ui-monospace, Consolas, monospace;
+  }
   #editLog .good { color: var(--info); }
   #dirtyDot {
     display: inline-block; width: 7px; height: 7px; border-radius: 50%;
@@ -955,14 +980,9 @@
         <button id="applySlideName">Name slide</button>
         <button id="toggleHidden">Hide slide</button>
       </div>
-      <details class="why"><summary>About backgrounds and titles</summary>
-        <p>A title is positioned by the slide&rsquo;s layout, and both title
-        placeholder kinds are matched (<code>title</code> and a Title Slide layout&rsquo;s
-        <code>ctrTitle</code>); a layout with neither is refused.</p>
-        <p>A <em>hidden</em> slide stays in the deck and keeps its number, and is skipped
-        when the deck is presented &mdash; here as in PowerPoint. The strip shows it dimmed.
-        The <em>slide name</em> is the slide&rsquo;s own label, separate from any title text
-        on it; an empty name clears it.</p>
+      <details class="why"><summary>About the slide</summary>
+        <p>A title takes its position from the slide&rsquo;s layout. Layouts without a title placeholder cannot receive one.</p>
+        <p>A hidden slide stays in the presentation and keeps its number, but is skipped in slide show. The slide name labels the slide itself and is separate from its title.</p>
       </details>
 
       <h2>Page setup</h2>
@@ -992,16 +1012,8 @@
         <button id="applyPageSize">Apply slide size</button>
       </div>
       <details class="why"><summary>About slide size</summary>
-        <p>This changes the size of <em>every</em> slide in the deck at once, and moves
-        nothing on any of them: PowerPoint offers to rescale content when the shape of the
-        page changes, and this does not. Content laid out for one size will sit where it was
-        on the new one.</p>
-        <p>The list, and the label each size is filed under, came from asking PowerPoint
-        itself. Two things in it are easy to get wrong: the default widescreen deck is
-        13.33&nbsp;&times;&nbsp;7.5&nbsp;in, not the older 10-inch &ldquo;on-screen
-        16:9&rdquo;; and several sizes share dimensions (Standard, Letter and Overhead are all
-        10&nbsp;&times;&nbsp;7.5&nbsp;in), so the size you pick is recorded by name rather
-        than guessed from its measurements.</p>
+        <p>Applies to every slide in the presentation. Content is not rescaled: shapes keep their positions and sizes.</p>
+        <p>Standard, Letter and Overhead share the same 10&nbsp;&times;&nbsp;7.5&nbsp;in page; the size you choose is saved by name.</p>
       </details>
 
       <h2>Slides</h2>
@@ -1018,14 +1030,9 @@
         <button id="slideRight">Later &rarr;</button>
         <button id="moveSlideBtn">Move</button>
       </div>
-      <details class="why"><summary>About adding, copying and removing slides</summary>
-        <p>These act on the slide you are looking at. A new slide is appended and copies
-        slide&nbsp;1&rsquo;s layout. A duplicate is inserted directly after the current slide
-        and shares the original&rsquo;s layout and images rather than copying them, so editing
-        one does not change the other.</p>
-        <p>Deleting removes the slide, its relationship and its content-type entry together;
-        the last slide cannot be deleted, because a presentation must keep one.
-        &ldquo;Move to&rdquo; is a slide number, counting from 1.</p>
+      <details class="why"><summary>About slides</summary>
+        <p>New slides are added at the end and use the first slide&rsquo;s layout. A duplicate is placed directly after the current slide; editing either leaves the other unchanged.</p>
+        <p>The last remaining slide cannot be deleted. <em>Move to</em> takes a slide number, counting from 1.</p>
       </details>
 
       <h2>Add a shape</h2>
@@ -1081,9 +1088,8 @@
           <button id="rotCw">&#8635; 15&deg;</button>
           <button id="applyXfrm" class="primary">Apply</button>
         </div>
-        <details class="why"><summary>About these units</summary>
-          <p>Units are EMU (914&nbsp;400 per inch); the step box defaults to 0.1&nbsp;in.
-          Values shown are the engine&rsquo;s own <code>xfrm</code> for this shape.</p>
+        <details class="why"><summary>About units</summary>
+          <p>Positions and sizes are in EMU: 914&nbsp;400 to the inch, 12&nbsp;700 to the point. The nudge step defaults to 0.1&nbsp;in.</p>
         </details>
 
         <h2>Fill</h2>
@@ -1107,19 +1113,10 @@
           <input id="picFile" type="file" hidden
                  accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
         </div>
-        <details class="why"><summary>About fills, gradients and pictures</summary>
-          <p>A gradient runs from <b>Colour</b> to <b>Gradient to</b>; pick
-          &ldquo;Radial&rdquo; for a burst from the centre instead of a sweep.</p>
-          <p><b>Picture</b> embeds the image you choose into the deck itself, so the saved
-          file carries it and needs nothing else alongside. Replacing a picture later leaves
-          the old image in the package &mdash; unreferenced, but not deleted, because another
-          shape may still be using it.</p>
-          <p>Any of these can replace any other &mdash; but a gradient or picture this engine
-          did not write (one using theme colours, or carrying a crop or an effect) is left
-          alone rather than flattened, and the engine says so when you try.</p>
-          <p>&ldquo;No fill&rdquo; writes an explicit <code>a:noFill</code>, which is not the
-          same as removing the fill &mdash; there is no op for returning a shape to inheriting
-          one.</p>
+        <details class="why"><summary>About fills</summary>
+          <p>A gradient runs from <em>Colour</em> to <em>Gradient to</em>; choose <em>Radial</em> for a burst from the centre. Pictures are embedded in the file.</p>
+          <p>Gradients and pictures that use theme colours, cropping or effects are left as they are rather than flattened, and you are told when that happens.</p>
+          <p><em>No fill</em> makes the shape transparent; it does not restore the layout&rsquo;s fill.</p>
         </details>
 
         <h2>Outline, shadow &amp; edges</h2>
@@ -1135,18 +1132,10 @@
           <button id="applySoftEdge">Soft edge</button>
           <button id="clearSoftEdge">No soft edge</button>
         </div>
-        <details class="why"><summary>About outlines, shadows and edges</summary>
-          <p>Width is EMU (12&nbsp;700 = 1&nbsp;pt). Solid colours only here; dashes,
-          corners, ends and arrowheads are in <em>Line style</em> below.</p>
-          <p>The drop shadow is a fixed soft black one &mdash; the engine takes colour, alpha,
-          blur, distance and angle, and this panel does not expose them yet.</p>
-          <p>A <em>soft edge</em> feathers the shape into whatever is behind it, over the
-          radius given in EMU. Measured against this build it is drawn, and the radius is
-          honoured &mdash; but only on a shape that has a <em>fill</em>: this renderer draws
-          neither a shadow nor a soft edge for an outline-only shape, so give it one first.</p>
-          <p>The shadow and the soft edge share one <code>a:effectLst</code> and no longer
-          displace each other. Setting one used to delete the other, and any glow or
-          reflection with it.</p>
+        <details class="why"><summary>About outline and effects</summary>
+          <p>Width is in EMU (12&nbsp;700 = 1&nbsp;pt). Dashes, corners and arrowheads are under <em>Line style</em>.</p>
+          <p><em>Drop shadow</em> adds a soft black shadow; <em>Soft edge</em> feathers the shape into its background over the given radius. Both can be used together.</p>
+          <p>Preview: shadows and soft edges are shown on shapes that have a fill.</p>
         </details>
 
         <h2>Shape</h2>
@@ -1201,28 +1190,10 @@
         <div class="btnRow">
           <button id="applyAdjust">Move handles</button>
         </div>
-        <details class="why"><summary>About changing the shape</summary>
-          <p>The box keeps its place, size, fill, outline and text and is drawn as a
-          different preset &mdash; PowerPoint&rsquo;s <em>Change Shape</em>.</p>
-          <p>This list is shorter than the format&rsquo;s own, on purpose: it is exactly the
-          presets this engine can <em>draw</em>, so everything it offers both saves correctly
-          and shows correctly. A preset it has no path for would save and then appear as a
-          plain rectangle, so the op refuses those rather than reporting a success you cannot
-          see.</p>
-          <p>The <em>handles</em> are the yellow dots PowerPoint puts on a shape: a rounded
-          rectangle&rsquo;s corner radius, a smiley&rsquo;s mouth. Which ones a shape has is
-          the format&rsquo;s business and the boxes above follow it &mdash; the list came from
-          asking PowerPoint itself, not from a table someone typed. Values are thousandths
-          of a percent and each preset pins its own range, so a smiley&rsquo;s mouth is
-          legitimately negative.</p>
-          <p>Measured against this build, the preview honours the handles on rounded
-          rectangles, both snipped-corner rectangles, the smiley and curved connectors
-          3&ndash;5. A triangle&rsquo;s <code>adj</code> is real in the file and PowerPoint
-          moves its apex; this renderer draws a fixed triangle.</p>
-          <p>Changing the shape resets the handles. They are named per shape &mdash; a rounded
-          rectangle&rsquo;s corner radius and a smiley&rsquo;s mouth curve are both
-          &ldquo;adj&rdquo; &mdash; so carrying one shape&rsquo;s across to another would
-          apply a number to a parameter it was never about.</p>
+        <details class="why"><summary>About shape and handles</summary>
+          <p>Changing the shape keeps its position, size, fill, outline and text. The list contains every shape the preview can draw.</p>
+          <p>Handles are a shape&rsquo;s adjustable points, such as a rounded rectangle&rsquo;s corner radius. Only the handles the selected shape has are enabled. Values are in thousandths of a percent, and some shapes accept negative values. Changing the shape resets its handles.</p>
+          <p>Preview: handles are shown for rounded and snipped rectangles, the smiley face and curved connectors. Other shapes&rsquo; handles are saved and shown by PowerPoint.</p>
         </details>
 
         <h2>Line style</h2>
@@ -1292,15 +1263,8 @@
           <button id="applyArrows">Arrows</button>
         </div>
         <details class="why"><summary>About line style</summary>
-          <p>These act on the shape&rsquo;s own outline, so give it one first
-          (<em>Outline &amp; shadow</em> above) if it has none &mdash; an outline op on a shape
-          with no <code>a:ln</code> creates one.</p>
-          <p>Measured against this build: <b>dashes and corners are drawn</b>, and so is a
-          <em>triangle</em> or <em>arrow</em> marker &mdash; but only on a connector, and only
-          at a single size. <em>Ends</em> reaches the rasteriser and changes nothing you can
-          see, because every shape this engine draws is a closed path and a cap only shows
-          on a free end. Stealth, diamond and oval markers, and the arrow size, are written
-          faithfully and drawn as nothing and as the default. PowerPoint honours all of it.</p>
+          <p>These settings apply to the shape&rsquo;s outline; a shape without one is given one.</p>
+          <p>Preview: dashes and corners are shown, as are triangle and arrow ends on connectors. Line caps, other arrowhead styles and arrowhead size are saved but not shown.</p>
         </details>
 
         <h2>Name &amp; alt text</h2>
@@ -1314,17 +1278,8 @@
           <button id="applyAltText">Alt text</button>
         </div>
         <details class="why"><summary>About names and alt text</summary>
-          <p>The <em>name</em> is what an editor&rsquo;s selection list calls this shape. It
-          is not an identifier &mdash; the engine&rsquo;s own ids are derived separately and
-          renaming a shape does not move it.</p>
-          <p><em>Alt text</em> is what a screen reader announces. Nothing on this page draws
-          it, and that is the point: it is for the reader who cannot see the slide. An empty
-          value clears it, which is the right answer for a shape that is purely decorative.</p>
-          <p>These two boxes start blank for every shape, including one that already has alt
-          text: the engine&rsquo;s model view does not report it back yet, so a blank box
-          means <em>unknown</em> rather than <em>empty</em>. Only a box you have typed in is
-          sent, so selecting a shape and pressing <em>Alt&nbsp;text</em> cannot wipe what is
-          already there.</p>
+          <p>The name identifies the shape in selection lists. Alt text is read aloud by screen readers; leave it empty for purely decorative shapes.</p>
+          <p>The alt text fields start empty and send only what you type, so existing alt text is never overwritten by accident.</p>
         </details>
 
         <h2>Arrange</h2>
@@ -1427,22 +1382,11 @@
         <div class="btnRow">
           <button id="applyLang">Language</button>
         </div>
-        <details class="why"><summary>About these values</summary>
-          <p>B/I/U toggle against that run&rsquo;s current state, read from the engine.</p>
-          <p>Spacing is letter spacing in centipoints (negative tightens). Baseline is a shift
-          in thousandths of a percent &mdash; <code>30000</code> is superscript,
-          <code>-25000</code> subscript, <code>0</code> back on the line.</p>
-          <p><em>Language</em> is the tag a spell-checker, hyphenator or screen reader
-          reads for that run &mdash; <code>en-GB</code>, <code>de-DE</code>,
-          <code>zh-Hans</code>. Nothing in this engine renders differently because of it;
-          PowerPoint writes one on every run it makes, and a deck assembled without them
-          gets spell-checked against whatever language the reader&rsquo;s copy defaults to.</p>
-          <p>The <b>U</b> button is a plain on/off and writes a single underline. The
-          <em>Underline style</em> list is the rest of the format&rsquo;s own eighteen
-          &mdash; double, wavy, dotted and the heavy variants. Measured against this
-          build: single and double each draw their own line, and every other style draws
-          the single one. They are all written to the file faithfully; the preview just
-          cannot tell fifteen of them apart yet.</p>
+        <details class="why"><summary>About text style</summary>
+          <p><b>B</b>, <i>I</i> and <u>U</u> toggle the run&rsquo;s current style. <em>Underline</em> offers double, dotted, wavy and other styles.</p>
+          <p>Spacing is letter spacing in hundredths of a point; negative values tighten. Baseline shifts text in thousandths of a percent: 30&nbsp;000 for superscript, &minus;25&nbsp;000 for subscript, 0 to reset.</p>
+          <p><em>Language</em> sets the proofing language, such as <code>en-GB</code> or <code>de-DE</code>.</p>
+          <p>Preview: underline styles other than single and double are shown as single.</p>
         </details>
 
         <h2>Paragraph</h2>
@@ -1503,19 +1447,10 @@
           <button id="applyBulClr">Bullet colour</button>
           <button id="applyBulFont">Bullet font</button>
         </div>
-        <details class="why"><summary>About alignment, spacing, indents and bullets</summary>
-          <p>Line spacing is a multiple of the line&rsquo;s own height; space before and after
-          are whole points between paragraphs. All three are per-paragraph, so a document-wide
-          change means applying them to each one.</p>
-          <p>A negative indent is a hanging indent, the usual shape for a bulleted list.
-          Level is the outline depth, 0&ndash;8.</p>
-          <p>&ldquo;(inherit)&rdquo; on align <em>does</em> clear the attribute. &ldquo;No
-          bullet&rdquo; writes an explicit override; there is no op to return a paragraph to
-          inheriting one.</p>
-          <p>Bullet size, colour and font are the bullet&rsquo;s own, independent of the
-          text&rsquo;s &mdash; PowerPoint&rsquo;s &ldquo;Bullets and Numbering&rdquo; dialog,
-          three ops here because each is a separate slot the others need not be restated
-          for. Size is a percentage of the text, 25 to 400.</p>
+        <details class="why"><summary>About paragraphs</summary>
+          <p>Line spacing is a multiple of the line height; space before and after are in points. Each applies to the selected paragraph.</p>
+          <p>A negative indent creates a hanging indent. <em>Level</em> sets the outline depth, 0&ndash;8. Align <em>(inherit)</em> restores the layout&rsquo;s alignment.</p>
+          <p>Bullet size is a percentage of the text, 25&ndash;400. Bullet colour and font are set independently of the text&rsquo;s.</p>
         </details>
 
         <h2>Text box</h2>
@@ -1568,24 +1503,10 @@
           <button id="applyCtr">Centre block</button>
         </div>
         <details class="why"><summary>About columns and centring</summary>
-          <p>Columns flow the box&rsquo;s text down one column and on to the next, with the
-          gap between them in EMU (914400 to the inch). Setting the gap alone is allowed:
-          a box that is already two-column need not say &ldquo;two&rdquo; again.</p>
-          <p>Three different things are called centring. <em>Align&nbsp;center</em> centres
-          each line inside the text block; <em>Anchor&nbsp;middle</em> centres the block
-          vertically; <em>Centre block</em> centres the block itself horizontally, which
-          shows only when the longest line is narrower than the box.</p>
+          <p>Columns flow text from one column into the next. The gap is in EMU (914&nbsp;400 to the inch) and can be changed on its own.</p>
+          <p><em>Align center</em> centres each line, <em>Anchor middle</em> centres the text vertically, and <em>Centre block</em> centres the whole block horizontally.</p>
         </details>
-        <div class="hint warn" id="previewGap"><b>Not all of these change the preview.</b>
-          The engine writes every one of them into the file, and PowerPoint and
-          LibreOffice honour them &mdash; but Xenon&rsquo;s own renderer does not yet draw
-          small/all caps, letter spacing, highlight, outline level, indents, right-to-left
-          direction, wrap, rotated text, shrink-to-fit, bullet colour, bullet font,
-          text columns, block centring, or underline styles past single and double
-          (a wavy underline is drawn as a plain one). Those edits are real and they are
-          saved; this page just cannot show them to you yet. (Shrink-to-fit in particular is
-          a request, not a measurement: the file records &ldquo;shrink if needed&rdquo; and
-          leaves the scale to whatever lays the text out.)</div>
+        <div class="hint warn" id="previewGap"><b>Preview limitations.</b> Every setting here is saved to the file and shown by PowerPoint. This preview does not yet show small or all caps, letter spacing, highlight, outline level, indents, right-to-left text, wrapping, vertical text, shrink to fit, bullet colour and font, text columns, block centring, or underline styles other than single and double.</div>
 
         <h2>Add &amp; remove</h2>
         <div class="fieldGrid">
@@ -1602,22 +1523,16 @@
           <button id="setLink">Set link</button>
           <button id="clearLink">Remove link</button>
         </div>
-        <details class="why"><summary>About inserting and linking</summary>
-          <p>Insert places the new paragraph or run <em>at</em> the index above; an index equal
-          to the current count appends. Removing a link from a run that has none is refused
-          rather than reported as a no-op.</p>
-          <p>Text you add here is fully editable: runs created by <em>+&nbsp;Run</em>,
-          <em>+&nbsp;Paragraph</em>, <em>Add to this slide</em> and <em>Add title</em> can be
-          restyled and linked like any other.</p>
+        <details class="why"><summary>About inserting and links</summary>
+          <p>New paragraphs and runs are inserted at the position given; use the current count to add at the end.</p>
+          <p>Inserted text can be styled and linked like any other text.</p>
         </details>
 
         <div id="textWrap" hidden>
           <h2>The text itself</h2>
           <div id="runs"></div>
-          <details class="why"><summary>About editing runs</summary>
-            <p>Each box is one <code>a:r</code> run. Editing splits nothing and merges
-            nothing &mdash; <code>set_run_text</code> replaces one run&rsquo;s text and leaves its
-            properties and every sibling run untouched.</p>
+          <details class="why"><summary>About editing text</summary>
+            <p>Each box is one run of text. Editing a box changes only its text; its formatting and the neighbouring runs are unchanged.</p>
           </details>
         </div>
       </section>
@@ -1631,17 +1546,13 @@
         <button id="saveBtn" class="primary">Save a copy&hellip;</button>
         <button id="resetBtn" class="danger">Reset all edits</button>
       </div>
-      <details class="why"><summary>About saving and reset</summary>
-        <p>Reset is the engine&rsquo;s <code>reset_all</code>: it drops every edit this
-        session made and returns the document to what was opened. There is no per-edit undo
-        &mdash; the engine&rsquo;s frozen op set has none, and a viewer-side one would be a
-        guess at what it would have done.</p>
+      <details class="why"><summary>About saving</summary>
+        <p><em>Save a copy</em> writes a new file; the presentation you opened is never modified. <em>Reset all edits</em> discards every change made in this session.</p>
       </details>
 
-      <details class="why" id="logBox"><summary>Transaction log</summary>
-        <div id="editLog">no transactions yet</div>
-        <p>Each line is the engine&rsquo;s own <code>apply_transaction</code> reply or
-        <code>error-0.1</code> record, verbatim.</p>
+      <details class="why" id="logBox"><summary>Edit history</summary>
+        <div id="editLog">No edits yet.</div>
+        <p>Select an entry to see the engine&rsquo;s exact reply.</p>
       </details>
     </div>
   </div>
@@ -1717,9 +1628,8 @@
       <span class="ver" id="startVer">local &middot; loopback only</span>
     </div>
     <p class="tagline">
-      A review and editing surface over the Xenon engine. Every slide you see is the
-      engine&rsquo;s own render &mdash; this page draws no slide content of its own &mdash; and
-      every change goes through the engine&rsquo;s own transaction surface.
+      View, present and edit PowerPoint presentations. Every slide is drawn by the Xenon
+      engine and every change is made through it, so what you see is what will be saved.
     </p>
 
     <div class="choices">
@@ -1793,23 +1703,54 @@
     </div>
 
     <div class="startFoot">
-      Sixty-four editing operations, all of them the engine&rsquo;s own, including gradient
-      and picture fills. Nothing leaves this machine.
+      Sixty-four editing operations. Runs entirely on this computer; your files never leave
+      it, and the presentation you open is never modified &mdash; saving writes a copy.
+    </div>
+  </div>
+</div>
+
+<div id="aboutSheet" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+  <div class="sheet aboutSheet">
+    <header><h2 id="aboutTitle">About Xenon Viewer</h2><span class="sp"></span><button id="aboutClose">Close</button></header>
+    <div class="sheetBody">
+      <div class="aboutBrand">
+        <div class="aboutMark" aria-hidden="true">X</div>
+        <div>
+          <div class="aboutName">Xenon Viewer <span id="aboutVer"></span></div>
+          <div class="aboutLine">A viewer and editor for PowerPoint presentations, built on the Xenon engine.</div>
+        </div>
+      </div>
+      <p class="aboutText">Every slide is drawn by the engine itself, and every change is made through
+      its editing interface, so what you see here is what the engine will save. Saving always writes
+      a new file; the presentation you opened is never modified.</p>
+      <p class="aboutText">The viewer runs entirely on this computer. It listens on 127.0.0.1 only
+      and makes no requests beyond it.</p>
+
+      <h3 class="aboutHead">Keyboard shortcuts</h3>
+      <table class="keys">
+        <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
+        <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
+        <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Show or hide the edit panel</td></tr>
+        <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
+        <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
+        <tr><td><kbd>?</kbd></td><td>This window</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>Cancel, close or leave the slide show</td></tr>
+      </table>
+
+      <h3 class="aboutHead">What this version covers</h3>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, change shape and move handles; fills, gradients and pictures; outlines, dashes, arrowheads, shadows and soft edges; names and alt text; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, and set their backgrounds and size. Sixty-four editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+
+      <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
   </div>
 </div>
 
 <footer>
-  <span id="status">ready</span>
+  <span id="status" role="status" aria-live="polite">Ready</span>
   <span class="sp"></span>
-  <span><kbd>←</kbd><kbd>→</kbd> slide</span>
-  <span><kbd>Home</kbd><kbd>End</kbd> first/last</span>
-  <span><kbd>v</kbd> verify</span>
-  <span><kbd>Esc</kbd> cancel</span>
-  <span><kbd>o</kbd> browse</span>
-  <span><kbd>e</kbd> edit</span>
-  <span><kbd>f</kbd> present</span>
-  <span id="scopeRow"><button id="scopeMore" type="button" aria-expanded="false">scope</button><span id="scope">create a deck, or browse and open one · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text, transforms, style, fill, outline, shadow, alignment, bullets, links and z-order · insert and delete paragraphs and runs · insert, duplicate, group, ungroup and delete shapes · fonts, highlight, strike, caps, letter spacing and baseline · outline level, indents and direction · text anchor, wrap and insets · line spacing and paragraph spacing · text direction and shrink-to-fit · underline styles, bullet size, colour and font · text columns and block centring · line dashes, corners, ends and arrowheads · run language · change the shape · move its handles · name and alt text · soft edges · slide size, hide slide and slide names · add slides, titles and slide backgrounds (the engine’s sixty-four ops) · save a copy · delete, duplicate and reorder slides · gradient and picture fills — still no report export and no before/after compare</span></span>
+  <span id="footVer"></span>
+  <button id="aboutBtn" type="button" title="Shortcuts, version and licence (?)">Help &amp; about</button>
 </footer>
 
 <script>
@@ -1907,11 +1848,15 @@ function applyDeck(state) {
     $("editBtn").disabled = true;
     $("stripWin").replaceChildren();
     $("stripSpacer").style.height = "0px";
-    setStatus("no deck open");
+    setStatus("No presentation open");
     return;
   }
   slideCount = state.slide_count;
   current = 0;
+  // The window/tab title names the presentation, the way every editor
+  // does. An unsaved new deck is "Untitled".
+  const base = String(state.path || "").split(/[\\/]/).pop();
+  document.title = (state.path === UNSAVED_PATH || !base ? "Untitled" : base) + " \u2014 Xenon Viewer";
   slideCx = state.slide_cx_emu > 0 ? state.slide_cx_emu : 9144000;
   slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
   $("path").value = state.path;
@@ -1955,7 +1900,7 @@ function applyDeck(state) {
 async function openDeck() {
   const path = $("path").value.trim();
   if (!path) return;
-  setStatus("opening…");
+  setStatus("Opening…");
   $("openBtn").disabled = true;
   try {
     const res = await fetch("/api/open", { method: "POST", body: path });
@@ -1993,7 +1938,7 @@ async function openDeck() {
     $("report").hidden = true;
     applyDeck(data);
   } catch (e) {
-    setStatus("open failed: " + e);
+    setStatus("Could not open the presentation: " + e);
   } finally {
     $("openBtn").disabled = false;
   }
@@ -2132,7 +2077,7 @@ function startRenderTicker(seq, n, total) {
   const t0 = performance.now();
   renderTicker = setInterval(() => {
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    setStatus(`slide ${n} / ${total} — rendering… ${secs}s waiting on the engine`);
+    setStatus(`Slide ${n} of ${total} \u2014 rendering (${secs} s)\u2026`);
   }, 250);
 }
 
@@ -2172,7 +2117,7 @@ async function showSlide(n) {
   const img = $("slide");
   const err = $("slideErr");
   err.style.display = "none";
-  setStatus(`slide ${current + 1} / ${slideCount} — rendering…`);
+  setStatus(`Slide ${current + 1} of ${slideCount} \u2014 rendering\u2026`);
 
   // Fetched rather than assigned straight to img.src so a render error can
   // show the engine's real error-0.1 record instead of a broken-image icon.
@@ -2187,7 +2132,7 @@ async function showSlide(n) {
       img.hidden = true;
       err.style.display = "block";
       err.textContent = detail;
-      setStatus(`slide ${current + 1} / ${slideCount} — render failed`);
+      setStatus(`Slide ${current + 1} of ${slideCount} \u2014 could not be drawn`);
       return;
     }
     const blob = await res.blob();
@@ -2212,9 +2157,14 @@ async function showSlide(n) {
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
     // asserting a budget.
-    setStatus(`slide ${current + 1} / ${slideCount} — ${Math.round(performance.now() - t0)} ms round-trip`);
+    // The round-trip time is still measured and still available -- on
+    // the status line's tooltip, where it does not compete with the
+    // one fact a reader wants from a status line.
+    const ms = Math.round(performance.now() - t0);
+    setStatus(`Slide ${current + 1} of ${slideCount}`);
+    statusEl.title = `Rendered by the engine in ${ms} ms`;
   } catch (e) {
-    setStatus("render request failed: " + e);
+    setStatus("Could not draw the slide: " + e);
   } finally {
     // Only this render's own ticker: a newer showSlide may already have
     // superseded us and started its own.
@@ -2257,11 +2207,11 @@ async function runVerify() {
   $("editBtn").setAttribute("aria-pressed", "false");
   verifyRunningUi(true);
   pollsAnswered = 0;
-  $("verifyLine").textContent = "verifying — starting the engine call…";
+  $("verifyLine").textContent = "Verifying — starting…";
   $("verifyNote").textContent =
     "The engine reports no per-step progress for verify, so this is elapsed time plus a live " +
     "server poll, not a percentage. Cancel is the engine's own cancellation epoch (E_CANCELLED).";
-  setStatus("verifying…");
+  setStatus("Verifying…");
   try {
     const res = await fetch("/api/verify/start", { method: "POST" });
     const started = await res.json();
@@ -2291,7 +2241,7 @@ async function pollVerify() {
         `verifying — ${secs}s elapsed · server answered ${pollsAnswered} progress ` +
         `poll${pollsAnswered === 1 ? "" : "s"}` +
         (s.cancel_requested ? " · cancel requested, stopping at the next slide boundary" : "");
-      setStatus(`verifying… ${secs}s`);
+      setStatus(`Verifying… ${secs} s`);
       return;
     }
     stopPolling();
@@ -2300,7 +2250,7 @@ async function pollVerify() {
     // A failed poll is itself information. Say so rather than freezing on
     // the last good line, which is the exact failure this endpoint exists
     // to make impossible.
-    $("verifyLine").textContent = "verifying — the progress poll failed: " + e;
+    $("verifyLine").textContent = "Verifying — lost contact with the viewer: " + e;
   }
 }
 
@@ -2321,7 +2271,7 @@ async function collectVerify(job, status) {
     renderReport();
     const total = (report.diagnostics || []).length;
     const secs = ((status.elapsed_ms || 0) / 1000).toFixed(1);
-    setStatus(`${total} diagnostic(s) in ${secs}s`);
+    setStatus(`Verified: ${total} finding${total === 1 ? "" : "s"} in ${secs} s`);
   } catch (e) {
     failVerify("verify result could not be read: " + e);
   }
@@ -2339,7 +2289,7 @@ function failVerify(detail) {
   $("filters").hidden = true;
   $("diagsView").hidden = true;
   $("reportNote").replaceChildren(textNode("div", null, detail));
-  setStatus("verify failed");
+  setStatus("Verification did not complete");
 }
 
 async function cancelVerify() {
@@ -2352,7 +2302,7 @@ async function cancelVerify() {
       ? "cancel sent to the running engine call; it stops at the next slide boundary…"
       : "cancel recorded; the engine call had not started yet and will not start.";
   } catch (e) {
-    $("verifyLine").textContent = "cancel request failed: " + e;
+    $("verifyLine").textContent = "Could not cancel: " + e;
     $("cancelBtn").disabled = false;
   }
 }
@@ -2623,7 +2573,7 @@ function startError(message) {
 /// Create a brand-new deck from the engine's own blank template.
 async function newDeck() {
   $("startNew").disabled = true;
-  setStatus("creating…");
+  setStatus("Creating…");
   try {
     const res = await fetch("/api/new", { method: "POST" });
     const data = await res.json();
@@ -2658,7 +2608,7 @@ async function goHome() {
         "Returning to the start screen discards them. Continue?")) {
     return;
   }
-  setStatus("closing…");
+  setStatus("Closing…");
   try {
     const res = await fetch("/api/close", { method: "POST" });
     const data = await res.json();
@@ -2671,9 +2621,9 @@ async function goHome() {
       tryFullscreen(false);
     }
     applyDeck(data);
-    setStatus("ready");
+    setStatus("Ready");
   } catch (e) {
-    setStatus("close failed: " + e);
+    setStatus("Could not close the presentation: " + e);
   }
 }
 
@@ -2718,7 +2668,7 @@ async function browseTo(dir) {
     data = await (await fetch(url)).json();
   } catch (e) {
     $("pickErr").hidden = false;
-    $("pickErr").textContent = "browse failed: " + e;
+    $("pickErr").textContent = "Could not list this folder: " + e;
     return;
   }
   pickCwd = data.path || "";
@@ -2848,11 +2798,76 @@ function toggleEdit() {
   $("editBtn").setAttribute("aria-pressed", String(!showing));
 }
 
-function logEdit(text, cls) {
+/// What each op is called in the log -- the same words the panel uses.
+const OP_LABELS = {
+  set_run_text: "Text edited", set_run_style: "Text style", set_run_font: "Font",
+  set_run_highlight: "Highlight", set_run_strike: "Strikethrough", set_run_caps: "Caps",
+  set_run_spacing: "Letter spacing", set_run_baseline: "Baseline", set_run_underline: "Underline",
+  set_run_language: "Language", set_run_hyperlink: "Link",
+  set_paragraph_align: "Alignment", set_paragraph_bullet: "Bullet", set_paragraph_level: "Level",
+  set_paragraph_indent: "Indent", set_paragraph_direction: "Direction",
+  set_paragraph_line_spacing: "Line spacing", set_paragraph_space_before: "Space before",
+  set_paragraph_space_after: "Space after", set_paragraph_bullet_size: "Bullet size",
+  set_paragraph_bullet_color: "Bullet colour", set_paragraph_bullet_font: "Bullet font",
+  insert_paragraph: "Paragraph added", delete_paragraph: "Paragraph removed",
+  insert_run: "Run added", delete_run: "Run removed",
+  set_shape_transform: "Position and size", set_shape_fill: "Fill", set_shape_gradient: "Gradient",
+  set_shape_picture_fill: "Picture fill", set_shape_line: "Outline", set_shape_shadow: "Shadow",
+  set_shape_soft_edge: "Soft edge", set_shape_line_dash: "Dash", set_shape_line_cap: "Line ends",
+  set_shape_line_join: "Corners", set_shape_line_arrows: "Arrowheads",
+  set_shape_geometry: "Shape changed", set_shape_adjust: "Handles moved",
+  set_shape_name: "Shape name", set_shape_alt_text: "Alt text",
+  set_shape_text_anchor: "Text anchor", set_shape_text_wrap: "Wrapping",
+  set_shape_text_inset: "Text insets", set_shape_text_vertical: "Text direction",
+  set_shape_autofit: "Overflow", set_shape_text_columns: "Columns",
+  set_shape_text_anchor_center: "Block centring",
+  add_shape: "Shape added", delete_shape: "Shape deleted", duplicate_shape: "Shape duplicated",
+  reorder_shape_z: "Order", group_shapes: "Grouped", ungroup_shapes: "Ungrouped",
+  add_slide: "Slide added", delete_slide: "Slide deleted", duplicate_slide: "Slide duplicated",
+  reorder_slide: "Slide moved", add_title: "Title added", set_slide_background: "Background",
+  set_slide_size: "Slide size", set_slide_hidden: "Slide visibility", set_slide_name: "Slide name",
+  reset_all: "All edits reset",
+};
+
+function opLabel(name) {
+  if (OP_LABELS[name]) return OP_LABELS[name];
+  const s = String(name).replace(/^set_/, "").replace(/_/g, " ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/// One log entry: a short line a person reads, and -- one click away --
+/// the engine's exact reply, which is what a bug report wants.
+function logEdit(text, cls, raw) {
   const box = $("editLog");
   if (box.dataset.empty !== "no") { box.replaceChildren(); box.dataset.empty = "no"; }
-  const line = textNode("div", cls, text);
-  box.prepend(line);
+  const entry = document.createElement("div");
+  entry.className = "logEntry " + (cls || "");
+  entry.append(textNode("div", "logLine", text));
+  if (raw) {
+    const detail = textNode("pre", "logRaw", raw);
+    detail.hidden = true;
+    entry.append(detail);
+    entry.classList.add("hasRaw");
+    entry.title = "Show the engine's reply";
+    entry.addEventListener("click", () => { detail.hidden = !detail.hidden; });
+  }
+  box.prepend(entry);
+}
+
+/// The human part of a refusal: the record's own `message`, with the
+/// leading `E_CODE:` and the op name it repeats taken off.
+function refusalReason(body) {
+  try {
+    const rec = JSON.parse(body);
+    // The engine names the object it refused on by its 32-digit id,
+    // which identifies it exactly and means nothing to a reader; the
+    // id stays in the full reply, one click away.
+    return String(rec.message || body)
+      .replace(/^E_[A-Z_]+:\s*/, "")
+      .replace(/^[a-z_]+:\s*/, "")
+      .replace(/^[a-z_]+ target [0-9a-f]{32}(?::p\d+(?::r\d+)?)?:\s*/i, "")
+      .replace(/^(?:shape|target|group)\s+[0-9a-f]{32}(?::p\d+(?::r\d+)?)?:\s*/i, "");
+  } catch (e) { return body; }
 }
 
 /// POST one transaction. Returns the parsed reply on success, null on
@@ -2865,15 +2880,16 @@ async function postEdit(txn, label) {
     res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(txn) });
     body = await res.text();
   } catch (e) {
-    logEdit(`${label}: request failed: ${e}`, "bad");
+    logEdit(`${opLabel(label)} \u2014 could not reach the viewer: ${e}`, "bad");
     return null;
   }
   if (!res.ok) {
-    logEdit(`${label} refused → ${body}`, "bad");
-    setStatus(`${label} refused by the engine`);
+    const why = refusalReason(body);
+    logEdit(`${opLabel(label)} \u2014 not applied: ${why}`, "bad", body);
+    setStatus(`${opLabel(label)} was not applied`);
     return null;
   }
-  logEdit(`${label} → ${body}`, "good");
+  logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
   dirty = true;
   $("dirtyDot").hidden = false;
   // The document changed, so every cached picture of it is stale. The
@@ -2981,9 +2997,17 @@ async function loadShapes() {
   else if (selectedId) await selectShape(selectedId, true);
 }
 
+/// The engine reports a node's XML element name; the panel shows the
+/// word a person would use for it.
+const KIND_LABELS = {
+  sp: "Shape", pic: "Picture", cxnSp: "Connector", grpSp: "Group",
+  graphicFrame: "Frame", contentPart: "Ink",
+};
+function kindLabel(kind) { return KIND_LABELS[kind] || kind; }
+
 function shapeLabel(s) {
   if (s.info && s.info.name) return s.info.name;
-  return s.kind + " " + s.id.slice(0, 8);
+  return `${kindLabel(s.kind)} ${s.id.slice(0, 6)}`;
 }
 
 /// `pending` is how many shapes the engine has not answered for yet; the
@@ -2992,8 +3016,8 @@ function paintShapeList(pending) {
   const list = $("shapeList");
   if (slideShapes.length === 0) {
     list.replaceChildren(textNode("div", "hint", shapesAsked
-      ? "This slide's shape tree is empty."
-      : "Not read yet."));
+      ? "This slide has no shapes."
+      : "Loading\u2026"));
     $("shapeNote").textContent = "";
     return;
   }
@@ -3007,7 +3031,7 @@ function paintShapeList(pending) {
     b.className = "shapeRow" + (!asked || s.readable ? "" : " locked");
     b.setAttribute("aria-pressed", String(s.id === selectedId));
     b.style.marginLeft = (s.depth * 12) + "px";
-    const kind = s.kind + (!asked ? " · asking…" : s.readable ? "" : " · read-only here");
+    const kind = kindLabel(s.kind) + (!asked ? " · loading…" : s.readable ? "" : " · view only");
     b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
     b.dataset.id = s.id;
     b.addEventListener("click", (e) => {
@@ -3029,17 +3053,17 @@ function paintShapeList(pending) {
   if (pending) {
     $("shapeNote").className = "hint";
     $("shapeNote").textContent =
-      `${slideShapes.length} shape(s); still waiting on the engine for ${pending} of them. `
-      + `Model queries queue behind renders — the engine is a single mutable handle.`;
+      `${slideShapes.length} item${slideShapes.length === 1 ? "" : "s"} on this slide; `
+      + `loading ${pending}\u2026`;
     return;
   }
   const locked = slideShapes.filter((s) => !s.readable).length;
   $("shapeNote").className = locked ? "hint warn" : "hint";
+  const n = slideShapes.length;
   $("shapeNote").textContent = locked === 0
-    ? `${slideShapes.length} shape(s); the engine answered a model query for every one.`
-    : `${slideShapes.length} shape(s). The engine declined a shape query for ${locked} of them — `
-      + `select one to read its exact refusal. Pictures and graphic frames are the usual case: `
-      + `this build can neither read nor transform them.`;
+    ? `${n} item${n === 1 ? "" : "s"} on this slide.`
+    : `${n} item${n === 1 ? "" : "s"} on this slide; ${locked} can be viewed but not edited `
+      + `here (usually pictures, tables and charts). Select one for details.`;
 }
 
 /// Selection outlines, positioned from the engine's own reported xfrm.
@@ -3093,7 +3117,7 @@ async function selectShape(id, quiet) {
 
   const head = $("selHead");
   head.className = "hint";
-  if (!s) { head.textContent = "gone from this slide"; return; }
+  if (!s) { head.textContent = "This shape is no longer on the slide"; return; }
 
   if (!s.readable) {
     // The engine's own refusal, verbatim -- not a viewer paraphrase of it.
@@ -3118,9 +3142,12 @@ async function selectShape(id, quiet) {
   for (const f of ["fx", "fy", "fw", "fh", "frot"]) $(f).disabled = false;
   $("applyXfrm").disabled = false;
   const x = selectedShape.xfrm;
-  head.textContent = `${selectedShape.name || s.kind} · ${s.kind} · z-index ${selectedShape.z_index}`
-    + (selectedShape.placeholder ? ` · placeholder ${selectedShape.placeholder.type}` : "")
-    + (x ? ` · xfrm from ${x.provenance}` : " · no xfrm on this shape");
+  // Layer is 1-based for people; the engine's z_index is 0-based.
+  head.textContent = `${selectedShape.name || kindLabel(s.kind)} \u00b7 ${kindLabel(s.kind)}`
+    + ` \u00b7 layer ${(selectedShape.z_index ?? 0) + 1}`
+    + (selectedShape.placeholder ? ` \u00b7 ${selectedShape.placeholder.type} placeholder` : "")
+    + (x ? (x.provenance === "slide" ? "" : ` \u00b7 position from the ${x.provenance}`)
+         : " \u00b7 position inherited");
   setXfrmFields(x);
 
   $("spName").value = selectedShape.name || "";
@@ -3154,7 +3181,7 @@ async function selectShape(id, quiet) {
   } catch (e) {
     if (selectedId === id) { $("textWrap").hidden = false; setRunEditors(null, String(e)); }
   }
-  if (!quiet) setStatus(`selected ${shapeLabel(s)}`);
+  if (!quiet) setStatus(`Selected: ${shapeLabel(s)}`);
 }
 
 function setXfrmFields(x) {
@@ -3296,7 +3323,7 @@ async function applyTransform(overrides, label) {
   const op = transformOp(overrides);
   const named = Object.keys(op).filter((k) => k !== "target");
   if (named.length === 0) {
-    logEdit("set_shape_transform: nothing to change (every field is blank)", "bad");
+    logEdit("Position and size: enter at least one value", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_transform: op }] }, label || "set_shape_transform");
@@ -3307,7 +3334,7 @@ async function nudge(dx, dy) {
   if (step === null || !selectedId) return;
   const x = numOrNull("fx"), y = numOrNull("fy");
   if (x === null || y === null) {
-    logEdit("nudge needs both X and Y — the engine did not report this shape's offset", "bad");
+    logEdit("Nudge: this shape has no position of its own to move from", "bad");
     return;
   }
   $("fx").value = Math.round(x + dx * step);
@@ -3326,7 +3353,7 @@ async function spin(deltaDeg) {
 
 async function flip(axis) {
   if (!selectedId || !selectedShape || !selectedShape.xfrm) {
-    logEdit("flip needs the engine's current flip state, which it did not report for this shape", "bad");
+    logEdit("Flip: this shape's current orientation is not available", "bad");
     return;
   }
   const cur = axis === "h" ? selectedShape.xfrm.flip_h : selectedShape.xfrm.flip_v;
@@ -3442,13 +3469,13 @@ async function applyLine() {
   const hex = normHex("lnHex");
   if (hex) op.color_rgb = hex;
   else if ($("lnHex").value.trim() !== "") {
-    logEdit("outline colour must be six hex digits (RRGGBB)", "bad");
+    logEdit("Outline colour must be a six-digit hex value, such as 1F6FEB", "bad");
     return;
   }
   const w = numOrNull("lnW");
   if (w !== null) op.width_emu = Math.round(w);
   if (Object.keys(op).length === 1) {
-    logEdit("set_shape_line: nothing to change", "bad");
+    logEdit("Outline: enter a colour, a width, or both", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_line: op }] }, "set_shape_line");
@@ -3486,7 +3513,7 @@ async function setLink(clear) {
   // the page must not send one by accident.
   const raw = $("linkUrl").value.trim();
   if (!clear && raw === "") {
-    logEdit("set_run_hyperlink: type a URL, or use Remove link", "bad");
+    logEdit("Link: enter a web address, or use Remove link", "bad");
     return;
   }
   await postEdit(
@@ -3510,12 +3537,12 @@ async function applyRunStyle(overrides) {
     const hex = normHex("txHex");
     if (hex) op.color_rgb = hex;
     else if ($("txHex").value.trim() !== "") {
-      logEdit("colour must be six hex digits (RRGGBB)", "bad");
+      logEdit("Colour must be a six-digit hex value, such as 1F6FEB", "bad");
       return;
     }
   }
   if (Object.keys(op).length === 1) {
-    logEdit("set_run_style: nothing to change", "bad");
+    logEdit("Text style: enter a size, a colour, or both", "bad");
     return;
   }
   await postEdit({ ops: [{ set_run_style: op }] }, "set_run_style");
@@ -3550,7 +3577,7 @@ const MAX_PICTURE_BYTES = 32 * 1024 * 1024;
 async function pickPicture(file) {
   if (!selectedId || !file) return;
   if (file.size > MAX_PICTURE_BYTES) {
-    logEdit(`that image is ${(file.size / 1048576).toFixed(1)} MB; the limit is 32 MB`, "bad");
+    logEdit(`That image is ${(file.size / 1048576).toFixed(1)} MB; the limit is 32 MB`, "bad");
     return;
   }
   const format = {
@@ -3561,11 +3588,11 @@ async function pickPicture(file) {
     "image/tiff": "tiff",
   }[file.type];
   if (!format) {
-    logEdit(`${file.type || "that file"} is not an image format this engine embeds`, "bad");
+    logEdit(`${file.type || "That file"} is not a supported image format (PNG, JPEG, GIF, BMP or TIFF)`, "bad");
     return;
   }
 
-  setStatus("reading image…");
+  setStatus("Reading image…");
   let base64;
   try {
     base64 = await new Promise((resolve, reject) => {
@@ -3577,7 +3604,7 @@ async function pickPicture(file) {
       reader.readAsDataURL(file);
     });
   } catch (e) {
-    logEdit("could not read that image: " + e, "bad");
+    logEdit("Could not read that image: " + e, "bad");
     setStatus("");
     return;
   }
@@ -3608,7 +3635,7 @@ async function applyGradient() {
   const from = normHex("fillHex");
   const to = normHex("gradTo");
   if (!from || !to) {
-    logEdit("a gradient needs two colours: Fill and Gradient to, six hex digits each", "bad");
+    logEdit("A gradient needs two colours: Colour and Gradient to", "bad");
     return;
   }
   const angle = $("gradAngle").value;
@@ -3632,7 +3659,7 @@ async function applyFill(kind) {
     fill = "none";
   } else {
     const hex = normHex("fillHex");
-    if (!hex) { logEdit("fill colour must be six hex digits (RRGGBB)", "bad"); return; }
+    if (!hex) { logEdit("Fill colour must be a six-digit hex value, such as 1F6FEB", "bad"); return; }
     fill = { solid: hex };
   }
   await postEdit({ ops: [{ set_shape_fill: { target: selectedId, fill } }] }, "set_shape_fill");
@@ -3665,7 +3692,7 @@ async function applyAlign() {
 /// session, which is a different promise.)
 async function deleteSlide() {
   if (slideCount <= 1) {
-    logEdit("this is the only slide; a presentation must keep one", "bad");
+    logEdit("This is the only slide; a presentation must keep at least one", "bad");
     return;
   }
   if (!confirm(`Delete slide ${current + 1} of ${slideCount}?\n\n` +
@@ -3691,7 +3718,7 @@ async function duplicateSlide() {
 async function moveSlide(to) {
   if (to === current) return;
   if (to < 0 || to >= slideCount) {
-    logEdit(`slide ${to + 1} is outside this deck's ${slideCount}`, "bad");
+    logEdit(`There is no slide ${to + 1}; this presentation has ${slideCount}`, "bad");
     return;
   }
   await postEdit({ ops: [{ reorder_slide: { slide: current, to } }] }, "reorder_slide");
@@ -3751,7 +3778,7 @@ async function spacingOp(op, field, raw) {
   if (!selectedId) return;
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || String(raw).trim() === "") {
-    logEdit(`type a ${field} first`, "bad");
+    logEdit(`Enter a value in ${field} first`, "bad");
     return;
   }
   await postEdit(
@@ -3768,25 +3795,25 @@ async function shapeOp(op, target, fields) {
 
 async function applyFont() {
   const typeface = $("tFont").value.trim();
-  if (!typeface) { logEdit("name a font first", "bad"); return; }
+  if (!typeface) { logEdit("Enter a font name first", "bad"); return; }
   await runOp("set_run_font", { typeface });
 }
 
 async function applyHl() {
   const hex = normHex("tHl");
-  if (!hex) { logEdit("highlight must be six hex digits (RRGGBB)", "bad"); return; }
+  if (!hex) { logEdit("Highlight must be a six-digit hex value, such as FFEB3B", "bad"); return; }
   await runOp("set_run_highlight", { color_rgb: hex });
 }
 
 async function applySpc() {
   const v = intOrNull("tSpc");
-  if (v === null) { logEdit("type a spacing in centipoints", "bad"); return; }
+  if (v === null) { logEdit("Enter a letter spacing in hundredths of a point", "bad"); return; }
   await runOp("set_run_spacing", { spacing_centipt: v });
 }
 
 async function applyBase() {
   const v = intOrNull("tBase");
-  if (v === null) { logEdit("type a baseline shift in pct1000", "bad"); return; }
+  if (v === null) { logEdit("Enter a baseline shift, such as 30000 for superscript", "bad"); return; }
   await runOp("set_run_baseline", { baseline_pct1000: v });
 }
 
@@ -3831,8 +3858,8 @@ function paintSlideControls() {
   const inch = (e) => String(Math.round(e / 914400 * 100) / 100);
   const match = [...$("pageSize").options].find(
     (o) => Number(o.dataset.cx) === cx && Number(o.dataset.cy) === cy);
-  $("pageNow").textContent = `This deck is ${inch(cx)} \u00d7 ${inch(cy)} in`
-    + (match ? "." : " \u2014 a custom size.");
+  $("pageNow").textContent = `Current size: ${inch(cx)} \u00d7 ${inch(cy)} in`
+    + (match ? "" : " (custom)");
   if (match && document.activeElement !== $("pageSize")) $("pageSize").value = match.value;
 }
 
@@ -3862,7 +3889,7 @@ function nextShown(from, dir) {
 
 async function applyLang() {
   const lang = $("tLang").value.trim();
-  if (!lang) { logEdit("name a language tag, e.g. en-GB", "bad"); return; }
+  if (!lang) { logEdit("Enter a language, such as en-GB", "bad"); return; }
   await runOp("set_run_language", { lang });
 }
 
@@ -3912,13 +3939,16 @@ function paintAdjust() {
   }
 
   const note = $("adjNote");
-  if (!preset) {
-    note.textContent = "This shape has no preset geometry, so it has no handles.";
-  } else if (defined.length === 0) {
-    note.textContent = `${preset} has no adjustment handles.`;
+  // The menu's own label for the preset ("Rounded rectangle"), not its
+  // ECMA name ("roundRect").
+  const opt = preset && [...$("geoPreset").options].find((o) => o.value === preset);
+  const name = opt ? opt.textContent : (preset || "This shape");
+  const count = defined.length;
+  if (!preset || count === 0) {
+    note.textContent = `${name} has no adjustable handles.`;
   } else {
-    note.textContent = `${preset} has ${defined.join(", ")}`
-      + (ADJUST_DRAWN.includes(preset) ? " \u2014 drawn here." : " \u2014 saved, but this preview draws the shape fixed.");
+    note.textContent = `${name} has ${count} handle${count === 1 ? "" : "s"}.`
+      + (ADJUST_DRAWN.includes(preset) ? "" : " Changes are saved but not shown in the preview.");
   }
 }
 
@@ -3931,7 +3961,7 @@ async function applyAdjust() {
     if (v !== null) op[guide] = v;
   }
   if (Object.keys(op).length === 1) {
-    logEdit("set_shape_adjust: type a value into one of this shape's handles", "bad");
+    logEdit("Handles: enter a value for at least one handle", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_adjust: op }] }, "set_shape_adjust");
@@ -3949,7 +3979,7 @@ async function applyAltText() {
   if ($("spDescr").dataset.touched === "1") op.description = descr;
   if ($("spTitle").dataset.touched === "1") op.title = title;
   if (Object.keys(op).length === 1) {
-    logEdit("set_shape_alt_text: edit the alt text or the alt title first", "bad");
+    logEdit("Alt text: enter a description or a title first", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_alt_text: op }] }, "set_shape_alt_text");
@@ -3968,7 +3998,7 @@ async function applyArrows() {
   if (head) { op.head = head; if (size) op.head_size = size; }
   if (tail) { op.tail = tail; if (size) op.tail_size = size; }
   if (!head && !tail) {
-    logEdit("set_shape_line_arrows: choose a start arrow, an end arrow, or both", "bad");
+    logEdit("Arrowheads: choose a start arrow, an end arrow, or both", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_line_arrows: op }] }, "set_shape_line_arrows");
@@ -3979,7 +4009,7 @@ async function applyBulSz() {
   // Checked here as well as in the engine so the message names the
   // range rather than echoing an E_RANGE record.
   if (v === null || v < 25 || v > 400) {
-    logEdit("bullet size is a percentage of the text, 25 to 400", "bad");
+    logEdit("Bullet size is a percentage of the text, from 25 to 400", "bad");
     return;
   }
   await shapeOp("set_paragraph_bullet_size", paraTarget(), { percent: v });
@@ -3987,13 +4017,13 @@ async function applyBulSz() {
 
 async function applyBulClr() {
   const hex = normHex("pBulClr");
-  if (!hex) { logEdit("bullet colour must be six hex digits (RRGGBB)", "bad"); return; }
+  if (!hex) { logEdit("Bullet colour must be a six-digit hex value, such as 1F6FEB", "bad"); return; }
   await shapeOp("set_paragraph_bullet_color", paraTarget(), { color_rgb: hex });
 }
 
 async function applyBulFont() {
   const typeface = $("pBulFont").value.trim();
-  if (!typeface) { logEdit("name a bullet font first", "bad"); return; }
+  if (!typeface) { logEdit("Enter a bullet font first", "bad"); return; }
   await shapeOp("set_paragraph_bullet_font", paraTarget(), { typeface });
 }
 
@@ -4003,13 +4033,13 @@ async function applyCols() {
   const op = { target: selectedId };
   const count = intOrNull("bCols");
   if (count !== null) {
-    if (count < 1 || count > 16) { logEdit("columns must be 1 to 16", "bad"); return; }
+    if (count < 1 || count > 16) { logEdit("Columns must be between 1 and 16", "bad"); return; }
     op.count = count;
   }
   const gap = intOrNull("bColGap");
   if (gap !== null) op.gap_emu = gap;
   if (Object.keys(op).length === 1) {
-    logEdit("set_shape_text_columns: type a count, a gap, or both", "bad");
+    logEdit("Columns: enter a number of columns, a gap, or both", "bad");
     return;
   }
   await postEdit({ ops: [{ set_shape_text_columns: op }] }, "set_shape_text_columns");
@@ -4017,7 +4047,7 @@ async function applyCols() {
 
 async function applyLvl() {
   const v = intOrNull("pLvl");
-  if (v === null || v < 0 || v > 8) { logEdit("level must be 0 to 8", "bad"); return; }
+  if (v === null || v < 0 || v > 8) { logEdit("Level must be between 0 and 8", "bad"); return; }
   await shapeOp("set_paragraph_level", paraTarget(), { level: v });
 }
 
@@ -4025,7 +4055,7 @@ async function applyIndent() {
   const margin_l_emu = intOrNull("pMarL");
   const indent_emu = intOrNull("pInd");
   if (margin_l_emu === null && indent_emu === null) {
-    logEdit("type a left margin, an indent, or both", "bad");
+    logEdit("Indent: enter a left margin, an indent, or both", "bad");
     return;
   }
   // Only the fields actually filled in are sent: the engine treats an
@@ -4044,7 +4074,7 @@ async function applyInset() {
     const v = intOrNull(id);
     if (v !== null) fields[field] = v;
   }
-  if (Object.keys(fields).length === 0) { logEdit("type at least one inset", "bad"); return; }
+  if (Object.keys(fields).length === 0) { logEdit("Insets: enter at least one value", "bad"); return; }
   await shapeOp("set_shape_text_inset", selectedId, fields);
 }
 
@@ -4115,7 +4145,7 @@ async function applyBackground(kind) {
   if (kind === "none") fill = "none";
   else {
     const hex = normHex("bgHex");
-    if (!hex) { logEdit("background colour must be six hex digits (RRGGBB)", "bad"); return; }
+    if (!hex) { logEdit("Background colour must be a six-digit hex value, such as 0F1A2E", "bad"); return; }
     fill = { solid: hex };
   }
   await postEdit({ ops: [{ set_slide_background: { slide: current, fill } }] }, "set_slide_background");
@@ -4189,7 +4219,7 @@ async function resetAll() {
 async function openSave() {
   $("saveSheet").hidden = false;
   $("saveMsg").textContent = "";
-  $("lossBox").textContent = "serializing…";
+  $("lossBox").textContent = "Preparing…";
   $("saveMode").textContent = "";
   // A deck that came from a file defaults beside it, with `-edited` so the
   // original is never the destination. A deck created HERE has no file to
@@ -4211,7 +4241,7 @@ async function openSave() {
     res = await fetch("/api/save", { method: "POST" });
     body = await res.text();
   } catch (e) {
-    $("lossBox").textContent = "serialize request failed: " + e;
+    $("lossBox").textContent = "Could not prepare the file: " + e;
     return;
   }
   if (!res.ok) { $("lossBox").textContent = body; return; }
@@ -4270,7 +4300,7 @@ function downloadSaved() {
   a.click();
   a.remove();
   $("saveMsg").className = "hint";
-  $("saveMsg").textContent = "handed to the browser as " + leaf;
+  $("saveMsg").textContent = "Downloaded as " + leaf;
 }
 
 async function writeSaved() {
@@ -4284,7 +4314,7 @@ async function writeSaved() {
     $("saveMsg").textContent = body;
   } catch (e) {
     $("saveMsg").className = "hint warn";
-    $("saveMsg").textContent = "write failed: " + e;
+    $("saveMsg").textContent = "Could not save: " + e;
   } finally {
     $("saveWrite").disabled = false;
   }
@@ -4356,7 +4386,7 @@ async function presentShow(n) {
   const img = $("presentImg");
   const want = presentAt;
   msg.hidden = false;
-  msg.textContent = `rendering slide ${want + 1}…`;
+  msg.textContent = `Drawing slide ${want + 1}…`;
   try {
     const res = await fetch(`/api/slide?n=${want}&scale=1`);
     if (!presenting || want !== presentAt) return;
@@ -4368,7 +4398,7 @@ async function presentShow(n) {
     img.alt = `Slide ${want + 1}`;
     msg.hidden = true;
   } catch (e) {
-    if (presenting) msg.textContent = "render request failed: " + e;
+    if (presenting) msg.textContent = "Could not draw the slide: " + e;
   }
   // Warm the next one so a forward step is usually instant. Fire-and-forget,
   // and only forward, because that is the direction a presenter moves.
@@ -4478,15 +4508,24 @@ $("unfoldAll").addEventListener("click", () => {
 });
 initFolding();
 
-// The scope line opens on demand. Clamped by default because eight
-// lines of small grey text at the bottom of every window is a
-// statement nobody finishes; every word of it is still in the page.
-$("scopeMore").addEventListener("click", () => {
-  const row = $("scopeRow");
-  const open = row.classList.toggle("open");
-  $("scopeMore").setAttribute("aria-expanded", open ? "true" : "false");
-  $("scopeMore").textContent = open ? "less" : "scope";
-});
+// ---------------------------------------------------------------------------
+// About. The version comes from the server, which is the binary that is
+// actually running -- not from a string in this page that could be left
+// behind by a rebuild.
+// ---------------------------------------------------------------------------
+function openAbout() { $("aboutSheet").hidden = false; $("aboutClose").focus(); }
+function closeAbout() { $("aboutSheet").hidden = true; }
+$("aboutBtn").addEventListener("click", openAbout);
+$("aboutClose").addEventListener("click", closeAbout);
+$("aboutSheet").addEventListener("click", (e) => { if (e.target === $("aboutSheet")) closeAbout(); });
+(async () => {
+  try {
+    const a = await (await fetch("/api/about")).json();
+    $("aboutVer").textContent = a.version;
+    $("footVer").textContent = "v" + a.version;
+    $("startVer").textContent = "v" + a.version + " \u00b7 runs on this computer";
+  } catch (e) { /* the sheet still opens; it just shows no number */ }
+})();
 
 // --- Wiring for everything added above -------------------------------------
 $("delSlideBtn").addEventListener("click", deleteSlide);
@@ -4496,7 +4535,7 @@ $("slideRight").addEventListener("click", () => moveSlide(current + 1));
 $("moveSlideBtn").addEventListener("click", () => {
   // The box is 1-based, the op is 0-based.
   const raw = $("moveTo").value.trim();
-  if (raw === "") { logEdit("type a slide number to move to", "bad"); return; }
+  if (raw === "") { logEdit("Enter the slide number to move to", "bad"); return; }
   moveSlide(Math.round(Number(raw)) - 1);
 });
 $("applyFont").addEventListener("click", applyFont);
@@ -4544,7 +4583,7 @@ $("applyGeometry").addEventListener("click", () =>
 $("applyAdjust").addEventListener("click", applyAdjust);
 $("applySoftEdge").addEventListener("click", () => {
   const v = intOrNull("softEdge");
-  if (v === null || v < 0) { logEdit("type a soft-edge radius in EMU (12 700 = 1 pt)", "bad"); return; }
+  if (v === null || v < 0) { logEdit("Enter a soft-edge radius in EMU (12 700 = 1 pt)", "bad"); return; }
   shapeOp("set_shape_soft_edge", selectedId, { radius_emu: v });
 });
 $("clearSoftEdge").addEventListener("click", () =>
@@ -4604,7 +4643,7 @@ for (const tab of document.querySelectorAll(".tab")) {
 
 $("applyGrad").addEventListener("click", applyGradient);
 $("applyPic").addEventListener("click", () => {
-  if (!selectedId) { logEdit("select a shape first", "bad"); return; }
+  if (!selectedId) { logEdit("Select a shape first", "bad"); return; }
   $("picFile").click();
 });
 $("picFile").addEventListener("change", (e) => {
@@ -4706,8 +4745,13 @@ document.addEventListener("keydown", (e) => {
   }
   // A modal likewise: Esc closes it, and nothing else pages the deck behind
   // it. Checked before the INPUT guard so Esc works from the path box.
-  if (!$("picker").hidden || !$("saveSheet").hidden) {
-    if (e.key === "Escape") { closePicker(); closeSave(); e.preventDefault(); }
+  if (!$("picker").hidden || !$("saveSheet").hidden || !$("aboutSheet").hidden) {
+    if (e.key === "Escape") { closePicker(); closeSave(); closeAbout(); e.preventDefault(); }
+    return;
+  }
+  if (e.key === "?" && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
+    openAbout();
+    e.preventDefault();
     return;
   }
   // Typing in a field is typing, not navigating -- including the edit

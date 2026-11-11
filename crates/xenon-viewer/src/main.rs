@@ -157,6 +157,25 @@ use xenon_core::engine::{Blob, Engine};
 /// VV-INV-2's "loads no external resource" posture wants.
 const UI_HTML: &str = include_str!("ui.html");
 
+/// The tab icon: the same gradient tile the About sheet shows.
+///
+/// Served from this loopback listener rather than inlined into the page
+/// as a `data:` URI, because an SVG has to name its own XML namespace
+/// and that namespace is spelled as a URL. It is an identifier, never
+/// fetched -- but keeping it out of the page means the page's own
+/// "names no off-machine origin" check stays a plain substring test
+/// with no exception to explain.
+const FAVICON_SVG: &str = concat!(
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">"##,
+    r##"<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">"##,
+    r##"<stop offset="0" stop-color="#5b9dff"/><stop offset="1" stop-color="#8b7dff"/>"##,
+    r##"</linearGradient></defs>"##,
+    r##"<rect width="64" height="64" rx="15" fill="url(#g)"/>"##,
+    r##"<path d="M20 18 L32 32 L20 46 M44 18 L32 32 L44 46" stroke="#fff" "##,
+    r##"stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
+    r##"</svg>"##
+);
+
 /// A blank deck, compiled in, for "start a new presentation".
 ///
 /// **Why an embedded template rather than building one in code.** A
@@ -471,6 +490,19 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => http::respond(stream, 200, "text/html; charset=utf-8", UI_HTML.as_bytes()),
+        ("GET", "/api/about") => {
+            // Read from the build itself, so the page can never show a
+            // version other than the binary that is answering.
+            let body = format!(
+                r#"{{"name":"Xenon Viewer","version":"{}","license":"{}"}}"#,
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_LICENSE")
+            );
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
+        ("GET", "/favicon.svg") => {
+            http::respond(stream, 200, "image/svg+xml", FAVICON_SVG.as_bytes())
+        }
         ("GET", "/api/deck") => {
             let body = deck_state_json();
             http::respond(stream, 200, "application/json", body.as_bytes())
@@ -2979,9 +3011,14 @@ mod tests {
             64 => "sixty-four",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
+        // Phrased for a reader ("Sixty-four editing operations"), so the
+        // check is case-blind and looks for that phrase rather than the
+        // engine's own shorthand.
         assert!(
-            UI_HTML.contains(&format!("{spelled} ops")),
-            "the scope line must say the page has {spelled} ops"
+            UI_HTML
+                .to_lowercase()
+                .contains(&format!("{spelled} editing operations")),
+            "the page must say it offers {spelled} editing operations"
         );
     }
 

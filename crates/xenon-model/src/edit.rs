@@ -1673,8 +1673,7 @@ impl core::fmt::Display for EditError {
                 if defined.is_empty() {
                     write!(
                         f,
-                        "shape {}: preset {preset:?} has no adjustment handles, so {guide:?} \
-                         would be written and read by nothing",
+                        "shape {}: preset {preset:?} has no adjustment handles (asked for {guide:?})",
                         shape_id.to_hex()
                     )
                 } else {
