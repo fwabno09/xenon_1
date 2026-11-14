@@ -4,6 +4,35 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A one-colour fade is quantised the way PowerPoint does it (1 slide, corpus 514.887 -> 514.742; behind LibreOffice 17 -> 16)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice list**: `lo_oox_gradient-multistep-transparency` (0.2550
+  against 0.2477), a white rectangle filled with a five-stop gradient (all `bg1`, alpha 0 / 38 / 79 / 100 / 100 percent, `lin ang=10800000`) over a blue
+  rounded rectangle. Nothing was wrong with the geometry or the stops: PowerPoint's ramp was 0.62 / 0.49 / 0.26 of a code value (R / G / B) DARKER on average
+  than the engine's, 78% of its pixels differed from the engine's by one level, and a mean the blur does not average away is what the metric counts.
+  **Measured on PowerPoint, not guessed** (new lab `gen_alpha_ramp_decks.py`, six slides, white fades over BLACK so the output IS the alpha, and over blue to
+  see the blend; ramps of 256 to 1,100 px, steep and shallow, in all four directions, a five-stop copy of the corpus fade, and sixteen flat fills): the alpha
+  ATTRIBUTE rounds to nearest (50% is 128, 10% is 26, 38% is 97) and the blend rounds to nearest (every flat fill over black and over blue exact), but a
+  FADE's 8-bit alpha is `floor(255 * alpha(t))` where the ramp is steep, sampled at the pixel's centre plus ONE PIXEL when the axis points right or down
+  and at the centre itself when it points left or up (a 256 px ramp from 0 to 100% gives 1, 2, ... 127, 127, 128, ... 255 to the right, 254 ... 0 to the
+  left, exact on all four directions, 1.000 match on 256 pixels each). Where the ramp is shallow (under half a level a pixel) PowerPoint's staircase is
+  already centred on the exact line and plain rounding is unbiased (1,024 px ramps 79% to 100% and 100% to 79%: PowerPoint minus centre rounding -0.004
+  of a level, minus truncation with the lead +0.44 / +0.55). The run lengths say how: PowerPoint draws a ramp from a 256-entry table, a cell of `W / 256`
+  pixels (a 1,024 px ramp is 253 runs of exactly 4 px, one of 8 and two of 2; 768 px is runs of exactly 3; the corpus fade's shallow segment sits on a 4 px
+  lattice while its steep segments change level every one or two pixels), and the cell is never wider than one colour level, so steep segments are
+  pixel-sized and shallow ones are centred cells. **Rule** (raster `alpha_fade_ramp`, in `backend.rs`): an axis-aligned linear gradient (0 / 90 / 180 /
+  270 degrees, an unrotated quad) whose stops share one RGB and differ in alpha is shaded from a one-texel strip of premultiplied pixels (`Pattern`, `Pad`,
+  `Nearest`), alpha `floor(255 * alpha(t + lead))` where `fade_slope_at` is above half a level a pixel and `round(255 * alpha(t))` elsewhere. All five
+  linear-gradient fills take it through `linear_gradient_shading`. Rejected on the way: always truncating (0.1410 on the corpus slide, and 0.44 to 0.55 of a
+  level too clear on shallow lab ramps); its summed blurred error over the 16 lab rows is 4.05 against 4.97 for rounding and 2.89 for the slope rule.
+  **Corpus, all 3,383 points: 3,382 byte-identical, 1 changed**: the fade slide 0.2550 -> 0.1100 (LibreOffice 0.2477: now AHEAD), its band mean 0.07 of a
+  level from PowerPoint's instead of +0.62. No other slide has an axis-aligned one-colour fade. Tests (red before): four in `backend.rs` (the 256 px ramp in
+  all four directions, a shallow ramp's mean 228.0 against 227.55 when truncated, and what takes the strip) and `tests/render_alpha_fade_e2e.rs` (the
+  ramp's band mean 177.784 where PowerPoint's is 177.168). Full workspace WITH the corpus linked: 3,545 pass, the same 11 failing names as at the parent.
+  **Not modelled, open**: a fade-out on a steep ramp (PowerPoint's value is higher than `floor(255 * alpha)` by a third of a level); which side the
+  cells' ties fall on; and, from the colour lab `gen_alpha_colour_decks.py` / `report_alpha_colour.py` (every ramp on a black page AND a white page, so the
+  export hands back alpha and colour separately), that a TRANSLUCENT gradient whose colour also changes carries a premultiplied-colour offset of about
+  `0.02 * delta_alpha * delta_colour` (about 5 code values on a red 100% to blue 0% ramp, R +5 / B -5; zero when alpha or colour is constant) which the
+  engine does not have: the next ticket, with the census of `A` gradients (GeomLec1, aascu, backgrounds, themes) as its corpus.
 - **On a slide whose height the export rounds UP, a shape's edges sit on PowerPoint's quarter-pixel staircase (5 slides, 4
   better; corpus 515.082 -> 514.887; behind LibreOffice 18 -> 17)** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). **Found from the LibreOffice list**: `lo_oox_tdf144742_funnel` (0.265 against 0.204), whose two

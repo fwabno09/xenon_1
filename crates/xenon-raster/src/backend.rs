@@ -19,7 +19,7 @@
 
 use tiny_skia::{
     Color, ColorU8, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, PixmapRef, Point,
-    Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
+    PremultipliedColorU8, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
@@ -4127,6 +4127,207 @@ fn image_decal_subquad(quad: &QuadPath, crop: ImageCrop) -> Option<QuadPath> {
     })
 }
 
+/// The most device pixels an [`AlphaRamp`] strip may span; no slide is this wide at any scale the engine renders at.
+const ALPHA_RAMP_MAX_TEXELS: i64 = 1 << 14;
+
+/// A one-texel-thick strip of premultiplied pixels, one texel per device pixel along a fade's axis, painted with `Nearest` sampling and `Pad`:
+/// [`alpha_fade_ramp`]'s result.
+struct AlphaRamp {
+    strip: Pixmap,
+    transform: Transform,
+}
+
+impl AlphaRamp {
+    fn shader(&self) -> Shader<'_> {
+        Pattern::new(
+            self.strip.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Nearest,
+            1.0,
+            self.transform,
+        )
+    }
+}
+
+/// How a linear gradient is shaded: by `tiny_skia`'s own gradient, or, for the one kind PowerPoint quantises its own way, by an [`AlphaRamp`].
+enum LinearShading {
+    Skia(Shader<'static>),
+    Ramp(AlphaRamp),
+}
+
+impl LinearShading {
+    /// The anti-aliased paint for this shading, borrowing the strip when there is one.
+    fn paint(&self) -> Paint<'_> {
+        let shader = match self {
+            Self::Skia(shader) => shader.clone(),
+            Self::Ramp(ramp) => ramp.shader(),
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        paint
+    }
+}
+
+/// [`linear_gradient_shader`], except that a fade [`alpha_fade_ramp`] takes is shaded by its strip.
+fn linear_gradient_shading(quad: &QuadPath, gradient: &LinearGradient) -> Option<LinearShading> {
+    if let Some(ramp) = alpha_fade_ramp(quad, gradient) {
+        return Some(LinearShading::Ramp(ramp));
+    }
+    linear_gradient_shader(quad, gradient).map(LinearShading::Skia)
+}
+
+/// The alpha of `stops` at gradient parameter `t` (0 to 1), in 8-bit levels but not rounded: linear between neighbouring stops, flat before the first and
+/// after the last, and the later stop wins at a repeated position.
+fn fade_levels_at(stops: &[GradientStop], t: f64) -> f64 {
+    let pos = |s: &GradientStop| f64::from(s.pos.min(100_000)) / 100_000.0;
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return 0.0;
+    };
+    if t <= pos(first) {
+        return f64::from(first.color.a);
+    }
+    if t >= pos(last) {
+        return f64::from(last.color.a);
+    }
+    for pair in stops.windows(2) {
+        let (p0, p1) = (pos(&pair[0]), pos(&pair[1]));
+        if t >= p0 && t < p1 {
+            let (a0, a1) = (f64::from(pair[0].color.a), f64::from(pair[1].color.a));
+            return a0 + (a1 - a0) * (t - p0) / (p1 - p0);
+        }
+    }
+    f64::from(last.color.a)
+}
+
+/// How fast `stops`' alpha changes at gradient parameter `t`, in 8-bit levels per device pixel along a gradient axis `len` pixels long: the slope of the
+/// segment `t` falls in (the later one at a stop), 0 outside the stops.
+fn fade_slope_at(stops: &[GradientStop], t: f64, len: f64) -> f64 {
+    let pos = |s: &GradientStop| f64::from(s.pos.min(100_000)) / 100_000.0;
+    for pair in stops.windows(2) {
+        let (p0, p1) = (pos(&pair[0]), pos(&pair[1]));
+        if t >= p0 && t < p1 {
+            let delta = f64::from(pair[1].color.a) - f64::from(pair[0].color.a);
+            return delta.abs() / ((p1 - p0) * len);
+        }
+    }
+    0.0
+}
+
+/// Where a fade's alpha changes faster than this many 8-bit levels per device pixel (one level every two pixels, the edge of PowerPoint's table cells, see
+/// [`alpha_fade_ramp`]) it is truncated; where it changes slower it is rounded.
+const FADE_STEEP_LEVELS_PER_PX: f64 = 0.5;
+
+/// PowerPoint's quantisation of a **fade**: an axis-aligned linear gradient whose stops share one colour and differ only in alpha (white to clear over a
+/// picture, a dark scrim, the idiom of every fade-out in a modern template).
+///
+/// `tiny_skia` evaluates a gradient at each pixel centre in `f32` and rounds the blended colour to nearest. PowerPoint's export quantises the alpha its own way,
+/// and which way depends on how fast the alpha changes. **Measured on PowerPoint, not guessed** (`tools/ppt-calibration/gen_alpha_ramp_decks.py`: white
+/// fades over black, so the output IS the alpha, and over blue to see the blend; ramps of 256 to 1,100 px, steep and shallow, in all four directions, a
+/// five-stop copy of the corpus slide's fade and flat fills; the model is compared with every row in `fade_models.py`'s table, summed blurred error 4.97
+/// for plain centre rounding, 4.05 for always truncating and 2.89 for this):
+///
+/// * **Steep** (more than half a level per pixel, i.e. a band per level at most two pixels wide): the alpha of device pixel `x` is `floor(255 * alpha(t))`
+///   with `t = p / W` clamped to 0..=1 and `p` the sample position along the axis from the gradient's start: for **right** (`ang` 0) and **down** (90
+///   degrees) `p = x + 1.5 - left` (the pixel's centre one pixel further on), for **left** (180) and **up** (270) `p = right - (x + 0.5)` (the centre
+///   itself). A 256 px ramp from 0 to 100% gives 1, 2, ... 127, 127, 128, ... 255 to the right (the first pixel already 1, one level repeated at
+///   `left + 126`) and 254, 253, ... 1, 0 to the left, exactly, in all four directions (match rate 1.000 on 256 pixels each). Plain rounding at the centre
+///   is 0.5 of a level too low to the right and down and 0.5 too high to the left and up there.
+/// * **Shallow**: PowerPoint's ramp is a 256-entry table, a staircase of `W / 256`-pixel cells (4 px at W = 1024) whose levels sit on the exact line, so
+///   rounding at the pixel's centre is already unbiased there (a 1,024 px ramp from 100% to 79% or from 79% to 100%: PowerPoint minus centre rounding
+///   -0.004 of a level, minus truncation with the lead +0.55 and +0.44). Truncating shallow ramps would make the engine 0.5 of a level too clear; the
+///   half-level-per-pixel cut is where the cell width crosses two pixels, and the lab rows are on its right side in every case (the two-pixel cells of a
+///   512 px ramp are equal either way).
+///
+/// On the corpus slide's five-stop fade (a white fade over blue, 1,024 px, left, two steep segments and one shallow) the engine's blurred error across the
+/// ramp goes from 0.27 to 0.13 and its mean sits at PowerPoint's instead of 0.6 of a level above it. The blend that follows is plain round-to-nearest, as the
+/// lab's flat fills (alpha n/255 over black and over blue, 16 of each) and the first pixels of a blue-page ramp show; the alpha attribute itself rounds to
+/// nearest too (50% is 128, 10% is 26: 16 flat fills).
+///
+/// **What is not modelled.** The cells' exact boundaries and the side a tie falls on (the lab's boundaries sit half a cell late, and for W = 768 a whole
+/// pixel differently from W = 1,024): zero-mean structure the blur removes. A fade-out (alpha falling along the axis) on a steep ramp is truncated like the
+/// rest and matches no better than rounding (blurred 0.62 either way in the lab: PowerPoint's value there is higher than `floor(255 * alpha)` by a third of
+/// a level). Gradients whose stops change colour, at other angles, or on a rotated shape stay on `tiny_skia`'s shader: the colour channels of an opaque
+/// gradient follow centre sampling and rounding in the lab (the engine's own behaviour), and a fade whose colour changes along with its alpha does not
+/// follow the straight-alpha model (a red-to-clear-blue lab ramp is 3 to 6 levels off it).
+fn alpha_fade_ramp(quad: &QuadPath, gradient: &LinearGradient) -> Option<AlphaRamp> {
+    let stops = &gradient.stops;
+    let first = stops.first()?;
+    if stops.len() < 2
+        || stops.iter().any(|s| {
+            (s.color.r, s.color.g, s.color.b) != (first.color.r, first.color.g, first.color.b)
+        })
+        || stops.iter().all(|s| s.color.a == first.color.a)
+    {
+        return None;
+    }
+    let angle = gradient.angle_60000ths.rem_euclid(21_600_000);
+    if angle % 5_400_000 != 0 {
+        return None;
+    }
+    let [(tlx, tly), (trx, try_), (brx, bry), (blx, bly)] = quad.corners;
+    if tly != try_ || bly != bry || tlx != blx || trx != brx {
+        return None;
+    }
+    let horizontal = angle == 0 || angle == 10_800_000;
+    let forward = angle < 10_800_000;
+    let (lo, hi) = if horizontal {
+        (tlx.min(trx), tlx.max(trx))
+    } else {
+        (tly.min(bly), tly.max(bly))
+    };
+    let len = f64::from(hi - lo);
+    if len <= 0.0 || !len.is_finite() {
+        return None;
+    }
+    let first_px = f64::from(lo).floor() as i64 - 1;
+    let count = f64::from(hi).ceil() as i64 + 1 - first_px;
+    if !(1..=ALPHA_RAMP_MAX_TEXELS).contains(&count) {
+        return None;
+    }
+    let texels = u32::try_from(count).ok()?;
+    let mut strip = if horizontal {
+        Pixmap::new(texels, 1)?
+    } else {
+        Pixmap::new(1, texels)?
+    };
+    for (i, texel) in strip.pixels_mut().iter_mut().enumerate() {
+        let px = (first_px + i as i64) as f64;
+        // the pixel's centre, in pixels along the axis from the gradient's start
+        let centre = if forward {
+            px + 0.5 - f64::from(lo)
+        } else {
+            f64::from(hi) - (px + 0.5)
+        };
+        let t_centre = (centre / len).clamp(0.0, 1.0);
+        let levels = if fade_slope_at(stops, t_centre, len) > FADE_STEEP_LEVELS_PER_PX {
+            // steep: truncated, sampled one pixel on when the axis points right or down
+            let lead = if forward { 1.0 } else { 0.0 };
+            let t = ((centre + lead) / len).clamp(0.0, 1.0);
+            (fade_levels_at(stops, t) + 1e-9).floor()
+        } else {
+            // shallow: the table's cells sit on the exact line, so round at the centre
+            (fade_levels_at(stops, t_centre) + 0.5).floor()
+        };
+        let a8 = levels.clamp(0.0, 255.0) as u8;
+        let premul = |c: u8| ((u32::from(c) * u32::from(a8) + 127) / 255) as u8;
+        *texel = PremultipliedColorU8::from_rgba(
+            premul(first.color.r),
+            premul(first.color.g),
+            premul(first.color.b),
+            a8,
+        )?;
+    }
+    let transform = if horizontal {
+        Transform::from_translate(first_px as f32, 0.0)
+    } else {
+        Transform::from_translate(0.0, first_px as f32)
+    };
+    Some(AlphaRamp { strip, transform })
+}
+
 fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<Shader<'static>> {
     if gradient.stops.len() < 2 {
         return None;
@@ -4810,14 +5011,10 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+        let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
+        let paint = shading.paint();
         if let Some(sk_path) = quad_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -4833,14 +5030,10 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+        let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
+        let paint = shading.paint();
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -4907,14 +5100,10 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+        let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
+        let paint = shading.paint();
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.fill_path(
                 &sk_path,
@@ -4985,14 +5174,10 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+        let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
+        let paint = shading.paint();
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.fill_path(
                 &sk_path,
@@ -5079,14 +5264,10 @@ impl RasterBackend for TinySkiaBackend {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+        let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
-        let mut paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        paint.anti_alias = true;
+        let paint = shading.paint();
         if let Some(sk_path) = quad_round_rect_path(quad, corner_radius_pct) {
             pixmap.fill_path(
                 &sk_path,
@@ -7185,6 +7366,135 @@ mod tests {
             buf.pixels[i + 2],
             buf.pixels[i + 3],
         ]
+    }
+
+    /// A one-colour fade, `a0` to `a1`, white, at `angle_60000ths`.
+    fn white_fade(a0: u8, a1: u8, angle_60000ths: i64) -> LinearGradient {
+        let white = |a| Rgba8 {
+            r: 255,
+            g: 255,
+            b: 255,
+            a,
+        };
+        LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: white(a0),
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: white(a1),
+                },
+            ],
+            angle_60000ths,
+        }
+    }
+
+    /// PowerPoint's fade, from `gen_alpha_ramp_decks.py`'s export: a 256 px white ramp from clear to opaque over black, left to right, gives the pixel
+    /// at `left` alpha 1 (not 0), counts up one level a pixel, repeats level 127 once (at `left + 126` and `+ 127`) and reaches 255 on the last pixel.
+    #[test]
+    fn a_white_fade_to_the_right_over_black_truncates_its_alpha_like_powerpoint() {
+        let quad = QuadPath {
+            corners: [(100.0, 0.0), (356.0, 0.0), (356.0, 10.0), (100.0, 10.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(400, 10, Rgba8::BLACK).expect("alloc ok");
+        backend.fill_quad_gradient(&quad, &white_fade(0, 255, 0));
+        let buf = backend.end().expect("end ok");
+        assert_eq!(px(&buf, 99, 5)[0], 0, "outside the shape");
+        for (x, want) in [
+            (100, 1),
+            (101, 2),
+            (150, 51),
+            (226, 127),
+            (227, 127),
+            (228, 128),
+            (354, 254),
+            (355, 255),
+        ] {
+            assert_eq!(px(&buf, x, 5)[0], want, "column {x}");
+        }
+    }
+
+    /// The same ramp to the left: the first pixel is 254, the last 0, and the sample sits at the pixel's centre (no one-pixel lead as to the right).
+    #[test]
+    fn a_white_fade_to_the_left_over_black_samples_at_the_pixel_centre() {
+        let quad = QuadPath {
+            corners: [(300.0, 0.0), (556.0, 0.0), (556.0, 10.0), (300.0, 10.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(600, 10, Rgba8::BLACK).expect("alloc ok");
+        backend.fill_quad_gradient(&quad, &white_fade(0, 255, 10_800_000));
+        let buf = backend.end().expect("end ok");
+        for (x, want) in [(300, 254), (400, 154), (554, 1), (555, 0)] {
+            assert_eq!(px(&buf, x, 5)[0], want, "column {x}");
+        }
+    }
+
+    /// Down leads by a pixel like right, up samples the centre like left (`gen_alpha_ramp_decks.py` slide 4).
+    #[test]
+    fn a_white_fade_downwards_leads_by_a_pixel_and_upwards_does_not() {
+        let quad = QuadPath {
+            corners: [(0.0, 50.0), (20.0, 50.0), (20.0, 306.0), (0.0, 306.0)],
+        };
+        let mut down = TinySkiaBackend::default();
+        down.begin(20, 320, Rgba8::BLACK).expect("alloc ok");
+        down.fill_quad_gradient(&quad, &white_fade(0, 255, 5_400_000));
+        let down = down.end().expect("end ok");
+        assert_eq!((px(&down, 10, 50)[0], px(&down, 10, 305)[0]), (1, 255));
+        let mut up = TinySkiaBackend::default();
+        up.begin(20, 320, Rgba8::BLACK).expect("alloc ok");
+        up.fill_quad_gradient(&quad, &white_fade(0, 255, 16_200_000));
+        let up = up.end().expect("end ok");
+        assert_eq!((px(&up, 10, 50)[0], px(&up, 10, 305)[0]), (254, 0));
+    }
+
+    /// A shallow ramp is rounded at the pixel's centre, not truncated: PowerPoint's 1,024 px ramps from 79% to 100% and from 100% to 79% sit on the exact
+    /// line (its mean minus the centre-rounded mean -0.004 of a level, where truncating with the lead would be 0.44 to 0.55 low). The exact mean of 201 to
+    /// 255 across 1,024 pixels is 228.0.
+    #[test]
+    fn a_shallow_white_fade_is_rounded_at_the_centre_not_truncated() {
+        let quad = QuadPath {
+            corners: [(100.0, 0.0), (1124.0, 0.0), (1124.0, 4.0), (100.0, 4.0)],
+        };
+        for angle in [0, 10_800_000] {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(1200, 4, Rgba8::BLACK).expect("alloc ok");
+            backend.fill_quad_gradient(&quad, &white_fade(201, 255, angle));
+            let buf = backend.end().expect("end ok");
+            let sum: u32 = (100..1124).map(|x| u32::from(px(&buf, x, 2)[0])).sum();
+            let mean = f64::from(sum) / 1024.0;
+            assert!(
+                (mean - 228.0).abs() < 0.1,
+                "angle {angle}: the shallow ramp's mean is {mean:.3}, the exact line's 228.0 (truncating would give about 227.5)"
+            );
+        }
+    }
+
+    /// Only the fade PowerPoint was measured on takes the strip: a gradient whose colour changes, a diagonal one, one on a rotated shape and one whose
+    /// alpha does not change all stay on `tiny_skia`'s shader.
+    #[test]
+    fn only_an_axis_aligned_one_colour_fade_takes_the_strip() {
+        let rect = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)],
+        };
+        let is_ramp = |quad: &QuadPath, g: &LinearGradient| {
+            matches!(
+                linear_gradient_shading(quad, g),
+                Some(LinearShading::Ramp(_))
+            )
+        };
+        assert!(is_ramp(&rect, &white_fade(0, 255, 0)));
+        let mut colour_change = white_fade(0, 255, 0);
+        colour_change.stops[1].color.r = 0;
+        assert!(!is_ramp(&rect, &colour_change));
+        assert!(!is_ramp(&rect, &white_fade(0, 255, 2_700_000)));
+        assert!(!is_ramp(&rect, &white_fade(255, 255, 0)));
+        let rotated = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 10.0), (35.0, 30.0), (-5.0, 20.0)],
+        };
+        assert!(!is_ramp(&rotated, &white_fade(0, 255, 0)));
     }
 
     #[test]
