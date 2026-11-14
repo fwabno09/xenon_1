@@ -31,6 +31,9 @@ better; the corpus total over 3,383 slides was 518.259 at `824d470`).
 | `lo_run.py OUT [workers] [substr...]` | LibreOffice: deck to PDF, page to PNG at the ground truth's size, scored with the same metric (about 55 min for the corpus at 3 workers) |
 | `lo_compare.py XENON.csv LO.csv [top_n]` | slide-by-slide standing against LibreOffice |
 | `chart_stats.py CSV` | blur by family and deck |
+| `merge_ab.py BASE.csv ABF.log OUT.csv` | fold an `ab_fast.sh` report into a baseline CSV (the next ticket's baseline) |
+| `cmp_auto.py NAME ENGINE_DIR LO_DIR OUT.png`, `zoom3.py`, `zoomba.py` | auto-cropped PowerPoint / engine / LibreOffice / difference montages, and magnified crops (PowerPoint, engine, LibreOffice; PowerPoint, before, after) |
+| `merge_runs_experiment.py OUT_DIR`, `render_alt.py EXE ALT_DIR OUT_DIR BASE_CSV` | what-if experiments on the decks themselves: write copies with adjacent same-format runs merged, render and score only those against a baseline (this is how cross-run kerning was sized before it was built) |
 | `patchlib.py`, `fmt_mine.py`, `fmt_mine_crlf.py`, `clippy_mine.py` | line-ending-preserving source patches, and rustfmt / clippy output restricted to lines the branch changed (never run `cargo fmt --all`: the tree is not rustfmt-clean) |
 
 Environment overrides: `XENON_ROOT`, `XENON_GT_ROOT`, `XENON_PPTX_DIR`, `XENON_TEST_EXAMPLES`,

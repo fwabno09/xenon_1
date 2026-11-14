@@ -13524,7 +13524,7 @@ fn zero_indent_bullet_advance_emu(
 }
 
 fn build_glyph_runs(
-    text_runs: Vec<ResolvedTextRun>,
+    mut text_runs: Vec<ResolvedTextRun>,
     run_styles: &[ResolvedRunStyle],
     paragraph_aligns: &[ResolvedParagraphAlign],
     text_insets: &[(ObjectId, TextInsets)],
@@ -13532,6 +13532,8 @@ fn build_glyph_runs(
     paragraph_bullets: &[ResolvedParagraphBullet],
     scene: &ResolvedScene,
 ) -> Vec<(ObjectId, GlyphRunPaint)> {
+    // PowerPoint shapes adjacent runs of one face as one string: see `apply_cross_run_kerning`.
+    apply_cross_run_kerning(&mut text_runs, run_styles);
     // **The authored `a:latin` of each shape, where the shape agrees with
     // itself about it.** `crate::fonts::
     // typeface_win_ascent_descent_ratios_pct1000` needs the name the deck
@@ -17089,6 +17091,89 @@ type ResolvedRunFont = (
     Option<xenon_raster::backend::ItalicCorrection>,
 );
 
+/// Sets [`ResolvedTextRun::kern_after_emu`] on every run PowerPoint shapes together with the one after it.
+///
+/// **Adjacent runs of one face are one string to PowerPoint's shaper.** `lo_sd_rightToLeftParagraph` authors "Text" as two runs, "T" and "ext", that differ
+/// only in a proofing flag (`dirty`, `smtClean`); PowerPoint's "Text" at 28 pt bold is 4 px narrower than the engine's, because the pair `T`-`e` kerns in
+/// the one word and the engine, shaping each run alone, kerned nothing across the boundary. Merging the two runs in the deck and rendering it reproduces
+/// PowerPoint's ink edge to the pixel (271 against 267). Runs split like this are everywhere in real decks (spelling and proofing marks, language tags,
+/// a colour change mid-word), so the boundary pair is kerned like any pair of one run.
+///
+/// The test is the shaping's, not the formatting's: both runs resolve to the SAME font file at the same shaping size, baseline shift, bold and italic,
+/// width correction and tracking, both are kerned, and the two characters on either side of the boundary are printable ASCII (kerning across scripts is
+/// not modelled). Colour, underline, strike, highlight and shadow do not split a shaping run. The kern is the first glyph's kerned advance less its plain
+/// one, both through the same master-unit conversion a single run uses, so it is exactly what the pair would have cost inside one run; it lands on the
+/// first run's last glyph.
+///
+/// **Measured over the whole corpus by merging the runs in the decks** (446 pairs in 41 decks): 9 slides better, 2 worse by under 0.003, -0.12 in all.
+fn apply_cross_run_kerning(runs: &mut [ResolvedTextRun], run_styles: &[ResolvedRunStyle]) {
+    for k in 1..runs.len() {
+        let kern = cross_run_pair_kern_emu(&runs[k - 1], &runs[k], run_styles);
+        runs[k - 1].kern_after_emu = kern;
+    }
+}
+
+/// The pair kern between the end of `a` and the start of `b`, in EMU (negative when the pair closes up), or `0` when the two are not one shaping run.
+fn cross_run_pair_kern_emu(
+    a: &ResolvedTextRun,
+    b: &ResolvedTextRun,
+    run_styles: &[ResolvedRunStyle],
+) -> i64 {
+    if a.shape_id != b.shape_id
+        || a.paragraph_index != b.paragraph_index
+        || a.is_line_break
+        || b.is_line_break
+        || !a.kerning
+        || !b.kerning
+        || a.sz_centipt != b.sz_centipt
+        || a.tracking_centipt != b.tracking_centipt
+    {
+        return 0;
+    }
+    let (Some(last), Some(first)) = (a.text.chars().next_back(), b.text.chars().next()) else {
+        return 0;
+    };
+    let printable = |c: char| c.is_ascii() && !c.is_ascii_control();
+    if !printable(last) || !printable(first) {
+        return 0;
+    }
+    let (Some(font_a), Some(font_b)) = (
+        resolve_run_font(a, run_styles),
+        resolve_run_font(b, run_styles),
+    ) else {
+        return 0;
+    };
+    let (bold_a, italic_a, _, _, shift_a, bytes_a, upem, scale_a, _, _) = font_a;
+    let (bold_b, italic_b, _, _, shift_b, bytes_b, _, scale_b, _, _) = font_b;
+    if bold_a != bold_b
+        || italic_a != italic_b
+        || shift_a != shift_b
+        || scale_a != scale_b
+        || !std::ptr::eq(bytes_a.as_ptr(), bytes_b.as_ptr())
+    {
+        return 0;
+    }
+    let (sz_centipt, _) = crate::text::super_sub_adjust(a.sz_centipt, shift_a);
+    let pair: String = [last, first].iter().collect();
+    let first_advance = |kerning: bool| -> Option<i64> {
+        let shaped = xenon_layout::shape::RustybuzzShaper.shape_kerned_except(
+            bytes_a,
+            &xenon_layout::shape::shapeable_text(&pair),
+            kerning,
+            crate::fonts::kern_exemptions_for_font(bytes_a),
+        )?;
+        (shaped.glyphs.len() == 2).then(|| {
+            shaped.glyphs[0]
+                .to_emu(i64::from(sz_centipt), upem)
+                .x_advance
+        })
+    };
+    let (Some(kerned), Some(plain)) = (first_advance(true), first_advance(false)) else {
+        return 0;
+    };
+    (kerned - plain) * i64::from(scale_a) / 100_000
+}
+
 /// Resolve one run's own bold/italic/underline/strike/baseline-shift plus
 /// its selected bundled-family weight file (`resolve_face`, the run's own
 /// resolved [`ResolvedRunStyle::family`](crate::text::ResolvedRunStyle::family))
@@ -17256,7 +17341,7 @@ fn wrap_multi_run_paragraph(
                     width_scale_pct1000,
                     tracking_emu(run.tracking_centipt),
                     run.kerning,
-                )
+                ) + run.kern_after_emu
             },
         )
         .sum();
@@ -17328,7 +17413,7 @@ fn wrap_multi_run_paragraph(
                 ) = &resolved[k];
                 let (shaping_sz_centipt, baseline_shift_pct1000) =
                     crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
-                let glyphs_emu = reshape_glyphs_tabbed(
+                let mut glyphs_emu = reshape_glyphs_tabbed(
                     &para_text[start..end],
                     shaping_sz_centipt,
                     font_bytes,
@@ -17337,6 +17422,12 @@ fn wrap_multi_run_paragraph(
                     tracking_emu(run.tracking_centipt),
                     run.kerning,
                 )?;
+                // The piece that ends the run carries the kern to the next run ([`apply_cross_run_kerning`]).
+                if end == bounds.end {
+                    if let Some(last) = glyphs_emu.last_mut() {
+                        last.x_advance += run.kern_after_emu;
+                    }
+                }
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
@@ -17417,6 +17508,9 @@ fn measure_paragraph_range_emu(
                 &resolved[k];
             let (shaping_sz_centipt, _) =
                 crate::text::super_sub_adjust(run.sz_centipt, baseline_shift_pct1000);
+            if end == bounds.end {
+                total += run.kern_after_emu;
+            }
             total += measure_substring_tabbed_emu(
                 &para_text[start..end],
                 shaping_sz_centipt,
@@ -17653,7 +17747,7 @@ fn text_run_to_glyph_run(
     let italic_correction = typeface
         .filter(|_| italic)
         .and_then(|t| crate::fonts::typeface_italic_correction(t, bold));
-    let glyphs_emu = if selected_is_the_shaping_font
+    let mut glyphs_emu = if selected_is_the_shaping_font
         && shaping_sz_centipt == run.sz_centipt
         && width_scale_pct1000 == 100_000
     {
@@ -17684,6 +17778,10 @@ fn text_run_to_glyph_run(
             tracking_emu(run.tracking_centipt),
         )
     };
+    // The kern between this run's last character and the next run's first ([`apply_cross_run_kerning`]).
+    if let Some(last) = glyphs_emu.last_mut() {
+        last.x_advance += run.kern_after_emu;
+    }
     (
         run.shape_id,
         GlyphRunPaint {
@@ -17844,6 +17942,7 @@ mod glyph_run_conversion_tests {
             kerning: true,
             shadow: None,
             highlight: None,
+            kern_after_emu: 0,
         }
     }
 
@@ -18540,7 +18639,53 @@ mod build_glyph_runs_wrapping_tests {
             kerning: true,
             shadow: None,
             highlight: None,
+            kern_after_emu: 0,
         }
+    }
+
+    /// **Adjacent runs of one face are shaped as one string.** PowerPoint kerns across the boundary between two runs that differ only in what does not
+    /// change the shaping (proofing flags, colour): `lo_sd_rightToLeftParagraph` authors "T" and "ext" as two runs and PowerPoint's "Text" is the width of
+    /// the kerned word, 4 px under the sum of its parts at 28 pt bold. A different size is a different shaping run and is not kerned across.
+    #[test]
+    fn adjacent_runs_of_one_face_kern_across_their_boundary_like_one_run() {
+        let shape_id = ObjectId::from_key("kern#1");
+        let scene = scene_with_shape_width(shape_id, 40_000_000);
+        let total = |runs: Vec<ResolvedTextRun>| -> i64 {
+            build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene)
+                .iter()
+                .flat_map(|(_, g)| g.glyphs.iter())
+                .map(|g| g.x_advance)
+                .sum()
+        };
+        let whole = total(vec![run_with_text(shape_id, 0, 0, "Text", 2800)]);
+        let parts = total(vec![
+            run_with_text(shape_id, 0, 0, "T", 2800),
+            run_with_text(shape_id, 0, 1, "ext", 2800),
+        ]);
+        assert_eq!(
+            parts, whole,
+            "\"T\" + \"ext\" in one face is as wide as \"Text\" (Te kerns)"
+        );
+        let t_alone = total(vec![run_with_text(shape_id, 0, 0, "T", 2800)]);
+        let ext_big = total(vec![run_with_text(shape_id, 0, 0, "ext", 3200)]);
+        let mixed = total(vec![
+            run_with_text(shape_id, 0, 0, "T", 2800),
+            run_with_text(shape_id, 0, 1, "ext", 3200),
+        ]);
+        assert_eq!(
+            mixed,
+            t_alone + ext_big,
+            "a different size is not shaped with its neighbour"
+        );
+        // A pair with no kerning, and a run boundary at a space, add nothing either way.
+        let plain = total(vec![
+            run_with_text(shape_id, 0, 0, "ab", 2800),
+            run_with_text(shape_id, 0, 1, "cd", 2800),
+        ]);
+        assert_eq!(
+            plain,
+            total(vec![run_with_text(shape_id, 0, 0, "abcd", 2800)])
+        );
     }
 
     /// An `a:br` (`RunKind::LineBreak`) stand-in — always empty text/zero
@@ -18575,6 +18720,7 @@ mod build_glyph_runs_wrapping_tests {
             kerning: true,
             shadow: None,
             highlight: None,
+            kern_after_emu: 0,
         }
     }
 

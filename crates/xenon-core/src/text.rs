@@ -406,6 +406,11 @@ pub struct ResolvedTextRun {
     /// known narrower scope rather than left to be re-derived from the
     /// code.
     pub highlight: Option<ResolvedColor>,
+    /// The kerning PowerPoint applies ACROSS the boundary between this run and the next, in EMU: the pair kern of this run's last character and the
+    /// next run's first, added to this run's last glyph's advance. `0` for the last run of a paragraph and for every pair that is not shaped as one
+    /// string: PowerPoint shapes the text of adjacent runs together when nothing about their face changes (`render::apply_cross_run_kerning` has the
+    /// rule and the corpus slide that found it, `lo_sd_rightToLeftParagraph`'s "T" + "ext"). Set by `render::build_glyph_runs`, never by this module.
+    pub kern_after_emu: i64,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -6803,6 +6808,7 @@ fn resolve_paragraph_text_runs(
                 kerning,
                 shadow,
                 highlight,
+                kern_after_emu: 0,
             })
         })
         .collect()
@@ -13744,6 +13750,7 @@ mod tests {
             kerning: true,
             shadow: None,
             highlight: None,
+            kern_after_emu: 0,
         }
     }
 

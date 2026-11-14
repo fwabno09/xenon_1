@@ -4,6 +4,30 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Adjacent runs of one face are kerned across their boundary, as one string (5 slides, none worse, corpus 515.349
+  -> 515.193)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
+  list**: `lo_sd_rightToLeftParagraph` (0.140 against 0.079) authors its 28 pt bold word as two runs, `T` and `ext`, that
+  differ only in `smtClean="0"` (a proofing flag). PowerPoint's "Text" starts at column 271 where the engine's started at
+  267: `T`-`e` kerns in the one word, and the engine shaped each run alone, a tradeoff `text.rs`'s header had recorded as
+  harmless ("only sub-pixel inter-run kerning is affected"; it is 3.3 px at 28 pt). **Checked before building**: the
+  same deck with the two runs merged renders the word at 271, and merging every pair of adjacent runs whose `a:rPr`
+  differs only by proofing attributes across the corpus (446 pairs in 41 decks, `merge_runs_experiment.py`) moves 309
+  slides by -0.12 in all, 9 better, 2 worse by under 0.003. **Rule** (`render::apply_cross_run_kerning`): the test is the
+  shaping's, not the formatting's. Two adjacent runs of a paragraph are one shaping run when both resolve to the SAME
+  font file at the same shaping size, baseline shift, bold, italic, width correction and tracking, both are kerned, and
+  the characters either side of the boundary are printable ASCII (kerning across scripts is not modelled); colour,
+  underline, strike, highlight and shadow do not split a shaping run. The kern is the first glyph's kerned advance less
+  its plain one through the same master-unit conversion a single run uses (so it is what the pair would have cost
+  inside one run) and is added to the first run's last glyph (`ResolvedTextRun::kern_after_emu`, set at the top of
+  `build_glyph_runs`, applied in `text_run_to_glyph_run`, the wrapped entries, and the two measures wrapping reads).
+  **Corpus, all 3,383 points: 3,378 byte-identical, 5 changed, all better**: `lo_sd_rightToLeftParagraph` 0.140 -> 0.107,
+  `aascu` 5864 slide 1 2.703 -> 2.648, `poi_45541_Header` / `_Comment` / `_Header_s11` -0.023 each. **Still behind
+  LibreOffice there (0.107 against 0.079)**: the bullet is `a:buChar char="v"` in Wingdings, which PowerPoint draws as
+  four small diamonds and the engine as a plain "V" (next entry). Tests (red before): the widths of "T" + "ext" in one
+  face equal "Text" while a size change between them adds nothing and an unkerned pair adds nothing
+  (`adjacent_runs_of_one_face_kern_across_their_boundary_like_one_run`, 617,961 against 586,360 EMU before), and
+  `tests/render_cross_run_kern_e2e.rs` (the word's ink from 271 to 333, read from PowerPoint's export; 267 before). Full
+  workspace WITH the corpus linked: 3,534 pass, the same 11 failing names as at the parent.
 - **A character of a symbol font (`a:sym`) in a text run is set in the glyph a bundled face has for it, at the symbol
   font's own advance (2 slides, none worse, corpus 516.641 -> 515.349; behind LibreOffice 20 -> 19)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice list**:
