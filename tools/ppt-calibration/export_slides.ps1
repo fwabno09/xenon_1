@@ -1,10 +1,12 @@
 # Export every slide of the calibration decks through PowerPoint's own COM exporter (the same pipeline that made the
-# ground-truth PNGs): a hidden window, 960 x 720, one PNG per slide. Refuses to run when a PowerPoint
+# ground-truth PNGs): a hidden window, 960 x 720 unless -Width/-Height say otherwise (a corpus slide whose size is not a whole number of pixels is exported at its rounded size), one PNG per slide. Refuses to run when a PowerPoint
 # process already exists, so it never drives (or quits) somebody's open session.
 param(
     [string]$DeckDir = ".\decks",
     [string]$OutDir = ".\exports",
-    [string]$Filter = "*.pptx"
+    [string]$Filter = "*.pptx",
+    [int]$Width = 960,
+    [int]$Height = 720
 )
 $ErrorActionPreference = "Stop"
 $already = Get-Process POWERPNT -ErrorAction SilentlyContinue
@@ -19,7 +21,7 @@ try {
         try {
             $n = $pres.Slides.Count
             for ($i = 1; $i -le $n; $i++) {
-                $pres.Slides.Item($i).Export((Join-Path $dst ("slide{0}.png" -f $i)), "PNG", 960, 720)
+                $pres.Slides.Item($i).Export((Join-Path $dst ("slide{0}.png" -f $i)), "PNG", $Width, $Height)
             }
             Write-Output ("{0}: exported {1} slides" -f $deck.BaseName, $n)
         }

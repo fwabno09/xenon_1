@@ -4,6 +4,34 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **On a slide whose height the export rounds UP, a shape's edges sit on PowerPoint's quarter-pixel staircase (5 slides, 4
+  better; corpus 515.082 -> 514.887; behind LibreOffice 18 -> 17)** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). **Found from the LibreOffice list**: `lo_oox_tdf144742_funnel` (0.265 against 0.204), whose two
+  funnels, once their curves were smooth (the `custGeom` entry), sat 0.45 px above PowerPoint's in coverage-weighted
+  centroid, both axes' snapping already right. The slide is 8,640,763 x 5,759,450 EMU, 907.17 x 604.67 px, and PowerPoint
+  exports it at 907 x 605. **Measured on PowerPoint, not guessed** (`gen_odd_size_decks.py`, `gen_odd_scan_decks.py`,
+  `gen_odd_text_decks.py`, `report_odd_size.py`; `export_slides.ps1` takes `-Width/-Height` now): rects whose edges are WHOLE
+  pixels in the file land on `round(y) + 0.25 * (1 + floor(y / 340))` px in the export, each edge by its own row (an 8 px rect
+  straddling row 340 comes out 8.25 tall), x untouched (offsets 0.000 across the width, widths exact); the same staircase, at
+  the same rows, on a slide of 10,080,625 x 7,559,675 EMU (793.67 px, exported at 794) whatever the stretch (0.00055 and
+  0.00042), and NO offset on one of 10,077,450 x 5,668,963 (595.17 px, exported at 595: rounded DOWN) or on any 960 x 720
+  lab. So the rule is keyed on "the canvas is taller than the slide" and nothing finer. **Text does not take it**: 80 lines
+  of 18 pt Arial down the 907 x 605 slide have every ink row where this engine puts it. **Rule** (raster `paint_scene`):
+  at scale 1.0, when `canvas rows * 9525 > slide height + 0.1 px`, each corner of a shape's whole-pixel quad moves down by
+  `0.25 * (1 + floor(y / 340))` px of its own row (`odd_height_row_offset`, `odd_height_quad`); fills, strokes and
+  arrowheads follow the quad. **Corpus, all 3,383 points: 3,378 byte-identical, 5 changed**: the funnel 0.265 -> 0.092
+  (LibreOffice 0.204: now AHEAD), `Scene3d_material_wireframe` 0.900 -> 0.880, `eaVertAnchor` 1.040 -> 1.029,
+  `Scene3d_cropped_image` -0.003, and `lo_sd_presetDashDot` 0.238 -> 0.249 (+0.011: vertical dashed lines, whose dash
+  phase and run length the staircase moves; a post-process shift of its render by the same staircase scores 0.017, so the
+  stroke path is not taking it as the fills do; not chased). **Pictures are deliberately left out and the question is
+  open**: the staircase on a picture's two edges takes `ececapstonespring2012` slide 14's screenshot from 0.632 to 0.176 and
+  slide 15's by -0.037, but slide 17's from 1.03 to 2.70 (translating by the top edge's step instead: 0.295 and 1.72); all
+  three are plain stretched `p:pic`s whose XML does not tell them apart, so no picture takes a step. 32 of the 3,383 scored
+  slides have such a size. Tests (red before): the staircase (rows 0 to 793, a straddling rect a quarter taller, x
+  untouched), the rounding condition (605 for 604.67 and 794 for 793.67 yes; 595 for 595.17, exact slides and other scales no) and
+  `tests/render_odd_height_e2e.rs` (the funnel's apex row 113 covered 0.75 and its bottom row 491 half, read from
+  PowerPoint's export; both fully covered / empty before). Full workspace WITH the corpus linked: the same 11 failing
+  names as at the parent.
 - **A Wingdings `v` bullet is drawn as its four diamonds (2 slides, none worse, corpus 515.193 -> 515.082; behind
   LibreOffice 19 -> 18)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). The second half of
   `lo_sd_rightToLeftParagraph` (0.107 after the kerning, LibreOffice 0.079): its `a:buChar char="v"` in Wingdings is four

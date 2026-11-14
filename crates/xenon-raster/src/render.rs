@@ -1020,6 +1020,8 @@ fn paint_scene(
     crate::raster::check_pixel_cap(w, h)?;
 
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
+    // A slide whose height the export rounds up draws its shapes' edges on PowerPoint's staircase ([`odd_height_row_offset`]).
+    let odd_height_up = canvas_rounds_height_up(resolved.slide_h_emu, h, scale_fx);
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, background)?;
     // `p:bg/p:bgPr/a:gradFill` (`xenon_core::theme::
@@ -1177,6 +1179,13 @@ fn paint_scene(
             continue; // degenerate/out-of-range coordinates
         };
         let quad = QuadPath { corners };
+        // A picture is placed by its own rounding, not by the staircase ([`odd_height_row_offset`]): remember where it goes.
+        let unshifted_quad = quad;
+        let quad = if odd_height_up {
+            odd_height_quad(&quad)
+        } else {
+            quad
+        };
         // The same box at its true fractional device position, used for
         // *stroke* geometry and only when the shape's own resolved
         // [`StrokeStyle::subpixel_position`] asks for it (see that
@@ -1209,7 +1218,9 @@ fn paint_scene(
         // **A shape rotated by anything but a multiple of 90 degrees is not on the pixel grid at all.** PowerPoint does not snap it (an axis-aligned
         // one does) and draws it a fixed `(+3/32, +5/32)` px from its exact geometry: see [`slanted_shape_quad`]. Fills, outlines and arrowheads all
         // follow the quad, so they get the exact corners, moved.
-        let (quad, subpixel_quad) = match slanted_shape_quad(&subpixel_quad) {
+        let slanted = slanted_shape_quad(&subpixel_quad);
+        let image_quad = slanted.unwrap_or(unshifted_quad);
+        let (quad, subpixel_quad) = match slanted {
             Some(placed) => (placed, placed),
             None => (quad, subpixel_quad),
         };
@@ -1283,8 +1294,9 @@ fn paint_scene(
                         )
                     });
             match &preview {
-                Some(image) => backend.fill_quad_image(&quad, image),
-                None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
+                Some(image) => backend.fill_quad_image(&image_quad, image),
+                None => backend
+                    .fill_quad_image(&image_quad, &crate::placeholder::ole_object_placeholder()),
             }
             continue;
         }
@@ -1484,7 +1496,7 @@ fn paint_scene(
                         false,
                     );
                 } else if let Some(image) = &image {
-                    backend.fill_quad_image(&quad, image);
+                    backend.fill_quad_image(&image_quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_gradient(&quad, gradient);
                 } else if let Some(path_gradient) = path_gradient {
@@ -1553,7 +1565,7 @@ fn paint_scene(
                         true,
                     );
                 } else if let Some(image) = &image {
-                    backend.fill_quad_ellipse_image(&quad, image);
+                    backend.fill_quad_ellipse_image(&image_quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
                 } else if let Some(path_gradient) = path_gradient {
@@ -2508,7 +2520,7 @@ fn paint_scene(
                 // along for free (a rotated smiley gets a truly rotated
                 // face, not one inscribed in its unrotated AABB).
                 if let Some(image) = &image {
-                    backend.fill_quad_ellipse_image(&quad, image);
+                    backend.fill_quad_ellipse_image(&image_quad, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_ellipse_gradient(&quad, gradient);
                 } else if let Some(path_gradient) = path_gradient {
@@ -5100,6 +5112,48 @@ fn slanted_shape_quad(exact: &QuadPath) -> Option<QuadPath> {
     Some(QuadPath {
         corners: exact.corners.map(|(x, y)| (x + OFFSET_X, y + OFFSET_Y)),
     })
+}
+
+/// How tall a band of rows shares one step of the vertical offset [`odd_height_row_offset`] describes, in device pixels.
+const ODD_HEIGHT_BAND_PX: f32 = 340.0;
+
+/// The extra offset, in device pixels, PowerPoint's export puts on a shape's edge at device row `y` when the slide's height is not a whole number of
+/// pixels and the export rounds it UP: a quarter pixel for rows 0 to 339, a half for 340 to 679, three quarters from 680, i.e.
+/// `0.25 * (1 + floor(y / 340))`, added to the row the edge snaps to. x is untouched.
+///
+/// **Measured on PowerPoint's own exports, not fitted to the corpus.** `lo_oox_tdf144742_funnel` is 8,640,763 x 5,759,450 EMU (907.17 x 604.67 px) and
+/// PowerPoint exports it at 907 x 605: its funnel's top edge, which snaps to row 113, has row 113 covered 0.75 (the engine's: fully) and its bottom edge,
+/// snapped to 491, half of row 491 (the engine's: none). `tools/ppt-calibration/gen_odd_scan_decks.py` then scans rectangles down slides of two such sizes,
+/// 8,640,763 x 5,759,450 and 10,080,625 x 7,559,675 (1058 x 794 for 793.67 px): every rect's top and bottom edge, whole pixels in the file, lands on a
+/// staircase with its steps at the same rows in both sizes (the bottom edge: 0.25 up to row 333, 0.50 from 343 to 673, 0.75 from 683), the rect's height
+/// growing by a step where an edge pair straddles a threshold, and x offsets of 0.000 across the whole width. A third size whose export rounds the height
+/// DOWN (10,077,450 x 5,668,963, 595.17 px, exported at 595) shows no offset at all, as the 960 x 720 labs never did. The staircase steps by the same
+/// amount at the same rows whatever the stretch (0.00055 and 0.00042 here), so it is a property of how the export is composed, not of the scale: the
+/// rule is keyed on "the canvas is taller than the slide" and nothing finer.
+///
+/// **Text does not take it** (`gen_odd_text_decks.py`: 80 lines of 18 pt Arial down the 907 x 605 slide, every ink row the same as this engine's, which shows
+/// none of the staircase), and **pictures are left where they were**: the same staircase on a picture's two edges moves `ececapstonespring2012` slide 14's
+/// 696 x 376 screenshot closer to PowerPoint's (0.632 -> 0.176) and slide 17's 1046 x 560 one much further (1.03 -> 2.70), by a rule the two pictures' XML
+/// does not explain (both plain stretched pictures), so no picture takes a step until that is found.
+///
+/// 32 of the corpus's 3,383 scored slides have such a size (`lo_oox_*` at 907 x 605, `ececapstonespring2012` at 1058 x 794).
+fn odd_height_row_offset(y: f32) -> f32 {
+    0.25 * (1.0 + (y.max(0.0) / ODD_HEIGHT_BAND_PX).floor())
+}
+
+/// Whether the canvas of `h` device pixels is taller than the slide's own `slide_h_emu`, at the scale the staircase was measured at (1.0): the export of a
+/// slide whose height is not a whole number of pixels, rounded up. A tenth of a pixel of slack keeps a slide that is exact to the EMU out.
+fn canvas_rounds_height_up(slide_h_emu: i64, h: u32, scale_fx: i64) -> bool {
+    scale_fx == SCALE_FX_ONE
+        && i64::from(h).saturating_mul(EMU_PER_PX_AT_SCALE_1)
+            > slide_h_emu.saturating_add(EMU_PER_PX_AT_SCALE_1 / 10)
+}
+
+/// `quad` with every corner's row moved by [`odd_height_row_offset`] of that corner's own row, so the two edges of a shape take the steps of their own rows.
+fn odd_height_quad(quad: &QuadPath) -> QuadPath {
+    QuadPath {
+        corners: quad.corners.map(|(x, y)| (x, y + odd_height_row_offset(y))),
+    }
 }
 
 /// Whether a quad's corners (top-left, top-right, bottom-right, bottom-left)
@@ -12293,6 +12347,49 @@ mod tests {
                 "{side} px square rotated {rot_deg} degrees has its centroid at ({cx:.3}, {cy:.3}), PowerPoint's is (60.094, 60.156)"
             );
         }
+    }
+
+    /// The staircase an export that rounds the slide's height up puts on a shape's edges, from `gen_odd_scan_decks.py`: a quarter pixel up to row 339, a
+    /// half to 679, three quarters after, the step landing on the row itself.
+    #[test]
+    fn the_odd_height_offset_steps_a_quarter_pixel_every_340_rows() {
+        for (y, want) in [
+            (0.0, 0.25),
+            (113.0, 0.25),
+            (333.0, 0.25),
+            (339.0, 0.25),
+            (340.0, 0.5),
+            (491.0, 0.5),
+            (679.0, 0.5),
+            (680.0, 0.75),
+            (793.0, 0.75),
+        ] {
+            assert!(
+                (odd_height_row_offset(y) - want).abs() < 1e-6,
+                "row {y}: got {}, want {want}",
+                odd_height_row_offset(y)
+            );
+        }
+        // A rect whose two edges straddle a step is a quarter pixel taller (the scan's 8 px rect at row 335).
+        let quad = QuadPath {
+            corners: [(10.0, 335.0), (50.0, 335.0), (50.0, 343.0), (10.0, 343.0)],
+        };
+        let moved = odd_height_quad(&quad);
+        assert!(
+            (moved.corners[0].1 - 335.25).abs() < 1e-6 && (moved.corners[2].1 - 343.5).abs() < 1e-6
+        );
+        assert!((moved.corners[0].0 - 10.0).abs() < 1e-6, "x is untouched");
+    }
+
+    /// Only a canvas taller than the slide takes it: 605 px for 5,759,450 EMU (604.67 px) and 794 for 793.67 px do; 595 for 595.17 (rounded down), a slide
+    /// that is a whole number of pixels, and a render at any other scale do not.
+    #[test]
+    fn the_odd_height_offset_applies_only_when_the_canvas_rounds_the_slide_up() {
+        assert!(canvas_rounds_height_up(5_759_450, 605, SCALE_FX_ONE));
+        assert!(canvas_rounds_height_up(7_559_675, 794, SCALE_FX_ONE));
+        assert!(!canvas_rounds_height_up(5_668_963, 595, SCALE_FX_ONE));
+        assert!(!canvas_rounds_height_up(6_858_000, 720, SCALE_FX_ONE));
+        assert!(!canvas_rounds_height_up(5_759_450, 1210, SCALE_FX_ONE * 2));
     }
 
     #[test]
