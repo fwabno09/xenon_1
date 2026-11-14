@@ -47,8 +47,9 @@ use xenon_layout::guides::Guides;
 use xenon_layout::math::round_emu;
 use xenon_layout::placeholder::resolve_placeholder_property;
 use xenon_raster::scene::{
-    arc_to_points_emu, CustomContour, CustomPath, PathFillMode, PathKind, CUSTOM_ARC_STEPS_60K,
-    CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
+    arc_to_points_exact, custom_arc_step_60k, round_f64_emu, CustomContour, CustomPath,
+    PathFillMode, PathKind, CUSTOM_FLATNESS_EMU, CUSTOM_POLYGON_MAX_CONTOURS,
+    CUSTOM_POLYGON_MAX_POINTS,
 };
 use xenon_xml::emit::UnknownBag;
 
@@ -1781,10 +1782,11 @@ fn extrusion_offset_fractions(
 /// ([`PathFillMode`]) and `stroke` attributes. Within a sub-path each
 /// `a:moveTo` opens a **contour** that runs until the next `a:moveTo`;
 /// `a:lnTo`, `a:cubicBezTo`, `a:quadBezTo` and `a:arcTo` extend it, the
-/// two Beziers flattened into [`CUSTOM_CURVE_CHORDS`] straight chords
-/// apiece and the arc into one chord per
-/// [`xenon_raster::scene::CUSTOM_ARC_STEPS_60K`] step (see
-/// [`cust_geom_path_at_arc_step`] for how that step is chosen). Several
+/// two Beziers flattened into at least [`CUSTOM_CURVE_CHORDS`] straight
+/// chords apiece and the arc into one chord per
+/// [`xenon_raster::scene::CUSTOM_ARC_STEPS_60K`] step, both as many as keep
+/// every chord within [`CUSTOM_FLATNESS_EMU`] of its curve ([`curve_chords`],
+/// [`custom_arc_step_60k`]). Several
 /// contours inside ONE `<a:path>` are a hole, filled together under
 /// nonzero winding; several `<a:path>` elements are independent
 /// overlays. The result is a
@@ -1803,9 +1805,6 @@ fn extrusion_offset_fractions(
 ///   no ellipse to sweep, and fabricating a chord across the gap would
 ///   be a plausible wrong answer.
 /// * An unrecognized `fill`/`stroke` attribute token.
-/// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
-///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
-///   contours (both measured catalogue maxima, not round numbers).
 /// * A single contour with fewer than 3 vertices — no area at all.
 ///
 /// A missing `<a:path w= h=>` local box is **not** in that list: ECMA
@@ -1836,71 +1835,25 @@ fn extrusion_offset_fractions(
 /// in this corpus emits, not a general XML parser.
 #[must_use]
 pub fn cust_geom_path(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<CustomPath> {
-    // **Spend the vertex budget on the shape that has to live in it.**
-    // `a:arcTo` is the one op whose vertex cost is a free parameter --
-    // an arc can be flattened to any number of chords -- and
-    // `CUSTOM_ARC_STEPS_60K` lists the steps worth offering, finest
-    // first. Taking the first that fits gives a two-arc shape a smooth
-    // outline and a twelve-arc shape a coarser but still affordable one,
-    // where any single fixed step would either facet the simple shapes
-    // or spend absurd vertex counts on the complex ones.
-    //
-    // **This budget no longer decides whether a shape draws at all.**
-    // While the vertices lived in a fixed inline array inside `PathKind`,
-    // exhausting the step list meant falling back to a bounding box, and
-    // real authored shapes did exactly that: `lo_sd_slide-sections.pptx`
-    // slide 1's numerals "2" and "3" (191 and 284 vertices) painted as
-    // solid coloured squares over PowerPoint's outlines, and its slide
-    // master's marks (204, 312, 781, 1651 and 2412) painted as blank
-    // rectangles. The vertices now live in an `ObjectId`-keyed
-    // [`CustomPath`] side table with no capacity at all, so a shape that
-    // fits no step is flattened at the COARSEST step and drawn.
-    //
-    // The budgeted pass runs first and unchanged, which is what keeps
-    // this refactor invisible to every shape that already resolved: such
-    // a shape still picks the same step it picked before, vertex for
-    // vertex. A shape with no `a:arcTo` is independent of the step
-    // entirely -- every attempt yields the identical path -- so it simply
-    // draws instead of being dropped.
-    CUSTOM_ARC_STEPS_60K
-        .iter()
-        .find_map(|&step| cust_geom_path_at_arc_step(sp_pr_bag, ext_emu, step, Budget::Enforced))
-        .or_else(|| {
-            let coarsest = *CUSTOM_ARC_STEPS_60K.last()?;
-            cust_geom_path_at_arc_step(sp_pr_bag, ext_emu, coarsest, Budget::Ignored)
-        })
+    // **Flatness, not a vertex budget.** A curve is flattened until every
+    // chord lies within [`CUSTOM_FLATNESS_EMU`] of it: each Bezier by its own
+    // size ([`curve_chords`]) and each `a:arcTo` by its own radius
+    // ([`custom_arc_step_60k`]). The vertices live in a [`CustomPath`] side
+    // table with no capacity, so nothing about how many arcs or contours a
+    // shape has can make one of them coarser than another -- which the old
+    // rule did: it tried one step for the whole shape, finest first, inside
+    // a point and contour budget, and a shape that spent it was flattened
+    // at the coarsest step (22.5 degrees). `lo_oox_tdf144742_funnel`'s
+    // custGeom funnel (three arcs) and the twelve-contour purple arc of
+    // `lo_sd_slide-section-test` slide 8 drew as polygons for that reason.
+    // A small arc keeps the 5.625 degrees and a small curve the eight
+    // chords it always had, so a shape with neither is untouched.
+    cust_geom_path_flattened(sp_pr_bag, ext_emu)
 }
 
-/// Whether [`cust_geom_path_at_arc_step`] enforces
-/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`] and
-/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`].
-///
-/// Two passes, one function: the first asks "does this shape fit the
-/// chord-step budget?", the second says "draw it regardless". Splitting
-/// them into separate functions would duplicate the whole op walk and let
-/// the two drift; a flag keeps one parser and one set of rejection rules,
-/// with exactly one of those rules made conditional.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Budget {
-    /// Reject a path over the vertex/contour budget so the caller can try
-    /// the next-coarser arc step.
-    Enforced,
-    /// Accept any vertex and contour count. Every OTHER rejection reason
-    /// -- malformed ops, degenerate radii, unrecognized attribute tokens
-    /// -- still applies: this relaxes the budget, not the parser's
-    /// honesty.
-    Ignored,
-}
-
-/// [`cust_geom_path`] at one fixed `a:arcTo` chord step, in 60000ths of
-/// a degree. Every rejection reason in `cust_geom_path`'s own doc
-/// comment applies here; only the vertex-budget one depends on `step`.
-fn cust_geom_path_at_arc_step(
-    sp_pr_bag: &UnknownBag,
-    ext_emu: (i64, i64),
-    arc_step_60k: i32,
-    budget: Budget,
-) -> Option<CustomPath> {
+/// [`cust_geom_path`]'s walk of the `a:custGeom` ops. Every rejection
+/// reason in `cust_geom_path`'s own doc comment applies here.
+fn cust_geom_path_flattened(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<CustomPath> {
     let cust_geom_bytes = sp_pr_bag
         .entries()
         .iter()
@@ -1921,9 +1874,6 @@ fn cust_geom_path_at_arc_step(
         let body_end = text[body_start..].find("</a:path>")? + body_start;
         subpaths.push((tag, body_start, body_end));
         scan = body_end + "</a:path>".len();
-        if budget == Budget::Enforced && subpaths.len() > CUSTOM_POLYGON_MAX_CONTOURS {
-            return None; // over budget: let the caller try a coarser step.
-        }
     }
     if subpaths.is_empty() {
         return None; // an `a:custGeom` with no `<a:path>` at all.
@@ -2019,6 +1969,17 @@ fn cust_geom_path_at_arc_step(
         Some(r as i32)
     };
 
+    // The same fraction from an UNROUNDED value, for an arc vertex.
+    #[allow(clippy::cast_precision_loss)]
+    let frac_f = |v: f64, denom: i64| -> Option<i32> {
+        let r = (v * 100_000.0 / (denom as f64)).round();
+        if r.abs() > f64::from(i32::MAX) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Some(r as i32)
+    };
+
     // Walk every sub-path's ops in authored order. Only `moveTo`/`lnTo`/
     // `close` are in scope; any other op tag bails. Each `moveTo` starts
     // a **new contour** -- inside one `<a:path>` that means an additional
@@ -2047,6 +2008,10 @@ fn cust_geom_path_at_arc_step(
         let to_frac = move |p: (i64, i64)| -> Option<(i32, i32)> {
             Some((frac(p.0, w)?, frac(p.1, h)?))
         };
+        // The exact end of the last arc, while the path's current point is
+        // still that arc's end: the next arc starts from it, not from its
+        // rounded copy (see `arc_to_points_exact`).
+        let mut arc_end: Option<(f64, f64)> = None;
         let fill = match extract_own_attr(text, tag, "fill").as_deref() {
             None | Some("norm") => PathFillMode::Norm,
             Some("none") => PathFillMode::None,
@@ -2093,11 +2058,6 @@ fn cust_geom_path_at_arc_step(
                     if cur_len < 2 {
                         pts.truncate(start);
                     } else {
-                        if budget == Budget::Enforced
-                            && contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS
-                        {
-                            return None;
-                        }
                         #[allow(clippy::cast_possible_truncation)]
                         contours.push(CustomContour {
                             len: cur_len as u32,
@@ -2160,11 +2120,12 @@ fn cust_geom_path_at_arc_step(
                 } else if name_rest.starts_with("cubicBezTo") {
                     let ([c1, c2, p3], after) =
                         read_op_pts::<3>(body, tag_start, "cubicBezTo", &guides)?;
-                    flatten_cubic(p0, c1, c2, p3, (w, h), &mut pts)?;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        cur_len += CUSTOM_CURVE_CHORDS as usize;
-                    }
+                    let n = curve_chords(
+                        emu_vec(p0, c1, c2, (w, h), ext_emu, 1),
+                        emu_vec(c1, c2, p3, (w, h), ext_emu, 1),
+                    );
+                    flatten_cubic(p0, c1, c2, p3, (w, h), n, &mut pts)?;
+                    cur_len += usize::try_from(n).ok()?;
                     idx = after;
                 } else if name_rest.starts_with("arcTo") {
                     // `<a:arcTo wR= hR= stAng= swAng=/>` is attribute-only
@@ -2181,23 +2142,39 @@ fn cust_geom_path_at_arc_step(
                     let (wr, hr) = (attr("wR")?, attr("hR")?);
                     let (st, sw) = (attr("stAng")?, attr("swAng")?);
                     let (st, sw) = (i32::try_from(st).ok()?, i32::try_from(sw).ok()?);
-                    let arc = arc_to_points_emu(wr, hr, st, sw, p0, arc_step_60k);
+                    // The step this arc's own radius needs, in EMU.
+                    let radius_emu = {
+                        let along = |units: i64, axis: i64, ext: i64| -> i64 {
+                            i64::try_from(i128::from(units) * i128::from(ext) / i128::from(axis))
+                                .unwrap_or(i64::MAX)
+                        };
+                        along(wr, w, ext_emu.0).max(along(hr, h, ext_emu.1))
+                    };
+                    #[allow(clippy::cast_precision_loss)]
+                    let start = arc_end
+                        .filter(|&(x, y)| (round_f64_emu(x), round_f64_emu(y)) == p0)
+                        .unwrap_or((p0.0 as f64, p0.1 as f64));
+                    let arc =
+                        arc_to_points_exact(wr, hr, st, sw, start, custom_arc_step_60k(radius_emu));
                     if arc.is_empty() {
                         return None; // degenerate radii: fail the shape, do not fake a chord
                     }
-                    for pt in arc {
-                        pts.push((pt, to_frac(pt)?));
+                    for &(x, y) in &arc {
+                        let raw = (round_f64_emu(x), round_f64_emu(y));
+                        pts.push((raw, (frac_f(x, w)?, frac_f(y, h)?)));
                         cur_len += 1;
                     }
+                    arc_end = arc.last().copied();
                     idx = tag_start + 3;
                 } else {
                     let ([c, p2], after) =
                         read_op_pts::<2>(body, tag_start, "quadBezTo", &guides)?;
-                    flatten_quad(p0, c, p2, (w, h), &mut pts)?;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        cur_len += CUSTOM_CURVE_CHORDS as usize;
-                    }
+                    // The quadratic's elevated cubic has both second
+                    // differences equal to a third of its own (p0 - 2c + p2).
+                    let third = emu_vec(p0, c, p2, (w, h), ext_emu, 3);
+                    let n = curve_chords(third, third);
+                    flatten_quad(p0, c, p2, (w, h), n, &mut pts)?;
+                    cur_len += usize::try_from(n).ok()?;
                     idx = after;
                 }
             } else if name_rest.starts_with("close") {
@@ -2216,16 +2193,11 @@ fn cust_geom_path_at_arc_step(
                 // honest Rect fallback, never an approximated curve.
                 return None;
             }
-            if budget == Budget::Enforced && pts.len() > CUSTOM_POLYGON_MAX_POINTS {
-                return None;
-            }
         }
         flush!();
     }
 
-    if contours.is_empty()
-        || (budget == Budget::Enforced && pts.len() > CUSTOM_POLYGON_MAX_POINTS)
-    {
+    if contours.is_empty() {
         return None;
     }
     // A shape whose *only* contour is a 2-vertex line has no AREA -- but
@@ -2303,8 +2275,8 @@ fn find_path_element(text: &str, from: usize) -> Option<usize> {
 /// in one tuple is what stops the two lists drifting out of step.
 type PathVertex = ((i64, i64), (i32, i32));
 
-/// How many straight chords each `a:cubicBezTo`/`a:quadBezTo` is
-/// flattened into.
+/// The fewest straight chords an `a:cubicBezTo`/`a:quadBezTo` is flattened
+/// into, however small it is.
 ///
 /// **Measured, not chosen.** `lo_sd_cshapes.pptx` rendered against its
 /// PowerPoint ground truth at 2/4/6/8/12/16 chords per curve:
@@ -2314,29 +2286,62 @@ type PathVertex = ((i64, i64), (i32, i32));
 /// | score  |12.28 |12.04 |11.93 |*11.91*|11.90 |12.15 |
 /// | SSIM   |.8169 |.8189 |.8206 |*.8210*|.8211 |.8175 |
 ///
-/// Fidelity saturates at 8 — 12 differs by 0.01 score and 0.0001 SSIM,
-/// which is noise — so 8 is the smallest value that costs nothing.
-///
-/// **16 is measurably WORSE, and the reason is worth keeping.** At 16
-/// chords `curvedConnector5` needs 65 vertices and `doubleWave` 66,
-/// both crossing [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`], so
-/// they stop resolving and fall back to their bounding boxes — resolved
-/// shapes drop 105 to 103. Subdividing more finely buys smoothness on
-/// the curves that still fit and pays for it with whole shapes. The
-/// vertex cap therefore bounds achievable *quality*, not just shape
-/// count, which is the strongest argument for moving this vertex data
-/// out of `PathKind` into an `ObjectId`-keyed side table (see
-/// `docs/PROGRESS.md`).
-///
-/// The count of *resolved shapes* is deliberately insensitive to this
-/// constant across its usable range: 105 at 4, 6, 8 and 12, because
-/// every shape this slice unlocks sits far under the cap and every shape
-/// over the cap is over it at 4 chords too. That is why `render_e2e`'s
-/// prediction assertion pins a real property rather than baking in
-/// whichever number was chosen here.
+/// Fidelity saturates at 8 on those small shapes — 12 differs by 0.01 score
+/// and 0.0001 SSIM, which is noise — so 8 is the smallest value that costs
+/// nothing, and a curve that small keeps it. **That table says nothing
+/// about a large curve**, and it was never a statement that eight chords
+/// are enough: a quarter circle 600 px in radius in eight chords is 3 px
+/// off its curve. (16 scored WORSE only because 16 chords pushed
+/// `curvedConnector5` and `doubleWave` past the vertex cap, which dropped
+/// them to bounding boxes; the vertices have had no capacity since.)
+/// [`curve_chords`] raises the count with the curve's size.
 const CUSTOM_CURVE_CHORDS: i64 = 8;
 
-/// Flatten one cubic Bezier into [`CUSTOM_CURVE_CHORDS`] straight chords,
+/// The most chords one curve is given, so a pathological control net cannot
+/// ask for millions of vertices.
+const CUSTOM_CURVE_CHORDS_MAX: i64 = 512;
+
+/// A second difference of a curve's control net (`a - 2b + c`), in EMU: the
+/// path-unit vector scaled onto the shape (`ext_emu` over the sub-path's own
+/// `(w, h)` box) and divided by `div`.
+fn emu_vec(
+    a: (i64, i64),
+    b: (i64, i64),
+    c: (i64, i64),
+    (w, h): (i64, i64),
+    ext_emu: (i64, i64),
+    div: i64,
+) -> (f64, f64) {
+    #[allow(clippy::cast_precision_loss)]
+    let axis = |a: i64, b: i64, c: i64, ext: i64, boxed: i64| -> f64 {
+        (a - 2 * b + c) as f64 * ext as f64 / (boxed as f64 * div as f64)
+    };
+    (
+        axis(a.0, b.0, c.0, ext_emu.0, w),
+        axis(a.1, b.1, c.1, ext_emu.1, h),
+    )
+}
+
+/// How many chords flatten a cubic Bezier to within [`CUSTOM_FLATNESS_EMU`]
+/// of itself, given the two second differences `d1`, `d2` of its control net
+/// in EMU (`p0 - 2 c1 + c2`, `c1 - 2 c2 + p3`).
+///
+/// A chord of `n` equal parameter steps leaves the curve by at most
+/// `max|B''| / (8 n^2)`, and `|B''| <= 6 max(|d1|, |d2|)`, so
+/// `n >= sqrt(3 max(|d1|, |d2|) / (4 flatness))`. Never fewer than
+/// [`CUSTOM_CURVE_CHORDS`] and never more than [`CUSTOM_CURVE_CHORDS_MAX`].
+/// Only `sqrt` and multiplications, which IEEE-754 rounds exactly, so the
+/// count is the same on every platform.
+fn curve_chords(d1: (f64, f64), d2: (f64, f64)) -> i64 {
+    let mag = |d: (f64, f64)| (d.0 * d.0 + d.1 * d.1).sqrt();
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let need = (0.75 * mag(d1).max(mag(d2)) / CUSTOM_FLATNESS_EMU as f64)
+        .sqrt()
+        .ceil() as i64;
+    need.clamp(CUSTOM_CURVE_CHORDS, CUSTOM_CURVE_CHORDS_MAX)
+}
+
+/// Flatten one cubic Bezier into `n` straight chords ([`curve_chords`]),
 /// appending the chord *endpoints* (`t = 1/n .. 1`) — the start point is
 /// the path's existing current point and is already recorded.
 ///
@@ -2351,11 +2356,12 @@ fn flatten_cubic(
     c2: (i64, i64),
     p3: (i64, i64),
     (w, h): (i64, i64),
+    chords: i64,
     out: &mut Vec<PathVertex>,
 ) -> Option<()> {
-    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n = i128::from(chords);
     let n3 = n * n * n;
-    for k in 1..=CUSTOM_CURVE_CHORDS {
+    for k in 1..=chords {
         let k = i128::from(k);
         let u = n - k;
         let num = |a: i64, b: i64, c: i64, d: i64| -> i128 {
@@ -2424,11 +2430,12 @@ fn flatten_quad(
     c: (i64, i64),
     p2: (i64, i64),
     (w, h): (i64, i64),
+    chords: i64,
     out: &mut Vec<PathVertex>,
 ) -> Option<()> {
-    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n = i128::from(chords);
     let n3 = n * n * n;
-    for k in 1..=CUSTOM_CURVE_CHORDS {
+    for k in 1..=chords {
         let k = i128::from(k);
         let u = n - k;
         // u^3*p0 + u^2*k*(p0 + 2c) + u*k^2*(p2 + 2c) + k^3*p2 -- the
@@ -5624,6 +5631,194 @@ mod tests {
                 (r2 - want).abs() < want / 500,
                 "vertex ({x},{y}) is not on the arc's own circle"
             );
+        }
+    }
+
+    /// The largest gap, in EMU, between the TRUE curve (`curve(t)`, `t` in `0..=1`, sampled 4,000 times) and the polyline through `poly`.
+    fn max_gap_to_polyline(curve: impl Fn(f64) -> (f64, f64), poly: &[(f64, f64)]) -> f64 {
+        let seg_dist = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+        };
+        (0..=4000)
+            .map(|i| {
+                let p = curve(f64::from(i) / 4000.0);
+                poly.windows(2)
+                    .map(|w| seg_dist(p, w[0], w[1]))
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// One contour's vertices in EMU, from the x100_000 fractions of a square path box `box_emu` wide.
+    fn contour_emu(
+        pts: &[(i32, i32)],
+        contours: &[CustomContour],
+        which: usize,
+        box_emu: f64,
+    ) -> Vec<(f64, f64)> {
+        let start: usize = contours[..which].iter().map(|c| c.span()).sum();
+        pts[start..start + contours[which].span()]
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    f64::from(x) * box_emu / 100_000.0,
+                    f64::from(y) * box_emu / 100_000.0,
+                )
+            })
+            .collect()
+    }
+
+    /// A tenth of a pixel at scale 1 (952.5 EMU), the flatness every curve of a `custGeom` is held to: a chord a tenth of a pixel off its curve is
+    /// invisible under the corpus metric's sigma-2 blur, an 8-chord quarter circle 600 px wide (2.9 px off) is not.
+    const FLAT_EMU: f64 = 1_000.0;
+
+    /// A cubic Bezier is flattened into as many chords as its size needs, not a fixed eight. **A quarter circle of radius 600 px** (5,715,000 EMU,
+    /// the standard four-control-point approximation) drawn in eight chords leaves each chord 2.9 px off its curve -- the faceted edge of the
+    /// `lo_oox_tdf144742_funnel` custGeom funnel; held to [`FLAT_EMU`] it takes about sixty. The true curve is evaluated independently here from
+    /// the Bernstein form.
+    #[test]
+    fn cust_geom_path_holds_a_large_cubic_bezier_within_a_tenth_of_a_pixel() {
+        let r = 5_715_000.0_f64;
+        let k = 0.552_284_749_8 * r;
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="5715000" h="5715000"><a:moveTo><a:pt x="5715000" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="5715000" y="3156308"/><a:pt x="3156308" y="5715000"/><a:pt x="0" y="5715000"/></a:cubicBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_path(&bag, (5_715_000, 5_715_000)),
+            "a large cubic quarter circle",
+        );
+        let poly = contour_emu(&pts, &contours, 0, r);
+        let bez = |t: f64| {
+            let u = 1.0 - t;
+            let at = |a: f64, b: f64, c: f64, d: f64| {
+                u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+            };
+            (at(r, r, k, 0.0), at(0.0, k, r, r))
+        };
+        let gap = max_gap_to_polyline(bez, &poly);
+        assert!(
+            gap <= FLAT_EMU,
+            "{} chords leave the curve {gap:.0} EMU ({:.2} px) off, more than {FLAT_EMU} EMU",
+            poly.len() - 1,
+            gap / 9_525.0
+        );
+    }
+
+    /// An `a:arcTo` takes the chord step its own radius needs. **A full circle 300 px in radius** (2,857,500 EMU) at the old finest step, 5.625
+    /// degrees, leaves each chord 3,400 EMU (0.36 px) off the circle; at 2.5 degrees it is 680 EMU. Every vertex stays on the circle and each
+    /// chord's midpoint within [`FLAT_EMU`] of it.
+    #[test]
+    fn cust_geom_path_holds_a_large_arc_within_a_tenth_of_a_pixel() {
+        let r = 2_857_500.0_f64;
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="5715000" h="5715000"><a:moveTo><a:pt x="5715000" y="2857500"/></a:moveTo><a:arcTo wR="2857500" hR="2857500" stAng="0" swAng="21600000"/><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_path(&bag, (5_715_000, 5_715_000)),
+            "a large full circle arc",
+        );
+        let poly = contour_emu(&pts, &contours, 0, 5_715_000.0);
+        let radial = |p: (f64, f64)| ((p.0 - r).powi(2) + (p.1 - r).powi(2)).sqrt();
+        for (i, p) in poly.iter().enumerate() {
+            assert!(
+                (radial(*p) - r).abs() < 100.0,
+                "vertex {i} is off the circle"
+            );
+        }
+        for (i, w) in poly.windows(2).enumerate() {
+            let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+            let sag = r - radial(mid);
+            assert!(
+                sag <= FLAT_EMU,
+                "chord {i} of {} cuts the circle by {sag:.0} EMU ({:.2} px), more than {FLAT_EMU} EMU",
+                poly.len() - 1,
+                sag / 9_525.0
+            );
+        }
+    }
+
+    /// An arc in a TINY path box is not snapped onto that box's unit grid. `lo_sd_cshapes` writes `flowChartMagneticDisk` out as `custGeom` with
+    /// `<a:path w="6" h="6">` and `<a:arcTo wR="3" hR="1" ...>`: rounding every flattened vertex to a whole unit of a 6 x 6 box leaves a handful
+    /// of distinct points, which at a fine chord step collapsed the cylinder into a box (and at the old 22.5 degrees a crude octagon). Each
+    /// vertex now goes to its x100_000 fraction from its exact position, the way the Bezier flattener does it, so the half ellipse is smooth
+    /// and every vertex sits on it.
+    #[test]
+    fn cust_geom_path_does_not_snap_an_arc_in_a_tiny_path_box_onto_its_unit_grid() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="6" h="6"><a:moveTo><a:pt x="0" y="1"/></a:moveTo><a:arcTo wR="3" hR="1" stAng="10800000" swAng="10800000"/><a:lnTo><a:pt x="6" y="5"/></a:lnTo><a:arcTo wR="3" hR="1" stAng="0" swAng="10800000"/><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (400_000, 400_000)), "a disc");
+        assert_eq!(contours.len(), 1);
+        let on = |p: (i32, i32), cy: f64| -> f64 {
+            // The ellipse centred (3, cy) with radii (3, 1) in the 6 x 6 box, as a normalised radius.
+            let (x, y) = (
+                f64::from(p.0) * 6.0 / 100_000.0,
+                f64::from(p.1) * 6.0 / 100_000.0,
+            );
+            (((x - 3.0) / 3.0).powi(2) + ((y - cy) / 1.0).powi(2)).sqrt()
+        };
+        // The first half ellipse is centred at y = 1, the second at y = 5; each has many vertices, none off it.
+        let first: Vec<_> = pts
+            .iter()
+            .copied()
+            .take_while(|&(_, y)| y <= 100_000 / 6 + 1)
+            .collect();
+        assert!(
+            first.len() > 20,
+            "the top arc keeps its chords, got {}",
+            first.len()
+        );
+        for &p in &pts[..first.len()] {
+            assert!(
+                (on(p, 1.0) - 1.0).abs() < 0.002,
+                "vertex {p:?} is off the top ellipse"
+            );
+        }
+        let distinct: std::collections::BTreeSet<_> = pts.iter().copied().collect();
+        assert!(
+            distinct.len() > 40,
+            "a smooth disc has dozens of distinct vertices, a grid-snapped one a handful: {}",
+            distinct.len()
+        );
+    }
+
+    /// **How many other contours a shape has must not coarsen an arc.** The flattening used to be fitted to a vertex budget -- twelve contours
+    /// (one past the eleven it allowed) fell back to the COARSEST step, 22.5 degrees, so a circle 150 px in radius was drawn as a 16-gon whose
+    /// chords cut 27,000 EMU (2.8 px) deep: the faceted purple arc of `lo_sd_slide-section-test`'s slide 8. The vertices live in a side table
+    /// with no capacity now, so the budget is gone and the radius alone picks the step.
+    #[test]
+    fn cust_geom_path_keeps_every_arc_fine_however_many_contours_the_shape_has() {
+        let r = 1_428_750.0_f64;
+        let one = r#"<a:path w="5715000" h="5715000"><a:moveTo><a:pt x="2857500" y="1428750"/></a:moveTo><a:arcTo wR="1428750" hR="1428750" stAng="0" swAng="21600000"/><a:close/></a:path>"#;
+        let xml = format!(
+            "<a:custGeom><a:pathLst>{}</a:pathLst></a:custGeom>",
+            one.repeat(12)
+        );
+        let bag = bag_with(xml.as_bytes());
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_path(&bag, (5_715_000, 5_715_000)),
+            "twelve circles",
+        );
+        assert_eq!(contours.len(), 12);
+        for which in [0, 11] {
+            let poly = contour_emu(&pts, &contours, which, 5_715_000.0);
+            let c = (r, r); // the arc's start (2857500, 1428750) is r to the right of its centre
+            let radial = |p: (f64, f64)| ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt();
+            for w in poly.windows(2) {
+                let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+                let sag = r - radial(mid);
+                assert!(
+                    sag <= FLAT_EMU,
+                    "contour {which}: a chord cuts its circle by {sag:.0} EMU, more than {FLAT_EMU} EMU"
+                );
+            }
         }
     }
 

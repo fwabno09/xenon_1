@@ -4,6 +4,47 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A `custGeom` curve is flattened to a tenth of a pixel, not to a vertex budget (18 slides, none worse, corpus
+  518.259 -> 516.641; behind LibreOffice 21 -> 20)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
+  merged). **Found from the LibreOffice list** (this loop's target: every slide LibreOffice still beats): the `custGeom`
+  funnel of `lo_oox_tdf144742_funnel` and the big purple arc of `lo_sd_slide-section-test` slide 8 drew as visible
+  polygons (8 to 16 chords a quarter turn) where PowerPoint and LibreOffice draw a smooth curve. **Cause**: two rules
+  from when `PathKind::CustomPolygon` held its vertices in a 128-entry array. A cubic was always 8 chords
+  (`CUSTOM_CURVE_CHORDS`, measured on `lo_sd_cshapes`' small shapes: a quarter circle 600 px in radius sits 3.1 px off its
+  curve), and an `a:arcTo` took ONE chord step for the whole shape, the finest of 5.6 / 7.5 / 11.25 / 15 / 22.5 degrees
+  whose total fitted `CUSTOM_POLYGON_MAX_POINTS` and `_CONTOURS`, with the COARSEST (22.5 degrees: chords 2.8 px deep on
+  a circle 150 px in radius) as the answer for a shape that fitted none. The vertices have lived in a side table with no
+  capacity for a while, so the budget decided nothing but smoothness. **Rule now**: a cubic gets
+  `n = clamp(ceil(sqrt(0.75 max|d| / flatness)), 8, 512)` chords (`d` its control net's second differences in EMU: a chord
+  of `n` equal steps misses by at most `max|B''| / 8n^2`, `|B''| <= 6 max|d|`), and each arc the coarsest of 1.5 / 2 / 2.5 /
+  3 / 3.75 / 4.5 / 5.625 degrees whose chord sagitta stays within `CUSTOM_FLATNESS_EMU` = 900 EMU (0.094 px; a sigma-2 blur
+  cannot see a tenth of a pixel) at its OWN radius (`custom_arc_step_60k`). A small curve keeps its 8 chords and a small
+  arc its 5.625 degrees, so a shape with neither is untouched. **The A/B found a second bug under the first**:
+  `arc_to_points_emu` rounded every vertex to a whole unit of the PATH box, and the presets LibreOffice writes out as
+  `custGeom` declare `<a:path w="6" h="6">` (`wR="3" hR="1"`): at 22.5 degrees the snapped half ellipse was a crude
+  octagon, at the finer step the extra vertices collapsed onto the same few grid points and `flowChartMagneticDisk`'s
+  cylinder became a box (cshapes +0.025). Vertices now go to their x100_000 fractions from their EXACT positions, the
+  way the Bezier flattener already does it (`arc_to_points_exact`), and the next arc starts from the exact end of the
+  last one. **Corpus, all 3,383 points: 3,365 byte-identical, 18 changed, all better (or +0.0000)**:
+  `lo_sd_slide-section-test` s8 0.486 -> 0.125 (LibreOffice 0.418: now AHEAD), `slide-sections` s1-s6 -0.10 to -0.21 each,
+  `tdf153008-srcRect-smallNegBound` 0.190 -> 0.074, `slide-section-test_s12` 0.919 -> 0.834, the funnel 0.319 -> 0.265,
+  `lo_sd_cshapes` 1.914 -> 1.868. **The funnel is still behind LibreOffice (0.265 vs 0.204) and what is left is not
+  its curves**: both of its shapes (preset and `custGeom`) now score the same (0.132 each) and sit about 0.45 px higher
+  than PowerPoint's (coverage-weighted centroids 320.13 / 320.05 against 320.54 for both of PowerPoint's; LibreOffice
+  320.58): the engine snaps the shape's top to a whole pixel (113.386 -> 113), PowerPoint's top edge is at about 113.25
+  and its bottom at 491.5. That slide's size, 8,640,763 x 5,759,450 EMU, is not a whole number of pixels (907.17 x
+  604.67; PowerPoint exports 907 x 605, a per-axis stretch of 0.99982 x 1.00055 that the engine, at a flat 9,525 EMU a
+  pixel, does not apply): 60 of the 3,383 scored slides (43.06 of the blur) have such a size. Not measured yet: a
+  controlled deck at that size would say whether PowerPoint stretches, snaps, or both. Tests (red before): a cubic
+  quarter circle 600 px in radius within 1,000 EMU of the true Bernstein curve (8 chords were 29,264 EMU off), a full
+  circle 300 px in radius with every chord's sagitta within 1,000 EMU (3,609 off), twelve circles in one shape each held
+  to it (27,453 off), and `w="6" h="6"` half ellipses that stay on their ellipse with dozens of distinct vertices. Full
+  workspace WITH the corpus linked: 3,526 pass, 11 fail, the same 11 names as at the parent (`a_charts_own_theme_override...`,
+  `real_file_edit_*` x 2, `real_world_gradient_stroked_outline...`, `real_world_hanging_indent...`, `smartart_org_chart2`,
+  `tdf114848` bold wordart, `alterman` italic, `bug68703`, `pptx2svg` x 2). **Tools**: `tools/fidelity-loop/` now holds the
+  measurement harness (metric, corpus render, A/B, LibreOffice comparison, patch/format helpers) that a temp cleanup
+  wiped twice; its README records the one trap (the metric's blur kernel is `truncate=3.0`, scipy's default 4.0 scores
+  the same tip 517.667 and re-bases the whole history).
 - **A literal Tab goes to its stop: default stops every `defTabSz`, `a:tabLst` stops (left, right, centre), the hanging
   indent's `marL` (6 slides, none worse, corpus 525.500 -> 518.259)** (branch `fidelity/vertical-glyph-fit`, on the
   entries below; not merged). **Found from the worst-slide list**: `GeomLec1` slide 4 (3.23), four lines that start

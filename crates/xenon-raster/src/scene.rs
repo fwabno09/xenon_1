@@ -2035,10 +2035,10 @@ impl Default for CustomContour {
 /// outlined "2" and "3" rendered as solid filled squares.
 ///
 /// A `Vec` in a side table removes the cap without growing `PathKind`.
-/// The capacity constants survive as a *quality budget* for
-/// [`CUSTOM_ARC_STEPS_60K`]'s chord-step chooser (see
-/// `xenon_core::shape_kind::cust_geom_path`), which is a different job
-/// from a storage limit and is the only job they were ever measured for.
+/// The capacity constants survive only for the inline arrays that other
+/// producers still fill (the `legacyWireframe` outline, chart polygons):
+/// a `custGeom`'s curves are flattened by [`CUSTOM_FLATNESS_EMU`], not by a
+/// vertex budget.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CustomPath {
     /// Every contour's vertices, concatenated in authored order, as
@@ -2108,13 +2108,13 @@ impl CustomPath {
 /// its slide master's marks. The vertices now live in a [`CustomPath`]
 /// side table with no cap, so nothing is rejected for being too complex.
 ///
-/// What survives is the one job this number was actually *measured* for:
-/// `a:arcTo` is the only op whose vertex cost is a free parameter, and
-/// the chooser walks [`CUSTOM_ARC_STEPS_60K`] finest-first and takes the
-/// first step landing within this budget. That keeps a two-arc shape
-/// smooth and a twelve-arc shape affordable — and, because the rule is
-/// unchanged, every arc-bearing shape picks exactly the step it picked
-/// before.
+/// What survived for a while was the one job this number was actually
+/// *measured* for: `a:arcTo` is the only op whose vertex cost is a free
+/// parameter, and the chooser walked the arc steps finest-first and took
+/// the first one landing within this budget. That is gone too: a shape
+/// that spent its budget was drawn with the COARSEST step, which facets a
+/// large arc visibly (see [`CUSTOM_FLATNESS_EMU`]), and the vertices have
+/// no capacity to protect. [`custom_arc_step_60k`] chooses by radius.
 ///
 /// **Raised from 64 to 128 when `a:arcTo` landed, and the reason is
 /// arithmetic rather than taste.** 64 was measured against
@@ -2127,9 +2127,8 @@ impl CustomPath {
 /// `moveTo`s — needs 68, and at 64 it fell back to a solid rectangle
 /// while PowerPoint drew a funnel.
 ///
-/// A shape that fits no step's budget is **no longer rejected**: it is
-/// re-flattened at the coarsest step and drawn. A curve-free shape is
-/// unaffected by the step entirely, so it simply draws at full detail.
+/// A shape over this many vertices is **not rejected and not coarsened**:
+/// it is drawn at the flatness its curves need.
 pub const CUSTOM_POLYGON_MAX_POINTS: usize = 128;
 
 /// The contour half of the same chord-step budget — see
@@ -2498,6 +2497,31 @@ pub fn arc_to_points_emu(
     step_60k: i32,
 ) -> Vec<(i64, i64)> {
     #[allow(clippy::cast_precision_loss)]
+    let from = (from.0 as f64, from.1 as f64);
+    arc_to_points_exact(wr, hr, st_60k, sw_60k, from, step_60k)
+        .into_iter()
+        .map(|(x, y)| (round_f64_emu(x), round_f64_emu(y)))
+        .collect()
+}
+
+/// [`arc_to_points_emu`] without the rounding to a whole authored unit: the sweep's vertices, excluding the start point, at full precision.
+///
+/// **Why a variant, not a finer unit.** A path declares its own box (`<a:path w="6" h="6">` for every preset `lo_sd_cshapes` writes out as
+/// `custGeom`), and its arc radii are in that box's units (`wR="3" hR="1"`). Rounding each vertex to a whole unit snaps a flattened half
+/// ellipse onto a 6 x 6 grid, which is harmless at 22.5 degrees (eight vertices, a crude octagon) and ruinous at 5.625 (the extra vertices
+/// collapse onto the same few grid points and the cylinder of `flowChartMagneticDisk` became a box). The caller converts each exact vertex
+/// to its x100_000 box fraction itself, as the Bezier flattener does ("rounded once, straight from the exact value"), and takes the start
+/// of the next arc from the exact end of this one.
+#[must_use]
+pub fn arc_to_points_exact(
+    wr: i64,
+    hr: i64,
+    st_60k: i32,
+    sw_60k: i32,
+    from: (f64, f64),
+    step_60k: i32,
+) -> Vec<(f64, f64)> {
+    #[allow(clippy::cast_precision_loss)]
     let (wrf, hrf) = (wr as f64, hr as f64);
     if !(wrf > 0.0) || !(hrf > 0.0) {
         return Vec::new(); // degenerate radii: no arc to draw
@@ -2523,8 +2547,7 @@ pub fn arc_to_points_emu(
     };
 
     let (sx, sy) = offset(st_60k);
-    #[allow(clippy::cast_precision_loss)]
-    let (cx, cy) = (from.0 as f64 - sx, from.1 as f64 - sy);
+    let (cx, cy) = (from.0 - sx, from.1 - sy);
 
     let step = step_60k.max(TABLE_STEP_60K);
     let span = sw_60k.saturating_abs();
@@ -2537,49 +2560,52 @@ pub fn arc_to_points_emu(
         // states, so a following `a:lnTo` starts where the file says.
         let advanced = k.saturating_mul(step).min(span);
         let (dx, dy) = offset(st_60k.saturating_add(sign * advanced));
-        out.push((round_f64_emu(cx + dx), round_f64_emu(cy + dy)));
+        out.push((cx + dx, cy + dy));
     }
     out
 }
 
-/// The chord steps [`arc_to_points_emu`] is offered for a `custGeom`
-/// arc, **finest first**, in 60000ths of a degree — `5.625°`, `7.5°`,
-/// `11.25°`, `15°`, `22.5°`, i.e. 16, 12, 8, 6 and 4 chords per quarter
-/// turn.
+/// How far a flattened `custGeom` curve may stray from the true curve, in EMU: 900, a tenth of a pixel at scale 1 (9,525 EMU to the pixel).
 ///
-/// **Why a list and not a constant.** A preset arc is tessellated at
-/// paint time and can spend as many vertices as it likes, so it takes
-/// [`ARC_MAX_STEP_60K`]'s `3°` bound. A `custGeom` arc has to fit, with
-/// every other op in its shape, inside [`CUSTOM_POLYGON_MAX_POINTS`] —
-/// and an overflowing shape is not drawn coarsely, it is not drawn at
-/// all and falls back to its bounding box. At `3°` a single full-circle
-/// `a:arcTo` is 120 vertices on its own, so one fixed fine step would
-/// mean no arc-heavy `custGeom` ever resolves; one fixed coarse step
-/// would facet the simple shapes that could easily have afforded better.
-/// `xenon_core::shape_kind::cust_geom_kind` therefore walks this list and
-/// keeps the **first** step whose flattening fits, so every shape gets
-/// the best density it can afford and complexity costs smoothness
-/// instead of costing the whole shape.
-///
-/// **Bounded, not asserted:** a chord's deviation from the true ellipse
-/// is at most `Rmax·(1 − cos(step/2))`, which over this list runs
-/// `0.0012·Rmax` to `0.019·Rmax`. The largest arc in this corpus has
-/// `Rmax ≈ 180px` at scale 1.0, so the finest step holds it inside
-/// `0.22px` and even the coarsest inside `3.4px` — and a shape only
-/// reaches the coarse end by having many arcs, which in this corpus
-/// means many *small* ones.
-///
-/// Unlike [`arc_step_60k`] these do not tighten with eccentricity. That
-/// scaling would double the chord count on the 2:1 ellipses this corpus
-/// actually contains, and the `Rmax` bound above already holds
-/// regardless of the ratio.
-pub const CUSTOM_ARC_STEPS_60K: [i32; 5] = [337_500, 450_000, 675_000, 900_000, 1_350_000];
+/// **Why a tenth of a pixel.** The corpus metric blurs both renders with a sigma of 2 px before it compares them, so a chord a tenth of a
+/// pixel off its curve is invisible to it, and one more than a pixel off is not. The old rule was not a flatness at all: eight chords per
+/// Bezier whatever its size and, for an arc, the finest step that kept the whole shape inside a vertex budget -- a budget that exists no
+/// longer, because the vertices live in a [`CustomPath`] side table with no capacity. Eight chords on a quarter circle 600 px in radius leave
+/// each one 3.1 px off its curve; the `custGeom` funnel of `lo_oox_tdf144742_funnel` and the big arc of `lo_sd_slide-section-test` slide 8
+/// (twelve contours, so the coarsest step: 22.5 degrees, 2.8 px deep chords on a circle 150 px in radius) drew as visible polygons.
+pub const CUSTOM_FLATNESS_EMU: i64 = 900;
+
+/// The chord steps [`arc_to_points_emu`] may be given for a `custGeom` arc, finest first, in 60000ths of a degree: 1.5, 2, 2.5, 3, 3.75, 4.5
+/// and 5.625 degrees. Every one is a whole multiple of the 0.25 degree sine table's own step, so each vertex is a table entry.
+/// [`custom_arc_step_60k`] picks the coarsest one whose chords stay within [`CUSTOM_FLATNESS_EMU`] of the arc, so a small arc keeps the
+/// 5.625 degrees it always had and a large one gets what it needs.
+pub const CUSTOM_ARC_STEPS_60K: [i32; 7] =
+    [90_000, 120_000, 150_000, 180_000, 225_000, 270_000, 337_500];
+
+/// `1 - cos(step / 2)` for each of [`CUSTOM_ARC_STEPS_60K`], in millionths of the arc's radius, rounded up: the deepest a chord of that step can
+/// cut into a circle of radius `r` is `r * ppm / 1_000_000`.
+const CUSTOM_ARC_SAGITTA_PPM: [i64; 7] = [86, 153, 238, 343, 536, 771, 1_205];
+
+/// The chord step, in 60000ths of a degree, that flattens an arc of radius `radius_emu` (the larger semi-axis of an elliptical one) to within
+/// [`CUSTOM_FLATNESS_EMU`]: the coarsest of [`CUSTOM_ARC_STEPS_60K`] that does, the finest if none does. Integer arithmetic only, so it is the
+/// same on every platform.
+#[must_use]
+pub fn custom_arc_step_60k(radius_emu: i64) -> i32 {
+    let budget = i128::from(CUSTOM_FLATNESS_EMU) * 1_000_000;
+    CUSTOM_ARC_STEPS_60K
+        .iter()
+        .zip(CUSTOM_ARC_SAGITTA_PPM)
+        .rev()
+        .find(|&(_, ppm)| i128::from(radius_emu.max(0)) * i128::from(ppm) <= budget)
+        .map_or(CUSTOM_ARC_STEPS_60K[0], |(&step, _)| step)
+}
 
 /// Round one arc vertex to a whole authored unit, half away from zero —
 /// the same rule `xenon_layout::math::round_emu` applies, expressed for a
 /// value that is already a `f64` because the arc's own closed form is.
 #[allow(clippy::cast_possible_truncation)]
-fn round_f64_emu(v: f64) -> i64 {
+#[must_use]
+pub fn round_f64_emu(v: f64) -> i64 {
     if v >= 0.0 {
         (v + 0.5).floor() as i64
     } else {
