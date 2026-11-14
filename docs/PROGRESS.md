@@ -4,6 +4,21 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A Wingdings `v` bullet is drawn as its four diamonds (2 slides, none worse, corpus 515.193 -> 515.082; behind
+  LibreOffice 19 -> 18)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). The second half of
+  `lo_sd_rightToLeftParagraph` (0.107 after the kerning, LibreOffice 0.079): its `a:buChar char="v"` in Wingdings is four
+  small diamonds in PowerPoint's export and a plain letter "v" in the engine (366 to 381 against 352 to 378). The bullet
+  table's own mechanism, `known_symbol_font_bullet_outline`, paints a measured polygon with the real glyph's advance and
+  sidesteps the stand-in face's metrics that sank the two earlier experiments with a `v` row (their doc paragraph, which
+  also blamed the hanging indent, is annotated). The mark is four rotated squares, half-diagonal 300 units, centres 440
+  apart on a 45 degree lattice, advance 1825/2048 em, ink 173 to 1653 across and 0 to 1480 up: the numbers of a real
+  `wingding.ttf` `uniF076` read to confirm the shape PowerPoint paints (27 x 27 px at 28 pt), the table's established
+  practice. Both spellings (`v`, `U+F076`) reach it; any other face's `v` still paints the letter. **Corpus, all 3,383
+  points: 3,381 byte-identical, 2 changed, both better**: `lo_sd_rightToLeftParagraph` 0.107 -> 0.024 (LibreOffice 0.079:
+  now AHEAD), `cooper` slide 12 1.045 -> 1.017. Tests (red before): the table row (both spellings, 4 contours, advance
+  1825, other faces unmapped) and `tests/render_wingdings_bullet_e2e.rs` (the mark at columns 352 to 378, about 27 x 27 px,
+  read from PowerPoint's export; 366 to 381 and a 15 px letter before). Full workspace WITH the corpus linked: 3,536 pass, the
+  same 11 failing names as at the parent.
 - **Adjacent runs of one face are kerned across their boundary, as one string (5 slides, none worse, corpus 515.349
   -> 515.193)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
   list**: `lo_sd_rightToLeftParagraph` (0.140 against 0.079) authors its 28 pt bold word as two runs, `T` and `ext`, that

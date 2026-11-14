@@ -1843,6 +1843,13 @@ pub fn typeface_is_heavy(typeface: &str) -> bool {
 /// text to its left, where this engine puts it at the left in the
 /// ordinary hanging-indent position.
 ///
+/// **Superseded for the `v` row**: the mark is now drawn as geometry
+/// ([`WINGDINGS_FOUR_DIAMONDS`], four diamonds with the real glyph's own
+/// advance, `0.891` em), which sidesteps the stand-in face's metrics that
+/// sank both experiments above; `lo_sd_rightToLeftParagraph` went 0.1066 ->
+/// 0.0243 with it (the text half of that fixture's gap was the cross-run
+/// kerning, not the hanging indent).
+///
 /// poi_pptx2svg.pptx` slide1 (`a:buFont typeface="Wingdings"`/`a:buChar
 /// char="U+272D"` OUTLINED BLACK STAR) looks superficially similar (same
 /// `a:buFont` typeface, same dingbat-ish territory) but is mechanically
@@ -2051,6 +2058,30 @@ pub static WINGDINGS_BLACK_CIRCLE: SymbolBulletOutline = SymbolBulletOutline {
     advance: 1529,
 };
 
+/// `Wingdings` raw byte `0x76`'s own mark, as geometry: four equal diamonds, one at each point of a diamond (a black diamond with a white X cut through it).
+///
+/// **Frame**: `1/`[`xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM`] of an em, `x` right from the pen origin, `y` up from the baseline, as the other marks.
+///
+/// **Where these numbers come from**: `Test_Examples/pptx/lo_sd_rightToLeftParagraph.pptx` authors `<a:buFont typeface="Wingdings"/><a:buChar char="v"/>` on a
+/// 28 pt paragraph, and PowerPoint's export (`PPTX_PNG's/lo_sd_rightToLeftParagraph/slide1.png`) paints four small diamonds, the ink 27 px wide (columns
+/// 352 to 378) at the bullet's own 37.3 px em. A real `wingding.ttf`'s `uniF076` outline, read only to confirm that shape and not to source it, is the
+/// same four rotated squares: each a half-diagonal of `300` units, their centres `440` units apart on a `45` degree lattice (`(473, 740)`, `(913, 1180)`,
+/// `(1353, 740)`, `(913, 300)`), ink from `x = 173` to `1653`, advance `1825` (`0.891` em). The engine drew the plain letter `v` of the bullet's stand-in face
+/// there. A bullet is painted at its own pen origin with the advance a right-to-left paragraph hangs it by, so the advance is not decoration here.
+const WINGDINGS_FOUR_DIAMONDS_CONTOURS: &[&[(i32, i32)]] = &[
+    &[(473, 440), (173, 740), (473, 1040), (774, 740)],
+    &[(913, 879), (613, 1180), (913, 1480), (1214, 1180)],
+    &[(1353, 440), (1053, 740), (1353, 1040), (1653, 740)],
+    &[(913, 0), (613, 300), (913, 600), (1213, 300)],
+];
+
+/// [`WINGDINGS_FOUR_DIAMONDS_CONTOURS`] as a paintable outline.
+pub static WINGDINGS_FOUR_DIAMONDS: SymbolBulletOutline = SymbolBulletOutline {
+    contours: WINGDINGS_FOUR_DIAMONDS_CONTOURS,
+    // The real glyph's own advance (`0.891` em).
+    advance: 1825,
+};
+
 /// One `a:buChar` bullet mark, drawn as **geometry** rather than fetched
 /// from a font — for the marks whose `a:buFont` names a symbol face this
 /// engine bundles no file for.
@@ -2123,6 +2154,9 @@ pub fn known_symbol_font_bullet_outline(
         // decks author it as the level-1 bullet of their master, so it
         // paints on 33 ground-truth slides.
         '\u{006C}' | '\u{F06C}' => Some(&WINGDINGS_BLACK_CIRCLE),
+        // Wingdings raw byte 0x76 (and its PUA twin) -- four small diamonds.
+        // `lo_sd_rightToLeftParagraph`'s right-to-left bullet.
+        '\u{0076}' | '\u{F076}' => Some(&WINGDINGS_FOUR_DIAMONDS),
         _ => None,
     }
 }
@@ -4960,6 +4994,20 @@ mod tests {
             known_symbol_font_bullet_outline("Wingdings", 'l'),
             known_symbol_font_bullet_outline("Wingdings", '\u{F06C}')
         );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_outline_maps_wingdings_v_to_four_diamonds() {
+        // Wingdings byte 0x76, authored raw (`v`, `lo_sd_rightToLeftParagraph`) or PUA-shifted (`U+F076`): one glyph, four diamonds.
+        for ch in ['v', '\u{F076}'] {
+            let got = known_symbol_font_bullet_outline("Wingdings", ch)
+                .unwrap_or_else(|| panic!("Wingdings {ch:?} has no drawn mark"));
+            assert_eq!(got.contours.len(), 4, "four separate diamonds");
+            assert_eq!(got.advance, 1825);
+        }
+        // An ordinary `v` in any other face keeps painting the letter.
+        assert!(known_symbol_font_bullet_outline("Calibri", 'v').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings 3", 'v').is_none());
     }
 
     #[test]
