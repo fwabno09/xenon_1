@@ -2844,6 +2844,18 @@ fn end_para_rpr_sz_centipt(bag: &UnknownBag) -> Option<i32> {
     extract_own_attr(text, 0, "sz")?.parse().ok()
 }
 
+/// A run's `a:rPr/a:sym@typeface`, the symbol font its private-use characters are drawn from, read from the run's [`UnknownBag`] (`a:sym` is
+/// not in the typed `a:rPr` subset). `None` when the run authors none.
+fn run_sym_typeface(bag: &UnknownBag) -> Option<String> {
+    let bytes = bag
+        .entries()
+        .iter()
+        .find(|e| bag_element_local_name(&e.bytes) == Some(b"sym".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    extract_own_attr(text, 0, "typeface")
+}
+
 /// One paragraph's own `a:pPr/a:defRPr` source span, if it authored one.
 ///
 /// ECMA-376 §21.1.2.2.5: `a:defRPr` inside `a:pPr` carries the **default
@@ -6718,6 +6730,22 @@ fn resolve_paragraph_text_runs(
             // [`apply_caps`]' own doc comment records the corpus
             // measurement behind that.
             let display_text = apply_caps(&run.text, caps);
+            // A character of a symbol font (`a:rPr/a:sym`) is set in the glyph a bundled face has for it, at the symbol font's own advance:
+            // see [`crate::fonts::symbol_font_text_stand_in`].
+            let sym_mapped: Option<String> = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| run_sym_typeface(&p.unknown))
+                .and_then(|sym| {
+                    match crate::fonts::symbol_font_stand_in_text(&sym, &display_text) {
+                        std::borrow::Cow::Owned(mapped) => Some(mapped),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    }
+                });
+            let display_text = match sym_mapped {
+                Some(mapped) => std::borrow::Cow::Owned(mapped),
+                None => display_text,
+            };
             // `shapeable_text` strips any literal Tab before shaping (see
             // its own doc comment) -- `display_text` itself, stored on
             // `ResolvedTextRun::text` below, stays the real, unfiltered
@@ -7788,6 +7816,49 @@ mod tests {
         let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
         assert_eq!(runs.len(), 1, "one run: {runs:?}");
         assert_eq!(runs[0].text, "TODAY'S SESSION");
+    }
+
+    fn r_pr_with_sym(typeface: &str) -> RunProps {
+        let mut p = r_pr_with_latin("Arial");
+        p.latin = None;
+        p.unknown.push(
+            xenon_xml::emit::Anchor::AtStart,
+            format!("<a:sym typeface=\"{typeface}\"/>").into_bytes(),
+        );
+        p
+    }
+
+    /// A run whose `a:rPr` names a symbol font (`a:sym`) and holds a private-use character of it draws the glyph a bundled face has for it, set
+    /// at the symbol font's own advance (`lo_sd_tdf106638`: Wingdings `U+F0E0`, a right arrow; `GeomLec1` slide 7: Symbol `U+F0DE`, a double
+    /// arrow). Only the characters with a measured stand-in change; a plain run and an unmapped symbol keep their text.
+    #[test]
+    fn a_run_in_a_symbol_font_resolves_to_its_stand_in_character() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let texts = |text: &str, sym: Option<&str>| -> String {
+            let tree = ShapeTree {
+                shapes: vec![shape_with_body(
+                    "a#1",
+                    Some(text_body(vec![para_with_runs(vec![run_with(
+                        text,
+                        sym.map(r_pr_with_sym),
+                    )])])),
+                )],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+            assert_eq!(runs.len(), 1, "one run: {runs:?}");
+            runs[0].text.clone()
+        };
+        assert_eq!(texts("\u{F0E0} ", Some("Wingdings")), "\u{2192} ");
+        assert_eq!(texts("\u{F0DE} ", Some("Symbol")), "\u{21D2} ");
+        assert_eq!(texts("\u{F0E0} ", None), "\u{F0E0} ", "no a:sym: untouched");
+        assert_eq!(
+            texts("\u{F0E1} ", Some("Wingdings")),
+            "\u{F0E1} ",
+            "an unmeasured Wingdings code is left alone"
+        );
     }
 
     /// `cap="none"` authored on the run itself beats an inherited

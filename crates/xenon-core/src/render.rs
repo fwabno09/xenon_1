@@ -12870,6 +12870,11 @@ fn run_font_bytes(
     let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, substitute_bold, italic));
+    // A run that is a symbol (see [`crate::fonts::symbol_font_text_stand_in`]) is set in DejaVu Sans at the symbol font's advance, its space
+    // at the run's own face's.
+    if crate::fonts::text_is_symbol_stand_ins(text) {
+        return crate::fonts::symbol_stand_in_face(preferred, italic);
+    }
     crate::fonts::face_covering_text(preferred, text, substitute_bold, italic)
 }
 

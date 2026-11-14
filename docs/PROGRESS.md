@@ -4,6 +4,41 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A character of a symbol font (`a:sym`) in a text run is set in the glyph a bundled face has for it, at the symbol
+  font's own advance (2 slides, none worse, corpus 516.641 -> 515.349; behind LibreOffice 20 -> 19)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice list**:
+  `lo_sd_tdf106638` (0.443 against LibreOffice's 0.112) and `GeomLec1` slide 7 (2.84, in the engine's own worst list). A
+  run that names `<a:sym typeface="Wingdings"/>` holds a private-use character, `U+F000 | code` (`U+F0E0`, Wingdings'
+  right arrow; Symbol's `U+F0DE`, a double arrow), and no bundled face has it: the engine painted `.notdef` and advanced
+  by the box's width, which moved the rest of the line (7 px on the first slide, the whole second half of a line on the
+  second). The bullet tables (`known_symbol_font_bullet_outline`) answer for an `a:buChar`, not for text. **Rule**, the
+  bullet table's own policy (one measured, pixel-diffed fixture at a time, no bulk transcription of a symbol font): two
+  entries, Wingdings `U+F0E0` -> DejaVu Sans `U+2192` at 2006/2048 em and Symbol `U+F0DE` -> `U+21D2` at 2021/2048 em
+  (`fonts::symbol_font_text_stand_in`, advances read once from the installed `wingding.ttf` / `symbol.ttf`; nothing of
+  either ships). `a:sym` is mined from the run's `unknown` bag and the run's text replaced at resolution
+  (`text.rs`); a run made only of stand-ins and spaces (the shape PowerPoint writes: the symbol and the space typed after
+  it) is set in a face derived from DejaVu Sans (`fonts::symbol_stand_in_face`: the arrows at their real advances, the
+  space at the advance of the run's OWN latin face, because PowerPoint sets that space in the latin font), built once per
+  latin face through the same `hmtx` edit the Lucida / Palatino / Century Gothic faces use, so shaping, measuring,
+  wrapping and the painter's pen all agree. Hooked in `render::run_font_bytes`. **Which arrow**: every arrow glyph of DejaVu
+  Sans was set in as `U+F0E0` and the slide scored (`XENON_SYM_ARROW` experiment, removed). By soft IoU against PowerPoint's
+  arrow at the best offset `U+2794` wins (0.719, `U+2192` 0.521), but at the pen position the engine gives it the plain
+  arrow draws where PowerPoint's does (arrow region 0.0143 against 0.0155, slide 0.1107 against 0.1120), so `U+2192` is the
+  stand-in, a right arrow for a right arrow. **Lab** (`gen_symbol_decks.py`, `report_symbol.py`): one PowerPoint slide per
+  size, 10 to 48 pt, the arrow and the space then an "I", Wingdings and Symbol: pen = the glyph advances in master units
+  matches the export's "I" best (mean +0.68 px, 0 to +2, exact at 20 and 24 pt), the fonts' `hdmx` device advances next
+  (mean +0.75, -3 to +5) and a whole em last (+1.29): the real advance is the right one. **Open, and worth a look**: on
+  `lo_sd_tdf106638` alone, a one-em arrow (160 master units, not 157) scores 0.069 against 0.111, and every other size
+  says no; the line origin there is 70.17 px and the sentence's word starts sit 0 or 1 px right of the engine's in a
+  pattern a fractional origin would make, so the cause may be how a fractional line origin meets the per-glyph rounding
+  rather than anything about the arrow. **Corpus, all 3,383 points: 3,381 byte-identical, 2 changed, both better**:
+  `lo_sd_tdf106638` 0.443 -> 0.111 (LibreOffice 0.112: now AHEAD), `GeomLec1` s7 2.838 -> 1.879. Tests (red before): the
+  table (both entries, near misses return nothing), `symbol_font_stand_in_text`, the derived face's advances (arrow 2006,
+  Symbol's arrow 2021, space = the latin face's, built once per latin face), `a_run_in_a_symbol_font_resolves_to_its_stand_in_character`
+  (text.rs), and `tests/render_symbol_runs_e2e.rs` (the arrow's ink at 72..94 and the sentence's first column at 105, read from
+  PowerPoint's export; 98 and a box before); `render_e2e`'s `tdf106638` content test now expects the stand-in
+  character where it expected the private-use one. Full workspace WITH the corpus linked: the same 11 failing names as at
+  the parent, everything else passing.
 - **A `custGeom` curve is flattened to a tenth of a pixel, not to a vertex budget (18 slides, none worse, corpus
   518.259 -> 516.641; behind LibreOffice 21 -> 20)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not
   merged). **Found from the LibreOffice list** (this loop's target: every slide LibreOffice still beats): the `custGeom`

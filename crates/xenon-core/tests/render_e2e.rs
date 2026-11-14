@@ -5741,9 +5741,9 @@ fn real_world_lo_sd_tdf106638_slide1_subtitle_resolves_both_runs_of_its_sentence
     );
     let composed: String = sentence_runs.iter().map(|r| r.text.as_str()).collect();
     assert_eq!(
-        composed, "\u{f0e0} stratégique si la France veut se positionner",
-        "the paragraph's two runs (a lone leading Wingdings-PUA-glyph-plus-\
-         space run, then the real sentence), concatenated in run_index \
+        composed, "\u{2192} stratégique si la France veut se positionner",
+        "the paragraph's two runs (a lone leading Wingdings-arrow-plus-space run, U+F0E0 in the file and \
+         resolved to the glyph a bundled face draws for it, U+2192, then the real sentence), concatenated in run_index \
          order, must equal the full real sentence -- resolving only the \
          first run (or dropping the second) would silently lose the entire \
          visible sentence, the real content-loss bug this test guards \

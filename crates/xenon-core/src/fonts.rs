@@ -3098,6 +3098,143 @@ pub fn face_covering_text(
     preferred
 }
 
+/// One character of a legacy SYMBOL font (`a:rPr/a:sym`) in a TEXT run, and what this engine sets in its place.
+///
+/// **Not the bullet table's job.** [`known_symbol_font_bullet_outline`] and [`known_symbol_font_bullet_glyph_substitute`] answer for an
+/// `a:buChar`. A text run names its symbol font in `a:sym` and holds the glyph as a private-use character, `U+F000 | code` (`U+F0E0` is byte
+/// `0xE0` of Wingdings). No bundled face has those, so the run painted `.notdef` and advanced by the box's width, which moved the rest of
+/// the line (`lo_sd_tdf106638`: 7 px; `GeomLec1` slide 7: the whole second half of a line).
+///
+/// **Two entries, both measured on a real fixture, the same policy as the bullet table** (one confirmed, pixel-diffed case at a time, never a
+/// bulk transcription of a symbol font's encoding):
+///
+/// | font | code | glyph | stand-in | real advance | fixture |
+/// | --- | --- | --- | --- | --- | --- |
+/// | Wingdings | `U+F0E0` | right arrow | DejaVu Sans `U+2192` | 2006 / 2048 em | `lo_sd_tdf106638` slide 1 |
+/// | Symbol | `U+F0DE` | double right arrow | DejaVu Sans `U+21D2` | 2021 / 2048 em | `GeomLec1` slide 7 |
+///
+/// The stand-in is an arrow of DejaVu Sans (the one bundled face with arrow coverage), chosen against PowerPoint's own arrow on the fixture: every arrow of
+/// the Arrows, Dingbats and Miscellaneous Symbols and Arrows blocks was set in the engine as Wingdings' `U+F0E0` and the slide scored, and rasterised at 20 pt
+/// and scored by soft IoU against the export's arrow at its best offset. The two disagree: `U+2794` (HEAVY WIDE-HEADED RIGHTWARDS ARROW) has the closest ink
+/// (IoU 0.719, against 0.521 for `U+2192`) but sits and sizes worse at the pen position the engine gives it (the slide's arrow region 0.0155 against 0.0143, the
+/// whole slide 0.1120 against 0.1107); `U+2192`, a plain right arrow for a plain right arrow, is used because the engine draws it where PowerPoint's arrow is.
+/// The advance is the real font's, read once from `wingding.ttf` / `symbol.ttf` offline; nothing of either font ships.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolStandIn {
+    /// The character DejaVu Sans draws instead.
+    pub ch: char,
+    /// The real glyph's advance in 2,048ths of an em.
+    pub advance_2048: u16,
+}
+
+/// The [`SymbolStandIn`] for `ch` in the symbol font `typeface` (`a:sym@typeface`), or `None` for every other pair.
+#[must_use]
+pub fn symbol_font_text_stand_in(typeface: &str, ch: char) -> Option<SymbolStandIn> {
+    let t = typeface.trim_ascii();
+    if t.eq_ignore_ascii_case("Wingdings") && ch == '\u{F0E0}' {
+        Some(SymbolStandIn {
+            ch: SYMBOL_ARROW_WINGDINGS,
+            advance_2048: 2006,
+        })
+    } else if t.eq_ignore_ascii_case("Symbol") && ch == '\u{F0DE}' {
+        Some(SymbolStandIn {
+            ch: SYMBOL_ARROW_SYMBOL,
+            advance_2048: 2021,
+        })
+    } else {
+        None
+    }
+}
+
+/// DejaVu Sans's RIGHTWARDS ARROW, Wingdings' `U+F0E0`.
+const SYMBOL_ARROW_WINGDINGS: char = '\u{2192}';
+/// DejaVu Sans's RIGHTWARDS DOUBLE ARROW, Symbol's `U+F0DE`.
+const SYMBOL_ARROW_SYMBOL: char = '\u{21D2}';
+
+/// `text` with every character that has a [`SymbolStandIn`] in the symbol font `typeface` replaced by it.
+#[must_use]
+pub fn symbol_font_stand_in_text<'a>(typeface: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if !text
+        .chars()
+        .any(|c| symbol_font_text_stand_in(typeface, c).is_some())
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|c| symbol_font_text_stand_in(typeface, c).map_or(c, |s| s.ch))
+            .collect(),
+    )
+}
+
+/// Whether `text` is made of [`SymbolStandIn`] characters and spaces only, with at least one character: the shape of the run PowerPoint writes
+/// for a symbol (`U+F0E0` and the space typed after it). A run with letters in it is ordinary text and keeps its own face.
+#[must_use]
+pub(crate) fn text_is_symbol_stand_ins(text: &str) -> bool {
+    let mut any = false;
+    for c in text.chars() {
+        match c {
+            SYMBOL_ARROW_WINGDINGS | SYMBOL_ARROW_SYMBOL => any = true,
+            ' ' => {}
+            _ => return false,
+        }
+    }
+    any
+}
+
+/// The face a symbol run is set in: DejaVu Sans (its Oblique for an italic run) with the stand-in arrows at their real advances and the space
+/// at `latin`'s own, built once per `(latin, italic)`.
+///
+/// PowerPoint sets the symbol in the symbol font and the space typed after it in the run's latin font, so a run `U+F0E0 ` in Arial is the
+/// arrow's 2006/2048 em plus Arial's 569/2048; DejaVu's own space (651) would put the sentence after it 2.2 px late at 20 pt, and its own
+/// arrow advance (1716) 3.8 px early. Every path that reads the font's advances (shaping, measuring, wrapping, the painter's pen walk)
+/// agrees without being told, the way it does for the other derived faces. If an edit cannot be made the unedited DejaVu is returned.
+pub(crate) fn symbol_stand_in_face(latin: &'static [u8], italic: bool) -> &'static [u8] {
+    use xenon_layout::shape::Shaper;
+    static FACES: std::sync::Mutex<std::collections::BTreeMap<(usize, bool), &'static [u8]>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let base: &'static [u8] = if italic {
+        DEJAVU_SANS_ITALIC
+    } else {
+        DEJAVU_SANS_REGULAR
+    };
+    let key = (latin.as_ptr() as usize, italic);
+    let build = || -> Option<&'static [u8]> {
+        let glyph = |text: &str| -> Option<(u16, i64)> {
+            let run = xenon_layout::shape::RustybuzzShaper.shape(base, text)?;
+            let g = run.glyphs.first()?;
+            Some((u16::try_from(g.glyph_id).ok()?, g.x_advance))
+        };
+        let (latin_upem, _) = xenon_raster::glyph::font_summary(latin)?;
+        let space_latin = xenon_layout::shape::RustybuzzShaper
+            .shape(latin, " ")?
+            .glyphs
+            .first()?
+            .x_advance;
+        let to_2048 = |units: i64| -> Option<u16> {
+            u16::try_from((units * 2048 + i64::from(latin_upem) / 2) / i64::from(latin_upem)).ok()
+        };
+        let wingdings = symbol_font_text_stand_in("Wingdings", '\u{F0E0}')?;
+        let symbol = symbol_font_text_stand_in("Symbol", '\u{F0DE}')?;
+        let edits = [
+            (glyph(&wingdings.ch.to_string())?.0, wingdings.advance_2048),
+            (glyph(&symbol.ch.to_string())?.0, symbol.advance_2048),
+            (glyph(" ")?.0, to_2048(space_latin)?),
+        ];
+        let patched = with_advances(base, &edits)?;
+        Some(Box::leak(patched.into_boxed_slice()))
+    };
+    let Ok(mut faces) = FACES.lock() else {
+        return base;
+    };
+    if let Some(&face) = faces.get(&key) {
+        return face;
+    }
+    let face = build().unwrap_or(base);
+    faces.insert(key, face);
+    face
+}
+
 /// The outline correction ([`ItalicCorrection`]) that carries a bundled ITALIC face's glyphs onto where the authored face's own italic draws
 /// them, for the authored typefaces whose real italic was measured; `None` for the rest (and the caller applies it to an italic run only).
 ///
@@ -4597,6 +4734,89 @@ mod tests {
             "premise: Carlito really is narrower -- if this ever changes, \
              the test above stops proving anything"
         );
+    }
+
+    // -- symbol_font_text_stand_in: a character of a legacy symbol font (`a:sym`) in a TEXT run --
+
+    #[test]
+    fn symbol_font_text_stand_in_maps_the_two_confirmed_arrows_and_nothing_else() {
+        assert_eq!(
+            symbol_font_text_stand_in("Wingdings", '\u{F0E0}'),
+            Some(SymbolStandIn {
+                ch: '\u{2192}',
+                advance_2048: 2006
+            })
+        );
+        assert_eq!(
+            symbol_font_text_stand_in("symbol", '\u{F0DE}'),
+            Some(SymbolStandIn {
+                ch: '\u{21D2}',
+                advance_2048: 2021
+            })
+        );
+        // The same code in the other symbol font, another code in the same font, and a plain letter are not entries.
+        assert_eq!(symbol_font_text_stand_in("Symbol", '\u{F0E0}'), None);
+        assert_eq!(symbol_font_text_stand_in("Wingdings", '\u{F0DE}'), None);
+        assert_eq!(symbol_font_text_stand_in("Wingdings", 'a'), None);
+        assert_eq!(symbol_font_text_stand_in("Arial", '\u{F0E0}'), None);
+    }
+
+    #[test]
+    fn symbol_font_stand_in_text_replaces_only_mapped_characters() {
+        assert_eq!(
+            symbol_font_stand_in_text("Wingdings", "\u{F0E0} then \u{F0E1}"),
+            "\u{2192} then \u{F0E1}"
+        );
+        assert_eq!(
+            symbol_font_stand_in_text("Calibri", "\u{F0E0} "),
+            "\u{F0E0} ",
+            "a typeface that is not a symbol font leaves the text alone"
+        );
+    }
+
+    /// Wingdings' arrow is 2006/2048 em wide, DejaVu Sans's own arrows 1716: a run set in DejaVu with its own advance puts the text after the
+    /// arrow 3.8 px early at 20 pt (the line of `lo_sd_tdf106638`). The stand-in face gives the arrow the real advance and the space the
+    /// advance of the run's own (latin) face, because PowerPoint sets the space after a symbol in the run's latin font.
+    #[test]
+    fn the_symbol_stand_in_face_sets_the_arrow_at_the_real_advance_and_the_space_at_the_latin_faces(
+    ) {
+        use xenon_layout::shape::Shaper;
+        let shape = |font: &[u8], text: &str| -> Vec<(u32, i64)> {
+            xenon_layout::shape::RustybuzzShaper
+                .shape(font, text)
+                .expect("shapes")
+                .glyphs
+                .iter()
+                .map(|g| (g.glyph_id, g.x_advance))
+                .collect()
+        };
+        let latin = resolve_face(FontFamily::LiberationSans, false, false);
+        let face = symbol_stand_in_face(latin, false);
+        let got = shape(face, "\u{2192} \u{21D2}");
+        let space = shape(latin, " ")[0].1;
+        assert_eq!(got.len(), 3);
+        assert_ne!(got[0].0, 0, "the arrow is a real glyph, not .notdef");
+        assert_eq!(got[0].1, 2006, "Wingdings' arrow");
+        assert_eq!(got[1].1, space, "the latin face's space");
+        assert_eq!(got[2].1, 2021, "Symbol's double arrow");
+        // Built once per latin face.
+        assert!(std::ptr::eq(
+            face.as_ptr(),
+            symbol_stand_in_face(latin, false).as_ptr()
+        ));
+        assert!(!std::ptr::eq(
+            face.as_ptr(),
+            symbol_stand_in_face(resolve_face(FontFamily::Carlito, false, false), false).as_ptr()
+        ));
+    }
+
+    #[test]
+    fn text_is_symbol_stand_ins_only_when_every_visible_character_is_one() {
+        assert!(text_is_symbol_stand_ins("\u{2192} "));
+        assert!(text_is_symbol_stand_ins("\u{21D2}"));
+        assert!(!text_is_symbol_stand_ins(" "));
+        assert!(!text_is_symbol_stand_ins(""));
+        assert!(!text_is_symbol_stand_ins("\u{2192} next"));
     }
 
     // -- known_symbol_font_bullet_glyph_substitute: the one confirmed,
