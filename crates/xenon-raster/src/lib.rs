@@ -18,6 +18,7 @@
 
 pub mod backend;
 pub mod emf;
+pub mod gdip;
 pub mod glyph;
 pub mod image;
 pub mod placeholder;

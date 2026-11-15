@@ -4,6 +4,36 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's anti-aliasing is a flattened polygon on an 8 x 4 grid of point samples, and a filled ellipse takes it (264 slides, 263 better; corpus
+  511.780 -> 510.084; behind LibreOffice 15 -> 14)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
+  list**: `lo_sd_slide-section-test_s13` (0.1042 against 0.1036), whose only difference left was the rings round its eight dots and the thin stepped lines;
+  a lab of filled discs (`gen_ellipse_edge_decks.py` + `report_ellipse_edges.py`: 48 discs of 40 and 40.5 px at every eighth of a pixel in both axes)
+  showed PowerPoint's right and bottom extremes on the engine's whole-pixel box and its LEFT and TOP ones 0.1 and 0.25 px inside it; **fitting the shifts
+  was the interim step** (a 1/32 px scan: 0.125 left, 0.219 top, summed coverage error 323 -> 106, corpus -0.276 on 264 slides, kept out of the commit)
+  **and the shifts turned out to be the symptom**: (1) the 6,000 edge pixels of those discs have coverage on multiples of 1/32 to 0.03 of a step (a uniform spread
+  gives 0.25; 1/16 gives 0.27): **PowerPoint counts point samples, 8 across and 4 down per pixel (GDI+'s `SmoothingModeAntiAlias`)**; (2) the samples sit at the
+  sub-cell ORIGINS `(x + i / 8, y + j / 4)` (a scan of the offset puts the minimum at (0, 0): error 182 against 320 at the centres), which moves every edge by half a
+  sub-cell and is what the table lines' `ceil(4 y) / 4` and `ceil(8 x) / 8` (`table_line_snap`) and the rotated shapes' constant `(3/32, 5/32)` were
+  (a 45 degree diamond's four edges in `gslides_003_shape_gallery_5sl` cover 0.875, 0.875, 0.25 and 0.5 of their pixels exactly as the origin samples of its EXACT
+  edges say, with no offset); (3) **a curve is a polygon first**: the discs fit a 32-gon whose first vertex is the rightmost point (error 21 over 12 discs, against
+  145 for the same polygon on centred samples and 87 for a smooth circle on the origin grid), and a second lab (`gen_ellipse_size_decks.py`, circles from 6 to 640 px
+  and two ellipses) gives 16 segments to a 6 to 18 px circle, 32 from 20 to 70, 64 from 80 to 240 and 128 from 320: each quarter-arc Bezier is cut into the
+  smallest power of two of equal parameter steps `m` with `d0 <= 0.23 m^2`, `d0` its control points' larger distance from the chord (a circle of radius `r` has
+  `d0 = 0.3905 r`, so the thresholds are `r` = 9.4, 37.7, 150.8: the 1/m^2 law; 96 x 40 is 32 segments and 160 x 60 is 64, which cutting every piece until it is flat
+  to 0.25 would make 64 and 64). **Rule** (`crates/xenon-raster/src/gdip.rs`, `fill_ellipse_powerpoint` in `backend.rs`): `flatten_ellipse` builds the polygon,
+  `coverage` counts the 32 samples per pixel (half-open spans, non-zero winding, `count * 255 / 32` rounded) into a `Coverage` block, and
+  `fill_with_coverage` paints the block through a `tiny_skia::Mask` with no anti-aliasing of its own, so a solid colour and a linear gradient take it alike. It
+  applies to an axis-aligned whole-pixel ellipse box (every ellipse the engine snaps); rotated ellipses, path gradients and picture fills stay as they were.
+  **On the labs, the whole-slide absolute coverage error against PowerPoint's exports goes 1187 -> 167 (the 40 px discs), 1202 -> 274 and 2588 -> 720 (the
+  size sets)**, the interim shift only 948, 764 and 2066. The same sampler on the rotated-shape lab (`gen_rot_offset_decks.py`, 40 px shapes at 17 angles) gives 49 to 78 units of
+  error over 17 cells for a diamond, ellipse, rect and triangle where the engine's exact area plus `(3/32, 5/32)` gives 800 to 1130: **the next ticket**. **Corpus,
+  all 3,383 points: 3,119 byte-identical, 264 changed, 263 better (-1.697), one worse by +0.0002**: the shape-gallery and connector decks (`gslides` -0.0056 to -0.0111
+  each), `poi_smartart-simple` -0.030, `lo_sd_slide-section-test_s13` 0.1042 -> 0.1020 (LibreOffice 0.1036: now AHEAD). Tests (red before): five in `gdip.rs` (the
+  segment count per size, the polygon's start and direction, a whole-pixel box has only 0 / 255 pixels, a slanted square's edges at 28/32, 28/32, 8/32, 16/32, a disc is
+  a count of 32) and `a_filled_ellipse_is_drawn_inside_its_snapped_box_with_the_top_left_pulled_in` in `backend.rs`, and `tests/render_ellipse_fill_e2e.rs` (the third
+  dot of `lo_sd_slide-section-test` slide 13: top extreme 234 where the engine had 229, left 234; right and bottom unchanged). Full workspace WITH the corpus linked:
+  3,555 pass, the same 11 failing names as at the parent. **Not done, open**: strokes (an outlined ellipse's ring), rotated and off-grid ellipses, round-rect
+  corners, polygon presets and custGeom paths (all still `tiny_skia`'s centred 4 x 4 samples), the 1/32 px of the engine's AA that a 2 pt outline would carry.
 - **A table's border lines sit on PowerPoint's quarter- and eighth-pixel edges and are never thinner than one pixel (112 slides, 111 better; corpus
   514.742 -> 511.780; behind LibreOffice 16 -> 15)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
   list**: `poi_present1` (0.0489 against 0.0453), a one-row table in `Medium Style 2 - Accent 1`. Its left and right borders were PowerPoint's to the pixel

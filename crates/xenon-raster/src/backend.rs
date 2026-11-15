@@ -2986,6 +2986,70 @@ fn quad_ellipse_transform(quad: &QuadPath) -> Transform {
     Transform::from_row(ax, ay, cx, cy, ex, ey)
 }
 
+/// The whole-pixel box `(min_x, min_y, max_x, max_y)` of a quad that is the unrotated whole-pixel box an axis-aligned shape snaps to, else `None`.
+fn whole_pixel_box(quad: &QuadPath) -> Option<(f64, f64, f64, f64)> {
+    let [(tlx, tly), (trx, try_), (brx, bry), (blx, bly)] = quad.corners;
+    let unrotated = tly == try_ && tlx == blx && trx == brx && bly == bry;
+    let whole = quad
+        .corners
+        .iter()
+        .all(|&(x, y)| (x - x.round()).abs() < 1e-3 && (y - y.round()).abs() < 1e-3);
+    if !unrotated || !whole {
+        return None;
+    }
+    Some((
+        f64::from(tlx.min(trx)),
+        f64::from(tly.min(bly)),
+        f64::from(tlx.max(trx)),
+        f64::from(tly.max(bly)),
+    ))
+}
+
+/// Paint `paint` through `coverage` ([`crate::gdip::Coverage`]): the pixel-aligned block it covers is filled without anti-aliasing of its own and the per-pixel coverage is the mask,
+/// so a solid colour, a gradient and an image take PowerPoint's edge alike.
+fn fill_with_coverage(pixmap: &mut Pixmap, coverage: &crate::gdip::Coverage, paint: &Paint) {
+    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+    let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    let data = mask.data_mut();
+    let (bx, by, bw, bh) = (
+        coverage.x0 as usize,
+        coverage.y0 as usize,
+        coverage.width as usize,
+        coverage.height as usize,
+    );
+    if bx + bw > w || by + bh > h {
+        return;
+    }
+    for row in 0..bh {
+        let dst = (by + row) * w + bx;
+        data[dst..dst + bw].copy_from_slice(&coverage.data[row * bw..(row + 1) * bw]);
+    }
+    let Some(rect) = Rect::from_xywh(bx as f32, by as f32, bw as f32, bh as f32) else {
+        return;
+    };
+    let mut paint = paint.clone();
+    paint.anti_alias = false;
+    pixmap.fill_rect(rect, &paint, Transform::identity(), Some(&mask));
+}
+
+/// Fill the ellipse of an axis-aligned whole-pixel quad the way PowerPoint does ([`crate::gdip`]: the 32-gon, or 16 / 64 / 128 by size, on an 8 x 4 grid of origin samples).
+/// `false` when `quad` is not that kind of box (a rotated or off-grid ellipse), for the caller to paint through `tiny_skia` as before.
+fn fill_ellipse_powerpoint(pixmap: &mut Pixmap, quad: &QuadPath, paint: &Paint) -> bool {
+    let Some((x0, y0, x1, y1)) = whole_pixel_box(quad) else {
+        return false;
+    };
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let polygon = crate::gdip::flatten_ellipse(x0, y0, x1, y1);
+    if let Some(coverage) = crate::gdip::coverage(&[polygon], pixmap.width(), pixmap.height()) {
+        fill_with_coverage(pixmap, &coverage, paint);
+    }
+    true
+}
+
 /// The ellipse inscribed in `quad`'s true parallelogram: a unit circle
 /// ([`push_unit_circle`]) with [`quad_ellipse_transform`] applied to its
 /// control points — exact, not an approximation, since cubic Beziers are
@@ -5069,6 +5133,9 @@ impl RasterBackend for TinySkiaBackend {
             return;
         };
         let sk_paint = sk_paint(paint);
+        if fill_ellipse_powerpoint(pixmap, quad, &sk_paint) {
+            return;
+        }
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -5124,6 +5191,9 @@ impl RasterBackend for TinySkiaBackend {
             return;
         };
         let paint = shading.paint();
+        if fill_ellipse_powerpoint(pixmap, quad, &paint) {
+            return;
+        }
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -7671,6 +7741,40 @@ mod tests {
             px(&page, 213, 30)
         );
         assert!(near(px(&page, 214, 30)[0], 255));
+    }
+
+    /// PowerPoint's filled disc, from `gen_ellipse_edge_decks.py`'s export (48 discs of 40 and 40.5 px at every eighth of a pixel): the right and bottom extremes are the snapped box's,
+    /// the left extreme is 0.125 px in and the top extreme about 0.22, because the disc is a 32-gon on an 8 x 4 grid of origin samples ([`crate::gdip`]). A 40 px disc at
+    /// (10, 10): the top row at the centre is 3 of 4 sample rows deep (0.75), the left column 29 of 32 samples (0.906), the bottom and right fully covered.
+    #[test]
+    fn a_filled_ellipse_is_drawn_inside_its_snapped_box_with_the_top_left_pulled_in() {
+        let quad = QuadPath {
+            corners: [(10.0, 10.0), (50.0, 10.0), (50.0, 50.0), (10.0, 50.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(60, 60, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_ellipse(&quad, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        let top = px(&buf, 30, 10)[0];
+        let bottom = px(&buf, 30, 49)[0];
+        let left = px(&buf, 10, 30)[0];
+        let right = px(&buf, 49, 30)[0];
+        assert!(
+            near(top, 64),
+            "the top row at the centre is 3 of 4 sample rows deep (gray 64), got {top}"
+        );
+        assert!(
+            bottom <= 12,
+            "the bottom row is fully covered, got {bottom}"
+        );
+        assert!(
+            near(left, 24),
+            "the left column at the centre is 29 of 32 samples (gray 24), got {left}"
+        );
+        assert!(
+            right <= 12,
+            "the right column is fully covered, got {right}"
+        );
     }
 
     #[test]
