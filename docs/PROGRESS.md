@@ -4,6 +4,43 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's pen: an unturned shape's pen is a whole number of pixels (an odd one centred on pixel centres), a one-pixel pen is a THIN LINE measured along
+  the minor axis, a shape turned off the grid keeps its exact pen (never under a pixel), and every outline of an ellipse, polygon preset, round rect or curve is
+  counted on the sample grid (123 slides, 116 better; corpus 506.916 -> 489.588; behind LibreOffice 14 -> 13)** (branch `fidelity/vertical-glyph-fit`, on the
+  entries below; not merged). **Found from the last ticket's open item** (strokes): a stroke lab (`gen_stroke_decks.py`, turned squares / lines / ellipses /
+  triangles at 9 angles and five pens; `gen_stroke0_decks.py`, six kinds UNTURNED at eighth-pixel positions; `gen_stroke_thin_decks.py`, pens 0.25 to 1.5 pt)
+  put the engine 1,400 to 2,200 units off PowerPoint a slide of 45 outlines, 100 a cell, against 5 a cell for a fill: the engine rounded every pen to whole
+  pixels (`emu_to_px_scaled`: 1 pt -> 1 px, 2 pt -> 3) and let `tiny_skia` stroke it centred on the edge. **Measured** (`fit_pen.py`, a numpy copy of the
+  sampler): (1) **a shape turned off the grid has a pen of its EXACT width, never under one pixel**: 0.25, 0.5 and 0.75 pt all carry 1.00 px of ink, 1 pt 1.33,
+  1.5 pt 2.00, and the outline is the offset polygon perpendicular to the segments, from corners rounded up to 1/16 (turned squares: 45.8 units over nine angles
+  at 0.75 pt, 76.8 at 1 pt with the nominal 1.333 px; a pen measured along the minor axis instead 264 and 303); (2) **an unturned shape has a whole-pixel pen
+  and an ODD pen is centred on pixel centres: the path moves (+0.5, +0.5) before it is widened** (3 px triangle outlines 1,639.6 -> 0.0 over nine cells with the
+  offset polygon's miter joins); (3) **a one-pixel pen on an unturned shape is a THIN LINE: every segment is a parallelogram whose thickness is 1 px along the
+  MINOR axis** (a shallow segment thick vertically, a steep one horizontally; a 45 degree line carries 1/sqrt(2) of the ink per pixel of length: PowerPoint's
+  ink is 0.707 of perimeter x width for a diamond, 0.923 for a triangle, 0.910 for an ellipse, which the per-edge `max(|cos|, |sin|)` gives exactly), on the
+  path moved +0.5, with the fills' vertex pipeline (rule 53): triangle 1,424.6 -> 4.5 units over nine cells, diamond 811.2 -> 4.4, ellipse 5.6 (a perpendicular
+  pen: 135.8 and 401.8). **Rule** (`backend.rs`): inside a shape's own fills `stroke_sampled` takes the shape's geometry at its EXACT position
+  (`unshifted_quad`) and, for a turned shape, strokes it with `tiny_skia`'s stroker at the exact pen (render.rs hands over `max(exact, 1)` instead of the
+  rounded width for a shape that `slanted_shape_quad` moved) and counts the outline polygons (`path_polylines`, `outline_contours`); for an unturned shape it
+  moves an odd pen's path (+0.5, +0.5), and a one-pixel pen goes through `thin_line_contours` (the union of the parallelograms, one winding so overlaps stay
+  inside) while a wider one is the stroker's outline; routed for `stroke_quad_ellipse`, `_polygon`, `_polygon_multi`, `_curve`, `_round_rect` and (turned shapes
+  only) `stroke_quad`; dashes are cut first (`Path::dash`). **Not on a chart's own line segment** (`PathKind::ChartLineSegment`: PowerPoint's chart renderer
+  draws it at its float position, `poi_line-chart` +0.020 with it), **nor on an odd-height slide** (as for fills). **On the labs, through the real engine,
+  whole-slide error against PowerPoint**: turned strokes 7,039.7 -> 755.8 (squares 2,166.5 -> 44.8, lines 1,377.7 -> 21.5, triangles 1,770.9 -> 49.8, ellipses
+  1,724.6 -> 639.6), unturned strokes 20,691.1 -> 983.8 (triangles 4,986.5 -> 9.0, diamonds 4,439.2 -> 71.9, ellipses 5,011.2 -> 572.5, round rects 6,236.2 ->
+  312.3; the rect and line slides, whose crisp rule was already right, stay at 9.0). **Corpus, all 3,383 points: 3,260 byte-identical, 123 changed, 116 better
+  (-17.453), 7 worse (+0.125)**: `poi` 85 slides -12.040 (`aascu` slide 33 2.2443 -> 0.4583, slides 19 / 30 / 31 / 26 / 15 -0.49 to -0.59 each,
+  `smartart-rotated-text` 1.2016 -> 0.4107, `hbcu_leadershipsummit_cooper` slide 11 -0.72), `lo` 37 slides -5.244 (`tdf114848` slides 6 / 3 -0.99 / -0.61:
+  22,384 -> 5,555 pixels more than 24 off, `cshapes`), `poi_smartart-simple` now AHEAD of LibreOffice (2.136 against 1.960). The seven worse are 0.003 to 0.039:
+  the three `poi_LIBRE_OFFICE-100610-0` slides (SmartArt arcs whose white outline is two pixels in PowerPoint and one in the engine: the pen the engine reads
+  for them is not the problem solved here), `aascu` (base slide), `GeomLec1`, `connectorConnection`, `camera-rotation`. Tests (red before, the stroke route
+  disabled): three in `backend.rs` (a 60 px triangle with a 1 px pen at seven PowerPoint pixels: (69, 45) 247 where the engine had 48; with a 3 px pen: (46, 90)
+  112; a 60 px square turned 15 degrees with a 1.333 px pen) and `tests/render_pen_e2e.rs` (`lo_sd_tdf114848` slide 6: six pixels where the engine was 60 to 190
+  off). **Not done, open**: WIDE curved outlines (ellipse 573, round rect 312, turned ellipse 640 units on the labs: `tiny_skia`'s offset-curve quads against
+  PowerPoint's offset of the FLATTENED polyline: the union of per-segment rectangles plus join wedges is the next thing to try), dashes and round / bevel joins
+  and caps (only butt caps and miter joins were measured), picture fills, path gradients and arrowheads in non-rect shapes, rect outlines with odd pens (the
+  crisp rule is untouched), and why three SmartArt arcs carry a one-pixel pen. Full workspace WITH the corpus linked: 3,567 pass, the same 11 failing names as
+  at the parent (3,563 before: four new tests).
 - **PowerPoint's anti-aliasing runs on GDI+'s 28.4 fixed point (every vertex rounded UP to 1/16 px, a curve's control points up and the vertices it flattens
   into to nearest), and every shape's fill takes it (672 slides, 635 better; corpus 510.083 -> 506.921; behind LibreOffice 14, unchanged)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the residual of the last ticket's own lab**: sampling a rotated rect's EXACT

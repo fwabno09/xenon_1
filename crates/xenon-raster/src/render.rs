@@ -1336,8 +1336,17 @@ fn paint_scene(
             .iter()
             .find(|(id, _)| *id == src.id)
             .map_or(EMU_PER_PX_AT_SCALE_1, |&(_, w)| w);
+        // A pen is a whole number of device pixels, except on a shape turned off the grid: PowerPoint draws that outline as a polygon of the pen's exact width, never under one pixel
+        // (`gen_stroke_decks.py`'s squares at 5 to 85 degrees fit the nominal 1.333 / 2.667 px best, and a 0.25, 0.5 or 0.75 pt pen is 1.00 px of ink in `gen_stroke_thin_decks.py`'s,
+        // where an unturned shape's 1 pt pen is 1 px and its 2 pt pen 3).
         #[allow(clippy::cast_precision_loss)]
-        let width_px = emu_to_px_scaled(width_emu, scale_fx) as f32;
+        let width_px = if slanted.is_some() && width_emu > 0 {
+            ((width_emu as f64 * scale_fx as f64
+                / (EMU_PER_PX_AT_SCALE_1 as f64 * SCALE_FX_ONE as f64)) as f32)
+                .max(1.0)
+        } else {
+            emu_to_px_scaled(width_emu, scale_fx) as f32
+        };
         let style = styles
             .iter()
             .find(|(id, _)| *id == src.id)
@@ -1484,7 +1493,9 @@ fn paint_scene(
         // the quad with the placement shift of a slanted shape taken back out. **Not on a slide whose canvas is taller than the slide** ([`odd_height_row_offset`]): that staircase of
         // quarter-pixel row offsets was measured and tuned against `tiny_skia`'s coverage, and the sampler (which already rounds an edge up to the next quarter row of its own) puts
         // `lo_oox_tdf144742_funnel`'s curved edges a further 0.07 units off.
-        if odd_height_up {
+        // **Nor a chart's own line segment**: PowerPoint's chart renderer draws it at its float position with an exact pen, not the shape pipeline's whole-pixel pen centred on pixel centres
+        // (`poi_line-chart`: +0.020 with it).
+        if odd_height_up || matches!(kind, PathKind::ChartLineSegment { .. }) {
             backend.end_shape_fills();
         } else {
             backend.begin_shape_fills(if slanted.is_some() {

@@ -355,3 +355,11 @@ every vertex has been rounded to a sixteenth of a pixel: a straight edge's corne
 * `gen_roundrect_decks.py`: round rects with corner radii from 4 to 100 px.
 * `fit_fixed_point.py ROT_EXPORT RR_EXPORT ELL_EXPORT`: a numpy copy of the sampler scored against those exports (the rotated-shape lab's `rot_offset`, the round-rect lab's `roundrect`, the disc lab's
   `ellipse_edges`): straight-edged shapes from their exact corners rounded up are exact (0.0 units a size class for 40 and 100 px), and the control-point x flattened-vertex rounding grid for curves.
+
+PowerPoint's PEN (the outline of a shape), measured on three more labs and fitted with `fit_pen.py STROKES_EXPORT STROKES0_EXPORT STROKES_THIN_EXPORT`:
+
+* `gen_stroke_decks.py` (strokes.pptx): squares, lines, ellipses and triangles TURNED 5 to 85 degrees, pens 0.75 to 4.5 pt. A turned shape's pen is its EXACT width but never under one pixel, and its outline is the polygon
+  of the offset segments, perpendicular to them, from corners rounded up to 1/16 px.
+* `gen_stroke0_decks.py` (strokes0.pptx): six kinds UNTURNED at eighth-pixel positions. The pen is a whole number of pixels, an odd pen is centred on pixel centres (the path moves (+0.5, +0.5)), and a ONE-pixel pen is a thin line:
+  each segment a parallelogram whose thickness runs along the MINOR axis (a 45 degree line carries 1/sqrt(2) of the ink per pixel of length).
+* `gen_stroke_thin_decks.py` (strokes_thin.pptx): turned squares and lines with pens 0.25 to 1.5 pt: 0.25, 0.5 and 0.75 pt all carry 1.00 px.

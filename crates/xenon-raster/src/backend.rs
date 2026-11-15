@@ -3085,6 +3085,124 @@ fn is_whole_pixel_box(quad: &QuadPath) -> bool {
     whole && axis
 }
 
+/// `quad` with the shift the paint loop moved it by taken back out, still in `f32` (for the path builders that take a [`QuadPath`]).
+fn unshifted_quad(quad: &QuadPath, shift: (f32, f32)) -> QuadPath {
+    QuadPath {
+        corners: quad.corners.map(|(x, y)| (x - shift.0, y - shift.1)),
+    }
+}
+
+/// The polylines of `path` (device pixels), each with whether it is closed: straight segments as they are and every curve flattened the way a fill's is ([`crate::gdip::PolyBuilder`]).
+fn path_polylines(path: &tiny_skia::Path) -> Vec<(Vec<(f64, f64)>, bool)> {
+    use tiny_skia::PathSegment;
+    let snap = |v: f32| (f64::from(v) * 1024.0).round() / 1024.0;
+    let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut out = Vec::new();
+    let mut builder: Option<crate::gdip::PolyBuilder> = None;
+    let mut cur = (0.0_f64, 0.0_f64);
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                if let Some(b) = builder.take() {
+                    out.push((b.finish(), false));
+                }
+                let (x, y) = (snap(p.x), snap(p.y));
+                let mut b = crate::gdip::PolyBuilder::new(identity);
+                b.move_to(x, y);
+                builder = Some(b);
+                cur = (x, y);
+            }
+            PathSegment::LineTo(p) => {
+                if let Some(b) = builder.as_mut() {
+                    let (x, y) = (snap(p.x), snap(p.y));
+                    b.line_to(x, y);
+                    cur = (x, y);
+                }
+            }
+            PathSegment::QuadTo(c, p) => {
+                if let Some(b) = builder.as_mut() {
+                    let (cx, cy, x, y) = (snap(c.x), snap(c.y), snap(p.x), snap(p.y));
+                    let third = 2.0 / 3.0;
+                    b.cubic_to(
+                        cur.0 + third * (cx - cur.0),
+                        cur.1 + third * (cy - cur.1),
+                        x + third * (cx - x),
+                        y + third * (cy - y),
+                        x,
+                        y,
+                    );
+                    cur = (x, y);
+                }
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                if let Some(b) = builder.as_mut() {
+                    let (x, y) = (snap(p.x), snap(p.y));
+                    b.cubic_to(snap(c1.x), snap(c1.y), snap(c2.x), snap(c2.y), x, y);
+                    cur = (x, y);
+                }
+            }
+            PathSegment::Close => {
+                if let Some(b) = builder.take() {
+                    out.push((b.finish(), true));
+                }
+            }
+        }
+    }
+    if let Some(b) = builder.take() {
+        out.push((b.finish(), false));
+    }
+    out
+}
+
+/// PowerPoint's one-pixel pen: every segment of the path is a parallelogram whose thickness is `width` along the MINOR axis (a shallow segment is thick vertically, a steep one horizontally;
+/// a 45 degree one is thick vertically), not perpendicular to the segment, so a diagonal line carries `1 / sqrt(2)` of the ink per pixel of length a perpendicular pen would: measured on
+/// `gen_stroke0_decks.py`'s triangles, diamonds and ellipses (ink 0.923 / 0.707 / 0.910 of perimeter x width). Pieces share one winding so their overlaps stay inside.
+fn thin_line_contours(path: &tiny_skia::Path, width: f64) -> Vec<Vec<(f64, f64)>> {
+    let half = width / 2.0;
+    let mut out = Vec::new();
+    for (points, closed) in path_polylines(path) {
+        let n = points.len();
+        let segments = if closed { n } else { n.saturating_sub(1) };
+        for i in 0..segments {
+            let (p, q) = (points[i], points[(i + 1) % n]);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            if dx == 0.0 && dy == 0.0 {
+                continue;
+            }
+            let o = if dx.abs() >= dy.abs() {
+                (0.0, half)
+            } else {
+                (half, 0.0)
+            };
+            let mut piece = vec![
+                (p.0 + o.0, p.1 + o.1),
+                (q.0 + o.0, q.1 + o.1),
+                (q.0 - o.0, q.1 - o.1),
+                (p.0 - o.0, p.1 - o.1),
+            ];
+            let area: f64 = (0..4)
+                .map(|k| {
+                    let (a, b) = (piece[k], piece[(k + 1) % 4]);
+                    a.0 * b.1 - b.0 * a.1
+                })
+                .sum();
+            if area < 0.0 {
+                piece.reverse();
+            }
+            out.push(crate::gdip::fixed_polygon(&piece));
+        }
+    }
+    out
+}
+
+/// The polygons of a stroke's outline `path` (device pixels, from `tiny_skia`'s stroker): every sub-path of it, flattened by [`path_polylines`].
+fn outline_contours(path: &tiny_skia::Path) -> Vec<Vec<(f64, f64)>> {
+    path_polylines(path)
+        .into_iter()
+        .map(|(points, _closed)| points)
+        .collect()
+}
+
 impl TinySkiaBackend {
     /// The paint loop is about to fill one shape's own interior: from here until [`Self::end_shape_fills`] a solid or gradient fill of a quad, ellipse, polygon or rounded rectangle takes
     /// PowerPoint's edge ([`crate::gdip`]: a flattened polygon counted on an 8 x 4 grid of point samples) instead of `tiny_skia`'s. `shift` is how far the quads handed over were moved from the
@@ -3177,6 +3295,59 @@ impl TinySkiaBackend {
             return false;
         }
         self.fill_sampled(&polygons, paint);
+        true
+    }
+
+    /// A shape's outline as PowerPoint draws it, counted on the sample grid like a fill; `path` is the shape's own geometry in device pixels at its EXACT position. `false` (paint it as
+    /// before) outside a shape's own fills.
+    ///
+    /// **A shape turned off the pixel grid** keeps the pen's exact width (the caller hands it over unrounded) and its outline is the polygon `tiny_skia`'s stroker builds from the path
+    /// (`gen_stroke_decks.py`: squares, lines and triangles at 5 to 85 degrees go from 2166 / 1378 / 1771 units off PowerPoint to 45 / 22 / 50 over 45 cells each).
+    ///
+    /// **A shape that is not turned** has a pen of a whole number of pixels, and an ODD pen (1, 3, 5) is centred on pixel centres, which moves the path `(+0.5, +0.5)` (3 px triangles:
+    /// 1590 -> 0.0 over nine cells). A pen of one pixel is a thin line ([`thin_line_contours`]); a wider one is the stroker's outline.
+    fn stroke_sampled(&mut self, path: &tiny_skia::Path, stroke: &Stroke, paint: &Paint) -> bool {
+        let Some(shift) = self.shape_shift else {
+            return false;
+        };
+        let turned = shift != (0.0, 0.0);
+        let pen = stroke.width.round();
+        if !turned && pen < 1.0 {
+            return false;
+        }
+        let centred;
+        let path = if !turned && pen % 2.0 == 1.0 {
+            let Some(moved) = path.clone().transform(Transform::from_translate(0.5, 0.5)) else {
+                return false;
+            };
+            centred = moved;
+            &centred
+        } else {
+            path
+        };
+        let dashed;
+        let path = match &stroke.dash {
+            Some(dash) => {
+                let Some(d) = path.dash(dash, 1.0) else {
+                    return false;
+                };
+                dashed = d;
+                &dashed
+            }
+            None => path,
+        };
+        let contours = if !turned && pen == 1.0 {
+            thin_line_contours(path, 1.0)
+        } else {
+            let Some(outline) = path.stroke(stroke, 1.0) else {
+                return false;
+            };
+            outline_contours(&outline)
+        };
+        if contours.is_empty() {
+            return false;
+        }
+        self.fill_sampled(&contours, paint);
         true
     }
 
@@ -5239,6 +5410,18 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32, style: StrokeStyle) {
+        // A shape turned off the grid keeps the pen's exact width (the caller hands it over unrounded) and its outline is the polygon the sampler counts.
+        if let Some(shift) = self.shape_shift.filter(|&s| s != (0.0, 0.0)) {
+            if !style.subpixel_position {
+                let sk_paint = sk_paint(paint);
+                let stroke = sk_stroke(width_px, style);
+                if let Some(sk_path) = quad_stroke_path(&unshifted_quad(quad, shift)) {
+                    if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                        return;
+                    }
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
@@ -5308,11 +5491,18 @@ impl RasterBackend for TinySkiaBackend {
         width_px: f32,
         style: StrokeStyle,
     ) {
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(shift) = self.shape_shift {
+            if let Some(sk_path) = quad_ellipse_path(&unshifted_quad(quad, shift)) {
+                if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                    return;
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -5401,11 +5591,18 @@ impl RasterBackend for TinySkiaBackend {
         width_px: f32,
         style: StrokeStyle,
     ) {
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(shift) = self.shape_shift {
+            if let Some(sk_path) = quad_polygon_path(&unshifted_quad(quad, shift), local_points) {
+                if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                    return;
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -5481,11 +5678,18 @@ impl RasterBackend for TinySkiaBackend {
         width_px: f32,
         style: StrokeStyle,
     ) {
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(shift) = self.shape_shift {
+            if let Some(sk_path) = quad_polygon_multi_path(&unshifted_quad(quad, shift), contours) {
+                if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                    return;
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -5540,11 +5744,18 @@ impl RasterBackend for TinySkiaBackend {
         width_px: f32,
         style: StrokeStyle,
     ) {
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(shift) = self.shape_shift {
+            if let Some(sk_path) = quad_curve_path(&unshifted_quad(quad, shift), local_points) {
+                if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                    return;
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_curve_path(quad, local_points) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -5577,11 +5788,20 @@ impl RasterBackend for TinySkiaBackend {
         width_px: f32,
         style: StrokeStyle,
     ) {
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(shift) = self.shape_shift {
+            if let Some(sk_path) =
+                quad_round_rect_path(&unshifted_quad(quad, shift), corner_radius_pct)
+            {
+                if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
+                    return;
+                }
+            }
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
         if let Some(sk_path) = quad_round_rect_path(quad, corner_radius_pct) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
@@ -8014,6 +8234,104 @@ mod tests {
             assert!(
                 got.abs_diff(want) <= 4,
                 "{what} at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// An upright 60 px triangle's outline in PowerPoint's own export (`gen_stroke0_decks.py`, the triangle slide, column 0): a one-pixel pen (0.75 pt) is a THIN LINE whose thickness runs along
+    /// the minor axis, centred on pixel centres. The box is (40, 45) to (100, 105); `tiny_skia`'s hairline had `(69, 45)` at 48 where PowerPoint has 247, `(52, 81)` at 191 where it has 32.
+    #[test]
+    fn a_one_pixel_pen_on_a_triangle_is_a_thin_line_on_pixel_centres() {
+        let quad = QuadPath {
+            corners: [(40.0, 45.0), (100.0, 45.0), (100.0, 105.0), (40.0, 105.0)],
+        };
+        let triangle = [(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(120, 120, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((0.0, 0.0));
+        backend.stroke_quad_polygon(&quad, &triangle, Rgba8::BLACK, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [
+            (69, 45, 247),
+            (62, 58, 255),
+            (81, 69, 231),
+            (52, 81, 32),
+            (94, 92, 143),
+            (42, 104, 255),
+            (100, 104, 143),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 2,
+                "thin line at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// The same triangle with a 3 px pen (2 pt, the pen of an unturned shape is a whole number of pixels): an odd pen is centred on pixel centres, so the path moves `(+0.5, +0.5)` before it is
+    /// widened (the export at (46, 90) is 112 where the centred-on-the-edge outline had 0, at (51, 79) 231 where it had 32).
+    #[test]
+    fn a_three_pixel_pen_is_centred_on_pixel_centres() {
+        let quad = QuadPath {
+            corners: [(40.0, 45.0), (100.0, 45.0), (100.0, 105.0), (40.0, 105.0)],
+        };
+        let triangle = [(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(120, 120, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((0.0, 0.0));
+        backend.stroke_quad_polygon(&quad, &triangle, Rgba8::BLACK, 3.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [
+            (69, 42, 255),
+            (74, 56, 80),
+            (83, 67, 207),
+            (51, 79, 231),
+            (46, 90, 112),
+            (44, 101, 175),
+            (100, 103, 0),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 2,
+                "3 px pen at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// A 60 px square turned 15 degrees about (175, 185) with a 1 pt (1.333 px) pen, `gen_stroke_decks.py`'s first slide: a shape turned off the grid keeps the pen's exact width and its outline is the
+    /// polygon of the stroker, from the EXACT corners (the quad arrives moved by `(3/32, 5/32)`, which the sampler takes back out). The engine had rounded the pen to 1 px.
+    #[test]
+    fn a_turned_squares_outline_keeps_the_exact_pen_width() {
+        let (cx, cy, h) = (175.0_f64, 185.0_f64, 30.0_f64);
+        let (sin, cos) = 15.0_f64.to_radians().sin_cos();
+        let (dx, dy) = (0.093_75_f32, 0.156_25_f32);
+        let corner = |x: f64, y: f64| {
+            (
+                (cx + x * cos - y * sin) as f32 + dx,
+                (cy + x * sin + y * cos) as f32 + dy,
+            )
+        };
+        let quad = QuadPath {
+            corners: [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(260, 260, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((dx, dy));
+        backend.stroke_quad(&quad, Rgba8::BLACK, 1.333_333, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [
+            (153, 147, 215),
+            (151, 158, 40),
+            (210, 166, 112),
+            (207, 181, 48),
+            (203, 196, 64),
+            (200, 208, 112),
+            (171, 215, 24),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 3,
+                "turned square outline at ({x}, {y}): PowerPoint has {want}, got {got}"
             );
         }
     }
