@@ -1578,6 +1578,14 @@ pub struct StrokeStyle {
     /// table grids through a different path than shape outlines, and
     /// this flag is how a caller says which of the two it wants; only
     /// `xenon_core::render`'s synthetic table grid lines set it today.
+    ///
+    /// **Measured finer later** (`gen_table_line_decks.py`): such a line is not
+    /// painted on its exact centre-line either. It is at least 1 px wide
+    /// (anything under 1.5 px is exactly 1 px), and each of its two edges goes
+    /// UP to the next quarter pixel across a horizontal line and the next
+    /// eighth across a vertical one (`table_line_snap`). Both measurements
+    /// above stand: 640.000 is on the grid, and the 1 px line at 213.333
+    /// covers 212.875 to 213.875, the 0.125 / 0.875 that was measured.
     pub subpixel_position: bool,
 }
 
@@ -2578,6 +2586,81 @@ impl TinySkiaBackend {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
+}
+
+/// Narrowest a table line is ever drawn, in pixels: PowerPoint draws a border under about 1.5 px as exactly one.
+const TABLE_LINE_MIN_PX: f64 = 1.0;
+/// Width, in pixels, under which PowerPoint draws a table line [`TABLE_LINE_MIN_PX`] wide.
+const TABLE_LINE_THIN_BELOW_PX: f64 = 1.5;
+/// Grid a horizontal table line's two edges go up to, as steps to the pixel (a quarter).
+const TABLE_LINE_STEPS_Y: f64 = 4.0;
+/// Grid a vertical table line's two edges go up to, as steps to the pixel (an eighth).
+const TABLE_LINE_STEPS_X: f64 = 8.0;
+
+/// `v` rounded UP to the next multiple of `1 / steps` (a hair of slack so a value that is a multiple to within `f32` rounding stays where it is).
+fn ceil_to_steps(v: f64, steps: f64) -> f64 {
+    ((v * steps) - 1e-3).ceil() / steps
+}
+
+/// Where PowerPoint puts a table's grid line (a quad collapsed onto a horizontal or vertical segment, `StrokeStyle::subpixel_position`) and how thick it
+/// draws it, as the line's snapped centre-line quad and its stroke width.
+///
+/// **Measured on PowerPoint, not guessed** (`tools/ppt-calibration/gen_table_line_decks.py`, `report_table_borders.py`: 48 one-cell tables on the eighths
+/// of a pixel in both axes and both sizes, with black cell borders of 0.5, 0.75, 1, 1.5, 2 and 3 pt on white): a line is `max(1, width)` pixels wide when
+/// its width is 1.5 px or more and **exactly 1 px below that** (0.5, 0.75 and 1 pt all measure 1.000 px; 1.5 pt 2.000, 2 pt about 2.7, 3 pt 4.000), and
+/// each of its two EDGES (centre -+ half the width), not its centre or the table's frame, is taken **up to the next quarter pixel across a horizontal
+/// line and the next eighth pixel across a vertical one** (a 1 px line centred on 130.375 covers 130.000 to 131.000, on 350.125 349.750 to 350.750; a 2 pt
+/// line on 20.0 covers 18.75 to 21.5, 2.75 px, on 130.375 129.25 to 131.75, 2.5 px; vertically the same edges give a measured width of 2.5 or 2.75 where
+/// the exact one is 2.667). It was invisible while every table line sat on a quarter of a pixel; `poi_present1`'s one-row table at y = 146.667 px (a 1 px
+/// white line, 146.167 to 147.167 exactly, painted by PowerPoint from 146.25) and its 3 pt (4 px) header separator under the cell at 185.6 (183.6 to
+/// 187.6 exactly, PowerPoint 183.75 to 187.75) are the corpus case: the engine had painted both on their exact edges, row 147 at 0.16 where PowerPoint has
+/// 0.25 and row 183 at 0.5 where PowerPoint has 0.25. The vertical edges agree with what `lo_oox_table-shadow` showed (its 1 px line at 213.333 covers
+/// columns 212 and 213 by 0.125 and 0.875, i.e. 212.875 to 213.875).
+///
+/// `None` for anything that is not a single axis-aligned segment, which stays on the generic path.
+fn table_line_snap(quad: &QuadPath, width_px: f32) -> Option<(QuadPath, f32)> {
+    let xs = quad.corners.map(|(x, _)| x);
+    let ys = quad.corners.map(|(_, y)| y);
+    let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let flat_x = min_x == max_x;
+    let flat_y = min_y == max_y;
+    if flat_x == flat_y || !width_px.is_finite() {
+        return None;
+    }
+    let width = f64::from(width_px);
+    let width = if width < TABLE_LINE_THIN_BELOW_PX {
+        TABLE_LINE_MIN_PX
+    } else {
+        width
+    };
+    let (centre, steps) = if flat_y {
+        (f64::from(min_y), TABLE_LINE_STEPS_Y)
+    } else {
+        (f64::from(min_x), TABLE_LINE_STEPS_X)
+    };
+    let start = ceil_to_steps(centre - width / 2.0, steps);
+    let end = ceil_to_steps(centre + width / 2.0, steps);
+    let snapped_centre = ((start + end) / 2.0) as f32;
+    let snapped_width = (end - start) as f32;
+    let corners = if flat_y {
+        [
+            (min_x, snapped_centre),
+            (max_x, snapped_centre),
+            (max_x, snapped_centre),
+            (min_x, snapped_centre),
+        ]
+    } else {
+        [
+            (snapped_centre, min_y),
+            (snapped_centre, min_y),
+            (snapped_centre, max_y),
+            (snapped_centre, max_y),
+        ]
+    };
+    Some((QuadPath { corners }, snapped_width))
 }
 
 /// [`quad_path`]'s stroke-side sibling: the same closed polygon for an
@@ -4944,6 +5027,13 @@ impl RasterBackend for TinySkiaBackend {
         let sk_paint = sk_paint(paint);
         // Same whole-pixel width the snap below assumes, and skipped
         // for a caller that opted out of snapping altogether.
+        // A table grid line (the only `subpixel_position` caller) keeps its fractional centre-line but takes PowerPoint's edge grid and minimum width.
+        let table_line = if style.subpixel_position {
+            table_line_snap(quad, width_px)
+        } else {
+            None
+        };
+        let width_px = table_line.map_or(width_px, |(_, w)| w);
         let stroke = if style.subpixel_position {
             sk_stroke(width_px, style)
         } else {
@@ -4965,7 +5055,7 @@ impl RasterBackend for TinySkiaBackend {
         // fractional position handed to the snap would land half a pixel
         // off where either PowerPoint behaviour puts it.
         let snapped = if style.subpixel_position {
-            *quad
+            table_line.map_or(*quad, |(q, _)| q)
         } else {
             snap_hairline_quad(quad, width_px)
         };
@@ -7217,11 +7307,13 @@ mod tests {
     /// integer device coordinates cannot express at all, and the reason
     /// `xenon_layout::math::emu_to_subpx_scaled` exists. The same real
     /// fixture's left table edge sits at 213.333 px and PowerPoint paints
-    /// x=212 `(223,223,223)` / x=213 `(32,32,32)`; a 1px stroke centred
-    /// on `5.333` here covers `[4.833, 5.833]`, i.e. 16.7% of column 4
-    /// and 83.3% of column 5, so the engine's own model predicts ~212 and
-    /// ~43 — within ~11/255 of PowerPoint on both, and nowhere near the
-    /// crisp single column snapping would give.
+    /// x=212 `(223,223,223)` / x=213 `(32,32,32)`. A 1px stroke centred
+    /// on `5.333` covers `[4.833, 5.833]` exactly, 16.7% of column 4 and
+    /// 83.3% of column 5 (~212 and ~43, the engine's first model); a
+    /// vertical table line's edges go UP to the next eighth of a pixel
+    /// (`table_line_snap`), `[4.875, 5.875]`, 12.5% and 87.5%: 223 and
+    /// 32, PowerPoint's own pixels, and nowhere near the crisp single
+    /// column snapping would give.
     #[test]
     fn stroke_quad_with_subpixel_position_keeps_a_fractional_centreline() {
         let mut backend = TinySkiaBackend::default();
@@ -7240,14 +7332,14 @@ mod tests {
             let light = i32::from(px(&buf, 4, y)[0]);
             let dark = i32::from(px(&buf, 5, y)[0]);
             assert!(
-                (light - 212).abs() <= 2,
-                "column 4 takes the smaller (16.7%) share at y={y}: \
-                 expected ~212, got {light}"
+                (light - 223).abs() <= 2,
+                "column 4 takes the smaller (12.5%) share at y={y}: \
+                 expected ~223, got {light}"
             );
             assert!(
-                (dark - 43).abs() <= 2,
-                "column 5 takes the larger (83.3%) share at y={y}: \
-                 expected ~43, got {dark}"
+                (dark - 32).abs() <= 2,
+                "column 5 takes the larger (87.5%) share at y={y}: \
+                 expected ~32, got {dark}"
             );
         }
     }
@@ -7495,6 +7587,90 @@ mod tests {
             corners: [(0.0, 0.0), (40.0, 10.0), (35.0, 30.0), (-5.0, 20.0)],
         };
         assert!(!is_ramp(&rotated, &white_fade(0, 255, 0)));
+    }
+
+    /// Strokes `quad` (a collapsed box, i.e. a line) black on white with [`StrokeStyle::subpixel_position`] and returns the page.
+    fn table_line_page(quad: &QuadPath, width_px: f32, w: u32, h: u32) -> RgbaBuf {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(w, h, Rgba8::WHITE).expect("alloc ok");
+        let style = StrokeStyle {
+            subpixel_position: true,
+            ..StrokeStyle::default()
+        };
+        backend.stroke_quad(quad, Rgba8::BLACK, width_px, style);
+        backend.end().expect("end ok")
+    }
+
+    /// `|got - want| <= 1` on a channel value.
+    fn near(got: u8, want: u8) -> bool {
+        got.abs_diff(want) <= 1
+    }
+
+    /// PowerPoint's table lines, from `gen_table_line_decks.py`'s export (`report_table_borders.py`): a horizontal line's two edges each go UP to the next
+    /// quarter pixel, and a line under 1.5 px is drawn exactly 1 px. `poi_present1`'s top border (1 pt, centre 146.667) covers 0.25 of row 147 (the
+    /// engine's was 0.33); a 2 pt line (2.667 px) centred at 20.0 spans 18.75 to 21.5.
+    #[test]
+    fn a_horizontal_table_line_has_both_edges_ceiled_to_a_quarter_pixel() {
+        // 1 pt = 1.333 px at y = 146.667: drawn 1 px wide on [146.25, 147.25]
+        let thin = QuadPath {
+            corners: [
+                (10.0, 146.666_67),
+                (50.0, 146.666_67),
+                (50.0, 146.666_67),
+                (10.0, 146.666_67),
+            ],
+        };
+        let page = table_line_page(&thin, 1.333_33, 60, 200);
+        assert!(near(px(&page, 30, 145)[0], 255), "row 145 untouched");
+        assert!(
+            near(px(&page, 30, 146)[0], 64),
+            "row 146 is 0.75 covered, got {:?}",
+            px(&page, 30, 146)
+        );
+        assert!(
+            near(px(&page, 30, 147)[0], 191),
+            "row 147 is 0.25 covered, got {:?}",
+            px(&page, 30, 147)
+        );
+        assert!(near(px(&page, 30, 148)[0], 255), "row 148 untouched");
+        // 2 pt = 2.667 px centred on 20.0: [18.667, 21.333] -> [18.75, 21.5]
+        let thick = QuadPath {
+            corners: [(10.0, 20.0), (50.0, 20.0), (50.0, 20.0), (10.0, 20.0)],
+        };
+        let page = table_line_page(&thick, 2.666_67, 60, 40);
+        let rows: Vec<u8> = (17..23).map(|y| px(&page, 30, y)[0]).collect();
+        let want = [255, 191, 0, 0, 128, 255];
+        assert!(
+            rows.iter().zip(want).all(|(g, w)| near(*g, w)),
+            "rows 17..23 of a 2 pt line at 20.0 should be {want:?}, got {rows:?}"
+        );
+    }
+
+    /// A vertical line's edges go up to the next EIGHTH of a pixel: the left edge of `lo_oox_table-shadow`'s table at 213.333 paints columns 212 / 213 at
+    /// 0.125 / 0.875 coverage (`(223,223,223)` / `(32,32,32)` in PowerPoint's export), the line being 1 px.
+    #[test]
+    fn a_vertical_table_line_has_both_edges_ceiled_to_an_eighth_of_a_pixel() {
+        let line = QuadPath {
+            corners: [
+                (213.333_33, 10.0),
+                (213.333_33, 10.0),
+                (213.333_33, 50.0),
+                (213.333_33, 50.0),
+            ],
+        };
+        let page = table_line_page(&line, 1.0, 230, 60);
+        assert!(near(px(&page, 211, 30)[0], 255));
+        assert!(
+            near(px(&page, 212, 30)[0], 223),
+            "column 212, got {:?}",
+            px(&page, 212, 30)
+        );
+        assert!(
+            near(px(&page, 213, 30)[0], 32),
+            "column 213, got {:?}",
+            px(&page, 213, 30)
+        );
+        assert!(near(px(&page, 214, 30)[0], 255));
     }
 
     #[test]

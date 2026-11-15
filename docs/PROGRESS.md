@@ -4,6 +4,33 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A table's border lines sit on PowerPoint's quarter- and eighth-pixel edges and are never thinner than one pixel (112 slides, 111 better; corpus
+  514.742 -> 511.780; behind LibreOffice 16 -> 15)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
+  list**: `poi_present1` (0.0489 against 0.0453), a one-row table in `Medium Style 2 - Accent 1`. Its left and right borders were PowerPoint's to the pixel
+  and its whole error was two rows: the top border's row 147 (engine `(107, 149, 199)`, export `(123, 161, 206)`, a quarter of white over the blue) and the
+  3 pt header separator's first row 183 (engine `(167, 192, 222)`, export the same `(123, 161, 206)`). **Measured on PowerPoint, not guessed** (new lab
+  `gen_table_line_decks.py` + `report_table_borders.py`: six slides, one per width 0.5 / 0.75 / 1 / 1.5 / 2 / 3 pt, 48 one-cell tables each with explicit
+  black borders on white, positions AND sizes on the eighths of a pixel in both axes): a line is exactly 1 px wide for 0.5, 0.75 AND 1 pt (1.333 px),
+  2.000 for 1.5 pt, about 2.7 for 2 pt and 4.000 for 3 pt, and **each of its two edges (centre -+ half the width), not the centre and not the frame, goes
+  UP to the next quarter pixel across a horizontal line and the next eighth across a vertical one**: a 1 px line centred on 130.375 covers 130.000 to
+  131.000, on 350.125 349.750 to 350.750, on 570.875 570.500 to 571.500, on 460.4999 460.000 to 461.000; a 2 pt line on 20.0 covers 18.75 to 21.5 (2.75 px)
+  and on 130.375 129.25 to 131.75 (2.5); across, the same 2 pt edges land on 18.749 / 21.377 (ceil to an eighth of 18.667 / 21.333) and the old
+  `lo_oox_table-shadow` measurement (a 1 px line at 213.333 covers columns 212 / 213 by 0.125 / 0.875) is the same rule. A STRAIGHT LINE SHAPE is a different
+  thing, measured in the same lab (`gen_line_edge_decks.py` + `report_line_edges.py`): a `p:cxnSp` line is crisp whole pixels (a 1 px line on 130.375 is row
+  130, on 240.75 row 241; a 2 px line is centred on `round(y)`), what the engine already did. **Rule** (raster `table_line_snap`, in `backend.rs`): a stroke
+  with `StrokeStyle::subpixel_position` (the table grid lines, and the chart axis / gridlines that share the primitive) that is one axis-aligned segment takes
+  `max(1, width)` for a width under 1.5 px and has both edges ceiled to 1/4 (horizontal) or 1/8 (vertical) px, the segment redrawn at the new centre and
+  width. **Corpus, all 3,383 points: 3,271 byte-identical, 112 changed, 111 better**: 75 `gslides` table decks (every table-heavy one, about -0.017 each,
+  -1.28 together), 30 `poi` slides (-1.50: `aascu` 5864 s23 -0.376, `customGeo` s28 -0.122, `table-with-different-font-colors` -0.109, `shapes` s4 -0.098,
+  `bug68703` -0.091, `present1` 0.0489 -> 0.0113 with LibreOffice at 0.0453: now AHEAD), 5 `lo` and 2 `oxpt`; one worse, `aascu` 5864 s5 by +0.0011 (a chart
+  whose gridlines PowerPoint draws 1.3 px wide, the engine 1 px before and after). Tests (red before): two in `backend.rs` (a horizontal 1 pt line at
+  146.667 covers 0.75 / 0.25 of rows 146 / 147, a 2 pt one on 20.0 rows 18..21 at 191 / 0 / 0 / 128; a vertical line at 213.333 columns 212 / 213 at 223 / 32),
+  `tests/render_table_line_e2e.rs` (`present1` rows 147 and 183 at `(123, 161, 206)` within 3), and two existing tests updated to PowerPoint's own pixels
+  (`stroke_quad_with_subpixel_position_keeps_a_fractional_centreline` 212 / 43 -> 223 / 32, the export's values at 213.333;
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill` (150, 436) `(96, 141, 195)` -> `(123, 160, 205)` against the export's
+  `(123, 161, 206)`). Full workspace WITH the corpus linked: 3,548 pass, the same 11 failing names as at the parent. **Not modelled, open**: the corners
+  and caps where a horizontal and a vertical line meet (the lab never read them), whether a table CELL FILL's edges take the grid too, a 2 pt vertical
+  line's width (2.627 measured, 2.667 drawn), and chart gridline widths (1.3 px in PowerPoint).
 - **A one-colour fade is quantised the way PowerPoint does it (1 slide, corpus 514.887 -> 514.742; behind LibreOffice 17 -> 16)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice list**: `lo_oox_gradient-multistep-transparency` (0.2550
   against 0.2477), a white rectangle filled with a five-stop gradient (all `bg1`, alpha 0 / 38 / 79 / 100 / 100 percent, `lin ang=10800000`) over a blue

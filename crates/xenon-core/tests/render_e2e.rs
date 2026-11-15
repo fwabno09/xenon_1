@@ -10034,7 +10034,11 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // PowerPoint antialiases a table's grid rather than snapping it, see
     // that field's own doc comment for the measured pixels). This table's
     // own top edge resolves to y = 435.599 device px, so a 1px border
-    // centred there covers 90.1% of row 435 and 9.9% of row 436. The
+    // centred there is [435.099, 436.099] exactly and PowerPoint paints it
+    // from 435.25 (a line's two edges go UP to the next quarter pixel, see
+    // `xenon_raster::backend::table_line_snap`): 75% of row 435 and 25% of
+    // row 436, which is the export's own `(123, 161, 206)` over the fill
+    // there to within a level. The
     // arithmetic is checkable by hand from the values below, which is the
     // point: each pixel is exactly `border over whatever was already
     // there`, at that coverage. The header/data divider is NOT a 1px line
@@ -10053,15 +10057,15 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     assert_eq!(
         px(150, 435),
         [255, 255, 255, 255],
-        "top border, majority share (90.1% coverage over the white above \
+        "top border, majority share (75% coverage over the white above \
          the table): white, matching the export"
     );
     assert_eq!(
         px(150, 436),
-        [96, 141, 195, 255],
-        "top border, minority share (9.9%) composited over the header \
-         fill 0x4F81BD -- LIGHTER than that fill, so the border painted \
-         over it, not under it"
+        [123, 160, 205, 255],
+        "top border, minority share (25%, the export's (123, 161, 206)) \
+         composited over the header fill 0x4F81BD -- LIGHTER than that \
+         fill, so the border painted over it, not under it"
     );
     assert_eq!(
         px(150, 474),
