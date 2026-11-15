@@ -4,6 +4,22 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The WMF decode work of two side branches is on this line: the clip-art of `poi_alterman_security` slide 16 and the OLE-icon preview of `poi_bug64693` stop
+  falling back to the hatch / grid placeholder (2 slides, none worse; corpus 489.351 -> 485.986; behind LibreOffice still 13)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What this is**: `poi_alterman_security` slide 16 (4.13, the worst slide of its deck and
+  the ONE slide of the corpus that still showed the metafile hatch) holds `image5.wmf`, a 776-record drawing (119 polygons, 18 ellipses, 104 solid brushes) that
+  `decode_wmf` declined whole at record 9, `META_CREATEPALETTE` (`XENON_WMF_TRACE=1` names it), and `poi_bug64693` slide 1 an OLE package icon (a WMF with a
+  partial-source `META_DIBSTRETCHBLT`, `SRCINVERT`, text records with no Dx array). Both were already written and measured on the branches
+  `fidelity/wmf-bug64693-decode` (`b263d5f`, `9cfe363`) and `fidelity/wmf-palette-records` (`07ed6eb`), which branch off an older point of the same stack: the
+  four commits (the docs commit `aba97cb` with them) are **cherry-picked here with `-x`** (`b3af9c1`, `d87612c`, `7f152ed`, `3803ddd`; their PROGRESS entries
+  sit below this one, written when they were new), so a later merge of those branches finds the same changes. Conflicts were only where both sides had added
+  things: `wmf.rs`'s test module and `glyph.rs`'s (both blocks kept), the blit's `ensure_canvas` (the partial-source crop kept AND this line's `device` canvas
+  of the GDI playback ticket), and `PROGRESS.md`. **Corpus, all 3,383 points: 3,381 byte-identical, 2 changed, both better**: `poi_alterman_security_s16` 4.1316
+  -> 1.1371 (-2.995: the clip-art is drawn, the hatch gone), `poi_bug64693` 0.9368 -> 0.5663 (-0.371; LibreOffice has 0.272 and the rest is the slide's CJK
+  text, which the engine draws as boxes because no CJK face is bundled, a size the engine gets 80% of PowerPoint's, and a master slide-number FIELD in a
+  non-placeholder text box that renders its cached `‹#›`: found, six decks have one, not fixed). Tests: the 37 the commits carry (`render_wmf_palette_e2e.rs`
+  pins ten flat-colour points of the clip-art against the export). Full workspace WITH the corpus linked: 3,605 pass, the same 11 failing names as at the parent
+  (3,568 before). **Tooling note**: `fmt_mine.py` needs `python -X utf8 -I` (a non-ASCII character in a diff makes `text=True` return nothing on Windows).
 - **A closed curved outline is the flattened centre path offset by half the pen with miters (an ellipse's path is the four quarter cubics a fill is flattened
   from): 38 slides, 17 better, 6 worse by at most 0.005; corpus 489.452 -> 489.351** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
   The pen ticket left the WIDE curved outlines of the stroke labs at 130 to 165 units over nine ellipses and 62 to 77 over nine round rects, and the one-pixel
