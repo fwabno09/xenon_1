@@ -4,6 +4,45 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint's anti-aliasing runs on GDI+'s 28.4 fixed point (every vertex rounded UP to 1/16 px, a curve's control points up and the vertices it flattens
+  into to nearest), and every shape's fill takes it (672 slides, 635 better; corpus 510.083 -> 506.921; behind LibreOffice 14, unchanged)** (branch
+  `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the residual of the last ticket's own lab**: sampling a rotated rect's EXACT
+  corners on the 8 x 4 origin grid still left a constant ~5 units of error per 40 px cell at every angle (1/32 px per edge pixel: the old `(+3/32, +5/32)`
+  placement shift of a rotated shape had been hiding it, and 3/32 = the sampler's own 2/32 plus 1/32, 5/32 = 4/32 plus 1/32). **Numerical search on PowerPoint's
+  own exports** (new `fit_fixed_point.py`, a numpy copy of the sampler scored against the rotated-shape lab `gen_rot_offset_decks.py`, the round-rect lab
+  `gen_roundrect_decks.py` and the disc lab `gen_ellipse_edge_decks.py`): (1) **a straight-edged shape's exact corners rounded UP to the next 1/16 px reproduce
+  the export to the last count**: 0.0 units over the 18 rects of 40 px and 0.1 over those of 100 (the exact corners: 77 and 125), 1.1 / 0.0 for triangles (64 /
+  156), 5.2 / 0.0 for diamonds (48 / 132), the 60 px class a few units from two or three cells; rounding to nearest is no better than the exact corners (86 /
+  126 / 140 for the rects) and down is worse (151 / 242); (2) **a curve's control points go up the same way and the vertices its flattening produces go to the
+  NEAREST sixteenth**: both 40 and 40.5 px discs of the edge lab are exact (0.00 units against 3.8 for the plain polygon), the rotated ellipses go 338 -> 40 and
+  the round rects 60 -> 17 (control points up and vertices up: 366 and 103; control points alone: 161 and 55; nothing rounded: 338 and 60), a grid of the two
+  roundings is in the script; (3) the flatten count (`m` a power of two with `d0 <= 0.23 m^2`) is right for a round rect's corner arcs too, exact on 13 of 19
+  round rects and 11 of the 23 shapes of the two size labs (the 40 and 40.5 px discs of the edge lab too); **its misses all sit at the thresholds** (radius 9 to
+  11, 40 to 50, 160, a few units each) where neither a uniform count (any m from 3 to 40, or the four quadrants mixed), another Bezier constant, nor an adaptive
+  halving on four flatness tests fits (**open**: PowerPoint's own count there is not what any of them says). **Rule** (`crates/xenon-raster/src/gdip.rs`):
+  `fix4_ceil` / `fixed_polygon` / `PolyBuilder` (every point through the affine, rounded up; a cubic flattened in DEVICE space, its interior vertices rounded to
+  nearest), `flatten_polygon`, `flatten_round_rect` (four quarter-arc cubics, each corner a true circle of `adj` x the shorter side), `flatten_ellipse_affine`
+  (rotated and stretched ellipses); `backend.rs`: `begin_shape_fills(shift)` / `end_shape_fills` (the paint loop sets them around a shape's own interior, and
+  hands over the `(3/32, 5/32)` of `slanted_shape_quad`, now the consts `SLANT_OFFSET_X/Y`, so the sampler works from the EXACT corners; images, strokes and
+  shadows keep the shifted quad), a scratch mask kept across fills, and `fill_sampled` behind routes for `fill_quad` (a quad that is no whole-pixel box: a
+  turned rect or connector box), `fill_quad_polygon` / `_multi` (presets and holes), `fill_quad_round_rect`, and `fill_quad_ellipse` of ANY size or rotation,
+  each for solid AND linear-gradient paints. **Not on a slide whose canvas is taller than the slide** (`odd_height_up`): its quarter-row staircase was measured
+  and tuned against `tiny_skia`'s coverage, and the sampler (which already puts an edge on the next quarter row of its own) moved `lo_oox_tdf144742_funnel`
+  +0.068 (0.0915 -> 0.1595); it keeps the old route and its figure. **On the labs, through the real engine, whole-slide error against PowerPoint**: rotated
+  shapes 1455.8 -> 42.7 (rect 320.8 -> 0.1, ellipse 490.3 -> 34.5, triangle 329.8 -> 1.7, diamond 315.0 -> 6.5), round rects 368.7 -> 17.4, **the 40 / 40.5 px
+  disc lab 166.9 -> 0.0 (the two slides are pixel-identical to PowerPoint's)**, the size labs 273.9 -> 119.2 and 720.0 -> 447.8 (the threshold radii and the 320
+  to 640 px discs). **Corpus, all 3,383 points: 2,711 byte-identical, 672 changed, 635 better (-3.177), 5 worse (+0.013)**: `gslides` 570 slides -2.185 (the
+  shape-gallery decks, each -0.0045 to -0.0112; gallery slide 1 is 41.8 units off PowerPoint before and 2.9 after, 427 pixels more than 24 off before and none
+  after), `lo` 33 slides -0.619 (`lo_sd_slide-sections` family -0.053 to -0.106 each), `poi` 68 slides -0.362 (`smartart-rotated-text` -0.039, `customGeo`
+  -0.015, `pie-chart` -0.019); the five worse are 0.0006 to 0.0044 (`lo_sd_slide-section-test_s11`, `lo_sd_bnc862510_5`, `poi_LIBRE_OFFICE-100610-0_s10`,
+  `poi_60810_s8`, `lo_sd_slide-section-test`). Tests (red before): five new in `gdip.rs` (the vertex round-up and its float guard, a rotated 40 px square at 5
+  and 25 degrees against seven PowerPoint pixels each, the 40 px disc against seven, the triangle against ten, the round rect's structure and the polygon
+  builders) and two in `backend.rs` (an upright triangle's slanted edges at 80 / 80 / 80 gray and a diamond turned 45 degrees at 28/32, 28/32, 8/32, 16/32
+  across the shift removal), `tests/render_shape_edge_e2e.rs` (gallery slide 1: the diamond's left and right columns `(79, 77, 211)` where the engine had `(54,
+  51, 204)`, its top and bottom rows, three curved edges). **Not done, open**: strokes (an outline is the pen's widening of the path rasterised the same way: on
+  a rotated square's outline the round-up model gets 580 -> 207 units over 45 cells, not 0, and no re-derivation of the outline's vertices from the path I tried
+  (240 combinations) beats it), picture fills and path gradients in non-rect shapes, custGeom and arrowheads, the transitions above, odd-height slides. Full
+  workspace WITH the corpus linked: 3,563 pass, the same 11 failing names as at the parent (3,555 before: eight new tests).
 - **PowerPoint's anti-aliasing is a flattened polygon on an 8 x 4 grid of point samples, and a filled ellipse takes it (264 slides, 263 better; corpus
   511.780 -> 510.084; behind LibreOffice 15 -> 14)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **Found from the LibreOffice
   list**: `lo_sd_slide-section-test_s13` (0.1042 against 0.1036), whose only difference left was the rings round its eight dots and the thin stepped lines;

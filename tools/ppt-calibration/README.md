@@ -340,3 +340,18 @@ numpy over those CSVs (feasible-interval fits of `G = floor(Y0 + B)`, hypothesis
 Faces measured: Calibri 6.27, Arial 7.06, Times New Roman 7.12, Courier New 6.95, Cambria 6.99
 (the versions on the measurement machine). The fonts are read only to derive the numbers; nothing
 of them is copied or shipped, and the engine reads no system font at run time.
+
+## Shape edges: PowerPoint's rasteriser
+
+PowerPoint (GDI+ `SmoothingModeAntiAlias`) fills a path as a flattened polygon whose coverage is a count of 32 point samples (8 across and 4 down per pixel, at the sub-cell origins), after
+every vertex has been rounded to a sixteenth of a pixel: a straight edge's corners UP, a curve's control points UP and the vertices its flattening produces to NEAREST
+(`crates/xenon-raster/src/gdip.rs`). The labs that found it, in order (export each deck with `export_slides.ps1`, 1280 x 720 unless it builds a 4:3 slide):
+
+* `gen_ellipse_edge_decks.py` + `report_ellipse_edges.py`: 48 discs of 40 and 40.5 px on every eighth of a pixel. The edge coverages are multiples of 1/32 (point samples), the box snaps to whole pixels.
+* `gen_ellipse_size_decks.py` (`XENON_ELLIPSE_SET=a|b`) + `fit_ellipse_polygon.py`: circles from 6 to 640 px and two ellipses: a flattened quarter arc is the smallest power of two of equal parameter steps with
+  `d0 <= 0.23 m^2` (`d0`: the larger distance of a control point from the chord), except right at the thresholds (radius 9 to 11, 40 to 50, 160), where PowerPoint's count is not a uniform power of two (open).
+* `gen_rot_offset_decks.py` (4:3): rects, ellipses, triangles and diamonds at 18 angles and three sizes. The old `(+3/32, +5/32)` placement shift of a turned shape was the sampler's own `(2/32, 4/32)` plus the `1/32` an
+  average round-up adds.
+* `gen_roundrect_decks.py`: round rects with corner radii from 4 to 100 px.
+* `fit_fixed_point.py ROT_EXPORT RR_EXPORT ELL_EXPORT`: a numpy copy of the sampler scored against those exports (the rotated-shape lab's `rot_offset`, the round-rect lab's `roundrect`, the disc lab's
+  `ellipse_edges`): straight-edged shapes from their exact corners rounded up are exact (0.0 units a size class for 40 and 100 px), and the control-point x flattened-vertex rounding grid for curves.

@@ -12,6 +12,14 @@
 //!   within about a quarter pixel of its chord ([`FLATNESS_PX`]), so a circle of radius `r` is 16 segments below `r = 10`, 32 to `r = 40`, 64 to `r = 160`, 128 beyond: 12 discs of 40 px fit this with 21 units of error, where the same
 //!   polygon on centred samples has 145 and a smooth circle on the origin grid 87 (`fit_ellipse_polygon.py` finds the count per size, 6 px to 640).
 //!
+//! * **A vertex is rounded UP to the next 1/16 pixel first.** GDI+ rasterises in 28.4 fixed point, and a shape rotated off the grid, filled by this module's sampler from its EXACT
+//!   corners moved up to the next sixteenth in both axes, reproduces PowerPoint's export to the last count: 0.0 units of error over the 54 rects, triangles and diamonds of 40 and 100 px in
+//!   `gen_rot_offset_decks.py` (exact corners, no quantising: 48 to 156 units a size class). That is where the old `(+3/32, +5/32)` placement shift of a rotated shape came from: the
+//!   sampler's own `(2/32, 4/32)` plus the average `1/32` a round-up adds. A curve's control points are rounded up the same way, the curve is flattened in float, and the vertices
+//!   the flattening produces are rounded to the NEAREST sixteenth ([`PolyBuilder`]): that reproduces the export of a 40 px and a 40.5 px disc to the last count (0.00 units; 3.8 for
+//!   the plain float polygon), most round rects and discs of the size labs exactly, and takes rotated ellipses from 338 units to 40 and round rects from 60 to 17. (Rounding the control
+//!   points but not the flattened vertices leaves 161 and 55; rounding the vertices up as well, 366 and 103.)
+//!
 //! This module is the polygon-and-samples half: [`flatten_ellipse`] builds the polygon, [`coverage`] counts the samples. The caller paints through the resulting mask
 //! ([`crate::backend`]).
 
@@ -30,6 +38,10 @@ const FLATNESS_PX: f64 = 0.23;
 const KAPPA: f64 = 0.552_284_749_830_793_4;
 /// Most pieces a Bezier is cut into: no slide needs more.
 const MAX_PIECES: u32 = 1 << 12;
+/// GDI+'s fixed point has 4 fractional bits: a point is a whole number of sixteenths of a pixel.
+const FIX4_STEPS: f64 = 16.0;
+/// A coordinate within this many sixteenths ABOVE a whole sixteenth is taken to be on it (float noise from an affine map must not push a whole-pixel edge a sixteenth away).
+const FIX4_NOISE: f64 = 1e-3;
 
 type Pt = (f64, f64);
 
@@ -66,33 +78,190 @@ pub(crate) fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, out: &mut Vec<Pt>) {
     out.push(p3);
 }
 
-/// The polygon PowerPoint draws for the ellipse inscribed in the axis-aligned box `[x0, x1] x [y0, y1]`: four quarter-arc Beziers from the rightmost point, clockwise on screen
-/// (towards `+y`), each flattened by [`flatten_cubic`]. The closing vertex equals the first and is left out.
+/// `v` rounded to the NEAREST 1/16 pixel: what a flattened curve's vertices go through.
+fn fix4_round(v: f64) -> f64 {
+    (v * FIX4_STEPS + 0.5).floor() / FIX4_STEPS
+}
+
+/// `v` rounded UP to the next 1/16 pixel (the fixed-point conversion every point of a PowerPoint path goes through), a coordinate already on a sixteenth staying where it is.
+pub(crate) fn fix4_ceil(v: f64) -> f64 {
+    (v * FIX4_STEPS - FIX4_NOISE).ceil() / FIX4_STEPS
+}
+
+/// The polygon through `corners` (a quad's, say) with every vertex taken to the fixed-point grid.
+pub(crate) fn fixed_polygon(corners: &[Pt]) -> Vec<Pt> {
+    corners
+        .iter()
+        .map(|&(x, y)| (fix4_ceil(x), fix4_ceil(y)))
+        .collect()
+}
+
+/// A device-space affine `[a, b, c, d, e, f]`: `x' = a x + c y + e`, `y' = b x + d y + f` (the matrix of `Transform::from_row(a, b, c, d, e, f)`).
+pub(crate) type Affine = [f64; 6];
+
+/// The affine of the box `[x0, x1] x [y0, y1]` seen as the square `[-1, 1]^2`.
+pub(crate) fn box_affine(x0: f64, y0: f64, x1: f64, y1: f64) -> Affine {
+    [
+        (x1 - x0) / 2.0,
+        0.0,
+        0.0,
+        (y1 - y0) / 2.0,
+        (x0 + x1) / 2.0,
+        (y0 + y1) / 2.0,
+    ]
+}
+
+fn map_point(m: &Affine, (x, y): Pt) -> Pt {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// Builds a polygon from a path in local coordinates: straight edges as they are, every cubic flattened in DEVICE space ([`flatten_cubic`]: the piece count depends on the
+/// size the curve ends up at). Points go through the affine on the way in and are rounded up to the fixed-point grid ([`fix4_ceil`]); the interior vertices a curve flattens into are
+/// rounded to the NEAREST sixteenth ([`fix4_round`]), its end points having been rounded up like any other point.
+pub(crate) struct PolyBuilder {
+    m: Affine,
+    pts: Vec<Pt>,
+    cur: Pt,
+}
+
+impl PolyBuilder {
+    pub(crate) fn new(m: Affine) -> Self {
+        Self {
+            m,
+            pts: Vec::new(),
+            cur: (0.0, 0.0),
+        }
+    }
+
+    /// The device point of the local `(x, y)` on the fixed-point grid.
+    fn device(&self, x: f64, y: f64) -> Pt {
+        let (dx, dy) = map_point(&self.m, (x, y));
+        (fix4_ceil(dx), fix4_ceil(dy))
+    }
+
+    /// Start the contour at the local point `(x, y)`.
+    pub(crate) fn move_to(&mut self, x: f64, y: f64) {
+        let p = self.device(x, y);
+        self.pts.push(p);
+        self.cur = p;
+    }
+
+    pub(crate) fn line_to(&mut self, x: f64, y: f64) {
+        let p = self.device(x, y);
+        self.pts.push(p);
+        self.cur = p;
+    }
+
+    pub(crate) fn cubic_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+        let c1 = self.device(x1, y1);
+        let c2 = self.device(x2, y2);
+        let p3 = self.device(x3, y3);
+        let first = self.pts.len();
+        flatten_cubic(self.cur, c1, c2, p3, &mut self.pts);
+        // every vertex but the last (the end point, already on the grid)
+        let interior = self.pts.len() - 1;
+        for p in &mut self.pts[first..interior] {
+            *p = (fix4_round(p.0), fix4_round(p.1));
+        }
+        self.cur = p3;
+    }
+
+    /// The closed contour, without a final vertex that repeats the first.
+    pub(crate) fn finish(mut self) -> Vec<Pt> {
+        if self.pts.len() > 1 && self.pts.first() == self.pts.last() {
+            self.pts.pop();
+        }
+        self.pts
+    }
+}
+
+/// The polygon PowerPoint draws for the unit circle seen through `m`: four quarter-arc Beziers from the rightmost point, clockwise on screen (towards `+y`), each flattened by
+/// [`flatten_cubic`] in device space (so a rotated or stretched ellipse gets the count its own size asks for).
+pub(crate) fn flatten_ellipse_affine(m: &Affine) -> Vec<Pt> {
+    let k = KAPPA;
+    let mut b = PolyBuilder::new(*m);
+    b.move_to(1.0, 0.0);
+    b.cubic_to(1.0, k, k, 1.0, 0.0, 1.0);
+    b.cubic_to(-k, 1.0, -1.0, k, -1.0, 0.0);
+    b.cubic_to(-1.0, -k, -k, -1.0, 0.0, -1.0);
+    b.cubic_to(k, -1.0, 1.0, -k, 1.0, 0.0);
+    b.finish()
+}
+
+/// [`flatten_ellipse_affine`] for the ellipse inscribed in the axis-aligned box `[x0, x1] x [y0, y1]` (the tests' shorthand; the backend hands over the affine of a quad).
+#[cfg(test)]
 pub(crate) fn flatten_ellipse(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pt> {
-    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-    let (rx, ry) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
-    let (right, bottom, left, top) = ((cx + rx, cy), (cx, cy + ry), (cx - rx, cy), (cx, cy - ry));
-    let (kx, ky) = (KAPPA * rx, KAPPA * ry);
-    let mut out = Vec::new();
-    flatten_cubic(
-        right,
-        (cx + rx, cy + ky),
-        (cx + kx, cy + ry),
-        bottom,
-        &mut out,
+    flatten_ellipse_affine(&box_affine(x0, y0, x1, y1))
+}
+
+/// The straight-edge polygon whose vertices are `local` (the `[-1, 1]^2` frame of `m`), or `None` for fewer than three.
+pub(crate) fn flatten_polygon(m: &Affine, local: &[(f32, f32)]) -> Option<Vec<Pt>> {
+    if local.len() < 3 {
+        return None;
+    }
+    let mut b = PolyBuilder::new(*m);
+    for (i, &(x, y)) in local.iter().enumerate() {
+        if i == 0 {
+            b.move_to(f64::from(x), f64::from(y));
+        } else {
+            b.line_to(f64::from(x), f64::from(y));
+        }
+    }
+    Some(b.finish())
+}
+
+/// The rounded rectangle seen through `m`: straight sides and one quarter-arc Bezier per corner, each corner a true circle of radius `adj_pct` (0 to 0.5) of the shorter side in
+/// DEVICE pixels, flattened by [`flatten_cubic`] like an ellipse's quarter arcs (a corner's control points sit `0.39 r` from its chord, as a circle's do). `None` for a
+/// degenerate frame.
+pub(crate) fn flatten_round_rect(m: &Affine, adj_pct: f64) -> Option<Vec<Pt>> {
+    let len_x = m[0].hypot(m[1]);
+    let len_y = m[2].hypot(m[3]);
+    if !(len_x > 0.0 && len_y > 0.0) {
+        return None;
+    }
+    let r_device = adj_pct.clamp(0.0, 0.5) * 2.0 * len_x.min(len_y);
+    let rx = (r_device / len_x).min(1.0);
+    let ry = (r_device / len_y).min(1.0);
+    let k = KAPPA;
+    let mut b = PolyBuilder::new(*m);
+    b.move_to(-1.0 + rx, -1.0);
+    b.line_to(1.0 - rx, -1.0);
+    b.cubic_to(
+        1.0 - rx * (1.0 - k),
+        -1.0,
+        1.0,
+        -1.0 + ry * (1.0 - k),
+        1.0,
+        -1.0 + ry,
     );
-    flatten_cubic(
-        bottom,
-        (cx - kx, cy + ry),
-        (cx - rx, cy + ky),
-        left,
-        &mut out,
+    b.line_to(1.0, 1.0 - ry);
+    b.cubic_to(
+        1.0,
+        1.0 - ry * (1.0 - k),
+        1.0 - rx * (1.0 - k),
+        1.0,
+        1.0 - rx,
+        1.0,
     );
-    flatten_cubic(left, (cx - rx, cy - ky), (cx - kx, cy - ry), top, &mut out);
-    flatten_cubic(top, (cx + kx, cy - ry), (cx + rx, cy - ky), right, &mut out);
-    out.pop(); // back at `right`
-    out.insert(0, right);
-    out
+    b.line_to(-1.0 + rx, 1.0);
+    b.cubic_to(
+        -1.0 + rx * (1.0 - k),
+        1.0,
+        -1.0,
+        1.0 - ry * (1.0 - k),
+        -1.0,
+        1.0 - ry,
+    );
+    b.line_to(-1.0, -1.0 + ry);
+    b.cubic_to(
+        -1.0,
+        -1.0 + ry * (1.0 - k),
+        -1.0 + rx * (1.0 - k),
+        -1.0,
+        -1.0 + rx,
+        -1.0,
+    );
+    Some(b.finish())
 }
 
 /// A pixel-aligned block of per-pixel coverage, 0 to 255 (a count of 32 samples scaled), row-major from `(x0, y0)`.
@@ -277,8 +446,9 @@ mod tests {
         );
         for &(x, y) in &poly {
             let d = (x - 20.0).hypot(y - 20.0);
+            // the control points are rounded up to a sixteenth of a pixel, which moves a vertex by up to about 0.05
             assert!(
-                (d - 20.0).abs() < 0.02,
+                (d - 20.0).abs() < 0.1,
                 "vertex ({x}, {y}) is {d} from the centre"
             );
         }
@@ -312,6 +482,160 @@ mod tests {
         assert_eq!(at(700, 297), of32(8), "top row 8/32");
         assert_eq!(at(700, 416), of32(16), "bottom row 16/32");
         assert_eq!(at(700, 350), 255);
+    }
+
+    /// PowerPoint's own upright triangle (`gen_rot_offset_decks.py`, slide 3, cell 0: a 40 px box at (50, 55), black on white; gray = 255 - coverage): the apex row and the two
+    /// slanted edges are 22 of 32 samples deep wherever an edge falls exactly on a sample (a tie goes to the shape on the left edge, not on the right one), and every pixel
+    /// of the export agrees with the count.
+    #[test]
+    fn an_upright_triangle_matches_powerpoints_export_pixel_for_pixel() {
+        let tri = flatten_polygon(
+            &box_affine(50.0, 55.0, 90.0, 95.0),
+            &[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)],
+        )
+        .expect("polygon");
+        let cov = coverage(&[tri], 128, 128).expect("coverage");
+        let gray = |x: u32, y: u32| {
+            255 - i32::from(cov.data[((y - cov.y0) * cov.width + (x - cov.x0)) as usize])
+        };
+        for (x, y, want) in [
+            (62, 70, 80),
+            (63, 70, 0),
+            (77, 70, 80),
+            (78, 70, 255),
+            (70, 56, 80),
+            (69, 56, 80),
+            (71, 56, 255),
+            (61, 75, 0),
+            (56, 85, 0),
+            (54, 90, 0),
+        ] {
+            assert!(
+                (gray(x, y) - want).abs() <= 1,
+                "pixel ({x}, {y}): PowerPoint has {want}, the sampler {}",
+                gray(x, y)
+            );
+        }
+    }
+
+    /// A rounded rectangle is straight sides and four circular corners: a square with the largest radius is a circle (the same polygon an ellipse of that box gives), and a
+    /// corner's radius is a fraction of the SHORTER side in device pixels whatever the aspect.
+    #[test]
+    fn a_round_rect_is_straight_sides_and_circular_corners() {
+        let m = box_affine(10.0, 10.0, 110.0, 50.0);
+        let poly = flatten_round_rect(&m, 0.25).expect("polygon");
+        // radius 0.25 * 2 * 20 = 10 px: the top side runs from x = 20 to x = 100 at y = 10
+        assert!(poly.contains(&(20.0, 10.0)) && poly.contains(&(100.0, 10.0)));
+        assert!(poly.contains(&(110.0, 20.0)) && poly.contains(&(110.0, 40.0)));
+        // every vertex is inside the box and the corner arcs bow outwards of the chord
+        for &(x, y) in &poly {
+            assert!(
+                (10.0..=110.0).contains(&x) && (10.0..=50.0).contains(&y),
+                "({x}, {y})"
+            );
+        }
+        let corner = poly.iter().filter(|&&(x, y)| x < 20.0 && y < 20.0).count();
+        assert!(
+            corner >= 4,
+            "the top-left corner is flattened into {corner} vertices"
+        );
+        let full = flatten_round_rect(&box_affine(0.0, 0.0, 40.0, 40.0), 0.5).expect("polygon");
+        let ell = flatten_ellipse(0.0, 0.0, 40.0, 40.0);
+        assert_eq!(
+            coverage(&[full], 64, 64),
+            coverage(&[ell], 64, 64),
+            "a full-radius square covers like a circle"
+        );
+        assert!(flatten_round_rect(&[0.0; 6], 0.2).is_none());
+        assert!(flatten_polygon(&m, &[(0.0, 0.0), (1.0, 0.0)]).is_none());
+    }
+
+    /// A coordinate goes UP to the next sixteenth, and float noise on a sixteenth does not move it.
+    #[test]
+    fn a_vertex_is_rounded_up_to_the_next_sixteenth_of_a_pixel() {
+        assert_eq!(fix4_ceil(40.0), 40.0);
+        assert_eq!(fix4_ceil(40.000_000_001), 40.0);
+        assert_eq!(fix4_ceil(39.999_999_999), 40.0);
+        assert_eq!(fix4_ceil(40.01), 40.062_5);
+        assert_eq!(fix4_ceil(40.062_5), 40.062_5);
+        assert_eq!(fix4_ceil(40.062_6), 40.125);
+        assert_eq!(fix4_ceil(-0.01), 0.0);
+    }
+
+    /// PowerPoint's rotated squares (`gen_rot_offset_decks.py` slide 1, a 40 px black rect at the centre (175, 75) turned 5 degrees and at (595, 75) turned 25): from the exact corners
+    /// rounded up to the sixteenth, the sampler gives every pixel of the export to the last count (the sampled edge pixels below are 8 to 32 gray levels off from the unrounded corners).
+    #[test]
+    fn a_rotated_square_from_its_exact_corners_matches_powerpoints_export() {
+        let square = |cx: f64, cy: f64, deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            let h = 20.0;
+            let corners: Vec<Pt> = [(-h, -h), (h, -h), (h, h), (-h, h)]
+                .iter()
+                .map(|&(x, y)| (cx + x * c - y * s, cy + x * s + y * c))
+                .collect();
+            let cov = coverage(&[fixed_polygon(&corners)], 960, 720).expect("coverage");
+            move |px: u32, py: u32| {
+                255 - i32::from(cov.data[((py - cov.y0) * cov.width + (px - cov.x0)) as usize])
+            }
+        };
+        let at5 = square(175.0, 75.0, 5.0);
+        for (x, y, want) in [
+            (158, 53, 167),
+            (181, 55, 183),
+            (196, 58, 96),
+            (155, 66, 199),
+            (155, 73, 48),
+            (154, 82, 96),
+            (153, 93, 223),
+        ] {
+            assert!(
+                (at5(x, y) - want).abs() <= 1,
+                "5 degrees ({x}, {y}): PowerPoint {want}, got {}",
+                at5(x, y)
+            );
+        }
+        let at25 = square(595.0, 75.0, 25.0);
+        for (x, y, want) in [
+            (585, 48, 191),
+            (581, 57, 72),
+            (617, 63, 143),
+            (618, 71, 24),
+            (615, 79, 207),
+            (576, 88, 112),
+            (588, 94, 215),
+        ] {
+            assert!(
+                (at25(x, y) - want).abs() <= 1,
+                "25 degrees ({x}, {y}): PowerPoint {want}, got {}",
+                at25(x, y)
+            );
+        }
+    }
+
+    /// PowerPoint's own 40 px disc (`gen_ellipse_edge_decks.py` slide 1, the box (20, 20) to (60, 60)): from control points rounded up and flattened vertices rounded to nearest, the whole
+    /// 47 x 47 window of the export is reproduced to the last gray level. The pixels below are the seven where the plain float polygon is two samples (16 levels) off.
+    #[test]
+    fn a_40_px_disc_matches_powerpoints_export_to_the_last_count() {
+        let poly = flatten_ellipse(20.0, 20.0, 60.0, 60.0);
+        let cov = coverage(&[poly], 128, 128).expect("coverage");
+        let gray = |x: u32, y: u32| {
+            255 - i32::from(cov.data[((y - cov.y0) * cov.width + (x - cov.x0)) as usize])
+        };
+        for (x, y, want) in [
+            (26, 25, 143),
+            (54, 26, 104),
+            (59, 44, 104),
+            (26, 54, 80),
+            (54, 54, 239),
+            (37, 59, 24),
+            (42, 59, 16),
+        ] {
+            assert!(
+                (gray(x, y) - want).abs() <= 1,
+                "({x}, {y}): PowerPoint {want}, got {}",
+                gray(x, y)
+            );
+        }
     }
 
     /// Every edge pixel of a disc is a multiple of 1/32 (a count of samples), 40 px across at an eighth-pixel offset.

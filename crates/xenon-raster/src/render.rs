@@ -1175,6 +1175,7 @@ fn paint_scene(
         else {
             continue; // no other node kind is ever built in this slice
         };
+        backend.end_shape_fills();
         let Some(corners) = quad_f32(quad_px) else {
             continue; // degenerate/out-of-range coordinates
         };
@@ -1479,6 +1480,19 @@ fn paint_scene(
         } else {
             None
         };
+        // From here to the end of the `match`, the fills are this shape's own interior: they take PowerPoint's edge sampling ([`crate::gdip`]) from the shape's exact geometry, which is
+        // the quad with the placement shift of a slanted shape taken back out. **Not on a slide whose canvas is taller than the slide** ([`odd_height_row_offset`]): that staircase of
+        // quarter-pixel row offsets was measured and tuned against `tiny_skia`'s coverage, and the sampler (which already rounds an edge up to the next quarter row of its own) puts
+        // `lo_oox_tdf144742_funnel`'s curved edges a further 0.07 units off.
+        if odd_height_up {
+            backend.end_shape_fills();
+        } else {
+            backend.begin_shape_fills(if slanted.is_some() {
+                (SLANT_OFFSET_X, SLANT_OFFSET_Y)
+            } else {
+                (0.0, 0.0)
+            });
+        }
         match kind {
             PathKind::Rect => {
                 // The true (possibly rotated/flipped) quad, not the AABB
@@ -2864,6 +2878,7 @@ fn paint_scene(
                 }
             }
         }
+        backend.end_shape_fills();
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
         // *multiple* `glyph_runs` entries — one per resolved *run*, not
@@ -5102,20 +5117,24 @@ fn glyph_offset_px_fine(cum_fine: i64, scale_fx: i64) -> i64 {
 /// Before this the four corners were rounded to whole pixels one by one, which jittered a rotated shape by 0.1 px (a spread of 0.098 over the phases)
 /// and left it 0.16 px above PowerPoint's.
 fn slanted_shape_quad(exact: &QuadPath) -> Option<QuadPath> {
-    const OFFSET_X: f32 = 0.093_75;
-    const OFFSET_Y: f32 = 0.156_25;
     const EPS: f32 = 1e-3;
     let [(x0, y0), (x1, y1), _, _] = exact.corners;
     if (x1 - x0).abs() < EPS || (y1 - y0).abs() < EPS {
         return None;
     }
     Some(QuadPath {
-        corners: exact.corners.map(|(x, y)| (x + OFFSET_X, y + OFFSET_Y)),
+        corners: exact
+            .corners
+            .map(|(x, y)| (x + SLANT_OFFSET_X, y + SLANT_OFFSET_Y)),
     })
 }
 
 /// How tall a band of rows shares one step of the vertical offset [`odd_height_row_offset`] describes, in device pixels.
 const ODD_HEIGHT_BAND_PX: f32 = 340.0;
+
+/// How far PowerPoint draws a shape rotated off the pixel grid from its exact geometry ([`slanted_shape_quad`]), in device pixels: `3/32` across, `5/32` down.
+const SLANT_OFFSET_X: f32 = 0.093_75;
+const SLANT_OFFSET_Y: f32 = 0.156_25;
 
 /// The extra offset, in device pixels, PowerPoint's export puts on a shape's edge at device row `y` when the slide's height is not a whole number of
 /// pixels and the export rounds it UP: a quarter pixel for rows 0 to 339, a half for 340 to 679, three quarters from 680, i.e.

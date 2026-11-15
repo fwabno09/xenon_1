@@ -2204,6 +2204,11 @@ pub trait RasterBackend {
 #[derive(Default)]
 pub struct TinySkiaBackend {
     pixmap: Option<Pixmap>,
+    /// A canvas-sized coverage mask kept between fills ([`fill_with_coverage`]): a fill reads back only the block it has just written, so it is never cleared.
+    mask: Option<tiny_skia::Mask>,
+    /// `Some` while the paint loop is filling one shape's own interior ([`Self::begin_shape_fills`]): how far, in device pixels, the quads it hands over were moved from the shape's
+    /// exact geometry (a shape rotated off the pixel grid is placed `(3/32, 5/32)` from it).
+    shape_shift: Option<(f32, f32)>,
 }
 
 fn sk_paint(color: Rgba8) -> Paint<'static> {
@@ -3006,24 +3011,35 @@ fn whole_pixel_box(quad: &QuadPath) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// Paint `paint` through `coverage` ([`crate::gdip::Coverage`]): the pixel-aligned block it covers is filled without anti-aliasing of its own and the per-pixel coverage is the mask,
-/// so a solid colour, a gradient and an image take PowerPoint's edge alike.
-fn fill_with_coverage(pixmap: &mut Pixmap, coverage: &crate::gdip::Coverage, paint: &Paint) {
-    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
-    let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
+/// so a solid colour, a gradient and an image take PowerPoint's edge alike. `scratch` is the canvas-sized mask kept between fills; only the block just written is ever read.
+fn fill_with_coverage(
+    pixmap: &mut Pixmap,
+    scratch: &mut Option<tiny_skia::Mask>,
+    coverage: &crate::gdip::Coverage,
+    paint: &Paint,
+) {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    if scratch
+        .as_ref()
+        .is_none_or(|m| m.width() != w || m.height() != h)
+    {
+        *scratch = tiny_skia::Mask::new(w, h);
+    }
+    let Some(mask) = scratch.as_mut() else {
         return;
     };
-    let data = mask.data_mut();
     let (bx, by, bw, bh) = (
         coverage.x0 as usize,
         coverage.y0 as usize,
         coverage.width as usize,
         coverage.height as usize,
     );
-    if bx + bw > w || by + bh > h {
+    if bx + bw > w as usize || by + bh > h as usize {
         return;
     }
+    let data = mask.data_mut();
     for row in 0..bh {
-        let dst = (by + row) * w + bx;
+        let dst = (by + row) * w as usize + bx;
         data[dst..dst + bw].copy_from_slice(&coverage.data[row * bw..(row + 1) * bw]);
     }
     let Some(rect) = Rect::from_xywh(bx as f32, by as f32, bw as f32, bh as f32) else {
@@ -3031,23 +3047,158 @@ fn fill_with_coverage(pixmap: &mut Pixmap, coverage: &crate::gdip::Coverage, pai
     };
     let mut paint = paint.clone();
     paint.anti_alias = false;
-    pixmap.fill_rect(rect, &paint, Transform::identity(), Some(&mask));
+    pixmap.fill_rect(rect, &paint, Transform::identity(), Some(mask));
 }
 
-/// Fill the ellipse of an axis-aligned whole-pixel quad the way PowerPoint does ([`crate::gdip`]: the 32-gon, or 16 / 64 / 128 by size, on an 8 x 4 grid of origin samples).
-/// `false` when `quad` is not that kind of box (a rotated or off-grid ellipse), for the caller to paint through `tiny_skia` as before.
-fn fill_ellipse_powerpoint(pixmap: &mut Pixmap, quad: &QuadPath, paint: &Paint) -> bool {
-    let Some((x0, y0, x1, y1)) = whole_pixel_box(quad) else {
-        return false;
-    };
-    if x1 <= x0 || y1 <= y0 {
-        return false;
+/// Whether a quad that is no whole-pixel box and no shape rotated off the grid (an upright shape at a fractional position: a staircase quad of an odd-height slide, say) is sampled too.
+/// Measured both ways on the corpus; see `docs/PROGRESS.md`.
+const SAMPLE_OFF_GRID_UPRIGHT_QUADS: bool = false;
+
+/// `quad`'s four corners at their EXACT position, in `f64`: the shift the paint loop moved a shape rotated off the pixel grid by ([`TinySkiaBackend::begin_shape_fills`]) taken back out.
+fn exact_corners(quad: &QuadPath, shift: (f32, f32)) -> [(f64, f64); 4] {
+    quad.corners.map(|(x, y)| {
+        (
+            f64::from(x) - f64::from(shift.0),
+            f64::from(y) - f64::from(shift.1),
+        )
+    })
+}
+
+/// The device affine of `quad`'s `[-1, 1]^2` local frame at its exact position: [`quad_ellipse_transform`]'s map, in `f64` and with the shift taken out.
+fn exact_affine(quad: &QuadPath, shift: (f32, f32)) -> crate::gdip::Affine {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = exact_corners(quad, shift);
+    let (ax, ay) = ((trx - tlx) / 2.0, (try_ - tly) / 2.0);
+    let (cx, cy) = ((blx - tlx) / 2.0, (bly - tly) / 2.0);
+    [ax, ay, cx, cy, tlx + ax + cx, tly + ay + cy]
+}
+
+/// Whether `quad` is a box on whole pixels with its sides along the pixel grid (a quarter turn counts): the sampler and `tiny_skia` paint it identically, and `tiny_skia` is faster.
+fn is_whole_pixel_box(quad: &QuadPath) -> bool {
+    let c = quad.corners;
+    let whole = c
+        .iter()
+        .all(|&(x, y)| (x - x.round()).abs() < 1e-3 && (y - y.round()).abs() < 1e-3);
+    let axis = (0..4).all(|i| {
+        let (a, b) = (c[i], c[(i + 1) % 4]);
+        (a.0 - b.0).abs() < 1e-3 || (a.1 - b.1).abs() < 1e-3
+    });
+    whole && axis
+}
+
+impl TinySkiaBackend {
+    /// The paint loop is about to fill one shape's own interior: from here until [`Self::end_shape_fills`] a solid or gradient fill of a quad, ellipse, polygon or rounded rectangle takes
+    /// PowerPoint's edge ([`crate::gdip`]: a flattened polygon counted on an 8 x 4 grid of point samples) instead of `tiny_skia`'s. `shift` is how far the quads handed over were moved from the
+    /// shape's exact geometry (`render::slanted_shape_quad`'s `(3/32, 5/32)` for a shape rotated off the grid, zero otherwise): the sampler is that very shift, so the exact polygon is used.
+    pub(crate) fn begin_shape_fills(&mut self, shift: (f32, f32)) {
+        self.shape_shift = Some(shift);
     }
-    let polygon = crate::gdip::flatten_ellipse(x0, y0, x1, y1);
-    if let Some(coverage) = crate::gdip::coverage(&[polygon], pixmap.width(), pixmap.height()) {
-        fill_with_coverage(pixmap, &coverage, paint);
+
+    /// Back to the ordinary fills: shadows, glows, text decorations and everything else that is not a shape's own interior.
+    pub(crate) fn end_shape_fills(&mut self) {
+        self.shape_shift = None;
     }
-    true
+
+    /// Paint `paint` through the sample grid over `contours` (device pixels, non-zero winding).
+    fn fill_sampled(&mut self, contours: &[Vec<(f64, f64)>], paint: &Paint) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        if let Some(coverage) = crate::gdip::coverage(contours, pixmap.width(), pixmap.height()) {
+            fill_with_coverage(pixmap, &mut self.mask, &coverage, paint);
+        }
+    }
+
+    /// A shape's quad fill: `false` (paint it as before) outside a shape's fills, for a whole-pixel box, and for an upright quad off the grid unless [`SAMPLE_OFF_GRID_UPRIGHT_QUADS`].
+    fn fill_quad_sampled(&mut self, quad: &QuadPath, paint: &Paint) -> bool {
+        let Some(shift) = self.shape_shift else {
+            return false;
+        };
+        if is_whole_pixel_box(quad) || (shift == (0.0, 0.0) && !SAMPLE_OFF_GRID_UPRIGHT_QUADS) {
+            return false;
+        }
+        self.fill_sampled(
+            &[crate::gdip::fixed_polygon(&exact_corners(quad, shift))],
+            paint,
+        );
+        true
+    }
+
+    /// An ellipse fill: inside a shape's fills every ellipse (rotated, stretched or on a whole-pixel box) is sampled; elsewhere only the axis-aligned whole-pixel box, as it always was.
+    fn fill_ellipse_sampled(&mut self, quad: &QuadPath, paint: &Paint) -> bool {
+        let m = if let Some(shift) = self.shape_shift {
+            exact_affine(quad, shift)
+        } else {
+            let Some((x0, y0, x1, y1)) = whole_pixel_box(quad) else {
+                return false;
+            };
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            crate::gdip::box_affine(x0, y0, x1, y1)
+        };
+        self.fill_sampled(&[crate::gdip::flatten_ellipse_affine(&m)], paint);
+        true
+    }
+
+    /// A straight-edge polygon preset's fill.
+    fn fill_polygon_sampled(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        paint: &Paint,
+    ) -> bool {
+        let Some(shift) = self.shape_shift else {
+            return false;
+        };
+        let Some(polygon) = crate::gdip::flatten_polygon(&exact_affine(quad, shift), local_points)
+        else {
+            return false;
+        };
+        self.fill_sampled(&[polygon], paint);
+        true
+    }
+
+    /// A polygon preset with holes: every contour in one non-zero-winding fill.
+    fn fill_polygon_multi_sampled(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        paint: &Paint,
+    ) -> bool {
+        let Some(shift) = self.shape_shift else {
+            return false;
+        };
+        let m = exact_affine(quad, shift);
+        let polygons: Vec<_> = contours
+            .iter()
+            .filter_map(|c| crate::gdip::flatten_polygon(&m, c))
+            .collect();
+        if polygons.is_empty() {
+            return false;
+        }
+        self.fill_sampled(&polygons, paint);
+        true
+    }
+
+    /// A rounded rectangle's fill.
+    fn fill_round_rect_sampled(
+        &mut self,
+        quad: &QuadPath,
+        corner_radius_pct: f32,
+        paint: &Paint,
+    ) -> bool {
+        let Some(shift) = self.shape_shift else {
+            return false;
+        };
+        let Some(polygon) = crate::gdip::flatten_round_rect(
+            &exact_affine(quad, shift),
+            f64::from(corner_radius_pct),
+        ) else {
+            return false;
+        };
+        self.fill_sampled(&[polygon], paint);
+        true
+    }
 }
 
 /// The ellipse inscribed in `quad`'s true parallelogram: a unit circle
@@ -4988,10 +5139,13 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad(&mut self, quad: &QuadPath, paint: Rgba8) {
+        let sk_paint = sk_paint(paint);
+        if self.fill_quad_sampled(quad, &sk_paint) {
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
         if let Some(sk_path) = quad_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -5129,13 +5283,13 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_ellipse(&mut self, quad: &QuadPath, paint: Rgba8) {
+        let sk_paint = sk_paint(paint);
+        if self.fill_ellipse_sampled(quad, &sk_paint) {
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
-        if fill_ellipse_powerpoint(pixmap, quad, &sk_paint) {
-            return;
-        }
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -5165,13 +5319,16 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
         let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
         let paint = shading.paint();
+        if self.fill_quad_sampled(quad, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
         if let Some(sk_path) = quad_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -5184,16 +5341,16 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_ellipse_gradient(&mut self, quad: &QuadPath, gradient: &LinearGradient) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
         let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
         let paint = shading.paint();
-        if fill_ellipse_powerpoint(pixmap, quad, &paint) {
+        if self.fill_ellipse_sampled(quad, &paint) {
             return;
         }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
         if let Some(sk_path) = quad_ellipse_path(quad) {
             pixmap.fill_path(
                 &sk_path,
@@ -5218,10 +5375,13 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_polygon(&mut self, quad: &QuadPath, local_points: &[(f32, f32)], paint: Rgba8) {
+        let sk_paint = sk_paint(paint);
+        if self.fill_polygon_sampled(quad, local_points, &sk_paint) {
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.fill_path(
                 &sk_path,
@@ -5257,13 +5417,16 @@ impl RasterBackend for TinySkiaBackend {
         local_points: &[(f32, f32)],
         gradient: &LinearGradient,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
         let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
         let paint = shading.paint();
+        if self.fill_polygon_sampled(quad, local_points, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
             pixmap.fill_path(
                 &sk_path,
@@ -5292,10 +5455,13 @@ impl RasterBackend for TinySkiaBackend {
         contours: &[Vec<(f32, f32)>],
         paint: Rgba8,
     ) {
+        let sk_paint = sk_paint(paint);
+        if self.fill_polygon_multi_sampled(quad, contours, &sk_paint) {
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.fill_path(
                 &sk_path,
@@ -5331,13 +5497,16 @@ impl RasterBackend for TinySkiaBackend {
         contours: &[Vec<(f32, f32)>],
         gradient: &LinearGradient,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
         let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
         let paint = shading.paint();
+        if self.fill_polygon_multi_sampled(quad, contours, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.fill_path(
                 &sk_path,
@@ -5382,10 +5551,13 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_round_rect(&mut self, quad: &QuadPath, corner_radius_pct: f32, paint: Rgba8) {
+        let sk_paint = sk_paint(paint);
+        if self.fill_round_rect_sampled(quad, corner_radius_pct, &sk_paint) {
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
         if let Some(sk_path) = quad_round_rect_path(quad, corner_radius_pct) {
             pixmap.fill_path(
                 &sk_path,
@@ -5421,13 +5593,16 @@ impl RasterBackend for TinySkiaBackend {
         corner_radius_pct: f32,
         gradient: &LinearGradient,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
         let Some(shading) = linear_gradient_shading(quad, gradient) else {
             return;
         };
         let paint = shading.paint();
+        if self.fill_round_rect_sampled(quad, corner_radius_pct, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
         if let Some(sk_path) = quad_round_rect_path(quad, corner_radius_pct) {
             pixmap.fill_path(
                 &sk_path,
@@ -7775,6 +7950,72 @@ mod tests {
             right <= 12,
             "the right column is fully covered, got {right}"
         );
+    }
+
+    /// A polygon preset takes PowerPoint's 8 x 4 sample grid ([`crate::gdip`]): an upright triangle 40 px across at (50, 55), from `gen_rot_offset_decks.py`'s export (slide 3,
+    /// cell 0). Its apex row and the two slanted edges at row 70 are 22 or 24 of 32 samples deep (gray 80), the interior fully covered, the outside empty; centred 4 x 4
+    /// coverage gives about 127 at the slanted edges.
+    #[test]
+    fn an_upright_triangle_is_counted_on_the_8_by_4_sample_grid() {
+        let quad = QuadPath {
+            corners: [(50.0, 55.0), (90.0, 55.0), (90.0, 95.0), (50.0, 95.0)],
+        };
+        let triangle = [(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(120, 120, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((0.0, 0.0));
+        backend.fill_quad_polygon(&quad, &triangle, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [
+            (62, 70, 80),
+            (77, 70, 80),
+            (70, 56, 80),
+            (63, 70, 0),
+            (78, 70, 255),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 4,
+                "pixel ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// A diamond turned 45 degrees is an axis-aligned square whose edges fall off the pixel grid; PowerPoint's export of `gslides_003_shape_gallery_5sl`'s has its left and
+    /// right columns 28 of 32 samples covered, its top row 8 of 32 and its bottom row 16 of 32 (`(79, 77, 211)` is 0.87 of the way from the white page to the fill).
+    #[test]
+    fn a_diamond_turned_45_degrees_has_its_edges_on_eighths_across_and_quarters_down() {
+        // the box (640.4199, 272.9659), 167.979 px, turned 45 degrees about its centre, placed where the paint loop puts it: (3/32, 5/32) from its exact corners
+        let (cx, cy, h) = (724.409_4_f32, 356.955_4_f32, 83.989_5_f32);
+        let r = h * std::f32::consts::SQRT_2;
+        let (dx, dy) = (0.093_75, 0.156_25);
+        let quad = QuadPath {
+            corners: [
+                (cx + dx, cy - r + dy),
+                (cx + r + dx, cy + dy),
+                (cx + dx, cy + r + dy),
+                (cx - r + dx, cy + dy),
+            ],
+        };
+        let diamond = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(900, 500, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((dx, dy));
+        backend.fill_quad_polygon(&quad, &diamond, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        for (x, y, want, what) in [
+            (665, 350, 32, "left column 28/32"),
+            (783, 350, 32, "right column 28/32"),
+            (700, 297, 191, "top row 8/32"),
+            (700, 416, 128, "bottom row 16/32"),
+            (700, 350, 0, "inside"),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 4,
+                "{what} at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
     }
 
     #[test]
