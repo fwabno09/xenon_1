@@ -3154,6 +3154,95 @@ fn path_polylines(path: &tiny_skia::Path) -> Vec<(Vec<(f64, f64)>, bool)> {
     out
 }
 
+/// The outline of a CLOSED path of `half` x 2 pixels' pen as PowerPoint widens it: the flattened centre polygon offset outwards and inwards by `half` with a miter at every vertex (a bevel past
+/// `tiny_skia`'s miter limit of 8), the vertices rounded up to the fixed-point grid, the inner contour wound the other way so the ring is what non-zero winding leaves. Measured on `gen_stroke0_decks.py`'s
+/// 60 x 40 ellipses: pens of 3, 4 and 6 px 130 / 142 / 164 units over nine cells with `tiny_skia`'s offset curves, 35 / 37 / 41 with this (two concentric ellipses: no better than `tiny_skia`).
+/// A contour the pen swallows (the inner offset turns inside out) is a solid disc.
+fn offset_ring_contours(path: &tiny_skia::Path, half: f64) -> Vec<Vec<(f64, f64)>> {
+    fn signed_area(poly: &[(f64, f64)]) -> f64 {
+        (0..poly.len())
+            .map(|i| {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+    fn offset(poly: &[(f64, f64)], d: f64, sign: f64) -> Vec<(f64, f64)> {
+        let n = poly.len();
+        let normal = |a: (f64, f64), b: (f64, f64)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = dx.hypot(dy);
+            (sign * dy / len, -sign * dx / len)
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (p0, p1, p2) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+            let (n1, n2) = (normal(p0, p1), normal(p1, p2));
+            let den = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+            let tip = (
+                (n1.0 + n2.0) * d / den.max(1e-9),
+                (n1.1 + n2.1) * d / den.max(1e-9),
+            );
+            if den > 1e-6 && tip.0.hypot(tip.1) <= 8.0 * d.abs() {
+                out.push((p1.0 + tip.0, p1.1 + tip.1));
+            } else {
+                out.push((p1.0 + n1.0 * d, p1.1 + n1.1 * d));
+                out.push((p1.0 + n2.0 * d, p1.1 + n2.1 * d));
+            }
+        }
+        out
+    }
+    let mut out = Vec::new();
+    for (mut points, _closed) in path_polylines(path) {
+        points.dedup();
+        if points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        if points.len() < 3 {
+            continue;
+        }
+        let area = signed_area(&points);
+        if area == 0.0 {
+            continue;
+        }
+        // the sign that makes `offset` run outwards for this winding
+        let sign = if area > 0.0 { 1.0 } else { -1.0 };
+        let outer = offset(&points, half, sign);
+        let inner = offset(&points, -half, sign);
+        out.push(crate::gdip::fixed_polygon(&outer));
+        let swallowed = signed_area(&inner) * area <= 0.0;
+        if !swallowed {
+            let mut inner = crate::gdip::fixed_polygon(&inner);
+            inner.reverse();
+            out.push(inner);
+        }
+    }
+    out
+}
+
+/// Whether `path` is made only of closed sub-paths and has a curve in it: an ellipse, a round rect, a curved preset ([`offset_ring_contours`] widens those).
+fn is_closed_curved_path(path: &tiny_skia::Path) -> bool {
+    use tiny_skia::PathSegment;
+    let mut curved = false;
+    let mut open = false;
+    let mut in_sub = false;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(_) => {
+                if in_sub {
+                    open = true;
+                }
+                in_sub = true;
+            }
+            PathSegment::QuadTo(..) | PathSegment::CubicTo(..) => curved = true,
+            PathSegment::Close => in_sub = false,
+            PathSegment::LineTo(_) => {}
+        }
+    }
+    curved && !open && !in_sub
+}
+
 /// PowerPoint's one-pixel pen: every segment of the path is a parallelogram whose thickness is `width` along the MINOR axis (a shallow segment is thick vertically, a steep one horizontally;
 /// a 45 degree one is thick vertically), not perpendicular to the segment, so a diagonal line carries `1 / sqrt(2)` of the ink per pixel of length a perpendicular pen would: measured on
 /// `gen_stroke0_decks.py`'s triangles, diamonds and ellipses (ink 0.923 / 0.707 / 0.910 of perimeter x width). Pieces share one winding so their overlaps stay inside.
@@ -3338,6 +3427,8 @@ impl TinySkiaBackend {
         };
         let contours = if !turned && pen == 1.0 {
             thin_line_contours(path, 1.0)
+        } else if is_closed_curved_path(path) && stroke.line_join == tiny_skia::LineJoin::Miter {
+            offset_ring_contours(path, f64::from(stroke.width) / 2.0)
         } else {
             let Some(outline) = path.stroke(stroke, 1.0) else {
                 return false;
@@ -3396,6 +3487,20 @@ impl TinySkiaBackend {
 fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     push_unit_circle(&mut pb);
+    pb.finish()?.transform(quad_ellipse_transform(quad))
+}
+
+/// [`quad_ellipse_path`]'s sibling for an OUTLINE that takes PowerPoint's rasteriser: the ellipse as the four quarter-arc cubics a fill is flattened from ([`crate::gdip::flatten_ellipse_affine`]),
+/// not eight of 45 degrees, so the flattened outline has the vertices PowerPoint's has.
+fn quad_ellipse_quarter_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let k = QUARTER_ARC_KAPPA;
+    let mut pb = PathBuilder::new();
+    pb.move_to(1.0, 0.0);
+    pb.cubic_to(1.0, k, k, 1.0, 0.0, 1.0);
+    pb.cubic_to(-k, 1.0, -1.0, k, -1.0, 0.0);
+    pb.cubic_to(-1.0, -k, -k, -1.0, 0.0, -1.0);
+    pb.cubic_to(k, -1.0, 1.0, -k, 1.0, 0.0);
+    pb.close();
     pb.finish()?.transform(quad_ellipse_transform(quad))
 }
 
@@ -5494,7 +5599,7 @@ impl RasterBackend for TinySkiaBackend {
         let sk_paint = sk_paint(paint);
         let stroke = sk_stroke(width_px, style);
         if let Some(shift) = self.shape_shift {
-            if let Some(sk_path) = quad_ellipse_path(&unshifted_quad(quad, shift)) {
+            if let Some(sk_path) = quad_ellipse_quarter_path(&unshifted_quad(quad, shift)) {
                 if self.stroke_sampled(&sk_path, &stroke, &sk_paint) {
                     return;
                 }
@@ -8351,6 +8456,55 @@ mod tests {
             assert!(
                 got.abs_diff(want) <= 3,
                 "turned square outline at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// A 60 x 40 ellipse with a 4 px pen (3 pt) in PowerPoint's own export (`gen_stroke0_decks.py`, the ellipse slide, row 3, column 0, box (40, 385) to (100, 425), here moved up to (40, 55)): the outline
+    /// is the flattened centre path offset by half the pen with miters, not `tiny_skia`'s offset curves (which had `(62, 53)` at 191 where PowerPoint has 223, `(40, 67)` at 24 where it has 48).
+    #[test]
+    fn a_four_pixel_ellipse_outline_is_the_offset_of_its_flattened_path() {
+        let quad = QuadPath {
+            corners: [(40.0, 55.0), (100.0, 55.0), (100.0, 95.0), (40.0, 95.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(130, 130, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((0.0, 0.0));
+        backend.stroke_quad_ellipse(&quad, Rgba8::BLACK, 4.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [
+            (62, 53, 223),
+            (59, 54, 127),
+            (42, 63, 239),
+            (40, 67, 48),
+            (43, 69, 80),
+            (38, 79, 199),
+            (43, 87, 159),
+        ] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 2,
+                "4 px ellipse outline at ({x}, {y}): PowerPoint has {want}, got {got}"
+            );
+        }
+    }
+
+    /// The same ellipse with a 1 px pen: a thin line on the path of FOUR quarter cubics (the engine's own eight 45 degree cubics flatten to other vertices): export pixels (74, 55), (66, 56), (74, 56).
+    #[test]
+    fn a_one_pixel_ellipse_outline_is_a_thin_line_on_the_quarter_cubic_path() {
+        let quad = QuadPath {
+            corners: [(40.0, 55.0), (100.0, 55.0), (100.0, 95.0), (40.0, 95.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(130, 130, Rgba8::WHITE).expect("alloc ok");
+        backend.begin_shape_fills((0.0, 0.0));
+        backend.stroke_quad_ellipse(&quad, Rgba8::BLACK, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for (x, y, want) in [(74, 55, 127), (66, 56, 127), (74, 56, 127)] {
+            let got = px(&buf, x, y)[0];
+            assert!(
+                got.abs_diff(want) <= 2,
+                "1 px ellipse outline at ({x}, {y}): PowerPoint has {want}, got {got}"
             );
         }
     }

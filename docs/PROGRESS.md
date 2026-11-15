@@ -4,6 +4,27 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A closed curved outline is the flattened centre path offset by half the pen with miters (an ellipse's path is the four quarter cubics a fill is flattened
+  from): 38 slides, 17 better, 6 worse by at most 0.005; corpus 489.452 -> 489.351** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged).
+  The pen ticket left the WIDE curved outlines of the stroke labs at 130 to 165 units over nine ellipses and 62 to 77 over nine round rects, and the one-pixel
+  ellipse at 61.7 where the model said 5.6. Two causes, both measured on `gen_stroke0_decks.py` / `gen_stroke_decks.py` with a numpy copy: (1) the outline route
+  took `quad_ellipse_path`'s eight 45 degree cubics, whose flattened vertices are not those of PowerPoint's four quarter arcs (`quad_ellipse_quarter_path` is
+  the fills' own path: the thin ellipse goes 61.7 -> 5.6); (2) `tiny_skia`'s stroker offsets the CURVES (quadratic approximations of the offset curve) where
+  PowerPoint offsets the flattened POLYLINE: the model (flatten with rule 53's pipeline, miter offset of every vertex outwards and inwards, a bevel past
+  `tiny_skia`'s miter limit of 8, vertices rounded up, the inner contour wound the other way) gets 34.9 / 37.0 / 40.6 units over nine cells for 3 / 4 / 6 px
+  pens against 136 / 148 / 165; the union of per-segment rectangles plus join wedges is 41 / 58 / 56 and two concentric ellipses 130 / 142 / 164 (no better than
+  `tiny_skia`). **Rule** (`backend.rs`): `stroke_sampled` sends a path of only closed sub-paths with a curve in it (`is_closed_curved_path`: an ellipse, a round
+  rect) and a miter join through `offset_ring_contours` (a contour the pen swallows is a solid disc); polygons keep the stroker, which is exact for straight
+  edges (triangles and diamonds 0.0 over nine cells at 4 and 6 px). **On the labs**: unturned ellipses 61.7 / 61.7 / 136.3 / 148.0 / 164.8 -> 5.6 / 5.6 / 34.9 /
+  37.0 / 40.6 over the five pens, turned ellipses 121 to 135 -> 30 to 42, round rects 76.6 / 66.2 / 72.8 -> 62.2 / 61.9 / 64.3 (their rest is the corner radius
+  10 that sits at the flatten-count threshold of rule 53). **Corpus, all 3,383 points: 3,345 byte-identical, 38 changed, 17 better (-0.113), 6 worse (+0.013)**:
+  `aascu` slide 33 0.4583 -> 0.3819, `lo_oox_testTdf157019_objPlaceholderCustomShape` -0.006, `curvedConnectors` -0.005, `poi_shapes_s3` 0.0080 -> 0.0037; worse
+  `aascu` slides 19 / 30 / 26 (+0.001 to +0.005), `poi_smartart-simple` +0.003. Tests (red before):
+  `a_four_pixel_ellipse_outline_is_the_offset_of_its_flattened_path` and `a_one_pixel_ellipse_outline_is_a_thin_line_on_the_quarter_cubic_path` in `backend.rs`
+  (seven and three PowerPoint pixels). **Not done, open**: the 3 px DIAMOND outline (63.0 units over nine cells while 4 and 6 px are exact: its inner contour
+  wants round-to-nearest where the other cases want round-up, no single rule found among ten), a turned shape's exact corner residual (squares 4.5 to 19.7 over
+  nine angles), dashes and round joins / caps, and the SmartArt arcs with a two-pixel white outline. Full workspace WITH the corpus linked (this tree, which
+  includes the picture-fill ticket above): 3,568 pass, the same 11 failing names as at the parent.
 - **A picture fill in an ellipse, a polygon preset or a round rect, and a connector's arrowhead, take the sampler too (27 slides, 11 better, none worse; corpus
   489.588 -> 489.451)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). The fills of the last two tickets covered solid and
   linear-gradient paints; the picture fills of non-rectangular shapes (`fill_quad_ellipse_image`, `fill_quad_polygon_image`, `fill_quad_round_rect_image`:
