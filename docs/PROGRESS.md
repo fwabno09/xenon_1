@@ -4,6 +4,18 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A picture fill in an ellipse, a polygon preset or a round rect, and a connector's arrowhead, take the sampler too (27 slides, 11 better, none worse; corpus
+  489.588 -> 489.451)** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). The fills of the last two tickets covered solid and
+  linear-gradient paints; the picture fills of non-rectangular shapes (`fill_quad_ellipse_image`, `fill_quad_polygon_image`, `fill_quad_round_rect_image`:
+  `image_pattern_paint` is a shader like a gradient) and the small triangles of a line's arrowheads (`fill_triangle`: the exact corners, the placement shift
+  taken out) still painted through `tiny_skia`'s centred coverage. Each now goes through `fill_ellipse_sampled` / `fill_polygon_sampled` /
+  `fill_round_rect_sampled` / `fill_sampled` (inside a shape's own fills only), the picture showing through the 8 x 4 coverage. **Corpus, all 3,383 points:
+  3,356 byte-identical, 27 changed, 11 better (-0.136), none worse**: `lo_sd_crop-to-shape` (a picture cropped to an ellipse and other shapes) 0.0948 -> 0.0136,
+  2,182 pixels more than 24 off PowerPoint's export down to 51; `lo_sd_tdf134174` -0.015, `poi_smartart-simple` 1.7828 -> 1.7701 (its picture circle),
+  `lo_sd_crop-position`, `mirrored-graphic`, `customshape-bitmapfill-srcrect`. Test (red before): `tests/render_picture_shape_edge_e2e.rs`
+  (`lo_sd_crop-to-shape` slide 1: five gray edge pixels, 50 to 190 levels from PowerPoint's with `tiny_skia`'s coverage). The xenon-raster lib tests pass (586);
+  the full workspace run follows with the next ticket. **Not done**: a PICTURE (`fill_quad_image`: PowerPoint draws it through its image path, not a path fill),
+  path gradients, and the outlines' wide curved pens (below).
 - **PowerPoint's pen: an unturned shape's pen is a whole number of pixels (an odd one centred on pixel centres), a one-pixel pen is a THIN LINE measured along
   the minor axis, a shape turned off the grid keeps its exact pen (never under a pixel), and every outline of an ellipse, polygon preset, round rect or curve is
   counted on the sample grid (123 slides, 116 better; corpus 506.916 -> 489.588; behind LibreOffice 14 -> 13)** (branch `fidelity/vertical-glyph-fit`, on the

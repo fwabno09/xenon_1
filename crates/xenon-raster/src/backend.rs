@@ -5875,10 +5875,13 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_quad_ellipse_image(&mut self, quad: &QuadPath, image: &ImagePaint) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
-        let Some(paint) = image_pattern_paint(quad, image) else {
+        if self.fill_ellipse_sampled(quad, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         // Deliberately no `image_decal_subquad` clipping here yet — see
@@ -5900,10 +5903,13 @@ impl RasterBackend for TinySkiaBackend {
         local_points: &[(f32, f32)],
         image: &ImagePaint,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
-        let Some(paint) = image_pattern_paint(quad, image) else {
+        if self.fill_polygon_sampled(quad, local_points, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         // Deliberately no `image_decal_subquad` clipping here yet — see
@@ -5926,10 +5932,13 @@ impl RasterBackend for TinySkiaBackend {
         corner_radius_pct: f32,
         image: &ImagePaint,
     ) {
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        let Some(paint) = image_pattern_paint(quad, image) else {
             return;
         };
-        let Some(paint) = image_pattern_paint(quad, image) else {
+        if self.fill_round_rect_sampled(quad, corner_radius_pct, &paint) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
         // Deliberately no `image_decal_subquad` clipping here yet — see
@@ -5947,10 +5956,20 @@ impl RasterBackend for TinySkiaBackend {
     }
 
     fn fill_triangle(&mut self, points: [(f32, f32); 3], paint: Rgba8) {
+        let sk_paint = sk_paint(paint);
+        if let Some(shift) = self.shape_shift {
+            let corners = points.map(|(x, y)| {
+                (
+                    f64::from(x) - f64::from(shift.0),
+                    f64::from(y) - f64::from(shift.1),
+                )
+            });
+            self.fill_sampled(&[crate::gdip::fixed_polygon(&corners)], &sk_paint);
+            return;
+        }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        let sk_paint = sk_paint(paint);
         if let Some(sk_path) = triangle_path(points) {
             pixmap.fill_path(
                 &sk_path,
