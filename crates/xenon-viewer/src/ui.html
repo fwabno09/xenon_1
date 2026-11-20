@@ -726,9 +726,11 @@
   /* --- Format bar ------------------------------------------------------
      One row of the everyday controls, and only the ones that apply to what
      is selected: the slide, a shape, or a shape that holds text. Everything
-     about the SLIDE (notes, transition, page size) lives in the "Slide
-     options" panel. Each control here posts ops the engine already has --
-     the bar is a shorter way to say them, not a second editor. */
+     rarer is in the three dropdowns beside them -- Slide, Shape, Text --
+     which hold what used to be a panel on the right. Each control posts
+     ops the engine already has; the bar is a shorter way to say them, not
+     a second editor. WHILE TEXT IS BEING TYPED the bar is the text's
+     alone: everything that can be done to text, and nothing else. */
   #deckName {
     font-size: 13.5px; font-weight: 560; color: var(--ink); min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
@@ -787,46 +789,6 @@
   #fbSz { width: 42px; text-align: center; padding: 0 2px; }
   #fbFont:focus, #fbSz:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
   #fmtBar button.fb.armed { background: rgba(255, 107, 107, .22); color: var(--err); }
-  #fmtBar #editBtn { color: var(--ink-dim); }
-  #fmtBar #editBtn[aria-pressed="true"] { color: #fff; }
-
-  /* --- The toolbar at the text -------------------------------------------- */
-  #textPop {
-    position: fixed; z-index: 55; display: flex; align-items: center; gap: 2px; padding: 4px 6px;
-    border-radius: 11px; background: var(--panel-2); border: 1px solid var(--line-2);
-    box-shadow: var(--sh-3);
-  }
-  #textPop[hidden] { display: none; }
-  #textPop button.fb {
-    height: 30px; min-width: 30px; padding: 0 7px; border-radius: 7px;
-    display: inline-flex; align-items: center; justify-content: center; gap: 2px;
-    background: transparent; border-color: transparent; box-shadow: none;
-    color: var(--ink); font-size: 13px; line-height: 1;
-  }
-  #textPop button.fb:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
-  #textPop button.fb[aria-pressed="true"] { background: rgba(167, 139, 250, .32); color: #fff; }
-  #textPop button.clr { flex-direction: column; }
-  #textPop button.fb svg { width: 17px; height: 17px; display: block; }
-  #textPop .mtSep { width: 1px; height: 20px; background: var(--line-2); margin: 0 4px; }
-  /* The one Align button: it shows the alignment in force, and opens the
-     four choices. All four pictures are in it; only the current one shows. */
-  #fmtBar .alignBtn, #textPop .alignBtn { gap: 3px; }
-  #fmtBar .alignBtn svg.alIcon, #textPop .alignBtn svg.alIcon { display: none; }
-  #fmtBar .alignBtn[data-al="left"] svg.al-left, #textPop .alignBtn[data-al="left"] svg.al-left,
-  #fmtBar .alignBtn[data-al="center"] svg.al-center, #textPop .alignBtn[data-al="center"] svg.al-center,
-  #fmtBar .alignBtn[data-al="right"] svg.al-right, #textPop .alignBtn[data-al="right"] svg.al-right,
-  #fmtBar .alignBtn[data-al="justify"] svg.al-justify, #textPop .alignBtn[data-al="justify"] svg.al-justify {
-    display: block;
-  }
-  #fmtBar .alignBtn svg.alCaret, #textPop .alignBtn svg.alCaret { width: 9px; height: 9px; opacity: .7; }
-  #textPop button.clr svg { width: 16px; height: 16px; display: block; }
-  #textPop button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
-  #mtFont {
-    height: 28px; max-width: 132px; padding: 0 5px; margin-right: 3px; font: inherit; font-size: 12.5px;
-    background: rgba(0, 0, 0, .3); color: var(--ink); border: 1px solid var(--line-2); border-radius: 7px;
-  }
-  #mtFont option { background: var(--panel-2); color: var(--ink); }
-  #mtFont:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
 
   /* --- The Insert menu ---------------------------------------------------- */
   #insertPop { width: 320px; padding: 12px; }
@@ -1032,11 +994,14 @@
   }
 
   /* --- Edit panel -------------------------------------------------------- */
+  /* The options are a DROPDOWN now, under whichever of Slide / Shape /
+     Text was pressed: fixed over the page, so opening them takes no room
+     from the slide. The script places and sizes it (`openOptions`). */
   #edit {
-    width: 378px; flex: none; display: flex; flex-direction: column; min-height: 0;
-    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
-    border-left: 1px solid var(--line);
-    animation: slideInRight var(--med) var(--ease) both;
+    position: fixed; z-index: 50; width: 372px; max-width: calc(100vw - 16px);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 12px;
+    box-shadow: var(--sh-3); animation: rise var(--fast) var(--ease) both;
   }
   #edit[hidden] { display: none; }
   #edit header { background: none; border: none; border-bottom: 1px solid var(--line); }
@@ -1131,11 +1096,49 @@
   }
   .tab:focus-visible { outline: none; box-shadow: var(--ring); }
 
-  /* Parked: still in the document for the script that fills it in, never
-     on the page. See the note at #shapeList. */
-  .parked { display: none !important; }
-  #fmtBar #fbArrange { gap: 5px; }
-  #fmtBar #fbArrange svg.alCaret { width: 9px; height: 9px; opacity: .7; }
+  /* A bar button taken out with `hidden` is out: the rule that lays the
+     buttons out would otherwise outrank the attribute and show it anyway. */
+  #fmtBar button[hidden] { display: none; }
+  /* A bar button that opens a dropdown: a small caret after its picture. */
+  #fmtBar button.fb[aria-haspopup] { gap: 4px; }
+  #fmtBar button.fb svg.alCaret { width: 9px; height: 9px; opacity: .7; }
+  #fmtBar .optBtn[aria-expanded="true"] { background: rgba(167, 139, 250, .3); color: #fff; }
+  /* The one Align button shows the alignment in force: all four pictures
+     are in it, and only the current one shows. */
+  #fmtBar .alignBtn svg.alIcon { display: none; }
+  #fmtBar .alignBtn[data-al="left"] svg.al-left,
+  #fmtBar .alignBtn[data-al="center"] svg.al-center,
+  #fmtBar .alignBtn[data-al="right"] svg.al-right,
+  #fmtBar .alignBtn[data-al="justify"] svg.al-justify { display: block; }
+  /* While typing, the bar is the text's and only the text's -- and has all
+     of the text's controls. With a shape merely selected it shows the few
+     most used, so the shape's own controls still fit beside them. */
+  #fmtBar.textMode #fgText { border-left: 0; padding-left: 0; }
+  #fmtBar:not(.textMode) #fbStrike, #fmtBar:not(.textMode) #fbHl, #fmtBar:not(.textMode) #fbList,
+  #fmtBar:not(.textMode) #fbSpacing, #fmtBar:not(.textMode) #fbCase, #fmtBar:not(.textMode) #fbBox,
+  #fmtBar:not(.textMode) #fbLink { display: none; }
+  #fbStrike s { text-decoration-thickness: 1.5px; }
+  #menu { max-height: 76vh; overflow-y: auto; }
+  #menu .mHead {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--ink-dim-2);
+    padding: 9px 10px 3px;
+  }
+  #menu .mHead:first-child { padding-top: 3px; }
+  #linkPop { width: 280px; }
+  #fbLinkUrl {
+    width: 100%; padding: 8px 10px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line-2); border-radius: var(--r-sm); font: inherit; font-size: 13px;
+  }
+  #fbLinkUrl:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  .linkBtns { display: flex; gap: 6px; margin-top: 8px; }
+  .linkBtns button { padding: 6px 11px; font-size: 12.5px; }
+  /* Not shown inside an options dropdown: the panel's own title and tab
+     strip (the bar's three buttons are both), the list that used to be
+     how a shape was picked (it is picked on the slide), the fold-all bar,
+     the footer (Save is in the header, Discard under Edit) and the numeric
+     add-a-shape form (Insert draws one). They stay in the document because
+     the script still fills them in. */
+  #edit > header, #edit .tabs, #listWrap, #foldBar, .editFoot, #oldAddShape { display: none !important; }
 
   /* Which panel shows is a class on the body, so the tab state survives
      the selection changing underneath it. */
@@ -1419,6 +1422,16 @@
     <button id="fbEdit" class="fb" type="button" title="Cut, copy, paste, duplicate, select all">Edit</button>
   </div>
 
+  <!-- The three sets of options that used to be tabs of a panel on the
+       right. Each is a dropdown under its own name: it opens over the
+       slide, lists everything that tab held, and takes no room from the
+       slide when it is shut. -->
+  <div class="fGroup" id="fgTabs">
+    <button id="optSlide" class="fb optBtn" type="button" data-opt="slide" aria-haspopup="true" aria-expanded="false" title="This slide: background, notes, transition, page size, order">Slide<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="optShape" class="fb optBtn" type="button" data-opt="shape" aria-haspopup="true" aria-expanded="false" title="The selected shape: position, fill, outline, effects, order">Shape<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="optText" class="fb optBtn" type="button" data-opt="text" aria-haspopup="true" aria-expanded="false" title="The selected shape's text: every text setting">Text<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+  </div>
+
   <!-- Nothing selected: the slide itself. -->
   <div class="fGroup" id="fgSlide">
     <button id="fbBg" class="fb clr wide" type="button" title="Slide background colour">Background<span class="cbar" id="fbBgBar"></span></button>
@@ -1446,10 +1459,15 @@
     <button id="fbB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
     <button id="fbI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
     <button id="fbU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
+    <button id="fbStrike" class="fb" type="button" aria-pressed="false" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
     <button id="fbColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="fbColorBar"></span></button>
     <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="fbHlBar"></span></button>
     <button id="fbAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
     <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6.500h11M9 12h11M9 17.500h11"/><circle cx="4.500" cy="6.500" r="1" fill="currentColor"/><circle cx="4.500" cy="12" r="1" fill="currentColor"/><circle cx="4.500" cy="17.500" r="1" fill="currentColor"/></svg></button>
+    <button id="fbSpacing" class="fb" type="button" aria-haspopup="menu" title="Line, paragraph and letter spacing" aria-label="Spacing"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h10M10 12h10M10 18h10M5 7.500v9M5 7.500 3.200 9.500M5 7.500l1.800 2M5 16.500l-1.800-2M5 16.500l1.800-2"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbCase" class="fb" type="button" aria-haspopup="menu" title="Superscript, subscript, strikethrough, underline, capitals" aria-label="More text styles">Aa<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbBox" class="fb" type="button" aria-haspopup="menu" title="Where the text sits in its box, fitting, columns, direction" aria-label="Text box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 10h8M8 14h8"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbLink" class="fb" type="button" title="Link" aria-label="Link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.700 0l3-3a4 4 0 0 0-5.700-5.700l-1 1"/><path d="M14 10a4 4 0 0 0-5.700 0l-3 3a4 4 0 0 0 5.700 5.700l1-1"/></svg></button>
   </div>
 
   <div class="fGroup" id="fgArrange" hidden>
@@ -1458,8 +1476,6 @@
     <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.500 7h15M9.500 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2M6.500 7l.8 11.500a1.500 1.500 0 0 0 1.500 1.400h6.400a1.500 1.500 0 0 0 1.500-1.400L17.500 7M10 11v5.500M14 11v5.500"/></svg></button>
   </div>
 
-  <span class="sp"></span>
-  <button id="editBtn" class="fb" type="button" aria-pressed="false" disabled title="This slide: background, notes, transition, page size (e)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Slide options</button>
 </div>
 
 <main>
@@ -1525,32 +1541,24 @@
   </aside>
 
 <aside id="edit" hidden>
-  <header><h1>Slide options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
+  <header><h1>Options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
   <div id="editBody" class="on-slide">
 
-    <!-- PARKED. This panel is Slide options now, and only that: the Shape
-         and Text tabs, the shape list that fed them, the fold bar and the
-         old "Add a shape" form are no longer shown. They are parked rather
-         than deleted because the script still fills them in for every
-         selection (the bar's Arrange menu reads the position and rotation
-         boxes, for one), and taking them out is a larger change than
-         hiding them. `.parked` is never un-parked by anything; what a
-         person can reach is the bar, the toolbar at the text, and the
-         slide sections below. -->
-    <!-- In a parked wrapper, not parked themselves: the script rewrites
-         the note's own class every time it repaints it. -->
-    <div class="parked">
+    <!-- The list a shape used to be picked from. Shapes are picked on the
+         slide now, so the list is not shown (see the stylesheet); it is
+         in a wrapper because the script rewrites the note's own class. -->
+    <div id="listWrap">
       <div id="shapeList"></div>
       <div id="shapeNote" class="hint"></div>
     </div>
 
-    <div class="tabs parked" role="tablist" aria-label="What to edit">
+    <div class="tabs" role="tablist" aria-label="What to edit">
       <button class="tab" id="tabSlide" data-tab="slide" role="tab" aria-selected="true">Slide</button>
       <button class="tab" id="tabShape" data-tab="shape" role="tab" aria-selected="false">Shape</button>
       <button class="tab" id="tabText"  data-tab="text"  role="tab" aria-selected="false">Text</button>
     </div>
 
-    <div id="foldBar" class="parked">
+    <div id="foldBar">
       <button id="foldAll" type="button">Fold all</button>
       <button id="unfoldAll" type="button">Unfold all</button>
       <span class="sp"></span>
@@ -1671,7 +1679,7 @@
         <p>The last remaining slide cannot be deleted. <em>Move to</em> takes a slide number, counting from 1.</p>
       </details>
 
-      <div class="parked">
+      <div id="oldAddShape">
       <h2>Add a shape</h2>
       <div class="fieldGrid">
         <label for="nkind">Kind</label>
@@ -1700,7 +1708,7 @@
     <!-- Everything below needs a selected shape. #sel is toggled by the
          same code that always toggled it; #noSel appears in its place
          through a CSS sibling rule, so no extra bookkeeping. -->
-    <div id="sel" class="parked" hidden>
+    <div id="sel" hidden>
 
       <!-- =================================================== SHAPE ==== -->
       <section class="tabPanel" data-panel="shape" role="tabpanel" aria-labelledby="tabShape">
@@ -2200,10 +2208,10 @@
       </section>
     </div>
 
-    <div id="noSel" class="hint parked">Select a shape in the list above to edit it.</div>
+    <div id="noSel" class="hint">Select a shape on the slide first.</div>
 
     <!-- ==================================================== ALWAYS ==== -->
-    <div class="editFoot parked">
+    <div class="editFoot">
       <div class="btnRow">
         <button id="saveBtn" class="primary">Save a copy&hellip;</button>
         <button id="resetBtn" class="danger">Reset all edits</button>
@@ -2406,7 +2414,7 @@
         <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
         <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
         <tr><td><kbd>Del</kbd></td><td>Delete the selected shape (press twice)</td></tr>
-        <tr><td><kbd>e</kbd></td><td>Show or hide Slide options</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Open the options for what is selected</td></tr>
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
         <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
         <tr><td><kbd>?</kbd></td><td>This window</td></tr>
@@ -2430,20 +2438,14 @@
      drawn by dragging; a table, a chart and a diagram are built for you
      out of ordinary shapes, so each cell, bar and box can then be moved,
      recoloured and typed in like anything else. -->
-<!-- Where the text is: what is most often done to text, right at the box
-     being typed in. The same controls as the bar's, and they do the same
-     thing. Font, weight and colour act on the selected characters (all of
-     the box's text when none are selected); alignment acts on the
-     paragraphs the selection touches, or the one the caret is in. -->
-<div id="textPop" hidden role="toolbar" aria-label="Format the text">
-  <select id="mtFont" title="Font" aria-label="Font"></select>
-  <button id="mtB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
-  <button id="mtI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
-  <button id="mtU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
-  <button id="mtColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="mtColorBar"></span></button>
-  <button id="mtHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="mtHlBar"></span></button>
-  <span class="mtSep" aria-hidden="true"></span>
-  <button id="mtAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+<!-- A link for the text: the address is typed here, written into the
+     document by the engine, and never opened by this page. -->
+<div id="linkPop" class="pop" hidden role="dialog" aria-label="Link">
+  <input id="fbLinkUrl" type="text" spellcheck="false" autocomplete="off" placeholder="www.example.com" aria-label="Web address">
+  <div class="linkBtns">
+    <button id="fbLinkApply" class="primary" type="button">Add link</button>
+    <button id="fbLinkRemove" type="button">Remove link</button>
+  </div>
 </div>
 
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
@@ -2621,7 +2623,6 @@ function applyDeck(state) {
     $("canvasWrap").hidden = true;
     $("verifyBtn").disabled = true;
     $("presentBtn").disabled = true;
-    $("editBtn").disabled = true;
     $("stripAdd").hidden = true;
     $("saveTop").disabled = true;
     disarmDraw();
@@ -2649,7 +2650,6 @@ function applyDeck(state) {
   $("canvasWrap").hidden = false;
   $("verifyBtn").disabled = false;
   $("presentBtn").disabled = false;
-  $("editBtn").disabled = false;
   $("stripAdd").hidden = false;
   disarmDraw();
   measureThumb();
@@ -2713,9 +2713,8 @@ async function openDeck() {
       $("slide").hidden = true;
       $("canvasWrap").hidden = true;
       $("report").hidden = true;
-      $("edit").hidden = true;
+      closeOptions();
       document.body.classList.remove("picking");
-      $("editBtn").setAttribute("aria-pressed", "false");
       dropThumbs();
       $("stripWin").replaceChildren();
       // The spacer is what gives the virtualized strip its scroll height, so
@@ -3002,11 +3001,8 @@ function stopPolling() {
 async function runVerify() {
   if (verifyJob !== null) return;
   $("report").hidden = false;
-  // One right-hand dock, two panels: showing the report hides the edit
-  // panel rather than squeezing the stage between both.
-  $("edit").hidden = true;
+  closeOptions();
   document.body.classList.remove("picking");
-  $("editBtn").setAttribute("aria-pressed", "false");
   verifyRunningUi(true);
   pollsAnswered = 0;
   $("verifyLine").textContent = "Verifying — starting…";
@@ -3083,11 +3079,8 @@ function failVerify(detail) {
   stopPolling();
   verifyRunningUi(false);
   $("report").hidden = false;
-  // One right-hand dock, two panels: showing the report hides the edit
-  // panel rather than squeezing the stage between both.
-  $("edit").hidden = true;
+  closeOptions();
   document.body.classList.remove("picking");
-  $("editBtn").setAttribute("aria-pressed", "false");
   $("filters").hidden = true;
   $("diagsView").hidden = true;
   $("reportNote").replaceChildren(textNode("div", null, detail));
@@ -3891,20 +3884,48 @@ function showTab(name) {
   $("editBody").className = "on-" + name;
 }
 
-function toggleEdit() {
-  const showing = editOpen();
-  $("edit").hidden = showing;
-  if (!showing) {
-    $("report").hidden = true;
-    document.body.classList.add("picking");
-    // The panel holds the slide's options and nothing else.
-    showTab("slide");
-    seedInsertDefaults();
-    loadShapes();
-  } else {
-    document.body.classList.remove("picking");
+/// Which of the three option dropdowns is open ("slide", "shape" or
+/// "text"), or null.
+let optionsOpen = null;
+
+function markOptions() {
+  for (const b of document.querySelectorAll(".optBtn")) {
+    b.setAttribute("aria-expanded", String(b.dataset.opt === optionsOpen));
   }
-  $("editBtn").setAttribute("aria-pressed", String(!showing));
+}
+
+function closeOptions() {
+  $("edit").hidden = true;
+  optionsOpen = null;
+  markOptions();
+}
+
+/// Open one of the three sets of options as a dropdown under its own
+/// button -- everything that used to be a tab of the panel on the right.
+/// A dropdown, not a panel: it floats over the slide and takes no room
+/// from it, and it closes on a press anywhere else.
+function openOptions(name) {
+  if (optionsOpen === name) { closeOptions(); return; }
+  closePops();
+  const button = $("opt" + name[0].toUpperCase() + name.slice(1));
+  showTab(name);
+  const panel = $("edit");
+  panel.hidden = false;
+  optionsOpen = name;
+  markOptions();
+  $("report").hidden = true;
+  seedInsertDefaults();
+  const at = button.getBoundingClientRect();
+  const top = at.bottom + 6;
+  panel.style.top = top + "px";
+  panel.style.maxHeight = Math.max(160, window.innerHeight - top - 12) + "px";
+  panel.style.left = Math.max(8, Math.min(at.left, window.innerWidth - panel.offsetWidth - 8)) + "px";
+}
+
+/// The keyboard's way in ("e"): the options for what is being worked on.
+function toggleEdit() {
+  if (editOpen()) closeOptions();
+  else openOptions(typing ? "text" : selectedId ? "shape" : "slide");
 }
 
 /// What each op is called in the log -- the same words the panel uses.
@@ -4605,9 +4626,9 @@ async function addShape() {
 //
 // This is the everyday way to edit: pick something on the slide, and the bar
 // above it shows the controls that apply. Nothing here is a second editor --
-// every control posts the frozen-grammar ops through the same `postEdit`
-// the "Slide options" panel uses, and the slide is redrawn by the engine
-// afterwards exactly as it is for the panel.
+// every control posts frozen-grammar ops through the same `postEdit` the
+// option dropdowns use, and the slide is redrawn by the engine afterwards
+// exactly as it is for them.
 // ===========================================================================
 
 // --- Colours ---------------------------------------------------------------
@@ -4718,6 +4739,8 @@ function openMenu(anchor, items) {
   if (!$("menu").hidden && menuAnchor === anchor) { closeMenu(); return; }
   menuAnchor = anchor;
   $("menu").replaceChildren(...items.map((it) => {
+    // A heading over the choices that follow it: words, not a choice.
+    if (it.heading) return textNode("div", "mHead", it.heading);
     const b = textNode("button", "", it.label);
     // A picture, when the choice has one: a copy of an icon already on the
     // page, so nothing is drawn from markup here.
@@ -4979,7 +5002,6 @@ function growTypeBox() {
     const top = parseFloat(getComputedStyle(box).paddingTop) || 0;
     box.style.paddingTop = (top + (min - need) / 2) + "px";
   }
-  placeTextPop();
 }
 
 /// Start typing in shape `id`. `opts.fresh` marks a box drawn a moment ago
@@ -5023,7 +5045,6 @@ function dropTyping() {
   clearTimeout(typing.timer);
   typing = null;
   $("typeLayer").hidden = true;
-  $("textPop").hidden = true;
 }
 
 /// Finish typing: send what is still unsent, and take the field away so the
@@ -5034,7 +5055,6 @@ async function stopTyping() {
   t.value = $("typeBox").value;
   typing = null;
   $("typeLayer").hidden = true;
-  $("textPop").hidden = true;
   await flushSession(t);
   // A text box drawn and then left empty is not something anyone meant to
   // add: it would be an invisible shape on the slide.
@@ -5202,10 +5222,22 @@ function syncBar() {
   const info = selectedId ? selectedShape : null;
   const model = typing ? typing.base : (selectedText && selectedText.object_id === selectedId ? selectedText : null);
   const hasText = !!selectedId && !!model && (model.paragraphs || []).length > 0;
-  $("fgSlide").hidden = !!selectedId;
-  $("fgShape").hidden = !info;
+  // While text is being typed the bar is the text's alone: inserting, the
+  // slide's and the shape's own controls and arranging all step aside
+  // until the typing ends, and the text group shows everything it has.
+  const textMode = !!typing;
+  $("fmtBar").classList.toggle("textMode", textMode);
+  $("fgInsert").hidden = textMode;
+  $("optSlide").hidden = textMode;
+  $("optShape").hidden = textMode;
+  $("optShape").disabled = !selectedId;
+  $("optText").disabled = !hasText;
+  $("fgSlide").hidden = textMode || !!selectedId;
+  $("fgShape").hidden = textMode || !info;
   $("fgText").hidden = !hasText;
-  $("fgArrange").hidden = !selectedId;
+  $("fgArrange").hidden = textMode || !selectedId;
+  // A dropdown whose subject has gone away goes with it.
+  if ((optionsOpen === "shape" && !selectedId) || (optionsOpen === "text" && !hasText)) closeOptions();
   setBar("fbBgBar", lastBgHex);
   if (info) {
     const fill = info.fill && info.fill.resolved;
@@ -5219,19 +5251,16 @@ function syncBar() {
     const run = (at && at.runs[0]) || firstRunOf(model);
     const p = run ? run.props || {} : {};
     if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
-    // The bar's controls and their twins at the text always agree.
-    for (const [pair, on] of [["B", !!p.b], ["I", !!p.i], ["U", !!p.u && p.u !== "none"]]) {
-      $("fb" + pair).setAttribute("aria-pressed", String(on));
-      $("mt" + pair).setAttribute("aria-pressed", String(on));
-    }
-    for (const bar of ["fbColorBar", "mtColorBar"]) setBar(bar, p.color && p.color.srgb ? p.color.srgb : "000000");
-    for (const bar of ["fbHlBar", "mtHlBar"]) setBar(bar, lastHlHex);
-    $("mtFont").value = faceOf.get(selectedId) || "";
+    $("fbB").setAttribute("aria-pressed", String(!!p.b));
+    $("fbI").setAttribute("aria-pressed", String(!!p.i));
+    $("fbU").setAttribute("aria-pressed", String(!!p.u && p.u !== "none"));
+    $("fbStrike").setAttribute("aria-pressed", String(!!p.strike && p.strike !== "none"));
+    setBar("fbColorBar", p.color && p.color.srgb ? p.color.srgb : "000000");
+    setBar("fbHlBar", lastHlHex);
     const para = (at && at.paras[0]) || (model.paragraphs || [])[0];
     const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
-    // The Align button, in the bar and at the text, shows what is in force.
+    // The Align button shows what is in force.
     $("fbAlign").dataset.al = al;
-    $("mtAlign").dataset.al = al;
     $("fbFont").value = faceOf.get(selectedId) || "";
   }
 }
@@ -5417,6 +5446,129 @@ async function resetAllAsk() {
   setStatus("All changes discarded");
 }
 
+/// What the status line says after a setting this preview cannot draw.
+const GAP_NOTE = "Saved in the file. This preview does not draw that yet \u2014 PowerPoint will show it.";
+
+/// A dropdown of settings in groups, under a bar button. `groups` is
+/// `[[heading, previewGap, [[label, run], ...]], ...]`. A group this
+/// preview cannot draw says so in its heading and again in the status line
+/// once one of its choices is made -- a setting that changes the file and
+/// nothing on screen must not look like a button that did nothing.
+function openSettings(anchor, groups) {
+  const items = [];
+  for (const [heading, gap, choices] of groups) {
+    items.push({ heading: gap ? `${heading} \u00b7 not shown in this preview` : heading });
+    for (const [label, run] of choices) {
+      items.push({ label, run: gap ? async () => { await run(); setStatus(GAP_NOTE); } : run });
+    }
+  }
+  openMenu(anchor, items);
+}
+
+/// One op on the text BOX itself (where its text sits, how it fits): the
+/// box being typed in, or every selected shape that can hold text.
+async function boxOp(op, fields) {
+  if (!typing) { await pickedOp(op, fields, ["sp"]); return; }
+  const t = typing;
+  t.value = $("typeBox").value;
+  await flushSession(t);
+  if (typing !== t) return;
+  if (!(await postEdit({ ops: [{ [op]: { target: t.id, ...fields } }] }, op))) return;
+  // Once the text's place in the box has been SET here, the typing field
+  // knows it (top and middle it can follow; bottom it cannot).
+  if (op === "set_shape_text_anchor") {
+    if (fields.anchor === "top" || fields.anchor === "middle") anchorOf.set(t.id, fields.anchor);
+    else anchorOf.delete(t.id);
+    t.anchor = anchorOf.get(t.id) || null;
+  }
+  await afterBarEdit();
+}
+
+/// Strikethrough: on for all of it unless all of it already is.
+async function barStrike() {
+  const t = await barTargets();
+  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+  const struck = t.runs.every((r) => r.props && r.props.strike && r.props.strike !== "none");
+  await postEdit({
+    ops: [...t.pre, ...t.runs.map((r) => ({ set_run_strike: { target: r.key, strike: struck ? "none" : "single" } }))],
+  }, "set_run_strike");
+  await afterBarEdit();
+}
+
+function openListMenu() {
+  const list = (bullet) => () => barParas("set_paragraph_bullet", { bullet });
+  const level = (n) => () => barParas("set_paragraph_level", { level: n });
+  openSettings($("fbList"), [
+    ["List", false, [["None", list("none")], ["\u2022  Bullets", list({ char: "\u2022" })], ["1.  Numbers", list({ auto_num: "arabicPeriod" })]]],
+    ["List level", true, [["First", level(0)], ["Second", level(1)], ["Third", level(2)]]],
+  ]);
+}
+
+function openSpacingMenu() {
+  const line = (percent) => () => barParas("set_paragraph_line_spacing", { percent });
+  const before = (points) => () => barParas("set_paragraph_space_before", { points });
+  const after = (points) => () => barParas("set_paragraph_space_after", { points });
+  const letters = (spacing_centipt) => () => barRuns("set_run_spacing", () => ({ spacing_centipt }));
+  openSettings($("fbSpacing"), [
+    ["Line spacing", false, [["Single", line(100)], ["1.15", line(115)], ["1.5", line(150)], ["Double", line(200)]]],
+    ["Space before a paragraph", false, [["None", before(0)], ["Small", before(6)], ["Large", before(12)]]],
+    ["Space after a paragraph", false, [["None", after(0)], ["Small", after(6)], ["Large", after(12)]]],
+    ["Letter spacing", true, [["Tight", letters(-100)], ["Normal", letters(0)], ["Loose", letters(200)]]],
+  ]);
+}
+
+function openCaseMenu() {
+  const base = (v) => () => barRuns("set_run_baseline", () => ({ baseline_pct1000: v }));
+  const strike = (v) => () => barRuns("set_run_strike", () => ({ strike: v }));
+  const under = (v) => () => barRuns("set_run_underline", () => ({ underline: v }));
+  const caps = (v) => () => barRuns("set_run_caps", () => ({ caps: v }));
+  openSettings($("fbCase"), [
+    ["Raised or lowered", false, [["Normal", base(0)], ["Superscript", base(30000)], ["Subscript", base(-25000)]]],
+    ["Strikethrough", false, [["None", strike("none")], ["Single", strike("single")], ["Double", strike("double")]]],
+    ["Underline", false, [["None", under("none")], ["Single", under("single")], ["Double", under("double")]]],
+    ["Capitals", true, [["As typed", caps("none")], ["Small capitals", caps("small")], ["All capitals", caps("all")]]],
+  ]);
+}
+
+function openBoxMenu() {
+  const anchor = (v) => () => boxOp("set_shape_text_anchor", { anchor: v });
+  const fit = (v) => () => boxOp("set_shape_autofit", { autofit: v });
+  const wrap = (v) => () => boxOp("set_shape_text_wrap", { wrap: v });
+  const cols = (n) => () => boxOp("set_shape_text_columns", { count: n });
+  const turn = (v) => () => boxOp("set_shape_text_vertical", { vert: v });
+  const rtl = (v) => () => barParas("set_paragraph_direction", { rtl: v });
+  openSettings($("fbBox"), [
+    ["Where the text sits in its box", false, [["Top", anchor("top")], ["Middle", anchor("middle")], ["Bottom", anchor("bottom")]]],
+    ["When the text does not fit", true, [["Leave it", fit("none")], ["Shrink the text", fit("shrink")], ["Grow the box", fit("resize")]]],
+    ["Lines", true, [["Wrap inside the box", wrap(true)], ["Keep on one line", wrap(false)]]],
+    ["Columns", true, [["One", cols(1)], ["Two", cols(2)], ["Three", cols(3)]]],
+    ["Direction of the text", true, [["Across", turn("horizontal")], ["Turned to read downwards", turn("rotate90")],
+      ["Turned to read upwards", turn("rotate270")], ["Stacked", turn("stacked")]]],
+    ["Reading direction", true, [["Left to right", rtl(false)], ["Right to left", rtl(true)]]],
+  ]);
+}
+
+function openLinkPop() {
+  const wasOpen = !$("linkPop").hidden;
+  closePops();
+  if (wasOpen) return;
+  placePop($("linkPop"), $("fbLink"));
+  $("fbLinkUrl").focus();
+}
+
+/// Put a link on the targeted text, or take it off.
+async function applyLink(remove) {
+  let url = $("fbLinkUrl").value.trim();
+  if (!remove && url === "") { setStatus("Type the web address the text should open"); return; }
+  // An address typed the way people type one ("www...") is given the
+  // secure web scheme. The address is the user's own data: it is written
+  // into the document and never fetched, loaded or followed by this page.
+  if (!remove && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = "https:" + "//" + url;
+  $("linkPop").hidden = true;
+  await barRuns("set_run_hyperlink", () => ({ url: remove ? null : url }));
+  setStatus(remove ? "Link removed" : "Link added \u2014 it opens when the text is clicked in a slide show");
+}
+
 const ALIGN_CHOICES = [["left", "Left"], ["center", "Centre"], ["right", "Right"], ["justify", "Justify"]];
 
 /// The alignment dropdown, under whichever Align button was pressed.
@@ -5444,21 +5596,6 @@ function pickHighlight(anchor) {
     value: lastHlHex,
     onPick: (hex) => { lastHlHex = hex; barRuns("set_run_highlight", () => ({ color_rgb: hex })); },
   });
-}
-
-/// Keep the toolbar at the text just above the box being typed in (below
-/// it when the box is at the top of the slide), and away when not typing.
-function placeTextPop() {
-  const pop = $("textPop");
-  if (!typing) { pop.hidden = true; return; }
-  pop.hidden = false;
-  const box = $("typeBox").getBoundingClientRect();
-  const stage = $("stage").getBoundingClientRect();
-  const w = pop.offsetWidth, h = pop.offsetHeight;
-  let top = box.top - h - 8;
-  if (top < stage.top + 2) top = Math.min(window.innerHeight - h - 8, box.bottom + 8);
-  pop.style.left = Math.max(8, Math.min(box.left, window.innerWidth - w - 8)) + "px";
-  pop.style.top = Math.max(8, top) + "px";
 }
 
 const clampPt = (pt) => Math.round(Math.min(400, Math.max(1, pt)) * 100);
@@ -5515,8 +5652,11 @@ let marq = null;
 function closePops() {
   closePalette();
   closeMenu();
-  const ins = document.getElementById("insertPop");
-  if (ins) ins.hidden = true;
+  for (const id of ["insertPop", "linkPop"]) {
+    const pop = document.getElementById(id);
+    if (pop) pop.hidden = true;
+  }
+  if (optionsOpen) closeOptions();
 }
 
 /// A move (and, when the box has a size to keep, that size with it: a shape
@@ -5893,8 +6033,7 @@ async function applyTransitionNow() {
 
 /// The bar's Transition button: the full options, opened at that section.
 function openTransitionOptions() {
-  if (!editOpen()) toggleEdit();
-  showTab("slide");
+  if (optionsOpen !== "slide") openOptions("slide");
   const h2 = [...document.querySelectorAll("#edit h2")].find((h) => h.textContent.trim() === "Transition");
   if (!h2) return;
   setFold(h2, false);
@@ -7972,7 +8111,9 @@ $("pickGo").addEventListener("click", () => {
 $("pickPath").addEventListener("keydown", (e) => { if (e.key === "Enter") $("pickGo").click(); });
 $("picker").addEventListener("click", (e) => { if (e.target === $("picker")) closePicker(); });
 
-$("editBtn").addEventListener("click", toggleEdit);
+for (const b of document.querySelectorAll(".optBtn")) {
+  b.addEventListener("click", () => openOptions(b.dataset.opt));
+}
 $("applyXfrm").addEventListener("click", () => applyTransform(null, "set_shape_transform"));
 $("nLeft").addEventListener("click", () => nudge(-1, 0));
 $("nRight").addEventListener("click", () => nudge(1, 0));
@@ -8038,6 +8179,12 @@ document.addEventListener("pointerdown", (e) => {
   if (!$("insertPop").hidden && !e.target.closest("#insertPop") && !$("fbInsert").contains(e.target)) {
     $("insertPop").hidden = true;
   }
+  if (!$("linkPop").hidden && !e.target.closest("#linkPop") && !$("fbLink").contains(e.target)) {
+    $("linkPop").hidden = true;
+  }
+  // An options dropdown shuts on a press anywhere but itself, its own
+  // button, or a palette or menu it opened.
+  if (optionsOpen && !e.target.closest("#edit, .optBtn, #palette, #menu")) closeOptions();
 }, true);
 $("palNone").addEventListener("click", () => choosePaletteColour(null));
 $("palApply").addEventListener("click", useCustomColour);
@@ -8079,24 +8226,20 @@ $("fbI").addEventListener("click", () => barToggle("italic"));
 $("fbU").addEventListener("click", () => barToggle("underline"));
 $("fbColor").addEventListener("click", () => pickTextColour($("fbColor")));
 $("fbHl").addEventListener("click", () => pickHighlight($("fbHl")));
-// The toolbar at the text: the same six controls, where the typing is.
-for (const option of $("fbFont").options) $("mtFont").append(option.cloneNode(true));
-$("textPop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
-$("mtFont").addEventListener("change", () => { if ($("mtFont").value) barFont($("mtFont").value); });
-$("mtB").addEventListener("click", () => barToggle("bold"));
-$("mtI").addEventListener("click", () => barToggle("italic"));
-$("mtU").addEventListener("click", () => barToggle("underline"));
-$("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));
-$("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));
-$("stage").addEventListener("scroll", placeTextPop);
-// One Align button in the bar and one at the text; each opens the four
-// choices, with the one in force ticked.
-for (const id of ["fbAlign", "mtAlign"]) $(id).addEventListener("click", () => openAlignMenu($(id)));
-$("fbList").addEventListener("click", () => openMenu($("fbList"), [
-  { label: "No list", run: () => barParas("set_paragraph_bullet", { bullet: "none" }) },
-  { label: "\u2022  Bullets", run: () => barParas("set_paragraph_bullet", { bullet: { char: "\u2022" } }) },
-  { label: "1.  Numbers", run: () => barParas("set_paragraph_bullet", { bullet: { auto_num: "arabicPeriod" } }) },
-]));
+// One Align button; it opens the four choices, with the one in force ticked.
+$("fbAlign").addEventListener("click", () => openAlignMenu($("fbAlign")));
+$("fbStrike").addEventListener("click", barStrike);
+$("fbList").addEventListener("click", openListMenu);
+$("fbSpacing").addEventListener("click", openSpacingMenu);
+$("fbCase").addEventListener("click", openCaseMenu);
+$("fbBox").addEventListener("click", openBoxMenu);
+$("fbLink").addEventListener("click", openLinkPop);
+$("fbLinkApply").addEventListener("click", () => applyLink(false));
+$("fbLinkRemove").addEventListener("click", () => applyLink(true));
+$("fbLinkUrl").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); applyLink(false); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePops(); refocusTyping(); }
+});
 $("fbDup").addEventListener("click", duplicateSelected);
 $("fbDel").addEventListener("click", deleteSelected);
 
@@ -8264,7 +8407,8 @@ document.addEventListener("keydown", (e) => {
   const tag = e.target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
   // A pop-up that is open takes Esc before anything else does.
-  if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden || !$("insertPop").hidden)) {
+  if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden || !$("insertPop").hidden
+      || !$("linkPop").hidden || optionsOpen)) {
     closePops();
     e.preventDefault();
     return;
@@ -8298,7 +8442,7 @@ document.addEventListener("keydown", (e) => {
     case "End": showSlide(slideCount - 1); break;
     case "v": if (!$("verifyBtn").disabled) runVerify(); break;
     case "o": openPicker(); break;
-    case "e": if (!$("editBtn").disabled) toggleEdit(); break;
+    case "e": if (slideCount > 0) toggleEdit(); break;
     case "t": if (slideCount > 0) armDraw("textbox"); break;
     case "f": if (!$("presentBtn").disabled) enterPresent(); break;
     case "Escape":

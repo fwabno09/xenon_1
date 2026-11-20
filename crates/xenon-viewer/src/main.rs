@@ -135,16 +135,25 @@
 //! # Editing on the slide: the format bar and the typing field
 //!
 //! The everyday way to edit is on the slide itself, with one bar above it.
-//! The side panel is **Slide options** and nothing else: background, title
-//! and name, speaker notes, transition, page size, and the slide's place
-//! in the deck. Its Shape and Text tabs were taken out on request. They
-//! are parked in the document (the script still fills them in) and never
-//! shown, so **a person can no longer reach the ops that lived only
-//! there** -- gradients and picture fills, transparency, shadows, dashes,
-//! alt text, links, spacing, indents, columns and others. The engine has
-//! them and the page contains controls for them; nothing on screen leads
-//! to them. Order, turning, flipping and grouping moved to the bar's
-//! Arrange menu, and "Discard all changes" to its Edit menu.
+//! **There is no panel on the right.** What used to be its three tabs are
+//! three buttons on the bar -- Slide, Shape, Text -- and each opens the
+//! sections that tab held as a dropdown fixed over the page, so opening
+//! one takes no room from the slide and a press anywhere else shuts it.
+//! (For one commit the panel held the slide's options only and the other
+//! two tabs were parked; that left a list of things nobody could reach.
+//! All of it is reachable again.)
+//!
+//! **While text is being typed, the bar is the text's alone.** The insert,
+//! slide, shape and arrange controls step aside for as long as a typing
+//! session is open, and the text group holds everything that can be done
+//! to text: font, size, bold, italic, underline, strikethrough, colour,
+//! highlight, alignment, lists and their levels, line, paragraph and
+//! letter spacing, super- and subscript, capitals, where the text sits in
+//! its box, fitting, wrapping, columns, direction, and links. There is no
+//! second toolbar at the text. With a shape merely selected the group
+//! shows its few most used controls beside the shape's own. A setting
+//! this preview cannot draw says so in its menu and again in the status
+//! line when it is chosen.
 //!
 //! - **The bar is not a second editor.** It shows the controls for what is
 //!   selected (the slide, a shape, a shape with text) and each one posts
@@ -167,11 +176,8 @@
 //! - **Formatting reaches exactly the selected characters.** A run the
 //!   selection only partly covers is split first (`split_run`, op set
 //!   0.21: two runs with identical formatting), and the splits and the
-//!   style ops go in ONE transaction. The controls most used on text --
-//!   font, bold, italic, underline, colour, highlight, and alignment (one
-//!   button that opens left, centre, right and justify) -- are also shown in a small
-//!   toolbar at the box being typed in; it is the bar's own controls
-//!   again, not a second implementation. Alignment is a paragraph's
+//!   style ops go in ONE transaction. Alignment is one button that opens
+//!   left, centre, right and justify. Alignment is a paragraph's
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
 //!   shape selected but not being typed in to all of them.
@@ -3245,17 +3251,13 @@ mod tests {
         for op in ["set_run_style", "set_run_font", "set_slide_background"] {
             assert!(bar.contains(op), "the bar should post {op}");
         }
-        // The side panel is still there, and it is not what opens first.
-        // Exactly one thing opens it besides its own button: the bar's
-        // Transition button, which is a person asking for those options.
-        assert!(UI_HTML.contains(">Slide options<"), "the panel is reached from the bar");
-        assert_eq!(
-            UI_HTML.matches("if (!editOpen()) toggleEdit();").count(),
-            1,
-            "nothing opens the panel on the user's behalf"
-        );
-        let asked = UI_HTML.split("function openTransitionOptions() {").nth(1).expect("the one opener");
-        assert!(asked.split("\n}\n").next().expect("its body").contains("if (!editOpen()) toggleEdit();"));
+        // Everything rarer is a dropdown beside the bar's own controls, and
+        // nothing opens one on the user's behalf: only its own button, the
+        // "e" key, and the Transition button (a person asking for exactly
+        // those options).
+        assert!(UI_HTML.contains(r#"id="optSlide""#), "the options are reached from the bar");
+        assert_eq!(UI_HTML.matches("openOptions(").count(), 4, "its definition and three callers");
+        assert!(!UI_HTML.contains("if (!editOpen()) toggleEdit();"));
     }
 
     /// **Typing on the slide is an input, not a renderer** (VV-INV-1). The
@@ -3442,22 +3444,6 @@ mod tests {
             assert_eq!(f.matches("postEdit(").count(), 1, "{body} posts once");
         }
 
-        // The toolbar at the text: the six controls, calling the bar's functions.
-        for needed in [
-            r#"id="textPop""#,
-            r#"id="mtFont""#,
-            r#"$("mtB").addEventListener("click", () => barToggle("bold"));"#,
-            r#"$("mtI").addEventListener("click", () => barToggle("italic"));"#,
-            r#"$("mtU").addEventListener("click", () => barToggle("underline"));"#,
-            r#"$("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));"#,
-            r#"$("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));"#,
-            r#"$("mtFont").addEventListener("change", () => { if ($("mtFont").value) barFont($("mtFont").value); });"#,
-        ] {
-            assert!(UI_HTML.contains(needed), "the toolbar at the text needs {needed}");
-        }
-        // It is there while typing and gone otherwise.
-        let place = UI_HTML.split("function placeTextPop() {").nth(1).expect("placeTextPop");
-        assert!(place.split("\n}\n").next().expect("its body").contains("if (!typing) { pop.hidden = true; return; }"));
     }
 
     /// Left, centre, right and justify: ONE Align button in the bar and one
@@ -3467,11 +3453,9 @@ mod tests {
     /// paragraph aligned is the caret's, not the whole box.
     #[test]
     fn alignment_is_one_button_with_four_choices_in_the_bar_and_at_the_text() {
-        for id in ["fbAlign", "mtAlign"] {
-            assert_eq!(UI_HTML.matches(&format!(r#"<button id="{id}" class="fb alignBtn""#)).count(), 1);
-        }
+        assert_eq!(UI_HTML.matches(r#"<button id="fbAlign" class="fb alignBtn""#).count(), 1);
         assert!(UI_HTML.contains(
-            r#"for (const id of ["fbAlign", "mtAlign"]) $(id).addEventListener("click", () => openAlignMenu($(id)));"#
+            r#"$("fbAlign").addEventListener("click", () => openAlignMenu($("fbAlign")));"#
         ));
         assert!(UI_HTML.contains(
             r#"const ALIGN_CHOICES = [["left", "Left"], ["center", "Centre"], ["right", "Right"], ["justify", "Justify"]];"#
@@ -3511,60 +3495,100 @@ mod tests {
         assert!(targets.contains("textRange(model, from, from).paras"), "a caret aligns its own paragraph");
     }
 
-    /// **The side panel is the slide's, and only the slide's.** Asked for
-    /// directly: "change more options to just be slide options, and remove
-    /// the shapes and text tab from it". The tabs, the shape list that fed
-    /// them, the Shape and Text sections and the old add-a-shape form are
-    /// parked -- still in the document for the script that fills them in,
-    /// never shown -- and nothing un-parks them.
-    ///
-    /// **What that costs is stated here rather than left to be found.** The
-    /// page still CONTAINS a control for every op the engine has (the guard
-    /// above still passes), but a person can no longer REACH the ones that
-    /// lived only in those tabs: gradients and picture fills, transparency,
-    /// shadows and soft edges, dashes and arrowheads on an existing line,
-    /// names and alt text, hiding a shape, links, letter and line spacing,
-    /// indents, text columns and the rest. What an editor cannot do without
-    /// moved to the bar instead: order, turning, flipping and grouping are
-    /// under Arrange.
+    /// **No panel on the right.** Asked for directly: the panel "takes up
+    /// too much space", so "no more options button -- just have all of the
+    /// tabs within it at the top with a dropdown of all of the features
+    /// within the tab". Slide, Shape and Text are three buttons on the bar;
+    /// each opens the same sections that tab held, as a dropdown fixed over
+    /// the page, so the slide keeps all its room. Everything the tabs had
+    /// is reachable again; nothing is parked.
     #[test]
-    fn the_side_panel_is_slide_options_only() {
-        assert!(UI_HTML.contains(">Slide options<span id=\"dirtyDot\""), "the panel's own title");
-        assert!(UI_HTML.contains("</svg>Slide options</button>"), "the bar's button");
-        assert!(!UI_HTML.contains("More options"), "the old name is gone from the page");
-        assert!(UI_HTML.contains(".parked { display: none !important; }"));
-        for parked in [
-            "<div class=\"parked\">
-      <div id=\"shapeList\"></div>
-      <div id=\"shapeNote\" class=\"hint\"></div>
-    </div>",
-            r#"<div class="tabs parked" role="tablist""#,
-            r#"<div id="foldBar" class="parked">"#,
-            r#"<div id="sel" class="parked" hidden>"#,
-            r#"<div class="editFoot parked">"#,
+    fn the_three_tabs_are_dropdowns_on_the_bar_and_there_is_no_side_panel() {
+        for (id, opt) in [("optSlide", "slide"), ("optShape", "shape"), ("optText", "text")] {
+            assert_eq!(
+                UI_HTML.matches(&format!(r#"<button id="{id}" class="fb optBtn" type="button" data-opt="{opt}""#)).count(),
+                1,
+                "{id}"
+            );
+        }
+        assert!(!UI_HTML.contains("More options") && !UI_HTML.contains("Slide options"));
+        assert!(!UI_HTML.contains("editBtn"), "the panel's own button is gone");
+        assert!(!UI_HTML.contains("parked"), "nothing is parked");
+        // The sections live where they did; what holds them is positioned
+        // over the page instead of beside the stage.
+        let css = UI_HTML.split("  #edit {").nth(1).expect("the options' own rule");
+        let css = css.split('}').next().expect("a closed rule");
+        assert!(css.contains("position: fixed"), "a dropdown floats; it does not take room: {css}");
+        assert!(!css.contains("flex: none"), "it is no longer a column of the layout");
+        for section in ["<h2>This slide</h2>", "<h2>Transition</h2>", "<h2>Position &amp; size</h2>", "<h2>Fill</h2>", "<h2>Arrange</h2>", "<h2>Run style</h2>", "<h2>Paragraph</h2>", "<h2>Text box</h2>"] {
+            assert!(UI_HTML.contains(section), "{section} is still offered");
+        }
+        // One opener, one closer; a press anywhere else shuts it.
+        let open = UI_HTML.split("function openOptions(name) {").nth(1).expect("openOptions");
+        let open = open.split("\n}\n").next().expect("its body");
+        assert!(open.contains("showTab(name);") && open.contains("panel.style.maxHeight"));
+        assert!(UI_HTML.contains(
+            r##"if (optionsOpen && !e.target.closest("#edit, .optBtn, #palette, #menu")) closeOptions();"##
+        ));
+        assert!(UI_HTML.contains(
+            r#"for (const b of document.querySelectorAll(".optBtn")) {
+  b.addEventListener("click", () => openOptions(b.dataset.opt));"#
+        ));
+    }
+
+    /// **While text is being typed, the bar is the text's alone -- and has
+    /// everything that can be done to text.** In so many words: "whenever a
+    /// user is interacting with the text they will only see the top bar
+    /// options with all of the text related features". The insert, slide,
+    /// shape and arrange controls step aside for as long as a typing
+    /// session is open; there is no second toolbar at the text; and every
+    /// text op the engine has is composed from the text group's own
+    /// functions. A setting this preview cannot draw says so in its menu
+    /// and again in the status line.
+    #[test]
+    fn while_typing_the_bar_is_text_only_and_has_every_text_feature() {
+        let sync = UI_HTML.split("function syncBar() {").nth(1).expect("syncBar");
+        let sync = sync.split("\n}\n").next().expect("its body");
+        assert!(sync.contains("const textMode = !!typing;"));
+        // `hidden` on a bar button has to win over the rule that lays the
+        // buttons out, or the two tab buttons stay on screen while typing.
+        assert!(UI_HTML.contains("#fmtBar button[hidden] { display: none; }"));
+        for hidden in [
+            r#"$("fgInsert").hidden = textMode;"#,
+            r#"$("optSlide").hidden = textMode;"#,
+            r#"$("optShape").hidden = textMode;"#,
+            r#"$("fgShape").hidden = textMode || !info;"#,
+            r#"$("fgArrange").hidden = textMode || !selectedId;"#,
         ] {
-            assert!(UI_HTML.contains(parked), "{parked} should be parked");
+            assert!(sync.contains(hidden), "{hidden}");
         }
-        // Nothing takes the class off again.
-        assert!(!UI_HTML.contains(r#"remove("parked")"#) && !UI_HTML.contains(r#"toggle("parked""#));
-        // The panel always opens on the slide's sections.
-        let toggle = UI_HTML.split("function toggleEdit() {").nth(1).expect("toggleEdit");
-        assert!(toggle.split("\n}\n").next().expect("its body").contains(r#"showTab("slide");"#));
-        // The slide's sections are still there, un-parked.
-        let slide = UI_HTML
-            .split(r#"<section class="tabPanel" data-panel="slide""#)
-            .nth(1)
-            .expect("the slide panel");
-        let slide = slide.split(r#"<div class="parked">"#).next().expect("up to the parked form");
-        for section in ["<h2>This slide</h2>", "<h2>Speaker notes</h2>", "<h2>Transition</h2>", "<h2>Page setup</h2>", "<h2>Slides</h2>"] {
-            assert!(slide.contains(section), "Slide options keeps {section}");
+        for gone in ["textPop", "mtFont", "mtAlign", "placeTextPop"] {
+            assert!(!UI_HTML.contains(gone), "{gone}: one place for text controls, not two");
         }
-        // Arrange carries what the Shape tab had that cannot be done without.
-        let arrange = UI_HTML.split("function openArrangeMenu() {").nth(1).expect("openArrangeMenu");
-        let arrange = arrange.split("\n}\n").next().expect("its body");
-        for needed in ["Bring to front", "Send to back", "Rotate right", "Flip left to right", "groupPicked", "ungroupSelected"] {
-            assert!(arrange.contains(needed), "Arrange needs {needed}");
+        let bar = UI_HTML.split("// --- The format bar ---").nth(1).expect("the bar's script");
+        let bar = bar.split("// --- Picking, moving and resizing").next().expect("its end");
+        for op in [
+            "set_run_style", "set_run_font", "set_run_highlight", "set_run_strike", "set_run_caps",
+            "set_run_spacing", "set_run_baseline", "set_run_underline", "set_run_hyperlink",
+            "set_paragraph_align", "set_paragraph_bullet", "set_paragraph_level",
+            "set_paragraph_line_spacing", "set_paragraph_space_before", "set_paragraph_space_after",
+            "set_paragraph_direction", "set_shape_text_anchor", "set_shape_autofit",
+            "set_shape_text_wrap", "set_shape_text_columns", "set_shape_text_vertical",
+        ] {
+            assert!(bar.contains(op), "the text bar should offer {op}");
         }
+        let ops = engine_supported_ops();
+        for op in ["set_run_strike", "set_paragraph_level", "set_shape_text_vertical", "set_run_hyperlink"] {
+            assert!(ops.iter().any(|o| o == op), "{op} is the engine's");
+        }
+        assert!(UI_HTML.contains("not shown in this preview") && UI_HTML.contains("const GAP_NOTE = "));
+        for id in ["fbStrike", "fbSpacing", "fbCase", "fbBox", "fbLink", "fbList", "fbAlign"] {
+            assert_eq!(UI_HTML.matches(&format!(r#"<button id="{id}""#)).count(), 1, "{id}");
+        }
+        // With a shape merely selected the text group shows its few most
+        // used controls, so the shape's own still fit; the rest wait for
+        // the typing.
+        assert!(UI_HTML.contains("#fmtBar:not(.textMode) #fbStrike"));
     }
 
     #[test]
