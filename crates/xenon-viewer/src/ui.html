@@ -2702,15 +2702,20 @@ function applyDeck(state) {
   groupSet.clear();
   clearSelection();
   seedInsertDefaults();
-  dirty = false;
-  $("dirtyDot").hidden = true;
+  // Whether this deck has edits that are in no file yet is the SERVER's to
+  // say: the document lives there, and outlives this page. A page that
+  // was closed and opened again used to start from "no edits", which took
+  // the dot off Save and the warning off leaving -- with the edits still
+  // sitting in the server, one click from being discarded unannounced.
+  dirty = !!state.edited;
+  $("dirtyDot").hidden = !dirty;
   const log = $("editLog");
   log.dataset.empty = "";
   log.replaceChildren(document.createTextNode("no transactions yet"));
   $("deckName").textContent = state.path === UNSAVED_PATH || !base ? "Untitled presentation" : base;
   $("deckName").title = state.path === UNSAVED_PATH ? "" : String(state.path || "");
   $("saveTop").disabled = false;
-  $("saveTop").classList.remove("dirty");
+  $("saveTop").classList.toggle("dirty", dirty);
   dropTyping();
   forgetShapeNotes();
   syncBar();

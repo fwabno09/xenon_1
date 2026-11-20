@@ -390,6 +390,16 @@ const UNSAVED_PATH: &str = "(new presentation)";
 struct Session {
     path: String,
     engine: Engine,
+    /// Whether transactions have been applied to this deck since it was
+    /// opened (and not since undone wholesale by `reset_all`).
+    ///
+    /// This is not a copy of something the engine can answer -- the engine
+    /// has no "is this document different from the file it came from" --
+    /// and it is here because the PAGE cannot be trusted with it: the page
+    /// can be closed and reopened while this process and its edits live
+    /// on, and a fresh page that believed "nothing has changed" let those
+    /// edits be discarded without a word.
+    edited: bool,
 }
 
 /// Process-wide open deck, if any. `Engine`'s render/verify methods take
@@ -890,7 +900,11 @@ fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
     let mut guard = SESSION
         .lock()
         .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
-    *guard = Some(Session { path, engine });
+    *guard = Some(Session {
+        path,
+        engine,
+        edited: false,
+    });
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
         jobs.job = None;
@@ -986,8 +1000,10 @@ fn unsupported_reason(name: &str) -> Option<&'static str> {
     })
 }
 
-/// `{"open":bool,"path":str,"slide_count":n,"slide_cx_emu":n,"slide_cy_emu":n}`
-/// -- the page's whole idea of document state. Deliberately tiny: SPEC-09's
+/// `{"open":bool,"path":str,"slide_count":n,"slide_cx_emu":n,"slide_cy_emu":n,"edited":bool}`
+/// -- the page's whole idea of document state. `edited` is
+/// [`Session::edited`]: whether the open deck holds edits that came from
+/// this session, which a page loaded after them has no other way to know. Deliberately tiny: SPEC-09's
 /// "the viewer holds no document state outside the worker" means the page
 /// should be able to rebuild its entire view from this plus per-slide image
 /// requests.
@@ -1004,11 +1020,12 @@ fn deck_state_json() -> String {
             Some(session) => {
                 let (cx, cy) = session.engine.slide_size_emu();
                 format!(
-                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{}}}"#,
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{}}}"#,
                     http::json_escape(&session.path),
                     session.engine.slide_count(),
                     cx,
-                    cy
+                    cy,
+                    session.edited
                 )
             }
             None => r#"{"open":false,"path":"","slide_count":0}"#.to_string(),
@@ -1823,7 +1840,15 @@ fn serve_edit(stream: &mut TcpStream, request: &http::Request) -> std::io::Resul
                 br#"{"error":"no deck open"}"#,
             );
         };
-        session.engine.apply_transaction(&txn)
+        let applied = session.engine.apply_transaction(&txn);
+        if let Ok(result) = &applied {
+            // Edited, unless the last thing this transaction did was put
+            // the document back as it was opened (`reset_all`, which the
+            // page sends alone for "Discard all changes").
+            let last_op = result.rsplit(r#""op":""#).next().unwrap_or("");
+            session.edited = !last_op.starts_with("reset_all\"");
+        }
+        applied
     };
 
     match applied {
@@ -2759,6 +2784,46 @@ mod tests {
             after.contains(r#""slide_count":2"#),
             "the page must be told the deck grew, not a count cached at open: {after}"
         );
+    }
+
+    /// **The server, not the page, knows whether the deck has unsaved
+    /// edits.** Found the hard way: the browser tab was closed with edits
+    /// applied and opened again; the document was intact (it lives in this
+    /// process) but the fresh page believed nothing had changed, so the
+    /// mark on Save was gone and "go home" would have discarded the edits
+    /// without asking. `/api/deck` now carries `edited`, and the page takes
+    /// its `dirty` from that when it loads.
+    ///
+    /// A second GET stands in for the reopened page: it is a request with
+    /// no memory of the first, and it is still told `true`.
+    #[test]
+    fn deck_state_says_whether_the_deck_has_edits_and_a_reloaded_page_is_still_told() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+        let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
+
+        assert!(state().contains(r#""edited":false"#), "just opened: {}", state());
+
+        let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
+        assert!(state().contains(r#""edited":true"#), "{}", state());
+        assert!(state().contains(r#""edited":true"#), "and again, to a page that was not there: {}", state());
+
+        // A refused transaction changes nothing, including this.
+        let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"no_such_op":{}}]}"#);
+        assert_ne!(code, 200);
+        assert!(state().contains(r#""edited":true"#), "{}", state());
+
+        // Discarding everything puts the deck back as opened.
+        let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"reset_all":{}}]}"#);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
+        assert!(state().contains(r#""edited":false"#), "{}", state());
+
+        // The page reads it where it reads everything else about the deck.
+        assert!(UI_HTML.contains("dirty = !!state.edited;"));
+        assert!(UI_HTML.contains(r#"$("saveTop").classList.toggle("dirty", dirty);"#));
     }
 
     /// `/api/new` opens a real, editable deck from the compiled-in template.
