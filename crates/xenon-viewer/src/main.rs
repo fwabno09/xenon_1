@@ -236,8 +236,15 @@
 //!   for a `p:pic` and `set_shape_transform` accepts one, so a picture
 //!   gets a selection box and is moved, resized (in proportion, from its
 //!   corner), turned, copied, reordered and deleted like a shape. It is
-//!   not offered a fill or an outline. Tables and charts that arrive as
-//!   graphic frames, and groups, still have no box of their own.
+//!   not offered a fill or an outline.
+//! - **Tables, charts and groups move as one.** A table or chart in an
+//!   opened deck (a graphic frame) gets a box and is moved like a picture;
+//!   a table's frame has no resize corner, because a table's size comes
+//!   from its columns and rows. A group is one box too, and what is inside
+//!   it is reached by double-clicking the piece (or clicking the selected
+//!   group again). A table, chart or diagram made from the Insert menu is
+//!   built as one group, so it moves as one thing. Copying a group is not
+//!   available yet (the engine's `duplicate_shape` does not take one).
 //! - **Known limits:** a new line copies size, weight, colour, font,
 //!   alignment and bullet from the line above, but not its list level,
 //!   spacing or highlight, which the text model does not report; a line
@@ -3903,6 +3910,85 @@ mod tests {
 ").next().expect("its body").contains("setTimeout(paintBarEdges, 0);"));
     }
 
+    /// **Tables and charts move as one, like pictures.** Asked for in
+    /// those words. Two kinds were stuck: a table or chart inside an opened
+    /// deck (a graphic frame the shape view would not describe and
+    /// `set_shape_transform` would not move), and one made from the Insert
+    /// menu (forty separate shapes, moved a cell at a time). Now the engine
+    /// describes and moves frames and groups, the page draws one box per
+    /// top-level object, and Insert builds a table, chart or diagram as one
+    /// group. A piece of a group is typed in by double-clicking it.
+    #[test]
+    fn tables_and_charts_move_as_one() {
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        // One box per top-level object.
+        assert!(body("function paintOverlay() {").contains("if (s.depth !== 0) continue;"));
+        // Insert builds one group, and selects it.
+        let build = body("async function buildShapes(specs, label, asOne) {");
+        assert!(build.contains("{ group_shapes: { targets: ids } }"));
+        assert!(build.contains("await selectShape(group);"));
+        for insert in ["async function insertTable(", "async function insertChart(", "async function insertDiagram("] {
+            let f = UI_HTML.split(insert).nth(1).expect("the insert function");
+            let f = f.split("\n}\n").next().expect("its body");
+            assert!(f.contains(r#""add_shape", true)"#), "{insert} builds one group");
+        }
+        // Typing reaches a piece of a group, placed where it really is.
+        assert!(body("function memberAt(id, clientX, clientY) {").contains("membersOf(g).filter"));
+        assert!(UI_HTML.contains(r#"d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });"#));
+        assert!(body("function layoutTypeBox() {").contains("const inGroup = !!s && s.depth > 0 && !!slideBox(s);"));
+        // A table frame has no resize corner.
+        assert!(body("function paintOverlay() {").contains(r#"s.info.frame === "table""#));
+
+        // The engine's side, on a slide with a table frame and a group.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let made = engine
+            .apply_transaction(
+                r#"{"ops":[
+                    {"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":1000000,"y":1000000},"ext_emu":{"cx":1000000,"cy":500000},"text":"a"}},
+                    {"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":2000000,"y":1000000},"ext_emu":{"cx":1000000,"cy":500000},"text":"b"}}
+                ]}"#,
+            )
+            .expect("two cells");
+        let ids: Vec<String> = made
+            .split(r#""created":""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next().map(str::to_string))
+            .collect();
+        let grouped = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"group_shapes":{{"targets":["{}","{}"]}}}}]}}"#,
+                ids[0], ids[1]
+            ))
+            .expect("grouped as the page groups them");
+        let group = grouped
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the group's id")
+            .to_string();
+        let view = |engine: &mut Engine, id: &str| {
+            engine
+                .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+                .expect("the shape view answers")
+        };
+        assert!(view(&mut engine, &group).contains(r#""bounds":{"x":1000000,"y":1000000,"cx":2000000,"cy":500000}"#));
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{group}","off_emu":{{"x":3000000,"y":2000000}}}}}}]}}"#
+            ))
+            .expect("the group moves");
+        // A cell moved with it, and says where it is now.
+        let cell = view(&mut engine, &ids[1]);
+        assert!(cell.contains(r#""bounds":{"x":4000000,"y":2000000,"cx":1000000,"cy":500000}"#), "{cell}");
+    }
+
     /// **The box being typed in is the colour of what is behind it.**
     /// Reported: "when typing with colored text the textbox turns black ...
     /// keep the textbox white while typing unless of course the textbox's
@@ -4252,7 +4338,7 @@ mod tests {
             r#"$("fgInsert").hidden = textMode;"#,
             r#"$("optSlide").hidden = textMode;"#,
             r#"$("optShape").hidden = textMode;"#,
-            r#"$("fgShape").hidden = textMode || !info || (!!picked1 && picked1.kind === "pic");"#,
+            r#"$("fgShape").hidden = textMode || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));"#,
             r#"$("fgArrange").hidden = textMode || !selectedId;"#,
         ] {
             assert!(sync.contains(hidden), "{hidden}");

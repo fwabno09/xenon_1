@@ -195,6 +195,20 @@ fn pic_fixture_pkg() -> Vec<u8> {
     ])
 }
 
+/// A slide with a table frame (`id=2`, a `p:graphicFrame` holding an
+/// `a:tbl`, as a Google Slides export writes one) and a bystander shape.
+const SLIDE_FRAME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="685800" y="900000"/><a:ext cx="7772400" cy="4400000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid><a:gridCol w="3886200"/><a:gridCol w="3886200"/></a:tblGrid><a:tr h="1466667"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Col 1</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Col 2</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:sp><p:nvSpPr><p:cNvPr id="3" name="Bystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn frame_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_FRAME_XML),
+    ])
+}
+
 fn xfrm_fixture_pkg() -> Vec<u8> {
     build_zip(&[
         ("[Content_Types].xml", CT_XML),
@@ -541,6 +555,57 @@ fn a_picture_is_moved_and_resized_and_keeps_its_image() {
         xml.contains(r#"<a:off x="1" y="2"/><a:ext cx="3" cy="4"/>"#),
         "the bystander is where it was: {xml}"
     );
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeOffsetSet, EditOpKind::ShapeExtentSet],
+    )
+    .expect("detect_losses must succeed");
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(!summary.explained.is_empty());
+}
+
+/// A table is moved and resized by the op a shape is: its `p:xfrm` is
+/// rewritten, the table itself -- grid, rows, cells, text -- comes through
+/// byte for byte, the shape beside it is untouched, and the detector reads
+/// the result as exactly the transform and nothing else.
+#[test]
+fn a_table_frame_is_moved_and_resized_and_keeps_its_table() {
+    let original = frame_fixture_pkg();
+    let target = shape_target(2);
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        ShapeTransformEdit {
+            off: Some((111, 222)),
+            ext: Some((5000000, 3000000)),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("a table frame takes a transform");
+
+    let limits = OpcLimits::default();
+    let inventory = read_inventory(&edited, &limits).expect("a readable package");
+    let entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("the slide part");
+    let xml = String::from_utf8(read_member_bytes(&edited, entry, &limits).expect("the slide").bytes)
+        .expect("utf-8 xml");
+    assert!(
+        xml.contains(r#"<p:xfrm><a:off x="111" y="222"/><a:ext cx="5000000" cy="3000000"/></p:xfrm><a:graphic>"#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid><a:gridCol w="3886200"/><a:gridCol w="3886200"/></a:tblGrid><a:tr h="1466667"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Col 1</a:t>"#),
+        "the table itself is untouched: {xml}"
+    );
+    assert!(xml.contains(r#"<a:off x="1" y="2"/><a:ext cx="3" cy="4"/>"#), "the bystander: {xml}");
 
     let summary = detect_losses(
         &original,

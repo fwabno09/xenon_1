@@ -3334,7 +3334,17 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
     let solid_fill = format!("{r_pr}/a:solidFill#0");
     let srgb_clr = format!("{solid_fill}/a:srgbClr#0");
     let sp_pr = format!("{target_path}/p:spPr#0");
-    let xfrm = format!("{sp_pr}/a:xfrm#0");
+    // A graphic frame's transform is its own `p:xfrm`, not one inside a
+    // `p:spPr`; everything below it is spelled the same.
+    let is_frame = target_path
+        .rsplit('/')
+        .next()
+        .is_some_and(|leaf| leaf.starts_with("p:graphicFrame#"));
+    let xfrm = if is_frame {
+        format!("{target_path}/p:xfrm#0")
+    } else {
+        format!("{sp_pr}/a:xfrm#0")
+    };
     let off = format!("{xfrm}/a:off#0");
     let ext = format!("{xfrm}/a:ext#0");
     let t = format!("{target_path}/a:t#0");
@@ -4129,6 +4139,13 @@ fn find_shape_in(
                     return Some((child, child_path));
                 }
             }
+        } else if has_tag(tree, child, b"p:graphicFrame") {
+            // A table or chart frame: its id sits under `p:nvGraphicFramePr`.
+            if let Some(id) = nv_cnvpr_id(tree, child, b"p:nvGraphicFramePr") {
+                if ObjectId::derive_shape(part_name, id) == shape_id {
+                    return Some((child, child_path));
+                }
+            }
         } else if has_tag(tree, child, b"p:pic") {
             // A picture is a transform target too
             // (`crate::edit::find_transform_container_mut`), and the paths
@@ -4144,6 +4161,28 @@ fn find_shape_in(
         } else if has_tag(tree, child, b"p:grpSp") {
             if let Some(found) = find_shape_in(tree, child, &child_path, part_name, shape_id) {
                 return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// A node's own authored `cNvPr@id`, read from its `nv_tag` child's
+/// `p:cNvPr` grandchild -- for the kinds [`cnvpr_id`] deliberately does
+/// not reach (see [`pic_cnvpr_id`] for why that one is not widened).
+fn nv_cnvpr_id(tree: &RawTree, node: usize, nv_tag: &[u8]) -> Option<u32> {
+    for &child in element_children(tree, node) {
+        if has_tag(tree, child, nv_tag) {
+            for &gc in element_children(tree, child) {
+                if has_tag(tree, gc, b"p:cNvPr") {
+                    if let Some(attrs) = element_attrs(tree, gc) {
+                        for a in attrs {
+                            if eq_bytes(&a.name, b"id") {
+                                return core::str::from_utf8(&a.value_raw).ok()?.parse().ok();
+                            }
+                        }
+                    }
+                }
             }
         }
     }

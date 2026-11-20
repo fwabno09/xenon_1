@@ -4423,6 +4423,51 @@ function paintShapeList(pending) {
 /// engine did not report gets no box -- an invented one would be a guess
 /// drawn on top of a real render, which is exactly the kind of fabrication
 /// this viewer is built not to do.
+/// Where `s` is ON THE SLIDE, as `{x, y, cx, cy}` in slide EMUs: the
+/// engine's `bounds` (every group round it applied), or for an engine that
+/// does not report one, its own transform.
+function slideBox(s) {
+  const b = s && s.info && s.info.bounds;
+  if (b) return { x: b.x, y: b.y, cx: b.cx, cy: b.cy };
+  const x = s && s.info && s.info.xfrm;
+  return x && x.off && x.ext ? { x: x.off.x, y: x.off.y, cx: x.ext.cx, cy: x.ext.cy } : null;
+}
+
+/// Everything inside group `g`, at any depth: in the flattened shape list
+/// it is the run of entries right after `g` that sit deeper than it.
+function membersOf(g) {
+  const out = [];
+  for (let j = slideShapes.indexOf(g) + 1; j < slideShapes.length && slideShapes[j].depth > g.depth; j++) {
+    out.push(slideShapes[j]);
+  }
+  return out;
+}
+
+/// A GROUP is one object on the slide: one box, selected, moved, resized
+/// and ordered as a whole (a table or chart made from the Insert menu is
+/// one). What is inside it is reached by double-clicking -- or clicking the
+/// selected group again -- on the piece to type in: the topmost piece with
+/// text under the pointer.
+function memberAt(id, clientX, clientY) {
+  const g = slideShapes.find((x) => x.id === id);
+  if (!g || g.kind !== "grpSp") return null;
+  const r = $("overlay").getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  const px = (clientX - r.left) / r.width * slideCx;
+  const py = (clientY - r.top) / r.height * slideCy;
+  const hits = membersOf(g).filter((m) => {
+    const b = m.kind === "sp" ? slideBox(m) : null;
+    return b && px >= b.x && px <= b.x + b.cx && py >= b.y && py <= b.y + b.cy;
+  });
+  return hits.length ? hits[hits.length - 1].id : null;
+}
+
+/// Type in what is at the pointer: the shape itself, or for a group, the
+/// piece of it there.
+function typeAt(id, clientX, clientY) {
+  startTyping(memberAt(id, clientX, clientY) || id, { say: true });
+}
+
 function paintOverlay() {
   const ov = $("overlay");
   if (!ov) return;
@@ -4434,6 +4479,9 @@ function paintOverlay() {
   for (const el of ov.children) had.set(el.dataset.id, el);
   const boxes = [];
   for (const s of slideShapes) {
+    // One box per object ON the slide: what is inside a group is reached
+    // through the group (`memberAt`), not boxed separately.
+    if (s.depth !== 0) continue;
     const x = s.info && s.info.xfrm;
     if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;
     let d = had.get(s.id);
@@ -4443,7 +4491,7 @@ function paintOverlay() {
       const id = s.id;
       d.addEventListener("pointerdown", (e) => hitDown(e, id));
       d.addEventListener("click", (e) => e.stopPropagation());
-      d.addEventListener("dblclick", (e) => { e.stopPropagation(); startTyping(id, { say: true }); });
+      d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });
     }
     // A level line has no height to press on, and an upright one no width.
     const thinH = x.ext.cy < slideCy / 100, thinV = x.ext.cx < slideCx / 100;
@@ -4464,8 +4512,11 @@ function paintOverlay() {
     // The resize corner, on the selected shape when it sits square: a
     // turned or mirrored box would need its own arithmetic for which way
     // "wider" is, and guessing that is how a resize goes the wrong way.
+    // Not on a table frame: a table's size comes from its columns and
+    // rows, so stretching its frame would change nothing on the slide.
+    const tableFrame = s.kind === "graphicFrame" && s.info && s.info.frame === "table";
     const wantsGrip = s.id === selectedId && picked.size === 1 && !deg && sx > 0 && sy > 0
-      && !thinH && !thinV;
+      && !thinH && !thinV && !tableFrame;
     const grip = d.querySelector(".grip");
     if (wantsGrip && !grip) d.append(textNode("span", "grip", ""));
     else if (!wantsGrip && grip) grip.remove();
@@ -5408,13 +5459,17 @@ function layoutTypeBox() {
   const box = $("typeBox");
   const s = slideShapes.find((x) => x.id === typing.id);
   const x = s && s.info && s.info.xfrm;
-  if (x && x.off && x.ext && slideCx > 0 && slideCy > 0) {
-    box.style.left = (100 * x.off.x / slideCx) + "%";
-    box.style.top = (100 * x.off.y / slideCy) + "%";
-    box.style.width = (100 * x.ext.cx / slideCx) + "%";
+  // A piece of a group is placed by where it is ON THE SLIDE: its own
+  // transform is in the group's coordinates, which move with the group.
+  const inGroup = !!s && s.depth > 0 && !!slideBox(s);
+  const b = inGroup ? slideBox(s) : x && x.off && x.ext ? { x: x.off.x, y: x.off.y, cx: x.ext.cx, cy: x.ext.cy } : null;
+  if (b && slideCx > 0 && slideCy > 0) {
+    box.style.left = (100 * b.x / slideCx) + "%";
+    box.style.top = (100 * b.y / slideCy) + "%";
+    box.style.width = (100 * b.cx / slideCx) + "%";
     // At least as tall as the shape; it grows with the text by itself.
-    box.style.minHeight = (100 * x.ext.cy / slideCy) + "%";
-    const deg = (x.rot_60kdeg || 0) / 60000;
+    box.style.minHeight = (100 * b.cy / slideCy) + "%";
+    const deg = inGroup ? 0 : (x.rot_60kdeg || 0) / 60000;
     box.style.transform = deg ? `rotate(${deg}deg)` : "";
   } else {
     // The engine reported no position for this shape, so there is no box
@@ -6023,6 +6078,11 @@ function setBar(id, hex) {
 }
 
 /// Show the groups that apply to the selection, and what it currently is.
+/// Kinds of object the bar's fill and outline controls do not apply to: a
+/// picture, a group and a table or chart frame (the engine would refuse
+/// them). Their position, order and the rest are still the bar's.
+const NO_FILL_KINDS = ["pic", "grpSp", "graphicFrame"];
+
 /// Mark which edges of the format bar have more controls past them, for
 /// the fade that says so. The bar is one fixed row and scrolls sideways
 /// when what it shows is wider than the window (see its stylesheet).
@@ -6055,7 +6115,7 @@ function syncBar() {
   // A picture has no fill or outline of the kind these three set (the
   // engine would refuse them), so they are not offered for one.
   const picked1 = selectedId ? slideShapes.find((x) => x.id === selectedId) : null;
-  $("fgShape").hidden = textMode || !info || (!!picked1 && picked1.kind === "pic");
+  $("fgShape").hidden = textMode || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));
   $("fgText").hidden = !hasText;
   $("fgArrange").hidden = textMode || !selectedId;
   setBar("fbBgBar", lastBgHex);
@@ -6611,7 +6671,7 @@ async function dragEnd() {
     // A click on one of several selected shapes: that one alone. A click
     // on the shape that was already the only selection: type in it.
     if (d.group) selectShape(d.id);
-    else if (d.was && !d.size) startTyping(d.id);
+    else if (d.was && !d.size) typeAt(d.id, d.x0, d.y0);
     return;
   }
   const ops = d.items.map((it) => {
@@ -6920,7 +6980,9 @@ async function applyTransitionNow() {
 /// "ellipse" | "textbox", x, y, w, h, text?, preset?, fill?, line?,
 /// lineWidth?, anchor?, align?, size?, color?, bold?}` or `{kind: "line",
 /// x0, y0, x1, y1, color?, width?, arrow?}`, all in EMU and points.
-async function buildShapes(specs, label) {
+/// `asOne`: put everything made into one group, which is then selected --
+/// a table, a chart or a diagram is one thing to move, not forty.
+async function buildShapes(specs, label, asOne) {
   if (typing) await stopTyping();
   const adds = specs.map((s) => {
     if (s.kind === "line") {
@@ -6982,8 +7044,23 @@ async function buildShapes(specs, label) {
     if (s.bold) style.bold = true;
     if (Object.keys(style).length > 1) ops.push({ set_run_style: style });
   });
-  if (!ops.length || !(await postEdit({ ops }, label))) await refreshAfterEdits();
   const ids = made.filter(Boolean);
+  if (asOne && ids.length > 1) {
+    // Styled quietly, then grouped -- one redraw. The two are separate
+    // transactions so that a refused grouping cannot take the styling
+    // with it.
+    if (ops.length) await sendTxn(ops, label);
+    const grouped = await postEdit({ ops: [{ group_shapes: { targets: ids } }] }, "group_shapes");
+    const group = grouped && (grouped.applied || []).map((a) => a.created).find(Boolean);
+    if (group) {
+      await selectShape(group);
+      return [group];
+    }
+    if (!grouped) await refreshAfterEdits();
+    await selectMany(ids);
+    return ids;
+  }
+  if (!ops.length || !(await postEdit({ ops }, label))) await refreshAfterEdits();
   await selectMany(ids);
   return ids;
 }
@@ -7021,10 +7098,8 @@ async function insertTable(rows, cols) {
       });
     }
   }
-  const made = await buildShapes(specs, "add_shape");
-  if (made.length) {
-    setStatus(`Table added \u2014 click a cell, then click it again, to type in it. All ${made.length} cells are selected: drag one to move the table`);
-  }
+  const made = await buildShapes(specs, "add_shape", true);
+  if (made.length) setStatus("Table added \u2014 drag it to move it; double-click a cell to type in it");
 }
 
 /// The shapes that draw `values` as a column, bar or line chart.
@@ -7106,8 +7181,8 @@ async function insertChart() {
   }
   closeChartSheet();
   const names = labels.length ? labels : values.map((_, i) => String(i + 1));
-  const made = await buildShapes(chartSpecs($("chartType").value, $("chartName").value.trim(), names, values), "add_shape");
-  if (made.length) setStatus("Chart added \u2014 every bar and label is its own shape, all selected: drag one to move the chart");
+  const made = await buildShapes(chartSpecs($("chartType").value, $("chartName").value.trim(), names, values), "add_shape", true);
+  if (made.length) setStatus("Chart added \u2014 drag it to move it, or its corner to resize it; double-click a label to change it");
 }
 
 /// The shapes of a ready-made diagram, with words to replace.
@@ -7162,8 +7237,8 @@ function diagramSpecs(kind) {
 
 async function insertDiagram(kind) {
   closePops();
-  const made = await buildShapes(diagramSpecs(kind), "add_shape");
-  if (made.length) setStatus("Diagram added \u2014 click a box, then click it again, to change its words. Everything is selected: drag one piece to move it all");
+  const made = await buildShapes(diagramSpecs(kind), "add_shape", true);
+  if (made.length) setStatus("Diagram added \u2014 drag it to move it; double-click a box to change its words");
 }
 
 function openInsert() {

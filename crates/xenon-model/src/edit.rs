@@ -2188,6 +2188,91 @@ fn find_transform_container_mut(
     None
 }
 
+/// The `p:xfrm` slot of the `p:graphicFrame` whose id is `shape_id`, at
+/// any nesting depth inside groups -- the transform container a frame has
+/// instead of a `p:spPr` ([`find_transform_container_mut`] covers the
+/// rest). A frame is a table, a chart or a diagram; without this it could
+/// be deleted or copied but never moved.
+fn find_frame_xfrm_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut Option<Xfrm>> {
+    for node in shapes.iter_mut() {
+        match node {
+            ShapeNode::GraphicFrame(gf) if gf.id == shape_id => return Some(&mut gf.xfrm),
+            ShapeNode::Group(group) => {
+                if let Some(found) = find_frame_xfrm_mut(&mut group.children, shape_id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Apply one [`ShapeTransformEdit`] to `xfrm`, returning the
+/// [`XfrmEdit`] the emitter needs to rewrite exactly what changed.
+/// `xfrm_ordinal` is the element's own position among its siblings, or
+/// `None` when it was inserted for this edit. Shared by every kind of
+/// transform container: `p:spPr`, `p:grpSpPr` and a frame's `p:xfrm`.
+fn apply_transform_edit(
+    xfrm: &mut Xfrm,
+    xfrm_ordinal: Option<u32>,
+    edit: &ShapeTransformEdit,
+    shape_id: ObjectId,
+) -> Result<XfrmEdit, EditError> {
+    // Snapshot prior state BEFORE mutating -- the "capture, then mutate"
+    // discipline set_run_style_and_reserialize's ColorEdit capture follows.
+    let prior_off_ordinal = xfrm.off.as_ref().map(|p| p.at.ordinal);
+    let prior_ext_ordinal = xfrm.ext.as_ref().map(|s| s.at.ordinal);
+
+    let off_edit = match edit.off {
+        None => XfrmChildEdit::Untouched,
+        Some((x, y)) => {
+            xfrm.set_off(x, y);
+            match prior_off_ordinal {
+                Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
+                None => XfrmChildEdit::Inserted,
+            }
+        }
+    };
+
+    let ext_edit = match edit.ext {
+        None => XfrmChildEdit::Untouched,
+        Some((cx, cy)) => {
+            if !xfrm.set_ext(cx, cy) {
+                return Err(EditError::InvalidExtent { shape_id, cx, cy });
+            }
+            match prior_ext_ordinal {
+                Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
+                None => XfrmChildEdit::Inserted,
+            }
+        }
+    };
+
+    // rot/flipH/flipV are a:xfrm's own ATTRIBUTES, not child elements --
+    // infallible, and the only signal emit.rs needs is "did this call
+    // touch this attribute at all" (XfrmAttrsEdit's own doc comment).
+    let mut attrs_edit = XfrmAttrsEdit::default();
+    if let Some(rot) = edit.rot_60kdeg {
+        xfrm.set_rotation(rot);
+        attrs_edit.rot = true;
+    }
+    if let Some(flip_h) = edit.flip_h {
+        xfrm.set_flip_h(flip_h);
+        attrs_edit.flip_h = true;
+    }
+    if let Some(flip_v) = edit.flip_v {
+        xfrm.set_flip_v(flip_v);
+        attrs_edit.flip_v = true;
+    }
+
+    Ok(XfrmEdit {
+        off: off_edit,
+        ext: ext_edit,
+        attrs: attrs_edit,
+        xfrm_ordinal,
+    })
+}
+
 fn find_shape_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut Shape> {
     for node in shapes.iter_mut() {
         match node {
@@ -3271,85 +3356,28 @@ pub fn set_shape_transform_and_reserialize_recording(
             name: part_name.to_string(),
         })?;
 
-    let xfrm_edit = {
+    let xfrm_edit = if let Some(frame_xfrm) = find_frame_xfrm_mut(&mut lifted.tree.shapes, shape_id) {
+        // A `p:graphicFrame` -- a table, a chart, a diagram -- carries its
+        // own `p:xfrm` directly, with no `p:spPr` round it. The schema
+        // requires one; a frame without it has no position to change.
+        let xfrm = frame_xfrm
+            .as_mut()
+            .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
+        let xfrm_ordinal = Some(xfrm.at.ordinal);
+        apply_transform_edit(xfrm, xfrm_ordinal, &edit, shape_id)?
+    } else {
         // `find_transform_container_mut` rather than `find_shape_mut`: this
-        // op addresses a `p:grpSp`'s own `p:grpSpPr` as well as a
-        // `p:sp`/`p:cxnSp`'s `p:spPr` -- see that function's own doc comment
-        // for why groups were previously diagnosable but not mutable.
+        // op addresses a `p:grpSp`'s own `p:grpSpPr` and a `p:pic`'s
+        // `p:spPr` as well as a `p:sp`/`p:cxnSp`'s -- see that function's
+        // own doc comment.
         let sp_pr = find_transform_container_mut(&mut lifted.tree.shapes, shape_id)
             .ok_or(EditError::ShapeNotFound { shape_id })?
             .as_mut()
             .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
-
-        // Snapshot prior state BEFORE mutating -- the same "capture, then
-        // mutate" discipline set_run_style_and_reserialize's own ColorEdit
-        // capture above already follows for RunProps::color's prior
-        // ordinal.
+        // Captured BEFORE an `a:xfrm` is inserted: whether there was one
+        // decides between rewriting it in place and inserting a fresh one.
         let xfrm_ordinal = sp_pr.xfrm.as_ref().map(|x| x.at.ordinal);
-        let prior_off_ordinal = sp_pr
-            .xfrm
-            .as_ref()
-            .and_then(|x| x.off.as_ref())
-            .map(|p| p.at.ordinal);
-        let prior_ext_ordinal = sp_pr
-            .xfrm
-            .as_ref()
-            .and_then(|x| x.ext.as_ref())
-            .map(|s| s.at.ordinal);
-
-        let xfrm = sp_pr.xfrm_or_insert();
-
-        let off_edit = match edit.off {
-            None => XfrmChildEdit::Untouched,
-            Some((x, y)) => {
-                xfrm.set_off(x, y);
-                match prior_off_ordinal {
-                    Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
-                    None => XfrmChildEdit::Inserted,
-                }
-            }
-        };
-
-        let ext_edit = match edit.ext {
-            None => XfrmChildEdit::Untouched,
-            Some((cx, cy)) => {
-                if !xfrm.set_ext(cx, cy) {
-                    return Err(EditError::InvalidExtent { shape_id, cx, cy });
-                }
-                match prior_ext_ordinal {
-                    Some(ordinal) => XfrmChildEdit::Replaced { ordinal },
-                    None => XfrmChildEdit::Inserted,
-                }
-            }
-        };
-
-        // rot/flipH/flipV are a:xfrm's own ATTRIBUTES, not child elements
-        // -- infallible (Xfrm::set_rotation/set_flip_h/set_flip_v all take
-        // plain values with nothing to reject), so unlike off/ext there is
-        // no ordinal to snapshot beforehand and no error path here; the
-        // only signal emit.rs needs is "did this call touch this
-        // attribute at all" (XfrmAttrsEdit's own doc comment explains why
-        // that can't be read back out of Xfrm's own current value).
-        let mut attrs_edit = XfrmAttrsEdit::default();
-        if let Some(rot) = edit.rot_60kdeg {
-            xfrm.set_rotation(rot);
-            attrs_edit.rot = true;
-        }
-        if let Some(flip_h) = edit.flip_h {
-            xfrm.set_flip_h(flip_h);
-            attrs_edit.flip_h = true;
-        }
-        if let Some(flip_v) = edit.flip_v {
-            xfrm.set_flip_v(flip_v);
-            attrs_edit.flip_v = true;
-        }
-
-        XfrmEdit {
-            off: off_edit,
-            ext: ext_edit,
-            attrs: attrs_edit,
-            xfrm_ordinal,
-        }
+        apply_transform_edit(sp_pr.xfrm_or_insert(), xfrm_ordinal, &edit, shape_id)?
     };
 
     let new_part_bytes = emit_edited_part(

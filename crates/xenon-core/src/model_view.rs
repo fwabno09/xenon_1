@@ -1058,9 +1058,24 @@ pub(crate) enum ShapeSearchResult<'a> {
     /// caller that cannot read those cannot select or move it. The `"text"`
     /// query does not: a picture holds no text.
     Picture(&'a xenon_model::tree::Picture),
-    /// A real match of a different node kind — `"picture"`, `"graphicFrame"`,
-    /// or `"group"`.
-    Unsupported(&'static str),
+    /// A `p:graphicFrame` node: a table, a chart or a diagram. The
+    /// `"shape"` query answers for it the way it does for a picture.
+    GraphicFrame(&'a xenon_model::tree::GraphicFrame),
+    /// A `p:grpSp` node. The `"shape"` query answers for it too: a group
+    /// is one thing to select and move.
+    Group(&'a xenon_model::tree::GroupShape),
+}
+
+impl ShapeSearchResult<'_> {
+    /// The node kind, as an error message names it.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            ShapeSearchResult::Shape(_) => "shape",
+            ShapeSearchResult::Picture(_) => "picture",
+            ShapeSearchResult::GraphicFrame(_) => "graphicFrame",
+            ShapeSearchResult::Group(_) => "group",
+        }
+    }
 }
 
 /// Depth-first search of `nodes` (a slide's own top-level
@@ -1081,8 +1096,8 @@ pub(crate) fn find_shape_by_id<'a>(
             return Some(match node {
                 ShapeNode::Shape(s) | ShapeNode::Connector(s) => ShapeSearchResult::Shape(s),
                 ShapeNode::Picture(p) => ShapeSearchResult::Picture(p),
-                ShapeNode::GraphicFrame(_) => ShapeSearchResult::Unsupported("graphicFrame"),
-                ShapeNode::Group(_) => ShapeSearchResult::Unsupported("group"),
+                ShapeNode::GraphicFrame(gf) => ShapeSearchResult::GraphicFrame(gf),
+                ShapeNode::Group(g) => ShapeSearchResult::Group(g),
             });
         }
         if let ShapeNode::Group(g) = node {
@@ -1335,6 +1350,8 @@ pub(crate) fn shape_response_json(
     hidden: bool,
     placeholder: Option<&PhRef>,
     xfrm: Option<&ShapeXfrmView>,
+    bounds: Option<(i64, i64, i64, i64)>,
+    frame: Option<&str>,
     geometry: &ShapeGeometryView,
     fill: &ShapeFillView,
     has_text: bool,
@@ -1368,6 +1385,21 @@ pub(crate) fn shape_response_json(
             json_string(x.provenance)
         ),
     };
+    // Where the object is ON THE SLIDE, in slide EMUs, after every group it
+    // sits in has been applied: the smallest upright box round it. `xfrm`
+    // is in the coordinates of the object's own parent (a group's child
+    // space), which is what a transform op takes; this is what a caller
+    // drawing an outline over the slide needs.
+    let bounds_json = bounds.map_or_else(
+        || "null".to_string(),
+        |(x, y, cx, cy)| format!("{{\"x\":{x},\"y\":{y},\"cx\":{cx},\"cy\":{cy}}}"),
+    );
+    // What a graphic frame holds -- "table", "chart", "diagram" or
+    // "other" -- read from its `a:graphicData@uri`; `null` for anything that
+    // is not a frame. A caller needs it because the kinds behave differently:
+    // a table's size comes from its columns and rows, so stretching its
+    // frame changes nothing on the slide, while a chart fills its frame.
+    let frame_json = frame.map_or_else(|| "null".to_string(), json_string);
     let adjust_json = {
         let entries: Vec<String> = geometry
             .adjust
@@ -1399,6 +1431,7 @@ pub(crate) fn shape_response_json(
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"shape\",\"object_id\":{},\"cnvpr_id\":{cnvpr_id},\
          \"name\":{},\"hidden\":{hidden},\"placeholder\":{placeholder_json},\"xfrm\":{xfrm_json},\
+         \"bounds\":{bounds_json},\"frame\":{frame_json},\
          \"geometry\":{geometry_json},\"fill\":{fill_json},\"has_text\":{has_text},\
          \"z_index\":{},\"diagnostic_ids\":[{}],\"source\":{{\"part\":{}}}}}",
         json_string(object_id_hex),
@@ -2069,11 +2102,11 @@ mod tests {
         ));
         assert!(matches!(
             find_shape_by_id(&nodes, &frame_hex),
-            Some(ShapeSearchResult::Unsupported("graphicFrame"))
+            Some(ShapeSearchResult::GraphicFrame(_))
         ));
         assert!(matches!(
             find_shape_by_id(&nodes, &group_hex),
-            Some(ShapeSearchResult::Unsupported("group"))
+            Some(ShapeSearchResult::Group(_))
         ));
     }
 
@@ -2229,7 +2262,7 @@ mod tests {
             provenance: "none".to_string(),
         };
         let json = shape_response_json(
-            "abc123", 2, "Orphan", false, None, None, &geom, &fill, false, None, &[],
+            "abc123", 2, "Orphan", false, None, None, None, None, &geom, &fill, false, None, &[],
             "/ppt/slides/slide1.xml",
         );
         assert!(json.contains("\"xfrm\":null"));
@@ -2268,6 +2301,8 @@ mod tests {
             true,
             Some(&ph),
             Some(&xfrm),
+            Some((838200, 365125, 10515600, 1325563)),
+            None,
             &geom,
             &fill,
             true,
@@ -2283,6 +2318,7 @@ mod tests {
              \"xfrm\":{\"off\":{\"x\":838200,\"y\":365125},\
              \"ext\":{\"cx\":10515600,\"cy\":1325563},\"rot_60kdeg\":0,\
              \"flip_h\":false,\"flip_v\":false,\"provenance\":\"slide\"},\
+             \"bounds\":{\"x\":838200,\"y\":365125,\"cx\":10515600,\"cy\":1325563},\"frame\":null,\
              \"geometry\":{\"kind\":\"preset\",\"preset\":\"rect\",\"adjust\":{}},\
              \"fill\":{\"resolved\":{\"kind\":\"solid\",\"srgb\":\"FFFFFF\",\"alpha\":255},\
              \"provenance\":\"theme.fillStyleLst[0]\"},\"has_text\":true,\"z_index\":2,\

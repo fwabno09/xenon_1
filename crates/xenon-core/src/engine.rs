@@ -2034,8 +2034,27 @@ impl Engine {
                 body: &'a Option<xenon_model::tree::TextBody>,
                 unknown: &'a UnknownBag,
                 at: xenon_model::tree::ChildRef,
+                /// The node's own authored transform, wherever its kind
+                /// keeps it (`p:spPr`, a frame's `p:xfrm`, `p:grpSpPr`).
+                own_xfrm: Option<&'a xenon_model::tree::Xfrm>,
+                /// For a group: every object inside it, at any depth -- what
+                /// its box on the slide is the union of.
+                members: Vec<ObjectId>,
+                is_group: bool,
+                /// For a graphic frame: what it holds (see `"frame"`).
+                frame: Option<&'static str>,
+            }
+            fn member_ids(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+                for node in nodes {
+                    out.push(node.id());
+                    if let ShapeNode::Group(g) = node {
+                        member_ids(&g.children, out);
+                    }
+                }
             }
             let no_body: Option<xenon_model::tree::TextBody> = None;
+            let no_sp_pr: Option<xenon_model::tree::SpPr> = None;
+            let no_ph: Option<xenon_model::tree::PhRef> = None;
             let shape = match found {
                 ShapeSearchResult::Shape(s) => ShapeFacts {
                     id: s.id,
@@ -2046,6 +2065,10 @@ impl Engine {
                     body: &s.body,
                     unknown: &s.unknown,
                     at: s.at,
+                    own_xfrm: s.sp_pr.as_ref().and_then(|sp| sp.xfrm.as_ref()),
+                    members: Vec::new(),
+                    is_group: false,
+                    frame: None,
                 },
                 ShapeSearchResult::Picture(p) => ShapeFacts {
                     id: p.id,
@@ -2056,16 +2079,49 @@ impl Engine {
                     body: &no_body,
                     unknown: &p.unknown,
                     at: p.at,
+                    own_xfrm: p.sp_pr.as_ref().and_then(|sp| sp.xfrm.as_ref()),
+                    members: Vec::new(),
+                    is_group: false,
+                    frame: None,
                 },
-                ShapeSearchResult::Unsupported(label) => {
-                    return Err(XnError::new(
-                        XnCode::Query,
-                        "model_view",
-                        format!(
-                            "object_id {object_id:?} names a {label}, which the \"shape\" \
-                             query kind does not yet answer"
-                        ),
-                    ));
+                // A table, chart or diagram: no `p:spPr` (so no geometry or
+                // fill of the kind a shape has) and no text body of its own.
+                ShapeSearchResult::GraphicFrame(gf) => ShapeFacts {
+                    id: gf.id,
+                    cnvpr_id: gf.cnvpr_id,
+                    name: &gf.name,
+                    ph: &gf.ph,
+                    sp_pr: &no_sp_pr,
+                    body: &no_body,
+                    unknown: &gf.unknown,
+                    at: gf.at,
+                    own_xfrm: gf.xfrm.as_ref(),
+                    members: Vec::new(),
+                    is_group: false,
+                    frame: Some(match gf.graphic_ref.as_ref().map(|g| g.uri.as_str()) {
+                        Some(uri) if uri.ends_with("/table") => "table",
+                        Some(uri) if uri.ends_with("/chart") => "chart",
+                        Some(uri) if uri.ends_with("/diagram") => "diagram",
+                        _ => "other",
+                    }),
+                },
+                ShapeSearchResult::Group(g) => {
+                    let mut members = Vec::new();
+                    member_ids(&g.children, &mut members);
+                    ShapeFacts {
+                        id: g.id,
+                        cnvpr_id: g.cnvpr_id,
+                        name: &g.name,
+                        ph: &no_ph,
+                        sp_pr: &no_sp_pr,
+                        body: &no_body,
+                        unknown: &g.unknown,
+                        at: g.at,
+                        own_xfrm: g.grp_sp_pr.as_ref().and_then(|sp| sp.xfrm.as_ref()),
+                        members,
+                        is_group: true,
+                        frame: None,
+                    }
                 }
             };
 
@@ -2123,9 +2179,44 @@ impl Engine {
                 .enumerate()
                 .find(|(_, rs)| rs.id == shape.id);
             let z_index = resolved_entry.map(|(i, _)| i);
-            let xfrm_data = resolved_entry.map(|(_, rs)| {
+            // On the slide: the object's own resolved box, or -- for a group,
+            // which the resolved scene walks into rather than lists -- the
+            // union of its members' boxes.
+            let bounds = {
+                let mut acc: Option<(i64, i64, i64, i64)> = None;
+                for rs in scene.shapes.iter().filter(|rs| {
+                    if shape.is_group { shape.members.contains(&rs.id) } else { rs.id == shape.id }
+                }) {
+                    for (x, y) in rs.device_corners() {
+                        acc = Some(match acc {
+                            None => (x, y, x, y),
+                            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                        });
+                    }
+                }
+                acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+            };
+            // A group is not in the resolved scene's list; its transform is
+            // read from its own `p:grpSpPr` instead.
+            let group_xfrm = if shape.is_group {
+                shape.own_xfrm.map(|x| {
+                    let off = x.off_emu();
+                    let ext = x.ext_emu();
+                    ShapeXfrmView {
+                        off: (off.x, off.y),
+                        ext: (ext.cx, ext.cy),
+                        rot_60kdeg: i64::from(x.rot_60kdeg),
+                        flip_h: x.flip_h,
+                        flip_v: x.flip_v,
+                        provenance: "slide",
+                    }
+                })
+            } else {
+                None
+            };
+            let xfrm_data = group_xfrm.or_else(|| resolved_entry.map(|(_, rs)| {
                 let provenance: &'static str =
-                    if shape.sp_pr.as_ref().and_then(|sp| sp.xfrm.as_ref()).is_some() {
+                    if shape.own_xfrm.is_some() {
                         "slide"
                     } else {
                         match shape.ph.as_ref().and_then(|ph| {
@@ -2153,7 +2244,7 @@ impl Engine {
                     flip_v: rs.flip_v,
                     provenance,
                 }
-            });
+            }));
 
             // geometry: a direct, un-inherited read of this shape's own
             // `p:spPr` bag (App L C.6.2's field list; see `crate::model_
@@ -2228,6 +2319,8 @@ impl Engine {
                 crate::shape_kind::node_is_hidden(slide_raw, shape.at.node),
                 shape.ph.as_ref(),
                 xfrm_data.as_ref(),
+                bounds,
+                shape.frame,
                 &geometry,
                 &fill,
                 has_text,
@@ -2332,13 +2425,11 @@ impl Engine {
             };
             let shape = match found {
                 ShapeSearchResult::Shape(s) => s,
-                // A picture holds no text; the wording is the one every
-                // other non-shape gets, so a caller keys on one message.
-                ShapeSearchResult::Picture(_) | ShapeSearchResult::Unsupported(_) => {
-                    let label = match found {
-                        ShapeSearchResult::Unsupported(label) => label,
-                        _ => "picture",
-                    };
+                // A picture, a frame or a group holds no text body of its
+                // own; one wording for all of them, so a caller keys on one
+                // message.
+                other => {
+                    let label = other.label();
                     return Err(XnError::new(
                         XnCode::Query,
                         "model_view",
@@ -9676,6 +9767,61 @@ mod tests {
             .model_view(r#"{"kind":"slide","index":0}"#)
             .expect("a slide model view");
         assert_eq!(still.matches(r#""node_kind":"pic""#).count(), 2, "{still}");
+    }
+
+    /// **Tables, charts and groups can be selected and moved.** The shape
+    /// view answers for a `p:graphicFrame` (saying what it holds) and for a
+    /// `p:grpSp`, each with its box on the slide; `set_shape_transform`
+    /// moves a frame. Built on the real one-title deck with its slide
+    /// swapped for one holding a table frame and a group of two shapes.
+    #[test]
+    fn a_table_frame_and_a_group_answer_the_shape_view_and_a_frame_moves() {
+        let slide = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="685800" y="900000"/><a:ext cx="7772400" cy="1000000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="7772400"/></a:tblGrid><a:tr h="1000000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:grpSp><p:nvGrpSpPr><p:cNvPr id="3" name="Group 3"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1000000" y="3000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="1000000" y="3000000"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="4" name="A"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="3000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="B"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="2000000" y="3000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+        let original = fs::read(corpus_path("one-title.pptx")).expect("read fixture");
+        let bytes = with_replaced_member(&original, "ppt/slides/slide1.xml", slide.to_vec());
+        let blobs = [Blob {
+            name: "document",
+            bytes: &bytes,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the derived deck opens");
+        let frame = ObjectId::derive_shape(SLIDE1_PART, 2).to_hex();
+        let group = ObjectId::derive_shape(SLIDE1_PART, 3).to_hex();
+        let member = ObjectId::derive_shape(SLIDE1_PART, 5).to_hex();
+        let view = |engine: &mut Engine, id: &str| {
+            engine
+                .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+                .unwrap_or_else(|e| panic!("{id}: {}", e.record()))
+        };
+
+        let f = view(&mut engine, &frame);
+        assert!(f.contains(r#""frame":"table""#), "{f}");
+        assert!(f.contains(r#""bounds":{"x":685800,"y":900000,"cx":7772400,"cy":1000000}"#), "{f}");
+        assert!(f.contains(r#""has_text":false"#), "{f}");
+
+        let g = view(&mut engine, &group);
+        assert!(g.contains(r#""xfrm":{"off":{"x":1000000,"y":3000000},"ext":{"cx":2000000,"cy":1000000}"#), "{g}");
+        assert!(g.contains(r#""bounds":{"x":1000000,"y":3000000,"cx":2000000,"cy":1000000}"#), "{g}");
+        assert!(g.contains(r#""frame":null"#), "{g}");
+
+        // The frame moves.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{frame}","off_emu":{{"x":100000,"y":200000}}}}}}]}}"#
+            ))
+            .expect("a table frame takes a transform");
+        assert!(view(&mut engine, &frame).contains(r#""off":{"x":100000,"y":200000}"#));
+
+        // The group moves, and a member's box ON THE SLIDE moves with it
+        // while its own coordinates (in the group's space) stay as they were.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{group}","off_emu":{{"x":4000000,"y":500000}}}}}}]}}"#
+            ))
+            .expect("a group takes a transform");
+        let m = view(&mut engine, &member);
+        assert!(m.contains(r#""off":{"x":2000000,"y":3000000}"#), "own coordinates unchanged: {m}");
+        assert!(m.contains(r#""bounds":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000}"#), "{m}");
     }
 
     /// The slide view says what the slide is painted on, and follows the

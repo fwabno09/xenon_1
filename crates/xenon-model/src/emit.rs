@@ -4049,7 +4049,17 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
             };
             return emit_group_child_with_rewritten_xfrm(tree, node, *xfrm_edit);
         }
-        ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
+        // A graphic frame (a table, a chart, a diagram) likewise takes a
+        // transform and nothing else: its `p:xfrm` is rebuilt, the rest of
+        // it -- the whole `a:graphic`, the table or the chart reference --
+        // passes through verbatim.
+        ShapeNode::GraphicFrame(_) => {
+            let EditKind::ShapeTransform { xfrm_edit } = edit_kind else {
+                return None;
+            };
+            return emit_group_child_with_rewritten_xfrm(tree, node, *xfrm_edit);
+        }
+        ShapeNode::Group(_) => return None,
     };
     match edit_kind {
         EditKind::RunStyle {
