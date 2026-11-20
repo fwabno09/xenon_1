@@ -1912,6 +1912,7 @@ fn densify_resolved_gradients(
                 LinearGradient {
                     stops,
                     angle_60000ths: grad.angle_60000ths,
+                    scaled: grad.scaled,
                 },
             )
         })
@@ -1943,6 +1944,7 @@ fn densify_resolved_background_gradient(grad: ResolvedGradient) -> LinearGradien
     LinearGradient {
         stops,
         angle_60000ths: grad.angle_60000ths,
+        scaled: grad.scaled,
     }
 }
 
@@ -18184,6 +18186,7 @@ mod glyph_run_conversion_tests {
             stops: vec![stop(0, 0xC8), stop(50_000, 0x20), stop(100_000, 0xC8)],
             angle_60000ths: 5_400_000,
             interpolation: xenon_layout::color::GradientInterpolation::Srgb,
+            scaled: false,
         };
         let face = crate::fonts::LIBERATION_SANS_REGULAR;
         let paint = run_text_gradient_paint(Some(&gradient), Some("Arial"), face, 9600)

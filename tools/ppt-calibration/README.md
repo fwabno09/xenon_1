@@ -410,3 +410,31 @@ PowerPoint's PEN (the outline of a shape), measured on three more labs and fitte
 * `gen_stroke0_decks.py` (strokes0.pptx): six kinds UNTURNED at eighth-pixel positions. The pen is a whole number of pixels, an odd pen is centred on pixel centres (the path moves (+0.5, +0.5)), and a ONE-pixel pen is a thin line:
   each segment a parallelogram whose thickness runs along the MINOR axis (a 45 degree line carries 1/sqrt(2) of the ink per pixel of length).
 * `gen_stroke_thin_decks.py` (strokes_thin.pptx): turned squares and lines with pens 0.25 to 1.5 pt: 0.25, 0.5 and 0.75 pt all carry 1.00 px.
+
+## Shape gradients: the blend, the axis, the translucent segment
+
+`gen_gradient_law_decks.py OUT_DIR` writes two decks of plain rectangles filled with `a:gradFill` and a case list for each (every case with its slide and its box in px); export both with
+`export_slides.ps1`, then read them with the two reports. Each report also takes an ENGINE's renders of the same deck under the same names (`xenon render DECK --slide N --scale 1.0`), which is
+how a change is scored on the lab before it goes near the corpus.
+
+* `grad.pptx` + `report_gradient_law.py EXPORT_DIR grad_cases.json [--only SUBSTR] [--profile]`: 54 cases on 10 slides, bars 900 px long for the linear ones. The report reads each bar's profile
+  and says, segment by segment, whether it is the straight sRGB blend or the EASED one (an erf S-curve in a 2.2-power space, GDI+'s sigma bell), with each stop's colour read off the export at the
+  stop itself. What it found:
+  * **the eased blend is a two-colour gradient's**: exactly two stops, one at 0 and one at 100000 (black to white reads 186 at the middle, where the straight blend has 128), OR exactly three
+    stops whose outer two sit at 0 and 100000 and carry the SAME colour -- a mirrored two-colour gradient, eased in both halves wherever the middle stop sits (40, 50 or 55 %). Everything else is
+    the straight blend: two stops that do not span the whole range (20..100, 0..80, 30..70, even 1..100 and 0..99), three different colours, a mirror whose ends differ by one grey level, a mirror
+    whose ends sit at 10 and 90 %, four stops and more, palindromes of four and five. The legacy `a:gamma` / `a:invGamma` wrapper a converted `.ppt` carries is NOT what decides: a wrapped
+    three-colour gradient is straight, a wrapped two-colour one eased like an unwrapped one.
+  * **a path gradient** (`a:path` circle / rect / shape): two stops end to end are eased like a linear gradient's; the MIRRORED three-stop one is blended in the 2.2-power space WITHOUT the
+    S-curve (black to white: 89 to 91 a tenth of the way, 186 to 187 at the half, 243 at nine tenths; the S-curve would have 55 a tenth of the way).
+  * **a translucent segment between two colours is three straight pieces**: at the segment's start, thirds and end the colour and the alpha are the straight blends of the two stops', and
+    between those four nodes PREMULTIPLIED colour and alpha run straight (black at 50 % to opaque white over a white slide: 127 / 141 / 185 / 255 at the nodes, the kinks at 0.333 - 0.336 and
+    0.669 - 0.673 of the segment). A fade (one colour, two alphas) is unaffected.
+* `gradang.pptx` + `report_gradient_angle.py EXPORT_DIR gradang_cases.json [--only SUBSTR]`: 75 cases on 11 slides, one straight three-colour ramp (so the picture is a plane) at eleven angles,
+  with `scaled` 0, 1 and absent, in boxes of three shapes. The report fits the plane in each box: which way the ramp runs and where along it the four corners sit. `scaled="0"` and no attribute at
+  all are the authored angle. `scaled="1"` is the gradient a SQUARE would have, stretched to the box: the axis points along `(h cos a, w sin a)`, i.e. at `atan2(w sin a, h cos a)` -- 45 degrees
+  becomes 53.13 in a 280 x 210 px box, 71.57 in 420 x 140 and 33.69 in 200 x 300, so a 45 degree gradient's bands run along the box's own diagonal. (ECMA-376's wording reads as
+  `(w cos a, h sin a)`; PowerPoint's export is the other one.) Either way the ramp runs from corner to corner along its axis.
+
+Carried by `xenon_core::theme` (`gradient_interpolation_of`, `path_gradient_interpolation_of`, `lin_is_scaled`), `xenon_layout::color` (`GradientInterpolation`, `lerp_gamma22_8`,
+`lerp_premul_thirds8`) and `xenon_raster::backend::linear_gradient_shader`.

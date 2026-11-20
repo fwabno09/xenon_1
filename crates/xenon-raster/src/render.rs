@@ -6609,6 +6609,7 @@ fn path_shade_gradient(gradient: &LinearGradient, tier: PathShadeTier) -> Linear
             })
             .collect(),
         angle_60000ths: gradient.angle_60000ths,
+        scaled: gradient.scaled,
     }
 }
 
@@ -7669,6 +7670,7 @@ mod tests {
             .map(|(pos, color)| crate::backend::GradientStop { pos, color })
             .collect(),
             angle_60000ths: 0,
+            scaled: false,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_and_gradients(
@@ -10331,6 +10333,7 @@ mod tests {
                     },
                 ],
                 angle_60000ths: 0,
+                scaled: false,
             },
             line_ascent_emu: 40 * 9525,
             line_descent_emu: 10 * 9525,

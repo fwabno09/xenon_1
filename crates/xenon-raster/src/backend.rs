@@ -1748,6 +1748,9 @@ pub struct LinearGradient {
     pub stops: Vec<GradientStop>,
     /// `a:lin@ang`, 60000ths of a degree, clockwise from 3 o'clock.
     pub angle_60000ths: i64,
+    /// `a:lin@scaled`: the angle is that of a SQUARE stretched to the box the gradient fills, so its bands run along `(-w sin a, h cos a)` and a 45 degree
+    /// gradient's bands follow the box's own diagonal ([`linear_gradient_shader`] has PowerPoint's measurements). `false`: the authored angle whatever the box.
+    pub scaled: bool,
 }
 
 /// `a:path@path` -- backend-agnostic mirror of
@@ -5515,6 +5518,21 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
     let (sin_fx, cos_fx) = sincos_60kdeg(i32::try_from(gradient.angle_60000ths).unwrap_or(0));
     let dx = cos_fx as f32 / FX_ONE as f32;
     let dy = sin_fx as f32 / FX_ONE as f32;
+    // `a:lin@scaled`: the square's gradient stretched to the box. Its bands run along `(-w sin a, h cos a)`, so the axis, which is square to them, points
+    // `(h cos a, w sin a)`. Measured on PowerPoint's own export of one straight ramp at eleven angles in three box shapes
+    // (`tools/ppt-calibration/report_gradient_angle.py`): 45 degrees comes out at 53.13 in a 280 x 210 px box, 71.57 in 420 x 140 and 33.69 in 200 x 300, all
+    // 33 boxes to 0.03 of a degree, and the ramp runs corner to corner along that axis exactly as an unscaled one does along its own.
+    let (dx, dy) = if gradient.scaled {
+        let (sx, sy) = ((max_y - min_y) * dx, (max_x - min_x) * dy);
+        let length = sx.hypot(sy);
+        if length > 0.0 {
+            (sx / length, sy / length)
+        } else {
+            (dx, dy)
+        }
+    } else {
+        (dx, dy)
+    };
 
     let corners = [
         (min_x, min_y),
@@ -8045,6 +8063,7 @@ mod tests {
                 },
             ],
             angle_60000ths: 0,
+            scaled: false,
         };
         let square = |x: f32| GlyphPath {
             commands: vec![
@@ -9237,6 +9256,7 @@ mod tests {
                 },
             ],
             angle_60000ths,
+            scaled: false,
         }
     }
 
@@ -9688,13 +9708,91 @@ mod tests {
                 color: Rgba8::BLACK,
             }],
             angle_60000ths: 0,
+            scaled: false,
         };
         assert!(linear_gradient_shader(&quad, &one_stop).is_none());
         let no_stops = LinearGradient {
             stops: vec![],
             angle_60000ths: 0,
+            scaled: false,
         };
         assert!(linear_gradient_shader(&quad, &no_stops).is_none());
+    }
+
+    /// `a:lin@scaled` ([`LinearGradient::scaled`]): the gradient a square would have, stretched to the box. At 45 degrees in a 280 x 210 px box its bands
+    /// run along the box's own diagonal -- the ramp's middle colour all the way from the bottom-left corner to the top-right one -- and its axis points
+    /// 53.13 degrees, which is what PowerPoint's export of that very box measures (53.14; `report_gradient_angle.py`). Unscaled, the axis is the authored
+    /// 45 degrees and the same diagonal crosses a quarter of the ramp.
+    #[test]
+    fn a_scaled_linear_gradient_runs_along_the_stretched_squares_axis() {
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (280.0, 0.0), (280.0, 210.0), (0.0, 210.0)],
+        };
+        let grey = |v: u8| Rgba8 {
+            r: v,
+            g: v,
+            b: v,
+            a: 255,
+        };
+        let ramp = |scaled: bool| LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: grey(0),
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: grey(255),
+                },
+            ],
+            angle_60000ths: 2_700_000,
+            scaled,
+        };
+        let render = |gradient: &LinearGradient| {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(280, 210, Rgba8::WHITE).expect("alloc ok");
+            backend.fill_quad_gradient(&quad, gradient);
+            backend.end().expect("end ok")
+        };
+        // five points of the box's bottom-left to top-right diagonal
+        let diagonal = [(28u32, 189u32), (70, 157), (140, 105), (210, 52), (252, 21)];
+        let scaled = render(&ramp(true));
+        for (x, y) in diagonal {
+            let v = px(&scaled, x, y)[0];
+            assert!(
+                (i32::from(v) - 128).abs() <= 3,
+                "scaled: ({x}, {y}) is {v}, the ramp's middle is 128"
+            );
+        }
+        let plain = render(&ramp(false));
+        let (low, high) = (px(&plain, 28, 189)[0], px(&plain, 252, 21)[0]);
+        assert!(
+            high > low + 20,
+            "unscaled, the diagonal crosses the ramp: {low} .. {high}"
+        );
+        // either way the ramp runs corner to corner
+        for buf in [&scaled, &plain] {
+            assert!(px(buf, 1, 1)[0] < 6 && px(buf, 278, 208)[0] > 249);
+        }
+        // the axis itself: one step along (cos 53.13, sin 53.13) = (0.6, 0.8) climbs the ramp fastest; a step square to it, (0.8, -0.6), not at all
+        let (along, across) = (
+            px(&scaled, 140 + 30, 105 + 40)[0],
+            px(&scaled, 140 + 40, 105 - 30)[0],
+        );
+        assert!(
+            along > 128 + 30,
+            "50 px along the axis from the centre: {along}"
+        );
+        assert!(
+            (i32::from(across) - 128).abs() <= 3,
+            "50 px square to it: {across}"
+        );
+        // an axis-aligned gradient is the same scaled or not
+        let level = |scaled: bool| LinearGradient {
+            angle_60000ths: 5_400_000,
+            ..ramp(scaled)
+        };
+        assert_eq!(render(&level(true)).pixels, render(&level(false)).pixels);
     }
 
     #[test]
@@ -9723,7 +9821,8 @@ mod tests {
                     },
                 },
             ],
-            angle_60000ths: 0, // 3 o'clock = left to right
+            angle_60000ths: 0, // 3 o'clock = left to right,
+            scaled: false,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 20, Rgba8::WHITE).expect("alloc ok");
@@ -9771,6 +9870,7 @@ mod tests {
                 },
             ],
             angle_60000ths: 5_400_000,
+            scaled: false,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(20, 40, Rgba8::WHITE).expect("alloc ok");
@@ -9816,6 +9916,7 @@ mod tests {
                 },
             ],
             angle_60000ths: 0,
+            scaled: false,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
@@ -10832,6 +10933,7 @@ mod tests {
                 },
             ],
             angle_60000ths: 0,
+            scaled: false,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
@@ -11096,6 +11198,7 @@ mod tests {
                 },
             ],
             angle_60000ths: 0,
+            scaled: false,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");

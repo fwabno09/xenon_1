@@ -744,6 +744,10 @@ pub enum GradientInterpolation {
     Srgb,
     /// Gamma-2.2-space blend with an erf S-curve weight.
     GammaSigma,
+    /// Gamma-2.2-space blend, linear in position: [`GammaSigma`](Self::GammaSigma) without the S-curve ([`lerp_gamma22_8`]). It is what PowerPoint paints a
+    /// MIRRORED two-colour gradient with when the gradient is an `a:path` one -- read off `tools/ppt-calibration/gen_gradient_law_decks.py`'s black-white-black
+    /// circle, whose ring a tenth of the way from either dark end is 89 to 91 (the power law's 89.5; the S-curve's 55) and at the half-way point 186 to 187.
+    Gamma22,
 }
 
 /// `sigma(i / 256)` for `i = 0..=256`, Q16.16: the S-curve weight of
@@ -896,6 +900,85 @@ pub fn lerp_gamma_sigma8(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// [`lerp_gamma_sigma8`] without the S-curve, for [`GradientInterpolation::Gamma22`]: each channel decoded through the 2.2 power law ([`GAMMA22_LUT`]), blended
+/// with `t_fx` itself (Q16.16, clamped to `[0, FX_ONE]`) and encoded back. The ends are returned exactly and a channel the two colours share is untouched.
+#[must_use]
+pub fn lerp_gamma22_8(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    if t_fx == 0 {
+        return a;
+    }
+    if t_fx == FX_ONE {
+        return b;
+    }
+    let mix = |ca: u8, cb: u8| -> u8 {
+        if ca == cb {
+            return ca;
+        }
+        let la = i128::from(GAMMA22_LUT[usize::from(ca)]);
+        let lb = i128::from(GAMMA22_LUT[usize::from(cb)]);
+        let lin = round_emu(
+            la * i128::from(FX_ONE - t_fx) + lb * i128::from(t_fx),
+            i128::from(FX_ONE),
+        );
+        gamma22_encode8(lin)
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// A TRANSLUCENT gradient segment the way PowerPoint paints it: three straight pieces. The colour and the alpha a third and two thirds of the way from `a` to
+/// `b` are the straight blends of the two stops (each channel and the alpha on its own), and between those four nodes the PREMULTIPLIED colour and the alpha
+/// run straight -- so the segment laid over any flat backdrop is three straight ramps with a kink at each third, not the smooth curve a blend of colour and
+/// alpha side by side gives.
+///
+/// Read from `tools/ppt-calibration/gen_gradient_law_decks.py` (`report_gradient_law.py --profile`, bars 900 px long on a white slide): black at 50% to
+/// opaque white has its kinks at 0.336 and 0.673 of the bar and the values 127 / 141 / 185 / 255 there (the straight blend's own 127.5 / 141.7 / 184.2 / 255),
+/// opaque black to clear white has them at 0.336 and 0.669 with 0 / 142 / 227 / 255, and each half of a mirrored black-50% / white / black-50% bar at 0.333
+/// and 0.671 of the half; a three-piece fit is within 0.3 to 0.4 grey levels where one smooth curve is 2.5 to 4.9 off. A segment of a three-colour
+/// translucent gradient has the same two kinks. Two stops of ONE colour (a fade) are the same thing either way, and are left to the caller's plain blend.
+///
+/// `t_fx` is Q16.16, clamped to `[0, FX_ONE]`. All integer, like every blend here.
+#[must_use]
+pub fn lerp_premul_thirds8(a: ResolvedColor, b: ResolvedColor, t_fx: i64) -> ResolvedColor {
+    let t_fx = clamp_fx(t_fx);
+    if t_fx == 0 {
+        return a;
+    }
+    if t_fx == FX_ONE {
+        return b;
+    }
+    let fx = i128::from(FX_ONE);
+    // which third, and how far through it
+    let piece = (i128::from(t_fx) * 3 / fx).min(2);
+    let within = i128::from(t_fx) * 3 - piece * fx;
+    // a node's channel and alpha, three times over (so the thirds stay whole numbers)
+    let node = |ca: u8, cb: u8, j: i128| i128::from(ca) * (3 - j) + i128::from(cb) * j;
+    let alpha3 = |j: i128| node(a.a, b.a, j);
+    let (a0, a1) = (alpha3(piece), alpha3(piece + 1));
+    // the alpha along the piece, scaled by 3 * FX_ONE
+    let alpha_num = a0 * (fx - within) + a1 * within;
+    let channel = |ca: u8, cb: u8| -> u8 {
+        if alpha_num == 0 {
+            // nothing shows: the straight blend's colour, for the record
+            return round_emu(
+                node(ca, cb, piece) * (fx - within) + node(ca, cb, piece + 1) * within,
+                3 * fx,
+            )
+            .clamp(0, 255) as u8;
+        }
+        // the premultiplied colour along the piece, scaled by 9 * FX_ONE; over the alpha (3 * FX_ONE) it is the colour times 3
+        let premul =
+            node(ca, cb, piece) * a0 * (fx - within) + node(ca, cb, piece + 1) * a1 * within;
+        round_emu(premul, 3 * alpha_num).clamp(0, 255) as u8
+    };
+    ResolvedColor {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: round_emu(alpha_num, 3 * fx).clamp(0, 255) as u8,
+    }
+}
+
 /// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
 /// Pct1000, `0..=100000` in a conformant document) plus its own resolved
 /// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
@@ -984,13 +1067,13 @@ pub fn densify_gradient_stops_with(
 ) -> Vec<ResolvedGradientStop> {
     assert!(stops.len() >= 2, "a gradient needs at least two stops");
     assert!(steps >= 1, "at least one step is required");
-    let interpolation = if interpolation == GradientInterpolation::GammaSigma
-        && stops.iter().any(|s| s.color.a != 255)
-    {
-        GradientInterpolation::Srgb
-    } else {
-        interpolation
-    };
+    // either power-space blend is an opaque gradient's only
+    let interpolation =
+        if interpolation != GradientInterpolation::Srgb && stops.iter().any(|s| s.color.a != 255) {
+            GradientInterpolation::Srgb
+        } else {
+            interpolation
+        };
     let runs = hard_steps(stops);
     let mut out = Vec::with_capacity(
         usize::try_from(steps)
@@ -1160,9 +1243,17 @@ fn sample_gradient_at(
         (a.color.r, a.color.g, a.color.b),
         (b.color.r, b.color.g, b.color.b),
     );
+    // a translucent segment between two different colours: PowerPoint's three straight pieces
+    if (a.color.a != 255 || b.color.a != 255) && from != to {
+        return ResolvedGradientStop {
+            pos,
+            color: lerp_premul_thirds8(a.color, b.color, t_fx),
+        };
+    }
     let (r, g, bl) = match interpolation {
         GradientInterpolation::Srgb => lerp_srgb8_gamma(from, to, t_fx),
         GradientInterpolation::GammaSigma => lerp_gamma_sigma8(from, to, t_fx),
+        GradientInterpolation::Gamma22 => lerp_gamma22_8(from, to, t_fx),
     };
     let alpha = round_emu(
         i128::from(a.color.a) * i128::from(b.pos - pos)
@@ -2233,6 +2324,153 @@ mod tests {
         let plain = densify_gradient_stops_with(&stops, 8, GradientInterpolation::Srgb);
         let gs = densify_gradient_stops_with(&stops, 8, GradientInterpolation::GammaSigma);
         assert_eq!(gs, plain);
+    }
+
+    /// [`GradientInterpolation::Gamma22`]: the 2.2-power blend with the position itself as the weight. Black to white is `255 u^(1/2.2)` -- 89.5 a tenth of the
+    /// way, 186.1 at the half, 243.1 at nine tenths, which is PowerPoint's own mirrored black-white-black circle (89 to 91, 186 to 187, 243; the S-curve
+    /// would be 55 a tenth of the way).
+    #[test]
+    fn gamma22_blends_in_the_power_space_without_the_s_curve() {
+        let (k, w) = ((0, 0, 0), (255, 255, 255));
+        for (tenths, want) in [
+            (1, 89.5),
+            (2, 122.7),
+            (3, 147.5),
+            (5, 186.1),
+            (8, 230.4),
+            (9, 243.1),
+        ] {
+            let got = lerp_gamma22_8(k, w, FX_ONE * tenths / 10);
+            assert!(
+                (f64::from(got.0) - want).abs() <= 1.0,
+                "{tenths} tenths: {got:?}, the power law's {want}"
+            );
+            assert_eq!((got.0, got.1), (got.1, got.2), "a grey stays a grey");
+            let back = lerp_gamma22_8(w, k, FX_ONE - FX_ONE * tenths / 10);
+            assert!(near(got, back, 1), "the same blend from the other end");
+        }
+        assert_eq!(lerp_gamma22_8(k, w, 0), k);
+        assert_eq!(lerp_gamma22_8(k, w, FX_ONE), w);
+        assert_eq!(lerp_gamma22_8(k, w, -7), k);
+        assert_eq!(lerp_gamma22_8(k, w, FX_ONE + 7), w);
+        // a channel the two colours share comes back untouched
+        assert_eq!(
+            lerp_gamma22_8((10, 200, 30), (240, 200, 30), FX_ONE / 3).1,
+            200
+        );
+        // the densifier takes the mode, per segment, and drops it for a translucent gradient like the eased one
+        let stops = [
+            stop(0, 0, 0, 0),
+            stop(50_000, 255, 255, 255),
+            stop(100_000, 0, 0, 0),
+        ];
+        let dense = densify_gradient_stops_with(&stops, 20, GradientInterpolation::Gamma22);
+        assert!(
+            (i32::from(dense[1].color.r) - 89).abs() <= 1,
+            "{:?}",
+            dense[1]
+        );
+        assert!(
+            (i32::from(dense[19].color.r) - 89).abs() <= 1,
+            "{:?}",
+            dense[19]
+        );
+        assert_eq!(dense[10].color.r, 255);
+        let mut clear = stops;
+        clear[0].color.a = 128;
+        assert_eq!(
+            densify_gradient_stops_with(&clear, 20, GradientInterpolation::Gamma22),
+            densify_gradient_stops_with(&clear, 20, GradientInterpolation::Srgb)
+        );
+    }
+
+    /// PowerPoint's translucent segment is THREE STRAIGHT PIECES ([`lerp_premul_thirds8`]): laid over white, black at 50% to opaque white reads 127 / 141 /
+    /// 185 / 255 at the segment's start, thirds and end in its export and runs straight between them (135, 163 and 220 at the middles of the three pieces),
+    /// and opaque black to clear white reads 0 / 142 / 227 / 255 with 71, 184 and 241 between. A blend of colour and alpha side by side is a smooth curve
+    /// 3 to 7 levels under those middles.
+    #[test]
+    fn a_translucent_segment_is_three_straight_pieces_of_premultiplied_colour() {
+        let over_white = |c: ResolvedColor| {
+            (f64::from(c.r) * f64::from(c.a) + 255.0 * (255.0 - f64::from(c.a))) / 255.0
+        };
+        let rgba = |r: u8, g: u8, b: u8, a: u8| ResolvedColor { r, g, b, a };
+        for (from, to, sixths) in [
+            // black at 50% to opaque white: PowerPoint's 127, 135, 141, 163, 185, 220, 255
+            (
+                rgba(0, 0, 0, 128),
+                rgba(255, 255, 255, 255),
+                [127.5, 134.6, 141.7, 163.0, 184.2, 219.6, 255.0],
+            ),
+            // opaque black to clear white: PowerPoint's 0, 71, 142, 184, 227, 241, 255
+            (
+                rgba(0, 0, 0, 255),
+                rgba(255, 255, 255, 0),
+                [0.0, 70.8, 141.7, 184.2, 226.7, 240.8, 255.0],
+            ),
+        ] {
+            for (k, want) in sixths.into_iter().enumerate() {
+                #[allow(clippy::cast_possible_wrap)]
+                let got = lerp_premul_thirds8(from, to, FX_ONE * k as i64 / 6);
+                assert!(
+                    (over_white(got) - want).abs() <= 1.2,
+                    "{k} sixths of {from:?} -> {to:?}: {got:?} is {} over white, PowerPoint's {want}",
+                    over_white(got)
+                );
+            }
+        }
+        // the ends are the stops themselves, and the parameter is clamped
+        let (a, b) = (rgba(10, 20, 30, 40), rgba(200, 150, 100, 255));
+        assert_eq!(lerp_premul_thirds8(a, b, 0), a);
+        assert_eq!(lerp_premul_thirds8(a, b, FX_ONE), b);
+        assert_eq!(lerp_premul_thirds8(a, b, -3), a);
+        assert_eq!(lerp_premul_thirds8(a, b, FX_ONE + 3), b);
+        // the alpha itself runs straight from end to end
+        assert_eq!(lerp_premul_thirds8(a, b, FX_ONE / 2).a, 148);
+        // the densifier uses it for a translucent segment between two colours ...
+        let stops = [
+            ResolvedGradientStop {
+                pos: 0,
+                color: rgba(0, 0, 0, 128),
+            },
+            stop(100_000, 255, 255, 255),
+        ];
+        let dense = densify_gradient_stops_with(&stops, 6, GradientInterpolation::GammaSigma);
+        assert!(
+            (over_white(dense[3].color) - 163.0).abs() <= 1.2,
+            "{:?}",
+            dense[3]
+        );
+        // ... and leaves a FADE (one colour, two alphas) exactly as it was: the colour untouched at every sample, the alpha straight
+        let fade = [
+            ResolvedGradientStop {
+                pos: 0,
+                color: rgba(200, 30, 60, 255),
+            },
+            ResolvedGradientStop {
+                pos: 100_000,
+                color: rgba(200, 30, 60, 0),
+            },
+        ];
+        let dense = densify_gradient_stops_with(&fade, 4, GradientInterpolation::Srgb);
+        assert!(
+            dense.iter().all(|s| rgb(s.color) == (200, 30, 60)),
+            "{dense:?}"
+        );
+        assert_eq!(
+            dense.iter().map(|s| s.color.a).collect::<Vec<_>>(),
+            [255, 191, 128, 64, 0]
+        );
+        // an opaque segment of a gradient that is translucent elsewhere is the plain blend
+        let mixed = [
+            ResolvedGradientStop {
+                pos: 0,
+                color: rgba(0, 0, 0, 128),
+            },
+            stop(50_000, 64, 64, 64),
+            stop(100_000, 255, 255, 255),
+        ];
+        let dense = densify_gradient_stops_with(&mixed, 4, GradientInterpolation::Srgb);
+        assert_eq!(rgb(dense[3].color), (160, 160, 160));
     }
 
     #[test]

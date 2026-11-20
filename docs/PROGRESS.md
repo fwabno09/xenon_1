@@ -4,6 +4,48 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A shape's gradient follows PowerPoint's own laws: a MIRRORED two-colour gradient is eased like a plain one, `a:lin@scaled="1"` turns the axis to a stretched
+  square's, a translucent segment is three straight pieces of premultiplied colour, and `rect` / `shape` path gradients are painted at all (rule 59): 63 slides,
+  all better; `poi_aascu...5864` slide 32 5.7131 -> 2.4768, `poi_themes` slide 10 2.4788 -> 1.1189, `poi_backgrounds` slide 3 1.3837 -> 0.3392 and slide 2
+  1.5874 -> 0.5538; corpus 477.608 -> 468.698** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **How it was found**: a scan of the
+  whole corpus for blur in FLAT areas (no text and no edge within a few pixels in either picture) put about 41 of the corpus's 478 points there, most of it
+  under gradient backdrops, where the engine was a steady 4 to 21 grey levels off. **What it was**: the engine chose the eased blend for exactly two stops end
+  to end or for any gradient one of whose stops carried the legacy `a:gamma` / `a:invGamma` wrapper, ignored `a:lin@scaled`, blended a translucent gradient's
+  colour and alpha side by side, and passed only `path="circle"` gradients of a shape to the painter (a `rect` or `shape` one left the shape unfilled). **Lab**
+  (`tools/ppt-calibration/gen_gradient_law_decks.py`, two decks of plain rectangles, 129 cases on 21 slides): (1) **the blend** (`grad.pptx`,
+  `report_gradient_law.py`: each bar's profile scored against the straight sRGB blend and the eased one, the erf S-curve in a 2.2-power space): eased are
+  exactly two stops at 0 and 100000 (black to white reads 186 at the middle, 0.35 levels from the curve and 38.2 from the straight blend) and exactly three
+  stops whose outer two sit at 0 and 100000 with the SAME colour, eased in both halves wherever the middle stop sits (40, 50, 55 %: 0.4 to 0.6 from the curve).
+  The straight blend is everything else: two stops that do not span the range (20..100, 0..80, 30..70, even 1..100 and 0..99), three different colours, a mirror
+  whose ends differ by one grey level, a mirror with its ends at 10 and 90 %, four stops and more, palindromes of four and five. The wrapper decides nothing: a
+  wrapped three-colour gradient is straight (0.34), a wrapped two-colour one eased as an unwrapped one is; the corpus's wrapped gradients are all two-colour
+  ones or mirrors, which is how the wrapper came to look like the trigger. (2) **path gradients**: two stops end to end are eased as a linear gradient's are;
+  the mirrored three-stop circle is blended in the 2.2-power space WITHOUT the S-curve (black to white 89 to 91 a tenth of the way, 186 to 187 at the half, 243
+  at nine tenths, where the S-curve has 55 a tenth of the way). (3) **a translucent segment between two colours** is three straight pieces: at its start, thirds
+  and end the colour and the alpha are the straight blends of the stops', and between those nodes PREMULTIPLIED colour and alpha run straight (black at 50 % to
+  opaque white over white: 127 / 141 / 185 / 255 at the nodes, kinks at 0.333 - 0.336 and 0.669 - 0.673); a fade of one colour is unaffected. (4) **the axis**
+  (`gradang.pptx`, `report_gradient_angle.py`: a plane fitted to a three-colour ramp at eleven angles in boxes of three shapes): `scaled="0"` and no attribute
+  are the authored angle; `scaled="1"` is the gradient a SQUARE would have, stretched to the box, the axis pointing along `(h cos a, w sin a)`: 45 degrees is
+  53.13 in a 280 x 210 px box, 71.57 in 420 x 140, 33.69 in 200 x 300, so the bands of a scaled 45 degree gradient run along the box's own diagonal (ECMA-376's
+  wording reads as `(w cos a, h sin a)`; PowerPoint's export is the other). Either way the ramp runs corner to corner along its axis. **Code**: `xenon-core`
+  `theme.rs` `gradient_interpolation_of` (the stops alone decide; the wrapper probe and its `ref_color` are gone), `path_gradient_interpolation_of`,
+  `lin_is_scaled` read at every source of a linear gradient (a shape's own `a:gradFill`, the theme's fill and background style lists, `p:bgPr`),
+  `GradientFill::scaled` / `ResolvedGradient::scaled`, `shape_path_grad_fill` for all three path kinds; `xenon-layout` `color.rs`
+  `GradientInterpolation::Gamma22`, `lerp_gamma22_8`, `lerp_premul_thirds8` (integer; used by `sample_gradient_at` for a segment with a translucent end and two
+  different colours); `xenon-raster` `backend.rs` `LinearGradient::scaled` and the turned axis in `linear_gradient_shader`. **On the lab**, engine against
+  PowerPoint (mean absolute difference per case, summed): the 54 blend cases 530.64 -> 14.19; the 75 axis cases 3.95 after (the earlier engine was rendered on
+  an older, 66-case form of that deck, so there is no like-for-like figure before). **Corpus, all 3,383 points: 3,320 byte-identical, 63 changed, all better**:
+  beside the four above, `poi_63200` 0.4005 -> 0.1934, `poi_aascu...5864` slide 1 and `GeomLec1`'s first slide -0.15 each, the 30 slides of the `poi_45541` /
+  `poi_45545` family about -0.04 each (the translucent strip down the left of their master, `bg1` at 50 % to a shaded `bg1`, now in three pieces; their wrapped
+  gradients are two-colour ones and a mirror, eased before and eased now), 13 more `GeomLec1` slides and 12 more `aascu` slides -0.02 each (the corner triangle
+  both masters share, a scaled gradient at 7.5 degrees in a 357 x 113 px box). What the flat scan still shows: `poi_customGeo` slide 47 (2.4 of its 5.2 in flat
+  areas), `poi_60810` slide 13 (1.05), a missing picture fill (1.3), and 0.24 a slide left on the 45541 family. **Tests**: 8 new (`color.rs`: the 2.2-power
+  blend at six positions and both directions, the three straight pieces at every sixth of two measured segments and the fade left alone; `backend.rs`: a scaled
+  45 degree gradient in a 280 x 210 px box has the ramp's middle all along the box's diagonal and climbs fastest along (0.6, 0.8); `theme.rs`: the mirror and
+  only an exact one, the scaled flag at every source; `tests/render_gradient_law_e2e.rs`: 28 pixels of PowerPoint's own exports on five slides, every one of
+  them 4 to 21 levels off at the parent and within 2 now), 3 reworked for the structural rule (the two wrapper tests, of which the three-colour one now expects
+  the straight blend the lab measured, and the path gradient's). Full workspace WITH the corpus linked: 3,635 pass, the same 11 failing names as at the parent
+  (3,627 before).
 - **WordArt is laid out the way PowerPoint lays it out: the line set as ordinary text at its authored size, its INK stretched edge to edge over the shape's
   exact rectangle, every point hung between the band's two guide paths at their ARC-LENGTH fraction, 48/49 of a path PowerPoint cuts short (rule 58): 3 slides,
   all better; `lo_oox_tdf139618_WordArtBitmapFill` 7.8530 -> 5.9031, `lo_sd_tdf114848` 4.3873 -> 3.0523, `lo_sd_tdf114848` slide 2 3.9953 -> 2.9791; corpus
