@@ -9651,6 +9651,26 @@ mod tests {
             .expect("setting a highlight");
         let lit = view(&mut engine);
         assert!(lit.contains(r#""highlight":"FFE94A""#), "{lit}");
+
+        // ...and `null` takes it off again, which the view follows back.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_highlight":{{"target":"{hex}:p0:r0","color_rgb":null}}}}]}}"#
+            ))
+            .expect("removing a highlight");
+        let off = view(&mut engine);
+        assert!(off.contains(r#""highlight":null"#), "{off}");
+        assert!(!off.contains(r#""highlight":"FFE94A""#), "{off}");
+        // The run kept everything else it had.
+        assert!(off.contains(r#""typeface":"Georgia""#), "{off}");
+
+        // A missing colour is still a malformed op, not a removal.
+        let err = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_highlight":{{"target":"{hex}:p0:r0"}}}}]}}"#
+            ))
+            .expect_err("no color_rgb at all");
+        assert!(err.record().to_string().contains("color_rgb"), "{}", err.record());
     }
 
     /// `duplicate_shape` reports an id that resolves, and the copy is a

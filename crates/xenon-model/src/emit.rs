@@ -1301,10 +1301,17 @@ pub enum EditKind {
 /// copy of it. `Replaced` carries the original's own ordinal so the
 /// rewritten element keeps its position among its siblings; `Inserted`
 /// has none, and [`emit_run_props`] places it by ECMA child order.
+/// `Removed` is the fourth: there was one, and the edit took it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEdit {
     /// Not touched by this edit — pass whatever is there through verbatim.
     Untouched,
+    /// There was one, and this edit removed it: nothing is emitted in its
+    /// place. Distinct from `Untouched` because the typed slot is empty in
+    /// both, and only this one may make [`emit_run_props`] leave its
+    /// verbatim path -- which would otherwise copy the removed child
+    /// straight back out of the original bytes.
+    Removed,
     /// Freshly added; there was no such child before.
     Inserted,
     /// Rewritten in place, at this ordinal among typed siblings.
@@ -2009,6 +2016,8 @@ fn emit_run_props(
                     middle.push(raw_typed(tree, highlight.at));
                 }
             }
+            // Removed: nothing takes its place.
+            ChildEdit::Removed => {}
             ChildEdit::Inserted | ChildEdit::Replaced { .. } => {
                 let spec = props.highlight.as_ref()?;
                 let ColorValue::Srgb(hex) = &spec.value else {
@@ -2039,6 +2048,9 @@ fn emit_run_props(
                     middle.push(raw_typed(tree, latin.at));
                 }
             }
+            // No op removes `a:latin`; were one to, nothing would take
+            // its place either.
+            ChildEdit::Removed => {}
             ChildEdit::Inserted | ChildEdit::Replaced { .. } => {
                 let face = props.latin.as_ref()?;
                 let bytes = format!(

@@ -142,7 +142,7 @@ pub(crate) enum RunAttrOp {
     /// run target, so they belong to the same family here.
     Font,
     /// `set_run_highlight{target, color_rgb}` — the highlight behind the
-    /// text, as `"RRGGBB"`.
+    /// text, as `"RRGGBB"`, or `null` to take the run's highlight off.
     Highlight,
     /// `set_run_underline{target, underline}` — the underline STYLE, the
     /// whole [`UnderlineKind`] vocabulary.
@@ -766,7 +766,12 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// formatting. It writes nothing a reader can see; it exists so that the
 /// run-level ops can reach PART of a run -- "make this word bold" is a
 /// split or two, then `set_run_style` on the piece.
-pub(crate) const OP_SET_VERSION: &str = "0.21";
+///
+/// **0.22** adds no op: `set_run_highlight` learned `color_rgb: null`,
+/// which takes the run's highlight off. Until now a highlight, once set,
+/// could only be recoloured. A new VALUE an existing op accepts, and the
+/// version moves for the reason 0.20's did: an older engine refuses it.
+pub(crate) const OP_SET_VERSION: &str = "0.22";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -2466,8 +2471,15 @@ fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, 
             edit.latin_typeface = Some(typeface);
         }
         RunAttrOp::Highlight => {
-            let hex = required_string(index, name, &fields, "color_rgb")?;
-            edit.highlight_rgb = Some(parse_rgb_triplet(index, name, &target, &hex)?);
+            // Required but nullable, the distinction `set_run_hyperlink`
+            // draws for `url`: `null` removes the highlight, a missing
+            // field is a malformed op (`required_string` says so).
+            if last_field(&fields, "color_rgb").is_some_and(|raw| raw == "null") {
+                edit.highlight_clear = true;
+            } else {
+                let hex = required_string(index, name, &fields, "color_rgb")?;
+                edit.highlight_rgb = Some(parse_rgb_triplet(index, name, &target, &hex)?);
+            }
         }
         RunAttrOp::Underline => {
             let word = required_string(index, name, &fields, "underline")?;
@@ -5283,7 +5295,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.21");
+        assert_eq!(OP_SET_VERSION, "0.22");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

@@ -696,10 +696,12 @@ pub enum EditOpKind {
     /// [`crate::tree::RunProps::set_baseline_pct1000`]. Contract: an
     /// attribute add/change on the target run's own `a:rPr@baseline`.
     RunBaselineSet,
-    /// [`crate::tree::RunProps::set_highlight_rgb`]. Contract: the fresh
-    /// `a:highlight` under the target run's own `a:rPr`, its `a:srgbClr`
-    /// child, and -- when one was already there -- the old colour
-    /// choice's removal. The same shape as
+    /// [`crate::tree::RunProps::set_highlight_rgb`], or the highlight's
+    /// removal ([`crate::edit::RunStyleEdit::highlight_clear`]). Contract:
+    /// the fresh `a:highlight` under the target run's own `a:rPr`, its
+    /// `a:srgbClr` child, and -- when one was already there -- the old
+    /// colour choice's removal; or, for a removal, the one `a:highlight`
+    /// under that `a:rPr` going and nothing else. The same shape as
     /// [`EditOpKind::RunColorSet`] one slot over, because it is the same
     /// `<wrapper><a:srgbClr val=.../></wrapper>` write at a different
     /// element.

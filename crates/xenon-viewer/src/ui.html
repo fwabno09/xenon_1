@@ -6249,9 +6249,18 @@ function pickTextColour(anchor) {
 }
 
 function pickHighlight(anchor) {
+  // The swatch marked as current is the highlight the text at the caret
+  // (or the first of the selected shape's text) has now, if it has one.
+  const run = typing ? caretLook(typing) : firstRunOf(selectedText);
   openPalette(anchor, {
-    value: lastHlHex,
-    onPick: (hex) => { lastHlHex = hex; barRuns("set_run_highlight", () => ({ color_rgb: hex })); },
+    value: (run && run.highlight) || lastHlHex,
+    // "No highlight" takes it off: the op's `color_rgb: null`. Like any
+    // other choice here it goes to the selection, or to what is typed next.
+    none: "No highlight",
+    onPick: (hex) => {
+      if (hex) lastHlHex = hex;
+      barRuns("set_run_highlight", () => ({ color_rgb: hex }));
+    },
   });
 }
 

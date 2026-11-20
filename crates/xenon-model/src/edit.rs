@@ -2351,13 +2351,20 @@ pub struct RunStyleEdit {
     /// 30000/-25000 pair.
     pub baseline_pct1000: Option<i32>,
     /// New highlight colour (`a:rPr/a:highlight`), as `(r, g, b)`; `None`
-    /// leaves it untouched.
-    ///
-    /// **There is no way to REMOVE a highlight here**, the same limit
-    /// `color_rgb` has one field over: this writes a colour, and a caller
-    /// wanting none again has no op for it. Said plainly rather than
-    /// papered over with a value that would silently mean something else.
+    /// leaves it untouched. To take a highlight OFF, see
+    /// [`Self::highlight_clear`] -- a colour is not a way to say "none".
     pub highlight_rgb: Option<(u8, u8, u8)>,
+    /// Remove the run's highlight (`a:rPr/a:highlight`) altogether;
+    /// `false` leaves it alone. On a run that has none this changes
+    /// nothing, and the edit records no touch for it.
+    ///
+    /// A separate field rather than a third state of
+    /// [`Self::highlight_rgb`]: "remove" is not a colour, and every
+    /// existing constructor of this struct keeps meaning what it meant.
+    /// The two are not combined -- the transaction parser sets one or the
+    /// other -- and where both are set the colour wins, since a caller
+    /// that named a colour wants one.
+    pub highlight_clear: bool,
     /// New underline KIND (`a:rPr@u`), the full
     /// [`crate::tree::UnderlineKind`] vocabulary; `None` leaves it
     /// untouched.
@@ -2403,6 +2410,7 @@ impl RunStyleEdit {
             && self.tracking_centipt.is_none()
             && self.baseline_pct1000.is_none()
             && self.highlight_rgb.is_none()
+            && !self.highlight_clear
             && self.underline_kind.is_none()
             && self.lang.is_none()
             && self.latin_typeface.is_none()
@@ -2588,6 +2596,14 @@ pub fn set_run_style_and_reserialize_recording(
                     None => ChildEdit::Inserted,
                 }
             }
+            // Taking the highlight off: the typed slot is emptied, and the
+            // emitter is told so -- an empty slot alone reads as "nothing
+            // was there", which is also what an untouched run without a
+            // highlight looks like.
+            None if edit.highlight_clear => match run_props.highlight.take() {
+                Some(_) => ChildEdit::Removed,
+                None => ChildEdit::Untouched,
+            },
             None => ChildEdit::Untouched,
         };
         let latin_edit = match &edit.latin_typeface {
@@ -2675,7 +2691,7 @@ pub fn set_run_style_and_reserialize_recording(
     if edit.baseline_pct1000.is_some() {
         changeset.record_touch(part_name, path("@baseline"))?;
     }
-    if edit.highlight_rgb.is_some() {
+    if edit.highlight_rgb.is_some() || matches!(highlight_edit, ChildEdit::Removed) {
         changeset.record_touch(part_name, path("/highlight"))?;
     }
     if edit.latin_typeface.is_some() {

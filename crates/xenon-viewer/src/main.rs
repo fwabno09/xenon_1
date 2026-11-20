@@ -213,9 +213,11 @@
 //!   types in is dropped when the caret leaves, and the document never
 //!   hears of it. (With a shape selected and no typing going on, the bar
 //!   still formats all of that shape's text.)
-//! - **Highlight is drawn.** The engine paints a run's `a:highlight` as a
-//!   box behind its glyphs and reports it in the text view; the field
-//!   shows it from that report. Alignment is one button that opens
+//! - **Highlight is drawn, and can be taken off.** The engine paints a
+//!   run's `a:highlight` as a box behind its glyphs and reports it in the
+//!   text view; the field shows it from that report. The highlighter's
+//!   palette has a "No highlight" row, which sends `set_run_highlight`
+//!   with `color_rgb: null` (op set 0.22). Alignment is one button that opens
 //!   left, centre, right and justify. Alignment is a paragraph's
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
@@ -3584,6 +3586,57 @@ mod tests {
         assert!(first.contains(r#""b":false"#) && first.contains(r#""highlight":null"#), "{text}");
         let second = text.split(r#""text":"two""#).nth(1).expect("the typed half");
         assert!(second.contains(r#""b":true"#) && second.contains(r#""highlight":"FFE94A""#), "{text}");
+    }
+
+    /// **A highlight can be taken off again.** Asked for directly: "in
+    /// highlighting add a none / no highlight button that removes the
+    /// highlighting". The highlighter's palette has the same "none" row
+    /// the fill and background palettes have, and it sends the op's own
+    /// way of saying none -- `color_rgb: null`, which the engine learned
+    /// for this (op set 0.22). Before that a highlight, once on, could
+    /// only be recoloured.
+    #[test]
+    fn the_highlighter_can_take_a_highlight_off() {
+        let pick = UI_HTML.split("function pickHighlight(anchor) {").nth(1).expect("pickHighlight");
+        let pick = pick.split("\n}\n").next().expect("its body");
+        assert!(pick.contains(r#"none: "No highlight","#), "the palette offers it");
+        assert!(pick.contains(r#"barRuns("set_run_highlight", () => ({ color_rgb: hex }));"#));
+        // "None" must not become the remembered colour of the highlighter.
+        assert!(pick.contains("if (hex) lastHlHex = hex;"));
+        // The palette's own none row hands its caller null.
+        assert!(UI_HTML.contains(r#"$("palNone").addEventListener("click", () => choosePaletteColour(null));"#));
+
+        // And null is something the engine takes, and acts on.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let made = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","name":"T","off_emu":{"x":100,"y":100},"ext_emu":{"cx":3000000,"cy":900000},"text":"lit"}}]}"#,
+            )
+            .expect("a text box");
+        let id = made
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the new shape's id")
+            .to_string();
+        let mut highlight = |value: &str| {
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_run_highlight":{{"target":"{id}:p0:r0","color_rgb":{value}}}}}]}}"#
+                ))
+                .expect("a highlight op");
+            engine
+                .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
+                .expect("the text view")
+        };
+        let on = highlight(r#""FFE94A""#);
+        assert!(on.contains(r#""highlight":"FFE94A""#), "{on}");
+        let off = highlight("null");
+        assert!(off.contains(r#""highlight":null"#), "{off}");
     }
 
     /// **The box being typed in is the colour of what is behind it.**

@@ -403,6 +403,83 @@ fn run_bold_set_fresh_is_explained() {
     assert!(!summary.explained.is_empty());
 }
 
+/// A highlight can be taken off again, and the detector reads that as the
+/// op it is: the one `a:highlight` gone from the target run's `a:rPr`,
+/// nothing else in the part changed, nothing unexplained. Set first and
+/// then removed, so the removal is of a highlight this test itself can
+/// see arrive.
+#[test]
+fn run_highlight_removed_is_explained_and_leaves_no_highlight_behind() {
+    let original = run_fixture_pkg();
+    let target = run_target(4, 0);
+    let shape = target.shape_id().expect("test target always names a shape");
+    let lit = set_run_style_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape,
+        0,
+        0,
+        RunStyleEdit {
+            highlight_rgb: Some((255, 233, 74)),
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("setting a highlight must succeed");
+    let slide = |pkg: &[u8]| {
+        let limits = OpcLimits::default();
+        let inventory = read_inventory(pkg, &limits).expect("a readable package");
+        let entry = inventory
+            .members
+            .iter()
+            .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+            .expect("the slide part");
+        let bytes = read_member_bytes(pkg, entry, &limits).expect("the slide member").bytes;
+        String::from_utf8(bytes).expect("utf-8 xml")
+    };
+    assert!(slide(&lit).contains("<a:highlight>"), "sanity: the highlight arrived");
+
+    let cleared = set_run_style_and_reserialize(
+        &lit,
+        SLIDE_PART,
+        shape,
+        0,
+        0,
+        RunStyleEdit {
+            highlight_clear: true,
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("removing the highlight must succeed");
+    assert!(!slide(&cleared).contains("a:highlight"), "{}", slide(&cleared));
+
+    let summary = detect_losses(&lit, &cleared, SLIDE_PART, Some(target), &[EditOpKind::RunHighlightSet])
+        .expect("detect_losses must succeed");
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:highlight")),
+        "{:?}",
+        summary.explained
+    );
+
+    // Removing what is not there changes nothing at all.
+    let again = set_run_style_and_reserialize(
+        &cleared,
+        SLIDE_PART,
+        shape,
+        0,
+        0,
+        RunStyleEdit {
+            highlight_clear: true,
+            ..RunStyleEdit::default()
+        },
+    )
+    .expect("removing an absent highlight must succeed");
+    assert_eq!(slide(&again), slide(&cleared));
+}
+
 #[test]
 fn run_italic_set_fresh_is_explained() {
     let original = run_fixture_pkg();
