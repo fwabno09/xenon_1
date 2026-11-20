@@ -897,39 +897,46 @@
   /* --- Typing on the slide ----------------------------------------------
      The box you type in is a FIELD laid over the selected shape, not a
      drawing of the slide: its letters are the browser's, shown only while
-     you type, on a veil that blurs the engine's picture behind it. What
-     you type is sent to the engine when you pause, and the slide you see
-     once you click away is the engine's render and nothing else
-     (VV-INV-1). Sizes are in container units of the slide's own width, so
-     the field tracks the picture at any display size. */
+     you type, on a veil that hides the engine's picture behind it. They
+     are dressed as the engine reports the text -- size, weight, colour,
+     bullets -- so the text keeps its look while it is typed. What you type
+     is sent to the engine when you pause, and the slide you see once you
+     click away is the engine's render and nothing else (VV-INV-1). Sizes
+     are in container units of the slide's own width, so the field tracks
+     the picture at any display size. */
   #typeLayer { position: absolute; inset: 0; z-index: 3; pointer-events: none; container-type: size; }
   #typeLayer[hidden] { display: none; }
   #typeBox {
     position: absolute; pointer-events: auto; box-sizing: border-box; margin: 0;
-    resize: none; overflow: hidden; border: 0; border-radius: 1px;
+    display: flex; flex-direction: column; justify-content: flex-start;
+    overflow: visible; border: 0; border-radius: 1px; cursor: text;
     outline: 2px solid var(--accent);
-    background: var(--tb-bg, rgba(255, 255, 255, .84)); color: var(--tb-ink, #000);
+    background: var(--tb-bg, rgba(255, 255, 255, .93)); color: var(--tb-ink, #000);
     caret-color: var(--tb-ink, #000);
     -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
     font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif; line-height: 1.2;
     white-space: pre-wrap; overflow-wrap: break-word; transform-origin: center center;
     box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 10px 28px -10px rgba(0, 0, 0, .65);
   }
-  /* Between keystrokes the field steps aside. Once what it holds has
-     reached the engine, its own letters and its veil go clear, and what
-     shows through is the engine's drawing of that text -- bold where it is
-     bold, in its real font -- with the caret and the selection still on
-     top. Press a key and the field's letters are back at once. */
-  #typeBox.live {
-    color: transparent; background: transparent;
-    -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, .5);
+  #typeBox.middle { justify-content: center; }
+  /* A line of the field is a paragraph; a bulleted one carries its mark
+     where the engine draws it -- one em to the left of where the text
+     starts, the text itself not moved -- so nothing shifts when the
+     typing ends and the engine's picture takes over. The veil reaches
+     out that far while any line has a mark, which also covers the marks
+     the engine drew before this typing began. */
+  #typeBox .tp { min-height: 1.2em; }
+  #typeBox .tp.bul { position: relative; }
+  #typeBox .tp.bul::before { content: attr(data-mark); position: absolute; left: -1em; white-space: nowrap; }
+  /* A number of two digits or more starts further left, as the engine's does. */
+  #typeBox .tp.bul[data-lead="1.5"]::before { left: -1.5em; }
+  #typeBox .tp.bul[data-lead="2"]::before { left: -2em; }
+  #typeBox .tp.bul[data-lead="2.5"]::before { left: -2.5em; }
+  #typeBox .tp.bul[data-lead="3"]::before { left: -3em; }
+  #typeBox.hasBul::before {
+    content: ""; position: absolute; top: 0; bottom: 0; right: 100%;
+    width: var(--tb-gutter, 2cqw); background: var(--tb-bg, rgba(255, 255, 255, .93));
   }
-  #typeBox.live::selection { color: transparent; background: rgba(124, 58, 237, .32); }
-  /* Where the field cannot be sure it sits exactly on the engine's text, it
-     does not go see-through; it steps right out of the way for a moment
-     after a change of formatting instead, so the change can be seen. */
-  #typeBox { transition: opacity .12s var(--ease); }
-  #typeBox.peek { opacity: 0; }
 
   /* --- Slide canvas + selection overlay ---------------------------------- */
   /* The overlay is chrome, not picture: it draws selection and hit boxes,
@@ -1006,37 +1013,30 @@
   #edit[hidden] { display: none; }
   #edit header { background: none; border: none; border-bottom: 1px solid var(--line); }
   #editBody { flex: 1; overflow-y: auto; min-height: 0; padding: 10px 12px 16px; }
-  /* Section headings read as rules with a word on them, which is what
-     separates the groups now that most of the 1px dividers are gone.
-     They are also the panel's only navigation: sixteen sections in a
-     378px column is a scroll, so each one folds. */
+  /* The section headings of a dropdown are its MENU: each one is a row
+     to press, as bright as a row of any other menu here, and pressing it
+     opens that section's controls under it (and shuts the one that was
+     open). They used to be small grey capitals on a hairline -- right
+     for the headings of a long panel, but in a dropdown that showed
+     nothing else they read as a list of disabled items, and were
+     reported as exactly that: "grey and not working". */
   #edit h2 {
-    font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px;
-    color: var(--ink-dim-2); margin: 18px 0 9px; font-weight: 700;
+    font-size: 13px; color: var(--ink); margin: 2px 0; font-weight: 600;
     display: flex; align-items: center; gap: 8px;
     cursor: pointer; user-select: none; scroll-margin-top: 6px;
-    padding: 3px 0; border-radius: var(--r-sm);
-    transition: color var(--fast) var(--ease);
+    padding: 9px 10px; border-radius: var(--r-sm);
+    transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
   }
-  #edit h2:hover { color: var(--ink-dim); }
+  #edit h2:hover { background: rgba(167, 139, 250, .16); color: #fff; }
+  #edit h2:not(.folded) { background: rgba(167, 139, 250, .26); color: #fff; margin-bottom: 10px; }
   #edit h2:focus-visible { outline: none; box-shadow: var(--ring); }
-  /* The caret is the only thing that moves, and it turns rather than
-     swapping glyphs, so a fold reads as one motion. */
-  #edit h2::before {
-    content: "\25B8"; font-size: 9px; line-height: 1; width: 9px; flex: none;
-    color: var(--ink-dim-2);
-    transform: rotate(90deg); transform-origin: 45% 50%;
+  /* The caret sits at the end of the row and turns when the row opens. */
+  #edit h2::after {
+    content: "\203A"; margin-left: auto; font-size: 17px; line-height: .8; font-weight: 400;
+    color: var(--ink-dim);
     transition: transform var(--med) var(--ease);
   }
-  #edit h2.folded::before { transform: rotate(0deg); }
-  #edit h2::after {
-    content: ""; flex: 1; height: 1px;
-    background: linear-gradient(90deg, var(--line), transparent);
-  }
-  #edit h2.folded::after {
-    background: linear-gradient(90deg, var(--line-2), transparent);
-  }
-  #edit h2:first-child { margin-top: 2px; }
+  #edit h2:not(.folded)::after { transform: rotate(90deg); color: #fff; }
 
   /* Fold-all / unfold-all, and the count of what is hidden. One row,
      right under the tabs, so the control that tidies the panel is the
@@ -1435,7 +1435,6 @@
   <!-- Nothing selected: the slide itself. -->
   <div class="fGroup" id="fgSlide">
     <button id="fbBg" class="fb clr wide" type="button" title="Slide background colour">Background<span class="cbar" id="fbBgBar"></span></button>
-    <button id="fbTrans" class="fb" type="button" title="How this slide arrives in the slide show">Transition</button>
   </div>
 
   <div class="fGroup" id="fgShape" hidden>
@@ -1497,7 +1496,7 @@
       <div id="drawLayer" hidden><div id="rubber"></div></div>
       <!-- A field to type in, laid over the selected shape. See #typeLayer
            in the stylesheet for why this is not a second renderer. -->
-      <div id="typeLayer" hidden><textarea id="typeBox" rows="1" spellcheck="false" aria-label="Text of the selected shape"></textarea></div>
+      <div id="typeLayer" hidden><div id="typeBox" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Text of the selected shape"></div></div>
     </div>
     <div id="slideErr" role="alert"></div>
 
@@ -2208,7 +2207,7 @@
       </section>
     </div>
 
-    <div id="noSel" class="hint">Select a shape on the slide first.</div>
+    <div id="noSel" class="hint">Nothing is selected. Click a shape on the slide, then open this again &mdash; its options will be here.</div>
 
     <!-- ==================================================== ALWAYS ==== -->
     <div class="editFoot">
@@ -3908,6 +3907,11 @@ function openOptions(name) {
   if (optionsOpen === name) { closeOptions(); return; }
   closePops();
   const button = $("opt" + name[0].toUpperCase() + name.slice(1));
+  tidySections(name);
+  // Opened while text is being typed, a dropdown describes that text: it
+  // is brought up to date behind the scenes (typing goes to the engine
+  // without the page's own account of the shape being read again).
+  if (typing) panelCatchesUp();
   showTab(name);
   const panel = $("edit");
   panel.hidden = false;
@@ -4057,7 +4061,35 @@ async function postEdit(txn, label) {
   await showSlide(current);
   await loadShapes();
   await refreshSlideFlags();
+  await typingFollowsEdit();
   try { return JSON.parse(body); } catch (e) { return null; }
+}
+
+/// An edit that drew the slide again while text is being typed -- one made
+/// from the Text dropdown, say. The typing field is covering that text, so
+/// it has to show the change too; and where the edit changed the text
+/// itself (a paragraph added or removed there), the field takes the
+/// engine's text, or the next commit of typing would quietly put the old
+/// text back. Typing the engine has not been sent yet is the one thing
+/// that outranks it: that is kept, and sent in its turn.
+async function typingFollowsEdit() {
+  const t = typing;
+  if (!t) return;
+  const unsent = typeValue() !== modelText(t.base);
+  const model = await fetchTextModel(t.id);
+  if (!model || typing !== t) return;
+  t.base = model;
+  t.stale = false;
+  if (!unsent && typeValue() !== modelText(model)) {
+    fillTypeBox(model, true);
+    t.value = typeValue();
+    const end = t.value.length;
+    t.sel = [Math.min(t.sel[0], end), Math.min(t.sel[1], end)];
+    layoutTypeBox();
+    if (document.activeElement === $("typeBox")) setTypeSel(t.sel[0], t.sel[1]);
+    return;
+  }
+  restyleTypeBox(t, false);
 }
 
 /// Flatten the shape tree /api/model returns for a slide. Group children are
@@ -4817,17 +4849,19 @@ function initColourFields() {
 //
 // The engine's model is re-read before every commit rather than tracked, so
 // the ops are always computed against what the document really holds.
+//
+// While a session is open the field covers the shape's text and shows it
+// dressed as the engine reports it; the commits go to the engine without
+// the slide being drawn again, and it is drawn once, when the typing ends.
 // ---------------------------------------------------------------------------
 let typing = null;
-/// The typeface chosen for a shape in this session. The text model does not
-/// report typefaces, so this is how a new line keeps the font of the box.
+/// The typeface chosen for a shape in this session: what a new line in
+/// that box is given when the line above it reports no font of its own.
 const faceOf = new Map();
 /// Where a shape's text sits in its box ("top" or "middle"), for the shapes
-/// this session drew. The model view does not report it, and the typing
-/// field only lets the engine's picture show through (`settleLive`) where
-/// it knows its own caret is sitting on that text.
+/// this session drew or set. The model view does not report it; where it
+/// is known, the typing field puts its text in the same place.
 const anchorOf = new Map();
-let peekTimer = null;
 
 /// Forget what this session remembered about shapes. An object id names a
 /// place in a document, not a shape for all time: the first shape of
@@ -4876,25 +4910,9 @@ function firstRunOf(model) {
 }
 
 function refocusTyping() {
-  if (typing) $("typeBox").focus();
-}
-
-/// Let the engine's drawing show through the field, when the field holds
-/// nothing the engine has not already drawn.
-function settleLive(t) {
-  if (typing !== t) return;
-  const box = $("typeBox");
-  box.classList.toggle("live",
-    !!t.anchor && !t.timer && !t.job && box.value === modelText(t.base));
-}
-
-/// Take the field out of the way for a moment, so the slide beneath it can
-/// be seen as the engine has just drawn it.
-function peekSlide() {
-  const box = $("typeBox");
-  box.classList.add("peek");
-  clearTimeout(peekTimer);
-  peekTimer = setTimeout(() => box.classList.remove("peek"), 1300);
+  if (!typing) return;
+  $("typeBox").focus();
+  setTypeSel(typing.sel[0], typing.sel[1]);
 }
 
 /// The runs and paragraphs of `model` that characters `from`..`to` of its
@@ -4931,21 +4949,297 @@ function hexLuma(hex) {
   return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
 }
 
-/// Put the typing field exactly over its shape and dress it like the text
-/// it stands in for: size, weight, colour and alignment from the engine's
-/// own report of the first run and paragraph.
+// --- The typing field's own text ---------------------------------------------
+//
+// The field is an editable box whose lines are the paragraphs and whose
+// pieces are the runs, each dressed the way the engine reports it: size,
+// weight, slant, underline, strikethrough, colour, alignment, bullet. So
+// the text keeps its look WHILE it is being typed -- a plain text field
+// could show none of that, and what was coloured or bulleted went plain
+// for as long as the typing lasted.
+//
+// It is still an input and nothing more. The page builds it with
+// `textContent` and inline styles, never from markup; all that is ever
+// read back from it is its text, line by line (`typeValue`), which becomes
+// engine ops exactly as before; and a paste arrives as plain text. The
+// picture of the slide, whenever the field is not up, is the engine's.
+// ---------------------------------------------------------------------------
+
+/// The field's lines: its blocks, in order (a stray text node is a line).
+function typeBlocks() {
+  return [...$("typeBox").childNodes].filter((n) => n.nodeType === 1 || (n.nodeType === 3 && n.nodeValue !== ""));
+}
+
+function blockText(node) {
+  return (node.textContent || "").replace(/[\n\r\u200b]/g, "");
+}
+
+/// What the field holds, as text: one line per paragraph.
+function typeValue() {
+  return typeBlocks().map(blockText).join("\n");
+}
+
+/// Where a point in the field falls in `typeValue()`.
+function typeOffsetOf(node, offset) {
+  const box = $("typeBox");
+  const blocks = typeBlocks();
+  let at = 0;
+  if (node === box) {
+    // Between lines: the start of the line at that position, or the end.
+    const kids = [...box.childNodes];
+    for (const block of blocks) {
+      if (kids.indexOf(block) >= offset) return at;
+      at += blockText(block).length + 1;
+    }
+    return Math.max(0, at - 1);
+  }
+  for (const block of blocks) {
+    if (block === node || block.contains(node)) {
+      const r = document.createRange();
+      r.setStart(block, 0);
+      r.setEnd(node, offset);
+      return at + r.toString().replace(/[\n\r\u200b]/g, "").length;
+    }
+    at += blockText(block).length + 1;
+  }
+  return Math.max(0, at - 1);
+}
+
+/// The selection in the field as `[from, to]` in `typeValue()` -- or, when
+/// the keyboard is somewhere else (a size box, the link box), the last
+/// selection the field had.
+function typeSel() {
+  const sel = window.getSelection();
+  const box = $("typeBox");
+  if (sel && sel.rangeCount > 0 && box.contains(sel.anchorNode) && box.contains(sel.focusNode)) {
+    const r = sel.getRangeAt(0);
+    const a = typeOffsetOf(r.startContainer, r.startOffset);
+    const b = typeOffsetOf(r.endContainer, r.endOffset);
+    return [Math.min(a, b), Math.max(a, b)];
+  }
+  return typing && typing.sel ? typing.sel : [0, 0];
+}
+
+/// The place in the field that offset `at` of `typeValue()` names.
+function typePoint(at) {
+  const blocks = typeBlocks();
+  let left = Math.max(0, at);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const len = blockText(block).length;
+    if (left <= len || i === blocks.length - 1) {
+      left = Math.min(left, len);
+      if (block.nodeType === 3) return [block, left];
+      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode(), last = null;
+      while (node) {
+        if (left <= node.nodeValue.length) return [node, left];
+        left -= node.nodeValue.length;
+        last = node;
+        node = walker.nextNode();
+      }
+      return last ? [last, last.nodeValue.length] : [block, 0];
+    }
+    left -= len + 1;
+  }
+  return [$("typeBox"), 0];
+}
+
+function setTypeSel(from, to) {
+  const a = typePoint(from), b = typePoint(to);
+  const r = document.createRange();
+  r.setStart(a[0], a[1]);
+  r.setEnd(b[0], b[1]);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+/// The typefaces this preview draws in a face of their own. The engine
+/// carries four families -- stand-ins for Calibri, Times New Roman,
+/// Courier New and Cambria -- and draws every other typeface in the first.
+const OWN_FACES = {
+  "calibri": 'Calibri, Carlito, "Segoe UI", Arial, sans-serif',
+  "times new roman": '"Times New Roman", Tinos, "Liberation Serif", serif',
+  "times": '"Times New Roman", Tinos, "Liberation Serif", serif',
+  "courier new": '"Courier New", Cousine, "Liberation Mono", monospace',
+  "courier": '"Courier New", Cousine, "Liberation Mono", monospace',
+  "cambria": 'Cambria, Caladea, Georgia, serif',
+};
+
+/// The face the typing field shows a typeface in: the one the engine's
+/// picture will show it in, so the text does not change face when the
+/// typing ends and that picture takes over. The file keeps the real name,
+/// and PowerPoint uses it.
+function previewFace(typeface) {
+  return OWN_FACES[(typeface || "").trim().toLowerCase()] || OWN_FACES.calibri;
+}
+
+/// Dress an element of the field like the run `props` describes.
+function dressText(el, props, unit, face, decorate) {
+  if (props.sz_centipt) el.style.fontSize = (props.sz_centipt / 100 * unit).toFixed(4) + "cqw";
+  el.style.fontWeight = props.b ? "700" : "400";
+  el.style.fontStyle = props.i ? "italic" : "normal";
+  if (props.color && props.color.srgb) el.style.color = "#" + props.color.srgb;
+  el.style.fontFamily = previewFace(face);
+  if (decorate) {
+    const lines = [];
+    if (props.u && props.u !== "none") lines.push("underline");
+    if (props.strike && props.strike !== "none") lines.push("line-through");
+    el.style.textDecoration = lines.join(" ") || "none";
+  }
+}
+
+/// The mark a bulleted line shows. A bullet's character means what it does
+/// only in the bullet's own font -- in Wingdings "\u00a7" is a small square
+/// and "\u00fc" a tick -- and the text model does not say which font that
+/// is. So a mark that is a letter, a digit or an accented letter is shown
+/// as a plain round bullet; one that is a symbol in any font, as itself.
+function bulletMark(ch) {
+  const c = ch ? ch.codePointAt(0) : 0;
+  if (!c) return "\u2022";
+  if ((c >= 0x2010 && c < 0xE000) || c > 0xF8FF) return ch;
+  return /^[-*+>]$/.test(ch) ? ch : "\u2022";
+}
+
+/// The mark the `n`th line of a numbered list shows. PowerPoint's scheme
+/// names are a counter ("arabic", "alphaLc", "romanUc") and what goes
+/// round it ("Period", "ParenR", "ParenBoth", "Plain").
+function numberMark(scheme, n) {
+  const roman = (k) => {
+    let out = "";
+    for (const [v, s] of [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"]]) {
+      while (k >= v) { out += s; k -= v; }
+    }
+    return out;
+  };
+  // PowerPoint's lettering: a to z, then aa, bb, cc -- the letter repeated.
+  const alpha = (k) => String.fromCharCode(97 + (k - 1) % 26).repeat(Math.floor((k - 1) / 26) + 1);
+  let digits = String(n);
+  if (/^alphaLc/.test(scheme)) digits = alpha(n);
+  else if (/^alphaUc/.test(scheme)) digits = alpha(n).toUpperCase();
+  else if (/^romanLc/.test(scheme)) digits = roman(n);
+  else if (/^romanUc/.test(scheme)) digits = roman(n).toUpperCase();
+  if (/ParenBoth$/.test(scheme)) return "(" + digits + ")";
+  if (/ParenR$/.test(scheme)) return digits + ")";
+  if (/Plain$/.test(scheme)) return digits;
+  return digits + ".";
+}
+
+/// Number the numbered lines again, 1 upward within each run of them,
+/// and size the strip of veil that the marks stand on.
+function renumberTypeBox() {
+  let n = 0, scheme = null, widest = 0, marked = false;
+  for (const block of typeBlocks()) {
+    if (block.nodeType !== 1 || !block.classList.contains("bul")) { n = 0; scheme = null; continue; }
+    marked = true;
+    // A mark starts one em (of its own line) to the left of the text...
+    let lead = 1;
+    if (block.dataset.num) {
+      n = block.dataset.num === scheme ? n + 1 : 1;
+      scheme = block.dataset.num;
+      block.dataset.mark = numberMark(scheme, n);
+      // ...and a number half an em further for each character past its
+      // second, which is where the engine starts a longer one.
+      lead = Math.min(3, 1 + Math.max(0, block.dataset.mark.length - 2) / 2);
+    } else {
+      n = 0;
+      scheme = null;
+    }
+    if (lead > 1) block.dataset.lead = String(lead);
+    else delete block.dataset.lead;
+    widest = Math.max(widest, (parseFloat(block.style.fontSize) || 2) * lead);
+  }
+  const box = $("typeBox");
+  box.classList.toggle("hasBul", marked);
+  box.style.setProperty("--tb-gutter", (widest > 0 ? widest * 1.15 : 2).toFixed(4) + "cqw");
+}
+
+/// The field's lines for the engine's report of the text: a line for each
+/// paragraph, a piece for each run, each dressed as reported. Built, not
+/// yet shown.
+function typeBlocksFor(model) {
+  const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
+  const face = typing ? faceOf.get(typing.id) : null;
+  const blocks = [];
+  for (const p of model.paragraphs || []) {
+    const line = textNode("div", "tp", "");
+    line.style.textAlign = ECMA_ALIGN[p.props && p.props.align] || "left";
+    const runs = p.runs || [];
+    // What text typed straight into the line (not into a piece) looks like.
+    const lead = runs.find((r) => r.text !== "") || runs[0];
+    if (lead) dressText(line, lead.props || {}, unit, lead.typeface || face, false);
+    const bullet = p.bullet && p.bullet !== "none" ? p.bullet : null;
+    if (bullet) {
+      line.classList.add("bul");
+      if (bullet.auto_num) line.dataset.num = bullet.auto_num;
+      else line.dataset.mark = bulletMark(bullet.char);
+    }
+    for (const r of runs) {
+      if (r.text === "") continue;
+      const piece = textNode("span", "", r.text);
+      dressText(piece, r.props || {}, unit, r.typeface || face, true);
+      line.append(piece);
+    }
+    // An empty line still needs something for the caret to stand on.
+    if (!line.textContent) line.append(document.createElement("br"));
+    blocks.push(line);
+  }
+  if (blocks.length === 0) {
+    const line = textNode("div", "tp", "");
+    line.append(document.createElement("br"));
+    blocks.push(line);
+  }
+  return blocks;
+}
+
+/// What a set of lines looks like, as one string: their text and how each
+/// piece of it is dressed. Two sets with the same look show the same thing.
+function lookOf(nodes) {
+  const out = [];
+  const walk = (n) => {
+    if (n.nodeType === 3) {
+      if (n.nodeValue === "") return;
+      // The browser splits a piece of text in two as it is typed in; the
+      // two halves still look like the one.
+      if (out.length && out[out.length - 1].startsWith("t:")) out[out.length - 1] += n.nodeValue;
+      else out.push("t:" + n.nodeValue);
+      return;
+    }
+    if (n.nodeType !== 1 || n.tagName === "BR") return;
+    out.push(`<${n.tagName}|${n.className}|${n.dataset.num || ""}|${n.dataset.num ? "" : n.dataset.mark || ""}|${n.style.cssText}>`);
+    for (const child of n.childNodes) walk(child);
+    out.push("</>");
+  };
+  for (const n of nodes) walk(n);
+  return out.join("\n");
+}
+
+/// Show the engine's report of the text in the field. When the field
+/// already looks exactly like it -- which is the usual case after plain
+/// typing -- nothing is touched, so the caret, and the browser's own undo
+/// of what was just typed, are left alone. Returns whether it rebuilt.
+function fillTypeBox(model, always) {
+  const blocks = typeBlocksFor(model);
+  if (!always && lookOf(blocks) === lookOf(typeBlocks())) return false;
+  $("typeBox").replaceChildren(...blocks);
+  renumberTypeBox();
+  return true;
+}
+
+/// Put the typing field exactly over its shape, on a veil that hides the
+/// engine's own drawing of the same text for as long as the field is up.
 function layoutTypeBox() {
   if (!typing) return;
   const box = $("typeBox");
   const s = slideShapes.find((x) => x.id === typing.id);
   const x = s && s.info && s.info.xfrm;
-  const layer = $("typeLayer").getBoundingClientRect();
-  let minPx = layer.height * 0.2;
   if (x && x.off && x.ext && slideCx > 0 && slideCy > 0) {
     box.style.left = (100 * x.off.x / slideCx) + "%";
     box.style.top = (100 * x.off.y / slideCy) + "%";
     box.style.width = (100 * x.ext.cx / slideCx) + "%";
-    minPx = layer.height * x.ext.cy / slideCy;
+    // At least as tall as the shape; it grows with the text by itself.
+    box.style.minHeight = (100 * x.ext.cy / slideCy) + "%";
     const deg = (x.rot_60kdeg || 0) / 60000;
     box.style.transform = deg ? `rotate(${deg}deg)` : "";
   } else {
@@ -4954,60 +5248,40 @@ function layoutTypeBox() {
     box.style.left = "10%";
     box.style.top = "35%";
     box.style.width = "80%";
+    box.style.minHeight = "20%";
     box.style.transform = "";
   }
-  box.dataset.minPx = String(Math.max(18, minPx));
+  const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
+  // PowerPoint's default text insets: 0.1 in at the sides, 0.05 in above.
+  box.style.padding = `${(3.6 * unit).toFixed(4)}cqw ${(7.2 * unit).toFixed(4)}cqw`;
+  // Text that sits in the middle of its shape is typed in the middle.
+  box.classList.toggle("middle", typing.anchor === "middle");
 
   const run = firstRunOf(typing.base);
   const props = run ? run.props || {} : {};
-  const pt = props.sz_centipt ? props.sz_centipt / 100 : 18;
-  const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
-  box.style.fontSize = (pt * unit).toFixed(4) + "cqw";
-  // PowerPoint's default text insets: 0.1 in at the sides, 0.05 in above.
-  box.style.padding = `${(3.6 * unit).toFixed(4)}cqw ${(7.2 * unit).toFixed(4)}cqw`;
-  box.dataset.padTop = `${(3.6 * unit).toFixed(4)}cqw`;
-  box.style.fontWeight = props.b ? "700" : "400";
-  box.style.fontStyle = props.i ? "italic" : "normal";
-  box.style.textDecoration = props.u && props.u !== "none" ? "underline" : "none";
-  const face = faceOf.get(typing.id);
-  box.style.fontFamily = face ? `"${face}", Calibri, Carlito, "Segoe UI", Arial, sans-serif` : "";
-  const para = (typing.base.paragraphs || [])[0];
-  box.style.textAlign = ECMA_ALIGN[para && para.props && para.props.align] || "left";
-
+  box.style.fontSize = ((props.sz_centipt ? props.sz_centipt / 100 : 18) * unit).toFixed(4) + "cqw";
   const ink = props.color && props.color.srgb ? props.color.srgb : "000000";
   box.style.setProperty("--tb-ink", "#" + ink);
-  // The veil behind the letters: the shape's own fill when it has one,
-  // otherwise whichever of light and dark the text will show up against.
+  // The veil: the shape's own fill when it has one, otherwise whichever of
+  // light and dark the text will show up against.
   const fill = s && s.info && s.info.fill && s.info.fill.resolved;
-  let veil = hexLuma(ink) > 0.6 ? "rgba(22, 20, 30, .8)" : "rgba(255, 255, 255, .84)";
+  let veil = hexLuma(ink) > 0.6 ? "rgba(22, 20, 30, .9)" : "rgba(255, 255, 255, .93)";
   if (fill && fill.srgb) {
     const n = parseInt(fill.srgb, 16);
-    veil = `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, .92)`;
+    veil = `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, .96)`;
   }
   box.style.setProperty("--tb-bg", veil);
-  growTypeBox();
 }
 
-/// The field is at least as tall as its shape, and grows with the text.
-function growTypeBox() {
-  const box = $("typeBox");
-  const min = Number(box.dataset.minPx) || 18;
-  box.style.paddingTop = box.dataset.padTop || "";
-  // Measured at no height, so `scrollHeight` is the text's own.
-  box.style.height = "0px";
-  const need = box.scrollHeight;
-  box.style.height = Math.max(min, need) + "px";
-  // Text that sits in the middle of its shape is typed in the middle.
-  if (need < min && typing && typing.anchor === "middle") {
-    const top = parseFloat(getComputedStyle(box).paddingTop) || 0;
-    box.style.paddingTop = (top + (min - need) / 2) + "px";
-  }
-}
+/// The end of the previous typing session, while it is still putting the
+/// slide right: a new session waits for it rather than share the field.
+let typingStop = null;
 
 /// Start typing in shape `id`. `opts.fresh` marks a box drawn a moment ago
 /// (left empty, it is removed again); `opts.say` reports why nothing
 /// happened when the shape cannot hold text.
 async function startTyping(id, opts) {
+  if (typingStop) await typingStop;
   if (typing && typing.id === id) { $("typeBox").focus(); return; }
   if (typing) await stopTyping();
   const model = await fetchTextModel(id);
@@ -5024,16 +5298,18 @@ async function startTyping(id, opts) {
   if (selectedId !== id || typing) return;
   typing = {
     id, fresh: !!(opts && opts.fresh), anchor: anchorOf.get(id) || null,
-    base: model, value: modelText(model), timer: null, job: null, again: false,
+    base: model, value: modelText(model), sel: [0, 0],
+    timer: null, queue: Promise.resolve(), stale: false, composing: false,
   };
-  $("typeBox").classList.remove("peek");
   const box = $("typeBox");
-  box.value = typing.value;
+  box.contentEditable = "true";
+  fillTypeBox(model, true);
   $("typeLayer").hidden = false;
   layoutTypeBox();
   box.focus();
-  box.setSelectionRange(box.value.length, box.value.length);
-  settleLive(typing);
+  const end = typeValue().length;
+  setTypeSel(end, end);
+  typing.sel = [end, end];
   syncBar();
   setStatus("Typing \u2014 click outside the box, or press Esc, when you are done");
 }
@@ -5047,53 +5323,115 @@ function dropTyping() {
   $("typeLayer").hidden = true;
 }
 
-/// Finish typing: send what is still unsent, and take the field away so the
-/// engine's own drawing of the text is what shows.
+/// Finish typing: send what is still unsent, have the engine draw the
+/// slide as it now is, and only then take the field away -- so the text is
+/// never seen to blink back to what it was.
 async function stopTyping() {
   const t = typing;
-  if (!t) return;
-  t.value = $("typeBox").value;
+  if (!t) return typingStop;
+  t.value = typeValue();
   typing = null;
-  $("typeLayer").hidden = true;
-  await flushSession(t);
-  // A text box drawn and then left empty is not something anyone meant to
-  // add: it would be an invisible shape on the slide.
-  if (t.fresh && t.value.trim() === "") {
-    if (selectedId === t.id) clearSelection();
-    await postEdit({ ops: [{ delete_shape: { target: t.id } }] }, "delete_shape");
-  }
+  $("typeBox").contentEditable = "false";
   syncBar();
+  typingStop = (async () => {
+    await flushSession(t);
+    // A text box drawn and then left empty is not something anyone meant
+    // to add: it would be an invisible shape on the slide.
+    if (t.fresh && t.value.trim() === "") {
+      if (selectedId === t.id) clearSelection();
+      await postEdit({ ops: [{ delete_shape: { target: t.id } }] }, "delete_shape");
+    } else if (t.stale) {
+      await refreshAfterEdits();
+    }
+    if (!typing) $("typeLayer").hidden = true;
+    syncBar();
+  })();
+  try {
+    await typingStop;
+  } finally {
+    typingStop = null;
+  }
 }
 
-/// Send session `t`'s unsent typing. One commit runs at a time; typing that
-/// arrives while one is in flight is picked up by one more pass after it.
+/// One thing at a time on a typing session's text. A commit of what was
+/// typed and a change of formatting both read the engine's text model and
+/// then write ops worked out from it; side by side, one would be writing
+/// against a model the other had just changed (a `split_run` renumbers the
+/// runs after it). So they take turns.
+function inSession(t, fn) {
+  const run = t.queue.then(fn);
+  t.queue = run.then(() => {}, () => {});
+  return run;
+}
+
+/// Send session `t`'s unsent typing: the difference between the engine's
+/// text and the field's, as one transaction. Only ever run in the
+/// session's turn (`inSession`).
+///
+/// **Sent quietly.** The field is covering this text, so nothing on screen
+/// needs to change when the document does -- and redrawing the slide after
+/// every pause was a stall in the middle of a sentence. The slide is drawn
+/// once, when the typing ends (`stopTyping`).
+async function commitTyping(t) {
+  const model = await fetchTextModel(t.id);
+  if (!model) return;
+  t.base = model;
+  if (modelText(model) === t.value) return;
+  const ops = typingOps(t.id, model, t.value, faceOf.get(t.id));
+  if (ops.length === 0) return;
+  // A refusal is in the log with the engine's reason.
+  if (!(await sendTxn(ops, "set_run_text"))) return;
+  t.stale = true;
+  const after = await fetchTextModel(t.id);
+  if (after) t.base = after;
+}
+
+/// Commit session `t`'s typing in its turn, then let the field follow the
+/// engine's report of the text -- the document's own account of which
+/// piece each letter went into.
 function flushSession(t) {
   clearTimeout(t.timer);
   t.timer = null;
-  if (t.job) { t.again = true; return t.job; }
-  t.job = (async () => {
-    try {
-      do {
-        t.again = false;
-        const model = await fetchTextModel(t.id);
-        if (!model) return;
-        t.base = model;
-        if (modelText(model) === t.value) return;
-        const ops = typingOps(t.id, model, t.value, faceOf.get(t.id));
-        if (ops.length === 0) return;
-        // A refusal is in the log with the engine's reason. Not retried:
-        // the same text would be refused the same way.
-        if (!(await postEdit({ ops }, "set_run_text"))) return;
-        const after = await fetchTextModel(t.id);
-        if (after) t.base = after;
-        if (typing === t) layoutTypeBox();
-      } while (t.again);
-    } finally {
-      t.job = null;
-      settleLive(t);
-    }
-  })();
-  return t.job;
+  return inSession(t, async () => {
+    await commitTyping(t);
+    if (typing !== t) return;
+    restyleTypeBox(t, false);
+    syncBar();
+  });
+}
+
+/// Make the field show the engine's latest report of the text, selection
+/// kept: how a change of formatting shows up while typing. It waits when
+/// the field holds newer typing than the engine has (the next commit comes
+/// back here), and while a character is still being composed.
+function restyleTypeBox(t, focus) {
+  const box = $("typeBox");
+  const had = document.activeElement === box;
+  if (focus && !had) box.focus();
+  if (t.composing || typeValue() !== modelText(t.base)) return;
+  const sel = had ? typeSel() : t.sel;
+  const rebuilt = fillTypeBox(t.base, false);
+  layoutTypeBox();
+  if (rebuilt) t.value = typeValue();
+  if (rebuilt || (focus && !had)) setTypeSel(sel[0], sel[1]);
+  t.sel = sel;
+}
+
+/// Run `fn` -- a change to the text's formatting -- in the typing
+/// session's turn when there is one.
+function textJob(fn) {
+  return typing ? inSession(typing, fn) : fn();
+}
+
+/// Post a change to text. While typing it goes quietly, like the typing
+/// itself: the field shows the new look (`afterBarEdit`) and the slide is
+/// drawn once, when the typing ends.
+async function textEdit(ops, label) {
+  const t = typing;
+  if (!t) return postEdit({ ops }, label);
+  const done = await sendTxn(ops, label);
+  if (done) t.stale = true;
+  return done;
 }
 
 /// The ops that turn `model`'s text into `value` (one line per paragraph).
@@ -5129,7 +5467,11 @@ function typingOps(id, model, value, face) {
       if ((paras[i].runs || []).length) ref = paras[i];
     }
     const rp = ref ? ref.runs[ref.runs.length - 1].props || {} : null;
+    const font = (ref && ref.runs[ref.runs.length - 1].typeface) || face;
     const align = ref && ref.props ? ECMA_ALIGN[ref.props.align] : null;
+    // The engine reports a paragraph's bullet in the words its own op
+    // takes, so the line above's bullet is handed on as it stands.
+    const bullet = ref && ref.bullet && ref.bullet !== "none" ? ref.bullet : null;
     for (let j = 0; j < nm - om; j++) {
       const at = pre + om + j;
       ops.push({ insert_paragraph: { target: id, at, text: newLines[at] } });
@@ -5139,8 +5481,9 @@ function typingOps(id, model, value, face) {
         if (rp.color && rp.color.srgb) style.color_rgb = rp.color.srgb;
         ops.push({ set_run_style: style });
       }
-      if (face) ops.push({ set_run_font: { target: `${id}:p${at}:r0`, typeface: face } });
+      if (font) ops.push({ set_run_font: { target: `${id}:p${at}:r0`, typeface: font } });
       if (align && align !== "left") ops.push({ set_paragraph_align: { target: `${id}:p${at}`, align } });
+      if (bullet) ops.push({ set_paragraph_bullet: { target: `${id}:p${at}`, bullet } });
     }
   } else {
     for (let k = om - 1; k >= nm; k--) {
@@ -5230,14 +5573,10 @@ function syncBar() {
   $("fgInsert").hidden = textMode;
   $("optSlide").hidden = textMode;
   $("optShape").hidden = textMode;
-  $("optShape").disabled = !selectedId;
-  $("optText").disabled = !hasText;
   $("fgSlide").hidden = textMode || !!selectedId;
   $("fgShape").hidden = textMode || !info;
   $("fgText").hidden = !hasText;
   $("fgArrange").hidden = textMode || !selectedId;
-  // A dropdown whose subject has gone away goes with it.
-  if ((optionsOpen === "shape" && !selectedId) || (optionsOpen === "text" && !hasText)) closeOptions();
   setBar("fbBgBar", lastBgHex);
   if (info) {
     const fill = info.fill && info.fill.resolved;
@@ -5247,7 +5586,8 @@ function syncBar() {
   if (hasText) {
     // While typing, the bar describes the text at the caret or in the
     // selection; otherwise the first of the shape's text.
-    const at = typing ? textRange(model, $("typeBox").selectionStart, $("typeBox").selectionEnd) : null;
+    const caret = typing ? typeSel() : null;
+    const at = caret ? textRange(model, caret[0], caret[1]) : null;
     const run = (at && at.runs[0]) || firstRunOf(model);
     const p = run ? run.props || {} : {};
     if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
@@ -5261,7 +5601,9 @@ function syncBar() {
     const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
     // The Align button shows what is in force.
     $("fbAlign").dataset.al = al;
-    $("fbFont").value = faceOf.get(selectedId) || "";
+    // The font box shows the text's own font when it is one of the choices.
+    $("fbFont").value = (run && run.typeface) || faceOf.get(selectedId) || "";
+    if ($("fbFont").selectedIndex < 0) $("fbFont").value = "";
   }
 }
 
@@ -5274,10 +5616,9 @@ function syncBar() {
 async function barTargets() {
   if (typing) {
     const t = typing;
-    const from = $("typeBox").selectionStart;
-    const to = $("typeBox").selectionEnd;
-    t.value = $("typeBox").value;
-    await flushSession(t);
+    const [from, to] = typeSel();
+    t.value = typeValue();
+    await commitTyping(t);
     if (typing !== t) return null;
     const model = t.base;
     if (to > from) return rangeTargets(t.id, model, from, to);
@@ -5360,42 +5701,47 @@ async function afterBarEdit() {
   const model = await fetchTextModel(t.id);
   if (typing !== t) return;
   if (model) t.base = model;
-  layoutTypeBox();
-  settleLive(t);
-  if (!t.anchor) peekSlide();
+  // The field shows the new look at once, and has the keyboard again.
+  restyleTypeBox(t, true);
   syncBar();
-  $("typeBox").focus();
 }
 
 /// One run-level op on every targeted run, as one transaction.
 async function barRuns(op, fieldsFor) {
-  const t = await barTargets();
-  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-  await postEdit({ ops: [...t.pre, ...t.runs.map((r) => ({ [op]: { target: r.key, ...fieldsFor(r) } }))] }, op);
-  await afterBarEdit();
+  await textJob(async () => {
+    const t = await barTargets();
+    if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+    await textEdit([...t.pre, ...t.runs.map((r) => ({ [op]: { target: r.key, ...fieldsFor(r) } }))], op);
+    await afterBarEdit();
+  });
 }
 
 /// One paragraph-level op on every targeted paragraph, as one transaction.
 async function barParas(op, fields) {
-  const t = await barTargets();
-  if (!t || t.paras.length === 0) { setStatus("Select a shape with text first"); return; }
-  await postEdit({ ops: t.paras.map((target) => ({ [op]: { target, ...fields } })) }, op);
-  await afterBarEdit();
+  await textJob(async () => {
+    const t = await barTargets();
+    if (!t || t.paras.length === 0) { setStatus("Select a shape with text first"); return; }
+    await textEdit(t.paras.map((target) => ({ [op]: { target, ...fields } })), op);
+    await afterBarEdit();
+  });
 }
 
 /// Bold, italic or underline: on for all of it unless all of it already is.
 async function barToggle(field) {
-  const t = await barTargets();
-  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-  const isOn = (r) => {
-    const p = r.props || {};
-    return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
-  };
-  const want = !t.runs.every(isOn);
-  await postEdit({
-    ops: [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
-  }, "set_run_style");
-  await afterBarEdit();
+  await textJob(async () => {
+    const t = await barTargets();
+    if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+    const isOn = (r) => {
+      const p = r.props || {};
+      return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
+    };
+    const want = !t.runs.every(isOn);
+    await textEdit(
+      [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
+      "set_run_style",
+    );
+    await afterBarEdit();
+  });
 }
 
 /// Move the selected shapes in the drawing order, keeping their own order
@@ -5469,30 +5815,40 @@ function openSettings(anchor, groups) {
 /// box being typed in, or every selected shape that can hold text.
 async function boxOp(op, fields) {
   if (!typing) { await pickedOp(op, fields, ["sp"]); return; }
-  const t = typing;
-  t.value = $("typeBox").value;
-  await flushSession(t);
-  if (typing !== t) return;
-  if (!(await postEdit({ ops: [{ [op]: { target: t.id, ...fields } }] }, op))) return;
-  // Once the text's place in the box has been SET here, the typing field
-  // knows it (top and middle it can follow; bottom it cannot).
-  if (op === "set_shape_text_anchor") {
-    if (fields.anchor === "top" || fields.anchor === "middle") anchorOf.set(t.id, fields.anchor);
-    else anchorOf.delete(t.id);
-    t.anchor = anchorOf.get(t.id) || null;
-  }
-  await afterBarEdit();
+  await textJob(async () => {
+    const t = typing;
+    if (!t) return;
+    t.value = typeValue();
+    await commitTyping(t);
+    if (typing !== t) return;
+    // The box itself may change shape with one of these (fitting, columns),
+    // so this one has the engine draw the slide again: the field has to
+    // sit on the box as it now is.
+    if (!(await postEdit({ ops: [{ [op]: { target: t.id, ...fields } }] }, op))) return;
+    t.stale = false;
+    // Once the text's place in the box has been SET here, the typing field
+    // knows it (top and middle it can follow; bottom it cannot).
+    if (op === "set_shape_text_anchor") {
+      if (fields.anchor === "top" || fields.anchor === "middle") anchorOf.set(t.id, fields.anchor);
+      else anchorOf.delete(t.id);
+      t.anchor = anchorOf.get(t.id) || null;
+    }
+    await afterBarEdit();
+  });
 }
 
 /// Strikethrough: on for all of it unless all of it already is.
 async function barStrike() {
-  const t = await barTargets();
-  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-  const struck = t.runs.every((r) => r.props && r.props.strike && r.props.strike !== "none");
-  await postEdit({
-    ops: [...t.pre, ...t.runs.map((r) => ({ set_run_strike: { target: r.key, strike: struck ? "none" : "single" } }))],
-  }, "set_run_strike");
-  await afterBarEdit();
+  await textJob(async () => {
+    const t = await barTargets();
+    if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+    const struck = t.runs.every((r) => r.props && r.props.strike && r.props.strike !== "none");
+    await textEdit(
+      [...t.pre, ...t.runs.map((r) => ({ set_run_strike: { target: r.key, strike: struck ? "none" : "single" } }))],
+      "set_run_strike",
+    );
+    await afterBarEdit();
+  });
 }
 
 function openListMenu() {
@@ -5614,6 +5970,11 @@ async function barSize(by, to) {
 async function barFont(face) {
   if (selectedId) faceOf.set(selectedId, face);
   await barRuns("set_run_font", () => ({ typeface: face }));
+  // A font this preview has no face for changes the file and nothing on
+  // screen, which must not look like a control that did nothing.
+  if (face && !OWN_FACES[face.trim().toLowerCase()]) {
+    setStatus(`${face} is saved in the file. This preview draws it in a stand-in font \u2014 PowerPoint will show the real one.`);
+  }
 }
 
 async function barBackground(hex) {
@@ -6029,17 +6390,6 @@ function previewTransition(t) {
 async function applyTransitionNow() {
   await applyTransition();
   previewTransition(slideFlags[current] && slideFlags[current].transition);
-}
-
-/// The bar's Transition button: the full options, opened at that section.
-function openTransitionOptions() {
-  if (optionsOpen !== "slide") openOptions("slide");
-  const h2 = [...document.querySelectorAll("#edit h2")].find((h) => h.textContent.trim() === "Transition");
-  if (!h2) return;
-  setFold(h2, false);
-  saveFolds();
-  paintFoldCount();
-  h2.scrollIntoView({ block: "start" });
 }
 
 // ===========================================================================
@@ -7922,6 +8272,33 @@ function setFold(h2, folded) {
   applyFold(h2);
 }
 
+/// Send what has been typed and read the shape again, so that a dropdown
+/// opened in the middle of typing lists the text as it now is.
+async function panelCatchesUp() {
+  const t = typing;
+  if (!t) return;
+  t.value = typeValue();
+  await flushSession(t);
+  if (typing === t) await loadShapes();
+}
+
+/// Fold every section of `h2`'s dropdown except `h2` itself.
+function shutOtherSections(h2) {
+  const panel = h2.closest("[data-panel]");
+  if (!panel) return;
+  for (const other of panel.querySelectorAll("h2")) {
+    if (other !== h2 && !foldedSections.has(sectionKey(other))) setFold(other, true);
+  }
+}
+
+/// A dropdown about to be shown has at most one section open: the first
+/// of whichever were left open (an older build let several stay open).
+function tidySections(name) {
+  const open = [...document.querySelectorAll(`#edit [data-panel="${name}"] h2`)]
+    .filter((h2) => !foldedSections.has(sectionKey(h2)));
+  if (open.length > 1) shutOtherSections(open[0]);
+}
+
 function initFolding() {
   if (!foldsRemembered) {
     for (const h2 of document.querySelectorAll("#edit h2")) foldedSections.add(sectionKey(h2));
@@ -7930,9 +8307,14 @@ function initFolding() {
     h2.tabIndex = 0;
     h2.setAttribute("role", "button");
     h2.addEventListener("click", () => {
-      setFold(h2, !foldedSections.has(sectionKey(h2)));
+      const opening = foldedSections.has(sectionKey(h2));
+      // One section open at a time: a dropdown is a menu, and opening one
+      // row shuts the row that was open, so the list stays short.
+      if (opening) shutOtherSections(h2);
+      setFold(h2, !opening);
       saveFolds();
       paintFoldCount();
+      if (opening) h2.scrollIntoView({ block: "nearest" });
     });
     h2.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); h2.click(); }
@@ -8063,7 +8445,6 @@ for (const id of ["trDir", "trSpeed", "trBlack"]) $(id).addEventListener("change
 for (const id of ["advClick", "advAfter"]) $(id).addEventListener("change", applyAdvance);
 $("applyTransition").addEventListener("click", () =>
   previewTransition(slideFlags[current] && slideFlags[current].transition));
-$("fbTrans").addEventListener("click", openTransitionOptions);
 $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
   { label: "Cut", hint: "Ctrl+X", run: () => copySelection(true) },
   { label: "Copy", hint: "Ctrl+C", run: () => copySelection(false) },
@@ -8246,33 +8627,72 @@ $("fbDel").addEventListener("click", deleteSelected);
 $("typeBox").addEventListener("input", () => {
   if (!typing) return;
   const t = typing;
-  t.value = $("typeBox").value;
-  // The field's own letters again: what is being typed is not on the
-  // engine's picture yet.
-  $("typeBox").classList.remove("live", "peek");
-  growTypeBox();
-  // Sent when the typing pauses, never per keystroke: each commit is one
-  // whole-document transaction and one fresh render.
+  const box = $("typeBox");
+  // Emptied right out: one empty line to type on.
+  if (!box.firstChild) {
+    const line = textNode("div", "tp", "");
+    line.append(document.createElement("br"));
+    box.append(line);
+    setTypeSel(0, 0);
+  }
+  renumberTypeBox();
+  t.value = typeValue();
+  // Sent when the typing pauses, never per keystroke -- and quietly: see
+  // `flushSession`.
   clearTimeout(t.timer);
-  t.timer = setTimeout(() => { flushSession(t); }, 650);
+  t.timer = setTimeout(() => { flushSession(t); }, 900);
 });
-// Moving the caret or the selection changes what the bar is describing.
-for (const kind of ["keyup", "mouseup", "select"]) {
-  $("typeBox").addEventListener(kind, () => { if (typing) syncBar(); });
-}
+// Moving the caret or the selection changes what the bar is describing, and
+// is remembered for when the keyboard comes back from a box in the bar.
+let selTick = 0;
+document.addEventListener("selectionchange", () => {
+  if (!typing) return;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !$("typeBox").contains(sel.anchorNode)) return;
+  typing.sel = typeSel();
+  cancelAnimationFrame(selTick);
+  selTick = requestAnimationFrame(() => { if (typing) syncBar(); });
+});
 $("typeBox").addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     e.preventDefault();
     e.stopPropagation();
     // Esc closes what is on top first: a pop-up, then the typing itself.
-    if (!$("palette").hidden || !$("menu").hidden) { closePalette(); closeMenu(); }
+    if (!$("palette").hidden || !$("menu").hidden || !$("linkPop").hidden || optionsOpen) closePops();
     else stopTyping();
     return;
   }
+  if (e.key === "Enter" && e.shiftKey) {
+    e.preventDefault();
+    document.execCommand("insertParagraph");
+    return;
+  }
+  if (e.key === "Tab") { e.preventDefault(); return; }
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     const field = { b: "bold", i: "italic", u: "underline" }[e.key.toLowerCase()];
     if (field) { e.preventDefault(); barToggle(field); }
   }
+});
+// Formatting reaches the document through the bar's ops and nothing else:
+// the browser's own bold, its drag-and-drop and a styled paste are all
+// turned away, and a paste arrives as the plain text it holds.
+$("typeBox").addEventListener("beforeinput", (e) => {
+  if ((e.inputType || "").startsWith("format") || e.inputType === "insertFromDrop") e.preventDefault();
+  // A line break inside a paragraph is not something the typing can carry
+  // yet: wherever one comes from, it starts a new line instead.
+  if (e.inputType === "insertLineBreak") { e.preventDefault(); document.execCommand("insertParagraph"); }
+});
+$("typeBox").addEventListener("compositionstart", () => { if (typing) typing.composing = true; });
+$("typeBox").addEventListener("compositionend", () => { if (typing) typing.composing = false; });
+$("typeBox").addEventListener("drop", (e) => e.preventDefault());
+$("typeBox").addEventListener("paste", (e) => {
+  e.preventDefault();
+  const text = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
+  // Line by line, so each pasted line becomes a line of the field.
+  text.replace(/\r\n?/g, "\n").split("\n").forEach((line, i) => {
+    if (i > 0) document.execCommand("insertParagraph");
+    if (line) document.execCommand("insertText", false, line.replace(/[\u000b\u200b]/g, " "));
+  });
 });
 window.addEventListener("pointermove", dragMove);
 window.addEventListener("pointerup", dragEnd);

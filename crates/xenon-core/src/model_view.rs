@@ -1456,6 +1456,20 @@ pub(crate) struct TextRunView {
     pub(crate) underline: &'static str,
     pub(crate) strike: &'static str,
     pub(crate) color: (u8, u8, u8, u8),
+    /// The typeface NAME this run asks for
+    /// ([`crate::text::ResolvedRunStyle::typeface`]): its own
+    /// `a:latin@typeface`, else the theme font it inherits; `None` when
+    /// neither resolves. Reported as `"typeface"`, beside `props` rather
+    /// than inside it.
+    ///
+    /// This is the *requested* name only -- the half of the
+    /// `font:{requested,used,provenance}` object described above that the
+    /// engine can stand behind. Which installed or bundled face ends up
+    /// drawing the run is still not reported, for the reason given there.
+    /// It is here because an editor showing the text while it is typed
+    /// had no way to show it in its own font, and so showed every box in
+    /// one face until the typing ended.
+    pub(crate) typeface: Option<String>,
 }
 
 /// One paragraph's own resolved alignment plus its full run list — App L
@@ -1470,6 +1484,41 @@ pub(crate) struct TextParagraphView {
     pub(crate) align: &'static str,
     pub(crate) align_provenance: String,
     pub(crate) runs: Vec<TextRunView>,
+    /// The paragraph's resolved bullet, through the same
+    /// slide/layout/master chain the renderer resolves it through.
+    pub(crate) bullet: TextBulletView,
+}
+
+/// A paragraph's bullet as the `"text"` view reports it -- in the very
+/// vocabulary `set_paragraph_bullet` ACCEPTS (`"none"`, `{"char":..}`,
+/// `{"auto_num":..}`), so what a caller reads here is what it would write
+/// to give another paragraph the same bullet.
+///
+/// **Why the view grew this field.** An editor typing into a bulleted
+/// paragraph could not tell it was one: the field it typed in showed no
+/// bullet, and a new line made with Enter got none, because nothing told
+/// the caller there was one to carry over. The renderer has always known
+/// (`crate::text::resolve_slide_paragraph_bullets_with_chain`); this is
+/// that same answer, reported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum TextBulletView {
+    /// No bullet resolves for this paragraph (or an explicit `a:buNone`).
+    #[default]
+    None,
+    /// `a:buChar@char`.
+    Char(String),
+    /// `a:buAutoNum@type`, verbatim.
+    AutoNum(String),
+}
+
+impl TextBulletView {
+    fn json(&self) -> String {
+        match self {
+            TextBulletView::None => "\"none\"".to_string(),
+            TextBulletView::Char(c) => format!("{{\"char\":{}}}", json_string(c)),
+            TextBulletView::AutoNum(scheme) => format!("{{\"auto_num\":{}}}", json_string(scheme)),
+        }
+    }
 }
 
 /// The `"text"` query kind's response body (App L C.6.2: `text{object_id}`
@@ -1498,7 +1547,8 @@ pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagrap
             let (cr, cg, cb, ca) = r.color;
             runs_json.push_str(&format!(
                 "{{\"key\":{},\"text\":{},\"props\":{{\"sz_centipt\":{},\"b\":{},\"i\":{},\
-                 \"u\":{},\"strike\":{},\"color\":{{\"kind\":\"solid\",\"srgb\":{},\"alpha\":{ca}}}}}}}",
+                 \"u\":{},\"strike\":{},\"color\":{{\"kind\":\"solid\",\"srgb\":{},\"alpha\":{ca}}}}},\
+                 \"typeface\":{}}}",
                 json_string(&r.key),
                 json_string(&r.text),
                 r.sz_centipt,
@@ -1507,13 +1557,18 @@ pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagrap
                 json_string(r.underline),
                 json_string(r.strike),
                 json_string(&format!("{cr:02X}{cg:02X}{cb:02X}")),
+                r.typeface.as_deref().map_or_else(|| "null".to_string(), json_string),
             ));
         }
+        // `bullet` comes AFTER `runs`, outside `props`: it was added later,
+        // and every consumer that matches a paragraph by its documented
+        // `{"index":..,"props":{..},"runs":[` opening keeps matching.
         paragraphs_json.push_str(&format!(
-            "{{\"index\":{},\"props\":{{\"align\":{},\"provenance\":{{\"align\":{}}}}},\"runs\":[{runs_json}]}}",
+            "{{\"index\":{},\"props\":{{\"align\":{},\"provenance\":{{\"align\":{}}}}},\"runs\":[{runs_json}],\"bullet\":{}}}",
             p.index,
             json_string(p.align),
             json_string(&p.align_provenance),
+            p.bullet.json(),
         ));
     }
     format!(
@@ -2237,6 +2292,7 @@ mod tests {
                 index: 0,
                 align: "ctr",
                 align_provenance: "master.titleStyle.lvl1".to_string(),
+                bullet: TextBulletView::None,
                 runs: vec![TextRunView {
                     key: "a3f09c1e5b7d2246889a0c4d1e2f3a4b:p0:r0".to_string(),
                     text: "Quarterly Review".to_string(),
@@ -2246,6 +2302,7 @@ mod tests {
                     underline: "none",
                     strike: "none",
                     color: (0, 0, 0, 255),
+                    typeface: Some("Calibri Light".to_string()),
                 }],
             }],
         );
@@ -2257,7 +2314,8 @@ mod tests {
              \"runs\":[{\"key\":\"a3f09c1e5b7d2246889a0c4d1e2f3a4b:p0:r0\",\
              \"text\":\"Quarterly Review\",\"props\":{\"sz_centipt\":4400,\"b\":true,\"i\":false,\
              \"u\":\"none\",\"strike\":\"none\",\
-             \"color\":{\"kind\":\"solid\",\"srgb\":\"000000\",\"alpha\":255}}}]}]}"
+             \"color\":{\"kind\":\"solid\",\"srgb\":\"000000\",\"alpha\":255}},\
+             \"typeface\":\"Calibri Light\"}],\"bullet\":\"none\"}]}"
         );
         assert!(
             !json.contains("\"font\""),
@@ -2274,9 +2332,12 @@ mod tests {
                 align: "l",
                 align_provenance: "default".to_string(),
                 runs: vec![],
+                bullet: TextBulletView::Char("\u{2022}".to_string()),
             }],
         );
         assert!(json.contains("\"runs\":[]"), "{json}");
+        // The bullet is reported in the words `set_paragraph_bullet` takes.
+        assert!(json.contains("\"runs\":[],\"bullet\":{\"char\":\"\u{2022}\"}}"), "{json}");
     }
 
     #[test]
@@ -2289,15 +2350,18 @@ mod tests {
                     align: "l",
                     align_provenance: "own".to_string(),
                     runs: vec![],
+                    bullet: TextBulletView::None,
                 },
                 TextParagraphView {
                     index: 1,
                     align: "ctr",
                     align_provenance: "lstStyle".to_string(),
                     runs: vec![],
+                    bullet: TextBulletView::AutoNum("arabicPeriod".to_string()),
                 },
             ],
         );
+        assert!(json.contains("\"bullet\":{\"auto_num\":\"arabicPeriod\"}"), "{json}");
         let first = json.find("\"index\":0").expect("first paragraph present");
         let second = json.find("\"index\":1").expect("second paragraph present");
         assert!(first < second, "paragraphs must stay in document order: {json}");

@@ -161,18 +161,39 @@
 //!   uses. Selecting, moving and resizing a shape on the slide end in one
 //!   `set_shape_transform`.
 //! - **Typing on the slide is an input, not a renderer** (VV-INV-1). The
-//!   field is a plain `textarea` laid over the shape. What it holds reaches
+//!   field is an editable box laid over the shape. What it holds reaches
 //!   the document only as ops -- `set_run_text` for the run a change falls
 //!   in, `insert_paragraph`/`delete_paragraph` for lines -- computed against
 //!   the engine's own text model, re-read before every commit, and posted
 //!   as one transaction when the typing pauses. The slide seen after
 //!   clicking away is the engine's render and nothing else.
-//! - **Where the field shows the engine's picture through itself** (between
-//!   keystrokes, for shapes drawn in this session) it does so only because
-//!   it knows where that shape's text sits. For any other shape the model
-//!   view does not report the text's vertical anchor, so the field keeps
-//!   its own letters on a veil rather than put a caret where the text is
-//!   not.
+//! - **The field is dressed as the engine reports the text**, so what is
+//!   typed keeps its look while it is typed: size, weight, slant,
+//!   underline, strikethrough, colour, font, alignment and bullets, each
+//!   read from the text view (which reports a paragraph's bullet and a
+//!   run's typeface for this purpose). It is built from that report with
+//!   text nodes and inline styles; the only thing read back from it is
+//!   its text; a paste is plain text; the browser's own formatting
+//!   commands are refused. It is an approximation in the browser's fonts
+//!   of a picture the engine will draw exactly -- and it is replaced by
+//!   that picture the moment the typing ends. So that nothing jumps at
+//!   that moment, the field follows the engine's picture rather than the
+//!   file where the two differ: a typeface is shown in the face the
+//!   engine's preview draws it in (`previewFace`: four families, every
+//!   other typeface in the first -- choosing one of those says so in the
+//!   status line), and a bullet or number sits where the engine puts it.
+//!   (It was a plain `textarea`
+//!   first. That could show no formatting, so each pause redrew the slide
+//!   underneath it to let the formatting be glimpsed: coloured or
+//!   bulleted text went plain while it was typed, and every pause
+//!   stalled. Both were reported, and both went with the `textarea`.)
+//! - **Nothing is drawn while typing.** A commit of typing, and a change
+//!   of formatting made from the bar while typing, go to the engine
+//!   without the slide being rendered again; the field shows the result.
+//!   The slide and its thumbnail are drawn once, when the typing ends,
+//!   and the field stays up until that picture is ready. The two kinds
+//!   of change take turns on one queue, because both read the text model
+//!   and then write ops worked out from it.
 //! - **Formatting reaches exactly the selected characters.** A run the
 //!   selection only partly covers is split first (`split_run`, op set
 //!   0.21: two runs with identical formatting), and the splits and the
@@ -181,11 +202,15 @@
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
 //!   shape selected but not being typed in to all of them.
-//! - **Known limits, because the engine has no op or report for them yet:**
-//!   a new line copies size, weight, colour and alignment from
-//!   the line above but not its bullet or typeface, which the text model
-//!   does not report (a typeface chosen in this session is remembered);
-//!   and there is no undo, so deleting a shape asks twice.
+//! - **Known limits:** a new line copies size, weight, colour, font,
+//!   alignment and bullet from the line above, but not its list level,
+//!   spacing or highlight, which the text model does not report; a line
+//!   break inside a paragraph cannot be typed (Shift+Enter starts a new
+//!   paragraph); this branch's renderer draws a bullet one em to the left
+//!   of the text whatever the paragraph's indent, and the field does the
+//!   same so that nothing moves when the typing ends; and there is no
+//!   undo beyond the browser's own for what was just typed, so deleting a
+//!   shape asks twice.
 //! - **One palette** serves every colour control in the page: a grid of
 //!   common colours, the browser's own chooser, and the exact six-digit
 //!   value the panel has always taken.
@@ -3252,38 +3277,226 @@ mod tests {
             assert!(bar.contains(op), "the bar should post {op}");
         }
         // Everything rarer is a dropdown beside the bar's own controls, and
-        // nothing opens one on the user's behalf: only its own button, the
-        // "e" key, and the Transition button (a person asking for exactly
-        // those options).
+        // nothing opens one on the user's behalf: only its own button and
+        // the "e" key. (A Transition button used to open the Slide dropdown
+        // as well. It was a second door into the same room, and was taken
+        // out on request: transitions are under Slide.)
         assert!(UI_HTML.contains(r#"id="optSlide""#), "the options are reached from the bar");
-        assert_eq!(UI_HTML.matches("openOptions(").count(), 4, "its definition and three callers");
+        assert_eq!(UI_HTML.matches("openOptions(").count(), 3, "its definition and two callers");
+        assert!(!UI_HTML.contains("fbTrans") && !UI_HTML.contains("openTransitionOptions"));
+        assert!(UI_HTML.contains("<h2>Transition</h2>"), "transitions are still offered, under Slide");
         assert!(!UI_HTML.contains("if (!editOpen()) toggleEdit();"));
     }
 
     /// **Typing on the slide is an input, not a renderer** (VV-INV-1). The
-    /// field is a plain `textarea` laid over the shape; what it holds
-    /// reaches the document only as ops, and the picture of the slide stays
-    /// the engine's. These pins hold the shape of that: one field, no
-    /// rich-text surface, text turned into the engine's own run and
-    /// paragraph ops, one transaction per pause.
+    /// field is an editable box laid over the shape. The page builds it
+    /// from the engine's own report of the text, with text nodes and
+    /// inline styles and never from markup; all that is ever read back
+    /// from it is its text, which reaches the document only as ops; a
+    /// paste arrives as plain text; and the browser's own formatting
+    /// commands are turned away, so a look can only come from the engine.
+    /// The picture of the slide, whenever the field is not up, is the
+    /// engine's.
     #[test]
     fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
-        assert_eq!(UI_HTML.matches("<textarea id=\"typeBox\"").count(), 1);
-        assert!(UI_HTML.contains(r#"id="typeLayer""#));
-        assert!(
-            !UI_HTML.contains("contenteditable") && !UI_HTML.contains("contentEditable = "),
-            "no rich-text surface: the browser must not become a second text layout"
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        assert_eq!(UI_HTML.matches(r#"<div id="typeBox" contenteditable="true""#).count(), 1);
+        assert_eq!(
+            UI_HTML.matches("contenteditable").count(),
+            1,
+            "one editable surface in the page, and it is the typing field"
         );
+        assert!(UI_HTML.contains(r#"id="typeLayer""#));
+        assert!(!UI_HTML.contains("<textarea id=\"typeBox\""));
+
+        // Built from the report, piece by piece, as text.
+        let blocks = body("function typeBlocksFor(model) {");
+        assert!(blocks.contains(r#"textNode("span", "", r.text)"#), "a run is a text node in a span");
+        assert!(body("function fillTypeBox(model, always) {").contains("replaceChildren(...blocks)"));
+        // Read back as text, and nothing else.
+        assert!(body("function typeValue() {").contains("typeBlocks().map(blockText)"));
+        assert!(body("function blockText(node) {").contains("node.textContent"));
+        // The browser's own formatting, a drop and a styled paste are refused.
+        for needed in [
+            r#"if ((e.inputType || "").startsWith("format") || e.inputType === "insertFromDrop") e.preventDefault();"#,
+            r#"$("typeBox").addEventListener("drop", (e) => e.preventDefault());"#,
+            r#"e.clipboardData.getData("text/plain")"#,
+            r#"document.execCommand("insertText", false, "#,
+        ] {
+            assert!(UI_HTML.contains(needed), "{needed}");
+        }
+        assert!(!UI_HTML.contains(r#"getData("text/html")"#), "a paste is never read as markup");
+
         let ops = UI_HTML.split("function typingOps(").nth(1).expect("typingOps");
         let ops = ops.split("// --- The format bar ---").next().expect("its end");
         for op in ["insert_paragraph", "delete_paragraph", "set_run_text", "delete_run", "insert_run"] {
             assert!(ops.contains(op), "typing should be expressed with {op}");
         }
-        // One commit at a time, and the model is re-read before each.
-        let flush = UI_HTML.split("function flushSession(").nth(1).expect("flushSession");
-        let flush = flush.split("\nfunction ").next().expect("its body");
-        assert!(flush.contains("await fetchTextModel(t.id)"), "ops are computed against the engine's text");
-        assert!(flush.contains("postEdit({ ops }"), "and posted as one transaction");
+        // The model is re-read before each commit, and the ops are worked
+        // out against it.
+        let commit = body("async function commitTyping(t) {");
+        assert!(commit.contains("await fetchTextModel(t.id)"), "ops are computed against the engine's text");
+        assert!(commit.contains("typingOps(t.id, model, t.value"));
+    }
+
+    /// **What is typed keeps its look while it is typed, and typing never
+    /// stalls.** Reported in so many words: "while I am ACTIVELY typing in
+    /// a text box any sort of edits like color or bullet points get removed
+    /// but once I stop typing it reverts back and does this weird freeze
+    /// each time". Both had one cause. The field was a plain text box,
+    /// which can show no formatting; to let the formatting be seen at all,
+    /// every pause had the engine draw the slide again underneath it --
+    /// the stall -- and the next keystroke covered it up again.
+    ///
+    /// Now the field itself is dressed from the engine's report (size,
+    /// weight, slant, underline, strikethrough, colour, font, alignment,
+    /// bullets); what is typed and what is formatted go to the engine
+    /// without a redraw; and the slide is drawn once, when the typing
+    /// ends. A new line takes the bullet and the font of the line above.
+    #[test]
+    fn text_keeps_its_look_while_typed_and_the_slide_is_drawn_once_at_the_end() {
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        let dress = body("function dressText(el, props, unit, face, decorate) {");
+        for needed in [
+            "el.style.fontSize",
+            "el.style.fontWeight",
+            "el.style.fontStyle",
+            "el.style.color",
+            "el.style.fontFamily",
+            r#"lines.push("underline")"#,
+            r#"lines.push("line-through")"#,
+        ] {
+            assert!(dress.contains(needed), "the field shows {needed}");
+        }
+        let blocks = body("function typeBlocksFor(model) {");
+        assert!(blocks.contains("line.style.textAlign"), "alignment");
+        assert!(blocks.contains("p.bullet") && blocks.contains("bulletMark(bullet.char)"), "bullets");
+        assert!(blocks.contains("r.typeface || face"), "each run in its own font");
+        // ...shown in the face the engine's picture will show it in, so the
+        // text does not change face when the typing ends. The four families
+        // are the engine's own, by name.
+        assert!(dress.contains("el.style.fontFamily = previewFace(face);"));
+        for (typeface, family) in [
+            ("Calibri", xenon_core::fonts::FontFamily::Carlito),
+            ("Times New Roman", xenon_core::fonts::FontFamily::Tinos),
+            ("Courier New", xenon_core::fonts::FontFamily::Cousine),
+            ("Cambria", xenon_core::fonts::FontFamily::Caladea),
+            // Not one of the page's own faces, and not one of the engine's.
+            ("Georgia", xenon_core::fonts::FontFamily::Carlito),
+        ] {
+            assert_eq!(xenon_core::fonts::family_for_typeface(typeface), family, "{typeface}");
+            let own = UI_HTML.contains(&format!(r#"  "{}": '"#, typeface.to_lowercase()));
+            assert_eq!(own, typeface != "Georgia", "{typeface} in OWN_FACES");
+        }
+
+        // Typing and formatting reach the engine without the slide being
+        // drawn again...
+        let commit = body("async function commitTyping(t) {");
+        assert!(commit.contains(r#"await sendTxn(ops, "set_run_text")"#));
+        let flush = body("function flushSession(t) {");
+        for quiet in [commit, flush] {
+            for redraw in ["postEdit(", "showSlide(", "refreshAfterEdits("] {
+                assert!(!quiet.contains(redraw), "a commit of typing must not {redraw}");
+            }
+        }
+        let edit = body("async function textEdit(ops, label) {");
+        assert!(edit.contains("if (!t) return postEdit({ ops }, label);"), "not typing: the usual redraw");
+        assert!(edit.contains("await sendTxn(ops, label)"), "typing: quietly");
+        // ...which `sendTxn` really does not do.
+        let send = body("async function sendTxn(ops, label) {");
+        assert!(!send.contains("showSlide(") && !send.contains("loadShapes("));
+        // ...and it is drawn once, at the end, before the field goes away.
+        let stop = body("async function stopTyping() {");
+        assert_eq!(stop.matches("await refreshAfterEdits();").count(), 1);
+        let drawn = stop.find("await refreshAfterEdits();").expect("the one redraw");
+        let hidden = stop.find(r#"$("typeLayer").hidden = true;"#).expect("the field is taken away");
+        assert!(drawn < hidden, "the picture is right before the field stops covering it");
+
+        // A commit and a change of formatting take turns on one session.
+        assert!(body("function inSession(t, fn) {").contains("t.queue.then(fn)"));
+        for job in ["async function barRuns(", "async function barParas(", "async function barToggle(", "async function barStrike("] {
+            assert!(body(job).contains("await textJob(async () => {"), "{job} runs in the session's turn");
+        }
+
+        // A new line takes the bullet and the font of the line above it.
+        let ops = body("function typingOps(id, model, value, face) {");
+        assert!(ops.contains("set_paragraph_bullet: { target: `${id}:p${at}`, bullet }"));
+        assert!(ops.contains("set_run_font: { target: `${id}:p${at}:r0`, typeface: font }"));
+
+        // The page reads a bullet and a font in the very words the ops take
+        // -- which is the engine's promise, kept here against the engine.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let made = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","name":"T","off_emu":{"x":100,"y":100},"ext_emu":{"cx":3000000,"cy":900000},"text":"one"}}]}"#,
+            )
+            .expect("a text box");
+        let id = made
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the new shape's id")
+            .to_string();
+        for bullet in [r#"{"char":"-"}"#, r#"{"auto_num":"arabicPeriod"}"#, r#""none""#] {
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{id}:p0","bullet":{bullet}}}}}]}}"#
+                ))
+                .expect("a bullet");
+            let text = engine
+                .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
+                .expect("the text view");
+            assert!(text.contains(&format!(r#""bullet":{bullet}"#)), "{bullet}: {text}");
+        }
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_font":{{"target":"{id}:p0:r0","typeface":"Georgia"}}}}]}}"#
+            ))
+            .expect("a font");
+        let text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
+            .expect("the text view");
+        assert!(text.contains(r#""typeface":"Georgia""#), "{text}");
+    }
+
+    /// **A dropdown's sections are rows to press, and its button is never
+    /// dead.** Reported as "shape and text dropdowns are grey and not
+    /// working": the Shape and Text buttons were disabled until something
+    /// was selected, and when they did open, what they showed was a list
+    /// of small grey capitals -- section headings styled for a long panel,
+    /// which in a dropdown read as disabled items. The buttons now always
+    /// open (with nothing selected, onto a line saying so), and the
+    /// headings are menu rows that open one at a time.
+    #[test]
+    fn a_dropdowns_sections_are_menu_rows_and_its_button_always_opens() {
+        let sync = UI_HTML.split("function syncBar() {").nth(1).expect("syncBar");
+        let sync = sync.split("\n}\n").next().expect("its body");
+        assert!(!sync.contains(".disabled"), "no bar button is greyed out by the selection");
+        assert!(!sync.contains("closeOptions()"), "and none shuts itself");
+        assert!(UI_HTML.contains(r#"<div id="noSel" class="hint">Nothing is selected."#));
+
+        let css = UI_HTML.split("  #edit h2 {").nth(1).expect("the row's rule");
+        let css = css.split('}').next().expect("a closed rule");
+        assert!(css.contains("color: var(--ink);"), "as bright as any menu row: {css}");
+        assert!(!css.contains("uppercase") && !css.contains("--ink-dim"), "not a dim heading: {css}");
+        assert!(UI_HTML.contains("#edit h2:hover { background:"), "a row answers the pointer");
+
+        // One section open at a time.
+        let click = UI_HTML.split("function initFolding() {").nth(1).expect("initFolding");
+        let click = click.split("\n}\n").next().expect("its body");
+        assert!(click.contains("if (opening) shutOtherSections(h2);"));
+        let open = UI_HTML.split("function openOptions(name) {").nth(1).expect("openOptions");
+        assert!(open.split("\n}\n").next().expect("its body").contains("tidySections(name);"));
     }
 
     /// Every colour control opens the same palette: a grid of common
@@ -3441,7 +3654,7 @@ mod tests {
             let f = UI_HTML.split(body).nth(1).expect("the function");
             let f = f.split("\n}\n").next().expect("its body");
             assert!(f.contains("...t.pre"), "{body} must post the splits with its ops");
-            assert_eq!(f.matches("postEdit(").count(), 1, "{body} posts once");
+            assert_eq!(f.matches("textEdit(").count(), 1, "{body} posts once");
         }
 
     }

@@ -186,8 +186,8 @@ use crate::model_view::{ShapeFillView, ShapeSearchResult, ShapeXfrmView};
 use crate::open_options::parse_open_options;
 use crate::render::{render_slide_png_with_theme, slide_part_names};
 use crate::text::{
-    resolve_slide_paragraph_aligns_with_provenance, resolve_slide_run_styles,
-    resolve_slide_text_runs_with_chain,
+    resolve_slide_paragraph_aligns_with_provenance, resolve_slide_paragraph_bullets_with_chain,
+    resolve_slide_run_styles, resolve_slide_text_runs_with_chain,
 };
 use crate::theme::{
     effective_clr_map, read_clr_map, read_color_scheme, read_font_scheme, resolve_shape_fill,
@@ -2280,6 +2280,14 @@ impl Engine {
                 &scheme,
             );
             let run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+            // The same chain the renderer resolves a bullet through, so the
+            // view and the picture cannot disagree about which lines have one.
+            let bullets = resolve_slide_paragraph_bullets_with_chain(
+                &lifted.tree,
+                layout_tree.as_ref(),
+                master_tree.as_ref(),
+                master_raw,
+            );
 
             let mut paragraphs: Vec<crate::model_view::TextParagraphView> = aligns
                 .iter()
@@ -2289,6 +2297,21 @@ impl Engine {
                     align: crate::model_view::align_kind_wire_str(a.align),
                     align_provenance: a.provenance.clone(),
                     runs: Vec::new(),
+                    bullet: bullets
+                        .iter()
+                        .find(|b| b.shape_id == shape.id && b.paragraph_index == a.paragraph_index)
+                        .and_then(|b| b.kind.as_ref())
+                        .map_or(crate::model_view::TextBulletView::None, |kind| match kind {
+                            xenon_model::tree::BulletKind::None => {
+                                crate::model_view::TextBulletView::None
+                            }
+                            xenon_model::tree::BulletKind::Char(c) => {
+                                crate::model_view::TextBulletView::Char(c.clone())
+                            }
+                            xenon_model::tree::BulletKind::AutoNum { scheme, .. } => {
+                                crate::model_view::TextBulletView::AutoNum(scheme.clone())
+                            }
+                        }),
                 })
                 .collect();
 
@@ -2320,6 +2343,7 @@ impl Engine {
                         style.map_or(TextDecoration::None, |s| s.strike),
                     ),
                     color: (run.color.r, run.color.g, run.color.b, run.color.a),
+                    typeface: style.and_then(|s| s.typeface.clone()),
                 });
             }
 
@@ -9450,6 +9474,45 @@ mod tests {
             !cleared.contains(r#""provenance":{"align":"own"}"#),
             "the paragraph must no longer author its own alignment: {cleared}"
         );
+    }
+
+    /// A paragraph's bullet and a run's typeface are read back through the
+    /// text view, the bullet in the very words `set_paragraph_bullet` takes.
+    ///
+    /// That equality is the point: a caller that wants a new paragraph to
+    /// carry on a list reads `bullet` off the paragraph above and hands it
+    /// to the op unchanged. Each value is set and then read, so a view that
+    /// reported a constant could not pass; `"none"` last proves the report
+    /// follows the document back down as well as up.
+    #[test]
+    fn a_bullet_and_a_typeface_are_readable_back_in_the_ops_own_words() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        let view = |engine: &mut Engine| {
+            engine
+                .model_view(&format!(r#"{{"kind":"text","object_id":"{hex}"}}"#))
+                .expect("a text model view")
+        };
+
+        for bullet in [r#"{"char":"-"}"#, r#"{"auto_num":"arabicPeriod"}"#, r#""none""#] {
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{hex}:p0","bullet":{bullet}}}}}]}}"#
+                ))
+                .expect("setting a bullet");
+            let text = view(&mut engine);
+            assert!(text.contains(&format!(r#""bullet":{bullet}"#)), "{bullet}: {text}");
+        }
+
+        let before = view(&mut engine);
+        assert!(!before.contains(r#""typeface":"Georgia""#), "{before}");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_font":{{"target":"{hex}:p0:r0","typeface":"Georgia"}}}}]}}"#
+            ))
+            .expect("setting a typeface");
+        let after = view(&mut engine);
+        assert!(after.contains(r#""typeface":"Georgia""#), "{after}");
     }
 
     /// `duplicate_shape` reports an id that resolves, and the copy is a
