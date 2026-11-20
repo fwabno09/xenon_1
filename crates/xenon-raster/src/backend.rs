@@ -989,57 +989,53 @@ pub enum TextWarpPreset {
     RingOutside,
 }
 
-/// One period of the wave [`TextWarpPreset::Wave1`] and its three
-/// siblings carry their band along, evaluated at `u` periods from the
-/// rect's left edge: `0` at `u = 0`, `-1` (up, towards the rect's top) a
-/// quarter period in, `0` at the half period, `+1` three quarters in.
+/// One period of the wave [`TextWarpPreset::Wave1`] and its three siblings carry their band along, at `u` periods from the rect's left edge, in units of the band's inset `y1`:
+/// ECMA-376's own guide path, the single cubic Bezier `(0, y1) (w/3, y1 - dy2) (2w/3, y1 + dy2) (w, y1)` with `dy2 = y1 * 10 / 3`. Its control points are evenly spaced across,
+/// so `x` is linear in the parameter and the curve is the cubic `10 p (1 - p) (2p - 1)` in `x`: zero at both ends and the middle, `-0.962` (up) at `p = 0.211` and `+0.962` at
+/// `p = 0.789` -- not the two parabolic half-periods (`-1` at a quarter, `+1` at three quarters) this was first fitted as from one slide's glyph tops. Measured in PowerPoint
+/// on sixteen upright bars (`tools/ppt-calibration/report_warp_bars.py`): the bars' ends sit on this curve to 0.2 px in a 297 x 97 px frame and to 0.5 px in a 700 x 300 one,
+/// where the parabola pair is up to 1.4 px off.
 ///
-/// **Two parabolic half-periods, not a sine.** ECMA's preset warp paths
-/// are Béziers, and a wave half-period written as a cubic whose two
-/// control points are evenly spaced across it reduces exactly to the
-/// parabola `4s(1 - s)` — `x` comes out linear in the Bézier parameter,
-/// so the curve is a parabola in `(x, y)` and not the cubic-in-`x` shape
-/// a reader might expect. The two differ from a true sine by at most 5%
-/// of the amplitude (0.6 px on the fixture below), which is inside this
-/// measurement, but they differ from *each other* by much more: fitted
-/// against the eight columns of the "Text Wave 1" cap bar in
-/// `lo_sd_tdf114848` slide 2, the parabola's implied constant offset
-/// holds to 1.0 px where a cubic-in-`x` wave's drifts over 2.7 px.
-///
-/// Periodic rather than clamped past either rect edge, so a glyph's own
-/// side bearing carrying `x` just outside the rect continues the wave
-/// smoothly — the extension is C1 (both sides approach the wrap with
-/// slope `-8`) and so leaves no kink at the edge, which is the same
-/// posture [`TextWarpPreset::DeflateInflate`] takes by extrapolating.
+/// Periodic past either rect edge, so a point a side bearing outside the rect continues the wave.
 fn wave_at(u: f32) -> f32 {
     let p = u - u.floor();
-    if p < 0.5 {
-        let s = p * 2.0;
-        -4.0 * s * (1.0 - s)
-    } else {
-        let s = p * 2.0 - 1.0;
-        4.0 * s * (1.0 - s)
-    }
+    10.0 * p * (1.0 - p) * (2.0 * p - 1.0)
 }
 
-/// [`TextWarpPreset::Wave1`] and its three siblings' shared band: a
-/// constant-height band whose own edges sit `y1` inside the rect's top
-/// and bottom, displaced bodily by `±y1` as [`wave_at`] runs through
-/// `periods` periods across the rect's width.
+/// [`TextWarpPreset::Wave1`] and its three siblings' shared band: a constant-height band whose own edges sit `y1` inside the rect's top and bottom, displaced bodily by
+/// `y1 * wave_at` as the wave runs through `periods` periods across the rect's width. `y1 = pin(0, adj, max_adj) * h / 100000`, ECMA's own pin: 20000 for the one-period
+/// presets, 12500 for the two-period ones.
 ///
-/// `sign` is `+1` for the two presets whose wave dips first
-/// (`textWave1`, `textDoubleWave1`) and `-1` for the two that rise first
-/// (`textWave2`, `textWave4`).
-fn wave_band(x: f32, frame_w: f32, frame_h: f32, adj: i32, periods: f32, sign: f32) -> (f32, f32) {
+/// `sign` is `+1` for the two presets whose wave rises first (`textWave1`, `textDoubleWave1`) and `-1` for the two that dip first (`textWave2`, `textWave4`).
+fn wave_band(
+    x: f32,
+    frame_w: f32,
+    frame_h: f32,
+    adj: i32,
+    max_adj: i32,
+    periods: f32,
+    sign: f32,
+) -> (f32, f32) {
     let h = frame_h;
-    // `y1 >= h/2` would invert the band; `pin` to a half keeps the
-    // envelope a band and not a crossed pair of curves, the same
-    // degrade-don't-fabricate clamp `DeflateInflate` applies to its own
-    // `adj`.
-    let y1 = adj.clamp(0, 50_000) as f32 * h / 100_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let y1 = adj.clamp(0, max_adj) as f32 * h / 100_000.0;
     let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
     let d = sign * y1 * wave_at(t * periods);
     (y1 + d, h - y1 + d)
+}
+
+/// Where a WordArt line narrower than its shape's widest line sits across the frame. PowerPoint stretches the WIDEST line's ink over the whole frame and gives every other line
+/// the same scale, placed by its paragraph's own `a:pPr@algn` -- measured on `tools/ppt-calibration/gen_warp_decks.py`: "IIII" over "HHHHHH" has its four bars at 0..163 px
+/// of a 700 px frame for `l` and for `just`, in the middle for `ctr`, at 537..700 for `r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextWarpAlign {
+    /// `l`, `just`, and the kinds this engine has no measurement for.
+    Left,
+    /// `ctr`.
+    #[default]
+    Centre,
+    /// `r`.
+    Right,
 }
 
 /// One run's own line-box-to-envelope mapping: which band of which preset
@@ -1065,6 +1061,11 @@ pub struct TextWarpBand {
     /// Which band of the preset's envelope this run's own line occupies,
     /// 0-based from the top. `textDeflateInflate` has two.
     pub band: u8,
+    /// Where this line sits across the frame when it is not the shape's widest one ([`TextWarpAlign`]).
+    pub align: TextWarpAlign,
+    /// The shape's own authored size (`a:xfrm/a:ext`), EMU, or `(0, 0)` when the producer has none: what PowerPoint's own guide-path arithmetic starts from
+    /// ([`GuidePath::cut_short`], which turns on the last bit of a path's length).
+    pub frame_emu: (i64, i64),
 }
 
 /// The em-square denominator [`SymbolBulletOutline`]'s coordinates are
@@ -4141,89 +4142,35 @@ impl TextWarpBand {
     /// | band 1 upper | x = 90       | 316.3 | 316 |
     /// | band 1 lower | anywhere     | 529.1 | 529 |
     ///
-    /// **`textWave1`, `textWave2`, `textDoubleWave1`, `textWave4`.** One
-    /// band of constant height `h - 2*y1`, its own two edges `y1` inside
-    /// the rect's top and bottom, carried bodily up and down by `±y1` as
-    /// [`wave_at`] runs through one period (the two `Wave*1`/`Wave2`
-    /// presets) or two (`textDoubleWave1`/`textWave4`) across the width:
+    /// **`textWave1`, `textWave2`, `textDoubleWave1`, `textWave4`.** One band of constant height `h - 2*y1`, its own two edges `y1` inside the rect's top and bottom, carried
+    /// bodily up and down as [`wave_at`] runs through one period (`textWave1` / `textWave2`) or two (`textDoubleWave1` / `textWave4`) across the width:
     ///
     /// ```text
-    /// y1 = pin(0, adj, 50000) * h / 100000     t = x/w
-    /// d  = sign * y1 * wave(t * periods)
+    /// y1 = pin(0, adj1, 20000 or 12500) * h / 100000     t = x/w
+    /// d  = sign * y1 * wave(t * periods)                  wave(p) = 10 p (1 - p) (2p - 1)
     /// upper(t) = y1 + d          lower(t) = h - y1 + d
     /// ```
     ///
-    /// so at the trough the band's top edge is flush with the rect's top
-    /// and at the crest its bottom edge is flush with the rect's bottom.
-    /// `sign` is `+1` for `textWave1`/`textDoubleWave1` (trough first)
-    /// and `-1` for `textWave2`/`textWave4` (crest first).
+    /// `sign` is `+1` for `textWave1` / `textDoubleWave1` (up first) and `-1` for `textWave2` / `textWave4` (down first). The wave is ECMA-376's own cubic, which swings
+    /// `0.962 y1` either way, so the band's top edge comes within `0.038 y1` of the rect's top at the crest and never quite touches it. `adj1` defaults to 12500 for the
+    /// one-period presets and 6250 for the two-period ones.
     ///
-    /// **Recovered from real PowerPoint, not assumed.** ECMA's preset
-    /// warp table is not reproduced in this tree, so both the curve and
-    /// each preset's `adj` default came off the ground truth.
-    /// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 2 carries one
-    /// shape per preset, each a single line in a 296.70 x 96.94 px rect
-    /// at 96 DPI with an empty `<a:avLst/>`. Scanning
-    /// `PPTX_PNG's/lo_sd_tdf114848/slide2.png` column by column, the
-    /// line's own ink bottom traces `lower` wherever a glyph sits on it
-    /// (none of these four lines has a descender, so that is the
-    /// baseline), and its extremes land on:
-    ///
-    /// | preset | `lower` crest | `lower` trough | predicted |
-    /// |--------|---------------|----------------|-----------|
-    /// | `textWave1`       | 0.990 h @ t≈0.77 | 0.748 h @ t≈0.23 | h, h - 2*y1 = 0.750 h |
-    /// | `textWave2`       | 0.990 h @ t≈0.22 | 0.753 h @ t≈0.77 | h, 0.750 h |
-    /// | `textDoubleWave1` | 0.990 h @ t≈0.40, 0.90 | 0.862 h @ t≈0.09, 0.64 | h, h - 2*y1 = 0.870 h |
-    /// | `textWave4`       | 0.995 h @ t≈0.13, 0.59 | 0.872 h @ t≈0.37, 0.91 | h, 0.870 h |
-    ///
-    /// which puts `y1` at `0.125 h` for `textWave1`/`textWave2` (`adj`
-    /// 12500) and `0.065 h` for `textDoubleWave1`/`textWave4` (`adj`
-    /// 6500). The `upper` curve checks out independently against the
-    /// full-height glyphs, which are the ones that reach the line's ink
-    /// top: on "Text Wave 1" the `T` bar, the three `W` apexes and the
-    /// `1` apex land at 80, 73, 78, 82 and 86 px against a predicted 79.6,
-    /// 71.4, 76.9, 82.9 and 85.3, and on "Double Wave 1" the `b` and `l`
-    /// ascenders land at 0.072 h and 0.114 h against 0.081 h and 0.130 h
-    /// — every one of them within the ~1.5 px the run's own `a:ln`
-    /// stroke puts outside the band.
-    ///
-    /// **`textCanUp`, `textCanDown`.** One band of constant height whose
-    /// edges are the quadratic Bézier `(l, a) - (hc, -a) - (r, a)`, i.e.
-    /// `a * (2t - 1)^2` — `a` at either rect edge, zero at the centre:
+    /// **`textCanUp`, `textCanDown`.** One band of constant height between two copies of one half-ellipse over the rect's whole width (`arcTo wR = w/2`, half a turn), so
+    /// the band's edges stand VERTICAL at the rect's two side edges:
     ///
     /// ```text
-    /// a = pin(0, adj, 50000) * h / 100000      band = h - a - 0.042*h
-    /// CanUp:    upper(t) = a*(2t-1)^2          lower(t) = upper + band
-    /// CanDown:  lower(t) = h - a*(2t-1)^2      upper(t) = lower - band
+    /// arch(t) = sqrt(1 - (2t - 1)^2)
+    /// CanUp:    dy = pin(66667, adj, 100000) * h / 100000   y1 = h - dy   upper = y1 - y1 arch   lower = h - y1 arch
+    /// CanDown:  dy = pin(0, adj, 33333) * h / 100000                      upper = dy arch        lower = h - dy + dy arch
     /// ```
     ///
-    /// so `textCanUp`'s band is flush with the rect's top at the centre
-    /// and `textCanDown`'s with its bottom, each sagging `a` away from
-    /// that edge by either side — and the two are exact mirrors of one
-    /// another, which is itself a check that fell out of the
-    /// measurement rather than being imposed on it.
+    /// `adj` defaults to 85714 (`textCanUp`: a band six sevenths of the rect under an arc a seventh of it high) and 14286 (`textCanDown`: the same arc hanging over the
+    /// same band).
     ///
-    /// **Measured on the same slide.** "Can Up" and "Can Down" occupy
-    /// rects of the same 296.70 x 96.94 px. "Can Down" has no descender,
-    /// so its ink bottom is its baseline throughout: it reads 0.905 h at
-    /// t = 0.04, 0.954 h at 0.13, 0.985 h at 0.31, 0.995 h at 0.60,
-    /// 0.944 h at 0.86 and 0.913 h at 0.935, against a predicted 0.905,
-    /// 0.935, 0.975, 0.985, 0.938 and 0.914 h. Its two capitals, the `C`
-    /// and the `D`, reach the band's top edge at 0.057 h and 0.139 h
-    /// against a predicted 0.055 h and 0.137 h. "Can Up"'s `p` descender
-    /// gives its `lower` directly at 0.89 h for t≈0.8 (predicted 0.892 h)
-    /// and its `C` and `U` give `upper` at 0.052 h and 0.000 h for
-    /// t≈0.10 and 0.60 (predicted 0.061 h and 0.001 h), which is what
-    /// pins the band height — the same 0.86 h on both shapes.
-    ///
-    /// **`adj` is the preset's own default on every corpus shape.** All
-    /// eight warped shapes on that slide author an empty `<a:avLst/>`, so
-    /// what is measured above is each preset's default geometry.  The
-    /// guide ECMA names for these six is `adj1`, which
-    /// `xenon_core::text` reads; the arithmetic is linear in `y1`/`a`, so
-    /// an authored non-default value scales the same envelope, but no
-    /// corpus deck authors one and that scaling is therefore reasoned
-    /// rather than measured.
+    /// **Measured in PowerPoint on sixteen upright bars per preset** (`tools/ppt-calibration/gen_warp_decks.py` with `warp_cases_bars.json`, `report_warp_bars.py`), in
+    /// the 296.70 x 96.94 px rect `lo_sd_tdf114848` slide 2 gives each of these six presets and in 700 x 300 and 500 x 400 px ones: every bar's two ends sit on these
+    /// curves to 0.2 - 0.5 px. Two earlier readings off that slide's own glyph tops are superseded: the wave as two parabolic half-periods (up to 1.4 px off), and the cans
+    /// as a parabola `a (2t - 1)^2` with `adj` 9500 and a 0.042 h inset, which is 10 px off the half-ellipse near the rect's edges.
     ///
     /// A band index past the preset's own last band clamps to that last
     /// band rather than returning a degenerate `(0, 0)` — REL-REQ-5's
@@ -4259,27 +4206,41 @@ impl TextWarpBand {
                     (quad(dh2, y4, dh2), h)
                 }
             }
-            TextWarpPreset::Wave1 => wave_band(x, frame_w, frame_h, self.adj, 1.0, 1.0),
-            TextWarpPreset::Wave2 => wave_band(x, frame_w, frame_h, self.adj, 1.0, -1.0),
-            TextWarpPreset::DoubleWave1 => wave_band(x, frame_w, frame_h, self.adj, 2.0, 1.0),
-            TextWarpPreset::Wave4 => wave_band(x, frame_w, frame_h, self.adj, 2.0, -1.0),
+            TextWarpPreset::Wave1 => {
+                wave_band(x, frame_w, frame_h, self.adj, WAVE_MAX_ADJ, 1.0, 1.0)
+            }
+            TextWarpPreset::Wave2 => {
+                wave_band(x, frame_w, frame_h, self.adj, WAVE_MAX_ADJ, 1.0, -1.0)
+            }
+            TextWarpPreset::DoubleWave1 => {
+                wave_band(x, frame_w, frame_h, self.adj, DOUBLE_WAVE_MAX_ADJ, 2.0, 1.0)
+            }
+            TextWarpPreset::Wave4 => wave_band(
+                x,
+                frame_w,
+                frame_h,
+                self.adj,
+                DOUBLE_WAVE_MAX_ADJ,
+                2.0,
+                -1.0,
+            ),
             TextWarpPreset::CanUp | TextWarpPreset::CanDown => {
                 let h = frame_h;
-                let a = self.adj.clamp(0, 50_000) as f32 * h / 100_000.0;
                 let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
-                // `(2t - 1)^2`: 1 at either rect edge, 0 at the centre —
-                // the quadratic Bézier from `(l, a)` through control
-                // `(hc, -a)` to `(r, a)`, written out. Extrapolated, not
-                // clamped, past the rect edges, for the same reason
-                // `DeflateInflate` extrapolates its own Bézier.
-                let bulge = (2.0 * t - 1.0) * (2.0 * t - 1.0);
-                let band = h - a - CAN_EDGE_INSET * h;
+                // The half-ellipse over the rect's width, as a fraction of its own height: 0 at either rect edge (where it stands vertical), 1 at the centre. Both guide
+                // paths of a can are this one arc (`arcTo wR = w/2`, half a turn), a band's height apart; past the rect's edges there is no arc, so it stays 0.
+                let arch = (1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0)).max(0.0).sqrt();
                 if self.preset == TextWarpPreset::CanUp {
-                    let upper = a * bulge;
-                    (upper, upper + band)
+                    // `dy = pin(66667, adj, 100000) * h / 100000` is the band's height, `y1 = h - dy` the arc's.
+                    #[allow(clippy::cast_precision_loss)]
+                    let dy = self.adj.clamp(CAN_UP_MIN_ADJ, 100_000) as f32 * h / 100_000.0;
+                    let y1 = h - dy;
+                    (y1 - y1 * arch, h - y1 * arch)
                 } else {
-                    let lower = h - a * bulge;
-                    (lower - band, lower)
+                    // `dy = pin(0, adj, 33333) * h / 100000` is the arc's height here, and the band is what is left.
+                    #[allow(clippy::cast_precision_loss)]
+                    let dy = self.adj.clamp(0, CAN_DOWN_MAX_ADJ) as f32 * h / 100_000.0;
+                    (dy * arch, h - dy + dy * arch)
                 }
             }
             TextWarpPreset::Triangle | TextWarpPreset::TriangleInverted => {
@@ -4409,16 +4370,18 @@ pub(crate) fn glyph_path_horizontal_ink(path: &GlyphPath) -> Option<(f32, f32)> 
     glyph_path_vertical_ink(&turned)
 }
 
-/// How far [`TextWarpPreset::CanDown`]'s band stops short of the rect's
-/// own top at either edge, as a fraction of the rect's height — the one
-/// constant of the two "can" presets that is not `adj`.
-///
-/// Measured, not assumed; see [`TextWarpBand::envelope_at`] for the
-/// `lo_sd_tdf114848` slide 2 columns it is fitted to. `CanUp` is the
-/// same number mirrored, which is what makes the two presets exact
-/// reflections of each other: `CanUp`'s band stops `CAN_EDGE_INSET` short
-/// of the rect's *bottom* at either edge.
-const CAN_EDGE_INSET: f32 = 0.042;
+/// ECMA-376's pin on `textWave1` / `textWave2`'s `adj1` (`pin 0 adj1 20000`).
+const WAVE_MAX_ADJ: i32 = 20_000;
+
+/// ECMA-376's pin on `textDoubleWave1` / `textWave4`'s `adj1` (`pin 0 adj1 12500`).
+const DOUBLE_WAVE_MAX_ADJ: i32 = 12_500;
+
+/// ECMA-376's pin on `textCanUp`'s `adj` (`pin 66667 adj 100000`): the band is at least two thirds of the rect's height. Measured in PowerPoint: an authored `adj` of 30000
+/// gives a band of exactly 200 px in a 300 px rect.
+const CAN_UP_MIN_ADJ: i32 = 66_667;
+
+/// ECMA-376's pin on `textCanDown`'s `adj` (`pin 0 adj 33333`).
+const CAN_DOWN_MAX_ADJ: i32 = 33_333;
 
 /// One glyph outline's own true vertical ink extent, `(top, bottom)`, in
 /// whatever frame its points are already expressed in — or `None` for an
@@ -4525,93 +4488,329 @@ pub(crate) fn glyph_path_vertical_ink(path: &GlyphPath) -> Option<(f32, f32)> {
     (any && lo <= hi).then_some((lo, hi))
 }
 
-/// Map one glyph outline's own local-pen-space points through a
-/// [`TextWarpBand`], **before** [`transform_glyph_path_into_quad`] takes
-/// it into device space.
+/// One WordArt guide path in frame px: ECMA's own path sampled as a polyline, with its cumulative length. PowerPoint places a point of a warped line BY ARC LENGTH along
+/// each of its band's two guide paths ([`WarpGuides`]).
+pub(crate) struct GuidePath {
+    points: Vec<(f32, f32)>,
+    /// Cumulative chord length at each point.
+    arc: Vec<f32>,
+    /// The share of the path the line is spread over: 1, or 48/49 for a path PowerPoint cuts short ([`GuidePath::cut_short`]).
+    span: f32,
+}
+
+impl GuidePath {
+    fn new(points: Vec<(f32, f32)>, span: f32) -> Self {
+        let mut arc = Vec::with_capacity(points.len());
+        let mut total = 0.0_f32;
+        let mut prev = points.first().copied().unwrap_or((0.0, 0.0));
+        for &p in &points {
+            total += (p.0 - prev.0).hypot(p.1 - prev.1);
+            arc.push(total);
+            prev = p;
+        }
+        Self { points, arc, span }
+    }
+
+    /// Whether PowerPoint spreads a line over only 48/49 of the path through `vertices` (a straight guide path's own corners, in px at 96 DPI from the frame's corner).
+    ///
+    /// **PowerPoint walks a guide path in 49 equal steps and loses the last one to a rounding error.** It holds the path's points in single precision, adds up the
+    /// segments' lengths in double precision (`L`), takes `step = L / 49` and keeps the samples `k * step` that are not past `L`: whenever `(L / 49) * 49` rounds to MORE
+    /// than `L`, the fiftieth sample is past the end, the path it walks stops at `48/49 L`, and the whole line is spread over that -- every letter a little left of where
+    /// the path's own length would put it, 18 px at the end of a 900 px line. Measured on `tools/ppt-calibration` (`gen_warp_decks.py` with `warp_cases_span.json`:
+    /// `textPlain` at every whole pixel width from 780 to 905 plus fractional ones, `textTriangleInverted` at 37 frames): the short widths are exactly 786, 789, 799, 802,
+    /// 809, 812, 822, 825, 835, 838, 848, 851, 858, 861, 871, 874, 884, 887, 897, 900 (the residues 2, 5, 15, 18, 25, 28, 38, 41 modulo 49) and none under 784 px, which is
+    /// this test to the last one of 151 widths; a triangle's two-segment path follows it too with its length summed from single-precision points, 41 frames of 41
+    /// (`report_warp_span.py`). A path can only be cut short where `L / 49` falls in the upper half of `L`'s own binade: 784 to 1024 px, 392 to 512, 196 to 256.
+    ///
+    /// A CURVED guide path (the waves, the cans, `textDeflateInflate`'s middle curve) is flattened by PowerPoint before it is measured, and its state turns on the last bit
+    /// of a length this engine cannot reproduce: such a path is taken whole, which is what five in six of them are.
+    fn cut_short(vertices: &[(f32, f32)]) -> bool {
+        let mut length = 0.0_f64;
+        for pair in vertices.windows(2) {
+            let dx = f64::from(pair[1].0) - f64::from(pair[0].0);
+            let dy = f64::from(pair[1].1) - f64::from(pair[0].1);
+            length += (dx * dx + dy * dy).sqrt();
+        }
+        (length / 49.0) * 49.0 > length
+    }
+
+    /// [`GuidePath::cut_short`] as the share of the path the line gets.
+    fn span_of(vertices: Option<&[(f32, f32)]>) -> f32 {
+        if vertices.is_some_and(Self::cut_short) {
+            48.0 / 49.0
+        } else {
+            1.0
+        }
+    }
+
+    /// The point `u` of the way along the path by arc length. Past either end the path goes on along its end chord, so ink a hair outside the line's own extent (a faux-bold
+    /// stroke's half width) is carried on smoothly rather than folded back.
+    fn at(&self, u: f32) -> (f32, f32) {
+        let n = self.points.len();
+        let total = self.arc.last().copied().unwrap_or(0.0);
+        if n < 2 || total <= 0.0 {
+            return self.points.first().copied().unwrap_or((0.0, 0.0));
+        }
+        let s = u * self.span * total;
+        // the chord `k - 1 .. k` holding `s`; the first and the last chord also serve everything before and after the path
+        let k = self.arc.partition_point(|&len| len <= s).clamp(1, n - 1);
+        let (lo, hi) = (self.arc[k - 1], self.arc[k]);
+        let within = if hi > lo { (s - lo) / (hi - lo) } else { 0.0 };
+        let (a, b) = (self.points[k - 1], self.points[k]);
+        (a.0 + (b.0 - a.0) * within, a.1 + (b.1 - a.1) * within)
+    }
+}
+
+/// One warped line's guides in one frame: the TOP and the BOTTOM path its ink is hung between.
 ///
-/// `box_top`/`box_height` are the run's own line box in that same local
-/// frame — its **ink** box, the extent
-/// [`glyph_path_vertical_ink`] measures across every glyph of the line
-/// (that function's own doc comment has the ground truth and the 27-50px
-/// error a font-metrics box costs instead). A point's height within that
-/// box is what
-/// carries over: a glyph point `f` of the way down the line box lands `f`
-/// of the way down the band, so the whole line stretches or squeezes into
-/// whatever vertical room the envelope leaves it at that `x`.
+/// **PowerPoint's WordArt map, measured.** A point `u` of the way along the line and `v` of the way down its ink lands `v` of the way along the STRAIGHT segment from the
+/// top path's point at `u` to the bottom path's point at `u`, and "at `u`" is `u` of the way along each path BY ARC LENGTH -- not at `x = u w`. So where the two paths differ
+/// in shape a letter LEANS: under `textDeflateInflate` the foot of a letter a quarter of the way along sits 4 px left of its head in a 700 px frame, 8 px in the corpus's own
+/// 756 x 454 px one. Read from `tools/ppt-calibration/gen_warp_decks.py` with sixteen upright bars per line (`report_warp_bars.py`): every bar's side is straight to 0.06 px,
+/// and its two ends sit on ECMA-376's own guide paths at their arc-length fraction to 0.1 - 0.5 px for `textDeflateInflate` (five frames and three `adj` values), the four
+/// waves, the two cans and the two triangles; `x = u w` is 1.5 to 8 px off. On some paths PowerPoint spreads the line over 48/49 of the path instead of the whole of it:
+/// [`GuidePath::cut_short`] has the rule and where this engine can follow it.
+pub(crate) enum WarpGuides {
+    /// Every band preset: two open paths across the frame.
+    Band {
+        /// The path the top of the line's ink follows.
+        top: GuidePath,
+        /// The path its bottom follows.
+        bottom: GuidePath,
+    },
+    /// The two ring presets: one closed ellipse, twice.
+    Ring(RingWarp),
+}
+
+impl WarpGuides {
+    /// How many chords a band's guide path is sampled into: a 2000 px path has 4 px chords, whose sagitta on the tightest arc a preset has is a hundredth of a pixel.
+    const STEPS: usize = 512;
+
+    pub(crate) fn new(warp: TextWarpBand, frame_w: f32, frame_h: f32) -> Self {
+        if matches!(
+            warp.preset,
+            TextWarpPreset::RingInside | TextWarpPreset::RingOutside
+        ) {
+            return Self::Ring(RingWarp::new(warp, frame_w, frame_h));
+        }
+        let mut top = Vec::with_capacity(Self::STEPS + 1);
+        let mut bottom = Vec::with_capacity(Self::STEPS + 1);
+        for k in 0..=Self::STEPS {
+            // Sampled at `x = w (1 - cos theta) / 2`: closer together towards the rect's two edges, where the can presets' half-ellipses stand vertical, and with the centre
+            // itself a sample, which is where the triangles have their point.
+            #[allow(clippy::cast_precision_loss)]
+            let theta = k as f32 * std::f32::consts::PI / Self::STEPS as f32;
+            let x = frame_w * 0.5 * (1.0 - theta.cos());
+            let (upper, lower) = warp.envelope_at(x, frame_w, frame_h);
+            top.push((x, upper));
+            bottom.push((x, lower));
+        }
+        let (top_corners, bottom_corners) = straight_guide_corners(warp, frame_w, frame_h);
+        Self::Band {
+            top: GuidePath::new(top, GuidePath::span_of(top_corners.as_deref())),
+            bottom: GuidePath::new(bottom, GuidePath::span_of(bottom_corners.as_deref())),
+        }
+    }
+
+    /// Where a point `u` of the way along the frame and `v` of the way down its line's ink lands, in frame px.
+    pub(crate) fn point(&self, u: f32, v: f32) -> (f32, f32) {
+        match self {
+            Self::Ring(ring) => ring.point(u, v),
+            Self::Band { top, bottom } => {
+                let (tx, ty) = top.at(u);
+                let (bx, by) = bottom.at(u);
+                (tx + (bx - tx) * v, ty + (by - ty) * v)
+            }
+        }
+    }
+}
+
+/// The corners of a band's two guide paths where they are made of straight segments, `(top, bottom)`, in px at 96 DPI from the frame's corner and in single precision --
+/// the numbers PowerPoint itself holds, which is what [`GuidePath::cut_short`] needs. `None` for a curved path.
 ///
-/// Only `y` moves. ECMA's preset warps are all envelopes over the rect's
-/// full width, so `x` is already where it belongs; and leaving it alone is
-/// what keeps a warped run's own advance widths — and therefore its
-/// `a:pPr@algn` centring, computed one layer up — exactly the ones an
-/// unwarped run would have had.
+/// The frame is the shape's own authored size where the band carries one ([`TextWarpBand::frame_emu`]: exact, whatever scale the slide is rendered at), else the frame
+/// the line is painted into.
+fn straight_guide_corners(
+    warp: TextWarpBand,
+    frame_w: f32,
+    frame_h: f32,
+) -> (GuideCorners, GuideCorners) {
+    #[allow(clippy::cast_precision_loss)] // a slide's EMU, far below 2^53
+    let (w, h) = if warp.frame_emu.0 > 0 && warp.frame_emu.1 > 0 {
+        (
+            warp.frame_emu.0 as f64 / EMU_PER_PX_96,
+            warp.frame_emu.1 as f64 / EMU_PER_PX_96,
+        )
+    } else {
+        (f64::from(frame_w), f64::from(frame_h))
+    };
+    #[allow(clippy::cast_possible_truncation)] // single precision is the point
+    let pt = |x: f64, y: f64| (x as f32, y as f32);
+    let level = |y: f64| Some(vec![pt(0.0, y), pt(w, y)]);
+    let tent = |edge: f64, centre: f64| Some(vec![pt(0.0, edge), pt(w / 2.0, centre), pt(w, edge)]);
+    let a = f64::from(warp.adj.clamp(0, 100_000)) / 100_000.0;
+    match warp.preset {
+        TextWarpPreset::Triangle => (tent(a * h, 0.0), level(h)),
+        TextWarpPreset::TriangleInverted => (level(0.0), tent(a * h, h)),
+        TextWarpPreset::DeflateInflate if warp.band == 0 => (level(0.0), None),
+        TextWarpPreset::DeflateInflate => (None, level(h)),
+        TextWarpPreset::Wave1
+        | TextWarpPreset::Wave2
+        | TextWarpPreset::DoubleWave1
+        | TextWarpPreset::Wave4
+        | TextWarpPreset::CanUp
+        | TextWarpPreset::CanDown
+        | TextWarpPreset::RingInside
+        | TextWarpPreset::RingOutside => (None, None),
+    }
+}
+
+/// A straight guide path's own corners ([`straight_guide_corners`]), or `None` for a curved one.
+type GuideCorners = Option<Vec<(f32, f32)>>;
+
+/// EMU in a pixel at 96 DPI, the resolution PowerPoint's own slide export (and its guide-path arithmetic) works at.
+const EMU_PER_PX_96: f64 = 9525.0;
+
+/// One warped line's own box, in the shape's local frame (px): what [`warp_glyph_path`] reads a point's `u` and `v` off.
 ///
-/// Bézier control points are mapped as plain points. That is an
-/// approximation (the image of a Bézier under a non-affine map is not
-/// itself a Bézier), and a deliberate one: glyph outline segments are
-/// short relative to the envelope's own curvature, so the error stays far
-/// below a pixel at any size this paints at, and the alternative —
-/// flattening every outline into line segments first — would cost the
-/// crisp curve rendering `tiny_skia` gives for free.
+/// `left` and `width` are where the FRAME's width stands in the line's own coordinates: the shape's widest line has its ink exactly on them, a narrower one sits inside by its
+/// alignment ([`TextWarpAlign`]). `top` and `height` are the line's own ink ([`glyph_path_vertical_ink`] across every glyph of the line).
+///
+/// **PowerPoint fits the INK, edge to edge, both ways.** Measured on `gen_warp_decks.py` (rows of H, I, T, L, J, A in a 700 x 300 px frame, 14 to 72 pt, `wrap` none and
+/// square, insets 0 to 48 px): the first letter's left ink edge is ON the frame's left edge and the last letter's right ink edge ON its right one (0.00 .. 700.00) at every
+/// size, wrap mode and inset, and the ink's top and bottom are on the band's; a leading or a trailing space counts for its advance (`" IIII"` starts 183 px in, `"IIII "` ends
+/// at 518). The letters keep the positions of the line laid out at its AUTHORED size -- whole pixels there, so four I's at 14 pt are 5, 5 and 6 layout pixels apart and
+/// 187, 187 and 224 px in the frame -- with unhinted outlines at the rounded em. This engine used to fit the line's ADVANCE to the frame, which left the ink a side bearing
+/// short at either end (17.75 .. 681.19 for four H's).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WarpLineBox {
+    /// The x the frame's left edge stands at.
+    pub left: f32,
+    /// The width the frame's width stands for: the ink width of the shape's widest line.
+    pub width: f32,
+    /// The line's ink top.
+    pub top: f32,
+    /// The line's ink height.
+    pub height: f32,
+    /// Where the frame's own top-left corner sits in the coordinates the outline is in. PowerPoint warps into the shape's EXACT rectangle, not the whole-pixel one a shape
+    /// is otherwise drawn on: sixteen bars in a frame at 75.6 px, 755.9 px wide, have their ink on 75.62 .. 831.45, where the whole-pixel quad would put it on 76 .. 832.
+    pub frame_origin: (f32, f32),
+}
+
+/// The longest piece, in device px, a segment of a warped outline is cut into before its points go through the map ([`warp_glyph_path`]).
+const WARP_PIECE_PX: f32 = 4.0;
+
+/// The most pieces one segment is cut into: a segment 1000 px long after the map keeps 4 px pieces.
+const WARP_MAX_PIECES: usize = 256;
+
+/// Map one glyph outline's own local-pen-space points through a line's WordArt guides ([`WarpGuides::point`]), **before** [`transform_glyph_path_into_quad`] takes it into
+/// device space.
+///
+/// Every segment is first cut into pieces at most [`WARP_PIECE_PX`] long (measured AFTER the map, so a line laid out at 14 pt and stretched ninefold is cut as finely as one
+/// laid out at its painted size): the map is not affine, and an outline's own points are far apart wherever a letter has a long straight edge. PowerPoint draws a warped
+/// outline through the map point by point -- a single bold "I" under `textWave1` is a wave-shaped band in its export, where mapping only the bar's four corners gave a
+/// parallelogram. A curve's pieces are sub-curves of it (de Casteljau), their control points mapped as points: across 4 px the guides are as good as straight.
+///
+/// A line box with no height or no width maps nothing: the outline is handed back as it is.
 #[must_use]
 pub(crate) fn warp_glyph_path(
     path: &GlyphPath,
-    warp: TextWarpBand,
-    box_top: f32,
-    box_height: f32,
-    ink_x: Option<(f32, f32)>,
-    frame_w: f32,
-    frame_h: f32,
+    guides: &WarpGuides,
+    line: WarpLineBox,
 ) -> GlyphPath {
-    if box_height <= 0.0 {
+    if !(line.height > 0.0 && line.width > 0.0) {
         return GlyphPath {
             commands: path.commands.clone(),
         };
     }
-    let ring = matches!(
-        warp.preset,
-        TextWarpPreset::RingInside | TextWarpPreset::RingOutside
-    )
-    .then(|| RingWarp::new(warp, frame_w, frame_h));
-    let map = |x: f32, y: f32| -> (f32, f32) {
-        let frac = (y - box_top) / box_height;
-        if let Some(ring) = &ring {
-            // a ring spreads the line's INK along its perimeter (`ink_x`: its left edge and width); the rect's own width stands in when the caller has none
-            let u = match ink_x {
-                Some((left, width)) if width > 0.0 => (x - left) / width,
-                _ if frame_w > 0.0 => x / frame_w,
-                _ => 0.0,
-            };
-            return ring.point(u, frac);
-        }
-        let (upper, lower) = warp.envelope_at(x, frame_w, frame_h);
-        (x, upper + frac * (lower - upper))
+    let map = |p: (f32, f32)| -> (f32, f32) {
+        let (x, y) = guides.point(
+            (p.0 - line.left) / line.width,
+            (p.1 - line.top) / line.height,
+        );
+        (x + line.frame_origin.0, y + line.frame_origin.1)
     };
-    let commands = path
-        .commands
-        .iter()
-        .map(|cmd| match *cmd {
+    // How many pieces a segment with this control polygon needs: its mapped length over the piece length.
+    let pieces = |polygon: &[(f32, f32)]| -> usize {
+        let mut length = 0.0_f32;
+        let mut prev = map(polygon[0]);
+        for &p in &polygon[1..] {
+            let q = map(p);
+            length += (q.0 - prev.0).hypot(q.1 - prev.1);
+            prev = q;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // a small positive count, clamped
+        let n = (length / WARP_PIECE_PX).ceil() as usize;
+        n.clamp(1, WARP_MAX_PIECES)
+    };
+    let lerp =
+        |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    let mut commands = Vec::with_capacity(path.commands.len() * 2);
+    let mut cur = (0.0_f32, 0.0_f32);
+    let mut start = cur;
+    let line_to = |commands: &mut Vec<GlyphPathCommand>, from: (f32, f32), to: (f32, f32)| {
+        let n = pieces(&[from, to]);
+        for k in 1..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let (x, y) = map(lerp(from, to, k as f32 / n as f32));
+            commands.push(GlyphPathCommand::LineTo(x, y));
+        }
+    };
+    for cmd in &path.commands {
+        match *cmd {
             GlyphPathCommand::MoveTo(x, y) => {
-                let (x, y) = map(x, y);
-                GlyphPathCommand::MoveTo(x, y)
+                cur = (x, y);
+                start = cur;
+                let (x, y) = map(cur);
+                commands.push(GlyphPathCommand::MoveTo(x, y));
             }
             GlyphPathCommand::LineTo(x, y) => {
-                let (x, y) = map(x, y);
-                GlyphPathCommand::LineTo(x, y)
+                line_to(&mut commands, cur, (x, y));
+                cur = (x, y);
             }
             GlyphPathCommand::QuadTo(cx, cy, x, y) => {
-                let (cx, cy) = map(cx, cy);
-                let (x, y) = map(x, y);
-                GlyphPathCommand::QuadTo(cx, cy, x, y)
+                let (p0, p1, p2) = (cur, (cx, cy), (x, y));
+                let n = pieces(&[p0, p1, p2]);
+                // the sub-curve over `t0 .. t1` of a quadratic has the control point `b(t0, t1)` (its blossom) and ends at `b(t1, t1)`
+                let blossom = |s: f32, t: f32| lerp(lerp(p0, p1, s), lerp(p1, p2, s), t);
+                for k in 0..n {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (t0, t1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+                    let (cx, cy) = map(blossom(t0, t1));
+                    let (x, y) = map(blossom(t1, t1));
+                    commands.push(GlyphPathCommand::QuadTo(cx, cy, x, y));
+                }
+                cur = p2;
             }
             GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
-                let (cx0, cy0) = map(cx0, cy0);
-                let (cx1, cy1) = map(cx1, cy1);
-                let (x, y) = map(x, y);
-                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y)
+                let (p0, p1, p2, p3) = (cur, (cx0, cy0), (cx1, cy1), (x, y));
+                let n = pieces(&[p0, p1, p2, p3]);
+                // a cubic's blossom `b(r, s, t)`: the sub-curve over `t0 .. t1` is `b(t0,t0,t0) b(t0,t0,t1) b(t0,t1,t1) b(t1,t1,t1)`
+                let blossom = |r: f32, s: f32, t: f32| {
+                    let (a, b, c) = (lerp(p0, p1, r), lerp(p1, p2, r), lerp(p2, p3, r));
+                    lerp(lerp(a, b, s), lerp(b, c, s), t)
+                };
+                for k in 0..n {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (t0, t1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+                    let (cx0, cy0) = map(blossom(t0, t0, t1));
+                    let (cx1, cy1) = map(blossom(t0, t1, t1));
+                    let (x, y) = map(blossom(t1, t1, t1));
+                    commands.push(GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y));
+                }
+                cur = p3;
             }
-            GlyphPathCommand::Close => GlyphPathCommand::Close,
-        })
-        .collect();
+            GlyphPathCommand::Close => {
+                // the edge that closes a contour is an edge like any other: a bold "I" is a rectangle whose fourth side is this one
+                if cur != start {
+                    line_to(&mut commands, cur, start);
+                }
+                commands.push(GlyphPathCommand::Close);
+                cur = start;
+            }
+        }
+    }
     GlyphPath { commands }
 }
 
@@ -7400,6 +7599,8 @@ mod tests {
                     preset,
                     adj,
                     band: 0,
+                    align: TextWarpAlign::Centre,
+                    frame_emu: (0, 0),
                 },
                 w,
                 h,
@@ -7443,6 +7644,8 @@ mod tests {
                 preset: TextWarpPreset::RingInside,
                 adj: 60_000,
                 band: 0,
+                align: TextWarpAlign::Centre,
+                frame_emu: (0, 0),
             },
             700.0,
             300.0,
@@ -7472,15 +7675,18 @@ mod tests {
         assert!(xb < xa, "{xb} is left of {xa}");
     }
 
-    /// [`warp_glyph_path`] spreads a ring's line over the extent it is handed (`ink_x`: the line's left edge and width), not over the frame: a point at the line's own
-    /// quarter lands at the top centre whatever the line's place in the frame, and the frame's width stands in only when there is no extent. A band preset ignores it.
+    /// [`warp_glyph_path`] spreads a ring's line over the line box it is handed, not over the frame: a point at the line's own quarter lands at the top centre whatever the
+    /// line's place in the shape, and the frame's own corner is added last ([`WarpLineBox::frame_origin`]).
     #[test]
     fn warp_glyph_path_spreads_a_ring_over_the_lines_own_extent() {
         let band = TextWarpBand {
             preset: TextWarpPreset::RingInside,
             adj: 60_000,
             band: 0,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
+        let guides = WarpGuides::new(band, 700.0, 300.0);
         let quarter = 0.25 / RingWarp::SPAN;
         let mark = |x: f32| GlyphPath {
             commands: vec![
@@ -7493,37 +7699,301 @@ mod tests {
             _ => unreachable!("a mark starts with a move"),
         };
         // a line 400 px wide starting 100 px in: its quarter is at x = 100 + 400 * quarter
-        let own = warp_glyph_path(
-            &mark(100.0 + 400.0 * quarter),
-            band,
-            50.0,
-            10.0,
-            Some((100.0, 400.0)),
-            700.0,
-            300.0,
-        );
+        let line = WarpLineBox {
+            left: 100.0,
+            width: 400.0,
+            top: 50.0,
+            height: 10.0,
+            frame_origin: (0.0, 0.0),
+        };
+        let own = warp_glyph_path(&mark(100.0 + 400.0 * quarter), &guides, line);
         let (x, y) = first(&own);
         assert!((x - 350.0).abs() < 0.3 && y.abs() < 0.3, "({x}, {y})");
-        let framed = warp_glyph_path(&mark(700.0 * quarter), band, 50.0, 10.0, None, 700.0, 300.0);
-        let (x, y) = first(&framed);
-        assert!((x - 350.0).abs() < 0.3 && y.abs() < 0.3, "({x}, {y})");
-        let wave = TextWarpBand {
+        let moved = warp_glyph_path(
+            &mark(100.0 + 400.0 * quarter),
+            &guides,
+            WarpLineBox {
+                frame_origin: (0.25, -0.5),
+                ..line
+            },
+        );
+        let (x, y) = first(&moved);
+        assert!(
+            (x - 350.25).abs() < 0.3 && (y + 0.5).abs() < 0.3,
+            "({x}, {y})"
+        );
+    }
+
+    /// PowerPoint's own short widths ([`GuidePath::cut_short`]): a straight guide path as long as the frame is wide is cut to 48/49 at exactly these whole pixel widths
+    /// between 780 and 905 (`textPlain` and `textTriangleInverted` swept in PowerPoint, 151 widths), never under 784 px, and at the corpus's own 8467318 EMU frame -- whose
+    /// width is 888.957275390625 in single precision, which is the number that has to go into the test, not the double it was rounded from.
+    #[test]
+    fn a_straight_guide_path_is_cut_short_at_powerpoints_own_widths() {
+        let straight = |w: f32| GuidePath::cut_short(&[(0.0, 0.0), (w, 0.0)]);
+        let short: Vec<u16> = (780..=905).filter(|&w| straight(f32::from(w))).collect();
+        assert_eq!(
+            short,
+            [
+                786, 789, 799, 802, 809, 812, 822, 825, 835, 838, 848, 851, 858, 861, 871, 874,
+                884, 887, 897, 900
+            ]
+        );
+        // `L / 49` has to fall in the upper half of `L`'s own binade for the product to round up: no length from 512 to 784 px can be cut short
+        assert!(
+            (512..784).all(|w: u16| !straight(f32::from(w))),
+            "nothing from 512 to 784 px"
+        );
+        for w in [
+            888.25, 888.5, 888.75, 889.25, 889.5, 811.5, 812.5, 899.5, 900.5,
+        ] {
+            assert!(!straight(w), "{w} px is whole in PowerPoint");
+        }
+        let band = |preset, frame_emu| TextWarpBand {
+            preset,
+            adj: 50_000,
+            band: 0,
+            align: TextWarpAlign::Centre,
+            frame_emu,
+        };
+        // `lo_sd_tdf114848` slide 1's own triangle: its straight top path is cut short, its two-segment bottom path is whole (sixteen bars measured in that frame)
+        let (top, bottom) = straight_guide_corners(
+            band(TextWarpPreset::TriangleInverted, (8_467_318, 923_330)),
+            888.96,
+            96.94,
+        );
+        assert!(GuidePath::cut_short(&top.expect("a straight top")));
+        assert!(!GuidePath::cut_short(
+            &bottom.expect("a two-segment bottom")
+        ));
+        // the two-segment path has a length of its own: at 812 x 96.94 px both paths are short, at 852 only the bottom one, at 848 only the top one
+        for (w, top_short, bottom_short) in [
+            (812, true, true),
+            (852, false, true),
+            (848, true, false),
+            (816, false, false),
+        ] {
+            let (top, bottom) = straight_guide_corners(
+                band(TextWarpPreset::TriangleInverted, (w * 9525, 923_330)),
+                0.0,
+                0.0,
+            );
+            assert_eq!(
+                GuidePath::cut_short(&top.expect("top")),
+                top_short,
+                "top at {w}"
+            );
+            assert_eq!(
+                GuidePath::cut_short(&bottom.expect("bottom")),
+                bottom_short,
+                "bottom at {w}"
+            );
+        }
+        // a curved path has no corners to measure: it is taken whole
+        let (top, bottom) =
+            straight_guide_corners(band(TextWarpPreset::Wave1, (812 * 9525, 923_330)), 0.0, 0.0);
+        assert!(top.is_none() && bottom.is_none());
+        assert!((GuidePath::span_of(None) - 1.0).abs() < f32::EPSILON);
+    }
+
+    /// A point of a warped line sits on the straight segment between its two guide paths' points at the same ARC-LENGTH fraction ([`WarpGuides`]): the sides of sixteen
+    /// upright bars PowerPoint warped, read off its export (`report_warp_bars.py`). Under `textDeflateInflate` (`adj` 24108, 700 x 300 px) the second line's bar side a
+    /// quarter of the way along runs from (177.00, 106.48) on the curve down to (181.06, 300) on the frame's bottom: it LEANS, 4 px, where `x = u w` puts both ends at 181.
+    #[test]
+    fn a_warped_point_hangs_between_its_guide_paths_at_their_arc_length_fraction() {
+        let guides = |preset, adj, band| {
+            WarpGuides::new(
+                TextWarpBand {
+                    preset,
+                    adj,
+                    band,
+                    align: TextWarpAlign::Centre,
+                    frame_emu: (0, 0),
+                },
+                700.0,
+                300.0,
+            )
+        };
+        let near = |got: (f32, f32), want: (f32, f32), what: &str| {
+            assert!(
+                (got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5,
+                "{what}: {got:?}, PowerPoint's {want:?}"
+            );
+        };
+        // (u, top point, bottom point) of PowerPoint's own bars
+        let deflate_1 = guides(TextWarpPreset::DeflateInflate, 24_108, 1);
+        for (u, top, bottom) in [
+            (0.0335, (22.37, 155.56), (23.56, 300.0)),
+            (0.2585, (177.00, 106.48), (181.06, 300.0)),
+            (0.4854, (339.41, 87.49), (339.84, 300.0)),
+            (0.7732, (545.31, 111.63), (541.31, 300.0)),
+        ] {
+            near(deflate_1.point(u, 0.0), top, "deflate-inflate band 1 top");
+            near(
+                deflate_1.point(u, 1.0),
+                bottom,
+                "deflate-inflate band 1 bottom",
+            );
+            let mid = deflate_1.point(u, 0.5);
+            near(
+                mid,
+                ((top.0 + bottom.0) / 2.0, (top.1 + bottom.1) / 2.0),
+                "halfway down the side",
+            );
+        }
+        let deflate_0 = guides(TextWarpPreset::DeflateInflate, 24_108, 0);
+        near(deflate_0.point(0.2268, 0.0), (158.88, 0.0), "band 0 top");
+        near(
+            deflate_0.point(0.2268, 1.0),
+            (154.69, 81.70),
+            "band 0 bottom",
+        );
+        // the wave is ECMA's one cubic: up to 1.75 px from the top a fifth of the way along, down to 73.5 px four fifths along (PowerPoint's own line ends 0.6 px short
+        // of the wave's end, so its last bars are that much left of the path's own fraction: read here up to the middle)
+        let wave = guides(TextWarpPreset::Wave1, 12_500, 0);
+        near(wave.point(0.1616, 0.0), (110.38, 3.35), "wave top, rising");
+        near(wave.point(0.2268, 0.0), (157.13, 1.75), "wave top, crest");
+        near(wave.point(0.4854, 0.0), (339.50, 34.79), "wave top, middle");
+        near(
+            wave.point(0.4854, 1.0),
+            (339.50, 259.79),
+            "wave bottom, middle",
+        );
+        // the cans are half-ellipses, vertical at the frame's edges: a point 6.5% along is only 40.75 px in, where `x = u w` puts it at 45.6 (PowerPoint's own bars sit
+        // 0.5 to 0.85 px further along the arc than its length says over the first half of the path and on it over the second, hence the wider margin)
+        let near_can = |got: (f32, f32), want: (f32, f32), what: &str| {
+            assert!(
+                (got.0 - want.0).abs() < 1.0 && (got.1 - want.1).abs() < 1.0,
+                "{what}: {got:?}, PowerPoint's {want:?}"
+            );
+        };
+        let can_up = guides(TextWarpPreset::CanUp, 85_714, 0);
+        near_can(can_up.point(0.0652, 0.0), (40.75, 22.81), "can up top");
+        near_can(can_up.point(0.1616, 1.0), (109.13, 269.04), "can up bottom");
+        near_can(
+            can_up.point(0.4854, 0.0),
+            (340.00, 0.25),
+            "can up top, centre",
+        );
+        let can_down = guides(TextWarpPreset::CanDown, 14_286, 0);
+        near_can(can_down.point(0.1281, 0.0), (85.25, 28.20), "can down top");
+        near_can(
+            can_down.point(0.4854, 1.0),
+            (340.00, 300.0),
+            "can down bottom, centre",
+        );
+        // an authored `adj` under a can's 66667 minimum is pinned: the band is two thirds of the frame, the arc a third
+        let pinned = guides(TextWarpPreset::CanUp, 30_000, 0);
+        let (top, bottom) = (pinned.point(0.5, 0.0), pinned.point(0.5, 1.0));
+        assert!(
+            (bottom.1 - top.1 - 200.0).abs() < 0.2,
+            "{top:?} .. {bottom:?}"
+        );
+        // a triangle's two straight paths: evenly along both (their lengths differ, the fractions do not)
+        let triangle = guides(TextWarpPreset::TriangleInverted, 50_000, 0);
+        near(triangle.point(0.1616, 0.0), (113.12, 0.0), "triangle top");
+        near(
+            triangle.point(0.1616, 1.0),
+            (113.12, 198.5),
+            "triangle bottom",
+        );
+    }
+
+    /// A long straight edge is cut into pieces before it is warped ([`warp_glyph_path`]): a bar as wide as the frame under `textWave1` comes out with its top edge ON the
+    /// wave all the way along -- PowerPoint's single bold "I" is a wave-shaped band -- where four mapped corners gave a parallelogram. Its closing edge is cut like the rest.
+    #[test]
+    fn warp_glyph_path_cuts_a_long_edge_into_pieces_that_follow_the_guides() {
+        let band = TextWarpBand {
             preset: TextWarpPreset::Wave1,
             adj: 12_500,
             band: 0,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
-        assert_eq!(
-            warp_glyph_path(
-                &mark(200.0),
-                wave,
-                50.0,
-                10.0,
-                Some((100.0, 400.0)),
-                700.0,
-                300.0
-            ),
-            warp_glyph_path(&mark(200.0), wave, 50.0, 10.0, None, 700.0, 300.0),
-            "a band preset keeps x and ignores the extent"
+        let guides = WarpGuides::new(band, 700.0, 300.0);
+        let bar = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 0.0),
+                GlyphPathCommand::LineTo(10.0, 0.0),
+                GlyphPathCommand::LineTo(10.0, 5.0),
+                GlyphPathCommand::LineTo(0.0, 5.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let line = WarpLineBox {
+            left: 0.0,
+            width: 10.0,
+            top: 0.0,
+            height: 5.0,
+            frame_origin: (0.0, 0.0),
+        };
+        let warped = warp_glyph_path(&bar, &guides, line);
+        let points: Vec<(f32, f32)> = warped
+            .commands
+            .iter()
+            .filter_map(|cmd| match *cmd {
+                GlyphPathCommand::MoveTo(x, y) | GlyphPathCommand::LineTo(x, y) => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            points.len() > 400,
+            "four edges of 700, 225, 700 and 225 px in 4 px pieces: {}",
+            points.len()
+        );
+        assert_eq!(warped.commands.last(), Some(&GlyphPathCommand::Close));
+        // no piece is longer than the piece length (give or take the wave's own stretch of a piece, whose count is taken off the chord between the edge's two ends)
+        for pair in points.windows(2) {
+            let length = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            assert!(length <= WARP_PIECE_PX * 1.1, "{length}");
+        }
+        // every point of the top edge is on the wave's top path (37.5 px in at the ends, 1.4 px at the crest, 73.6 at the trough), never on a chord across it
+        let top: Vec<(f32, f32)> = points.iter().copied().take_while(|p| p.0 < 699.9).collect();
+        let highest = top.iter().fold(f32::INFINITY, |acc, p| acc.min(p.1));
+        let lowest = top.iter().fold(f32::NEG_INFINITY, |acc, p| acc.max(p.1));
+        assert!(
+            (highest - 1.42).abs() < 0.3 && (lowest - 73.58).abs() < 0.3,
+            "{highest} .. {lowest}"
+        );
+        // the closing edge (the bar's left side) was cut too: the last point before `Close` is the contour's start
+        let last = points[points.len() - 1];
+        assert!((last.0 - points[0].0).abs() < 1e-3 && (last.1 - points[0].1).abs() < 1e-3);
+        // a curve is cut into sub-curves that end where the curve does
+        let arc = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 5.0),
+                GlyphPathCommand::QuadTo(5.0, -5.0, 10.0, 5.0),
+                GlyphPathCommand::CurveTo(8.0, 5.0, 2.0, 5.0, 0.0, 5.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let warped = warp_glyph_path(&arc, &guides, line);
+        let quads = warped
+            .commands
+            .iter()
+            .filter(|c| matches!(c, GlyphPathCommand::QuadTo(..)))
+            .count();
+        let cubics = warped
+            .commands
+            .iter()
+            .filter(|c| matches!(c, GlyphPathCommand::CurveTo(..)))
+            .count();
+        assert!(
+            quads > 100 && cubics > 100,
+            "{quads} quadratic and {cubics} cubic pieces"
+        );
+        let end_of_quads = warped
+            .commands
+            .iter()
+            .filter_map(|c| match *c {
+                GlyphPathCommand::QuadTo(_, _, x, y) => Some((x, y)),
+                _ => None,
+            })
+            .next_back()
+            .expect("quads");
+        let want = guides.point(1.0, 1.0);
+        assert!(
+            (end_of_quads.0 - want.0).abs() < 1e-2 && (end_of_quads.1 - want.1).abs() < 1e-2,
+            "{end_of_quads:?} vs {want:?}"
         );
     }
 
@@ -10844,6 +11314,8 @@ mod tests {
             preset: TextWarpPreset::DeflateInflate,
             adj: 24_108,
             band,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
         let centre = W / 2.0;
         let (upper0, lower0) = band(0).envelope_at(centre, W, H);
@@ -10888,6 +11360,8 @@ mod tests {
             preset,
             adj,
             band: 0,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         }
         .envelope_at(t * SLIDE2_W, SLIDE2_W, SLIDE2_H)
     }
@@ -10904,6 +11378,8 @@ mod tests {
                 preset,
                 adj,
                 band: 0,
+                align: TextWarpAlign::Centre,
+                frame_emu: (0, 0),
             }
             .envelope_at(t * W, W, H)
         };
@@ -10959,162 +11435,136 @@ mod tests {
         );
     }
 
-    /// The four wave presets' envelopes, against the ink PowerPoint
-    /// itself produced for `Test_Examples/pptx/lo_sd_tdf114848.pptx`
-    /// slide 2 — one shape per preset, each a single line in a
-    /// 296.70 x 96.94 px rect at 96 DPI with an empty `<a:avLst/>`.
-    ///
-    /// None of the four lines has a descender, so the line's own ink
-    /// bottom is its baseline and traces the band's `lower` curve
-    /// directly. See [`TextWarpBand::envelope_at`] for the full measured
-    /// table; this pins its four extremes plus the two rect-flush
-    /// identities the geometry turns on.
+    /// The four wave presets' and the two can presets' envelopes, against the ends of the sixteen upright bars PowerPoint itself warped in the rect `lo_sd_tdf114848`
+    /// slide 2 gives each of them (296.70 x 96.94 px, default `adj`; `report_warp_bars.py`). Every row is a bar side: `(x / w, top / h, bottom / h)` read off the export.
     #[test]
-    fn text_warp_wave_envelopes_match_powerpoints_own_ink_extents() {
-        let y1 = 0.125 * SLIDE2_H;
-        // `textWave1`: the trough a quarter of the way across puts the
-        // band's top edge flush with the rect's top (PowerPoint's ink
-        // bottom reads 0.748 h there, predicted h - 2*y1 = 0.750 h), and
-        // the crest three quarters across puts its bottom edge flush
-        // with the rect's bottom (measured 0.990 h).
-        let (upper, lower) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.25);
-        assert!(upper.abs() < 0.01, "wave1 trough upper {upper}");
-        assert!(
-            (lower - (SLIDE2_H - 2.0 * y1)).abs() < 0.01,
-            "wave1 trough lower {lower}"
-        );
-        let (_, lower) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.75);
-        assert!((lower - SLIDE2_H).abs() < 0.01, "wave1 crest lower {lower}");
-        // At either rect edge the wave is through zero, so the band sits
-        // squarely inside the rect: PowerPoint's own "T" bar starts at
-        // 80 px against this 79.6 (the rect's top edge is y = 67.5).
-        let (upper, _) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.0);
-        assert!((67.5 + upper - 79.62).abs() < 0.05, "wave1 left upper");
-        // The "1" apex, the rightmost full-height glyph on that line,
-        // reads 86 in PowerPoint's export.
-        let (upper, _) = slide2_band(TextWarpPreset::Wave1, 12_500, 0.9218);
-        assert!(
-            (67.5 + upper - 86.0).abs() < 1.0,
-            "wave1 '1' apex {}",
-            67.5 + upper
-        );
-
-        // `textWave2` is the same wave with the sign reversed: crest a
-        // quarter across (measured 0.990 h), trough three quarters
-        // (measured 0.753 h).
-        let (_, lower) = slide2_band(TextWarpPreset::Wave2, 12_500, 0.25);
-        assert!((lower - SLIDE2_H).abs() < 0.01, "wave2 crest lower {lower}");
-        let (_, lower) = slide2_band(TextWarpPreset::Wave2, 12_500, 0.75);
-        assert!(
-            (lower - (SLIDE2_H - 2.0 * y1)).abs() < 0.01,
-            "wave2 trough lower {lower}"
-        );
-
-        // The two double waves run the same band through two periods on
-        // a smaller inset: `adj1` 6500, so the trough bottoms out at
-        // h - 2*y1 = 0.870 h (measured 0.862 h on `textDoubleWave1`,
-        // 0.872 h on `textWave4`).
-        let y1d = 0.065 * SLIDE2_H;
-        for (preset, crest, trough) in [
-            (TextWarpPreset::DoubleWave1, 0.375, 0.125),
-            (TextWarpPreset::Wave4, 0.125, 0.375),
+    fn wave_and_can_envelopes_match_the_bars_powerpoint_warped() {
+        for (preset, adj, sides) in [
+            (
+                TextWarpPreset::Wave1,
+                12_500,
+                [
+                    (0.0632, 0.0623, 0.8125),
+                    (0.1917, 0.0078, 0.7557),
+                    (0.3552, 0.0427, 0.7927),
+                    (0.5144, 0.1350, 0.8854),
+                    (0.6783, 0.2229, 0.9729),
+                    (0.8405, 0.2402, 0.9903),
+                    (0.9366, 0.1916, 0.9414),
+                ],
+            ),
+            (
+                TextWarpPreset::Wave2,
+                12_500,
+                [
+                    (0.0632, 0.1907, 0.9409),
+                    (0.1917, 0.2450, 0.9955),
+                    (0.3552, 0.2101, 0.9587),
+                    (0.5144, 0.1185, 0.8673),
+                    (0.6783, 0.0303, 0.7794),
+                    (0.8405, 0.0119, 0.7627),
+                    (0.9366, 0.0624, 0.8117),
+                ],
+            ),
+            (
+                TextWarpPreset::DoubleWave1,
+                6_250,
+                [
+                    (0.0640, 0.0128, 0.8884),
+                    (0.1934, 0.0302, 0.9046),
+                    (0.3552, 0.1191, 0.9925),
+                    (0.5140, 0.0477, 0.9231),
+                    (0.6787, 0.0237, 0.8971),
+                    (0.8384, 0.1119, 0.9874),
+                    (0.9361, 0.1156, 0.9921),
+                ],
+            ),
+            (
+                TextWarpPreset::Wave4,
+                6_250,
+                [
+                    (0.0640, 0.1156, 0.9900),
+                    (0.1934, 0.0975, 0.9730),
+                    (0.3551, 0.0092, 0.8848),
+                    (0.5140, 0.0802, 0.9543),
+                    (0.6787, 0.1055, 0.9789),
+                    (0.8384, 0.0161, 0.8906),
+                    (0.9361, 0.0116, 0.8883),
+                ],
+            ),
+            (
+                TextWarpPreset::CanUp,
+                85_714,
+                [
+                    (0.0607, 0.0764, 0.9331),
+                    (0.1900, 0.0331, 0.8888),
+                    (0.3535, 0.0073, 0.8665),
+                    (0.5153, 0.0026, 0.8588),
+                    (0.6817, 0.0141, 0.8665),
+                    (0.8439, 0.0410, 0.8977),
+                    (0.9408, 0.0765, 0.9338),
+                ],
+            ),
+            (
+                TextWarpPreset::CanDown,
+                14_286,
+                [
+                    (0.0607, 0.0701, 0.9265),
+                    (0.1900, 0.1144, 0.9701),
+                    (0.3535, 0.1367, 0.9959),
+                    (0.5152, 0.1444, 1.0007),
+                    (0.6817, 0.1367, 0.9891),
+                    (0.8439, 0.1051, 0.9623),
+                    (0.9407, 0.0690, 0.9266),
+                ],
+            ),
         ] {
-            let (_, lower) = slide2_band(preset, 6_500, crest);
-            assert!(
-                (lower - SLIDE2_H).abs() < 0.01,
-                "{preset:?} crest lower {lower}"
-            );
-            let (upper, lower) = slide2_band(preset, 6_500, trough);
-            assert!(upper.abs() < 0.01, "{preset:?} trough upper {upper}");
-            assert!(
-                (lower - (SLIDE2_H - 2.0 * y1d)).abs() < 0.01,
-                "{preset:?} trough lower {lower}"
-            );
-            // Two periods, not one: the second period repeats the first.
-            let (_, first) = slide2_band(preset, 6_500, crest);
-            let (_, second) = slide2_band(preset, 6_500, crest + 0.5);
+            for (t, top, bottom) in sides {
+                let (upper, lower) = slide2_band(preset, adj, t);
+                // a third of a pixel of measurement and a fifth of model: 0.8 px
+                assert!(
+                    (upper / SLIDE2_H - top).abs() < 0.008,
+                    "{preset:?} top at {t}: {} h, PowerPoint's {top} h",
+                    upper / SLIDE2_H
+                );
+                assert!(
+                    (lower / SLIDE2_H - bottom).abs() < 0.008,
+                    "{preset:?} bottom at {t}: {} h, PowerPoint's {bottom} h",
+                    lower / SLIDE2_H
+                );
+            }
+        }
+        // the two double waves run two periods: the second repeats the first
+        for preset in [TextWarpPreset::DoubleWave1, TextWarpPreset::Wave4] {
+            let (_, first) = slide2_band(preset, 6_250, 0.2);
+            let (_, second) = slide2_band(preset, 6_250, 0.7);
             assert!((first - second).abs() < 0.01, "{preset:?} second period");
         }
+        // an `adj` past ECMA's pin is pinned: a wave's band never crosses itself, a can's band is never under two thirds of the rect
+        let (upper, lower) = slide2_band(TextWarpPreset::Wave1, 90_000, 0.0);
+        assert!((upper - 0.2 * SLIDE2_H).abs() < 0.01 && (lower - 0.8 * SLIDE2_H).abs() < 0.01);
+        let (upper, lower) = slide2_band(TextWarpPreset::CanUp, 30_000, 0.5);
+        assert!(
+            (lower - upper - SLIDE2_H * 2.0 / 3.0).abs() < 0.01,
+            "{upper} .. {lower}"
+        );
+        // past the rect's own edges a can has no arc: the band stays where it ends
+        let (inside, _) = slide2_band(TextWarpPreset::CanUp, 85_714, 0.0);
+        let (outside, _) = slide2_band(TextWarpPreset::CanUp, 85_714, -0.1);
+        assert!((inside - outside).abs() < 0.01);
     }
 
-    /// `textCanUp`/`textCanDown`'s envelopes, against the same slide's
-    /// "Can Up" and "Can Down" shapes.
-    ///
-    /// "Can Down" has no descender, so its ink bottom is its baseline
-    /// and gives `lower` directly; "Can Up"'s `p` does, and gives
-    /// `lower` at its own column. Both shapes' rects are the same
-    /// 296.70 x 96.94 px, at y = 390.0 and y = 382.5 respectively.
-    #[test]
-    fn text_warp_can_envelopes_match_powerpoints_own_ink_extents() {
-        // Flush with the rect's own bottom at the centre, sagging `a`
-        // above it at either edge (PowerPoint: 0.995 h at t = 0.60 and
-        // 0.905 h at t = 0.04).
-        let a = 0.095 * SLIDE2_H;
-        let (_, lower) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.5);
-        assert!((lower - SLIDE2_H).abs() < 0.01, "candown centre {lower}");
-        let (_, lower) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.0);
-        assert!(
-            (lower - (SLIDE2_H - a)).abs() < 0.01,
-            "candown left {lower}"
-        );
-        // Its two capitals reach the band's top edge: the `C` at 388 and
-        // the `D` at 396 in PowerPoint's own export (rect top 382.5).
-        let (upper, _) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.045);
-        assert!(
-            (382.5 + upper - 388.0).abs() < 1.0,
-            "candown 'C' {}",
-            382.5 + upper
-        );
-        let (upper, _) = slide2_band(TextWarpPreset::CanDown, 9_500, 0.44);
-        assert!(
-            (382.5 + upper - 396.0).abs() < 1.0,
-            "candown 'D' {}",
-            382.5 + upper
-        );
-
-        // `textCanUp` is that mirrored: flush with the rect's own top at
-        // the centre (PowerPoint's `U` reads row 390 against a rect top
-        // of 390.0), `a` below it at either edge.
-        let (upper, _) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.5);
-        assert!(upper.abs() < 0.01, "canup centre {upper}");
-        let (upper, _) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.60);
-        assert!(
-            (390.0 + upper - 390.0).abs() < 1.0,
-            "canup 'U' {}",
-            390.0 + upper
-        );
-        // Its `p` descender reaches the band's own bottom edge, measured
-        // at row 476.
-        let (_, lower) = slide2_band(TextWarpPreset::CanUp, 9_500, 0.80);
-        assert!(
-            (390.0 + lower - 476.0).abs() < 1.5,
-            "canup 'p' {}",
-            390.0 + lower
-        );
-        // The two are exact reflections of one another, which is what
-        // the measurement found rather than something imposed on it.
-        for i in 0..=10u8 {
-            let t = f32::from(i) / 10.0;
-            let (up_u, up_l) = slide2_band(TextWarpPreset::CanUp, 9_500, t);
-            let (dn_u, dn_l) = slide2_band(TextWarpPreset::CanDown, 9_500, t);
-            assert!((up_u - (SLIDE2_H - dn_l)).abs() < 0.01, "mirror upper {t}");
-            assert!((up_l - (SLIDE2_H - dn_u)).abs() < 0.01, "mirror lower {t}");
-        }
-    }
-
-    /// Every wave preset's band keeps a constant height across the whole
-    /// rect — the four curves translate the band, they do not squeeze
-    /// it. That is what lets one line keep one size across the shape,
-    /// and it is the property the measured crest/trough pairs imply.
+    /// Every wave and can preset's band keeps a constant height across the whole rect -- the curves translate the band, they do not squeeze it: three quarters of the
+    /// rect for the one-period waves, seven eighths for the two-period ones, six sevenths for the cans.
     #[test]
     fn text_warp_wave_and_can_bands_keep_a_constant_height() {
         for (preset, adj, expect) in [
             (TextWarpPreset::Wave1, 12_500, 0.750 * SLIDE2_H),
             (TextWarpPreset::Wave2, 12_500, 0.750 * SLIDE2_H),
-            (TextWarpPreset::DoubleWave1, 6_500, 0.870 * SLIDE2_H),
-            (TextWarpPreset::Wave4, 6_500, 0.870 * SLIDE2_H),
-            (TextWarpPreset::CanUp, 9_500, 0.863 * SLIDE2_H),
-            (TextWarpPreset::CanDown, 9_500, 0.863 * SLIDE2_H),
+            (TextWarpPreset::DoubleWave1, 6_250, 0.875 * SLIDE2_H),
+            (TextWarpPreset::Wave4, 6_250, 0.875 * SLIDE2_H),
+            (TextWarpPreset::CanUp, 85_714, 0.857_14 * SLIDE2_H),
+            (TextWarpPreset::CanDown, 14_286, 0.857_14 * SLIDE2_H),
         ] {
             for i in 0..=20u8 {
                 let t = f32::from(i) / 20.0;
@@ -11139,6 +11589,8 @@ mod tests {
             preset: TextWarpPreset::DeflateInflate,
             adj: 24_108,
             band,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
         let height = |b: TextWarpBand, x: f32| {
             let (u, l) = b.envelope_at(x, W, H);
@@ -11157,62 +11609,93 @@ mod tests {
         );
     }
 
-    /// [`warp_glyph_path`]'s own contract: a point at the top of the run's
-    /// line box lands on the band's upper curve, one at the bottom on its
-    /// lower curve, and `x` never moves.
+    /// [`warp_glyph_path`]'s own contract: a point at the top of the line's box lands on the band's top path, one at the bottom on its bottom path, the frame's width
+    /// standing for the line box's (`left`, `width`).
     #[test]
-    fn warp_glyph_path_maps_the_line_box_onto_its_band_and_leaves_x_alone() {
+    fn warp_glyph_path_maps_the_line_box_onto_its_band() {
         const W: f32 = 755.9;
         const H: f32 = 453.5;
         let band = TextWarpBand {
             preset: TextWarpPreset::DeflateInflate,
             adj: 24_108,
             band: 1,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
-        // A line box from y=300 to y=400, i.e. top 300, height 100.
+        let guides = WarpGuides::new(band, W, H);
+        // A line box 1000 wide from x = 200 and from y = 300 to y = 400: the frame's centre line is x = 700.
+        let line = WarpLineBox {
+            left: 200.0,
+            width: 1000.0,
+            top: 300.0,
+            height: 100.0,
+            frame_origin: (0.0, 0.0),
+        };
         let path = GlyphPath {
             commands: vec![
-                GlyphPathCommand::MoveTo(400.0, 300.0),
-                GlyphPathCommand::LineTo(400.0, 400.0),
-                GlyphPathCommand::LineTo(400.0, 350.0),
-                GlyphPathCommand::Close,
+                GlyphPathCommand::MoveTo(700.0, 300.0),
+                GlyphPathCommand::MoveTo(700.0, 400.0),
+                GlyphPathCommand::MoveTo(700.0, 350.0),
             ],
         };
-        let warped = warp_glyph_path(&path, band, 300.0, 100.0, None, W, H);
-        let (upper, lower) = band.envelope_at(400.0, W, H);
+        let warped = warp_glyph_path(&path, &guides, line);
+        let (upper, lower) = band.envelope_at(W / 2.0, W, H);
         match (&warped.commands[0], &warped.commands[1], &warped.commands[2]) {
             (
                 GlyphPathCommand::MoveTo(x0, y0),
-                GlyphPathCommand::LineTo(x1, y1),
-                GlyphPathCommand::LineTo(x2, y2),
+                GlyphPathCommand::MoveTo(x1, y1),
+                GlyphPathCommand::MoveTo(x2, y2),
             ) => {
-                assert!((x0 - 400.0).abs() < 1e-3, "x must not move: {x0}");
-                assert!((x1 - 400.0).abs() < 1e-3, "x must not move: {x1}");
-                assert!((x2 - 400.0).abs() < 1e-3, "x must not move: {x2}");
-                assert!((y0 - upper).abs() < 1e-3, "box top -> band top: {y0} vs {upper}");
-                assert!((y1 - lower).abs() < 1e-3, "box bottom -> band bottom: {y1} vs {lower}");
+                // by symmetry the centre of both paths is the centre of the frame
+                assert!((x0 - W / 2.0).abs() < 0.05, "{x0}");
+                assert!((x1 - W / 2.0).abs() < 0.05, "{x1}");
+                assert!((x2 - W / 2.0).abs() < 0.05, "{x2}");
+                assert!(
+                    (y0 - upper).abs() < 0.05,
+                    "box top -> band top: {y0} vs {upper}"
+                );
+                assert!(
+                    (y1 - lower).abs() < 0.05,
+                    "box bottom -> band bottom: {y1} vs {lower}"
+                );
                 let mid = upper + (lower - upper) / 2.0;
-                assert!((y2 - mid).abs() < 1e-3, "box middle -> band middle: {y2} vs {mid}");
+                assert!(
+                    (y2 - mid).abs() < 0.05,
+                    "box middle -> band middle: {y2} vs {mid}"
+                );
             }
             other => panic!("unexpected warped commands: {other:?}"),
         }
     }
 
-    /// A degenerate (zero-height) line box cannot produce a fraction, so
-    /// the outline comes back untouched rather than collapsed onto the
-    /// band's own upper curve -- REL-REQ-5: degrade, never fabricate.
+    /// A degenerate (zero-height or zero-width) line box cannot produce a fraction, so the outline comes back untouched rather than collapsed onto a guide path --
+    /// REL-REQ-5: degrade, never fabricate.
     #[test]
     fn warp_glyph_path_leaves_a_degenerate_line_box_untouched() {
         let band = TextWarpBand {
             preset: TextWarpPreset::DeflateInflate,
             adj: 24_108,
             band: 0,
+            align: TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
+        let guides = WarpGuides::new(band, 100.0, 100.0);
         let path = GlyphPath {
             commands: vec![GlyphPathCommand::MoveTo(10.0, 20.0)],
         };
-        let warped = warp_glyph_path(&path, band, 20.0, 0.0, None, 100.0, 100.0);
-        assert_eq!(warped.commands, path.commands);
+        for (width, height) in [(50.0, 0.0), (0.0, 50.0)] {
+            let line = WarpLineBox {
+                left: 0.0,
+                width,
+                top: 20.0,
+                height,
+                frame_origin: (0.0, 0.0),
+            };
+            assert_eq!(
+                warp_glyph_path(&path, &guides, line).commands,
+                path.commands
+            );
+        }
     }
 
     /// The ink extent a warp band is handed is the curve's own extreme,

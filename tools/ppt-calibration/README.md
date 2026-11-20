@@ -210,6 +210,26 @@ in DEVICE space over the warped ink's bounding box: the bands stay straight whil
 blend in plain sRGB). Carried by `xenon_core::render::run_text_gradient_paint` and `xenon_raster::backend::TextGradientPaint`. The same lab showed the engine's warped letters
 overshooting their band: see the next entry.
 
+WordArt line fit and guide paths (`gen_warp_decks.py OUT CASES.json` with `warp_cases_fit.json`, `warp_cases_bars.json` or `warp_cases_span.json`; export with
+`export_slides.ps1 -SkipFailed`, because PowerPoint itself cannot save one of the bar slides -- sixteen bars under `textWave1` at `adj` 20000; `report_warp_fit.py EXPORT_DIR
+CASES.json [--spans]`, `report_warp_bars.py EXPORT_DIR CASES.json`). Three decks, three questions.
+*The fit* (`warp_cases_fit.json`: rows of H, I, T, L, J, A, with and without spaces, at 14 to 72 pt, `wrap` none and square, insets 0 to 48 px, one and two lines, three
+alignments, Arial Bold and Arial Black): PowerPoint lays the line out as ordinary text at its AUTHORED size -- pens on whole pixels, unhinted outlines at the rounded em -- and
+stretches the laid-out line's INK edge to edge over the shape's exact rectangle, across (first letter's left ink edge to last letter's right one, a leading or trailing space
+counting for its advance) and down (the ink's top and bottom onto the band); insets, wrap mode and font size move nothing. Several lines share one scale, the widest line's ink
+being the frame's width, a narrower one sitting by its alignment.
+*The guide paths* (`warp_cases_bars.json`: sixteen upright bars per line under every band preset, in 700 x 300 and 500 x 400 px frames and in the corpus's own): a point `u`
+along the line and `v` down its ink lands `v` of the way along the STRAIGHT segment from the top path's point at `u` to the bottom path's, each taken by ARC LENGTH (every bar
+side is straight to 0.06 px; `x = u w` is 1.5 to 8 px off on a curve), so letters LEAN wherever the two paths differ in shape. The paths are ECMA-376's: `textDeflateInflate`'s
+quadratic, the waves' one cubic per period (`adj1` 12500 / 6250), the cans' half-ellipse (`adj` 85714 / 14286, pinned to 66667..100000 / 0..33333), the triangles' two segments.
+*The 48/49 state* (`warp_cases_span.json`: `textPlain` at every whole pixel width from 780 to 905 and fourteen fractional ones, `textTriangleInverted` and `textDeflateInflate`
+over 76 frames): PowerPoint walks a guide path in 49 equal steps, from single-precision points and a double-precision length `L`, and loses the last step whenever
+`(L / 49) * 49` rounds to more than `L`; the line is then spread over 48/49 of the path (18 px short at the end of a 900 px line). For straight paths the test reproduces every
+state measured -- the 20 short whole-pixel widths (residues 2, 5, 15, 18, 25, 28, 38, 41 modulo 49, from 784 px up) among 151, and 84 of 84 paths of the triangle sweep, the
+two-segment ones included. A CURVED path's `L` comes from PowerPoint's own flattening: uniform subdivision in 2 to 1024 pieces, de Casteljau halving and forward differencing,
+in single and double precision, were all tried against 76 measured curve states and none does better than calling every curve whole (9 of 76 wrong). Carried by
+`xenon_raster::backend::WarpGuides`, `GuidePath::cut_short`, `WarpLineBox` and `xenon_raster::render::warp_line_inks`.
+
 Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
 last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
 box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the

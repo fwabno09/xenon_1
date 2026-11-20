@@ -16,6 +16,10 @@
 //! their edges (the outlines are another matter, and an open one on this slide). The pattern is a field of
 //! saturated dots about twelve pixels across, so a point that lands on the wrong part of it is off by 50 code
 //! values or more; 31 of the 64 were within 40 on every channel before the period was fixed.
+//!
+//! Twenty-eight of the sixty-four were re-pinned when the WordArt line fit moved this slide's letters (rule 58 of
+//! `docs/PROGRESS.md`): a point has to be inside the glyph in the engine's render too, and those no longer were.
+//! The new points were chosen by that geometric rule alone, their colours read from the export like the rest.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -79,40 +83,40 @@ fn px(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 3] {
 
 /// `(x, y, the export's RGB)`, sorted by row.
 const TEXTURE_PINS: [(u32, u32, [u8; 3]); 64] = [
-    (190, 80, [234, 140, 175]),
-    (340, 99, [163, 182, 115]),
-    (386, 103, [154, 130, 179]),
-    (445, 109, [253, 96, 136]),
-    (664, 113, [211, 175, 249]),
-    (558, 117, [191, 189, 93]),
+    (191, 82, [206, 199, 83]),
+    (262, 90, [184, 115, 71]),
+    (490, 110, [205, 150, 209]),
     (255, 121, [249, 96, 136]),
     (379, 124, [252, 243, 104]),
-    (323, 127, [247, 237, 103]),
+    (543, 127, [177, 150, 201]),
     (500, 130, [252, 242, 102]),
+    (718, 130, [136, 190, 114]),
     (195, 134, [234, 135, 193]),
+    (261, 134, [251, 162, 85]),
+    (436, 137, [197, 124, 161]),
     (615, 137, [250, 138, 198]),
-    (276, 143, [252, 141, 202]),
+    (700, 139, [196, 178, 215]),
     (189, 149, [145, 129, 225]),
     (552, 155, [78, 215, 169]),
-    (546, 163, [190, 174, 78]),
-    (674, 185, [249, 97, 136]),
+    (681, 192, [157, 103, 52]),
+    (416, 234, [158, 251, 100]),
     (597, 239, [243, 237, 102]),
-    (426, 262, [246, 237, 103]),
+    (344, 270, [253, 162, 86]),
     (599, 283, [79, 245, 163]),
     (353, 292, [175, 225, 119]),
     (472, 297, [165, 124, 72]),
+    (554, 299, [220, 109, 111]),
     (334, 302, [252, 96, 137]),
+    (361, 305, [185, 171, 117]),
     (380, 305, [252, 242, 103]),
     (376, 308, [243, 232, 104]),
+    (536, 308, [53, 144, 209]),
     (444, 311, [182, 121, 83]),
-    (420, 314, [84, 132, 193]),
-    (440, 317, [250, 161, 84]),
-    (441, 321, [197, 165, 233]),
-    (272, 325, [253, 141, 203]),
-    (353, 329, [224, 176, 81]),
-    (295, 333, [204, 166, 144]),
-    (213, 339, [196, 173, 123]),
-    (431, 343, [97, 185, 189]),
+    (343, 314, [88, 138, 138]),
+    (254, 315, [249, 139, 198]),
+    (589, 325, [202, 169, 233]),
+    (482, 335, [236, 135, 178]),
+    (96, 347, [248, 236, 102]),
     (478, 348, [247, 96, 134]),
     (526, 353, [214, 170, 208]),
     (530, 359, [240, 157, 82]),
@@ -120,34 +124,34 @@ const TEXTURE_PINS: [(u32, u32, [u8; 3]); 64] = [
     (703, 370, [52, 232, 163]),
     (809, 374, [232, 102, 127]),
     (681, 378, [240, 156, 85]),
-    (274, 383, [254, 141, 203]),
+    (199, 386, [211, 176, 246]),
     (140, 387, [211, 174, 246]),
     (139, 391, [198, 128, 66]),
     (602, 395, [236, 135, 178]),
+    (534, 396, [212, 176, 247]),
     (639, 400, [43, 148, 211]),
-    (481, 404, [64, 184, 127]),
+    (163, 404, [176, 169, 74]),
     (536, 409, [225, 129, 125]),
     (536, 413, [158, 250, 102]),
-    (106, 417, [242, 158, 83]),
+    (409, 415, [241, 157, 83]),
     (535, 421, [97, 177, 239]),
-    (428, 425, [185, 204, 112]),
+    (480, 423, [251, 241, 102]),
     (372, 428, [114, 140, 69]),
+    (198, 430, [245, 235, 101]),
     (552, 431, [188, 172, 82]),
-    (105, 435, [197, 164, 233]),
+    (637, 435, [251, 242, 103]),
     (555, 438, [243, 135, 193]),
     (658, 442, [31, 162, 237]),
-    (279, 446, [115, 116, 200]),
-    (360, 450, [248, 156, 96]),
+    (708, 443, [208, 176, 247]),
     (555, 453, [83, 242, 122]),
-    (215, 459, [61, 165, 231]),
+    (144, 457, [156, 241, 98]),
     (105, 465, [229, 231, 117]),
     (789, 480, [244, 128, 112]),
-    (767, 524, [46, 166, 243]),
 ];
 
 /// The texture on the glyph interiors lands where PowerPoint's does: the tile repeats at a whole-pixel period (60 px, not the 60.16 its
 /// physical size works out to) from the shape's exact corner, so the pattern does not drift across the line. Every pin is within 30 code
-/// values on every channel (the render is within 20 at all of them, mean 3.8) where the 60.16 px period missed 33 of the 64 by more than 40.
+/// values on every channel (the render is within 21 at all of them, mean 3.5) where the 60.16 px period missed half of the points first pinned by more than 40.
 #[test]
 fn real_world_word_art_picture_fill_repeats_at_powerpoints_whole_pixel_period() {
     let Some(bytes) = test_examples_pptx_or_skip(WORD_ART) else {

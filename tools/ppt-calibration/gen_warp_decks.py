@@ -6,7 +6,9 @@ usage: python -I gen_warp_decks.py OUT_DIR [CASES.json]
 
 CASES.json is a list of {"name", "prst", "adj" (optional, 1/1000 %), "w", "h" (frame, px), "text" (default 10 H's), "sz" (pt, default 72), "lines" (optional list of
 strings, one paragraph each), "tail" (optional text of a second run appended to every paragraph, e.g. " "),
-"lIns" / "tIns" / "rIns" / "bIns" (EMU, default 0), "face" (default Arial), "bold" (0/1, default 1), "autofit" ("sp", "norm" or default noAutofit)}; without it the built-in triangle set below is written. The slide is 960 x 720 px; the frame sits at (130, 200).
+"lIns" / "tIns" / "rIns" / "bIns" (EMU, default 0), "face" (default Arial), "bold" (0/1, default 1), "autofit" ("sp", "norm" or default noAutofit), "wrap" ("none" by
+default, or "square"), "algn" (paragraph alignment, default "ctr"), "x" / "y" (the frame's corner, px, default 130 / 200)}; without it the built-in triangle set below is
+written. The slide is 960 x 720 px.
 """
 import io
 import json
@@ -44,10 +46,10 @@ SLIDE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 SHAPE = """    <p:sp><p:nvSpPr><p:cNvPr id="2" name="Warp"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
 <p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>
-<p:txBody><a:bodyPr wrap="none" lIns="{lins}" tIns="{tins}" rIns="{rins}" bIns="{bins}" anchor="ctr" anchorCtr="0"><a:prstTxWarp prst="{prst}"><a:avLst>{adj}</a:avLst></a:prstTxWarp>{autofit}</a:bodyPr><a:lstStyle/>
+<p:txBody><a:bodyPr wrap="{wrap}" lIns="{lins}" tIns="{tins}" rIns="{rins}" bIns="{bins}" anchor="ctr" anchorCtr="0"><a:prstTxWarp prst="{prst}"><a:avLst>{adj}</a:avLst></a:prstTxWarp>{autofit}</a:bodyPr><a:lstStyle/>
 {paras}</p:txBody></p:sp>
 """
-PARA = """<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="{sz}" b="{bold}" dirty="0"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>{text}</a:t></a:r>{tail}</a:p>
+PARA = """<a:p><a:pPr algn="{algn}"/><a:r><a:rPr lang="en-US" sz="{sz}" b="{bold}" dirty="0"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>{text}</a:t></a:r>{tail}</a:p>
 """
 TAIL = """<a:r><a:rPr lang="en-US" sz="{sz}" b="{bold}" dirty="0"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="{face}"/></a:rPr><a:t>{text}</a:t></a:r>"""
 
@@ -59,9 +61,10 @@ def slide_xml(case):
     face = case.get("face", "Arial")
     bold = case.get("bold", 1)
     tail = TAIL.format(sz=sz, text=escape(case["tail"]), face=face, bold=bold) if case.get("tail") else ""
-    paras = "".join(PARA.format(sz=sz, text=escape(t), tail=tail, face=face, bold=bold) for t in lines)
+    paras = "".join(PARA.format(sz=sz, text=escape(t), tail=tail, face=face, bold=bold, algn=case.get("algn", "ctr")) for t in lines)
     shape = SHAPE.format(
-        x=130 * EMU_PER_PX, y=200 * EMU_PER_PX, cx=case["w"] * EMU_PER_PX, cy=case["h"] * EMU_PER_PX, prst=case["prst"], adj=adj, paras=paras,
+        x=round(case.get("x", 130) * EMU_PER_PX), y=round(case.get("y", 200) * EMU_PER_PX), cx=round(case["w"] * EMU_PER_PX), cy=round(case["h"] * EMU_PER_PX),
+        prst=case["prst"], adj=adj, paras=paras, wrap=case.get("wrap", "none"),
         autofit={"sp": "<a:spAutoFit/>", "norm": "<a:normAutofit/>"}.get(case.get("autofit"), "<a:noAutofit/>"),
         lins=case.get("lIns", 0), tins=case.get("tIns", 0), rins=case.get("rIns", 0), bins=case.get("bIns", 0)
     )

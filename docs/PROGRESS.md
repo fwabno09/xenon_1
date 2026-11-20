@@ -4,6 +4,46 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **WordArt is laid out the way PowerPoint lays it out: the line set as ordinary text at its authored size, its INK stretched edge to edge over the shape's
+  exact rectangle, every point hung between the band's two guide paths at their ARC-LENGTH fraction, 48/49 of a path PowerPoint cuts short (rule 58): 3 slides,
+  all better; `lo_oox_tdf139618_WordArtBitmapFill` 7.8530 -> 5.9031, `lo_sd_tdf114848` 4.3873 -> 3.0523, `lo_sd_tdf114848` slide 2 3.9953 -> 2.9791; corpus
+  481.909 -> 477.608** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What it was**: the engine scaled a warped shape's FONT until
+  the widest line's ADVANCE was the frame's width, then moved each outline point up or down between two curves read at its own `x`. PowerPoint does neither.
+  **Labs** (`tools/ppt-calibration`, 319 slides in three decks; `gen_warp_decks.py` gained `wrap`, `algn`, `x`, `y`; `export_slides.ps1` gained `-SkipFailed`,
+  because PowerPoint itself cannot save sixteen bars under `textWave1` at `adj` 20000): (1) **the fit** (`warp_cases_fit.json`, `report_warp_fit.py`): rows of
+  H, I, T, L, J, A in a 700 x 300 px frame have their ink on 0.00 .. 700.00 and 0 .. 300 at every size from 14 to 72 pt, with `wrap` none or square and insets
+  of 0 to 48 px (the engine: 17.75 .. 681.19 for four H's); a leading or trailing space counts for its advance; the letters keep the pens of the AUTHORED-size
+  layout, whole pixels there (four I's 27 : 26 : 27 apart at 72 pt, 5 : 5 : 6 at 14 pt, so 187, 187 and 224 px in the frame) with unhinted outlines at the
+  rounded em; several lines share ONE scale, the widest line's ink being the frame's width and a narrower one sitting by its alignment. (2) **the guide paths**
+  (`warp_cases_bars.json`, `report_warp_bars.py`): sixteen upright bars per line; every bar side is straight to 0.06 px and runs from the top path's point to
+  the bottom path's point at the same ARC-LENGTH fraction, to 0.1 - 0.5 px, where `x = u w` is 1.5 to 8 px off: letters LEAN wherever the two paths differ (the
+  foot of a `textDeflateInflate` letter a quarter along sits 4 px left of its head in 700 px). The paths are ECMA-376's own: the waves are ONE cubic per period
+  (not two parabolas; `adj1` 6250 for the two-period presets, not 6500) and the cans are HALF-ELLIPSES, vertical at the frame's edges, `adj` 85714 / 14286
+  pinned to 66667..100000 / 0..33333 (not a parabola with `adj1` 9500: 10 px off near the edges). (3) **the 48/49 state** (`warp_cases_span.json`): on some
+  frames PowerPoint spreads the line over 48/49 of a path, which rule 56 had recorded for the rings as having no rule. It has one: PowerPoint walks a guide path
+  in 49 equal steps, from single-precision points and a double-precision length `L`, and loses the last step whenever `(L / 49) * 49` rounds to MORE than `L`.
+  For straight paths that test reproduces every state measured: `textPlain` at each whole pixel width from 780 to 905 is short at exactly 786, 789, 799, 802,
+  809, 812, 822, 825, 835, 838, 848, 851, 858, 861, 871, 874, 884, 887, 897, 900 (the residues 2, 5, 15, 18, 25, 28, 38, 41 modulo 49) and never under 784 px,
+  151 widths of 151, and a triangle's two-segment path follows it with its length summed from single-precision points, 84 paths of 84. A CURVED path's `L` comes
+  from PowerPoint's own flattening: uniform subdivision in 2 to 1024 pieces, de Casteljau halving and forward differencing, single and double precision, were
+  tried against 76 measured curve states and none beats calling every curve whole (9 of 76 wrong), so curves are taken whole and the rings keep rule 56's 48/49.
+  **Code**: `xenon-raster` `backend.rs` `WarpGuides` / `GuidePath` (each band's two paths sampled at 513 points, walked by arc length, `cut_short` for straight
+  ones from `TextWarpBand::frame_emu`), `WarpLineBox`, `warp_glyph_path` (every segment cut into pieces of at most 4 px AFTER the map: a single bold I under
+  `textWave1` is a wave-shaped band in PowerPoint, a parallelogram from four mapped corners), `TextWarpAlign`; `render.rs` `warp_line_inks` (each warped line's
+  ink measured across ALL its runs before any is painted, with the pens and the fitted outlines it is painted with -- the old probe measured the unfitted
+  outline, one run at a time), whole-pixel pens for warped runs, the shape's EXACT rectangle from its 1/256 px quad, a warped shadow offset after the warp;
+  `xenon-core` `text.rs` resolves WordArt text at its authored size (`word_art_fit_pct1000` and its five helpers are gone). **On the labs**, engine against
+  PowerPoint (blurred mean absolute difference, summed): the 38-frame triangle sweep 55.9 -> 4.1, the corpus's own frames with bars and with the corpus's words
+  31.6 -> 6.1, the 18 bar cases 389.0 -> 75.4, of which 40.6 is `textPlain` (still unmodelled: one band for the whole block of lines, and the face is what
+  blocks it) and 24.0 two can frames whose curve PowerPoint cut short. **Corpus, all 3,383 points: 3,380 byte-identical, 3 changed, all better** (LibreOffice
+  has 12.10, 14.01 and 9.94 on them). What is left on them: `tdf139618`'s middle curve is one PowerPoint cut short (matching it would take the slide to 5.35)
+  and its Arial Black is a much heavier face than its stand-in; the run OUTLINES (`a:ln` on the runs, drawn nowhere yet: 4 scored slides author a visible one);
+  the triangle's shadow. **Tests**: 8 new (`backend.rs`: PowerPoint's short widths and the corpus frame's own, bar sides on their guide paths for five presets,
+  a long edge cut into pieces that follow the wave, the wave and can envelopes against 42 measured bar ends; `render.rs`: ink edge to edge, a trailing space,
+  one line over four at three alignments; `tests/render_wordart_fit_e2e.rs`: 15 pixels of PowerPoint's export on `tdf139618`, 8 on `tdf114848` slide 1, the six
+  words' first columns on slide 2), 7 reworked for the new map (among them `render_text_picture_tile_e2e.rs`, 28 of whose 64 texture points were no longer
+  inside the moved letters and were re-pinned from the export by the same geometric rule: the engine is within 21 levels at all 64, mean 3.5), 7 retired with
+  the code or the curves they pinned. Full workspace WITH the corpus linked: 3,627 pass, the same 11 failing names as at the parent (3,626 before).
 - **Gradient-filled text is filled with its gradient: ONE gradient laid over the run's whole line, or over the frame for a line a WordArt warp bends (rule 57):
   2 slides, both better; `lo_sd_tdf114848` slide 2 5.2117 -> 3.9953; corpus 483.166 -> 481.909** (branch `fidelity/vertical-glyph-fit`, on the entries below;
   not merged). **What it is**: a run with an `a:rPr/a:gradFill` was painted in the gradient's MEAN colour (`run_direct_gradient_mean_color`), every letter of

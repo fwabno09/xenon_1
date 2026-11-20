@@ -29,7 +29,7 @@ use xenon_raster::backend::{
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     GlowPaint, LinearGradient, PathGradient, ReflectionPaint, Rgba8, ShadowPaint, SoftEdgePaint,
     StrokeStyle, TextGradientPaint, TextImageFill,
-    TextWarpBand,
+    TextWarpAlign, TextWarpBand,
 };
 use xenon_raster::backend::TileRect as RasterTileRect;
 use xenon_raster::render::{
@@ -1359,10 +1359,8 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     //
-    // Resolved BEFORE the text runs, not after: a WordArt shape's own
-    // fit-to-rect solve needs the same `+mn-lt` slot to measure against
-    // the face it will actually paint with (`xenon_core::text::
-    // word_art_run_face`). Nothing else in the resolve moved.
+    // Resolved before the text runs because their entry point takes it (it no longer reads it: a WordArt shape's text is resolved at its authored size like any
+    // other's, and the painter stretches it); the run styles below are what read it.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let mut text_runs = resolve_slide_text_runs_with_chain_and_fonts(
         &lifted.tree,
@@ -1470,39 +1468,15 @@ pub fn resolve_slide_scene_with_theme(
     // their glyphs with. Both are empty for every deck that authors
     // neither, which is every deck in the corpus but a handful.
     let text_warps = crate::text::resolve_slide_text_warps(&lifted.tree);
-    // **A shape whose paragraphs paint into a WordArt envelope does not
-    // wrap**, which is what `crate::text::widest_paragraph_advance_emu`'s
-    // own doc comment already states as the premise of the fit it
-    // computes: each paragraph occupies one envelope band, one line.
-    // `TextInsets::wrap_none` is exactly the "one line per paragraph,
-    // allowed to overflow the box" contract that describes, so it carries
-    // this too rather than a second near-identical flag.
+    // **A shape whose paragraphs paint into a WordArt envelope does not wrap**: each paragraph occupies one envelope band, one line (the warp band is joined on
+    // `(shape, paragraph_index)` and a wrapped line's `line_index` is a running per-shape counter, so a WordArt paragraph that wrapped would land in the wrong band).
+    // `TextInsets::wrap_none` is exactly the "one line per paragraph, allowed to overflow the box" contract that describes, so it carries this too rather than a second
+    // near-identical flag. The text is resolved at its AUTHORED size and the painter stretches each laid-out line onto its band
+    // (`xenon_raster::backend::WarpLineBox`): where the line sits in the box, and whether it fits it, no longer shows.
     //
-    // Not a cosmetic tidy -- without it the engine is internally
-    // inconsistent. `word_art_fit_pct1000` scales the font so the widest
-    // paragraph's advance equals the shape's own `a:ext@cx`, deliberately
-    // **not** subtracting the insets (its own doc comment has the
-    // measurement: PowerPoint fits WordArt to the shape rect itself).
-    // `build_glyph_runs` then budgets `cx - lIns - rIns - marL - marR`.
-    // So a fitted WordArt paragraph is wider than its own wrap box by
-    // exactly the insets, every time, by construction. That was harmless
-    // only for as long as an over-wide unbreakable token simply
-    // overflowed; `split_overlong_tokens` now cuts it, and
-    // `lo_oox_tdf139618_WordArtBitmapFill` lost the "y" off the end of
-    // "Birthday" to a second, clipped envelope band (blur 10.901 ->
-    // 16.949). Wrapping was never right for these shapes in the first
-    // place: the warp band is joined on `(shape, paragraph_index)` and a
-    // wrapped line's `line_index` is a running per-shape counter, so a
-    // WordArt paragraph that wrapped would land in the wrong band
-    // regardless of what split it.
-    //
-    // The gate is `text_warps` itself, not "authors an `a:prstTxWarp`":
-    // `shape_word_art_warp` already resolves `textNoShape`/`textPlain`
-    // and every unmodeled preset to `None` (24 corpus fixtures author
-    // `textNoShape` on ordinary wrapping text boxes), and
-    // `resolve_slide_text_warps` additionally requires the paragraph
-    // count to match the preset's band count. Only a shape this engine
-    // really does warp and fit is affected.
+    // The gate is `text_warps` itself, not "authors an `a:prstTxWarp`": `shape_word_art_warp` already resolves `textNoShape`/`textPlain` and every unmodeled preset to
+    // `None` (24 corpus fixtures author `textNoShape` on ordinary wrapping text boxes), and `resolve_slide_text_warps` additionally requires the paragraph count to match
+    // the preset's band count. Only a shape this engine really does warp is affected.
     for (shape_id, insets) in &mut text_insets {
         if text_warps.iter().any(|(id, _, _)| id == shape_id) {
             insets.wrap_none = true;
@@ -2943,7 +2917,18 @@ fn resolve_slide_render_inputs(
             run.warp = text_warps
                 .iter()
                 .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)
-                .map(|&(_, _, band)| band);
+                .map(|&(_, _, band)| TextWarpBand {
+                    // where a line narrower than the shape's widest sits: its paragraph's own resolved alignment
+                    align: paragraph_aligns
+                        .iter()
+                        .find(|a| a.shape_id == *shape_id && a.paragraph_index == run.line_index)
+                        .map_or(band.align, |a| match a.align {
+                            AlignKind::Center => TextWarpAlign::Centre,
+                            AlignKind::Right => TextWarpAlign::Right,
+                            _ => TextWarpAlign::Left,
+                        }),
+                    ..band
+                });
             run.text_image = text_run_fills
                 .iter()
                 .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)

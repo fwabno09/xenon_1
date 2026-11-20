@@ -140,7 +140,7 @@ use xenon_model::tree::{
     ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
     TabAlignKind, UnderlineKind, WrapKind,
 };
-use xenon_raster::backend::{TextDecoration, TextWarpBand, TextWarpPreset};
+use xenon_raster::backend::{TextDecoration, TextWarpAlign, TextWarpBand, TextWarpPreset};
 use xenon_raster::glyph::font_summary;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -4575,7 +4575,6 @@ pub fn resolve_slide_text_runs(
         None,
         clr_map,
         scheme,
-        &FontScheme::default(),
     )
 }
 
@@ -4670,22 +4669,13 @@ pub fn resolve_slide_text_runs_with_chain(
         presentation_tree,
         clr_map,
         scheme,
-        &FontScheme::default(),
     )
 }
 
-/// [`resolve_slide_text_runs_with_chain`] plus the theme's own font
-/// scheme — which this resolver needs for exactly one decision: the face
-/// a WordArt shape's fit-to-rect solve measures against (see
-/// [`word_art_run_face`], and [`word_art_fit_pct1000`] for why that fit
-/// has to shape against the face that actually paints).
-///
-/// Kept as a separate entry point rather than a ninth parameter on
-/// [`resolve_slide_text_runs_with_chain`] so every existing caller —
-/// none of which resolves a `a:prstTxWarp` — keeps compiling and keeps
-/// behaving identically: `FontScheme::default()` has both slots `None`,
-/// which declines the new tier and leaves the fit measuring exactly what
-/// it measured before.
+/// [`resolve_slide_text_runs_with_chain`] with the theme's own font scheme beside it. The scheme is no longer read: it was there for one decision, the face a WordArt
+/// shape's fit-to-rect solve measured its lines against, and a WordArt shape is no longer fitted here at all -- its text is resolved at its AUTHORED size like any other
+/// shape's and the painter stretches the laid-out line onto its band (`xenon_raster::backend::WarpLineBox` has PowerPoint's measurements: the line's ink edge to edge,
+/// the letters at the positions of the authored-size layout). The entry point stays so its callers do not change.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // font_scheme is the ninth -- see this function's own doc comment
 pub fn resolve_slide_text_runs_with_chain_and_fonts(
@@ -4697,7 +4687,7 @@ pub fn resolve_slide_text_runs_with_chain_and_fonts(
     presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-    font_scheme: &FontScheme,
+    _font_scheme: &FontScheme,
 ) -> Vec<ResolvedTextRun> {
     resolve_slide_text_runs_inner(
         tree,
@@ -4708,7 +4698,6 @@ pub fn resolve_slide_text_runs_with_chain_and_fonts(
         presentation_tree,
         clr_map,
         scheme,
-        font_scheme,
     )
 }
 
@@ -4722,7 +4711,6 @@ fn resolve_slide_text_runs_inner(
     presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-    font_scheme: &FontScheme,
 ) -> Vec<ResolvedTextRun> {
     // The bundled font never varies within a call (always Carlito, this
     // module's own narrow-slice posture), so its upem is read once
@@ -4738,7 +4726,6 @@ fn resolve_slide_text_runs_inner(
         presentation_tree,
         clr_map,
         scheme,
-        font_scheme,
         upem,
         &mut out,
     );
@@ -4755,7 +4742,6 @@ fn collect_text_runs(
     presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-    font_scheme: &FontScheme,
     upem: u16,
     out: &mut Vec<ResolvedTextRun>,
 ) {
@@ -4771,7 +4757,6 @@ fn collect_text_runs(
                     presentation_tree,
                     clr_map,
                     scheme,
-                    font_scheme,
                     upem,
                 ));
             }
@@ -4785,7 +4770,6 @@ fn collect_text_runs(
                     presentation_tree,
                     clr_map,
                     scheme,
-                    font_scheme,
                     upem,
                     out,
                 );
@@ -4863,6 +4847,12 @@ fn collect_text_runs(
 /// and points the other way, and the thing to revisit is the **face**,
 /// not the fit. A bundled face whose Hebrew matches PowerPoint's own
 /// fallback aspect would make the fit the obvious win it looks like.
+///
+/// What the fit itself is, measured since on `tools/ppt-calibration/gen_warp_decks.py`: `textPlain` is ONE band for the whole text block -- two lines keep their own
+/// line pitch between them and the block's ink is stretched over the frame's whole height (a line of I's over a line of H's: the first line's ink on rows 0..112 of
+/// 300, the second's on 188..300) -- with the widest line's ink edge to edge across, every other line at the same scale and placed by its alignment, and the line
+/// spread over 48/49 of the frame's width at the widths PowerPoint cuts a straight path short (`xenon_raster::backend::GuidePath::cut_short`). The modeled presets
+/// take that fit now; this one still waits for its face.
 fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
     let body_pr = shape.body.as_ref()?.body_pr.as_deref()?;
     let bytes = body_pr
@@ -4886,8 +4876,8 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         "textRingOutside" => TextWarpPreset::RingOutside,
         _ => return None,
     };
-    // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`, or `adj1` for the six
-    // presets whose own ECMA guide carries that name. A warp that authors
+    // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`, or `adj1` for the four wave
+    // presets, whose own ECMA guide carries that name. A warp that authors
     // no `a:avLst` entry at all takes the preset's own default rather than
     // a zero — `val 0` is a real, very different envelope, so defaulting
     // to it would silently warp such a shape wrongly instead of the way
@@ -4896,7 +4886,8 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         TextWarpPreset::DeflateInflate => DEFLATE_INFLATE_DEFAULT_ADJ,
         TextWarpPreset::Wave1 | TextWarpPreset::Wave2 => WAVE_DEFAULT_ADJ,
         TextWarpPreset::DoubleWave1 | TextWarpPreset::Wave4 => DOUBLE_WAVE_DEFAULT_ADJ,
-        TextWarpPreset::CanUp | TextWarpPreset::CanDown => CAN_DEFAULT_ADJ,
+        TextWarpPreset::CanUp => CAN_UP_DEFAULT_ADJ,
+        TextWarpPreset::CanDown => CAN_DOWN_DEFAULT_ADJ,
         TextWarpPreset::Triangle | TextWarpPreset::TriangleInverted => TRIANGLE_DEFAULT_ADJ,
         TextWarpPreset::RingInside | TextWarpPreset::RingOutside => RING_DEFAULT_ADJ,
     });
@@ -4905,23 +4896,22 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
 
 /// Which `a:avLst/a:gd@name` carries a preset's single adjust value.
 ///
-/// `textDeflateInflate` names it `adj`; the wave and can presets name
-/// theirs `adj1` (their `adj2`, a horizontal phase shift, is not modeled
-/// — no corpus deck authors one, and this engine has no measurement of
-/// what it does).
+/// `textDeflateInflate`, the triangles, the rings and the cans name it `adj` (a `textCanUp` authored with `adj` 30000 comes out of PowerPoint pinned to its 66667 minimum,
+/// so that is the name it reads); the four wave presets name theirs `adj1` (their `adj2`, a horizontal phase shift, is not modeled -- no corpus deck authors one, and this
+/// engine has no measurement of what it does).
 fn warp_adj_guide_name(preset: TextWarpPreset) -> &'static str {
     match preset {
         TextWarpPreset::DeflateInflate
         | TextWarpPreset::Triangle
         | TextWarpPreset::TriangleInverted
         | TextWarpPreset::RingInside
-        | TextWarpPreset::RingOutside => "adj",
+        | TextWarpPreset::RingOutside
+        | TextWarpPreset::CanUp
+        | TextWarpPreset::CanDown => "adj",
         TextWarpPreset::Wave1
         | TextWarpPreset::Wave2
         | TextWarpPreset::DoubleWave1
-        | TextWarpPreset::Wave4
-        | TextWarpPreset::CanUp
-        | TextWarpPreset::CanDown => "adj1",
+        | TextWarpPreset::Wave4 => "adj1",
     }
 }
 
@@ -4929,21 +4919,20 @@ fn warp_adj_guide_name(preset: TextWarpPreset) -> &'static str {
 /// when a shape authors the preset with no adjust value of its own.
 const DEFLATE_INFLATE_DEFAULT_ADJ: i32 = 35_000;
 
-/// `textWave1`/`textWave2`'s own default `adj1`, recovered from
-/// PowerPoint's own export rather than from ECMA's table — see
-/// [`xenon_raster::backend::TextWarpBand::envelope_at`] for the
-/// `lo_sd_tdf114848` slide 2 measurement that puts the band's inset at
-/// `0.125 h`.
+/// `textWave1`/`textWave2`'s own default `adj1`: ECMA-376's 12500, the band inset `0.125 h` (see [`xenon_raster::backend::TextWarpBand::envelope_at`] for the bars
+/// PowerPoint warped that it is checked against).
 const WAVE_DEFAULT_ADJ: i32 = 12_500;
 
-/// `textDoubleWave1`/`textWave4`'s own default `adj1`, from the same
-/// measurement: those two bands inset `0.065 h`.
-const DOUBLE_WAVE_DEFAULT_ADJ: i32 = 6_500;
+/// `textDoubleWave1`/`textWave4`'s own default `adj1`: ECMA-376's 6250, the band inset `0.0625 h` (the 0.065 first read off one slide's glyph tops was this; on
+/// sixteen bars in a 300 px frame the band's ends sit 18.5 to 19.3 px in, 18.75 by the default).
+const DOUBLE_WAVE_DEFAULT_ADJ: i32 = 6_250;
 
-/// `textCanUp`/`textCanDown`'s own default `adj1`, from the same
-/// measurement: the band sags `0.095 h` away from the rect edge it is
-/// flush with at the centre.
-const CAN_DEFAULT_ADJ: i32 = 9_500;
+/// `textCanUp`'s own default `adj`: ECMA-376's 85714, the band six sevenths of the rect's height (257.1 px of 300 measured in PowerPoint) under a half-ellipse a seventh
+/// of it high ([`xenon_raster::backend::TextWarpBand::envelope_at`]).
+const CAN_UP_DEFAULT_ADJ: i32 = 85_714;
+
+/// `textCanDown`'s own default `adj`: ECMA-376's 14286, a half-ellipse a seventh of the rect's height (42.9 px of 300 measured) over a band of the other six.
+const CAN_DOWN_DEFAULT_ADJ: i32 = 14_286;
 
 /// `textTriangle` / `textTriangleInverted`'s own default `adj`: the side edges sit at half the rect's height (measured in PowerPoint, see
 /// [`xenon_raster::backend::TextWarpPreset::TriangleInverted`]).
@@ -4963,11 +4952,8 @@ const RING_DEFAULT_ADJ: i32 = 60_000;
 /// crate produces. Empty, and therefore free, for a deck with no WordArt
 /// in it at all — which is every deck in the corpus but one.
 ///
-/// The gate is the same one [`word_art_fit_pct1000`] applies, and for the
-/// same reason: the two must agree exactly, or a shape could be fitted to
-/// its rect without being warped into it (a much worse render than
-/// leaving it alone — see that function's own doc comment for the
-/// measurement).
+/// A shape whose paragraph count is not its preset's band count gets no entry and paints as ordinary text at its authored size: a two-band envelope has nowhere to put a
+/// third line, and improvising one would be worse than leaving the shape alone.
 #[must_use]
 pub fn resolve_slide_text_warps(tree: &ShapeTree) -> Vec<(ObjectId, u32, TextWarpBand)> {
     let mut out = Vec::new();
@@ -4992,7 +4978,26 @@ fn collect_text_warps(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, u32, TextWar
                             else {
                                 continue;
                             };
-                            out.push((shape.id, paragraph_index, TextWarpBand { preset, adj, band }));
+                            // the paragraph's own alignment is resolved down its whole chain where the bands meet the glyph runs (`crate::render`)
+                            let align = TextWarpAlign::Centre;
+                            // the shape's own authored size: PowerPoint's guide-path arithmetic starts from it (`TextWarpBand::frame_emu`)
+                            let frame_emu = shape
+                                .sp_pr
+                                .as_ref()
+                                .and_then(|sp_pr| sp_pr.xfrm.as_ref())
+                                .and_then(|xfrm| xfrm.ext.as_ref())
+                                .map_or((0, 0), |ext| (ext.cx, ext.cy));
+                            out.push((
+                                shape.id,
+                                paragraph_index,
+                                TextWarpBand {
+                                    preset,
+                                    adj,
+                                    band,
+                                    align,
+                                    frame_emu,
+                                },
+                            ));
                         }
                     }
                 }
@@ -5007,8 +5012,7 @@ fn collect_text_warps(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, u32, TextWar
 /// into — `textDeflateInflate`'s four paths pair up into two.
 ///
 /// This is what a shape's paragraph count has to match for the warp to
-/// apply at all; see [`word_art_fit_pct1000`] for why a mismatch declines
-/// rather than improvising.
+/// apply at all ([`resolve_slide_text_warps`]).
 fn word_art_band_count(preset: TextWarpPreset) -> usize {
     match preset {
         TextWarpPreset::DeflateInflate => 2,
@@ -5025,296 +5029,6 @@ fn word_art_band_count(preset: TextWarpPreset) -> usize {
         // a ring is one pair of paths too: one line, wrapped once round
         | TextWarpPreset::RingInside
         | TextWarpPreset::RingOutside => 1,
-    }
-}
-
-/// The shape-level font scale that fits `runs` to a WordArt shape, in the
-/// same Pct1000 units `a:normAutofit@fontScale` uses — or `None` when this
-/// shape is not WordArt this engine models.
-///
-/// **What PowerPoint actually does, measured.** A warped shape ignores the
-/// authored `a:rPr@sz` for sizing: the fixture authors `sz="1400"` (14pt)
-/// and PowerPoint paints glyphs over 300px tall. The vertical size is not
-/// a free parameter at all — each line's box is stretched into whatever
-/// height its envelope band leaves it — so the only thing left to solve
-/// for is the horizontal scale, and that is set by the widest line: in
-/// `ppt_png/lo_oox_tdf139618_WordArtBitmapFill.png` the widest line's ink
-/// spans x=75..820 against a shape rect of x=75.6..831.5, i.e. the line's
-/// own advance width fills the rect's width (ink stops a little short of
-/// advance, as it always does, by the trailing glyph's right side
-/// bearing).
-///
-/// **Insets are deliberately not subtracted.** The same measurement pins
-/// the block's vertical ink to rows 75..529 against a rect of
-/// y=75.6..529.1 — flush with the rect, not inset by the authored
-/// `tIns`/`bIns` of 45720 EMU (4.8px). PowerPoint fits WordArt to the
-/// shape's rect itself.
-///
-/// `None` — leaving the shape on its ordinary authored-size path — for
-/// every one of: no modeled warp; no direct `a:ext` to fit against (a
-/// placeholder inheriting its size is a real case this has no measurement
-/// for); a paragraph count that disagrees with the preset's band count;
-/// and a degenerate measured width. The last two matter: a two-band
-/// envelope has nowhere to put a third line, and *improvising* one would
-/// be far worse than leaving the shape alone, because the fit and the warp
-/// only make sense together — fitting text to the shape without also
-/// warping it paints a hugely oversized straight block (measured on this
-/// fixture at blur 20.5 against 18.7 for painting nothing at all).
-fn word_art_fit_pct1000(
-    shape: &Shape,
-    runs: &[ResolvedTextRun],
-    font_scheme: &FontScheme,
-) -> Option<i32> {
-    let (preset, _adj) = shape_word_art_warp(shape)?;
-    let ext = shape.sp_pr.as_ref()?.xfrm.as_ref()?.ext.as_ref()?;
-    let paragraphs = shape.body.as_ref()?.paragraphs.len();
-    if paragraphs != word_art_band_count(preset) {
-        return None;
-    }
-    let widest = widest_paragraph_advance_emu(shape, runs, font_scheme);
-    if widest <= 0 || ext.cx <= 0 {
-        return None;
-    }
-    // Same `i128`-then-`round_emu` discipline every other Pct1000 scale in
-    // this crate uses (B.2/B.46), and the same REL-REQ-5 `i32::try_from`
-    // degradation: an absurd ratio declines the fit rather than wrapping
-    // into a small, silently-wrong one.
-    let scale = round_emu(i128::from(ext.cx) * 100_000, i128::from(widest));
-    i32::try_from(scale).ok().filter(|&s| s > 0)
-}
-
-/// The widest paragraph's own total advance width, EMU — each paragraph's
-/// runs summed across all of their glyphs, then the maximum taken.
-///
-/// This is the unwrapped, single-line width of each paragraph, which is
-/// exactly right for WordArt: a warped shape's paragraphs each occupy one
-/// envelope band, so they never wrap.
-///
-/// **Measured against the face that will paint the run, not the one it
-/// was shaped with.** This module shapes every [`ResolvedTextRun::
-/// glyphs_emu`] against [`CARLITO_REGULAR`] whatever the run's own
-/// `a:latin` says (see this module's own doc comment: the re-shaping
-/// half of that gap belongs to `crate::render`), which for ordinary text
-/// only perturbs a wrap decision — but a WordArt fit *is* the sizing
-/// decision, so the same mismatch lands whole on the painted width.
-/// `lo_oox_tdf139618_WordArtBitmapFill` is exactly that case: it authors
-/// `typeface="Arial Black"` with no `a:rPr@b`, which
-/// `crate::render::run_font_bytes` paints in Carlito **Bold** (a heavy
-/// weight named in the family name is a weight), 3.18% wider across
-/// "Birthday" than the Carlito Regular this module measured. Fitted on
-/// the regular, the painted line overshot its own 831.5px shape box to
-/// x=842 against PowerPoint's 819; re-shaped here it lands at 830.
-fn widest_paragraph_advance_emu(
-    shape: &Shape,
-    runs: &[ResolvedTextRun],
-    font_scheme: &FontScheme,
-) -> i64 {
-    let mut widest = 0i64;
-    let mut current = (0u32, 0i64);
-    for run in runs {
-        if run.paragraph_index != current.0 {
-            widest = widest.max(current.1);
-            current = (run.paragraph_index, 0);
-        }
-        current.1 = current.1.saturating_add(word_art_run_advance_emu(shape, run, font_scheme));
-    }
-    widest.max(current.1)
-}
-
-/// One run's own advance width, EMU, re-shaped against its painted face
-/// — or, when that face cannot be identified or read, the already-shaped
-/// [`ResolvedTextRun::glyphs_emu`] total this function replaces.
-///
-/// Every fallback is the previous behaviour exactly, so a shape this
-/// cannot improve on is never made worse than it was.
-fn word_art_run_advance_emu(
-    shape: &Shape,
-    run: &ResolvedTextRun,
-    font_scheme: &FontScheme,
-) -> i64 {
-    let shaped_total = || run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>();
-    let Some(face) = word_art_run_face(shape, run, font_scheme) else {
-        return shaped_total();
-    };
-    let Some((upem, _glyph_count)) = font_summary(face) else {
-        return shaped_total();
-    };
-    let Some(shaped) = RustybuzzShaper.shape_kerned_except(
-        face,
-        &shapeable_text(&run.text),
-        run.kerning,
-        crate::fonts::kern_exemptions_for_font(face),
-    ) else {
-        return shaped_total();
-    };
-    let total: i64 = shaped
-        .glyphs
-        .iter()
-        .map(|g| g.to_emu(i64::from(run.sz_centipt), upem).x_advance)
-        .sum();
-    // **The fit has to measure the width the painter will actually
-    // set.** A substituted face that is merely nearest gets a per-family
-    // width correction (`crate::fonts::typeface_width_scale_pct1000`),
-    // applied to both its advances and its glyph outlines. Measuring the
-    // uncorrected width here and then painting the corrected one makes
-    // the fit solve for a narrower line than it gets, and the text
-    // overruns the band it was fitted into -- measured on
-    // `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx`,
-    // whose `Arial Black` WordArt went 10.901 -> 15.402 blur when the
-    // correction landed in the painter but not here.
-    //
-    // `100_000` is a no-op, which is every metric-identical
-    // substitution and so almost every WordArt run.
-    let scale = word_art_run_typeface(shape, run, font_scheme)
-        .map_or(100_000, |t| {
-            crate::fonts::typeface_width_scale_pct1000(&t, true, text_is_all_caps(&run.text))
-        });
-    if scale == 100_000 {
-        return total;
-    }
-    round_emu(i128::from(total) * i128::from(scale), 100_000)
-}
-
-/// The bundled face `crate::render::run_font_bytes` will choose for this
-/// run, or `None` when this function cannot say so on its own.
-///
-/// **Deliberately only the tiers that need no inputs this module has.**
-/// The run's own direct `a:rPr/a:latin`, its own `@b`/`@i` and its
-/// paragraph's `a:defRPr@b`/`@i` are all readable from `shape` alone, and
-/// between them they decide the face for every WordArt body in the
-/// corpus's one two-band WordArt shape.
-///
-/// A run with no direct `a:latin` of its own inherits one from the
-/// theme's `+mj-lt`/`+mn-lt` slot, exactly the way
-/// [`resolve_shape_run_styles`] resolves it — major for a title
-/// placeholder, minor for everything else. That tier is not optional
-/// here: `lo_sd_tdf114848` slide 2's eight WordArt shapes author no
-/// `a:latin` at all and inherit the theme's own Cambria, which this
-/// engine paints in the bundled Caladea. Measured over the four modeled
-/// lines of that slide, Caladea Bold is 6.3% to 7.4% wider across their
-/// text than the Carlito Regular this module shapes with, and fitted on
-/// the Carlito the painted line overshot its own 296.7 px shape rect by
-/// about 20 px — carrying ink outside the rect at both ends.
-///
-/// Two tiers the painter also consults stay out of reach without a
-/// `RunStyleChain` and are therefore declined rather than guessed at: a
-/// weight inherited down the placeholder chain, and
-/// `crate::fonts::face_covering_text`'s missing-glyph swap (which
-/// short-circuits for ASCII anyway). `None` leaves the fit measuring
-/// what it measured before — no better, and no worse.
-/// The authored typeface name this WordArt run resolves to, by the same
-/// tiers [`word_art_run_face`] uses to pick its face -- factored out so
-/// the fit solve and the face selection cannot disagree about which font
-/// the run is in.
-fn word_art_run_typeface(
-    shape: &Shape,
-    run: &ResolvedTextRun,
-    font_scheme: &FontScheme,
-) -> Option<String> {
-    let para = shape
-        .body
-        .as_ref()?
-        .paragraphs
-        .get(usize::try_from(run.paragraph_index).ok()?)?;
-    let authored = para.runs.get(usize::try_from(run.run_index).ok()?)?;
-    let r_pr = authored.r_pr.as_ref();
-    let authored_typeface = r_pr
-        .and_then(|p| p.latin.as_ref())
-        .map(|f| f.typeface.as_str())
-        .filter(|t| !t.is_empty());
-    match authored_typeface.map(classify_typeface) {
-        Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
-        Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
-        Some(TypefaceRef::UnknownReference) => None,
-        Some(TypefaceRef::Name) => authored_typeface,
-        None => None,
-    }
-    .or_else(|| {
-        if is_title_placeholder(shape) {
-            font_scheme.major_latin.as_deref()
-        } else {
-            font_scheme.minor_latin.as_deref()
-        }
-    })
-    .filter(|t| !t.is_empty())
-    .map(str::to_string)
-}
-
-fn word_art_run_face(
-    shape: &Shape,
-    run: &ResolvedTextRun,
-    font_scheme: &FontScheme,
-) -> Option<&'static [u8]> {
-    let para = shape
-        .body
-        .as_ref()?
-        .paragraphs
-        .get(usize::try_from(run.paragraph_index).ok()?)?;
-    let authored = para.runs.get(usize::try_from(run.run_index).ok()?)?;
-    let r_pr = authored.r_pr.as_ref();
-    // An authored-but-empty typeface is treated as absent, the same rule
-    // `resolve_shape_run_styles` applies to the identical attribute.
-    let authored_typeface = r_pr
-        .and_then(|p| p.latin.as_ref())
-        .map(|f| f.typeface.as_str())
-        .filter(|t| !t.is_empty());
-    // A `+mn-lt`/`+mj-lt` value names a theme SLOT rather than a family,
-    // and is dereferenced here for the same reason, and by the same
-    // rule, `resolve_shape_run_styles` dereferences it -- otherwise the
-    // token reaches `family_for_typeface` as a literal and matches
-    // nothing. See [`classify_typeface`].
-    let typeface = match authored_typeface.map(classify_typeface) {
-        Some(TypefaceRef::ThemeMajor) => font_scheme.major_latin.as_deref(),
-        Some(TypefaceRef::ThemeMinor) => font_scheme.minor_latin.as_deref(),
-        Some(TypefaceRef::UnknownReference) => None,
-        Some(TypefaceRef::Name) => authored_typeface,
-        None => None,
-    }
-    .or_else(|| {
-        // LR-A1 step 6's own `+mj-lt`/`+mn-lt` choice, decided by the
-        // shape's placeholder kind alone — the same rule, and the
-        // same expression, `resolve_shape_run_styles` applies.
-        if is_title_placeholder(shape) {
-            font_scheme.major_latin.as_deref()
-        } else {
-            font_scheme.minor_latin.as_deref()
-        }
-    })
-    .filter(|t| !t.is_empty())?;
-    // The same two tiers `resolve_shape_run_styles` resolves `@b`/`@i`
-    // through, minus its third (the placeholder chain), plus the heavy-
-    // family-name rule `run_font_bytes` applies on top of both.
-    let bold = r_pr
-        .and_then(|p| p.bold)
-        .or_else(|| para_def_rpr_bool(para, "b"))
-        .unwrap_or(false)
-        || crate::fonts::typeface_is_heavy(typeface);
-    let italic = r_pr
-        .and_then(|p| p.italic)
-        .or_else(|| para_def_rpr_bool(para, "i"))
-        .unwrap_or(false);
-    Some(crate::fonts::resolve_face(
-        family_for_typeface(typeface),
-        bold,
-        italic,
-    ))
-}
-
-/// Two Pct1000 font scales composed into one — the shape's own cached
-/// `a:normAutofit@fontScale` (if any) and its WordArt fit.
-///
-/// They genuinely stack: `a:normAutofit` is PowerPoint's own record of how
-/// much it shrank the text to make it fit, and the WordArt fit is measured
-/// against text already carrying that shrink. Absent an autofit scale this
-/// is just the fit itself.
-fn compose_font_scale_pct1000(autofit: Option<i32>, fit: i32) -> i32 {
-    match autofit {
-        Some(autofit) => i32::try_from(round_emu(
-            i128::from(autofit) * i128::from(fit),
-            100_000,
-        ))
-        .unwrap_or(fit),
-        None => fit,
     }
 }
 
@@ -5403,7 +5117,6 @@ fn resolve_shape_text_runs(
     presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-    font_scheme: &FontScheme,
     upem: u16,
 ) -> Vec<ResolvedTextRun> {
     let Some(body) = shape.body.as_ref() else {
@@ -5416,14 +5129,8 @@ fn resolve_shape_text_runs(
     } else {
         DEFAULT_SZ_CENTIPT
     };
-    // The whole per-paragraph resolve, as a closure over the one input a
-    // WordArt shape needs to vary: the shape-level font scale. Everything
-    // else it captures is fixed for the shape, so calling it twice (once
-    // to measure the text at its authored size, once to lay it out at the
-    // size that measurement implies -- see [`word_art_fit_pct1000`]) can
-    // only differ in the scale, never in colour/typeface/placeholder
-    // resolution. A shape with no modeled `a:prstTxWarp` calls it exactly
-    // once, with exactly the value this function always passed.
+    // The whole per-paragraph resolve, at the shape's own font scale (`a:normAutofit@fontScale` or none). A WordArt shape takes it like any other: its text is resolved at
+    // its authored size and the painter stretches the laid-out line onto its band (`xenon_raster::backend::WarpLineBox`).
     let resolve_all = |font_scale_pct1000: Option<i32>| -> Vec<ResolvedTextRun> {
         body.paragraphs
             .iter()
@@ -5843,20 +5550,7 @@ fn resolve_shape_text_runs(
         })
             .collect()
     };
-    let base = resolve_all(autofit_font_scale_pct1000);
-    // WordArt: a shape whose `a:bodyPr` carries a modeled `a:prstTxWarp`
-    // does not paint its text at the authored `a:rPr@sz` at all -- the
-    // text is fitted to the shape. Measured once at the authored size,
-    // then resolved a second time at the fitted one; a shape with no
-    // modeled warp (every shape in the corpus but one) keeps `base`
-    // untouched and pays nothing.
-    match word_art_fit_pct1000(shape, &base, font_scheme) {
-        Some(fit) => resolve_all(Some(compose_font_scale_pct1000(
-            autofit_font_scale_pct1000,
-            fit,
-        ))),
-        None => base,
-    }
+    resolve_all(autofit_font_scale_pct1000)
 }
 
 /// **The placeholder text-color chain's one new tier**: `ph`'s matching
@@ -13658,15 +13352,6 @@ mod tests {
         assert_eq!(adj_val(el, "adj"), Some(42_000));
     }
 
-    /// The WordArt fit and a cached `a:normAutofit` fontScale multiply --
-    /// half the size, then double it, is the identity.
-    #[test]
-    fn compose_font_scale_pct1000_multiplies_the_two_scales() {
-        assert_eq!(compose_font_scale_pct1000(Some(50_000), 200_000), 100_000);
-        assert_eq!(compose_font_scale_pct1000(None, 200_000), 200_000);
-        assert_eq!(compose_font_scale_pct1000(Some(100_000), 731_000), 731_000);
-    }
-
     /// `textDeflateInflate`'s four envelope paths pair into two bands,
     /// which is the paragraph count a shape must have for the warp to
     /// apply at all.
@@ -13691,19 +13376,18 @@ mod tests {
         }
     }
 
-    /// Each of `lo_sd_tdf114848` slide 2's six modeled `@prst` values
-    /// resolves to its own preset and its own measured default `adj1`.
-    /// All eight shapes on that slide author an empty `<a:avLst/>`, so
-    /// the default is what every one of them actually renders with.
+    /// Each of `lo_sd_tdf114848` slide 2's six modeled `@prst` values resolves to its own preset and ECMA-376's own default for it: 12500 for the one-period waves, 6250
+    /// for the two-period ones, 85714 for `textCanUp` and 14286 for `textCanDown` (the band's share of the rect and the arc's: six sevenths and one). All eight shapes on
+    /// that slide author an empty `<a:avLst/>`, so the default is what every one of them actually renders with.
     #[test]
     fn slide2s_wave_and_can_presets_resolve_with_their_own_default_adj() {
         for (prst, preset, adj) in [
             ("textWave1", TextWarpPreset::Wave1, 12_500),
             ("textWave2", TextWarpPreset::Wave2, 12_500),
-            ("textDoubleWave1", TextWarpPreset::DoubleWave1, 6_500),
-            ("textWave4", TextWarpPreset::Wave4, 6_500),
-            ("textCanUp", TextWarpPreset::CanUp, 9_500),
-            ("textCanDown", TextWarpPreset::CanDown, 9_500),
+            ("textDoubleWave1", TextWarpPreset::DoubleWave1, 6_250),
+            ("textWave4", TextWarpPreset::Wave4, 6_250),
+            ("textCanUp", TextWarpPreset::CanUp, 85_714),
+            ("textCanDown", TextWarpPreset::CanDown, 14_286),
         ] {
             let shape = shape_with_prst_tx_warp(&format!(
                 "<a:prstTxWarp prst=\"{prst}\"><a:avLst/></a:prstTxWarp>"
@@ -13744,20 +13428,30 @@ mod tests {
         }
     }
 
-    /// The wave and can presets name their adjust guide `adj1`, not the
-    /// `adj` `textDeflateInflate` uses, so an authored one has to be
-    /// read under that name or the shape silently renders at the
-    /// default.
+    /// The wave presets name their adjust guide `adj1`, not the `adj` `textDeflateInflate` uses, so an authored one has to be read under that name or the shape silently
+    /// renders at the default. The can presets name theirs `adj`, as PowerPoint itself reads it (an authored `adj` of 30000 on `textCanUp` shows in its export, pinned to
+    /// the preset's 66667 minimum); an `adj1` on a can is not its guide and leaves the default.
     #[test]
     fn a_wave_presets_authored_adj1_is_read_in_place_of_its_default() {
-        let shape = shape_with_prst_tx_warp(
-            "<a:prstTxWarp prst=\"textWave1\"><a:avLst>\
-             <a:gd name=\"adj1\" fmla=\"val 20000\"/>\
-             <a:gd name=\"adj2\" fmla=\"val 0\"/></a:avLst></a:prstTxWarp>",
+        let warp = |element: &str| shape_word_art_warp(&shape_with_prst_tx_warp(element));
+        assert_eq!(
+            warp(concat!(
+                r#"<a:prstTxWarp prst="textWave1"><a:avLst>"#,
+                r#"<a:gd name="adj1" fmla="val 20000"/><a:gd name="adj2" fmla="val 0"/></a:avLst></a:prstTxWarp>"#
+            )),
+            Some((TextWarpPreset::Wave1, 20_000))
         );
         assert_eq!(
-            shape_word_art_warp(&shape),
-            Some((TextWarpPreset::Wave1, 20_000))
+            warp(
+                r#"<a:prstTxWarp prst="textCanUp"><a:avLst><a:gd name="adj" fmla="val 70000"/></a:avLst></a:prstTxWarp>"#
+            ),
+            Some((TextWarpPreset::CanUp, 70_000))
+        );
+        assert_eq!(
+            warp(
+                r#"<a:prstTxWarp prst="textCanDown"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstTxWarp>"#
+            ),
+            Some((TextWarpPreset::CanDown, 14_286))
         );
     }
 
@@ -13806,161 +13500,6 @@ mod tests {
         if let Some(body) = shape.body.as_mut() {
             body.body_pr = Some(Box::new(body_pr));
         }
-        shape
-    }
-
-    /// One `ResolvedTextRun` pointing at paragraph 0 / run 0 of a shape,
-    /// carrying **no** shaped glyphs of its own -- which is what lets the
-    /// tests below tell a re-shape apart from a fallback to the stored
-    /// total.
-    fn resolved_run_at(text: &str, sz_centipt: i32) -> ResolvedTextRun {
-        ResolvedTextRun {
-            shape_id: ObjectId::from_key("a#1"),
-            paragraph_index: 0,
-            run_index: 0,
-            text: text.to_string(),
-            is_line_break: false,
-            sz_centipt,
-            color: ResolvedColor {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255,
-            },
-            glyphs_emu: vec![],
-            // These test fixtures predate `a:rPr@spc`; nothing they
-            // exercise tracks, so zero -- the untracked advances.
-            tracking_centipt: 0,
-            kerning: true,
-            shadow: None,
-            reflection: None,
-            gradient: None,
-            highlight: None,
-            kern_after_emu: 0,
-        }
-    }
-
-    fn word_art_shape(typeface: &str, text: &str) -> Shape {
-        let ShapeNode::Shape(shape) = shape_with_body(
-            "a#1",
-            Some(text_body(vec![para_with_runs(vec![run_with(
-                text,
-                Some(r_pr_with_latin(typeface)),
-            )])])),
-        ) else {
-            panic!("shape_with_body builds a ShapeNode::Shape");
-        };
-        shape
-    }
-
-    /// `a:latin typeface="Arial Black"` with no `a:rPr@b` of its own is
-    /// *painted* in the bundled family's BOLD -- a heavy weight named in
-    /// the family name is a weight, not decoration -- so the WordArt fit
-    /// has to measure it there too. Fitting on the regular is what used
-    /// to push `lo_oox_tdf139618_WordArtBitmapFill`'s painted line past
-    /// its own shape box.
-    ///
-    /// **The family is Liberation Sans, not Carlito**: `Arial Black` is
-    /// an Arial and is substituted as one ([`family_for_typeface`]'s own
-    /// arm). It reached the generic Carlito default before, which was
-    /// the wrong family twice over -- a Calibri-metric face standing in
-    /// for an Arial-metric one. The weight half of this test is
-    /// unchanged and is what it has always been about.
-    #[test]
-    fn word_art_run_face_takes_the_bold_cut_a_heavy_family_name_implies() {
-        let shape = word_art_shape("Arial Black", "Birthday");
-        let face = word_art_run_face(
-            &shape,
-            &resolved_run_at("Birthday", 1_400),
-            &FontScheme::default(),
-        );
-        // Compared by value, not by pointer: `resolve_face` is a `const
-        // fn`, so the `include_bytes!` blob it hands back is free to be a
-        // separately-materialized copy of the same bytes.
-        assert!(
-            face.is_some_and(|f| f == crate::fonts::DEJAVU_SANS_BOLD),
-            "Arial Black must measure against the bold cut it paints with              -- DejaVu Sans Bold since the family moved there by weight"
-        );
-        assert!(
-            face.is_some_and(|f| f != crate::fonts::DEJAVU_SANS_REGULAR),
-            "and specifically not the regular this module shaped it with"
-        );
-        assert!(
-            face.is_some_and(|f| f != crate::fonts::CARLITO_BOLD),
-            "and no longer the generic default's bold either"
-        );
-    }
-
-    /// And the advance actually comes from re-shaping against that face:
-    /// the run here carries no `glyphs_emu` at all, so a fallback to the
-    /// stored total would be visible as a zero.
-    #[test]
-    fn word_art_run_advance_emu_reshapes_rather_than_summing_the_stored_glyphs() {
-        let shape = word_art_shape("Arial Black", "Birthday");
-        let run = resolved_run_at("Birthday", 1_400);
-        assert_eq!(
-            run.glyphs_emu.iter().map(|g| g.x_advance).sum::<i64>(),
-            0,
-            "premise: this run has no stored advance to fall back to"
-        );
-        assert!(word_art_run_advance_emu(&shape, &run, &FontScheme::default()) > 0);
-    }
-
-    /// A run with no direct `a:latin` of its own is a tier this function
-    /// cannot resolve without a `FontScheme`, so it declines -- and its
-    /// caller then measures exactly what it measured before, rather than
-    /// a guess.
-    #[test]
-    fn word_art_run_face_declines_a_run_with_no_direct_latin_and_no_theme_slot() {
-        let shape = latinless_word_art_shape();
-        let run = resolved_run_at("Birthday", 1_400);
-        assert_eq!(
-            word_art_run_face(&shape, &run, &FontScheme::default()),
-            None
-        );
-        assert_eq!(
-            word_art_run_advance_emu(&shape, &run, &FontScheme::default()),
-            0,
-            "declining means the stored total, which here is zero"
-        );
-    }
-
-    /// But a theme that *does* fill `+mn-lt` resolves the run through it
-    /// -- which is the tier `lo_sd_tdf114848` slide 2's eight WordArt
-    /// shapes actually live on. They author no `a:latin` at all and
-    /// inherit the theme's own Cambria, which this engine substitutes
-    /// with the bundled Caladea; measuring that fit against Carlito
-    /// instead overshot their shape rects by about 20 px.
-    #[test]
-    fn word_art_run_face_inherits_the_themes_own_minor_latin_slot() {
-        let shape = latinless_word_art_shape();
-        let run = resolved_run_at("Birthday", 1_400);
-        let scheme = FontScheme {
-            major_latin: Some("Calibri".to_string()),
-            minor_latin: Some("Cambria".to_string()),
-        };
-        let face = word_art_run_face(&shape, &run, &scheme);
-        assert!(
-            face.is_some_and(|f| f == crate::fonts::resolve_face(FontFamily::CaladeaCambria, false, false)),
-            "the theme's Cambria is painted in the bundled Caladea (at Cambria's advances), so the fit must measure there"
-        );
-        assert!(
-            face.is_some_and(|f| f != CARLITO_REGULAR),
-            "and specifically not the Carlito this module shaped it with"
-        );
-        assert!(word_art_run_advance_emu(&shape, &run, &scheme) > 0);
-    }
-
-    /// A shape whose single run authors no `a:latin` of its own.
-    fn latinless_word_art_shape() -> Shape {
-        let ShapeNode::Shape(shape) = shape_with_body(
-            "a#1",
-            Some(text_body(vec![para_with_runs(vec![run_with(
-                "Birthday", None,
-            )])])),
-        ) else {
-            panic!("shape_with_body builds a ShapeNode::Shape");
-        };
         shape
     }
 

@@ -2922,20 +2922,47 @@ fn paint_scene(
             .filter(|(id, _)| *id == src.id)
             .map(|(_, run)| run)
             .collect();
-        let mut ring_line = RingLine::default();
+        // A WordArt warp stretches each line's INK onto its band, and the shape's WIDEST line onto the frame's whole width: both are measured before anything of the shape's
+        // text is painted (`warp_line_inks`; nothing to measure for a shape with no warp, which is nearly every shape).
+        let warp_inks = if shape_runs.iter().any(|run| run.warp.is_some()) {
+            warp_line_inks(&shape_runs, font_bytes, scale_fx)
+        } else {
+            Vec::new()
+        };
+        let warp_widest = warp_inks
+            .iter()
+            .fold(0.0_f32, |widest, (_, ink)| widest.max(ink.x1 - ink.x0));
+        #[allow(clippy::cast_precision_loss)] // 1/256 px counts of a slide, far below 2^24
+        let warp_frame = (!warp_inks.is_empty()
+            && quad_f32(quad_px).is_some_and(|corners| quad_is_upright(&corners)))
+        .then(|| {
+            let unit = SUBPX_UNITS_PER_PX as f32;
+            (
+                left_frac_sub as f32 / unit,
+                top_frac_sub as f32 / unit,
+                (quad_subpx[1].0 - quad_subpx[0].0) as f32 / unit,
+                (quad_subpx[3].1 - quad_subpx[0].1) as f32 / unit,
+            )
+        });
+        let mut line_shared = LineShared::default();
         for (k, run) in shape_runs.iter().copied().enumerate() {
             let same_line = current_line == Some(run.line_index);
             let start_pen_x = if same_line { pen_x } else { None };
             if !same_line {
-                // A ring spreads the WHOLE line along its path, so the run that starts a line is told how much advance the line's other runs add after it (a trailing run
-                // of one space is `lo_sd_tdf114848` slide 2's own case) and hands the extent it works out on to them.
-                ring_line = RingLine {
+                // What the line's runs share: the advance its other runs add after the one that starts it (a trailing run of one space is `lo_sd_tdf114848` slide 2's own
+                // case), its gradient box, and its WordArt ink.
+                line_shared = LineShared {
                     tail_advance_emu: shape_runs[k + 1..]
                         .iter()
                         .take_while(|next| next.line_index == run.line_index)
                         .flat_map(|next| next.glyphs.iter())
                         .fold(0i64, |acc, g| acc.saturating_add(g.x_advance)),
-                    extent: None,
+                    warp_ink: warp_inks
+                        .iter()
+                        .find(|(line, _)| *line == run.line_index)
+                        .map(|&(_, ink)| ink),
+                    warp_widest,
+                    warp_frame,
                     gradient_box_emu: shape_runs[k..]
                         .iter()
                         .take_while(|next| next.line_index == run.line_index)
@@ -2979,7 +3006,7 @@ fn paint_scene(
                 metafile_faces,
                 top_frac_sub,
                 left_frac_sub,
-                &mut ring_line,
+                &mut line_shared,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -4770,9 +4797,7 @@ fn paint_glyph_shadow(
     outline: Option<crate::backend::GlyphWarp>,
     shadow: &ShadowPaint,
     scale_fx: i64,
-    warp: Option<LineWarp>,
-    frame_w: f32,
-    frame_h: f32,
+    warp: Option<LineWarp<'_>>,
 ) {
     if shadow.color.a == 0 {
         return;
@@ -4788,12 +4813,23 @@ fn paint_glyph_shadow(
     let skewed = shadow.algn_bottom
         && (shadow.sy_pct1000 != 100_000 || shadow.kx_60000ths != 0)
         && shadow.sy_pct1000 > 0;
+    // An unwarped, unskewed shadow is built directly at its offset origin, as it always was. A warped one is built where its glyph is, warped with it, and offset AFTER the
+    // warp: the offset is a distance on the slide, and a warp that stretches a line laid out at its authored size would stretch the offset with it.
+    let offset_in_place = !skewed && warp.is_none();
     let Some(local_path) = crate::glyph::glyph_path_at_fitted(
         font_bytes,
         glyph_id,
         ppem,
-        if skewed { origin_x } else { origin_x + dx },
-        if skewed { origin_y } else { origin_y + dy },
+        if offset_in_place {
+            origin_x + dx
+        } else {
+            origin_x
+        },
+        if offset_in_place {
+            origin_y + dy
+        } else {
+            origin_y
+        },
         italic,
         1.0,
         fit,
@@ -4820,7 +4856,8 @@ fn paint_glyph_shadow(
     // `a:outerShdw@sy`/`@kx` on one shape. The skew's anchor below is
     // still the UNWARPED line bottom, which is the first thing to
     // re-measure should a deck ever pair the two.
-    let local_path = warped(&local_path, warp, frame_w, frame_h).unwrap_or(local_path);
+    let was_warped = warp.is_some();
+    let local_path = warped(&local_path, warp).unwrap_or(local_path);
     let local_path = if skewed {
         // `algn="b*"` anchors on the *line's* own bottom, i.e. the baseline
         // plus this face's descent -- not the text box's. Measured, not
@@ -4834,6 +4871,9 @@ fn paint_glyph_shadow(
             dx,
             dy,
         )
+    } else if was_warped {
+        // a plain move by the shadow's own offset
+        shadow_skew_path(&local_path, 0.0, 1.0, 0.0, dx, dy)
     } else {
         local_path
     };
@@ -4926,30 +4966,239 @@ fn symbol_bullet_path_at(
 /// own borrowed `path` in that case.
 fn warped(
     path: &crate::backend::GlyphPath,
-    warp: Option<LineWarp>,
-    frame_w: f32,
-    frame_h: f32,
+    warp: Option<LineWarp<'_>>,
 ) -> Option<crate::backend::GlyphPath> {
-    let (band, box_top, box_height, ink_x) = warp?;
+    let warp = warp?;
     Some(crate::backend::warp_glyph_path(
-        path, band, box_top, box_height, ink_x, frame_w, frame_h,
+        path,
+        warp.guides,
+        warp.line,
     ))
 }
 
-/// One line's WordArt warp as [`paint_glyph_run`] hands it to [`warped`]: the band, the line's ink top and height (what the envelope stretches), and -- for the ring presets, which
-/// spread the ink along a path -- its ink left edge and width.
-type LineWarp = (crate::backend::TextWarpBand, f32, f32, Option<(f32, f32)>);
+/// One line's WordArt warp as [`paint_glyph_run`] hands it to [`warped`]: the guides of its band in this shape's frame, and the line's own box (what the frame's width and the
+/// band's height stand for in the line's coordinates).
+#[derive(Clone, Copy)]
+struct LineWarp<'a> {
+    guides: &'a crate::backend::WarpGuides,
+    line: crate::backend::WarpLineBox,
+}
 
-/// What the runs of one line share, worked out when the line starts and handed from run to run. A ring ([`crate::backend::TextWarpPreset::RingInside`]) spreads the whole
-/// line along its path: `tail_advance_emu` is the advance the runs after the line's first add to it, and `extent` the line's horizontal extent (left edge and width) once
-/// the first run has measured it. A gradient fill ([`crate::backend::TextGradientPaint`]) runs over the whole line: `gradient_box_emu` is the tallest line box among the
-/// line's gradient runs (ascent, descent) and `pen` the line's pen origin and whole advance in px, set by the run that starts the line.
+/// A warped line's INK, in px from the line's own origin (`x`) and baseline (`y`): from the first letter's left edge to the last one's right edge, a space at either end
+/// counting for its whole advance, and from the highest ink of any of its letters to the lowest. The line's every run goes into it ([`warp_line_inks`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LineInk {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+}
+
+/// What the runs of one line share, worked out when the line starts and handed from run to run. A gradient fill ([`crate::backend::TextGradientPaint`]) runs over the whole
+/// line: `gradient_box_emu` is the tallest line box among the line's gradient runs (ascent, descent), `tail_advance_emu` the advance the runs after the line's first add to it,
+/// and `pen` the line's pen origin and whole advance in px, set by the run that starts the line. A WordArt warp stretches the whole line's ink: `warp_ink` is that ink
+/// ([`LineInk`]) and `warp_widest` the ink width of the shape's widest line, which is what the frame's width stands for on every line of the shape.
 #[derive(Debug, Clone, Copy, Default)]
-struct RingLine {
+struct LineShared {
     tail_advance_emu: i64,
-    extent: Option<(f32, f32)>,
     gradient_box_emu: (i64, i64),
     pen: Option<(f32, f32)>,
+    warp_ink: Option<LineInk>,
+    warp_widest: f32,
+    /// The shape's EXACT rectangle (left, top, width, height) in px from its whole-pixel quad's corner, for an upright shape: what a warp maps into
+    /// ([`crate::backend::WarpLineBox::frame_origin`]). `None` for a turned shape, which keeps the quad it is drawn on.
+    warp_frame: Option<(f32, f32, f32, f32)>,
+}
+
+/// What a run's glyphs are outlined with, worked out once per run: the face (the run's own when it has one, else the scene's), whether the faux transforms apply, and
+/// PowerPoint's own synthetic-bold smear. One function for [`paint_glyph_run`] and [`warp_line_inks`], so the ink a warped line is measured by is the ink it is painted with.
+struct RunFace<'a> {
+    bytes: &'a [u8],
+    /// The run names a face of its own ([`GlyphRunPaint::font_bytes`]).
+    own: bool,
+    faux_italic: bool,
+    smear_px: Option<f32>,
+}
+
+fn run_face<'a>(run: &'a GlyphRunPaint, font_bytes: &'a [u8], ppem: f32) -> RunFace<'a> {
+    let own = run.font_bytes.is_some();
+    // A face with ONE weight (`GlyphZones::synthetic_bold`) is bolded by PowerPoint itself: the regular's glyph and a copy of it a smear to its
+    // right, in one fill. The bold stroke is the fallback for a run with no font of its own; this is for a real one. A chart's text is not
+    // hinted whatever its size and has a law of its own (`GlyphRunPaint::unhinted_synthetic_bold`).
+    let smear_px = if !(run.bold && own) {
+        None
+    } else if run.glyph_zones.is_some_and(|zones| zones.synthetic_bold) {
+        Some(synthetic_bold_smear(ppem))
+    } else {
+        run.unhinted_synthetic_bold
+            .then(|| chart_synthetic_bold_smear(ppem))
+    };
+    RunFace {
+        bytes: run.font_bytes.unwrap_or(font_bytes),
+        own,
+        faux_italic: !own && run.italic,
+        smear_px,
+    }
+}
+
+/// One glyph of a run as the outline that is filled: the fitted outline at `(x, y)`, with PowerPoint's synthetic-bold copy beside it when the run has one.
+#[allow(clippy::too_many_arguments)]
+fn run_glyph_path(
+    run: &GlyphRunPaint,
+    face: &RunFace<'_>,
+    glyph_id: u16,
+    ppem: f32,
+    x: f32,
+    y: f32,
+    glyph_x_scale: f32,
+    glyph_fit: Option<&crate::glyph::VerticalFit>,
+) -> Option<crate::backend::GlyphPath> {
+    let glyph_outline = run.outline_fit.and_then(|table| table.get(glyph_id));
+    let mut path = crate::glyph::glyph_path_at_fitted(
+        face.bytes,
+        glyph_id,
+        ppem,
+        x,
+        y,
+        face.faux_italic,
+        glyph_x_scale,
+        glyph_fit,
+        run.italic_correction.as_ref(),
+        glyph_outline,
+    )?;
+    if let Some(smear) = face.smear_px {
+        // Two copies of one outline wound the same way: the winding fill is their union.
+        let copy = shifted_right(&path, smear);
+        path.commands.extend(copy.commands);
+    }
+    Some(path)
+}
+
+/// A run that is warped walks its pen on PowerPoint's whole-pixel grid, like an upright one: the line is laid out as ordinary text at its authored size and THEN stretched,
+/// so four I's at 14 pt sit 5, 5 and 6 layout pixels apart and stay that uneven in the frame ([`crate::backend::WarpLineBox`]). Its outlines are never hinted.
+fn warped_run_snaps(run: &GlyphRunPaint, own_face: bool, ppem: f32) -> bool {
+    #[allow(clippy::cast_precision_loss)] // 8, far below 2^24
+    let first = GlyphZones::FIRST_PPEM as f32;
+    own_face && run.warp.is_some() && ppem >= first
+}
+
+/// The distance a line has advanced before a continuing run, `rel_px` from the line's origin, in [`MU_FINE_PER_MU`]ths of a master unit.
+fn walked_fine_of(rel_px: f32, scale_fx: i64) -> i64 {
+    #[allow(clippy::cast_possible_truncation)] // a 1/256 px count, far below 2^63
+    let walked_sub = (rel_px * SUBPX_UNITS_PER_PX as f32).round() as i64;
+    round_emu(
+        i128::from(walked_sub)
+            * i128::from(MASTER_UNITS_PER_PX)
+            * i128::from(MU_FINE_PER_MU)
+            * i128::from(SCALE_FX_ONE),
+        i128::from(SUBPX_UNITS_PER_PX) * i128::from(scale_fx),
+    )
+}
+
+/// The ink of every warped line of one shape, by [`GlyphRunPaint::line_index`] ([`LineInk`]).
+///
+/// Walks each line exactly as [`paint_glyph_run`] paints it -- the same pen (whole pixels from the line's origin for a run with a face of its own, the exact advance
+/// otherwise; a continuing run starting where the one before it ended), the same outline ([`run_glyph_path`]) -- and takes each glyph's true ink
+/// ([`crate::backend::glyph_path_horizontal_ink`], [`crate::backend::glyph_path_vertical_ink`]). A glyph with no ink (a space) counts across for its advance and not at all
+/// down. A line with no ink at all gets no entry, and is painted unwarped.
+fn warp_line_inks(
+    shape_runs: &[&GlyphRunPaint],
+    font_bytes: &[u8],
+    scale_fx: i64,
+) -> Vec<(u32, LineInk)> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < shape_runs.len() {
+        let line_index = shape_runs[k].line_index;
+        let n = shape_runs[k..]
+            .iter()
+            .take_while(|run| run.line_index == line_index)
+            .count();
+        let line = &shape_runs[k..k + n];
+        k += n;
+        if line.iter().all(|run| run.warp.is_none()) {
+            continue;
+        }
+        let mut x: Option<(f32, f32)> = None;
+        let mut y: Option<(f32, f32)> = None;
+        let mut rel_start = 0.0_f32;
+        let mut continuing = false;
+        for run in line.iter().copied() {
+            let sz_emu = i64::from(run.sz_centipt) * 127;
+            #[allow(clippy::cast_precision_loss)]
+            let ppem = emu_to_px_scaled(sz_emu, scale_fx) as f32;
+            if ppem <= 0.0 {
+                continue;
+            }
+            let face = run_face(run, font_bytes, ppem);
+            #[allow(clippy::cast_precision_loss)]
+            let glyph_x_scale = run.width_scale_pct1000 as f32 / 100_000.0;
+            #[allow(clippy::cast_precision_loss)]
+            let baseline_shift_px = (run.baseline_shift_pct1000 as f32 / 100_000.0) * ppem;
+            let snap = warped_run_snaps(run, face.own, ppem);
+            let walked_fine = if snap && continuing {
+                walked_fine_of(rel_start, scale_fx)
+            } else {
+                0
+            };
+            let mut pen_fine: i64 = 0;
+            let mut pen_emu: i64 = 0;
+            #[allow(clippy::cast_precision_loss)] // device columns, far below 2^24
+            let pen_at = |pen_fine: i64, pen_emu: i64| -> f32 {
+                if snap {
+                    glyph_offset_px_fine(walked_fine + pen_fine, scale_fx) as f32
+                } else {
+                    rel_start + advance_subpx_to_px(pen_emu, scale_fx)
+                }
+            };
+            for glyph in &run.glyphs {
+                let pen = pen_at(pen_fine, pen_emu);
+                pen_emu = pen_emu.saturating_add(glyph.x_advance);
+                pen_fine += round_emu(
+                    i128::from(glyph.x_advance) * 2 * i128::from(MU_FINE_PER_MU),
+                    EMU_PER_MASTER_UNIT_X2,
+                );
+                if run.warp.is_none() || run.symbol_bullet.is_some() {
+                    continue;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
+                #[allow(clippy::cast_precision_loss)]
+                let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
+                let path = u16::try_from(glyph.glyph_id).ok().and_then(|glyph_id| {
+                    run_glyph_path(
+                        run,
+                        &face,
+                        glyph_id,
+                        ppem,
+                        pen + x_offset_px,
+                        -baseline_shift_px - y_offset_px,
+                        glyph_x_scale,
+                        None,
+                    )
+                });
+                let across = path
+                    .as_ref()
+                    .and_then(crate::backend::glyph_path_horizontal_ink)
+                    .unwrap_or((pen, pen_at(pen_fine, pen_emu)));
+                x = Some(x.map_or(across, |(l, r)| (l.min(across.0), r.max(across.1))));
+                if let Some(down) = path
+                    .as_ref()
+                    .and_then(crate::backend::glyph_path_vertical_ink)
+                {
+                    y = Some(y.map_or(down, |(t, b)| (t.min(down.0), b.max(down.1))));
+                }
+            }
+            rel_start += advance_subpx_to_px(pen_emu, scale_fx);
+            continuing = true;
+        }
+        if let (Some((x0, x1)), Some((y0, y1))) = (x, y) {
+            if x1 > x0 && y1 > y0 {
+                out.push((line_index, LineInk { x0, x1, y0, y1 }));
+            }
+        }
+    }
+    out
 }
 
 /// Fill one already-device-space glyph outline: with this run's own
@@ -5343,7 +5592,7 @@ fn paint_glyph_run(
     metafile_faces: &dyn crate::wmf::WmfFaces,
     top_frac_sub: i64,
     left_frac_sub: i64,
-    ring_line: &mut RingLine,
+    line_shared: &mut LineShared,
 ) -> (f32, f32) {
     // This run own horizontal glyph stretch (`GlyphRunPaint::
     // width_scale_pct1000`): `1.0` for every metric-identical
@@ -5449,22 +5698,12 @@ fn paint_glyph_run(
     // actually reaches `glyph_path_at` below; `bold_stroke_width_px`/the
     // `italic` flag passed to `glyph_path_at` are only ever computed from
     // `run.bold`/`run.italic` in the `font_bytes.is_none()` fallback case.
-    let has_font_override = run.font_bytes.is_some();
-    let resolved_font_bytes = run.font_bytes.unwrap_or(font_bytes);
+    let face = run_face(run, font_bytes, ppem);
+    let has_font_override = face.own;
+    let resolved_font_bytes = face.bytes;
     let bold_stroke_width_px =
         (!has_font_override && run.bold).then_some(ppem * FAUX_BOLD_WIDTH_RATIO);
-    // A face with ONE weight (`GlyphZones::synthetic_bold`) is bolded by PowerPoint itself: the regular's glyph and a copy of it a smear to its
-    // right, in one fill. The bold stroke above is the fallback for a run with no font of its own; this is for a real one. A chart's text is not
-    // hinted whatever its size and has a law of its own (`GlyphRunPaint::unhinted_synthetic_bold`).
-    let synthetic_bold_smear_px = if !(run.bold && has_font_override) {
-        None
-    } else if run.glyph_zones.is_some_and(|zones| zones.synthetic_bold) {
-        Some(synthetic_bold_smear(ppem))
-    } else {
-        run.unhinted_synthetic_bold
-            .then(|| chart_synthetic_bold_smear(ppem))
-    };
-    let apply_faux_italic = !has_font_override && run.italic;
+    let apply_faux_italic = face.faux_italic;
     // **PowerPoint's fitted text** (`GlyphRunPaint::glyph_zones`): the
     // substitute's glyph heights land on the heights the authored face reaches,
     // and the line's baseline lands where PowerPoint puts it. Below
@@ -5620,117 +5859,55 @@ fn paint_glyph_run(
         let [(tlx, tly), (trx, try_), _, (blx, bly)] = corners;
         ((trx - tlx).hypot(try_ - tly), (blx - tlx).hypot(bly - tly))
     };
-    // The run's own line box, which is what the warp stretches into its
-    // band: the **ink** extent of its own glyphs, measured by outlining
-    // them once up front rather than read off the face's metrics.
-    // PowerPoint fits the ink to the band -- scanned column by column, its
-    // own export of `lo_oox_tdf139618_WordArtBitmapFill.pptx` puts both
-    // lines' ink on all four of their bands' edges to within 0.6px, while
-    // a metrics box leaves 27.4px of band 0 and 50.5px of band 1
-    // unpainted at the top and 7.6/22.1px at the bottom (`crate::backend::
-    // glyph_path_vertical_ink`'s own doc comment has the full measurement).
-    //
-    // Only `y` is read, so the probe does not walk the pen: a glyph
-    // outline's own vertical extent does not depend on where along the
-    // line it sits (faux italic skews `x` by `y`, never the reverse), and
-    // the band map needs nothing else from this pass.
-    //
-    // A run with no ink at all -- a line of spaces, or glyph ids the face
-    // carries no contours for -- leaves `warp` inert rather than dividing
-    // by a zero-height box. An inert warp paints the ordinary straight
-    // baseline, which is exactly what this function did before warps
-    // existed, and for a run that paints no ink it is also invisible.
-    let warp: Option<LineWarp> = run.warp.and_then(|band| {
-        let mut ink: Option<(f32, f32)> = None;
-        // A ring spreads the line's ink along its path, so it wants the ink's left and right edges too: this pass does walk the pen for it (an unsnapped walk, the one a warped
-        // run is painted with below).
-        let ring = matches!(
-            band.preset,
-            crate::backend::TextWarpPreset::RingInside
-                | crate::backend::TextWarpPreset::RingOutside
-        );
-        let mut ink_x: Option<(f32, f32)> = None;
-        let mut walked_emu: i64 = 0;
-        for glyph in &run.glyphs {
-            let glyph_left = run_start_x + advance_subpx_to_px(walked_emu, scale_fx);
-            walked_emu = walked_emu.saturating_add(glyph.x_advance);
-            let glyph_right = run_start_x + advance_subpx_to_px(walked_emu, scale_fx);
-            let path = u16::try_from(glyph.glyph_id).ok().and_then(|glyph_id| {
-                #[allow(clippy::cast_precision_loss)]
-                let origin_y = glyph_baseline_y - emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
-                crate::glyph::glyph_path_at(
-                    resolved_font_bytes,
-                    glyph_id,
-                    ppem,
-                    0.0,
-                    origin_y,
-                    apply_faux_italic,
-                    glyph_x_scale,
-                )
-            });
-            if let Some((top, bottom)) = path
-                .as_ref()
-                .and_then(crate::backend::glyph_path_vertical_ink)
-            {
-                ink = Some(match ink {
-                    Some((t, b)) => (t.min(top), b.max(bottom)),
-                    None => (top, bottom),
-                });
-            }
-            if ring {
-                // a letter counts from its ink edges, a space (no ink) for its whole advance: PowerPoint's ring spreads " IIII " over the six advances and "IIII" over the
-                // four letters' ink
-                #[allow(clippy::cast_precision_loss)]
-                let at = glyph_left + emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
-                let (left, right) = path
-                    .as_ref()
-                    .and_then(crate::backend::glyph_path_horizontal_ink)
-                    .map_or((glyph_left, glyph_right), |(l, r)| (at + l, at + r));
-                ink_x = Some(match ink_x {
-                    Some((l, r)) => (l.min(left), r.max(right)),
-                    None => (left, right),
-                });
-            }
-        }
-        // the line's extent, not this run's: a run that continues a line takes the one its first run worked out, and the first run adds the advance of the runs after it
-        let ink_x = if !ring {
-            None
-        } else if let Some(extent) = ring_line.extent {
-            Some(extent)
-        } else {
-            let line_end = run_start_x
-                + advance_subpx_to_px(
-                    walked_emu.saturating_add(ring_line.tail_advance_emu),
-                    scale_fx,
-                );
-            let extent = ink_x
-                .map(|(left, right)| {
-                    if ring_line.tail_advance_emu > 0 {
-                        (left, right.max(line_end))
-                    } else {
-                        (left, right)
-                    }
-                })
-                .filter(|&(left, right)| right > left)
-                .map(|(left, right)| (left, right - left));
-            ring_line.extent = extent;
-            extent
-        };
-        ink.filter(|&(top, bottom)| bottom > top)
-            .map(|(top, bottom)| (band, top, bottom - top, ink_x))
-    });
-    // A gradient fill is laid over the run's whole LINE, so every glyph of every run of the line is filled through the same gradient: the line's pen extent across and its
-    // line box down, or the whole frame for a line a warp bends (`TextGradientPaint`). The run that starts the line records the pen origin and the line's whole advance.
-    if ring_line.pen.is_none() {
+    // The run that starts a line records the line's pen origin and whole advance: a gradient fill is laid over the run's whole LINE (`TextGradientPaint`), and a WordArt
+    // warp reads every run's points off the line's own origin.
+    if line_shared.pen.is_none() {
         let own_emu = run
             .glyphs
             .iter()
             .fold(0i64, |acc, g| acc.saturating_add(g.x_advance));
-        ring_line.pen = Some((
+        line_shared.pen = Some((
             run_start_x,
-            advance_subpx_to_px(own_emu.saturating_add(ring_line.tail_advance_emu), scale_fx),
+            advance_subpx_to_px(
+                own_emu.saturating_add(line_shared.tail_advance_emu),
+                scale_fx,
+            ),
         ));
     }
+    // This line's WordArt warp: the guides of its band in this shape's frame, and the line's own box -- its INK (`warp_line_inks`, measured across all of its runs before
+    // any was painted), placed inside the shape's widest line by the paragraph's alignment (`crate::backend::WarpLineBox` has PowerPoint's measurements). A line with no
+    // ink at all has no ink box and paints the ordinary straight baseline, which for a line that paints nothing is also invisible.
+    let (warp_left, warp_top, warp_w, warp_h) = line_shared
+        .warp_frame
+        .unwrap_or((0.0, 0.0, frame_w, frame_h));
+    let warp_guides = run
+        .warp
+        .map(|band| crate::backend::WarpGuides::new(band, warp_w, warp_h));
+    let warp: Option<LineWarp<'_>> = match (run.warp, warp_guides.as_ref(), line_shared.warp_ink) {
+        (Some(band), Some(guides), Some(ink)) => {
+            let line_origin = line_shared.pen.map_or(run_start_x, |(origin, _)| origin);
+            let own = ink.x1 - ink.x0;
+            let widest = line_shared.warp_widest.max(own);
+            let lead = match band.align {
+                crate::backend::TextWarpAlign::Left => 0.0,
+                crate::backend::TextWarpAlign::Centre => (widest - own) / 2.0,
+                crate::backend::TextWarpAlign::Right => widest - own,
+            };
+            Some(LineWarp {
+                guides,
+                line: crate::backend::WarpLineBox {
+                    left: line_origin + ink.x0 - lead,
+                    width: widest,
+                    top: baseline_y + ink.y0,
+                    height: ink.y1 - ink.y0,
+                    frame_origin: (warp_left, warp_top),
+                },
+            })
+        }
+        _ => None,
+    };
+    // A gradient fill is laid over the run's whole LINE, so every glyph of every run of the line is filled through the same gradient: the line's pen extent across and its
+    // line box down, or the whole frame for a line a warp bends (`TextGradientPaint`).
     let gradient_fill: Option<(&LinearGradient, QuadPath)> =
         run.text_gradient.as_ref().and_then(|fill| {
             let rect = if warp.is_some() {
@@ -5741,13 +5918,13 @@ fn paint_glyph_run(
                     h: frame_h,
                 }
             } else {
-                let (line_x, line_w) = ring_line.pen.unwrap_or((run_start_x, 0.0));
+                let (line_x, line_w) = line_shared.pen.unwrap_or((run_start_x, 0.0));
                 let ascent = emu_to_px_subpixel(
-                    ring_line.gradient_box_emu.0.max(fill.line_ascent_emu),
+                    line_shared.gradient_box_emu.0.max(fill.line_ascent_emu),
                     scale_fx,
                 );
                 let descent = emu_to_px_subpixel(
-                    ring_line.gradient_box_emu.1.max(fill.line_descent_emu),
+                    line_shared.gradient_box_emu.1.max(fill.line_descent_emu),
                     scale_fx,
                 );
                 RectPath {
@@ -5766,17 +5943,11 @@ fn paint_glyph_run(
     // (`glyph_offset_px_fine`). `walked_fine` is the distance advanced on this line before the run (a continuing
     // run starts where the previous one ended: its exact end, so the units come back by rounding) and
     // `pen_fine` the distance walked inside it, both in `MU_FINE_PER_MU`ths of a master unit.
-    let snap_glyphs = upright_real_run && ppem >= GlyphZones::FIRST_PPEM as f32;
+    // A warped run walks the same grid (`warped_run_snaps`): its line is laid out as ordinary text and then stretched.
+    let snap_glyphs = (upright_real_run && ppem >= GlyphZones::FIRST_PPEM as f32)
+        || warped_run_snaps(run, has_font_override, ppem);
     let walked_fine: i64 = if snap_glyphs && start_pen_x.is_some() {
-        #[allow(clippy::cast_possible_truncation)] // a 1/256 px count, far below 2^63
-        let walked_sub = ((run_start_x - line_origin_x) * SUBPX_UNITS_PER_PX as f32).round() as i64;
-        round_emu(
-            i128::from(walked_sub)
-                * i128::from(MASTER_UNITS_PER_PX)
-                * i128::from(MU_FINE_PER_MU)
-                * i128::from(SCALE_FX_ONE),
-            i128::from(SUBPX_UNITS_PER_PX) * i128::from(scale_fx),
-        )
+        walked_fine_of(run_start_x - line_origin_x, scale_fx)
     } else {
         0
     };
@@ -5806,7 +5977,7 @@ fn paint_glyph_run(
                 glyph_pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
             );
-            let warped_path = warped(&local_path, warp, frame_w, frame_h);
+            let warped_path = warped(&local_path, warp);
             let local_path = warped_path.as_ref().unwrap_or(&local_path);
             if let Some(device_path) =
                 crate::backend::transform_glyph_path_into_quad(&quad, local_path)
@@ -5846,8 +6017,6 @@ fn paint_glyph_run(
                     shadow,
                     scale_fx,
                     warp,
-                    frame_w,
-                    frame_h,
                 );
             }
             if let Some(reflection) = run
@@ -5874,24 +6043,17 @@ fn paint_glyph_run(
                     scale_fx,
                 );
             }
-            if let Some(mut local_path) = crate::glyph::glyph_path_at_fitted(
-                resolved_font_bytes,
+            if let Some(local_path) = run_glyph_path(
+                run,
+                &face,
                 glyph_id,
                 ppem,
                 glyph_pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
-                apply_faux_italic,
                 glyph_x_scale,
                 glyph_fit.as_ref(),
-                run.italic_correction.as_ref(),
-                glyph_outline,
             ) {
-                if let Some(smear) = synthetic_bold_smear_px {
-                    // Two copies of one outline wound the same way: the winding fill is their union.
-                    let copy = shifted_right(&local_path, smear);
-                    local_path.commands.extend(copy.commands);
-                }
-                let warped_path = warped(&local_path, warp, frame_w, frame_h);
+                let warped_path = warped(&local_path, warp);
                 let local_path = warped_path.as_ref().unwrap_or(&local_path);
                 if let Some(device_path) =
                     crate::backend::transform_glyph_path_into_quad(&quad, local_path)
@@ -10301,6 +10463,8 @@ mod tests {
                 preset: crate::backend::TextWarpPreset::RingInside,
                 adj: 60_000,
                 band: 0,
+                align: crate::backend::TextWarpAlign::Centre,
+                frame_emu: (0, 0),
             }),
             text_image: None,
             unhinted_synthetic_bold: false,
@@ -10349,6 +10513,161 @@ mod tests {
             (70..=95).contains(&b),
             "with a trailing space run the line is five advances long and the fourth square stops short of the bottom centre: x = {b}"
         );
+    }
+
+    /// A WordArt line is stretched by its INK, edge to edge, and a shape's lines share one scale (`crate::backend::WarpLineBox`): PowerPoint puts the first letter's left ink
+    /// edge on the frame's left edge and the last letter's right ink edge on its right one, a trailing space counting for its advance, and places a narrower line by its
+    /// paragraph's alignment at the WIDEST line's scale. Ahem squares in a 200 x 100 px frame: a line whose first square is drawn half an em right of its pen still starts at
+    /// column 0 (its advance would start it 50 px in), two squares and a space leave the last third of the frame empty, and one square over four sits in the middle, at the
+    /// left or at the right of the frame, 50 px wide.
+    #[test]
+    fn a_warped_line_is_stretched_by_its_ink_and_a_narrower_line_sits_by_its_alignment() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200 x 100 px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 1500i32; // a 20 px em: the line is laid out small and stretched
+        let advance =
+            xenon_layout::shape::advance_to_emu(i64::from(upem), i64::from(sz_centipt), upem);
+        let glyph_of = |ch: char, x_offset: i64| {
+            use skrifa::MetadataProvider;
+            let glyph_id = skrifa::FontRef::new(font_test_data::AHEM)
+                .expect("Ahem parses")
+                .charmap()
+                .map(ch)
+                .expect("Ahem maps the character")
+                .to_u32();
+            xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id,
+                x_advance: advance,
+                y_advance: 0,
+                x_offset,
+                y_offset: 0,
+            }
+        };
+        let squares = |n: usize| -> Vec<xenon_layout::shape::ShapedGlyphEmu> {
+            (0..n).map(|_| glyph_of('X', 0)).collect()
+        };
+        let run_of = |glyphs: Vec<xenon_layout::shape::ShapedGlyphEmu>,
+                      line_index: u32,
+                      band: crate::backend::TextWarpBand| GlyphRunPaint {
+            width_scale_pct1000: 100_000,
+            glyph_zones: None,
+            italic_correction: None,
+            outline_fit: None,
+            text_top_emu: 0,
+            line_index,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs,
+            reflection: None,
+            text_gradient: None,
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: Some(band),
+            text_image: None,
+            unhinted_synthetic_bold: false,
+        };
+        let pixels = |runs: Vec<(ObjectId, GlyphRunPaint)>| {
+            let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &runs,
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let ink = |buf: &[u8], x: usize, y: usize| buf[(y * 200 + x) * 4] < 128;
+        // a plain band over the whole frame: `textTriangleInverted` at `adj` 100000
+        let plain = crate::backend::TextWarpBand {
+            preset: crate::backend::TextWarpPreset::TriangleInverted,
+            adj: 100_000,
+            band: 0,
+            align: crate::backend::TextWarpAlign::Centre,
+            frame_emu: (0, 0),
+        };
+        // two squares, the first drawn half an em right of its pen: the ink is 1.5 em wide and it IS the frame, all four ways
+        let shifted = pixels(vec![(
+            id,
+            run_of(vec![glyph_of('X', advance / 2), glyph_of('X', 0)], 0, plain),
+        )]);
+        for (x, y) in [(1, 50), (198, 50), (100, 1), (100, 98), (1, 1), (198, 98)] {
+            assert!(ink(&shifted, x, y), "the ink reaches ({x}, {y})");
+        }
+        // two squares and a second run of one space: three advances across, the space's third of the frame empty
+        let spaced = pixels(vec![
+            (id, run_of(squares(2), 0, plain)),
+            (id, run_of(vec![glyph_of(' ', 0)], 0, plain)),
+        ]);
+        assert!(
+            ink(&spaced, 1, 50) && ink(&spaced, 130, 50),
+            "the squares fill two thirds"
+        );
+        assert!(
+            !ink(&spaced, 137, 50) && !ink(&spaced, 198, 50),
+            "the space's third stays empty"
+        );
+        // one square over four under `textDeflateInflate`: the four are the frame's width, the one is a quarter of it, where its alignment puts it
+        let two_lines = |align| {
+            let band = |band| crate::backend::TextWarpBand {
+                preset: crate::backend::TextWarpPreset::DeflateInflate,
+                adj: 35_000,
+                band,
+                align,
+                frame_emu: (0, 0),
+            };
+            pixels(vec![
+                (id, run_of(squares(1), 0, band(0))),
+                (id, run_of(squares(4), 1, band(1))),
+            ])
+        };
+        let row = 5; // inside the first line's band all the way across
+        for (align, inked, empty) in [
+            (crate::backend::TextWarpAlign::Centre, 100, [20, 180]),
+            (crate::backend::TextWarpAlign::Left, 20, [100, 180]),
+            (crate::backend::TextWarpAlign::Right, 180, [20, 100]),
+        ] {
+            let buf = two_lines(align);
+            assert!(
+                ink(&buf, inked, row),
+                "{align:?}: the one square is at x = {inked}"
+            );
+            for x in empty {
+                assert!(!ink(&buf, x, row), "{align:?}: nothing at x = {x}");
+            }
+            assert!(
+                ink(&buf, 2, 95) && ink(&buf, 197, 95),
+                "{align:?}: the four squares are the frame's width"
+            );
+        }
     }
 
     /// A warped run's shadow must ride the SAME envelope its glyph does.
@@ -10409,6 +10728,8 @@ mod tests {
             preset: crate::backend::TextWarpPreset::DeflateInflate,
             adj: 35_000,
             band: 0,
+            align: crate::backend::TextWarpAlign::Centre,
+            frame_emu: (0, 0),
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             width_scale_pct1000: 100_000,
