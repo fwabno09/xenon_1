@@ -100,6 +100,27 @@
 //! black, at the display's size. It adds no rendering path, which is why it
 //! needs nothing here.
 //!
+//! # The home page and the recent list
+//!
+//! With no deck open the page is a home page: open a presentation, create
+//! one, or pick up one opened before. That last part is the only state this
+//! binary keeps between runs, and [`recent`] holds all of it -- a short
+//! list of file paths and, for each, the engine's own small render of the
+//! first slide, in the user's per-application data folder.
+//!
+//! - **VV-INV-1 holds for the pictures.** Each is the byte output of one
+//!   earlier [`Engine::render_png`] call, stored and served back unmodified
+//!   (`an_opened_presentation_is_remembered_with_the_engines_own_picture`
+//!   compares the bytes). A render made after an unsaved edit is never
+//!   kept: it would be a picture of a document that exists nowhere on disk.
+//! - **VV-INV-2 holds for the list.** It records where files are, not what
+//!   is in them, and nothing reads it but this loopback listener.
+//! - **Google Slides** presentations open the only way an offline tool can
+//!   open them: as the `.pptx` Google Slides itself downloads. The page
+//!   says how, and a `.gslides` shortcut or an old `.ppt` is answered with
+//!   what it is and what to do ([`unsupported_reason`]) rather than with
+//!   "not a ZIP package".
+//!
 //! # What this slice does NOT do, stated plainly
 //!
 //! SPEC-09's full v0.2 surface is still wider than this. Not implemented
@@ -138,6 +159,7 @@
 //! completeness.
 
 mod http;
+mod recent;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -157,7 +179,8 @@ use xenon_core::engine::{Blob, Engine};
 /// VV-INV-2's "loads no external resource" posture wants.
 const UI_HTML: &str = include_str!("ui.html");
 
-/// The tab icon: the same gradient tile the About sheet shows.
+/// The tab icon: the same violet tile and two-chevron mark the home page,
+/// the editor's bar and the About sheet show.
 ///
 /// Served from this loopback listener rather than inlined into the page
 /// as a `data:` URI, because an SVG has to name its own XML namespace
@@ -168,10 +191,10 @@ const UI_HTML: &str = include_str!("ui.html");
 const FAVICON_SVG: &str = concat!(
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">"##,
     r##"<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">"##,
-    r##"<stop offset="0" stop-color="#5b9dff"/><stop offset="1" stop-color="#8b7dff"/>"##,
+    r##"<stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#c084fc"/>"##,
     r##"</linearGradient></defs>"##,
     r##"<rect width="64" height="64" rx="15" fill="url(#g)"/>"##,
-    r##"<path d="M20 18 L32 32 L20 46 M44 18 L32 32 L44 46" stroke="#fff" "##,
+    r##"<path d="M17 18 L29 32 L17 46 M47 18 L35 32 L47 46" stroke="#fff" "##,
     r##"stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
     r##"</svg>"##
 );
@@ -254,6 +277,22 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// store -- so a previous deck's slide can never be served for the current
 /// one, the bug a naive `(slide, scale)` key would have had.
 static RENDER_CACHE: Mutex<Option<RenderCache>> = Mutex::new(None);
+
+/// The recent-list entry still waiting for a picture of its first slide,
+/// by [`recent::key_of`] -- set when a file is opened, taken by the first
+/// small render of slide 1 ([`serve_slide`]), and dropped by anything that
+/// makes the document stop being the file that was opened: an edit, a
+/// close, another deck ([`invalidate_renders`] runs for all three).
+///
+/// That last rule is what keeps the start page honest. The picture beside a
+/// file's name must be a picture of THAT FILE, and a render taken after an
+/// unsaved edit would be a picture of something that exists nowhere on
+/// disk.
+static THUMB_WANTED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The largest render scale kept as a recent-list picture. The slide strip
+/// asks for 0.28; the stage's full-size render is deliberately not kept.
+const THUMB_MAX_SCALE: f64 = 0.5;
 
 /// 256 MiB of PNG bytes -- generous for a deck at viewing scales, small
 /// enough that a pathological 500-slide deck cannot exhaust a workstation.
@@ -338,6 +377,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut port: u16 = 7391;
     let mut deck: Option<String> = None;
+    let mut open_browser = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -354,6 +394,18 @@ fn main() -> ExitCode {
                         return ExitCode::from(3);
                     }
                 }
+                i += 2;
+            }
+            "--open" | "-o" => {
+                open_browser = true;
+                i += 1;
+            }
+            "--data-dir" => {
+                let Some(raw) = args.get(i + 1).filter(|v| !v.trim().is_empty()) else {
+                    eprintln!("xenon-viewer: --data-dir needs a folder");
+                    return ExitCode::from(3);
+                };
+                recent::set_dir(Some(PathBuf::from(raw)));
                 i += 2;
             }
             "--help" | "-h" => {
@@ -381,7 +433,7 @@ fn main() -> ExitCode {
         }
     }
 
-    match serve(port) {
+    match serve(port, open_browser) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("xenon-viewer: {e}");
@@ -391,7 +443,7 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "\
-usage: xenon-viewer [FILE.pptx] [--port N]
+usage: xenon-viewer [FILE.pptx] [--port N] [--open] [--data-dir DIR]
 
 Opens a local, loopback-only review UI over the real Xenon engine.
 Every slide image it shows is Engine::render_png output (VV-INV-1);
@@ -405,8 +457,15 @@ shadow, z-order, grouping, paragraph and run insert/delete, shape
 insert/duplicate/delete, titles, slide backgrounds, new slides, reset)
 before saving a copy. It never overwrites the deck it opened.
 
+With no FILE it starts on the home page: open a presentation, create a
+new one, or pick up one opened before. That list of recent files (paths
+and a small picture of each first slide) is kept in this user's own
+application-data folder, unless --data-dir or XENON_DATA_DIR names another.
+
   FILE.pptx      deck to open at startup (optional; the page can browse)
   --port, -p N   port to bind on 127.0.0.1 (default 7391)
+  --open, -o     open the page in the default browser once listening
+  --data-dir DIR keep the recent-presentations list in DIR
   --help, -h     this message";
 
 /// Bind loopback and serve until the process is killed.
@@ -418,12 +477,41 @@ before saving a copy. It never overwrites the deck it opened.
 ///
 /// # Errors
 /// Binding failure (port already in use is the common one).
-fn serve(port: u16) -> std::io::Result<()> {
+fn serve(port: u16, open_browser: bool) -> std::io::Result<()> {
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     let listener = TcpListener::bind(addr)?;
     println!("xenon-viewer: http://127.0.0.1:{port}  (loopback only; ctrl-c to stop)");
     let _ = std::io::stdout().flush();
+    if open_browser {
+        launch_browser(port);
+    }
     serve_on(&listener)
+}
+
+/// Ask the operating system to show this viewer's own page in the person's
+/// default browser -- what `--open` does, so starting Xenon is one action
+/// rather than "run this, then go and type an address".
+///
+/// Only ever this process's own loopback address: the URL is built here
+/// from the port just bound, never from input. Failing to launch is
+/// reported and otherwise ignored; the address is already printed above
+/// and the server is up either way.
+fn launch_browser(port: u16) {
+    let url = format!("http://127.0.0.1:{port}/");
+    let spawned = if cfg!(windows) {
+        // `start` is a cmd builtin; its first quoted argument is a window
+        // title, hence the empty one.
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(&url).spawn()
+    };
+    if let Err(e) = spawned {
+        eprintln!("xenon-viewer: could not open a browser ({e}); visit {url}");
+    }
 }
 
 /// The accept loop, split out from [`serve`] so a test can bind port 0 and
@@ -554,6 +642,26 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("GET", "/api/verify/result") => serve_verify_result(stream, &request),
         ("POST", "/api/verify/cancel") => serve_verify_cancel(stream),
         ("GET", "/api/browse") => serve_browse(stream, &request),
+        ("GET", "/api/recent") => {
+            let body = recent::list_json(recent::data_dir().as_deref());
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
+        ("GET", "/api/recent/thumb") => serve_recent_thumb(stream, &request),
+        ("POST", "/api/recent/remove") => {
+            let key = String::from_utf8_lossy(&request.body).trim().to_string();
+            if let Some(dir) = recent::data_dir().filter(|_| recent::is_key(&key)) {
+                recent::remove(&dir, &key);
+            }
+            let body = recent::list_json(recent::data_dir().as_deref());
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
+        ("POST", "/api/recent/clear") => {
+            if let Some(dir) = recent::data_dir() {
+                recent::clear(&dir);
+            }
+            let body = recent::list_json(recent::data_dir().as_deref());
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
         ("GET", "/api/model") => serve_model(stream, &request),
         ("POST", "/api/edit") => serve_edit(stream, &request),
         ("POST", "/api/save") => serve_save(stream),
@@ -652,6 +760,12 @@ fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
 /// than invented here -- SPEC-09 section 8 wants the real code surfaced,
 /// not a paraphrase.
 fn open_deck(path: &str) -> Result<u32, String> {
+    // A file this engine was never going to read gets a sentence about what
+    // it is and what to do, rather than the engine's own (accurate, and
+    // useless to most people) report that it is not a ZIP package.
+    if let Some(why) = unsupported_reason(path) {
+        return Err(why.to_string());
+    }
     let expanded = PathBuf::from(path);
     let bytes = std::fs::read(&expanded).map_err(|e| format!("cannot read {path:?}: {e}"))?;
 
@@ -669,7 +783,62 @@ fn open_deck(path: &str) -> Result<u32, String> {
     // cache-generation bump and the stale-verify-job drop are required
     // identically by both, and a second copy here is a second place for
     // one of them to be forgotten.
-    adopt_session(path.to_string(), engine)
+    let slide_count = adopt_session(path.to_string(), engine)?;
+    remember(path, slide_count, true);
+    Ok(slide_count)
+}
+
+/// Put `path` at the front of the recent list ([`recent`]).
+///
+/// `wants_picture` asks [`serve_slide`] to keep its next small render of
+/// the first slide as this entry's picture -- right for a file just opened,
+/// whose renders ARE that file. A file just written by a save passes
+/// `false` and offers the render it already has instead (see
+/// [`serve_save_to`]).
+///
+/// Does nothing, quietly, when this machine has nowhere to keep a list.
+fn remember(path: &str, slide_count: u32, wants_picture: bool) -> Option<String> {
+    let dir = recent::data_dir()?;
+    let key = recent::record(&dir, &recent::normalise(path), slide_count, recent::now_unix())?;
+    if wants_picture {
+        if let Ok(mut wanted) = THUMB_WANTED.lock() {
+            *wanted = Some(key.clone());
+        }
+    }
+    Some(key)
+}
+
+/// Why a file with this name is not one this engine opens, in words a
+/// person can act on -- or `None` for a name it will try.
+///
+/// Decided on the extension alone, before anything is read: these are the
+/// presentation formats people reasonably expect a slide program to open
+/// and that are not PresentationML packages. `.gslides` deserves its own
+/// sentence because it is not a presentation at all -- Google Drive's
+/// desktop app leaves it as a pointer to a document that lives online.
+fn unsupported_reason(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, ext)| ext)?;
+    Some(match ext {
+        "gslides" => {
+            "This is a shortcut to a Google Slides presentation that is stored online, \
+             not the presentation itself. In Google Slides, choose File, then Download, \
+             then Microsoft PowerPoint (.pptx), and open the file that downloads."
+        }
+        "ppt" | "pps" | "pot" => {
+            "This is the older PowerPoint format from before 2007. Open it in PowerPoint \
+             or Google Slides, save it as a .pptx, and open that instead."
+        }
+        "odp" => {
+            "This is an OpenDocument presentation. Save it as a PowerPoint (.pptx) file \
+             from the program that made it, and open that instead."
+        }
+        "key" => {
+            "This is a Keynote presentation. In Keynote, choose File, then Export To, \
+             then PowerPoint, and open the file it writes."
+        }
+        _ => return None,
+    })
 }
 
 /// `{"open":bool,"path":str,"slide_count":n,"slide_cx_emu":n,"slide_cy_emu":n}`
@@ -785,9 +954,11 @@ fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> std::io::Resu
             // Store only if the deck has not changed under us -- the
             // generation check is what makes the split-lock design safe
             // rather than merely fast.
+            let mut still_current = false;
             if let Ok(mut cache) = RENDER_CACHE.lock() {
                 if let Some(c) = cache.as_mut() {
                     if c.generation == generation {
+                        still_current = true;
                         if c.bytes_held.saturating_add(png.len()) > MAX_CACHE_BYTES {
                             c.entries.clear();
                             c.bytes_held = 0;
@@ -795,6 +966,15 @@ fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> std::io::Resu
                         c.bytes_held = c.bytes_held.saturating_add(png.len());
                         c.entries.insert(key, png.clone());
                     }
+                }
+            }
+            // The first small render of slide 1 after a file is opened is
+            // kept as that file's picture on the start page -- these same
+            // bytes, unmodified (see [`THUMB_WANTED`]).
+            if still_current && n == 0 && scale <= THUMB_MAX_SCALE {
+                let wanted = THUMB_WANTED.lock().ok().and_then(|mut slot| slot.take());
+                if let (Some(key), Some(dir)) = (wanted, recent::data_dir()) {
+                    recent::store_thumb(&dir, &key, &png);
                 }
             }
             http::respond(stream, 200, "image/png", &png)
@@ -1283,7 +1463,7 @@ fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Res
     out.push(']');
 
     if requested.is_empty() {
-        out.push_str(r#","path":"","parent":null,"dirs":[],"decks":[]}"#);
+        out.push_str(r#","path":"","parent":null,"dirs":[],"decks":[],"others":[]}"#);
         return http::respond(stream, 200, "application/json", out.as_bytes());
     }
 
@@ -1311,7 +1491,7 @@ fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Res
         Ok(entries) => entries,
         Err(e) => {
             out.push_str(&format!(
-                r#","dirs":[],"decks":[],"error":"{}"}}"#,
+                r#","dirs":[],"decks":[],"others":[],"error":"{}"}}"#,
                 http::json_escape(&format!("cannot list {shown:?}: {e}"))
             ));
             return http::respond(stream, 200, "application/json", out.as_bytes());
@@ -1324,6 +1504,10 @@ fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Res
     // container -- this workspace's determinism lint bans those outright.
     let mut dirs: Vec<(String, String)> = Vec::new();
     let mut decks: Vec<(String, String, u64)> = Vec::new();
+    // Presentations in a format this engine does not read. Listed, greyed,
+    // with the reason -- because the alternative is a person staring at a
+    // folder they KNOW holds their slides and being shown nothing.
+    let mut others: Vec<(String, &'static str)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         // Dotfiles and Windows-hidden system folders are noise in a deck
@@ -1339,11 +1523,17 @@ fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Res
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 decks.push((name, full, size));
             }
+            Ok(t) if t.is_file() => {
+                if let Some(why) = unsupported_reason(&name) {
+                    others.push((name, why));
+                }
+            }
             _ => {}
         }
     }
     dirs.sort_by_key(|a| a.0.to_lowercase());
     decks.sort_by_key(|a| a.0.to_lowercase());
+    others.sort_by_key(|a| a.0.to_lowercase());
 
     out.push_str(r#","dirs":["#);
     for (i, (name, path)) in dirs.iter().enumerate() {
@@ -1368,8 +1558,34 @@ fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Res
             size
         ));
     }
+    out.push_str(r#"],"others":["#);
+    for (i, (name, why)) in others.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"name":"{}","why":"{}"}}"#,
+            http::json_escape(name),
+            http::json_escape(why)
+        ));
+    }
     out.push_str("]}");
     http::respond(stream, 200, "application/json", out.as_bytes())
+}
+
+/// `GET /api/recent/thumb?key=<16 hex>` -> the picture kept for that
+/// recent-list entry: **engine PNG bytes, exactly as [`serve_slide`] sent
+/// them the day they were rendered** (VV-INV-1 -- stored, never redrawn).
+///
+/// Addressed by [`recent::key_of`], not by path, so the request names
+/// nothing but a 16-digit hex file inside the viewer's own data folder.
+fn serve_recent_thumb(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let key = request.query.get("key").map_or("", String::as_str);
+    let png = recent::data_dir().and_then(|dir| recent::thumb(&dir, key));
+    match png {
+        Some(png) => http::respond(stream, 200, "image/png", &png),
+        None => http::respond(stream, 404, "text/plain; charset=utf-8", b"no picture"),
+    }
 }
 
 // ===========================================================================
@@ -1484,6 +1700,11 @@ fn serve_edit(stream: &mut TcpStream, request: &http::Request) -> std::io::Resul
 /// same requirement for the same reason, and having written it twice once
 /// already is how the second copy would have drifted.
 fn invalidate_renders() {
+    // Whatever is rendered from here on is no longer a picture of the file
+    // that was opened, so the recent list must not keep one.
+    if let Ok(mut wanted) = THUMB_WANTED.lock() {
+        *wanted = None;
+    }
     if let Ok(mut cache) = RENDER_CACHE.lock() {
         let next = cache.as_ref().map_or(1, |c| c.generation.wrapping_add(1));
         *cache = Some(RenderCache {
@@ -1705,6 +1926,30 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
 
     match std::fs::write(&path, &bytes) {
         Ok(()) => {
+            // A file written here is a file this person made here: it
+            // belongs on the start page as much as one they opened. Its
+            // picture is the small first-slide render already in the cache,
+            // if there is one -- the cache is emptied by every edit, so
+            // whatever it holds shows the document that was just saved.
+            let slides = SESSION
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|s| s.engine.slide_count()));
+            if let Some(key) = slides.and_then(|n| remember(&target, n, false)) {
+                let cached = RENDER_CACHE.lock().ok().and_then(|cache| {
+                    cache.as_ref().and_then(|c| {
+                        c.entries
+                            .iter()
+                            .find(|((slide, bits), _)| {
+                                *slide == 0 && f64::from_bits(*bits) <= THUMB_MAX_SCALE
+                            })
+                            .map(|(_, png)| png.clone())
+                    })
+                });
+                if let (Some(png), Some(dir)) = (cached, recent::data_dir()) {
+                    recent::store_thumb(&dir, &key, &png);
+                }
+            }
             let body = format!(
                 r#"{{"written":"{}","bytes":{}}}"#,
                 http::json_escape(&target),
@@ -2521,6 +2766,268 @@ mod tests {
             UI_HTML.contains("if (!editOpen()) toggleEdit();"),
             "creating a deck should open the editing panel"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Recent presentations and the home page.
+    // ------------------------------------------------------------------
+
+    /// A private recent-list folder for one test, installed for the whole
+    /// test process and removed again on drop. Every test that uses it
+    /// holds [`exclusive`] first, so two never share a folder.
+    struct RecentDir(PathBuf);
+
+    impl RecentDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "xenon-viewer-recent-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a scratch data folder");
+            recent::set_dir(Some(dir.clone()));
+            RecentDir(dir)
+        }
+    }
+
+    impl Drop for RecentDir {
+        fn drop(&mut self) {
+            recent::set_dir(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+        let at = json.find(&format!("\"{key}\":\""))? + key.len() + 4;
+        json[at..].split('"').next()
+    }
+
+    /// **Opening a file puts it on the home page, with a picture of its
+    /// first slide that is the engine's own bytes.**
+    ///
+    /// The whole chain over a real socket: open, list, the strip's small
+    /// render of slide 1, and the stored picture -- which must equal that
+    /// render byte for byte (VV-INV-1: kept, never redrawn).
+    #[test]
+    fn an_opened_presentation_is_remembered_with_the_engines_own_picture() {
+        let _guard = lock_globals();
+        let _exclusive = exclusive();
+        let _recent = RecentDir::new("open");
+        let port = start_test_server();
+
+        let (_, empty) = http_call(port, "GET", "/api/recent");
+        assert_eq!(
+            String::from_utf8_lossy(&empty),
+            r#"{"recent_version":"0.1","enabled":true,"entries":[]}"#
+        );
+
+        let path = corpus("three-slides.pptx");
+        let (code, _) = http_post(port, "/api/open", &path.to_string_lossy());
+        assert_eq!(code, 200);
+
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        let listed = String::from_utf8_lossy(&listed).into_owned();
+        assert!(listed.contains(r#""name":"three-slides.pptx""#), "{listed}");
+        assert!(listed.contains(r#""slides":3,"exists":true,"thumb":false"#), "{listed}");
+        let key = json_field(&listed, "key").expect("a key").to_string();
+
+        // The full-size stage render is not a thumbnail and is not kept.
+        let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_eq!(code, 200);
+        let (code, _) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
+        assert_eq!(code, 404, "a full-size render must not become the picture");
+        // Nor is another slide's.
+        let (_, _) = http_call(port, "GET", "/api/slide?n=1&scale=0.28");
+        let (code, _) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
+        assert_eq!(code, 404, "only the first slide is the file's picture");
+
+        let (code, small) = http_call(port, "GET", "/api/slide?n=0&scale=0.28");
+        assert_eq!(code, 200);
+        let (code, kept) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
+        assert_eq!(code, 200);
+        assert_eq!(kept, small, "the picture is the engine's render, byte for byte");
+
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        assert!(String::from_utf8_lossy(&listed).contains(r#""thumb":true"#));
+    }
+
+    /// **A picture must show the file, not the session.** After an edit the
+    /// document on screen exists nowhere on disk, so its render must not
+    /// be kept beside the file's name.
+    #[test]
+    fn a_render_made_after_an_edit_is_not_kept_as_the_files_picture() {
+        let _guard = lock_globals();
+        let _exclusive = exclusive();
+        let _recent = RecentDir::new("edited");
+        let port = start_test_server();
+
+        let path = corpus("three-slides.pptx");
+        let (code, _) = http_post(port, "/api/open", &path.to_string_lossy());
+        assert_eq!(code, 200);
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        let key = json_field(&String::from_utf8_lossy(&listed), "key")
+            .expect("a key")
+            .to_string();
+
+        let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(code, 200);
+        let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=0.28");
+        assert_eq!(code, 200);
+        let (code, _) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
+        assert_eq!(code, 404, "an edited session's render is not the file's picture");
+    }
+
+    /// Removing one entry, clearing the list, and the endpoints refusing
+    /// anything that is not one of their own keys.
+    #[test]
+    fn recent_entries_can_be_removed_and_the_list_cleared() {
+        let _guard = lock_globals();
+        let _exclusive = exclusive();
+        let _recent = RecentDir::new("remove");
+        let port = start_test_server();
+
+        for name in ["three-slides.pptx", "one-title.pptx"] {
+            let (code, _) = http_post(port, "/api/open", &corpus(name).to_string_lossy());
+            assert_eq!(code, 200, "{name}");
+        }
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        let listed = String::from_utf8_lossy(&listed).into_owned();
+        // Most recent first.
+        let first = listed.find("one-title.pptx").expect("one-title");
+        let second = listed.find("three-slides.pptx").expect("three-slides");
+        assert!(first < second, "{listed}");
+
+        // Not a key: nothing is removed, and no file is touched.
+        let (code, after) = http_post(port, "/api/recent/remove", "../../recent.tsv");
+        assert_eq!(code, 200);
+        assert!(String::from_utf8_lossy(&after).contains("three-slides.pptx"));
+        let (code, _) = http_call(port, "GET", "/api/recent/thumb?key=..%2F..%2Frecent.tsv");
+        assert_eq!(code, 404);
+
+        let key = json_field(&listed, "key").expect("a key").to_string();
+        let (_, after) = http_post(port, "/api/recent/remove", &key);
+        let after = String::from_utf8_lossy(&after).into_owned();
+        assert!(!after.contains("one-title.pptx"), "{after}");
+        assert!(after.contains("three-slides.pptx"), "{after}");
+
+        let (_, cleared) = http_post(port, "/api/recent/clear", "");
+        assert_eq!(
+            String::from_utf8_lossy(&cleared),
+            r#"{"recent_version":"0.1","enabled":true,"entries":[]}"#
+        );
+        // The presentations themselves were never the list's to touch.
+        assert!(corpus("three-slides.pptx").is_file());
+    }
+
+    /// A presentation written by "save a copy" is one this person made
+    /// here, so it is on the home page too.
+    #[test]
+    fn a_saved_copy_is_remembered() {
+        let _guard = lock_globals();
+        let _exclusive = exclusive();
+        let recent_dir = RecentDir::new("saved");
+        let port = start_test_server();
+
+        let (code, _) = http_post(port, "/api/new", "");
+        assert_eq!(code, 200);
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        assert!(
+            String::from_utf8_lossy(&listed).contains(r#""entries":[]"#),
+            "a deck that has never been a file is not a recent file"
+        );
+
+        let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=0.28");
+        assert_eq!(code, 200);
+        let (code, _) = http_post(port, "/api/save", "");
+        assert_eq!(code, 200);
+        let target = recent_dir.0.join("my new deck.pptx");
+        let (code, body) = http_post(port, "/api/save/to", &target.to_string_lossy());
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+
+        let (_, listed) = http_call(port, "GET", "/api/recent");
+        let listed = String::from_utf8_lossy(&listed).into_owned();
+        assert!(listed.contains(r#""name":"my new deck.pptx""#), "{listed}");
+        assert!(listed.contains(r#""slides":1,"exists":true,"thumb":true"#), "{listed}");
+    }
+
+    /// A file the engine was never going to read is refused in words a
+    /// person can act on, before anything is read -- and a Google Slides
+    /// shortcut gets the sentence that says what it actually is.
+    #[test]
+    fn files_that_are_not_presentationml_are_refused_in_plain_words() {
+        let gslides = unsupported_reason("Quarterly review.gslides").expect("a reason");
+        assert!(gslides.contains("Google Slides") && gslides.contains("Download"), "{gslides}");
+        assert!(unsupported_reason("OLD.PPT").expect("a reason").contains("before 2007"));
+        assert!(unsupported_reason("talk.odp").is_some());
+        assert!(unsupported_reason("talk.key").is_some());
+        for fine in ["deck.pptx", "deck.pptm", "show.ppsx", "template.potx", "notes.txt", "noextension"] {
+            assert_eq!(unsupported_reason(fine), None, "{fine}");
+        }
+        // Every name the picker offers as a deck is one this does not refuse.
+        for ext in DECK_EXTENSIONS {
+            assert_eq!(unsupported_reason(&format!("a.{ext}")), None, "{ext}");
+        }
+
+        // Refused without touching the disk: this path does not exist, and
+        // the answer is still the explanation, not "cannot read".
+        let err = open_deck("/no/such/folder/slides.gslides").expect_err("refused");
+        assert!(err.contains("Google Slides"), "{err}");
+    }
+
+    /// The picker shows such files, greyed, with the reason -- instead of a
+    /// folder that looks empty to someone who knows their slides are in it.
+    #[test]
+    fn the_picker_lists_unopenable_presentations_with_the_reason() {
+        let _guard = lock_globals();
+        let dir = std::env::temp_dir().join(format!("xenon-viewer-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        for name in ["Plan.gslides", "old.ppt", "real.pptx", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        let port = start_test_server();
+        let encoded: String = dir
+            .to_string_lossy()
+            .bytes()
+            .map(|b| format!("%{b:02X}"))
+            .collect();
+        let (code, body) = http_call(port, "GET", &format!("/api/browse?path={encoded}"));
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 200, "{text}");
+        let others = text.split(r#""others":["#).nth(1).expect("an others list");
+        assert!(others.contains(r#""name":"old.ppt""#), "{text}");
+        assert!(others.contains(r#""name":"Plan.gslides""#), "{text}");
+        assert!(others.contains("Google Slides"), "{text}");
+        assert!(!others.contains("notes.txt") && !others.contains("real.pptx"), "{text}");
+        let decks = text.split(r#""decks":["#).nth(1).expect("decks");
+        assert!(decks.split(r#""others""#).next().expect("decks").contains("real.pptx"));
+    }
+
+    /// The home page is what the user asked for, held to the page: two
+    /// buttons, the recent list wired to its endpoints, and the Google
+    /// Slides route explained without naming an off-machine address.
+    #[test]
+    fn the_home_page_has_two_ways_in_and_the_recent_list() {
+        for needed in [
+            r#"id="startOpen""#,
+            r#"id="startNew""#,
+            r#"id="recentGrid""#,
+            r#"id="recentClear""#,
+            "/api/recent",
+            "/api/recent/thumb?key=",
+            "/api/recent/remove",
+            "/api/recent/clear",
+            "Google Slides",
+            "Microsoft PowerPoint (.pptx)",
+        ] {
+            assert!(UI_HTML.contains(needed), "the home page needs {needed}");
+        }
+        // The typed-path row moved into the picker; nothing may still reach
+        // for the old controls.
+        assert!(!UI_HTML.contains("startPath") && !UI_HTML.contains("startGo"));
+        // Clearing forgets a list, not files, and asks first.
+        assert!(UI_HTML.contains("function clearRecents") && UI_HTML.contains("Only the list is cleared"));
     }
 
     #[test]
