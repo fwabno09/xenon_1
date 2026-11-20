@@ -2408,6 +2408,7 @@
       <h3 class="aboutHead">Keyboard shortcuts</h3>
       <table class="keys">
         <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
+        <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>Next / previous slide (with nothing selected)</td></tr>
         <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
@@ -9280,8 +9281,10 @@ document.addEventListener("keydown", (e) => {
     switch (e.key) {
       // Hidden slides are skipped, as in PowerPoint. Starting the show
       // ON a hidden slide still shows it -- the presenter chose it.
-      case "ArrowRight": case "PageDown": case " ": case "Enter": presentNext(); break;
-      case "ArrowLeft": case "PageUp": case "Backspace": presentShow(nextShown(presentAt - 1, -1)); break;
+      // Up is NEXT and Down is PREVIOUS, here and in the editor: asked
+      // for that way round ("up - next slide, down - before slide").
+      case "ArrowRight": case "ArrowUp": case "PageDown": case " ": case "Enter": presentNext(); break;
+      case "ArrowLeft": case "ArrowDown": case "PageUp": case "Backspace": presentShow(nextShown(presentAt - 1, -1)); break;
       case "Home": presentShow(nextShown(0, 1)); break;
       case "End": presentShow(nextShown(slideCount - 1, -1)); break;
       case "Escape": case "f": exitPresent(); break;
@@ -9348,8 +9351,13 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   switch (e.key) {
-    case "ArrowRight": case "PageDown": showSlide(current + 1); break;
-    case "ArrowLeft":  case "PageUp":   showSlide(current - 1); break;
+    // Up is NEXT and Down is PREVIOUS. That is the way round it was asked
+    // for ("up - next slide, down - before slide") -- the opposite of the
+    // strip's own top-to-bottom order, so not something to "correct"
+    // without being asked. With a shape selected these two never get
+    // here: the arrows move the shape (above).
+    case "ArrowRight": case "ArrowUp":   case "PageDown": showSlide(current + 1); break;
+    case "ArrowLeft":  case "ArrowDown": case "PageUp":   showSlide(current - 1); break;
     case "Enter": if (selectedId && tag !== "BUTTON") startTyping(selectedId, { say: true }); else return; break;
     case "Delete": case "Backspace": if (selectedId) deleteSelected(); else return; break;
     case "Home": showSlide(0); break;
