@@ -726,9 +726,9 @@
   /* --- Format bar ------------------------------------------------------
      One row of the everyday controls, and only the ones that apply to what
      is selected: the slide, a shape, or a shape that holds text. Everything
-     rarer lives in the "More options" panel. Each control here posts the
-     same engine ops that panel does -- the bar is a shorter way to say
-     them, not a second editor. */
+     about the SLIDE (notes, transition, page size) lives in the "Slide
+     options" panel. Each control here posts ops the engine already has --
+     the bar is a shorter way to say them, not a second editor. */
   #deckName {
     font-size: 13.5px; font-weight: 560; color: var(--ink); min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
@@ -1131,6 +1131,12 @@
   }
   .tab:focus-visible { outline: none; box-shadow: var(--ring); }
 
+  /* Parked: still in the document for the script that fills it in, never
+     on the page. See the note at #shapeList. */
+  .parked { display: none !important; }
+  #fmtBar #fbArrange { gap: 5px; }
+  #fmtBar #fbArrange svg.alCaret { width: 9px; height: 9px; opacity: .7; }
+
   /* Which panel shows is a class on the body, so the tab state survives
      the selection changing underneath it. */
   .tabPanel { display: none; }
@@ -1447,12 +1453,13 @@
   </div>
 
   <div class="fGroup" id="fgArrange" hidden>
+    <button id="fbArrange" class="fb" type="button" aria-haspopup="menu" title="Order, rotate, flip, group">Arrange<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
     <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8.500" y="8.500" width="11" height="11" rx="2"/><path d="M5.500 15.500h-1a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></svg></button>
     <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.500 7h15M9.500 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2M6.500 7l.8 11.500a1.500 1.500 0 0 0 1.500 1.400h6.400a1.500 1.500 0 0 0 1.500-1.400L17.500 7M10 11v5.500M14 11v5.500"/></svg></button>
   </div>
 
   <span class="sp"></span>
-  <button id="editBtn" class="fb" type="button" aria-pressed="false" disabled title="Every option, in a side panel (e)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>More options</button>
+  <button id="editBtn" class="fb" type="button" aria-pressed="false" disabled title="This slide: background, notes, transition, page size (e)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Slide options</button>
 </div>
 
 <main>
@@ -1518,21 +1525,32 @@
   </aside>
 
 <aside id="edit" hidden>
-  <header><h1>More options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
+  <header><h1>Slide options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
   <div id="editBody" class="on-slide">
 
-    <!-- The shape list is the SELECTOR for everything under Shape and
-         Text, so it sits above the tabs rather than inside one of them. -->
-    <div id="shapeList"></div>
-    <div id="shapeNote" class="hint"></div>
+    <!-- PARKED. This panel is Slide options now, and only that: the Shape
+         and Text tabs, the shape list that fed them, the fold bar and the
+         old "Add a shape" form are no longer shown. They are parked rather
+         than deleted because the script still fills them in for every
+         selection (the bar's Arrange menu reads the position and rotation
+         boxes, for one), and taking them out is a larger change than
+         hiding them. `.parked` is never un-parked by anything; what a
+         person can reach is the bar, the toolbar at the text, and the
+         slide sections below. -->
+    <!-- In a parked wrapper, not parked themselves: the script rewrites
+         the note's own class every time it repaints it. -->
+    <div class="parked">
+      <div id="shapeList"></div>
+      <div id="shapeNote" class="hint"></div>
+    </div>
 
-    <div class="tabs" role="tablist" aria-label="What to edit">
+    <div class="tabs parked" role="tablist" aria-label="What to edit">
       <button class="tab" id="tabSlide" data-tab="slide" role="tab" aria-selected="true">Slide</button>
       <button class="tab" id="tabShape" data-tab="shape" role="tab" aria-selected="false">Shape</button>
       <button class="tab" id="tabText"  data-tab="text"  role="tab" aria-selected="false">Text</button>
     </div>
 
-    <div id="foldBar">
+    <div id="foldBar" class="parked">
       <button id="foldAll" type="button">Fold all</button>
       <button id="unfoldAll" type="button">Unfold all</button>
       <span class="sp"></span>
@@ -1653,6 +1671,7 @@
         <p>The last remaining slide cannot be deleted. <em>Move to</em> takes a slide number, counting from 1.</p>
       </details>
 
+      <div class="parked">
       <h2>Add a shape</h2>
       <div class="fieldGrid">
         <label for="nkind">Kind</label>
@@ -1675,12 +1694,13 @@
       <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
         (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
         renders as nothing at all. The selection outline will show you where it is.</div>
+      </div>
     </section>
 
     <!-- Everything below needs a selected shape. #sel is toggled by the
          same code that always toggled it; #noSel appears in its place
          through a CSS sibling rule, so no extra bookkeeping. -->
-    <div id="sel" hidden>
+    <div id="sel" class="parked" hidden>
 
       <!-- =================================================== SHAPE ==== -->
       <section class="tabPanel" data-panel="shape" role="tabpanel" aria-labelledby="tabShape">
@@ -2180,10 +2200,10 @@
       </section>
     </div>
 
-    <div id="noSel" class="hint">Select a shape in the list above to edit it.</div>
+    <div id="noSel" class="hint parked">Select a shape in the list above to edit it.</div>
 
     <!-- ==================================================== ALWAYS ==== -->
-    <div class="editFoot">
+    <div class="editFoot parked">
       <div class="btnRow">
         <button id="saveBtn" class="primary">Save a copy&hellip;</button>
         <button id="resetBtn" class="danger">Reset all edits</button>
@@ -2386,7 +2406,7 @@
         <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
         <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
         <tr><td><kbd>Del</kbd></td><td>Delete the selected shape (press twice)</td></tr>
-        <tr><td><kbd>e</kbd></td><td>Show or hide More options</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Show or hide Slide options</td></tr>
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
         <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
         <tr><td><kbd>?</kbd></td><td>This window</td></tr>
@@ -3877,6 +3897,8 @@ function toggleEdit() {
   if (!showing) {
     $("report").hidden = true;
     document.body.classList.add("picking");
+    // The panel holds the slide's options and nothing else.
+    showTab("slide");
     seedInsertDefaults();
     loadShapes();
   } else {
@@ -4583,8 +4605,8 @@ async function addShape() {
 //
 // This is the everyday way to edit: pick something on the slide, and the bar
 // above it shows the controls that apply. Nothing here is a second editor --
-// every control posts the same frozen-grammar ops the "More options" panel
-// does, through the same `postEdit`, and the slide is redrawn by the engine
+// every control posts the frozen-grammar ops through the same `postEdit`
+// the "Slide options" panel uses, and the slide is redrawn by the engine
 // afterwards exactly as it is for the panel.
 // ===========================================================================
 
@@ -4973,7 +4995,7 @@ async function startTyping(id, opts) {
     return;
   }
   if (paras.some((p) => (p.runs || []).some((r) => /[\n\r\u000b]/.test(r.text)))) {
-    setStatus("This text has line breaks inside a paragraph \u2014 edit it under More options");
+    setStatus("This text has line breaks inside a paragraph and cannot be typed in on the slide yet");
     return;
   }
   if (selectedId !== id) await selectShape(id, true);
@@ -5345,6 +5367,54 @@ async function barToggle(field) {
     ops: [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
   }, "set_run_style");
   await afterBarEdit();
+}
+
+/// Move the selected shapes in the drawing order, keeping their own order
+/// among themselves: to the front they go bottom one first (so the top one
+/// lands on top), to the back top one first, and by single steps in
+/// whichever order stops them leapfrogging each other.
+async function arrangeZ(direction) {
+  let ids = slideShapes.filter((s) => picked.has(s.id)).map((s) => s.id);
+  if (ids.length === 0) return;
+  if (direction === "back" || direction === "forward") ids = ids.reverse();
+  await postEdit({ ops: ids.map((target) => ({ reorder_shape_z: { target, direction } })) }, "reorder_shape_z");
+}
+
+/// Group the selected shapes into one.
+async function groupPicked() {
+  const targets = slideShapes.filter((s) => picked.has(s.id) && s.depth === 0).map((s) => s.id);
+  if (targets.length < 2) { setStatus("Select two or more shapes to group them"); return; }
+  if (typing) await stopTyping();
+  const result = await postEdit({ ops: [{ group_shapes: { targets } }] }, "group_shapes");
+  const created = result && (result.applied || []).map((a) => a.created).find(Boolean);
+  if (created) await selectShape(created);
+}
+
+/// The Arrange dropdown: order, turning and grouping -- what the old Shape
+/// tab had that a slide cannot be built without.
+function openArrangeMenu() {
+  const items = [
+    { label: "Bring to front", run: () => arrangeZ("front") },
+    { label: "Bring forward", run: () => arrangeZ("forward") },
+    { label: "Send backward", run: () => arrangeZ("backward") },
+    { label: "Send to back", run: () => arrangeZ("back") },
+    { label: "Rotate right 90\u00b0", run: () => spin(90) },
+    { label: "Rotate left 90\u00b0", run: () => spin(-90) },
+    { label: "Flip left to right", run: () => flip("h") },
+    { label: "Flip top to bottom", run: () => flip("v") },
+  ];
+  if (picked.size > 1) items.push({ label: `Group these ${picked.size} shapes`, run: groupPicked });
+  else items.push({ label: "Ungroup", run: ungroupSelected });
+  openMenu($("fbArrange"), items);
+}
+
+/// Throw away every change made since the presentation was opened. There
+/// is no undo, so this is the one way back -- and it asks first.
+async function resetAllAsk() {
+  if (!dirty) { setStatus("There are no changes to discard"); return; }
+  if (!confirm("Discard every change made since this presentation was opened?")) return;
+  await resetAll();
+  setStatus("All changes discarded");
 }
 
 const ALIGN_CHOICES = [["left", "Left"], ["center", "Centre"], ["right", "Right"], ["justify", "Justify"]];
@@ -7862,7 +7932,9 @@ $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
   { label: "Duplicate", hint: "Ctrl+D", run: () => (selectedId ? duplicateSelected() : duplicateSlide()) },
   { label: "Select all", hint: "Ctrl+A", run: selectAllShapes },
   { label: "Delete", hint: "Del", run: () => (selectedId ? deleteSelected() : setStatus("Select a shape to delete it")) },
+  { label: "Discard all changes\u2026", run: resetAllAsk },
 ]));
+$("fbArrange").addEventListener("click", openArrangeMenu);
 $("canvasWrap").addEventListener("pointerdown", marqueeStart);
 $("applyNotes").addEventListener("click", applyNotes);
 for (const b of document.querySelectorAll(".alignRow button")) {

@@ -134,8 +134,17 @@
 //!
 //! # Editing on the slide: the format bar and the typing field
 //!
-//! The everyday way to edit is on the slide itself, with one bar above it;
-//! the long panel of every option is still there, behind "More options".
+//! The everyday way to edit is on the slide itself, with one bar above it.
+//! The side panel is **Slide options** and nothing else: background, title
+//! and name, speaker notes, transition, page size, and the slide's place
+//! in the deck. Its Shape and Text tabs were taken out on request. They
+//! are parked in the document (the script still fills them in) and never
+//! shown, so **a person can no longer reach the ops that lived only
+//! there** -- gradients and picture fills, transparency, shadows, dashes,
+//! alt text, links, spacing, indents, columns and others. The engine has
+//! them and the page contains controls for them; nothing on screen leads
+//! to them. Order, turning, flipping and grouping moved to the bar's
+//! Arrange menu, and "Discard all changes" to its Edit menu.
 //!
 //! - **The bar is not a second editor.** It shows the controls for what is
 //!   selected (the slide, a shape, a shape with text) and each one posts
@@ -3239,7 +3248,7 @@ mod tests {
         // The side panel is still there, and it is not what opens first.
         // Exactly one thing opens it besides its own button: the bar's
         // Transition button, which is a person asking for those options.
-        assert!(UI_HTML.contains(">More options<"), "the panel is reached from the bar");
+        assert!(UI_HTML.contains(">Slide options<"), "the panel is reached from the bar");
         assert_eq!(
             UI_HTML.matches("if (!editOpen()) toggleEdit();").count(),
             1,
@@ -3500,6 +3509,62 @@ mod tests {
         let targets = UI_HTML.split("async function barTargets() {").nth(1).expect("barTargets");
         let targets = targets.split("\n}\n").next().expect("its body");
         assert!(targets.contains("textRange(model, from, from).paras"), "a caret aligns its own paragraph");
+    }
+
+    /// **The side panel is the slide's, and only the slide's.** Asked for
+    /// directly: "change more options to just be slide options, and remove
+    /// the shapes and text tab from it". The tabs, the shape list that fed
+    /// them, the Shape and Text sections and the old add-a-shape form are
+    /// parked -- still in the document for the script that fills them in,
+    /// never shown -- and nothing un-parks them.
+    ///
+    /// **What that costs is stated here rather than left to be found.** The
+    /// page still CONTAINS a control for every op the engine has (the guard
+    /// above still passes), but a person can no longer REACH the ones that
+    /// lived only in those tabs: gradients and picture fills, transparency,
+    /// shadows and soft edges, dashes and arrowheads on an existing line,
+    /// names and alt text, hiding a shape, links, letter and line spacing,
+    /// indents, text columns and the rest. What an editor cannot do without
+    /// moved to the bar instead: order, turning, flipping and grouping are
+    /// under Arrange.
+    #[test]
+    fn the_side_panel_is_slide_options_only() {
+        assert!(UI_HTML.contains(">Slide options<span id=\"dirtyDot\""), "the panel's own title");
+        assert!(UI_HTML.contains("</svg>Slide options</button>"), "the bar's button");
+        assert!(!UI_HTML.contains("More options"), "the old name is gone from the page");
+        assert!(UI_HTML.contains(".parked { display: none !important; }"));
+        for parked in [
+            "<div class=\"parked\">
+      <div id=\"shapeList\"></div>
+      <div id=\"shapeNote\" class=\"hint\"></div>
+    </div>",
+            r#"<div class="tabs parked" role="tablist""#,
+            r#"<div id="foldBar" class="parked">"#,
+            r#"<div id="sel" class="parked" hidden>"#,
+            r#"<div class="editFoot parked">"#,
+        ] {
+            assert!(UI_HTML.contains(parked), "{parked} should be parked");
+        }
+        // Nothing takes the class off again.
+        assert!(!UI_HTML.contains(r#"remove("parked")"#) && !UI_HTML.contains(r#"toggle("parked""#));
+        // The panel always opens on the slide's sections.
+        let toggle = UI_HTML.split("function toggleEdit() {").nth(1).expect("toggleEdit");
+        assert!(toggle.split("\n}\n").next().expect("its body").contains(r#"showTab("slide");"#));
+        // The slide's sections are still there, un-parked.
+        let slide = UI_HTML
+            .split(r#"<section class="tabPanel" data-panel="slide""#)
+            .nth(1)
+            .expect("the slide panel");
+        let slide = slide.split(r#"<div class="parked">"#).next().expect("up to the parked form");
+        for section in ["<h2>This slide</h2>", "<h2>Speaker notes</h2>", "<h2>Transition</h2>", "<h2>Page setup</h2>", "<h2>Slides</h2>"] {
+            assert!(slide.contains(section), "Slide options keeps {section}");
+        }
+        // Arrange carries what the Shape tab had that cannot be done without.
+        let arrange = UI_HTML.split("function openArrangeMenu() {").nth(1).expect("openArrangeMenu");
+        let arrange = arrange.split("\n}\n").next().expect("its body");
+        for needed in ["Bring to front", "Send to back", "Rotate right", "Flip left to right", "groupPicked", "ungroupSelected"] {
+            assert!(arrange.contains(needed), "Arrange needs {needed}");
+        }
     }
 
     #[test]
