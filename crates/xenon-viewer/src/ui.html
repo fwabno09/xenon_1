@@ -193,8 +193,28 @@
   main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
   /* --- Slide strip (virtualized, VV-REQ-10) ------------------------------ */
+  /* The strip and the button under it share one column. The button is
+     pinned to the column's foot rather than scrolling with the slides, so
+     "add a slide" is always one click away however long the deck is. */
+  #stripCol {
+    width: 178px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
+    border-right: 1px solid var(--line);
+  }
+  #stripAdd {
+    flex: none; margin: 8px 10px 10px; height: 38px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; line-height: 1; font-weight: 400; color: var(--accent);
+    background: rgba(167, 139, 250, .08); border: 1px dashed rgba(167, 139, 250, .45);
+    border-radius: var(--r); box-shadow: none;
+  }
+  #stripAdd:hover:not(:disabled) {
+    background: rgba(167, 139, 250, .18); border-color: var(--accent); border-style: solid;
+    color: #fff; transform: none; box-shadow: none;
+  }
+  #stripAdd[hidden] { display: none; }
   #strip {
-    width: 178px; flex: none; overflow-y: auto; padding: 0;
+    flex: 1; min-height: 0; overflow-y: auto; padding: 0;
     /* Paging with the arrow keys scrolls the strip to keep the current
        thumbnail in view. `showSlide` sets `scrollTop` and repaints
        immediately, which with a smooth scroll paints the window the
@@ -202,8 +222,6 @@
        during the animation repaint it again all the way across. The
        reduced-motion block above turns this back to `auto`. */
     scroll-behavior: smooth;
-    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
-    border-right: 1px solid var(--line);
     position: relative;
   }
   #stripSpacer { position: relative; }
@@ -417,9 +435,50 @@
   }
   #startErr[hidden] { display: none; }
 
+  /* Opening from Google Slides: a slim row under the two buttons. */
+  .gRow {
+    margin-top: 18px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 12px 14px 12px 16px; border-radius: 16px;
+    background: linear-gradient(180deg, #13101c 0%, #0e0c15 100%);
+    border: 1px solid rgba(167, 139, 250, .22);
+  }
+  .gRow .gIc {
+    width: 36px; height: 36px; flex: none; border-radius: 10px; display: grid; place-items: center;
+    background: rgba(167, 139, 250, .14); color: var(--accent);
+  }
+  .gRow .gIc svg { width: 20px; height: 20px; display: block; }
+  .gRow .gLabel { flex: none; font-size: 14.5px; font-weight: 620; white-space: nowrap; }
+  #gLink {
+    flex: 1; min-width: 200px; padding: 10px 12px; color: var(--ink);
+    background: rgba(0, 0, 0, .38); border: 1px solid var(--line-2); border-radius: var(--r);
+    font: inherit; font-size: 13.5px;
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+  }
+  #gLink::placeholder { color: var(--ink-dim-2); }
+  #gLink:hover { border-color: #4a3f6b; }
+  #gLink:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  #start #gOpen {
+    flex: none; padding: 9px 20px; font-weight: 650; color: #fff; border-color: transparent;
+    background: linear-gradient(135deg, var(--accent-deep) 0%, var(--accent-deep-2) 100%);
+    box-shadow: 0 2px 10px -2px rgba(167, 139, 250, .5);
+  }
+  #start #gOpen:hover:not(:disabled) {
+    background: linear-gradient(135deg, #8b4df5 0%, #7a35e6 100%);
+    box-shadow: 0 8px 22px -6px rgba(167, 139, 250, .62);
+  }
+  .gStatus {
+    margin-top: 10px; display: flex; align-items: center; gap: 10px;
+    font-size: 13px; color: var(--ink-dim); line-height: 1.5;
+  }
+  .gStatus[hidden] { display: none; }
+  .gStatus .gDot { width: 8px; height: 8px; flex: none; border-radius: 99px; background: var(--ink-dim-2); }
+  .gStatus.busy .gDot { background: var(--accent); animation: gPulse 1.1s var(--ease) infinite alternate; }
+  .gStatus button[hidden] { display: none; }
+  @keyframes gPulse { from { opacity: .35; transform: scale(.8); } to { opacity: 1; transform: scale(1.15); } }
+
   /* How to bring a Google Slides presentation in. Folded by default: it
      answers a question only some people have. */
-  .gHelp { margin-top: 16px; font-size: 13px; color: var(--ink-dim); }
+  .gHelp { margin-top: 10px; font-size: 13px; color: var(--ink-dim); }
   .gHelp summary {
     cursor: pointer; display: inline-block; color: var(--accent); padding: 4px 0;
     border-radius: 4px;
@@ -433,6 +492,7 @@
   }
   .gHelp ol { margin: 0 0 10px; padding-left: 20px; color: var(--ink); }
   .gHelp p { margin: 0; }
+  .gHelp p + p { margin-top: 8px; }
 
   /* Recent presentations. */
   .recentHead { display: flex; align-items: center; gap: 10px; margin: 40px 0 14px; }
@@ -518,12 +578,23 @@
     background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
     font: 12px ui-monospace, Consolas, monospace; color: var(--ink); text-align: left;
   }
-  #nav { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex: none; }
+  #nav {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin-top: 14px; flex: none; flex-wrap: wrap;
+  }
   #nav[hidden] { display: none; }
-  #nav { gap: 10px; }
   #nav button {
     width: 46px; height: 38px; font-size: 15px; line-height: 1; border-radius: var(--r);
     display: flex; align-items: center; justify-content: center;
+  }
+  /* The drawing tools, beside the pager: pick one, then drag on the slide. */
+  #nav .navSep { width: 1px; height: 24px; background: var(--line-2); margin: 0 6px; }
+  #nav button.tool { width: auto; padding: 0 12px; gap: 7px; font-size: 13px; }
+  #nav button.tool svg { width: 18px; height: 18px; flex: none; display: block; }
+  #nav button.tool[aria-pressed="true"] {
+    background: linear-gradient(135deg, var(--accent-deep), var(--accent-deep-2));
+    border-color: transparent; color: #fff;
+    box-shadow: 0 2px 10px -2px rgba(167, 139, 250, .5);
   }
   #counter {
     min-width: 92px; text-align: center; color: var(--ink-dim);
@@ -672,22 +743,34 @@
   #canvasWrap[hidden] { display: none; }
   #overlay { position: absolute; inset: 0; pointer-events: none; }
   #overlay .hit {
-    position: absolute; border: 1px solid rgba(91,157,255,.28); border-radius: 1px;
+    position: absolute; border: 1px solid rgba(167,139,250,.28); border-radius: 1px;
     pointer-events: auto; cursor: pointer; transform-origin: center center;
   }
-  #overlay .hit:hover { border-color: rgba(91,157,255,.85); background: rgba(91,157,255,.10); }
+  #overlay .hit:hover { border-color: rgba(167,139,250,.85); background: rgba(167,139,250,.10); }
   #overlay .hit.sel {
-    border: 2px solid var(--accent); background: rgba(91,157,255,.13);
+    border: 2px solid var(--accent); background: rgba(167,139,250,.13);
     box-shadow: 0 0 0 1px rgba(0,0,0,.55);
   }
   /* A hidden shape is not drawn, but stays findable: a dashed ghost of
      its box, so it can be selected and shown again. */
   #overlay .hit.ghost { border: 1px dashed rgba(230, 180, 80, .55); }
   #overlay .hit.sel::after {
-    content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(91,157,255,.55);
+    content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(167,139,250,.55);
     border-radius: 3px; pointer-events: none;
   }
   body:not(.picking) #overlay { display: none; }
+  /* Drawing a new shape. While a tool is armed this layer sits over the
+     slide and takes the pointer, so a drag draws instead of selecting.
+     The dashed box is a DOM element following the pointer -- chrome over
+     the picture, like the selection outline, never part of it: the shape
+     itself appears only when the engine has added it and re-rendered. */
+  #drawLayer { position: absolute; inset: 0; z-index: 2; cursor: crosshair; touch-action: none; }
+  #drawLayer[hidden] { display: none; }
+  #rubber {
+    position: absolute; display: none; pointer-events: none;
+    border: 1.5px dashed var(--accent); background: rgba(167, 139, 250, .14);
+    border-radius: 2px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .45);
+  }
 
   /* --- Edit panel -------------------------------------------------------- */
   #edit {
@@ -1058,7 +1141,10 @@
 </header>
 
 <main>
-  <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
+  <div id="stripCol">
+    <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
+    <button id="stripAdd" type="button" hidden title="Add a new slide" aria-label="Add a new slide">+</button>
+  </div>
 
   <section id="stage">
     <div id="empty" hidden>
@@ -1069,6 +1155,7 @@
       <img id="slide" alt="" hidden>
       <!-- Chrome, never picture: see #overlay in the stylesheet. -->
       <div id="overlay"></div>
+      <div id="drawLayer" hidden><div id="rubber"></div></div>
     </div>
     <div id="slideErr" role="alert"></div>
 
@@ -1080,6 +1167,13 @@
       <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)">&#9664;</button>
       <span id="counter" aria-live="polite">-</span>
       <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)">&#9654;</button>
+      <span class="navSep" aria-hidden="true"></span>
+      <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
+              title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 10h7M12 10v5.5"/></svg>Text box</button>
+      <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false"
+              title="Rectangle: drag on the slide to draw it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>Rectangle</button>
+      <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false"
+              title="Ellipse: drag on the slide to draw it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg>Ellipse</button>
     </div>
   </section>
 
@@ -1265,6 +1359,8 @@
       <div class="btnRow">
         <button id="addShapeBtn" class="primary">Add to this slide</button>
       </div>
+      <div class="hint">Quicker: pick <em>Text box</em>, <em>Rectangle</em> or <em>Ellipse</em>
+        under the slide, then drag on the slide to draw it where you want it.</div>
       <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
         (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
         renders as nothing at all. The selection outline will show you where it is.</div>
@@ -1884,7 +1980,7 @@
         <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.3a1.5 1.5 0 0 1 1.1.5l1.3 1.4a1.5 1.5 0 0 0 1.1.5h7.2A1.5 1.5 0 0 1 21 9.9v7.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg></span>
         <span class="key" aria-hidden="true">O</span>
         <span class="ttl">Open a presentation</span>
-        <span class="sub">PowerPoint files, and Google Slides presentations downloaded as PowerPoint.</span>
+        <span class="sub">A PowerPoint file on this computer. For Google Slides, paste its link just below.</span>
         <span class="go" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
       </button>
       <button class="choice" id="startNew" type="button">
@@ -1897,15 +1993,34 @@
     </div>
     <div id="startErr" hidden role="alert"></div>
 
+    <!-- A Google Slides presentation is not a file on this computer, so
+         opening one starts from its link. The page hands that link to the
+         BROWSER, which downloads a copy from Google in a new tab under the
+         person's own sign-in; Xenon then opens the copy when it arrives in
+         the Downloads folder. This page fetches nothing from Google, and
+         Xenon's own listener still talks to this computer only. -->
+    <div class="gRow">
+      <span class="gIc" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="3" width="15" height="18" rx="2.2"/><rect x="8" y="8.5" width="8" height="5.5" rx="1"/></svg></span>
+      <label class="gLabel" for="gLink">From Google Slides</label>
+      <input id="gLink" type="text" spellcheck="false" autocomplete="off"
+             placeholder="Paste the link to your Google Slides presentation">
+      <button id="gOpen" type="button">Open</button>
+    </div>
+    <div id="gStatus" class="gStatus" hidden role="status" aria-live="polite">
+      <span class="gDot" aria-hidden="true"></span>
+      <span id="gStatusText"></span>
+      <button id="gCancel" class="ghost" type="button">Cancel</button>
+    </div>
     <details class="gHelp">
-      <summary>How do I open a Google Slides presentation?</summary>
+      <summary>How opening from Google Slides works</summary>
       <div class="gBody">
         <ol>
-          <li>Open the presentation in Google Slides.</li>
-          <li>Choose <b>File</b>, then <b>Download</b>, then <b>Microsoft PowerPoint (.pptx)</b>.</li>
-          <li>Come back here, choose <b>Open a presentation</b>, and pick the file &mdash; it is usually in your Downloads folder.</li>
+          <li>Open your presentation in Google Slides and copy its link from the address bar (or choose <b>Share</b>, then <b>Copy link</b>).</li>
+          <li>Paste the link above and choose <b>Open</b>.</li>
+          <li>Your browser downloads a copy in a new tab &mdash; sign in to Google there if it asks &mdash; and Xenon opens the copy as soon as it arrives.</li>
         </ol>
-        <p>Xenon works on files on this computer and never connects to the internet, so it cannot sign in to Google and fetch a presentation for you. Everything in the downloaded file can be edited here and uploaded back to Google Slides afterwards.</p>
+        <p>You work on the copy, on this computer; the original in Google Slides is not changed. Xenon itself never connects to the internet: the download is your browser&rsquo;s, under your own Google account.</p>
+        <p>If nothing opens, download the copy yourself: in Google Slides choose <b>File</b>, then <b>Download</b>, then the option ending in <b>(.pptx)</b>, and pick the downloaded file with <b>Open a presentation</b>. Google names that option after another program; you do not need that program, only the file.</p>
       </div>
     </details>
 
@@ -1939,7 +2054,10 @@
       its editing interface, so what you see here is what the engine will save. Saving always writes
       a new file; the presentation you opened is never modified.</p>
       <p class="aboutText">Xenon runs entirely on this computer. It listens on 127.0.0.1 only
-      and makes no requests beyond it.</p>
+      and makes no requests beyond it. Opening from a Google Slides link is the one thing that
+      involves the internet, and it is your browser that goes there, not Xenon: the browser
+      downloads a copy in a new tab under your own Google account, and Xenon opens the file
+      once it is on this computer.</p>
       <p class="aboutText">The home page lists the presentations you opened or saved recently. That
       list &mdash; where each file is, and a small picture of its first slide &mdash; is kept in a
       folder on this computer and nowhere else. <em>Clear list</em> on the home page removes it; the
@@ -1951,6 +2069,7 @@
         <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>e</kbd></td><td>Show or hide the edit panel</td></tr>
+        <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
         <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
         <tr><td><kbd>?</kbd></td><td>This window</td></tr>
@@ -2066,6 +2185,8 @@ function applyDeck(state) {
     $("verifyBtn").disabled = true;
     $("presentBtn").disabled = true;
     $("editBtn").disabled = true;
+    $("stripAdd").hidden = true;
+    disarmDraw();
     $("stripWin").replaceChildren();
     $("stripSpacer").style.height = "0px";
     setStatus("No presentation open");
@@ -2086,6 +2207,8 @@ function applyDeck(state) {
   $("verifyBtn").disabled = false;
   $("presentBtn").disabled = false;
   $("editBtn").disabled = false;
+  $("stripAdd").hidden = false;
+  disarmDraw();
   measureThumb();
   paintStrip();
   slideFlags = [];
@@ -2546,7 +2669,7 @@ async function cancelVerify() {
 // bytes it would write are `reportText`, which no code path below touches.
 // reportSelfCheck() proves the reachability half of that at runtime.
 // ---------------------------------------------------------------------------
-function groupKey(d) { return `${d.slide} ${d.class}`; }
+function groupKey(d) { return `${d.slide}\u0000${d.class}`; }
 
 function filteredIndices() {
   const all = (report && report.diagnostics) || [];
@@ -2776,6 +2899,9 @@ for (const b of document.querySelectorAll("#filters button")) {
 // ---------------------------------------------------------------------------
 function showStart(on) {
   $("start").hidden = !on;
+  // Leaving the home page ends any wait for a download: whatever arrives
+  // later must not replace the presentation the user has since opened.
+  if (!on) stopGoogleWatch();
   if (on) {
     $("startErr").hidden = true;
     document.title = "Xenon";
@@ -2926,6 +3052,159 @@ function startError(message) {
   box.hidden = false;
   // Engine/OS text -- textContent, never markup.
   box.textContent = message;
+}
+
+// ---------------------------------------------------------------------------
+// Opening from Google Slides.
+//
+// A Google Slides presentation is a document on Google's servers, not a
+// file, so there is nothing on this computer to open until a copy has been
+// downloaded. This page does not do that download and could not: it talks
+// to its own loopback listener and nothing else. What it does is hand the
+// BROWSER one link -- the presentation's own "download a copy" address,
+// built from the link the user pasted -- in a new tab, exactly as if they
+// had clicked it themselves, and then watch the Downloads folder (through
+// /api/browse, like the file picker) for the copy to arrive.
+//
+// That link is the ONE off-machine address this page ever sends the browser
+// to, and `googleExportLink` is the whole of the gate: it must be a
+// presentation on docs.google.com, and what is opened is rebuilt from the
+// presentation's id rather than passed through. No other host, no other
+// path, and never a `src`.
+// ---------------------------------------------------------------------------
+let gWatch = null;
+
+/// The address Google serves a presentation's downloadable copy from, built
+/// from a link to that presentation -- or null when `raw` is not one.
+function googleExportLink(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  let u;
+  try {
+    u = new URL(text);
+  } catch (e) {
+    // Pasted without its scheme ("docs.google.com/presentation/..."):
+    // read it as a host and path, and require the secure scheme below.
+    try {
+      u = new URL("//" + text.replace(/^\/+/, ""), location.href);
+      u.protocol = "https:";
+    } catch (e2) { return null; }
+  }
+  if (u.protocol !== "https:" || u.hostname !== "docs.google.com") return null;
+  const m = u.pathname.match(/^\/presentation\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})(?:\/|$)/);
+  return m ? `${u.origin}/presentation/d/${m[1]}/export/pptx` : null;
+}
+
+function gSay(text, busy) {
+  $("gStatus").hidden = false;
+  $("gStatus").classList.toggle("busy", !!busy);
+  $("gStatusText").textContent = text;
+  $("gCancel").hidden = !busy;
+}
+
+function stopGoogleWatch() {
+  if (gWatch) clearTimeout(gWatch.timer);
+  gWatch = null;
+  $("gStatus").hidden = true;
+}
+
+/// Every presentation file in `dir`, by path, with its size.
+async function deckSizes(dir) {
+  const data = await (await fetch("/api/browse?path=" + encodeURIComponent(dir))).json();
+  return new Map((data.decks || []).map((d) => [d.path, d.size]));
+}
+
+/// The Downloads folder and what is in it right now, or null when this
+/// computer does not have one where the server expects it.
+async function downloadsSnapshot() {
+  try {
+    const roots = (await (await fetch("/api/browse")).json()).roots || [];
+    const downloads = roots.find((r) => r.label === "Downloads");
+    if (!downloads) return null;
+    return { dir: downloads.path, files: await deckSizes(downloads.path) };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function openFromGoogle() {
+  const target = googleExportLink($("gLink").value);
+  if (!target) {
+    stopGoogleWatch();
+    startError("That does not look like a link to a Google Slides presentation. Open the "
+      + "presentation in Google Slides and copy the link from the address bar \u2014 it "
+      + "contains docs.google.com/presentation/d/ followed by a long code. (A \u201cpublish "
+      + "to the web\u201d link will not work; use the ordinary one.)");
+    return;
+  }
+  $("startErr").hidden = true;
+  stopGoogleWatch();
+  // What is in Downloads BEFORE the copy can arrive, so it can be told
+  // apart from everything already there. The look is STARTED here and
+  // collected below: it is one request to this computer, answered in
+  // milliseconds, and no download from Google finishes sooner than that.
+  const looking = downloadsSnapshot();
+
+  // A real link, clicked -- and clicked NOW, inside the user's own click,
+  // because a browser lets a page open a tab only while it is still
+  // handling one. A new tab, with no way back to this page from it and no
+  // word to Google about where the click came from.
+  const link = document.createElement("a");
+  link.href = target;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  document.body.append(link);
+  link.click();
+  link.remove();
+
+  const before = await looking;
+  if (!before) {
+    gSay("Your browser is downloading a copy. When it has finished, choose Open a "
+      + "presentation and pick the downloaded file.", false);
+    return;
+  }
+  watchDownloads(before);
+}
+
+/// Wait for a presentation that was not in Downloads before, and open it.
+///
+/// A file counts once it is non-empty and the same size on two looks in a
+/// row: some browsers create the final name first and fill it in after.
+function watchDownloads(before, timeoutMs) {
+  const started = Date.now();
+  const limit = timeoutMs || 180000;
+  let seen = null;
+  gSay("Waiting for your browser to download the presentation\u2026 "
+    + "(sign in to Google in the new tab if it asks)", true);
+  const tick = async () => {
+    if (!gWatch) return;
+    let now = null;
+    try { now = await deckSizes(before.dir); } catch (e) { /* look again next time */ }
+    if (!gWatch) return;
+    if (now) {
+      let found = null;
+      for (const [path, size] of now) {
+        if (size > 0 && before.files.get(path) !== size) { found = { path, size }; break; }
+      }
+      if (found && seen && seen.path === found.path && seen.size === found.size) {
+        stopGoogleWatch();
+        $("gLink").value = "";
+        $("path").value = found.path;
+        await openDeck();
+        return;
+      }
+      seen = found;
+    }
+    if (Date.now() - started > limit) {
+      gWatch = null;
+      gSay("No download has arrived. If the new tab showed an error, check that you can "
+        + "open the presentation in Google Slides. If it downloaded somewhere other than "
+        + "your Downloads folder, choose Open a presentation and pick it.", false);
+      return;
+    }
+    gWatch.timer = setTimeout(tick, 1200);
+  };
+  gWatch = { timer: setTimeout(tick, 1200) };
 }
 
 /// Create a brand-new deck from the engine's own blank template.
@@ -3142,6 +3421,14 @@ let dirty = false;
 
 function editOpen() {
   return !$("edit").hidden;
+}
+
+/// Show one of the edit panel's three tabs ("slide", "shape" or "text").
+function showTab(name) {
+  for (const tab of document.querySelectorAll(".tab")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+  }
+  $("editBody").className = "on-" + name;
 }
 
 function toggleEdit() {
@@ -3564,6 +3851,9 @@ function setXfrmFields(x) {
   $("frot").value = x ? ((x.rot_60kdeg || 0) / 60000) : "";
 }
 
+/// The pause timer for typing in a run box (see `setRunEditors`).
+let runTypingTimer = null;
+
 function setRunEditors(text, errText) {
   const box = $("runs");
   if (!text) {
@@ -3594,6 +3884,7 @@ function setRunEditors(text, errText) {
   // The caret is worth keeping even when the text is not, so focus is
   // restored separately below for a clean box that happens to be focused.
   const focusedKey = live && live.tagName === "TEXTAREA" ? live.dataset.key : null;
+  const focusedSel = focusedKey ? { start: live.selectionStart, end: live.selectionEnd } : null;
 
   const blocks = [];
   for (const p of text.paragraphs || []) {
@@ -3608,6 +3899,13 @@ function setRunEditors(text, errText) {
       // Commit on blur and on Ctrl/Cmd-Enter; never on every keystroke,
       // which would send one whole-document re-save per character.
       ta.addEventListener("blur", () => commitRun(ta));
+      // ...and when the typing pauses, so the slide follows along without
+      // the user having to click away first. Still not per keystroke: one
+      // transaction per pause, and the rebuild below keeps the caret.
+      ta.addEventListener("input", () => {
+        clearTimeout(runTypingTimer);
+        runTypingTimer = setTimeout(() => { if (ta.isConnected) commitRun(ta); }, 700);
+      });
       ta.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ta.blur(); }
         if (e.key === "Escape") { ta.value = ta.dataset.was; ta.blur(); }
@@ -3630,7 +3928,12 @@ function setRunEditors(text, errText) {
     // Clean box: keep the cursor where the user put it, but show what the
     // engine says rather than what was on screen a moment ago.
     const again = box.querySelector(`textarea[data-key="${cssEscape(focusedKey)}"]`);
-    if (again) again.focus();
+    if (again) {
+      again.focus();
+      // Put the caret back where it was: the text was committed while the
+      // user was still in the box, and they may not be typing at its end.
+      try { again.setSelectionRange(focusedSel.start, focusedSel.end); } catch (e) { /* shorter now */ }
+    }
   }
 }
 
@@ -3760,6 +4063,144 @@ async function addShape() {
     // no way to tell which row in the list is theirs.
     if (created) await selectShape(created);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing a shape on the slide.
+//
+// Pick a tool, press on the slide, drag to the opposite corner, let go: the
+// shape is added where the box was drawn. The page only measures the box --
+// as fractions of the slide picture, turned into the deck's own EMU -- and
+// sends one `add_shape`; the shape appears when the engine has added it and
+// drawn the slide again. Nothing here draws the shape itself.
+// ---------------------------------------------------------------------------
+/// The armed tool's `add_shape` kind, or null when none is.
+let drawKind = null;
+/// Where the current drag started, in client pixels; null between drags.
+let drawFrom = null;
+
+const DRAW_WORDS = { textbox: "text box", rectangle: "rectangle", ellipse: "ellipse" };
+/// The fill a drawn rectangle or ellipse starts with. `add_shape` gives a
+/// shape no fill and no outline, which for a shape with no text is nothing
+/// to see at all; a person who has just drawn a rectangle expects to see a
+/// rectangle. The colour is Office's own default accent, changed in one
+/// click under Shape, Fill.
+const DRAWN_FILL = "4472C4";
+
+function armDraw(kind) {
+  if (slideCount === 0) return;
+  if (drawKind === kind) { disarmDraw(); return; }
+  drawKind = kind;
+  drawFrom = null;
+  $("drawLayer").hidden = false;
+  $("rubber").style.display = "none";
+  for (const b of document.querySelectorAll("#nav .tool")) {
+    b.setAttribute("aria-pressed", String(b.dataset.draw === kind));
+  }
+  setStatus(`Drag on the slide to draw the ${DRAW_WORDS[kind]}. Press Esc to cancel.`);
+}
+
+function disarmDraw() {
+  drawKind = null;
+  drawFrom = null;
+  $("drawLayer").hidden = true;
+  $("rubber").style.display = "none";
+  for (const b of document.querySelectorAll("#nav .tool")) b.setAttribute("aria-pressed", "false");
+}
+
+/// The pointer's place on the slide as fractions 0..1, clamped to it: a
+/// drag that runs off the edge draws up to the edge.
+function slideFraction(e) {
+  const r = $("canvasWrap").getBoundingClientRect();
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  return {
+    x: r.width > 0 ? clamp((e.clientX - r.left) / r.width) : 0,
+    y: r.height > 0 ? clamp((e.clientY - r.top) / r.height) : 0,
+  };
+}
+
+function paintRubber(a, b) {
+  const box = $("rubber").style;
+  box.display = "block";
+  box.left = (100 * Math.min(a.x, b.x)) + "%";
+  box.top = (100 * Math.min(a.y, b.y)) + "%";
+  box.width = (100 * Math.abs(a.x - b.x)) + "%";
+  box.height = (100 * Math.abs(a.y - b.y)) + "%";
+}
+
+function drawStart(e) {
+  if (!drawKind || e.button !== 0) return;
+  e.preventDefault();
+  drawFrom = { at: slideFraction(e), cx: e.clientX, cy: e.clientY };
+  try { $("drawLayer").setPointerCapture(e.pointerId); } catch (err) { /* still works uncaptured */ }
+  paintRubber(drawFrom.at, drawFrom.at);
+}
+
+function drawMove(e) {
+  if (!drawFrom) return;
+  paintRubber(drawFrom.at, slideFraction(e));
+}
+
+async function drawEnd(e) {
+  if (!drawFrom || !drawKind) return;
+  const kind = drawKind;
+  const a = drawFrom.at;
+  const b = slideFraction(e);
+  // A press and release in one place is a click, not a drag. It still
+  // means "put one here", so it gets a sensibly sized box at that spot
+  // rather than a shape a few pixels across.
+  const dragged = Math.hypot(e.clientX - drawFrom.cx, e.clientY - drawFrom.cy) >= 6;
+  disarmDraw();
+
+  let x = Math.min(a.x, b.x) * slideCx;
+  let y = Math.min(a.y, b.y) * slideCy;
+  let w = Math.abs(a.x - b.x) * slideCx;
+  let h = Math.abs(a.y - b.y) * slideCy;
+  if (!dragged || w < slideCx / 200 || h < slideCy / 200) {
+    w = slideCx / 3;
+    h = kind === "textbox" ? slideCy / 9 : slideCy / 4;
+    x = Math.min(a.x * slideCx, slideCx - w);
+    y = Math.min(a.y * slideCy, slideCy - h);
+  }
+  const op = {
+    slide: current,
+    kind,
+    off_emu: { x: Math.round(x), y: Math.round(y) },
+    ext_emu: { cx: Math.max(1, Math.round(w)), cy: Math.max(1, Math.round(h)) },
+  };
+  // A text box is made to be typed into, so it starts with a word to
+  // replace rather than with no text body at all.
+  if (kind === "textbox") op.text = "Text";
+
+  const result = await postEdit({ ops: [{ add_shape: op }] }, "add_shape");
+  const created = result && (result.applied || []).map((done) => done.created).find(Boolean);
+  if (!created) return;
+  if (kind !== "textbox") {
+    await postEdit({ ops: [{ set_shape_fill: { target: created, fill: { solid: DRAWN_FILL } } }] },
+      "set_shape_fill");
+  }
+  // Show what was made, in the panel that edits it. `postEdit` has
+  // already re-read the slide's shapes when the panel was open; a panel
+  // opened just now has to read them before there is anything to select.
+  if (!editOpen()) {
+    toggleEdit();
+    await loadShapes();
+  }
+  showTab(kind === "textbox" ? "text" : "shape");
+  await selectShape(created);
+  if (kind === "textbox") {
+    // Straight into typing: the placeholder word is selected, so the
+    // first keystroke replaces it.
+    const box = $("runs").querySelector("textarea");
+    if (box) { box.focus(); box.select(); }
+    setStatus("Text box added \u2014 type your text");
+  }
+}
+
+function drawCancel() {
+  if (!drawFrom) return;
+  drawFrom = null;
+  $("rubber").style.display = "none";
 }
 
 /// Delete the selected shape, behind a two-click confirm.
@@ -5318,6 +5759,9 @@ $("homeBtn").addEventListener("click", goHome);
 $("startOpen").addEventListener("click", openPicker);
 $("startNew").addEventListener("click", newDeck);
 $("recentClear").addEventListener("click", clearRecents);
+$("gOpen").addEventListener("click", openFromGoogle);
+$("gLink").addEventListener("keydown", (e) => { if (e.key === "Enter") openFromGoogle(); });
+$("gCancel").addEventListener("click", stopGoogleWatch);
 $("startAbout").addEventListener("click", openAbout);
 $("browseBtn").addEventListener("click", openPicker);
 $("pickClose").addEventListener("click", closePicker);
@@ -5350,13 +5794,16 @@ $("styU").addEventListener("click", () => toggleRunStyle("underline"));
 // Tabs. The panel's own class decides which section shows (see the
 // stylesheet), so switching is one attribute write and no layout work.
 for (const tab of document.querySelectorAll(".tab")) {
-  tab.addEventListener("click", () => {
-    for (const other of document.querySelectorAll(".tab")) {
-      other.setAttribute("aria-selected", String(other === tab));
-    }
-    $("editBody").className = "on-" + tab.dataset.tab;
-  });
+  tab.addEventListener("click", () => showTab(tab.dataset.tab));
 }
+$("stripAdd").addEventListener("click", addSlide);
+for (const tool of document.querySelectorAll("#nav .tool")) {
+  tool.addEventListener("click", () => armDraw(tool.dataset.draw));
+}
+$("drawLayer").addEventListener("pointerdown", drawStart);
+$("drawLayer").addEventListener("pointermove", drawMove);
+$("drawLayer").addEventListener("pointerup", drawEnd);
+$("drawLayer").addEventListener("pointercancel", drawCancel);
 
 $("applyGrad").addEventListener("click", applyGradient);
 $("applyPic").addEventListener("click", () => {
@@ -5492,9 +5939,11 @@ document.addEventListener("keydown", (e) => {
     case "v": if (!$("verifyBtn").disabled) runVerify(); break;
     case "o": openPicker(); break;
     case "e": if (!$("editBtn").disabled) toggleEdit(); break;
+    case "t": if (slideCount > 0) armDraw("textbox"); break;
     case "f": if (!$("presentBtn").disabled) enterPresent(); break;
     case "Escape":
-      if (verifyJob !== null) cancelVerify();
+      if (drawKind) disarmDraw();
+      else if (verifyJob !== null) cancelVerify();
       else if (selectedId) clearSelection();
       else return;
       break;

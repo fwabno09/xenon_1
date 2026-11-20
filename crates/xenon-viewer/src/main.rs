@@ -33,7 +33,11 @@
 //!   (never `0.0.0.0`), so it is unreachable from off-machine. The served
 //!   page loads no external resource: no CDN, no font, no analytics, no
 //!   `fetch` to any origin but its own. Deck bytes never leave the process
-//!   that opened them.
+//!   that opened them. The page has exactly one way to send the *browser*
+//!   somewhere else, and only when asked: opening from a Google Slides
+//!   link opens that presentation's download address in a new tab (see
+//!   "The home page and the recent list"). Nothing is loaded into this page
+//!   from there, and nothing of an open deck goes with it.
 //! - **VV-INV-3 (report verbatim).** `/api/verify` returns
 //!   [`Engine::verify`]'s canonical JSON **byte-for-byte**, with no
 //!   re-scoring, filtering, or hiding. The page's severity filter is a
@@ -115,11 +119,18 @@
 //!   kept: it would be a picture of a document that exists nowhere on disk.
 //! - **VV-INV-2 holds for the list.** It records where files are, not what
 //!   is in them, and nothing reads it but this loopback listener.
-//! - **Google Slides** presentations open the only way an offline tool can
-//!   open them: as the `.pptx` Google Slides itself downloads. The page
-//!   says how, and a `.gslides` shortcut or an old `.ppt` is answered with
-//!   what it is and what to do ([`unsupported_reason`]) rather than with
-//!   "not a ZIP package".
+//! - **Google Slides** presentations are documents on Google's servers,
+//!   not files, so one is opened from its link. The page builds the
+//!   presentation's own download address (`/export/pptx` on
+//!   `docs.google.com`, from the id in the pasted link -- no other host or
+//!   path is ever accepted) and hands it to the browser in a new tab, where
+//!   the person's own Google sign-in applies. It then watches the Downloads
+//!   folder through `/api/browse` and opens the copy when it lands. This
+//!   process makes no connection of its own, before or after
+//!   (`the_google_slides_link_is_the_pages_only_way_off_this_machine`).
+//!   A `.gslides` shortcut or an old `.ppt` is answered with what it is and
+//!   what to do ([`unsupported_reason`]) rather than with "not a ZIP
+//!   package".
 //!
 //! # What this slice does NOT do, stated plainly
 //!
@@ -822,8 +833,8 @@ fn unsupported_reason(name: &str) -> Option<&'static str> {
     Some(match ext {
         "gslides" => {
             "This is a shortcut to a Google Slides presentation that is stored online, \
-             not the presentation itself. In Google Slides, choose File, then Download, \
-             then Microsoft PowerPoint (.pptx), and open the file that downloads."
+             not the presentation itself. Open it in Google Slides, copy its link, and \
+             paste the link into From Google Slides on Xenon's home page."
         }
         "ppt" | "pps" | "pot" => {
             "This is the older PowerPoint format from before 2007. Open it in PowerPoint \
@@ -2956,7 +2967,7 @@ mod tests {
     #[test]
     fn files_that_are_not_presentationml_are_refused_in_plain_words() {
         let gslides = unsupported_reason("Quarterly review.gslides").expect("a reason");
-        assert!(gslides.contains("Google Slides") && gslides.contains("Download"), "{gslides}");
+        assert!(gslides.contains("Google Slides") && gslides.contains("paste the link"), "{gslides}");
         assert!(unsupported_reason("OLD.PPT").expect("a reason").contains("before 2007"));
         assert!(unsupported_reason("talk.odp").is_some());
         assert!(unsupported_reason("talk.key").is_some());
@@ -3019,7 +3030,7 @@ mod tests {
             "/api/recent/remove",
             "/api/recent/clear",
             "Google Slides",
-            "Microsoft PowerPoint (.pptx)",
+            r#"id="gLink""#,
         ] {
             assert!(UI_HTML.contains(needed), "the home page needs {needed}");
         }
@@ -3028,6 +3039,102 @@ mod tests {
         assert!(!UI_HTML.contains("startPath") && !UI_HTML.contains("startGo"));
         // Clearing forgets a list, not files, and asks first.
         assert!(UI_HTML.contains("function clearRecents") && UI_HTML.contains("Only the list is cleared"));
+    }
+
+    /// **The one place the page sends the browser off this machine.**
+    /// Opening from a Google Slides link hands the browser one address in a
+    /// new tab. These pins keep that exit single and narrow: the secure
+    /// scheme, Google's documents host and nothing else, an address rebuilt
+    /// from the presentation's id rather than passed through, a tab that
+    /// cannot reach back -- and no second way out anywhere in the page.
+    #[test]
+    fn the_google_slides_link_is_the_pages_only_way_off_this_machine() {
+        for needed in [
+            r#"id="gLink""#,
+            r#"id="gOpen""#,
+            r#"id="gCancel""#,
+            r#"u.protocol !== "https:""#,
+            r#"u.hostname !== "docs.google.com""#,
+            "/export/pptx",
+            r#"link.rel = "noopener noreferrer""#,
+        ] {
+            assert!(UI_HTML.contains(needed), "the Google Slides flow needs {needed}");
+        }
+        // One new tab, opened one way, from one function.
+        assert_eq!(UI_HTML.matches(r#".target = "_blank""#).count(), 1);
+        let open = UI_HTML.split("async function openFromGoogle()").nth(1).expect("openFromGoogle");
+        let open = open.split("\nfunction ").next().expect("its body");
+        assert!(open.contains(r#"link.target = "_blank""#), "the tab is opened by openFromGoogle");
+        assert!(open.contains("googleExportLink("), "and only for a link that passed the gate");
+        // No other route off the page: no scripted window, no navigation of
+        // this page, no frame, no second transport.
+        for other in [
+            "window.open(",
+            "location.assign(",
+            "location.replace(",
+            "location.href =",
+            r#"target="_blank""#,
+            "<iframe",
+            "sendBeacon",
+            "XMLHttpRequest",
+            "WebSocket(",
+            "EventSource(",
+        ] {
+            assert!(!UI_HTML.contains(other), "VV-INV-2: the page must not use {other}");
+        }
+        // Every request the page itself makes goes to this listener: a
+        // root-relative `/api/...` path, or the one variable that is built
+        // from such a path a few lines above its use.
+        for call in UI_HTML.split("fetch(").skip(1) {
+            assert!(
+                call.starts_with(r#""/api/"#) || call.starts_with("`/api/") || call.starts_with("url"),
+                "a fetch that is not to this listener: fetch({}",
+                call.chars().take(40).collect::<String>()
+            );
+        }
+        // The shortcut file Drive leaves on disk points at the same flow.
+        let why = unsupported_reason("Quarterly.gslides").expect("refused");
+        assert!(why.contains("From Google Slides"), "{why}");
+    }
+
+    /// The editor's direct-manipulation controls exist and are wired to the
+    /// engine's own ops: the "+" under the slide strip adds a slide, and the
+    /// draw tools turn a drag on the slide into one `add_shape`.
+    #[test]
+    fn the_editor_adds_slides_and_draws_shapes_by_hand() {
+        for needed in [
+            r#"id="stripAdd""#,
+            r#"$("stripAdd").addEventListener("click", addSlide)"#,
+            r#"id="drawLayer""#,
+            r#"id="toolText""#,
+            r#"id="toolRect""#,
+            r#"id="toolEllipse""#,
+            r#"data-draw="textbox""#,
+            r#"$("drawLayer").addEventListener("pointerdown", drawStart)"#,
+            r#"$("drawLayer").addEventListener("pointerup", drawEnd)"#,
+            "function slideFraction",
+        ] {
+            assert!(UI_HTML.contains(needed), "the editor needs {needed}");
+        }
+        // The rubber band is an outline in the page, never a drawing of the
+        // slide: what appears on the slide afterwards is the engine's render.
+        let draw = UI_HTML.split("async function drawEnd").nth(1).expect("drawEnd");
+        let draw = draw.split("\nfunction ").next().expect("its body");
+        assert!(draw.contains("{ add_shape: op }"), "a drag ends in the engine's add_shape");
+    }
+
+    /// The page is text. A raw control byte in it (one NUL sat in the script
+    /// for a long time) makes tools treat the file as binary, and the HTML
+    /// parser replaces it before the script ever sees it.
+    #[test]
+    fn the_page_source_holds_no_control_characters() {
+        let bad: Vec<usize> = UI_HTML
+            .bytes()
+            .enumerate()
+            .filter(|(_, b)| *b < 0x20 && *b != b'\n')
+            .map(|(i, _)| i)
+            .collect();
+        assert!(bad.is_empty(), "control bytes at offsets {bad:?}");
     }
 
     #[test]
@@ -3305,6 +3412,15 @@ mod tests {
         // That URL is never fetched by the page, never becomes a `src` or
         // an `href`, and never appears in this file -- which is exactly the
         // distinction this check keeps sharp.
+        //
+        // **One host IS named, on purpose, and only as a guard.**
+        // `docs.google.com` appears where the page checks that a pasted
+        // link is a Google Slides presentation, before it sends the browser
+        // to that presentation's download address in a new tab
+        // (`the_google_slides_link_is_the_pages_only_way_off_this_machine`
+        // pins how narrow that is). No scheme-and-host literal is written
+        // even there: the address is rebuilt at runtime from the parsed
+        // link's own origin, so the blunt check below holds unchanged.
         for origin in ["http://", "https://", "//cdn", "//unpkg", "//fonts."] {
             assert!(
                 !UI_HTML.contains(origin),
