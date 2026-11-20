@@ -2432,6 +2432,7 @@ impl Engine {
                     ),
                     color: (run.color.r, run.color.g, run.color.b, run.color.a),
                     typeface: style.and_then(|s| s.typeface.clone()),
+                    highlight: style.and_then(|s| s.highlight),
                 });
             }
 
@@ -9640,6 +9641,16 @@ mod tests {
             .expect("setting a typeface");
         let after = view(&mut engine);
         assert!(after.contains(r#""typeface":"Georgia""#), "{after}");
+
+        // And a highlight, in the six digits its op takes.
+        assert!(after.contains(r#""highlight":null"#), "{after}");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_highlight":{{"target":"{hex}:p0:r0","color_rgb":"FFE94A"}}}}]}}"#
+            ))
+            .expect("setting a highlight");
+        let lit = view(&mut engine);
+        assert!(lit.contains(r#""highlight":"FFE94A""#), "{lit}");
     }
 
     /// `duplicate_shape` reports an id that resolves, and the copy is a

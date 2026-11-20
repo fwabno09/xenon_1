@@ -2544,6 +2544,7 @@ fn table_cell_paint_additions(
                                 // whole construction already takes for
                                 // bold/italic/underline/strike.
                                 shadow: None,
+                                highlight: None,
                             },
                         ));
                     }
@@ -2768,6 +2769,7 @@ fn diagram_paint_additions(
                             // table_cell_paint_additions's own identical
                             // construction just above.
                             shadow: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -2830,6 +2832,29 @@ fn resolved_shadow_to_paint(shadow: ResolvedOuterShadow) -> ShadowPaint {
 /// [`family_for_typeface`](crate::fonts::family_for_typeface) itself
 /// already uses for an absent/unrecognized typeface, so an empty
 /// `run_styles` table degrades identically to "no `a:latin` authored").
+/// One run's `a:rPr/a:highlight` as the colour of the box painted behind
+/// its glyphs ([`xenon_raster::backend::GlyphRunPaint::highlight`]), looked
+/// up the way [`resolve_run_style`] looks up the rest of the run's style.
+/// Kept beside that function rather than inside its tuple: every text path
+/// destructures that tuple, and only the main one paints a highlight yet
+/// (table cells, SmartArt and chart text do not -- a first slice).
+fn run_highlight(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    run_styles: &[ResolvedRunStyle],
+) -> Option<xenon_raster::backend::Rgba8> {
+    run_styles
+        .iter()
+        .find(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index == paragraph_index
+                && s.run_index == run_index
+        })
+        .and_then(|s| s.highlight)
+        .map(|(r, g, b)| xenon_raster::backend::Rgba8 { r, g, b, a: 255 })
+}
+
 fn resolve_run_style(
     shape_id: ObjectId,
     paragraph_index: u32,
@@ -3840,6 +3865,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
+                highlight: None,
             },
         ));
     }
@@ -4377,6 +4403,7 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
+                    highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
                 },
             ));
         }
@@ -4584,6 +4611,7 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
+                        highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
                     },
                 ));
             }
@@ -4822,6 +4850,7 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
+            highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
         },
     )
 }
@@ -4939,6 +4968,7 @@ mod glyph_run_conversion_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family,
+            highlight: None,
         }
     }
 
@@ -5295,6 +5325,7 @@ mod glyph_run_conversion_tests {
             baseline_shift_pct1000,
             typeface: None,
             family: FontFamily::Carlito,
+            highlight: None,
         }
     }
 
@@ -5620,6 +5651,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            highlight: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &[], &scene);
 
@@ -5928,6 +5960,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            highlight: None,
         }];
 
         let word_bold_emu = total_advance(&shape_glyphs_emu(
@@ -6021,6 +6054,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            highlight: None,
         }];
 
         let first_word_emu = total_advance(&shape_glyphs_emu(
@@ -7500,6 +7534,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                highlight: None,
             },
         )
     }

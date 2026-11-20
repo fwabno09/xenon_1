@@ -2175,7 +2175,7 @@
           <p>Columns flow text from one column into the next. The gap is in EMU (914&nbsp;400 to the inch) and can be changed on its own.</p>
           <p><em>Align center</em> centres each line, <em>Anchor middle</em> centres the text vertically, and <em>Centre block</em> centres the whole block horizontally.</p>
         </details>
-        <div class="hint warn" id="previewGap"><b>Preview limitations.</b> Every setting here is saved to the file and shown by PowerPoint. This preview does not yet show small or all caps, letter spacing, highlight, outline level, indents, right-to-left text, wrapping, vertical text, shrink to fit, bullet colour and font, text columns, block centring, or underline styles other than single and double.</div>
+        <div class="hint warn" id="previewGap"><b>Preview limitations.</b> Every setting here is saved to the file and shown by PowerPoint. This preview does not yet show small or all caps, letter spacing, outline level, indents, right-to-left text, wrapping, vertical text, shrink to fit, bullet colour and font, text columns, block centring, or underline styles other than single and double.</div>
 
         <h2>Add &amp; remove</h2>
         <div class="fieldGrid">
@@ -4912,7 +4912,10 @@ function firstRunOf(model) {
 function refocusTyping() {
   if (!typing) return;
   $("typeBox").focus();
-  setTypeSel(typing.sel[0], typing.sel[1]);
+  // A pending piece waiting for its first letter is where the caret was.
+  const open = emptyPendSpan();
+  if (open) caretInto(open);
+  else setTypeSel(typing.sel[0], typing.sel[1]);
 }
 
 /// The runs and paragraphs of `model` that characters `from`..`to` of its
@@ -5033,8 +5036,11 @@ function typePoint(at) {
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
       let node = walker.nextNode(), last = null;
       while (node) {
-        if (left <= node.nodeValue.length) return [node, left];
-        left -= node.nodeValue.length;
+        // A pending piece's zero-width space is not a character of the text.
+        const pad = node.nodeValue.startsWith("\u200b") ? 1 : 0;
+        const len = node.nodeValue.length - pad;
+        if (left <= len) return [node, left + pad];
+        left -= len;
         last = node;
         node = walker.nextNode();
       }
@@ -5179,6 +5185,7 @@ function typeBlocksFor(model) {
       if (r.text === "") continue;
       const piece = textNode("span", "", r.text);
       dressText(piece, r.props || {}, unit, r.typeface || face, true);
+      if (r.highlight) piece.style.backgroundColor = "#" + r.highlight;
       line.append(piece);
     }
     // An empty line still needs something for the caret to stand on.
@@ -5347,6 +5354,8 @@ async function startTyping(id, opts) {
     id, fresh: !!(opts && opts.fresh), anchor: anchorOf.get(id) || null,
     base: model, value: modelText(model), sel: [0, 0],
     timer: null, queue: Promise.resolve(), stale: false, composing: false,
+    // Formatting chosen with only a caret, waiting for the letters it is for.
+    pends: new Map(), pendSeq: 0, dropped: false,
   };
   const box = $("typeBox");
   box.contentEditable = "true";
@@ -5366,6 +5375,9 @@ async function startTyping(id, opts) {
 function dropTyping() {
   if (!typing) return;
   clearTimeout(typing.timer);
+  // The field no longer shows this session's text: nothing still queued
+  // for it may read the field.
+  typing.dropped = true;
   typing = null;
   $("typeLayer").hidden = true;
 }
@@ -5400,6 +5412,219 @@ async function stopTyping() {
   }
 }
 
+// --- What is typed next ------------------------------------------------------
+//
+// With characters selected, a change of character formatting goes to those
+// characters (`rangeTargets`). With only a caret it goes to what is typed
+// NEXT, as it does in every editor -- it used to go to all the text in the
+// box, which nobody expects of a Bold button.
+//
+// The change waits in a PENDING PIECE: an empty piece of the field at the
+// caret, dressed the way the next letters will look, which is where they
+// land when they are typed. When the typing is next sent to the engine,
+// each pending piece that has text in it is given its formatting as ops on
+// exactly those characters -- the same `split_run`-and-style transaction a
+// selection gets. A pending piece nobody types in is dropped when the
+// caret leaves it, and nothing reaches the document.
+// ---------------------------------------------------------------------------
+
+/// How many real characters `node` holds. A pending piece holds a
+/// zero-width space, so that the caret has somewhere to stand.
+function shownLength(node) {
+  return (node.textContent || "").replace(/[\u200b\n\r]/g, "").length;
+}
+
+/// The pending piece the caret is in, when it is in one.
+function pendSpanAtCaret() {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+  const node = sel.anchorNode;
+  const el = node && (node.nodeType === 1 ? node : node.parentElement);
+  const span = el && el.closest ? el.closest("span[data-pend]") : null;
+  return span && $("typeBox").contains(span) ? span : null;
+}
+
+/// The pending piece that is still waiting for its first letter, if any:
+/// the one the caret is in, when it is in one (Enter in an empty pending
+/// piece leaves a second on the new line, and that is where the caret is).
+function emptyPendSpan() {
+  const here = pendSpanAtCaret();
+  if (here && shownLength(here) === 0) return here;
+  return [...$("typeBox").querySelectorAll("span[data-pend]")].find((s) => shownLength(s) === 0) || null;
+}
+
+/// The run at the caret, as the bar describes it and as the next change
+/// builds on it: the pending piece's look when the caret is in one, else
+/// the engine's run there.
+function caretLook(t) {
+  const span = pendSpanAtCaret();
+  const rec = span ? t.pends.get(span.dataset.pend) : null;
+  if (rec) return rec.look;
+  const from = typeSel()[0];
+  return textRange(t.base, from, from).runs[0] || firstRunOf(t.base) || { props: {} };
+}
+
+/// Put the caret at the end of a pending piece.
+function caretInto(span) {
+  let node = span.lastChild;
+  if (!node || node.nodeType !== 3) {
+    node = document.createTextNode("\u200b");
+    span.append(node);
+  }
+  const r = document.createRange();
+  r.setStart(node, node.nodeValue.length);
+  r.collapse(true);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+/// Dress a pending piece the way the letters typed into it will look.
+function dressPend(span, look) {
+  const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
+  dressText(span, look.props || {}, unit, look.typeface || (typing ? faceOf.get(typing.id) : null), true);
+  span.style.backgroundColor = look.highlight ? "#" + look.highlight : "";
+}
+
+/// Make the change a set of op fields describes to a look.
+function wearFields(look, op, f) {
+  const p = look.props;
+  if (op === "set_run_style") {
+    if ("bold" in f) p.b = !!f.bold;
+    if ("italic" in f) p.i = !!f.italic;
+    if ("underline" in f) p.u = f.underline ? "single" : "none";
+    if ("size_centipt" in f) p.sz_centipt = f.size_centipt;
+    if ("color_rgb" in f) p.color = { kind: "solid", srgb: f.color_rgb, alpha: 255 };
+  } else if (op === "set_run_font") {
+    look.typeface = f.typeface;
+  } else if (op === "set_run_highlight") {
+    look.highlight = f.color_rgb;
+  } else if (op === "set_run_strike") {
+    p.strike = f.strike;
+  }
+}
+
+/// Open pending piece `rec` at the caret. A piece of text the caret is
+/// inside is cut in two round it, so the pending piece stands BETWEEN the
+/// halves and not inside one (inside, it would wear that piece's underline
+/// whatever its own look said).
+function openPend(t, rec) {
+  const box = $("typeBox");
+  // Coming back from a box in the bar (the size, the font), the caret goes
+  // where it last was in the text -- a bare focus() would not put it there.
+  if (document.activeElement !== box) {
+    box.focus();
+    setTypeSel(t.sel[0], t.sel[0]);
+  }
+  let sel = window.getSelection();
+  if (!sel.rangeCount || !box.contains(sel.anchorNode)) setTypeSel(t.sel[0], t.sel[0]);
+  sel = window.getSelection();
+  if (!sel.rangeCount || !box.contains(sel.anchorNode)) return null;
+  const node = sel.anchorNode;
+  const offset = sel.anchorOffset;
+  const span = document.createElement("span");
+  span.dataset.pend = rec.id;
+  span.append(document.createTextNode("\u200b"));
+  if (node.nodeType === 3) {
+    const host = node.parentElement;
+    const tail = node.splitText(offset);
+    if (host && host !== box && host.tagName === "SPAN") {
+      const after = host.cloneNode(false);
+      for (let n = tail; n;) {
+        const next = n.nextSibling;
+        after.append(n);
+        n = next;
+      }
+      host.after(span);
+      if (shownLength(after) > 0) span.after(after);
+      if (shownLength(host) === 0) host.remove();
+    } else {
+      tail.before(span);
+      if (tail.nodeValue === "") tail.remove();
+    }
+  } else if (node !== box && node.tagName === "SPAN") {
+    if (offset === 0) node.before(span);
+    else node.after(span);
+  } else {
+    // In a line with nothing at the caret (an empty line), or between lines.
+    let line = node, at = offset;
+    if (node === box) {
+      const blocks = typeBlocks();
+      line = blocks[Math.min(offset, blocks.length - 1)] || box;
+      at = 0;
+    }
+    if (line.nodeType === 1) line.insertBefore(span, line.childNodes[at] || null);
+    else line.before(span);
+  }
+  dressPend(span, rec.look);
+  caretInto(span);
+  return span;
+}
+
+/// With only a caret in the text, take a change of character formatting as
+/// something for what is typed next. Returns whether it did: false means
+/// there is a selection (or no typing), and the caller formats that.
+///
+/// Runs without waiting for anything, so the piece is in place before the
+/// keyboard is handed back to the field.
+function pendAtCaret(op, fieldsFor) {
+  const t = typing;
+  if (!t) return false;
+  const [from, to] = typeSel();
+  if (from !== to) return false;
+  // One pending piece collects every choice made before the first letter.
+  let span = emptyPendSpan();
+  let rec = span ? t.pends.get(span.dataset.pend) : null;
+  if (!rec) {
+    const base = caretLook(t);
+    rec = {
+      id: "p" + (++t.pendSeq),
+      ops: [],
+      look: { props: { ...(base.props || {}) }, typeface: base.typeface || null, highlight: base.highlight || null },
+    };
+    t.pends.set(rec.id, rec);
+    span = openPend(t, rec);
+    if (!span) { t.pends.delete(rec.id); return false; }
+  }
+  const fields = fieldsFor(rec.look);
+  rec.ops.push({ op, fields });
+  wearFields(rec.look, op, fields);
+  dressPend(span, rec.look);
+  caretInto(span);
+  syncBar();
+  return true;
+}
+
+/// The pending pieces that have been typed in: where each one's text is,
+/// and the formatting it is owed.
+function pendRanges(t) {
+  const out = [];
+  for (const span of $("typeBox").querySelectorAll("span[data-pend]")) {
+    const rec = t.pends.get(span.dataset.pend);
+    const len = shownLength(span);
+    if (!rec || len === 0) continue;
+    const from = typeOffsetOf(span, 0);
+    out.push({ span, from, to: from + len, ops: rec.ops });
+  }
+  return out;
+}
+
+/// Give one typed-in pending piece its formatting: ops on exactly its
+/// characters, the splits that isolate them riding in front, as one
+/// transaction. Run in the session's turn, after the text itself is in.
+async function applyPend(t, piece) {
+  const targets = rangeTargets(t.id, t.base, piece.from, piece.to);
+  if (targets.runs.length === 0 || piece.ops.length === 0) return;
+  const ops = [...targets.pre];
+  for (const { op, fields } of piece.ops) {
+    for (const r of targets.runs) ops.push({ [op]: { target: r.key, ...fields } });
+  }
+  if (!(await sendTxn(ops, piece.ops[0].op))) return;
+  t.stale = true;
+  const after = await fetchTextModel(t.id);
+  if (after) t.base = after;
+}
+
 /// One thing at a time on a typing session's text. A commit of what was
 /// typed and a change of formatting both read the engine's text model and
 /// then write ops worked out from it; side by side, one would be writing
@@ -5419,12 +5644,12 @@ function inSession(t, fn) {
 /// needs to change when the document does -- and redrawing the slide after
 /// every pause was a stall in the middle of a sentence. The slide is drawn
 /// once, when the typing ends (`stopTyping`).
-async function commitTyping(t) {
+async function commitTyping(t, value) {
   const model = await fetchTextModel(t.id);
   if (!model) return;
   t.base = model;
-  if (modelText(model) === t.value) return;
-  const ops = typingOps(t.id, model, t.value, faceOf.get(t.id));
+  if (modelText(model) === value) return;
+  const ops = typingOps(t.id, model, value, faceOf.get(t.id));
   if (ops.length === 0) return;
   // A refusal is in the log with the engine's reason.
   if (!(await sendTxn(ops, "set_run_text"))) return;
@@ -5440,11 +5665,32 @@ function flushSession(t) {
   clearTimeout(t.timer);
   t.timer = null;
   return inSession(t, async () => {
-    await commitTyping(t);
+    await settleTyping(t);
     if (typing !== t) return;
     restyleTypeBox(t, false);
     syncBar();
   });
+}
+
+/// Bring the engine up to date with the field: the text, then what the
+/// pending pieces that were typed in are owed. Only ever run in the
+/// session's turn. Everything that is about to read the engine's text or
+/// rebuild the field from it does this first -- a rebuild before the
+/// pieces were paid would throw their formatting away.
+async function settleTyping(t) {
+  if (t.dropped) return;
+  // What the field holds now, and the pending pieces in it, read at the
+  // same moment: the places of the pieces are places in THIS text. (More
+  // typing that arrives while this is being sent is the next commit's.)
+  const value = typeValue();
+  t.value = value;
+  const owed = pendRanges(t);
+  for (const piece of owed) delete piece.span.dataset.pend;
+  await commitTyping(t, value);
+  // Only against the text they were measured in: after a refused commit
+  // the engine's text is not that text.
+  if (modelText(t.base) !== value) return;
+  for (const piece of owed) await applyPend(t, piece);
 }
 
 /// Make the field show the engine's latest report of the text, selection
@@ -5457,10 +5703,15 @@ function restyleTypeBox(t, focus) {
   if (focus && !had) box.focus();
   if (t.composing || typeValue() !== modelText(t.base)) return;
   const sel = had ? typeSel() : t.sel;
+  // A pending piece still waiting for its first letter is not in the
+  // engine's report, so a rebuild would lose it: it is put back.
+  const open = had ? emptyPendSpan() : null;
+  const keep = open ? t.pends.get(open.dataset.pend) : null;
   const rebuilt = fillTypeBox(t.base, false);
   layoutTypeBox();
   if (rebuilt) t.value = typeValue();
   if (rebuilt || (focus && !had)) setTypeSel(sel[0], sel[1]);
+  if (rebuilt && keep) openPend(t, keep);
   t.sel = sel;
 }
 
@@ -5635,7 +5886,8 @@ function syncBar() {
     // selection; otherwise the first of the shape's text.
     const caret = typing ? typeSel() : null;
     const at = caret ? textRange(model, caret[0], caret[1]) : null;
-    const run = (at && at.runs[0]) || firstRunOf(model);
+    // With only a caret, the bar shows what the NEXT letter will look like.
+    const run = typing && caret[0] === caret[1] ? caretLook(typing) : (at && at.runs[0]) || firstRunOf(model);
     const p = run ? run.props || {} : {};
     if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
     $("fbB").setAttribute("aria-pressed", String(!!p.b));
@@ -5664,15 +5916,14 @@ async function barTargets() {
   if (typing) {
     const t = typing;
     const [from, to] = typeSel();
-    t.value = typeValue();
-    await commitTyping(t);
+    await settleTyping(t);
     if (typing !== t) return null;
     const model = t.base;
     if (to > from) return rangeTargets(t.id, model, from, to);
-    // Nothing selected. Character formatting takes all the box's text;
-    // paragraph formatting (alignment, lists) takes the paragraph the
-    // caret is in -- which is what every slide editor does with a caret,
-    // and what the bar's own pressed button is already describing.
+    // Nothing selected. Character formatting never gets here -- with only
+    // a caret it is for what is typed next (`pendAtCaret`). Paragraph
+    // formatting (alignment, lists) takes the paragraph the caret is in,
+    // which is what every slide editor does with a caret.
     const all = model.paragraphs || [];
     const here = textRange(model, from, from).paras;
     return {
@@ -5755,6 +6006,7 @@ async function afterBarEdit() {
 
 /// One run-level op on every targeted run, as one transaction.
 async function barRuns(op, fieldsFor) {
+  if (pendAtCaret(op, fieldsFor)) return;
   await textJob(async () => {
     const t = await barTargets();
     if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
@@ -5775,13 +6027,14 @@ async function barParas(op, fields) {
 
 /// Bold, italic or underline: on for all of it unless all of it already is.
 async function barToggle(field) {
+  const isOn = (r) => {
+    const p = r.props || {};
+    return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
+  };
+  if (pendAtCaret("set_run_style", (r) => ({ [field]: !isOn(r) }))) return;
   await textJob(async () => {
     const t = await barTargets();
     if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-    const isOn = (r) => {
-      const p = r.props || {};
-      return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
-    };
     const want = !t.runs.every(isOn);
     await textEdit(
       [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
@@ -5865,8 +6118,7 @@ async function boxOp(op, fields) {
   await textJob(async () => {
     const t = typing;
     if (!t) return;
-    t.value = typeValue();
-    await commitTyping(t);
+    await settleTyping(t);
     if (typing !== t) return;
     // The box itself may change shape with one of these (fitting, columns),
     // so this one has the engine draw the slide again: the field has to
@@ -5886,10 +6138,12 @@ async function boxOp(op, fields) {
 
 /// Strikethrough: on for all of it unless all of it already is.
 async function barStrike() {
+  const isStruck = (r) => !!(r.props && r.props.strike && r.props.strike !== "none");
+  if (pendAtCaret("set_run_strike", (r) => ({ strike: isStruck(r) ? "none" : "single" }))) return;
   await textJob(async () => {
     const t = await barTargets();
     if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-    const struck = t.runs.every((r) => r.props && r.props.strike && r.props.strike !== "none");
+    const struck = t.runs.every(isStruck);
     await textEdit(
       [...t.pre, ...t.runs.map((r) => ({ set_run_strike: { target: r.key, strike: struck ? "none" : "single" } }))],
       "set_run_strike",
@@ -8684,6 +8938,16 @@ $("typeBox").addEventListener("input", () => {
     box.append(line);
     setTypeSel(0, 0);
   }
+  // A pending piece that now has a letter in it no longer needs the
+  // zero-width space the caret was standing on.
+  for (const span of box.querySelectorAll("span[data-pend]")) {
+    if (shownLength(span) === 0) continue;
+    const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const at = node.nodeValue.indexOf("\u200b");
+      if (at >= 0 && node.nodeValue.length > 1) node.deleteData(at, 1);
+    }
+  }
   renumberTypeBox();
   t.value = typeValue();
   // Sent when the typing pauses, never per keystroke -- and quietly: see
@@ -8698,6 +8962,11 @@ document.addEventListener("selectionchange", () => {
   if (!typing) return;
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || !$("typeBox").contains(sel.anchorNode)) return;
+  // A pending piece nobody typed in is dropped once the caret has left it:
+  // the formatting was for the next letter there, and there was none.
+  for (const span of $("typeBox").querySelectorAll("span[data-pend]")) {
+    if (shownLength(span) === 0 && !span.contains(sel.anchorNode)) span.remove();
+  }
   typing.sel = typeSel();
   cancelAnimationFrame(selTick);
   selTick = requestAnimationFrame(() => { if (typing) syncBar(); });

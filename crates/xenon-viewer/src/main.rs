@@ -202,7 +202,20 @@
 //! - **Formatting reaches exactly the selected characters.** A run the
 //!   selection only partly covers is split first (`split_run`, op set
 //!   0.21: two runs with identical formatting), and the splits and the
-//!   style ops go in ONE transaction. Alignment is one button that opens
+//!   style ops go in ONE transaction.
+//! - **With only a caret, character formatting is for what is typed
+//!   next** -- not for all the text in the box, which is what it used to
+//!   do and what was reported. The change waits in a *pending piece*: an
+//!   empty piece of the field at the caret, dressed the way the next
+//!   letters will look. Letters typed there land in it; when the typing
+//!   is sent, the piece's characters get its formatting by the same
+//!   split-and-style transaction a selection gets. A pending piece nobody
+//!   types in is dropped when the caret leaves, and the document never
+//!   hears of it. (With a shape selected and no typing going on, the bar
+//!   still formats all of that shape's text.)
+//! - **Highlight is drawn.** The engine paints a run's `a:highlight` as a
+//!   box behind its glyphs and reports it in the text view; the field
+//!   shows it from that report. Alignment is one button that opens
 //!   left, centre, right and justify. Alignment is a paragraph's
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
@@ -3342,9 +3355,9 @@ mod tests {
         }
         // The model is re-read before each commit, and the ops are worked
         // out against it.
-        let commit = body("async function commitTyping(t) {");
+        let commit = body("async function commitTyping(t, value) {");
         assert!(commit.contains("await fetchTextModel(t.id)"), "ops are computed against the engine's text");
-        assert!(commit.contains("typingOps(t.id, model, t.value"));
+        assert!(commit.contains("typingOps(t.id, model, value"));
     }
 
     /// **What is typed keeps its look while it is typed, and typing never
@@ -3402,7 +3415,7 @@ mod tests {
 
         // Typing and formatting reach the engine without the slide being
         // drawn again...
-        let commit = body("async function commitTyping(t) {");
+        let commit = body("async function commitTyping(t, value) {");
         assert!(commit.contains(r#"await sendTxn(ops, "set_run_text")"#));
         let flush = body("function flushSession(t) {");
         for quiet in [commit, flush] {
@@ -3472,6 +3485,105 @@ mod tests {
             .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
             .expect("the text view");
         assert!(text.contains(r#""typeface":"Georgia""#), "{text}");
+    }
+
+    /// **With only a caret, formatting is for what is typed next; with a
+    /// selection, for the selection; never for the whole box.** Reported:
+    /// "when I press bold, or any other one of those editing features they
+    /// apply to all of the text in the textbox, it should only be applied
+    /// to what's highlighted by the user or if the user presses one of the
+    /// buttons, whatever they type next will have that feature applied".
+    ///
+    /// The change waits in a pending piece at the caret, dressed as the
+    /// next letters will look; when the typing is sent, each pending piece
+    /// that was typed in gets its formatting as ops on exactly those
+    /// characters. And the highlighter, also reported as not working, is
+    /// shown: in the field from the engine's report, and on the slide by
+    /// the engine's renderer.
+    #[test]
+    fn with_only_a_caret_formatting_is_for_what_is_typed_next() {
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        // Every character-formatting entry point asks the caret first, and
+        // only formats existing text when there is a selection to format.
+        for (entry, first) in [
+            ("async function barRuns(op, fieldsFor) {", "if (pendAtCaret(op, fieldsFor)) return;"),
+            ("async function barToggle(field) {", r#"if (pendAtCaret("set_run_style", (r) => ({ [field]: !isOn(r) }))) return;"#),
+            ("async function barStrike() {", r#"if (pendAtCaret("set_run_strike","#),
+        ] {
+            let f = body(entry);
+            let pend = f.find(first).unwrap_or_else(|| panic!("{entry} asks the caret: {first}"));
+            let job = f.find("await textJob(async () => {").expect("then formats the selection");
+            assert!(pend < job, "{entry}: the caret is asked before any text is touched");
+        }
+        let pend = body("function pendAtCaret(op, fieldsFor) {");
+        assert!(pend.contains("if (from !== to) return false;"), "a selection is not pending: it is formatted");
+        assert!(!pend.contains("await "), "in place before the keyboard goes back to the field");
+        // The whole-box fallback is gone from the character path.
+        let targets = body("async function barTargets() {");
+        assert!(targets.contains("if (to > from) return rangeTargets(t.id, model, from, to);"));
+
+        // What a typed-in pending piece is owed is paid as ops on exactly
+        // its characters, after the text itself is in, in the same turn.
+        let settle = body("async function settleTyping(t) {");
+        let commit = settle.find("await commitTyping(t, value);").expect("the text first");
+        let pay = settle.find("await applyPend(t, piece);").expect("then the formatting");
+        assert!(commit < pay);
+        assert!(settle.contains("const owed = pendRanges(t);"));
+        // Whatever is about to rebuild the field from the engine's text
+        // settles first, or a typed-in pending piece would lose its look.
+        assert!(body("function flushSession(t) {").contains("await settleTyping(t);"));
+        assert!(body("async function barTargets() {").contains("await settleTyping(t);"));
+        let apply = body("async function applyPend(t, piece) {");
+        assert!(apply.contains("rangeTargets(t.id, t.base, piece.from, piece.to)"));
+        assert!(apply.contains("const ops = [...targets.pre];"), "the splits ride in front");
+        assert!(apply.contains("await sendTxn(ops,"), "quietly, like the typing it belongs to");
+        // An unused pending piece reaches nothing.
+        assert!(UI_HTML.contains("if (shownLength(span) === 0 && !span.contains(sel.anchorNode)) span.remove();"));
+
+        // Highlight is shown in the field...
+        assert!(body("function typeBlocksFor(model) {")
+            .contains(r##"if (r.highlight) piece.style.backgroundColor = "#" + r.highlight;"##));
+        assert!(!UI_HTML.contains("letter spacing, highlight,"), "and no longer listed as a thing the preview lacks");
+
+        // ...and the transaction a pending piece becomes is one the engine
+        // takes, landing on those characters and no others: "two", typed
+        // after "one " with bold and a highlight pending.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let made = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","name":"T","off_emu":{"x":100,"y":100},"ext_emu":{"cx":3000000,"cy":900000},"text":"one two"}}]}"#,
+            )
+            .expect("a text box");
+        let id = made
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the new shape's id")
+            .to_string();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[
+                    {{"split_run":{{"target":"{id}:p0:r0","at":4}}}},
+                    {{"set_run_style":{{"target":"{id}:p0:r1","bold":true}}}},
+                    {{"set_run_highlight":{{"target":"{id}:p0:r1","color_rgb":"FFE94A"}}}}
+                ]}}"#
+            ))
+            .expect("the pending piece's transaction");
+        let text = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
+            .expect("the text view");
+        let first = text.split(r#""text":"one ""#).nth(1).expect("the untouched half");
+        let first = first.split(r#""text":"two""#).next().expect("up to the typed half");
+        assert!(first.contains(r#""b":false"#) && first.contains(r#""highlight":null"#), "{text}");
+        let second = text.split(r#""text":"two""#).nth(1).expect("the typed half");
+        assert!(second.contains(r#""b":true"#) && second.contains(r#""highlight":"FFE94A""#), "{text}");
     }
 
     /// **The box being typed in is the colour of what is behind it.**

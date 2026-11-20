@@ -352,6 +352,12 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// `a:rPr/a:highlight`, resolved: an opaque box painted behind this
+    /// entry's glyphs -- the height of its line, the width of its own
+    /// advances -- before the glyphs themselves, so they sit on it.
+    /// `None` paints nothing extra, byte-identical to this type's
+    /// pre-highlight behaviour.
+    pub highlight: Option<Rgba8>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved

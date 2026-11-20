@@ -493,7 +493,7 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
     let run0_key = format!("{object_id}:p0:r0");
     assert!(
         response.contains(&format!(
-            r#"{{"key":"{run0_key}","text":"Own Aligned Title","props":{{"sz_centipt":4400,"b":true,"i":true,"u":"single","strike":"single","color":{{"kind":"solid","srgb":"FF0000","alpha":255}}}},"typeface":"Calibri Light"}}"#
+            r#"{{"key":"{run0_key}","text":"Own Aligned Title","props":{{"sz_centipt":4400,"b":true,"i":true,"u":"single","strike":"single","color":{{"kind":"solid","srgb":"FF0000","alpha":255}}}},"typeface":"Calibri Light","highlight":null}}"#
         )),
         "{response}"
     );
@@ -553,7 +553,7 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
         let key = format!("{object_id}:p{i}:r0");
         assert!(
             response.contains(&format!(
-                r#"{{"key":"{key}","text":"{text}","props":{{"sz_centipt":4400,"b":false,"i":false,"u":"none","strike":"none","color":{{"kind":"solid","srgb":"000000","alpha":255}}}},"typeface":"Calibri Light"}}"#
+                r#"{{"key":"{key}","text":"{text}","props":{{"sz_centipt":4400,"b":false,"i":false,"u":"none","strike":"none","color":{{"kind":"solid","srgb":"000000","alpha":255}}}},"typeface":"Calibri Light","highlight":null}}"#
             )),
             "paragraph {i}'s own run must be plain/black/unstyled: {response}"
         );

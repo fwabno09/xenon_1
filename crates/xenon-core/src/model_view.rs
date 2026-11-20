@@ -1508,6 +1508,10 @@ pub(crate) struct TextRunView {
     /// had no way to show it in its own font, and so showed every box in
     /// one face until the typing ended.
     pub(crate) typeface: Option<String>,
+    /// The run's highlight ([`crate::text::ResolvedRunStyle::highlight`]),
+    /// reported as `"highlight":"RRGGBB"` beside `typeface`, `null` when
+    /// the run has none. The same six digits `set_run_highlight` takes.
+    pub(crate) highlight: Option<(u8, u8, u8)>,
 }
 
 /// One paragraph's own resolved alignment plus its full run list — App L
@@ -1586,7 +1590,7 @@ pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagrap
             runs_json.push_str(&format!(
                 "{{\"key\":{},\"text\":{},\"props\":{{\"sz_centipt\":{},\"b\":{},\"i\":{},\
                  \"u\":{},\"strike\":{},\"color\":{{\"kind\":\"solid\",\"srgb\":{},\"alpha\":{ca}}}}},\
-                 \"typeface\":{}}}",
+                 \"typeface\":{},\"highlight\":{}}}",
                 json_string(&r.key),
                 json_string(&r.text),
                 r.sz_centipt,
@@ -1596,6 +1600,8 @@ pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagrap
                 json_string(r.strike),
                 json_string(&format!("{cr:02X}{cg:02X}{cb:02X}")),
                 r.typeface.as_deref().map_or_else(|| "null".to_string(), json_string),
+                r.highlight
+                    .map_or_else(|| "null".to_string(), |(hr, hg, hb)| format!("\"{hr:02X}{hg:02X}{hb:02X}\"")),
             ));
         }
         // `bullet` comes AFTER `runs`, outside `props`: it was added later,
@@ -2341,6 +2347,7 @@ mod tests {
                     strike: "none",
                     color: (0, 0, 0, 255),
                     typeface: Some("Calibri Light".to_string()),
+                    highlight: Some((255, 233, 74)),
                 }],
             }],
         );
@@ -2353,7 +2360,7 @@ mod tests {
              \"text\":\"Quarterly Review\",\"props\":{\"sz_centipt\":4400,\"b\":true,\"i\":false,\
              \"u\":\"none\",\"strike\":\"none\",\
              \"color\":{\"kind\":\"solid\",\"srgb\":\"000000\",\"alpha\":255}},\
-             \"typeface\":\"Calibri Light\"}],\"bullet\":\"none\"}]}"
+             \"typeface\":\"Calibri Light\",\"highlight\":\"FFE94A\"}],\"bullet\":\"none\"}]}"
         );
         assert!(
             !json.contains("\"font\""),

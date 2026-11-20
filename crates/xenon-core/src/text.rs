@@ -384,6 +384,12 @@ pub struct ResolvedRunStyle {
     /// list-style/placeholder chain, same direct-properties-only scope
     /// every other resolver in this crate takes.
     pub baseline_shift_pct1000: i32,
+    /// This run's own `a:rPr/a:highlight` as `(r, g, b)`, when it is a
+    /// direct `a:srgbClr` -- which is what every editor writes for a
+    /// highlight. A highlight given as a theme colour would need the
+    /// colour map this resolver is not handed, and resolves to `None`
+    /// here: unpainted, rather than painted in a guessed colour.
+    pub highlight: Option<(u8, u8, u8)>,
     /// This run's own resolved typeface **name**, before bundled-family
     /// substitution — [`Self::family`]'s own input, kept alongside it
     /// rather than discarded. `a:rPr/a:latin@typeface` when the run
@@ -585,6 +591,17 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                     let family = typeface
                         .as_deref()
                         .map_or(FontFamily::Carlito, family_for_typeface);
+                    let highlight = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.highlight.as_ref())
+                        .and_then(|spec| match &spec.value {
+                            xenon_model::tree::ColorValue::Srgb(hex) if hex.len() == 6 => {
+                                let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
+                                Some((channel(0)?, channel(2)?, channel(4)?))
+                            }
+                            _ => None,
+                        });
                     Some(ResolvedRunStyle {
                         shape_id: shape.id,
                         paragraph_index,
@@ -596,6 +613,7 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                         baseline_shift_pct1000,
                         typeface,
                         family,
+                        highlight,
                     })
                 })
                 .collect::<Vec<_>>()

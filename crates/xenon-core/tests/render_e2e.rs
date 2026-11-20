@@ -370,6 +370,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 shadow: None,
+                highlight: None,
                 glyphs,
             },
         ));
@@ -589,6 +590,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     shadow: None,
+                    highlight: None,
                     glyphs,
                 },
             ));
@@ -698,6 +700,7 @@ fn table_cell_paint_additions_for_test(
                                 line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
                                 line_top_offset_emu,
                                 shadow: None,
+                                highlight: None,
                                 glyphs,
                             },
                         ));
@@ -816,6 +819,7 @@ fn diagram_paint_additions_for_test(
                             line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
                             line_top_offset_emu,
                             shadow: None,
+                            highlight: None,
                             glyphs,
                         },
                     ));
@@ -5525,6 +5529,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             shadow: None,
+            highlight: None,
             glyphs: glyphs_emu,
         }
     };
@@ -6177,6 +6182,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     shadow: None,
+                    highlight: None,
                     glyphs: glyphs_emu,
                 }
             };
@@ -7172,6 +7178,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             shadow: None,
+            highlight: None,
             glyphs: glyphs_emu,
         }
     };
