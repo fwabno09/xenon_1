@@ -244,8 +244,12 @@
   .thumb .box { display: flex; align-items: center; justify-content: center; overflow: hidden; }
   /* Thumbnails arrive one render at a time, out of order, into a strip
      the user is already looking at. Fading each in as it lands reads as
-     the strip filling; popping in reads as flicker. */
-  .thumb img { width: 100%; display: block; border-radius: 4px; animation: fadeIn .22s var(--ease) both; }
+     the strip filling; popping in reads as flicker. That is for a
+     picture arriving where there was NONE (`.fresh`). A picture taking
+     the place of an older one after an edit must not fade: the old one
+     going and the new one fading up is a blink. */
+  .thumb img { width: 100%; display: block; border-radius: 4px; }
+  .thumb img.fresh { animation: fadeIn .22s var(--ease) both; }
   .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center;
               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
   /* A hidden slide is dimmed and struck through in the strip, the way
@@ -2580,6 +2584,14 @@ const OVERSCAN = 6;
 // is opened.
 const THUMB_CONCURRENCY = 4;
 const thumbCache = new Map();
+/// Slides whose held picture is out of date but still on screen, waiting
+/// for its replacement (`staleThumbs`).
+const thumbStale = new Set();
+/// How many times each slide's picture has gone out of date: a request
+/// that comes back with an older count than this delivered an old picture.
+const thumbVer = new Map();
+/// Counts every time ALL pictures were dropped (`dropThumbs`).
+let thumbGen = 0;
 const thumbQueue = [];
 const thumbInFlight = new Set();
 let thumbActive = 0;
@@ -2608,6 +2620,22 @@ function dropThumbs() {
   thumbCache.clear();
   thumbQueue.length = 0;
   thumbInFlight.clear();
+  thumbStale.clear();
+  thumbVer.clear();
+  thumbGen++;
+}
+
+/// The pictures of these slides are out of date. Unlike `dropThumbs`,
+/// which forgets every picture at once, the old pictures stay where they
+/// are until their replacements have been drawn and then give way to them
+/// in place -- so after an edit the strip changes where the slide changed
+/// and nowhere else.
+function staleThumbs(indices) {
+  for (const i of indices) {
+    if (!(i >= 0 && i < slideCount)) continue;
+    thumbVer.set(i, (thumbVer.get(i) || 0) + 1);
+    if (thumbCache.has(i)) thumbStale.add(i);
+  }
 }
 
 function applyDeck(state) {
@@ -2752,6 +2780,18 @@ function measureThumb() {
   thumbH = imgH + 18 + 10;
 }
 
+/// Make `kids` the children of `parent`, touching only what is not already
+/// in its place. Replacing the lot takes out and puts back every element
+/// that was staying, which restarts its animations and repaints its
+/// picture -- on a strip of thumbnails, a flicker.
+function setChildren(parent, kids) {
+  const keep = new Set(kids);
+  for (const el of [...parent.children]) if (!keep.has(el)) el.remove();
+  kids.forEach((kid, j) => {
+    if (parent.children[j] !== kid) parent.insertBefore(kid, parent.children[j] || null);
+  });
+}
+
 function paintStrip() {
   const strip = $("strip");
   const win = $("stripWin");
@@ -2762,45 +2802,88 @@ function paintStrip() {
   const last = Math.min(slideCount, Math.ceil((strip.scrollTop + strip.clientHeight) / thumbH) + 3);
   win.style.transform = `translateY(${first * thumbH}px)`;
 
+  // A slide's row is the SAME element from one repaint to the next and
+  // keeps the picture it has. The rows used to be rebuilt on every
+  // repaint, and a repaint follows every edit: each time, every thumbnail
+  // went blank and faded back in -- "all of the slides on the left blink".
+  const had = new Map();
+  for (const el of win.children) had.set(el.dataset.n, el);
   const kids = [];
-  for (let i = first; i < last; i++) kids.push(makeThumb(i));
-  win.replaceChildren(...kids);
+  for (let i = first; i < last; i++) kids.push(makeThumb(i, had.get(String(i))));
+  setChildren(win, kids);
   pumpThumbs();
 }
 
-function makeThumb(i) {
-  const btn = document.createElement("button");
-  btn.className = "thumb";
+/// The strip's row for slide `i`: `old` brought up to date when there is
+/// one, a new row otherwise.
+function makeThumb(i, old) {
+  const btn = old || document.createElement("button");
+  if (!old) {
+    btn.dataset.n = String(i);
+    btn.append(textNode("div", "box"), textNode("div", "n", ""));
+    btn.addEventListener("click", () => showSlide(i));
+  }
+  const flags = slideFlags[i];
+  const cut = !!(clip && clip.cut && clip.kind === "slide" && flags && flags.id === clip.id);
+  btn.className = "thumb" + (flags && flags.hidden ? " hiddenSlide" : "") + (cut ? " cut" : "");
   btn.style.height = (thumbH - 10) + "px";
   btn.setAttribute("aria-current", i === current ? "true" : "false");
-  btn.dataset.n = String(i);
 
-  const box = textNode("div", "box");
+  const box = btn.querySelector(".box");
   box.style.height = (thumbH - 28) + "px";
   const cached = thumbCache.get(i);
-  if (cached) box.append(thumbImage(cached, i));
-  else { box.append(textNode("div", "pending", "…")); requestThumb(i); }
-
-  const flags = slideFlags[i];
-  const label = flags && flags.name ? `${i + 1} \u00b7 ${flags.name}` : String(i + 1);
-  btn.append(box, textNode("div", "n", label));
-  if (flags && flags.hidden) {
-    btn.classList.add("hiddenSlide");
-    btn.append(textNode("span", "hiddenTag", "hidden"));
-    btn.title = `Slide ${i + 1} is hidden: skipped when presenting`;
+  const img = box.querySelector("img");
+  if (cached) {
+    if (!img) box.replaceChildren(thumbImage(cached, i, true));
+    else if (img.dataset.url !== cached) showThumb(img, cached);
+  } else if (!box.querySelector(".pending")) {
+    // No picture of this slide is held: a new deck, or the slides were
+    // added to, removed or reordered, so that a picture left here would be
+    // a picture of some other slide.
+    box.replaceChildren(textNode("div", "pending", "\u2026"));
   }
-  if (clip && clip.cut && clip.kind === "slide" && flags && flags.id === clip.id) btn.classList.add("cut");
-  btn.addEventListener("click", () => showSlide(i));
+  if (!cached || thumbStale.has(i)) requestThumb(i);
+
+  const label = flags && flags.name ? `${i + 1} \u00b7 ${flags.name}` : String(i + 1);
+  const n = btn.querySelector(".n");
+  if (n.textContent !== label) n.textContent = label;
+  const tag = btn.querySelector(".hiddenTag");
+  if (flags && flags.hidden) {
+    if (!tag) btn.append(textNode("span", "hiddenTag", "hidden"));
+    btn.title = `Slide ${i + 1} is hidden: skipped when presenting`;
+  } else {
+    if (tag) tag.remove();
+    btn.removeAttribute("title");
+  }
   return btn;
 }
 
 // VV-INV-1: the only thing that ever becomes an <img> src is a blob of
 // /api/slide bytes, which are Engine::render_png output verbatim.
-function thumbImage(url, i) {
+//
+// `fresh` marks a picture arriving where there was none, which fades in so
+// that a strip filling up reads as filling up. A picture that takes
+// another's place (`showThumb`) does not fade: that is what a blink is.
+function thumbImage(url, i, fresh) {
   const img = document.createElement("img");
   img.src = url;
+  img.dataset.url = url;
   img.alt = `Slide ${i + 1}`;
+  if (fresh) {
+    img.className = "fresh";
+    // Once only: an element put back into the page would play it again.
+    img.addEventListener("animationend", () => img.classList.remove("fresh"), { once: true });
+  }
   return img;
+}
+
+/// Put a newer picture into a thumbnail that is already showing one. The
+/// browser keeps the old picture on screen until the new one has loaded,
+/// so the row is never empty in between.
+function showThumb(img, url) {
+  img.classList.remove("fresh");
+  img.dataset.url = url;
+  img.src = url;
 }
 
 function thumbButton(i) {
@@ -2808,7 +2891,8 @@ function thumbButton(i) {
 }
 
 function requestThumb(i) {
-  if (thumbCache.has(i) || thumbInFlight.has(i) || thumbQueue.includes(i)) return;
+  const held = thumbCache.has(i) && !thumbStale.has(i);
+  if (held || thumbInFlight.has(i) || thumbQueue.includes(i)) return;
   thumbQueue.push(i);
   pumpThumbs();
 }
@@ -2816,7 +2900,7 @@ function requestThumb(i) {
 function pumpThumbs() {
   while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length > 0) {
     const i = thumbQueue.shift();
-    if (thumbCache.has(i) || thumbInFlight.has(i)) continue;
+    if ((thumbCache.has(i) && !thumbStale.has(i)) || thumbInFlight.has(i)) continue;
     // SPEC-09's "cancel scroll-abandoned thumbnails": a slide that has
     // scrolled out of the rendered window before its turn came up is
     // dropped rather than paid for.
@@ -2824,21 +2908,47 @@ function pumpThumbs() {
 
     thumbActive++;
     thumbInFlight.add(i);
+    // What this request is a picture OF: this deck, and this slide as it
+    // stood when the request was made.
+    const gen = thumbGen;
+    const ver = thumbVer.get(i) || 0;
     fetch(`/api/slide?n=${i}&scale=0.28`)
       .then(async (res) => {
         if (!res.ok) throw new Error(await res.text());
         const url = URL.createObjectURL(await res.blob());
+        // Every picture was dropped while this one was being drawn (another
+        // deck, or the slides were reordered): it is a picture of nothing
+        // this strip still shows.
+        if (gen !== thumbGen) { URL.revokeObjectURL(url); return; }
+        const old = thumbCache.get(i);
         thumbCache.set(i, url);
+        // Drawn before the slide's latest edit? It is still newer than
+        // what is showing, so it is shown -- and asked for again below.
+        if ((thumbVer.get(i) || 0) === ver) thumbStale.delete(i);
+        else thumbStale.add(i);
         const box = thumbButton(i) && thumbButton(i).querySelector(".box");
-        if (box) box.replaceChildren(thumbImage(url, i));
+        const img = box && box.querySelector("img");
+        if (img) showThumb(img, url);
+        else if (box) box.replaceChildren(thumbImage(url, i, true));
+        // The old picture's address is given up once nothing is showing it.
+        if (old && img) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });
+        else if (old) URL.revokeObjectURL(old);
       })
       .catch(() => {
+        if (gen !== thumbGen) return;
         const box = thumbButton(i) && thumbButton(i).querySelector(".box");
         // Never a viewer-drawn substitute image -- that is the second
         // rendering path VV-INV-1 forbids. Text, saying what happened.
-        if (box) box.replaceChildren(textNode("div", "failed", "render failed"));
+        // A picture that is already there stays: an old picture of the
+        // slide is still the engine's, and better than none.
+        if (box && !box.querySelector("img")) box.replaceChildren(textNode("div", "failed", "render failed"));
       })
-      .finally(() => { thumbActive--; thumbInFlight.delete(i); pumpThumbs(); });
+      .finally(() => {
+        thumbActive--;
+        thumbInFlight.delete(i);
+        if (gen === thumbGen && thumbStale.has(i)) requestThumb(i);
+        pumpThumbs();
+      });
   }
 }
 
@@ -2917,7 +3027,12 @@ async function showSlide(n) {
   const img = $("slide");
   const err = $("slideErr");
   err.style.display = "none";
-  setStatus(`Slide ${current + 1} of ${slideCount} \u2014 rendering\u2026`);
+  // The SAME slide being drawn again -- after an edit -- as against a
+  // different slide being turned to. The first must not look like the
+  // second: no "rendering" notice, no fade, the new picture simply in the
+  // old one's place.
+  const refresh = !movedSlide && !img.hidden && !!img.dataset.url;
+  if (!refresh) setStatus(`Slide ${current + 1} of ${slideCount} \u2014 rendering\u2026`);
 
   // Fetched rather than assigned straight to img.src so a render error can
   // show the engine's real error-0.1 record instead of a broken-image icon.
@@ -2937,23 +3052,37 @@ async function showSlide(n) {
     }
     const blob = await res.blob();
     if (seq !== slideSeq) return;
-    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
     const url = URL.createObjectURL(blob);
+    const old = img.dataset.url;
+    if (refresh) {
+      // Decoded before it is shown, so that the new picture takes the old
+      // one's place in a single step. The old picture stays up meanwhile.
+      const ready = new Image();
+      ready.src = url;
+      try { await ready.decode(); } catch (e) { /* shown anyway */ }
+      if (seq !== slideSeq) { URL.revokeObjectURL(url); return; }
+    }
     img.dataset.url = url;
     img.src = url;
+    // The old picture's address is given up once the new one is showing.
+    if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });
     img.alt = `Slide ${current + 1}`;
     img.hidden = false;
     $("canvasWrap").hidden = false;
-    // Restart the fade-up. A CSS animation runs once per element, and
-    // this <img> is reused for every slide, so swapping `src` alone
-    // would animate the first slide and nothing after it. Removing the
-    // class, forcing a reflow by reading a layout property, then
-    // re-adding it is the one way to retrigger without recreating the
-    // element -- which would throw away the object-URL bookkeeping
-    // above.
-    img.classList.remove("in");
-    void img.offsetWidth;
-    img.classList.add("in");
+    if (!refresh) {
+      // Restart the fade-up, for a slide that was turned to. A CSS
+      // animation runs once per element, and this <img> is reused for
+      // every slide, so swapping `src` alone would animate the first
+      // slide and nothing after it. Removing the class, forcing a reflow
+      // by reading a layout property, then re-adding it is the one way to
+      // retrigger without recreating the element.
+      //
+      // NOT after an edit: the slide fading up again every time something
+      // on it was changed is the blink that was reported.
+      img.classList.remove("in");
+      void img.offsetWidth;
+      img.classList.add("in");
+    }
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
     // asserting a budget.
@@ -4035,10 +4164,20 @@ async function postEdit(txn, label) {
   dirty = true;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
-  // The document changed, so every cached picture of it is stale. The
-  // server dropped its own render cache on the same event; this drops the
-  // page's.
-  dropThumbs();
+  // The document changed, so pictures of it are out of date -- but which?
+  // An edit to something on a slide changes that slide's own part and no
+  // other, and then only that slide's thumbnail is drawn again, keeping its
+  // old picture until the new one is ready. Anything wider (slides added,
+  // removed or reordered, the page size, a part that is not a slide) and
+  // no picture can be trusted to be of the slide it sits on: those are all
+  // dropped, below. Speaker notes are not in any picture.
+  let touched = null;
+  try {
+    const parts = (JSON.parse(body).dirty_parts || []).filter((part) => !part.startsWith("/ppt/notesSlides/"));
+    const at = parts.map((part) => slideFlags.findIndex((f) => f && f.part === part));
+    if (at.every((i) => i >= 0)) touched = at;
+  } catch (e) { /* not a result this page can read: every picture is redrawn */ }
+  let reshaped = false;
   // Re-read the deck's own state, because an edit can now change the slide
   // COUNT (`add_slide`). The strip is sized from `slideCount`, so a stale
   // one would leave a new slide with no thumbnail and no way to reach it.
@@ -4055,8 +4194,11 @@ async function postEdit(txn, label) {
       if (deck.slide_cx_emu > 0) slideCx = deck.slide_cx_emu;
       if (deck.slide_cy_emu > 0) slideCy = deck.slide_cy_emu;
       measureThumb();
+      reshaped = true;
     }
   } catch (e) { /* the strip keeps its old count; the next open fixes it */ }
+  if (touched && !reshaped) staleThumbs(touched);
+  else dropThumbs();
   paintStrip();
   await showSlide(current);
   await loadShapes();
@@ -4304,7 +4446,7 @@ function paintOverlay() {
     else if (!wantsGrip && grip) grip.remove();
     boxes.push(d);
   }
-  ov.replaceChildren(...boxes);
+  setChildren(ov, boxes);
   // A box being dragged stays where the pointer has it: a repaint that
   // happens to land mid-drag must not snap it back to where it started.
   paintDrag();
@@ -6568,7 +6710,8 @@ async function sendTxn(ops, label) {
 
 /// Redraw after `sendTxn` when no `postEdit` followed it.
 async function refreshAfterEdits() {
-  dropThumbs();
+  // What was sent quietly was all on the slide being shown.
+  staleThumbs([current]);
   paintStrip();
   await showSlide(current);
   await loadShapes();
@@ -7637,6 +7780,9 @@ async function refreshSlideFlags() {
           id: v.object_id || null,
           hidden: !!v.hidden, name: v.name, transition: v.transition || null,
           notes: typeof v.notes === "string" ? v.notes : null,
+          // Which part of the package this slide is: how an edit's list of
+          // changed parts is turned into the slides whose pictures changed.
+          part: v.part_name || null,
           // What the slide is painted on, as the engine resolves it.
           background: v.background || null,
         };

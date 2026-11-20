@@ -222,6 +222,16 @@
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
 //!   shape selected but not being typed in to all of them.
+//! - **An edit redraws in place.** The slide's picture and its thumbnail
+//!   are replaced inside the elements that already show them: the new
+//!   picture is fetched and decoded while the old one stays up, then
+//!   takes its place in one step. Only the slides whose parts the edit
+//!   changed (the engine's `dirty_parts`) are drawn again; every picture
+//!   is dropped only when slides are added, removed or reordered or the
+//!   page size changes, when a picture could otherwise be left on the
+//!   wrong slide. The fade-up belongs to turning to another slide and to
+//!   a thumbnail arriving where there was none -- never to an edit, where
+//!   it was a blink of the whole window.
 //! - **Pictures are objects like any other.** The shape view answers
 //!   for a `p:pic` and `set_shape_transform` accepts one, so a picture
 //!   gets a selection box and is moved, resized (in proportion, from its
@@ -3702,6 +3712,70 @@ mod tests {
         let moved = shape(&mut engine);
         assert!(moved.contains(r#""off":{"x":250000,"y":350000}"#), "{moved}");
         assert!(moved.contains(r#""ext":{"cx":2000000,"cy":1500000}"#), "{moved}");
+    }
+
+    /// **An edit redraws in place: nothing goes blank and nothing fades.**
+    /// Reported: "whenever I make changes to anything like a textbox or
+    /// image the slide like blinks when I click off and all of the slides
+    /// on the left seem to do the same". Three things did it, and each is
+    /// pinned shut here:
+    ///
+    /// - the slide replayed its fade-up animation every time it was drawn,
+    ///   including when it was the same slide drawn again after an edit;
+    /// - every edit forgot ALL the thumbnails, so each went back to a
+    ///   placeholder and was fetched again;
+    /// - the strip rebuilt every row on every repaint, and a thumbnail
+    ///   faded in whenever its element was created.
+    ///
+    /// Now the same slide drawn again is decoded first and swapped in with
+    /// no animation; an edit marks only the slides whose parts it changed
+    /// as out of date, and those keep their old picture until the new one
+    /// arrives; rows are kept from one repaint to the next; and a
+    /// thumbnail fades in only where there was no picture before.
+    #[test]
+    fn an_edit_redraws_in_place_without_a_blink() {
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        // The slide: turned to, it fades up; drawn again, it does not.
+        let show = body("async function showSlide(n) {");
+        assert!(show.contains("const refresh = !movedSlide && !img.hidden && !!img.dataset.url;"));
+        let fade = show.find(r#"img.classList.add("in");"#).expect("the fade-up");
+        let guard = show.find("if (!refresh) {\n      // Restart the fade-up").expect("guarded by !refresh");
+        assert!(guard < fade, "the fade is only for a slide that was turned to");
+        assert_eq!(show.matches(r#"img.classList.add("in");"#).count(), 1);
+        assert!(show.contains("await ready.decode();"), "the new picture is ready before it is shown");
+        // The old picture is not given up before the new one is on screen.
+        assert!(!show.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
+        assert!(show.contains(r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#));
+
+        // An edit: only the slides it changed are out of date.
+        let post = body("async function postEdit(txn, label) {");
+        assert!(post.contains("JSON.parse(body).dirty_parts"), "read from the engine's own result");
+        assert!(post.contains("if (touched && !reshaped) staleThumbs(touched);\n  else dropThumbs();"));
+        assert_eq!(post.matches("dropThumbs()").count(), 1, "everything is dropped only when it has to be");
+        let after = body("async function refreshAfterEdits() {");
+        assert!(after.contains("staleThumbs([current]);") && !after.contains("dropThumbs()"));
+        // Out of date is not the same as gone: the picture stays in the cache.
+        let stale = body("function staleThumbs(indices) {");
+        assert!(stale.contains("if (thumbCache.has(i)) thumbStale.add(i);"));
+        assert!(!stale.contains("thumbCache.delete") && !stale.contains("revokeObjectURL"));
+
+        // The strip keeps its rows, and a picture is replaced inside its own element.
+        let strip = body("function paintStrip() {");
+        assert!(strip.contains("kids.push(makeThumb(i, had.get(String(i))));"));
+        assert!(strip.contains("setChildren(win, kids);") && !strip.contains("win.replaceChildren(...kids)"));
+        let row = body("function makeThumb(i, old) {");
+        assert!(row.contains("else if (img.dataset.url !== cached) showThumb(img, cached);"));
+        let pump = UI_HTML.split("function pumpThumbs() {").nth(1).expect("pumpThumbs");
+        assert!(pump.contains("if (img) showThumb(img, url);"), "a new picture goes into the element that is there");
+        // A fade only where there was no picture.
+        assert!(UI_HTML.contains(".thumb img.fresh { animation: fadeIn"));
+        assert!(!UI_HTML.contains("display: block; border-radius: 4px; animation: fadeIn"));
+        assert!(body("function showThumb(img, url) {").contains(r#"img.classList.remove("fresh");"#));
+        // The selection outlines are kept in place the same way.
+        assert!(body("function paintOverlay() {").contains("setChildren(ov, boxes);"));
     }
 
     /// **The box being typed in is the colour of what is behind it.**
