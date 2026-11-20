@@ -808,6 +808,17 @@
   #textPop button.clr { flex-direction: column; }
   #textPop button.fb svg { width: 17px; height: 17px; display: block; }
   #textPop .mtSep { width: 1px; height: 20px; background: var(--line-2); margin: 0 4px; }
+  /* The one Align button: it shows the alignment in force, and opens the
+     four choices. All four pictures are in it; only the current one shows. */
+  #fmtBar .alignBtn, #textPop .alignBtn { gap: 3px; }
+  #fmtBar .alignBtn svg.alIcon, #textPop .alignBtn svg.alIcon { display: none; }
+  #fmtBar .alignBtn[data-al="left"] svg.al-left, #textPop .alignBtn[data-al="left"] svg.al-left,
+  #fmtBar .alignBtn[data-al="center"] svg.al-center, #textPop .alignBtn[data-al="center"] svg.al-center,
+  #fmtBar .alignBtn[data-al="right"] svg.al-right, #textPop .alignBtn[data-al="right"] svg.al-right,
+  #fmtBar .alignBtn[data-al="justify"] svg.al-justify, #textPop .alignBtn[data-al="justify"] svg.al-justify {
+    display: block;
+  }
+  #fmtBar .alignBtn svg.alCaret, #textPop .alignBtn svg.alCaret { width: 9px; height: 9px; opacity: .7; }
   #textPop button.clr svg { width: 16px; height: 16px; display: block; }
   #textPop button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
   #mtFont {
@@ -904,8 +915,9 @@
     background: transparent; border-color: transparent; box-shadow: none;
   }
   #menu button:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
-  #menu button { display: flex; justify-content: space-between; align-items: baseline; gap: 26px; }
-  #menu .mHint { color: var(--ink-dim-2); font-size: 11.5px; }
+  #menu button { display: flex; justify-content: flex-start; align-items: center; gap: 10px; }
+  #menu button svg { width: 17px; height: 17px; flex: none; display: block; }
+  #menu .mHint { color: var(--ink-dim-2); font-size: 11.5px; margin-left: auto; padding-left: 22px; }
   /* A colour box in the panel: the typed value, and a swatch that opens
      the same palette the bar uses. */
   .clrField { display: flex; gap: 5px; min-width: 0; }
@@ -1430,10 +1442,7 @@
     <button id="fbU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
     <button id="fbColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="fbColorBar"></span></button>
     <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="fbHlBar"></span></button>
-    <button id="fbAlL" class="fb" type="button" data-al="left" aria-pressed="false" title="Align left" aria-label="Align left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg></button>
-    <button id="fbAlC" class="fb" type="button" data-al="center" aria-pressed="false" title="Centre" aria-label="Centre"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg></button>
-    <button id="fbAlR" class="fb" type="button" data-al="right" aria-pressed="false" title="Align right" aria-label="Align right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg></button>
-    <button id="fbAlJ" class="fb" type="button" data-al="justify" aria-pressed="false" title="Justify (both edges)" aria-label="Justify (both edges)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg></button>
+    <button id="fbAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
     <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6.500h11M9 12h11M9 17.500h11"/><circle cx="4.500" cy="6.500" r="1" fill="currentColor"/><circle cx="4.500" cy="12" r="1" fill="currentColor"/><circle cx="4.500" cy="17.500" r="1" fill="currentColor"/></svg></button>
   </div>
 
@@ -2414,10 +2423,7 @@
   <button id="mtColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="mtColorBar"></span></button>
   <button id="mtHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="mtHlBar"></span></button>
   <span class="mtSep" aria-hidden="true"></span>
-  <button id="mtAlL" class="fb" type="button" data-al="left" aria-pressed="false" title="Align left" aria-label="Align left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg></button>
-  <button id="mtAlC" class="fb" type="button" data-al="center" aria-pressed="false" title="Centre" aria-label="Centre"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg></button>
-  <button id="mtAlR" class="fb" type="button" data-al="right" aria-pressed="false" title="Align right" aria-label="Align right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg></button>
-  <button id="mtAlJ" class="fb" type="button" data-al="justify" aria-pressed="false" title="Justify (both edges)" aria-label="Justify (both edges)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg></button>
+  <button id="mtAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
 </div>
 
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
@@ -4691,6 +4697,9 @@ function openMenu(anchor, items) {
   menuAnchor = anchor;
   $("menu").replaceChildren(...items.map((it) => {
     const b = textNode("button", "", it.label);
+    // A picture, when the choice has one: a copy of an icon already on the
+    // page, so nothing is drawn from markup here.
+    if (it.icon) b.prepend(it.icon.cloneNode(true));
     if (it.hint) b.append(textNode("span", "mHint", it.hint));
     b.type = "button";
     b.setAttribute("role", "menuitem");
@@ -5198,9 +5207,9 @@ function syncBar() {
     $("mtFont").value = faceOf.get(selectedId) || "";
     const para = (at && at.paras[0]) || (model.paragraphs || [])[0];
     const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
-    for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
-      b.setAttribute("aria-pressed", String(b.dataset.al === al));
-    }
+    // The Align button, in the bar and at the text, shows what is in force.
+    $("fbAlign").dataset.al = al;
+    $("mtAlign").dataset.al = al;
     $("fbFont").value = faceOf.get(selectedId) || "";
   }
 }
@@ -5336,6 +5345,18 @@ async function barToggle(field) {
     ops: [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
   }, "set_run_style");
   await afterBarEdit();
+}
+
+const ALIGN_CHOICES = [["left", "Left"], ["center", "Centre"], ["right", "Right"], ["justify", "Justify"]];
+
+/// The alignment dropdown, under whichever Align button was pressed.
+function openAlignMenu(anchor) {
+  openMenu(anchor, ALIGN_CHOICES.map(([value, label]) => ({
+    label,
+    icon: anchor.querySelector(".al-" + value),
+    hint: anchor.dataset.al === value ? "\u2713" : "",
+    run: () => barParas("set_paragraph_align", { align: value }),
+  })));
 }
 
 /// The text-colour and highlight palettes, opened under whichever button
@@ -7996,10 +8017,9 @@ $("mtU").addEventListener("click", () => barToggle("underline"));
 $("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));
 $("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));
 $("stage").addEventListener("scroll", placeTextPop);
-// Left, centre, right, justify -- the bar's four and the four at the text.
-for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
-  b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));
-}
+// One Align button in the bar and one at the text; each opens the four
+// choices, with the one in force ticked.
+for (const id of ["fbAlign", "mtAlign"]) $(id).addEventListener("click", () => openAlignMenu($(id)));
 $("fbList").addEventListener("click", () => openMenu($("fbList"), [
   { label: "No list", run: () => barParas("set_paragraph_bullet", { bullet: "none" }) },
   { label: "\u2022  Bullets", run: () => barParas("set_paragraph_bullet", { bullet: { char: "\u2022" } }) },

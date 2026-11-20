@@ -159,8 +159,8 @@
 //!   selection only partly covers is split first (`split_run`, op set
 //!   0.21: two runs with identical formatting), and the splits and the
 //!   style ops go in ONE transaction. The controls most used on text --
-//!   font, bold, italic, underline, colour, highlight, and the four
-//!   alignments (left, centre, right, justify) -- are also shown in a small
+//!   font, bold, italic, underline, colour, highlight, and alignment (one
+//!   button that opens left, centre, right and justify) -- are also shown in a small
 //!   toolbar at the box being typed in; it is the bar's own controls
 //!   again, not a second implementation. Alignment is a paragraph's
 //!   property: with a selection it goes to the paragraphs the selection
@@ -3221,7 +3221,7 @@ mod tests {
             r#"id="fbBg""#,
             r#"id="fbList""#,
             r#"id="fbDel""#,
-            r#"data-al="center""#,
+            r#"id="fbAlign""#,
             "function syncBar",
             "async function barTargets",
         ] {
@@ -3451,22 +3451,29 @@ mod tests {
         assert!(place.split("\n}\n").next().expect("its body").contains("if (!typing) { pop.hidden = true; return; }"));
     }
 
-    /// Left, centre, right and justify: offered in the bar and again at the
-    /// text, all eight buttons on one wiring, each value one the engine's
+    /// Left, centre, right and justify: ONE Align button in the bar and one
+    /// at the text, each opening the same dropdown of four -- never four
+    /// buttons in a row. Each value is one the engine's
     /// `set_paragraph_align` accepts. With a caret and no selection the
     /// paragraph aligned is the caret's, not the whole box.
     #[test]
-    fn alignment_is_offered_four_ways_in_the_bar_and_at_the_text() {
-        for (prefix, place) in [("fb", "the bar"), ("mt", "the toolbar at the text")] {
-            for (suffix, value) in [("L", "left"), ("C", "center"), ("R", "right"), ("J", "justify")] {
-                let button = format!(r#"id="{prefix}Al{suffix}" class="fb" type="button" data-al="{value}""#);
-                assert!(UI_HTML.contains(&button), "{place} needs {value}");
-            }
+    fn alignment_is_one_button_with_four_choices_in_the_bar_and_at_the_text() {
+        for id in ["fbAlign", "mtAlign"] {
+            assert_eq!(UI_HTML.matches(&format!(r#"<button id="{id}" class="fb alignBtn""#)).count(), 1);
         }
         assert!(UI_HTML.contains(
-            r##"for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
-  b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));"##
+            r#"for (const id of ["fbAlign", "mtAlign"]) $(id).addEventListener("click", () => openAlignMenu($(id)));"#
         ));
+        assert!(UI_HTML.contains(
+            r#"const ALIGN_CHOICES = [["left", "Left"], ["center", "Centre"], ["right", "Right"], ["justify", "Justify"]];"#
+        ));
+        let menu = UI_HTML.split("function openAlignMenu(anchor) {").nth(1).expect("openAlignMenu");
+        let menu = menu.split("\n}\n").next().expect("its body");
+        assert!(menu.contains(r#"barParas("set_paragraph_align", { align: value })"#));
+        // The separate buttons are gone, from both places.
+        for old in ["fbAlL", "fbAlC", "fbAlR", "fbAlJ", "mtAlL", "mtAlC", "mtAlR", "mtAlJ"] {
+            assert!(!UI_HTML.contains(&format!(r#"id="{old}""#)), "{old} should be in the dropdown now");
+        }
         // The four values are the engine's own.
         let blobs = [Blob {
             name: "document",
