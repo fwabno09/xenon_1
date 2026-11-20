@@ -3431,6 +3431,28 @@ pub(crate) fn run_direct_gradient_mean_color(
     grad_fill_span_mean_color(text, clr_map, scheme)
 }
 
+/// A run's own `a:rPr/a:gradFill` as the full [`ResolvedGradient`] a shape's fill resolves to -- the same stops, angle and blend law ([`gradient_interpolation_of`]: a
+/// two-colour gradient eases on PowerPoint's S-curve, any other blends in plain sRGB) -- for the painter to run over the run's LINE (rule 57 of `docs/PROGRESS.md`:
+/// PowerPoint fills gradient text over the line's own box, not glyph by glyph). `None` for a run with no `a:gradFill`, for one whose colours do not resolve, and for an
+/// `a:path` gradient, which has no axis: such a run keeps [`run_direct_gradient_mean_color`]'s flat stand-in, as every gradient run did before.
+#[must_use]
+pub(crate) fn run_direct_gradient(
+    r_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let grad_bytes = r_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    if find_tag_start(text, "lin").is_none() {
+        return None;
+    }
+    resolve_gradient_fill(&grad_fill_from_span(text)?, clr_map, scheme)
+}
+
 /// [`lst_style_level_solid_fill`]'s effect-category sibling: a
 /// placeholder shape's own bag-preserved `a:lstStyle`'s `a:lvlNpPr/
 /// a:defRPr/a:effectLst/a:outerShdw` at `level`, fully resolved -- tier 2
@@ -11502,6 +11524,47 @@ mod tests {
         let master = master_tree_with(b"");
         assert_eq!(
             master_tx_style_outer_shadow(&master, Some("title"), 0, &map, &scheme),
+            None
+        );
+    }
+
+    // ---- gradient text fill (a:gradFill in a run's a:rPr) ----
+
+    /// A run's own linear gradient resolves to the same [`ResolvedGradient`] a shape's fill does: five stops in the shape of `lo_sd_tdf114848` slide 2's (light, light, dark,
+    /// light, light at 0 / 9 / 50 / 79 / 100 %) blend in plain sRGB, two stops end to end ease on PowerPoint's S-curve, and an `a:path` gradient (no axis) or a solid fill is
+    /// no linear gradient at all, so the run keeps its flat mean colour.
+    #[test]
+    fn run_direct_gradient_reads_a_runs_linear_gradient_and_declines_a_path_one() {
+        let (scheme, map) = scheme_and_map();
+        let five = run_direct_gradient(&bag_with(br#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="C8C8C8"/></a:gs><a:gs pos="9000"><a:srgbClr val="B0B0B0"/></a:gs><a:gs pos="50000"><a:srgbClr val="202020"/></a:gs><a:gs pos="79000"><a:srgbClr val="B0B0B0"/></a:gs><a:gs pos="100000"><a:srgbClr val="C8C8C8"/></a:gs></a:gsLst><a:lin ang="5400000"/></a:gradFill>"#), &map, &scheme)
+            .expect("a linear gradient");
+        assert_eq!(five.angle_60000ths, 5_400_000);
+        assert_eq!(
+            five.stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            vec![0, 9_000, 50_000, 79_000, 100_000]
+        );
+        assert_eq!(
+            (
+                five.stops[2].color.r,
+                five.stops[2].color.g,
+                five.stops[2].color.b
+            ),
+            (0x20, 0x20, 0x20)
+        );
+        assert_eq!(five.interpolation, GradientInterpolation::Srgb);
+        let two = run_direct_gradient(&bag_with(br#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs><a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>"#), &map, &scheme)
+            .expect("a linear gradient");
+        assert_eq!(
+            (two.angle_60000ths, two.interpolation),
+            (0, GradientInterpolation::GammaSigma)
+        );
+        assert_eq!(run_direct_gradient(&bag_with(br#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs><a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst><a:path path="circle"/></a:gradFill>"#), &map, &scheme), None);
+        assert_eq!(
+            run_direct_gradient(
+                &bag_with(br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#),
+                &map,
+                &scheme
+            ),
             None
         );
     }

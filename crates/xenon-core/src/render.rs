@@ -28,7 +28,7 @@ use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     GlowPaint, LinearGradient, PathGradient, ReflectionPaint, Rgba8, ShadowPaint, SoftEdgePaint,
-    StrokeStyle, TextImageFill,
+    StrokeStyle, TextGradientPaint, TextImageFill,
     TextWarpBand,
 };
 use xenon_raster::backend::TileRect as RasterTileRect;
@@ -4940,6 +4940,7 @@ fn table_cell_paint_additions(
                                 // whole construction already takes for
                                 // underline/strike.
                                 reflection: None,
+                                text_gradient: None,
                                 shadow: None,
                                 // ...but NOT for the highlight box: a
                                 // cell run's own `a:rPr/a:highlight` is
@@ -5103,6 +5104,7 @@ fn table_cell_paint_additions(
                                 baseline_from_line_index: Some(line_index),
                                 glyphs,
                                 reflection: None,
+                                text_gradient: None,
                                 shadow: None,
                                 highlight: None,
                                 symbol_bullet: outline,
@@ -7564,6 +7566,7 @@ impl ChartPaintCtx<'_> {
                 line_top_offset_emu: 0,
                 glyphs,
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -7652,6 +7655,7 @@ impl ChartPaintCtx<'_> {
                 line_top_offset_emu: 0,
                 glyphs,
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -7795,6 +7799,7 @@ impl ChartPaintCtx<'_> {
                 line_top_offset_emu: 0,
                 glyphs,
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -12543,6 +12548,7 @@ fn diagram_shape_glyph_runs(
                         // table_cell_paint_additions's own identical
                         // construction just above.
                         reflection: None,
+                        text_gradient: None,
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
@@ -12624,6 +12630,7 @@ fn diagram_shape_glyph_runs(
                     ),
                 glyphs,
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
@@ -12770,6 +12777,28 @@ fn resolved_text_shadow_to_paint(shadow: ResolvedOuterShadow, sz_centipt: i32) -
     paint.dy_emu = scaled(paint.dy_emu);
     paint.blur_emu = scaled(paint.blur_emu);
     paint
+}
+
+/// A run's resolved gradient fill as the painter's [`TextGradientPaint`] (rule 57 of `docs/PROGRESS.md`, measured on `tools/ppt-calibration/gen_text_gradient_decks.py`):
+/// the stops densified exactly as a shape's are, plus the run's own LINE BOX -- [`crate::text::line_box_ascent_descent_ratios_pct1000_for`] x the size, the box PowerPoint
+/// runs a text gradient down (96 pt Arial: band edges of a four-band staircase at 38.4 px steps from the line's top, 153.6 px = 1.2 em in all, on both lines of a two-line
+/// box and unmoved by 150% line spacing). `None` for a run with no gradient or a face with no line-box metrics.
+fn run_text_gradient_paint(
+    gradient: Option<&ResolvedGradient>,
+    typeface: Option<&str>,
+    font_bytes: &[u8],
+    sz_centipt: i32,
+) -> Option<TextGradientPaint> {
+    let gradient = gradient?;
+    let authored_win = typeface.and_then(crate::fonts::typeface_win_ascent_descent_ratios_pct1000);
+    let (asc_pct1000, desc_pct1000) =
+        crate::text::line_box_ascent_descent_ratios_pct1000_for(authored_win, font_bytes)?;
+    let sz_emu = i64::from(sz_centipt) * 127;
+    Some(TextGradientPaint {
+        gradient: densify_resolved_background_gradient(gradient.clone()),
+        line_ascent_emu: round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000),
+        line_descent_emu: round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000),
+    })
 }
 
 /// A run's resolved `a:reflection` text effect as the painter's [`ReflectionPaint`], or `None` for a reflection the painter does not model
@@ -15381,6 +15410,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: bullet_outline,
@@ -17106,6 +17136,18 @@ fn wrap_single_run_paragraph(
                         font_bytes,
                         shaping_sz_centipt,
                     ),
+                    text_gradient: run_text_gradient_paint(
+                        run.gradient.as_ref(),
+                        resolve_run_style(
+                            run.shape_id,
+                            run.paragraph_index,
+                            run.run_index,
+                            run_styles,
+                        )
+                        .6,
+                        font_bytes,
+                        shaping_sz_centipt,
+                    ),
                     shadow: run
                         .shadow
                         .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -17521,6 +17563,18 @@ fn wrap_multi_run_paragraph(
                             font_bytes,
                             shaping_sz_centipt,
                         ),
+                        text_gradient: run_text_gradient_paint(
+                            run.gradient.as_ref(),
+                            resolve_run_style(
+                                run.shape_id,
+                                run.paragraph_index,
+                                run.run_index,
+                                run_styles,
+                            )
+                            .6,
+                            font_bytes,
+                            shaping_sz_centipt,
+                        ),
                         shadow: run
                             .shadow
                             .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -17889,6 +17943,12 @@ fn text_run_to_glyph_run(
                 selected_font_bytes,
                 shaping_sz_centipt,
             ),
+            text_gradient: run_text_gradient_paint(
+                run.gradient.as_ref(),
+                typeface,
+                selected_font_bytes,
+                shaping_sz_centipt,
+            ),
             shadow: run
                 .shadow
                 .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -18016,6 +18076,7 @@ mod glyph_run_conversion_tests {
             tracking_centipt: 0,
             kerning: true,
             reflection: None,
+            gradient: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -18117,6 +18178,52 @@ mod glyph_run_conversion_tests {
         assert!(
             text_effect_scale_ppm(0) > 0 && text_effect_scale_ppm(i32::MAX) > 0,
             "degenerate sizes clamp instead of dividing by zero or overflowing"
+        );
+    }
+
+    /// [`run_text_gradient_paint`] hands the painter the run's LINE BOX with the gradient: at 96 pt Arial the box is 1.2 em = 153.6 px high with the baseline 124.5 px below
+    /// its top (PowerPoint's own band edges on the lab's four-band staircase: 38.4 px apart from the line's top, on both lines of a two-line box). The stops arrive densified
+    /// like a shape's; no gradient is no paint.
+    #[test]
+    fn run_text_gradient_paint_carries_the_lines_own_box() {
+        let stop = |pos: u32, v: u8| xenon_layout::color::ResolvedGradientStop {
+            pos,
+            color: xenon_layout::color::ResolvedColor {
+                r: v,
+                g: v,
+                b: v,
+                a: 255,
+            },
+        };
+        let gradient = ResolvedGradient {
+            stops: vec![stop(0, 0xC8), stop(50_000, 0x20), stop(100_000, 0xC8)],
+            angle_60000ths: 5_400_000,
+            interpolation: xenon_layout::color::GradientInterpolation::Srgb,
+        };
+        let face = crate::fonts::LIBERATION_SANS_REGULAR;
+        let paint = run_text_gradient_paint(Some(&gradient), Some("Arial"), face, 9600)
+            .expect("a gradient fill");
+        #[allow(clippy::cast_precision_loss)]
+        let px = |emu: i64| emu as f64 / 9525.0;
+        assert!(
+            (px(paint.line_ascent_emu) - 124.47).abs() < 0.3,
+            "ascent {} px",
+            px(paint.line_ascent_emu)
+        );
+        assert!(
+            (px(paint.line_ascent_emu + paint.line_descent_emu) - 153.6).abs() < 0.3,
+            "line box {} px",
+            px(paint.line_ascent_emu + paint.line_descent_emu)
+        );
+        assert_eq!(paint.gradient.angle_60000ths, 5_400_000);
+        assert!(
+            paint.gradient.stops.len() > 3,
+            "densified: {} stops",
+            paint.gradient.stops.len()
+        );
+        assert_eq!(
+            run_text_gradient_paint(None, Some("Arial"), face, 9600),
+            None
         );
     }
 
@@ -18788,6 +18895,7 @@ mod build_glyph_runs_wrapping_tests {
             tracking_centipt: 0,
             kerning: true,
             reflection: None,
+            gradient: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -18870,6 +18978,7 @@ mod build_glyph_runs_wrapping_tests {
             tracking_centipt: 0,
             kerning: true,
             reflection: None,
+            gradient: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -25324,6 +25433,7 @@ mod justify_line_tests {
                 baseline_from_line_index: None,
                 glyphs,
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,

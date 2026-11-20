@@ -201,6 +201,15 @@ advance. One thing has no rule: PowerPoint spreads the line over the whole perim
 700 x 300 leans one way, 700 x 301 not at all, 500 x 200 the other way), so the letters lean by up to 2% of the perimeter. The engine takes 48/49 on both paths (the commoner state, and the
 one both rings of `lo_sd_tdf114848` slide 2 are in): `xenon_raster::backend::RingWarp`.
 
+Gradient text fills (`gen_text_gradient_decks.py`, `report_text_gradient.py EXPORT_DIR tgrad_cases.txt`): bold capitals filled with a four-band STAIRCASE gradient (black, grey,
+black, grey: two stops at each of 25 / 50 / 75 %), so each black/grey boundary inside a letter is a quarter of the gradient's box whatever curve the colours are blended along.
+PowerPoint lays ONE gradient over the run's whole LINE: down, the line's own box (38.4 px quarters from the line's top at 96 pt Arial: 1.2 em, the baseline 0.9724 em below its
+top; the same on the second line of a two-line box, behind a smaller run on the same line, under a descender, and at 150% line spacing, where the box stays the line's own);
+across, from the line's pen origin to the end of its last advance, over every run of the line and with leading and trailing spaces counted. A line a WordArt warp bends is filled
+in DEVICE space over the warped ink's bounding box: the bands stay straight while the letters wave. The blend is a shape's (two stops end to end ease on the erf S-curve, five
+blend in plain sRGB). Carried by `xenon_core::render::run_text_gradient_paint` and `xenon_raster::backend::TextGradientPaint`. The same lab showed the engine's warped letters
+overshooting their band: see the next entry.
+
 Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
 last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
 box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the

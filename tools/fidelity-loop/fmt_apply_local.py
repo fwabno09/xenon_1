@@ -1,7 +1,8 @@
 """Apply only the rustfmt hunks whose ORIGINAL lines are ALL lines this branch changed (git diff -U0 vs BASE): a hunk that also touches untouched code is reported, not applied.
 
 usage: python -X utf8 -I fmt_apply_local.py REPO REL [BASE_REF] [--dry]
-Works on LF and pure-CRLF files (formats an LF copy, writes back with the file's own endings)."""
+Works on LF and pure-CRLF files (formats an LF copy, writes back with the file's own endings). ALWAYS `cargo check` afterwards: this applies a SUBSET of rustfmt's hunks.
+"""
 import difflib
 import os
 import re
@@ -52,6 +53,16 @@ for tag, i1, i2, j1, j2 in sm.get_opcodes():
         continue
     orig_range = set(range(i1 + 1, i2 + 1))
     mine = (orig_range and orig_range <= changed) or (not orig_range and (i1 in changed or i1 + 1 in changed))
+    # A hunk that only DELETES non-blank lines, or only INSERTS them, is one half of a move (rustfmt re-sorting a `use` line): applying one half without the other loses
+    # the line. Neither half is applied; the move is reported.
+    gone = [l for l in lines[i1:i2] if l.strip()]
+    come = [l for l in formatted[j1:j2] if l.strip()]
+    if mine and bool(gone) != bool(come):
+        mine = False
+        skipped += 1
+        print(f"SKIPPED half of a move at original lines {i1 + 1}-{i2}: {(gone or come)[0].strip()[:80]}")
+        result.extend(lines[i1:i2])
+        continue
     if mine:
         result.extend(formatted[j1:j2])
         applied += 1

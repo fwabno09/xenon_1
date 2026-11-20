@@ -154,8 +154,9 @@ use crate::theme::{
     lst_style_level_outer_shadow, lst_style_level_reflection, master_tx_style_outer_shadow,
     master_tx_style_reflection, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
-    run_direct_gradient_mean_color, run_direct_outer_shadow, run_direct_reflection, ClrMap,
-    ColorScheme, FontScheme, ResolvedOuterShadow, ResolvedReflection,
+    run_direct_gradient, run_direct_gradient_mean_color, run_direct_outer_shadow,
+    run_direct_reflection, ClrMap, ColorScheme, FontScheme, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedReflection,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -391,6 +392,10 @@ pub struct ResolvedTextRun {
     /// difference: an `a:effectLst` REPLACES every inherited effect, so a tier that authors a list without a reflection ends the search with "none" instead of falling through
     /// to the next one (the shadow chain falls through; a deck with a shadowed master and a plain title run never showed the difference).
     pub reflection: Option<ResolvedReflection>,
+    /// This run's own `a:rPr/a:gradFill` as a linear gradient ([`run_direct_gradient`]), or `None`: PowerPoint runs it over the run's LINE (the line's pen extent across, its
+    /// line box down), which the painter does. [`Self::color`] stays the gradient's mean colour for everything that is painted flat (decorations, a reflection, an `a:path`
+    /// gradient). The run's own direct property only: no fixture inherits one.
+    pub gradient: Option<ResolvedGradient>,
     /// This run's own resolved `a:rPr/a:highlight` color -- the opaque
     /// box PowerPoint paints BEHIND the run's glyphs -- or `None` when
     /// the run authors none. Same "no fabricated default, absent is the
@@ -6746,6 +6751,10 @@ fn resolve_paragraph_text_runs(
                 .as_ref()
                 .and_then(|p| run_direct_outer_shadow(&p.unknown, clr_map, scheme))
                 .or(placeholder_shadow);
+            let gradient = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| run_direct_gradient(&p.unknown, clr_map, scheme));
             // [`ResolvedTextRun::reflection`]: the run's own `a:effectLst` ends the search whether or not it holds a reflection.
             let reflection = match run
                 .r_pr
@@ -6868,6 +6877,7 @@ fn resolve_paragraph_text_runs(
                 kerning,
                 shadow,
                 reflection,
+                gradient,
                 highlight,
                 kern_after_emu: 0,
             })
@@ -13824,6 +13834,7 @@ mod tests {
             kerning: true,
             shadow: None,
             reflection: None,
+            gradient: None,
             highlight: None,
             kern_after_emu: 0,
         }

@@ -4,6 +4,35 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Gradient-filled text is filled with its gradient: ONE gradient laid over the run's whole line, or over the frame for a line a WordArt warp bends (rule 57):
+  2 slides, both better; `lo_sd_tdf114848` slide 2 5.2117 -> 3.9953; corpus 483.166 -> 481.909** (branch `fidelity/vertical-glyph-fit`, on the entries below;
+  not merged). **What it is**: a run with an `a:rPr/a:gradFill` was painted in the gradient's MEAN colour (`run_direct_gradient_mean_color`), every letter of
+  that slide's eight WordArt words `[108, 147, 216]` where PowerPoint runs light-dark-light down each word; painting PowerPoint's own colours wherever both
+  renders have ink was worth 2.07 on the slide as an upper bound. **Lab** (`tools/ppt-calibration/gen_text_gradient_decks.py`, 16 cases,
+  `report_text_gradient.py`): bold capitals filled with a four-band STAIRCASE (black, grey, black, grey: two stops at each of 25 / 50 / 75 %), so every
+  black/grey boundary inside a letter is a quarter of the gradient's box, whatever curve the colours are blended along (a first lab of smooth ramps could not be
+  read: a two-stop ramp eases on an S-curve). **Rule 57**: (1) DOWN, the box is the LINE's own box: band edges at 98.9 / 137.0 / 175.5 on line one and 252.1 /
+  290.9 / 329.0 on line two of a 96 pt Arial box at y = 60, i.e. 38.4 px quarters from the line's top, 1.2 em in all with the baseline 0.9724 em below the top
+  (`line_box_ascent_descent_ratios_pct1000_for`); a 48 pt run after a 96 pt one and a line with a descender have the same edges (the line's tallest box, not the
+  run's, not the ink), and at 150% line spacing the box stays the line's own (147.0 / 185.3 / 224.0: the baseline less 0.9724 em, not the pitch); (2) ACROSS,
+  the box runs from the line's pen origin to the end of its last advance, over every run of the line and with leading and trailing spaces counted (`" HHHH "`:
+  edges at 171.1 and 391.6, the quarters of six advances; two runs of four H's are pixel-identical to one run of eight); (3) a line a WordArt warp bends is
+  filled in DEVICE space over the warped ink's bounding box, taken here as the frame: the bands stay straight while the letters wave (rows 212.5 / 361 / 510 of
+  a frame 60..660); (4) the blend is a shape's own (`gradient_interpolation_of`: two stops end to end ease on the erf S-curve -- grey 97 at 22.5% of the box and
+  182 at 48.5%, the law's 96.6 and 181.8 -- five stops blend in plain sRGB). **Code**: `theme.rs` `run_direct_gradient` (the run's own `a:gradFill` with an
+  `a:lin`, through `resolve_gradient_fill`; an `a:path` gradient keeps the mean colour), `text.rs` `ResolvedTextRun::gradient`, core `render.rs`
+  `run_text_gradient_paint` (stops densified as a shape's, plus the run's line box), `backend.rs` `TextGradientPaint`, `GlyphRunPaint::text_gradient` and
+  `fill_glyph_path_gradient` (the shape shader over a box, the glyph as the clip), raster `render.rs` the per-line box in `paint_glyph_run` (the paint loop's
+  line record now also carries the line's tallest gradient box and its pen extent). **On the lab** the engine against PowerPoint: 0.08 to 0.49 grey levels (mean
+  absolute) on the fourteen unwarped cases; the two warped ones are 54 and 56 for a reason that is not the gradient (next entry's subject: the engine's warped
+  letters overshoot their band by 20 px there, and start a left bearing right of PowerPoint's). **Corpus, all 3,383 points: 3,381 byte-identical, 2 changed,
+  both better**: `lo_sd_tdf114848_s2` 5.2117 -> 3.9953 (LibreOffice 9.94; mean colour error where both have ink 12.7 -> 3.1 levels), `lo_sd_tdf114848` 4.4276 ->
+  4.3873. **Tests**: 5 new (`run_direct_gradient` on the slide's own five stops, `run_text_gradient_paint`'s line box at 96 pt, the staircase fill in
+  `backend.rs`, a two-run line in `render.rs` -- black, black, grey, grey, where a gradient per run gives black, grey, black, grey -- and
+  `tests/render_text_gradient_e2e.rs`, eight pixels of PowerPoint's export 45 or more levels from the flat colour). Full workspace WITH the corpus linked: 3,626
+  pass, the same 11 failing names as at the parent (3,621 before). **Tooling**: `fmt_apply_local.py` no longer applies half of a MOVE (rustfmt re-sorting a
+  `use` line is a deletion hunk here and an insertion hunk there; applying only the deletion dropped an import and the build with it): a hunk that only deletes
+  or only inserts non-blank lines is reported and left, and `cargo check` follows every use.
 - **The two RING WordArt warps are drawn (`textRingInside`, `textRingOutside`): the line goes once round a ring, its second half mirrored on the other arc (rule
   56): the corpus's second-worst slide 7.7346 -> 5.2117, nothing else changed; corpus 485.689 -> 483.166** (branch `fidelity/vertical-glyph-fit`, on the entries
   below; not merged). **How it was picked**: the loop now works down the WORST slides with a three-column view (`tools/fidelity-loop/side_lo.py`: PowerPoint |

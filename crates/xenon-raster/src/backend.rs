@@ -821,6 +821,9 @@ pub struct GlyphRunPaint {
     /// This run's `a:reflection` text effect ([`ReflectionPaint`]), or `None` (every run but a Treck-style title): [`crate::render::paint_glyph_run`] paints the mirrored, faded copy of each
     /// glyph immediately before the glyph itself, after its shadow. Only an upright, unwarped run draws one.
     pub reflection: Option<ReflectionPaint>,
+    /// This run's linear-gradient fill ([`TextGradientPaint`]), or `None` for a run filled with [`Self::color`] (or with [`Self::text_image`], which wins): the glyphs are
+    /// filled through one gradient laid over the run's whole line.
+    pub text_gradient: Option<TextGradientPaint>,
     /// This run's own resolved `a:rPr/a:highlight` color
     /// (`xenon_core::text::ResolvedTextRun::highlight`), or `None` for
     /// the overwhelmingly common case of a run with no highlight at all.
@@ -1446,6 +1449,21 @@ pub struct ReflectionPaint {
     pub end_pos_pct1000: i32,
     /// `a:reflection@sy` as a POSITIVE Pct1000 (`100_000` a mirror of the text's own height, `90_000` nine tenths of it): the mirror image's vertical scale.
     pub scale_pct1000: i32,
+}
+
+/// One run's resolved linear-gradient TEXT fill (`a:rPr/a:gradFill` with an `a:lin`; `xenon_core::render::run_text_gradient_paint`). PowerPoint runs the gradient over the
+/// run's LINE, not glyph by glyph (rule 57 of `docs/PROGRESS.md`, measured on `tools/ppt-calibration/gen_text_gradient_decks.py` with four-band staircase gradients): across,
+/// from the line's pen origin to the end of its last advance (every run of the line, leading and trailing spaces included); down, the line's own box, from
+/// `line_ascent_emu` above the baseline to `line_descent_emu` below it (the tallest run's, 1.2 em for Arial); and over the whole FRAME for a line a WordArt warp bends, in
+/// device space (the bands stay straight while the letters wave).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextGradientPaint {
+    /// The gradient: stops already densified on PowerPoint's own blend law, and the angle.
+    pub gradient: LinearGradient,
+    /// The run's line-box ascent, EMU: the baseline's distance below the top of the line box.
+    pub line_ascent_emu: i64,
+    /// The run's line-box descent, EMU.
+    pub line_descent_emu: i64,
 }
 
 /// A reflection's alpha ramp in DEVICE rows: `u` runs 0 -> 1 from `y_start` to `y_end`, the alpha is `st_alpha` up to `st_pos`, falls linearly to `end_alpha` at `end_pos` and stays there.
@@ -2549,6 +2567,42 @@ impl TinySkiaBackend {
     ) {
         if let Some(pixmap) = self.pixmap.as_mut() {
             fill_glyph_path_blurred(pixmap, path, color, sigma);
+        }
+    }
+
+    /// Fill one glyph outline with a linear gradient laid over `gradient_box` (the line's box in device space, [`TextGradientPaint`]): the same shading a shape's gradient
+    /// fill takes ([`linear_gradient_shading`]: its axis spans the box's bounding rectangle along the gradient's angle), with the glyph as the only thing clipped to. Same
+    /// `bold_stroke_width_px` contract as [`RasterBackend::fill_glyph_path`].
+    pub(crate) fn fill_glyph_path_gradient(
+        &mut self,
+        path: &GlyphPath,
+        gradient_box: &QuadPath,
+        gradient: &LinearGradient,
+        bold_stroke_width_px: Option<f32>,
+    ) {
+        let Some(shading) = linear_gradient_shading(gradient_box, gradient) else {
+            return;
+        };
+        let paint = shading.paint();
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(sk_path) = glyph_sk_path(path) else {
+            return;
+        };
+        pixmap.fill_path(
+            &sk_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        if let Some(width_px) = bold_stroke_width_px.filter(|&w| w > 0.0) {
+            let stroke = Stroke {
+                width: width_px,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&sk_path, &paint, &stroke, Transform::identity(), None);
         }
     }
 
@@ -7489,6 +7543,66 @@ mod tests {
             "({left}, {right})"
         );
         assert_eq!(glyph_path_horizontal_ink(&GlyphPath::default()), None);
+    }
+
+    /// [`TinySkiaBackend::fill_glyph_path_gradient`] lays the gradient over the BOX it is handed, not over the glyph: a 10 px square a quarter of the way along a 40 px box
+    /// takes the box's second quarter of a black | grey staircase, so it is grey on its right half only when the box says so.
+    #[test]
+    fn fill_glyph_path_gradient_shades_a_glyph_by_its_place_in_the_box() {
+        let grey = Rgba8 {
+            r: 144,
+            g: 144,
+            b: 144,
+            a: 255,
+        };
+        let staircase = LinearGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 50_000,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 50_000,
+                    color: grey,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: grey,
+                },
+            ],
+            angle_60000ths: 0,
+        };
+        let square = |x: f32| GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(x, 4.0),
+                GlyphPathCommand::LineTo(x + 10.0, 4.0),
+                GlyphPathCommand::LineTo(x + 10.0, 14.0),
+                GlyphPathCommand::LineTo(x, 14.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let whole_line = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 20, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_glyph_path_gradient(&square(5.0), &whole_line, &staircase, None);
+        backend.fill_glyph_path_gradient(&square(15.0), &whole_line, &staircase, None);
+        backend.fill_glyph_path_gradient(&square(25.0), &whole_line, &staircase, None);
+        let buf = backend.end().expect("end ok");
+        let at = |x: usize| buf.pixels[(9 * 40 + x) * 4];
+        assert_eq!(at(8), 0, "the first square lies in the black half");
+        assert_eq!(
+            (at(17), at(23)),
+            (0, 144),
+            "the second straddles the box's middle: black, then grey"
+        );
+        assert_eq!(at(30), 144, "the third lies in the grey half");
+        assert_eq!(at(2), 255, "nothing is painted outside a glyph");
     }
 
     /// A text reflection's alpha ramp, on the Treck title's own setting (`stA` 48%, `endA` 0.3%, `endPos` 55%) and on a two-sided one (80% -> 20% over 20..80%): the alpha is held

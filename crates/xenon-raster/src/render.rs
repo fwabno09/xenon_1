@@ -2936,6 +2936,17 @@ fn paint_scene(
                         .flat_map(|next| next.glyphs.iter())
                         .fold(0i64, |acc, g| acc.saturating_add(g.x_advance)),
                     extent: None,
+                    gradient_box_emu: shape_runs[k..]
+                        .iter()
+                        .take_while(|next| next.line_index == run.line_index)
+                        .filter_map(|next| next.text_gradient.as_ref())
+                        .fold((0, 0), |(asc, desc), fill| {
+                            (
+                                asc.max(fill.line_ascent_emu),
+                                desc.max(fill.line_descent_emu),
+                            )
+                        }),
+                    pen: None,
                 };
             }
             // A continuing same-line run inherits this line's own pen
@@ -4929,12 +4940,16 @@ fn warped(
 /// spread the ink along a path -- its ink left edge and width.
 type LineWarp = (crate::backend::TextWarpBand, f32, f32, Option<(f32, f32)>);
 
-/// What the runs of one line share when the line is wrapped round a ring ([`crate::backend::TextWarpPreset::RingInside`]): the advance the runs after the line's first add
-/// to it, and the line's whole horizontal extent (left edge and width) once the first run has measured it.
+/// What the runs of one line share, worked out when the line starts and handed from run to run. A ring ([`crate::backend::TextWarpPreset::RingInside`]) spreads the whole
+/// line along its path: `tail_advance_emu` is the advance the runs after the line's first add to it, and `extent` the line's horizontal extent (left edge and width) once
+/// the first run has measured it. A gradient fill ([`crate::backend::TextGradientPaint`]) runs over the whole line: `gradient_box_emu` is the tallest line box among the
+/// line's gradient runs (ascent, descent) and `pen` the line's pen origin and whole advance in px, set by the run that starts the line.
 #[derive(Debug, Clone, Copy, Default)]
 struct RingLine {
     tail_advance_emu: i64,
     extent: Option<(f32, f32)>,
+    gradient_box_emu: (i64, i64),
+    pen: Option<(f32, f32)>,
 }
 
 /// Fill one already-device-space glyph outline: with this run's own
@@ -4950,14 +4965,23 @@ fn paint_one_glyph_outline(
     device_path: &crate::backend::GlyphPath,
     quad: &QuadPath,
     text_image: Option<&ImagePaint>,
+    gradient: Option<(&LinearGradient, &QuadPath)>,
     color: Rgba8,
     bold_stroke_width_px: Option<f32>,
 ) {
-    match text_image {
-        Some(image) => {
+    match (text_image, gradient) {
+        (Some(image), _) => {
             backend.fill_glyph_path_image(device_path, quad, image, bold_stroke_width_px);
         }
-        None => backend.fill_glyph_path(device_path, color, bold_stroke_width_px),
+        (None, Some((gradient, gradient_box))) => {
+            backend.fill_glyph_path_gradient(
+                device_path,
+                gradient_box,
+                gradient,
+                bold_stroke_width_px,
+            );
+        }
+        (None, None) => backend.fill_glyph_path(device_path, color, bold_stroke_width_px),
     }
 }
 
@@ -5695,6 +5719,47 @@ fn paint_glyph_run(
         ink.filter(|&(top, bottom)| bottom > top)
             .map(|(top, bottom)| (band, top, bottom - top, ink_x))
     });
+    // A gradient fill is laid over the run's whole LINE, so every glyph of every run of the line is filled through the same gradient: the line's pen extent across and its
+    // line box down, or the whole frame for a line a warp bends (`TextGradientPaint`). The run that starts the line records the pen origin and the line's whole advance.
+    if ring_line.pen.is_none() {
+        let own_emu = run
+            .glyphs
+            .iter()
+            .fold(0i64, |acc, g| acc.saturating_add(g.x_advance));
+        ring_line.pen = Some((
+            run_start_x,
+            advance_subpx_to_px(own_emu.saturating_add(ring_line.tail_advance_emu), scale_fx),
+        ));
+    }
+    let gradient_fill: Option<(&LinearGradient, QuadPath)> =
+        run.text_gradient.as_ref().and_then(|fill| {
+            let rect = if warp.is_some() {
+                RectPath {
+                    x: 0.0,
+                    y: 0.0,
+                    w: frame_w,
+                    h: frame_h,
+                }
+            } else {
+                let (line_x, line_w) = ring_line.pen.unwrap_or((run_start_x, 0.0));
+                let ascent = emu_to_px_subpixel(
+                    ring_line.gradient_box_emu.0.max(fill.line_ascent_emu),
+                    scale_fx,
+                );
+                let descent = emu_to_px_subpixel(
+                    ring_line.gradient_box_emu.1.max(fill.line_descent_emu),
+                    scale_fx,
+                );
+                RectPath {
+                    x: line_x,
+                    y: baseline_y - ascent,
+                    w: line_w,
+                    h: ascent + descent,
+                }
+            };
+            crate::backend::quad_from_local_rect(&quad, &rect)
+                .map(|gradient_box| (&fill.gradient, gradient_box))
+        });
     let mut pen_x = run_start_x;
     let mut pen_advance_emu: i64 = 0;
     // Every glyph of an upright run from a real face sits a whole number of pixels from the line's origin
@@ -5751,6 +5816,9 @@ fn paint_glyph_run(
                     &device_path,
                     &quad,
                     text_image.as_ref(),
+                    gradient_fill
+                        .as_ref()
+                        .map(|(gradient, gradient_box)| (*gradient, gradient_box)),
                     run.color,
                     bold_stroke_width_px,
                 );
@@ -5833,6 +5901,9 @@ fn paint_glyph_run(
                         &device_path,
                         &quad,
                         text_image.as_ref(),
+                        gradient_fill
+                            .as_ref()
+                            .map(|(gradient, gradient_box)| (*gradient, gradient_box)),
                         run.color,
                         bold_stroke_width_px,
                     );
@@ -7945,6 +8016,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8094,6 +8166,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             symbol_bullet,
             warp: None,
@@ -8289,6 +8362,7 @@ mod tests {
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8412,6 +8486,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8515,6 +8590,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8623,6 +8699,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8746,6 +8823,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8835,6 +8913,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8945,6 +9024,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9194,6 +9274,7 @@ mod tests {
                 })
                 .collect(),
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9312,6 +9393,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph_at(small_sz_centipt)],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9339,6 +9421,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph_at(large_sz_centipt)],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9502,6 +9585,7 @@ mod tests {
             baseline_from_line_index,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9716,6 +9800,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9830,6 +9915,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow,
             highlight: None,
             symbol_bullet: None,
@@ -9939,6 +10025,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10019,6 +10106,136 @@ mod tests {
         assert_eq!((ramp.y_start, ramp.y_end), (16.5, 68.5));
     }
 
+    /// A gradient text fill runs over the run's whole LINE (rule 57 of `docs/PROGRESS.md`): four Ahem squares in TWO runs of two, each run carrying the same left-to-right
+    /// black | grey staircase, come out black, black, grey, grey -- the line's halves -- where a gradient per run would give black, grey, black, grey. PowerPoint's own lab
+    /// export (`gen_text_gradient_decks.py`, `h_two_runs`) is pixel-identical to its one-run sibling.
+    #[test]
+    fn a_gradient_text_fill_runs_over_the_whole_line_not_run_by_run() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200 x 100 px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 3750i32; // a 50px em: four advances fill the frame's 200px
+        let square = {
+            use skrifa::MetadataProvider;
+            let glyph_id = skrifa::FontRef::new(font_test_data::AHEM)
+                .expect("Ahem parses")
+                .charmap()
+                .map('X')
+                .expect("Ahem maps X")
+                .to_u32();
+            xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id,
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            }
+        };
+        let grey = Rgba8 {
+            r: 144,
+            g: 144,
+            b: 144,
+            a: 255,
+        };
+        let staircase = crate::backend::TextGradientPaint {
+            gradient: crate::backend::LinearGradient {
+                stops: vec![
+                    GradientStop {
+                        pos: 0,
+                        color: Rgba8::BLACK,
+                    },
+                    GradientStop {
+                        pos: 50_000,
+                        color: Rgba8::BLACK,
+                    },
+                    GradientStop {
+                        pos: 50_000,
+                        color: grey,
+                    },
+                    GradientStop {
+                        pos: 100_000,
+                        color: grey,
+                    },
+                ],
+                angle_60000ths: 0,
+            },
+            line_ascent_emu: 40 * 9525,
+            line_descent_emu: 10 * 9525,
+        };
+        let two_squares = |fill: Option<crate::backend::TextGradientPaint>| GlyphRunPaint {
+            width_scale_pct1000: 100_000,
+            glyph_zones: None,
+            italic_correction: None,
+            outline_fit: None,
+            text_top_emu: 0,
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8 {
+                r: 200,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs: vec![square, square],
+            reflection: None,
+            text_gradient: fill,
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: None,
+            text_image: None,
+            unhinted_synthetic_bold: false,
+        };
+        let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            SCALE_FX_ONE,
+            Rgba8::WHITE,
+            &[],
+            &[
+                (id, two_squares(Some(staircase.clone()))),
+                (id, two_squares(Some(staircase))),
+            ],
+            font_test_data::AHEM,
+        )
+        .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        // the squares' own row (the 50 px em's baseline is at row 50; Ahem's square stands 40 px above it)
+        let red = |x: usize| buf[(30 * 200 + x) * 4];
+        assert_eq!(
+            [red(25), red(75), red(125), red(175)],
+            [0, 0, 144, 144],
+            "black, black, grey, grey: the line's halves (never the runs' flat colour, 200)"
+        );
+    }
+
     /// A ring (`a:prstTxWarp prst="textRingInside"`) spreads the WHOLE LINE round its path, whatever runs the line is made of, and a trailing space counts for its advance:
     /// four Ahem squares alone go right round a 200 x 100 frame (the fourth ends at the left vertex), and the same four followed by a second run of one space stop a fifth of
     /// the way short of it -- `lo_sd_tdf114848` slide 2's own "Ring Inside" + " ". The first half of the line stands on the far arc (ink in the top rows), the second on the
@@ -10076,6 +10293,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: text.chars().map(glyph_of).collect(),
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10212,6 +10430,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow,
             highlight: None,
             symbol_bullet: None,
@@ -10343,6 +10562,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: Some(shadow),
             highlight: None,
             symbol_bullet: None,
@@ -10447,6 +10667,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10607,6 +10828,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10748,6 +10970,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10852,6 +11075,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10952,6 +11176,7 @@ mod tests {
                     baseline_from_line_index: None,
                     glyphs: vec![glyph],
                     reflection: None,
+                    text_gradient: None,
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
@@ -11073,6 +11298,7 @@ mod tests {
                     baseline_from_line_index: None,
                     glyphs: vec![glyph],
                     reflection: None,
+                    text_gradient: None,
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
@@ -11184,6 +11410,7 @@ mod tests {
                 baseline_from_line_index: None,
                 glyphs: vec![glyph, glyph],
                 reflection: None,
+                text_gradient: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
@@ -11310,6 +11537,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph, glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11413,6 +11641,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11523,6 +11752,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight,
             symbol_bullet: None,
@@ -11670,6 +11900,7 @@ mod tests {
                     line_top_offset_emu: 0,
                     glyphs: vec![glyph],
                     reflection: None,
+                    text_gradient: None,
                     shadow: None,
                     highlight: Some(Rgba8 {
                         r: 255,
@@ -11763,6 +11994,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11902,6 +12134,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -12029,6 +12262,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -12140,6 +12374,7 @@ mod tests {
             baseline_from_line_index: None,
             glyphs: vec![glyph],
             reflection: None,
+            text_gradient: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
