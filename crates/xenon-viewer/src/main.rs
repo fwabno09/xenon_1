@@ -3874,6 +3874,35 @@ mod tests {
         assert!(UI_HTML.contains("<td>Previous / next slide (with nothing selected)</td>"));
     }
 
+    /// **The slide does not change size when something is selected or
+    /// typed in.** Reported: "whenever I click on a text box it adjusts the
+    /// slide to be smaller, then when I click on it again to type the slide
+    /// gets bigger ... I need it so that the slide does not change size
+    /// whenever I click on something to edit it". The format bar wrapped
+    /// onto a second row when a selection's controls did not fit, and the
+    /// slide gave up that row's height. Measured before the fix in a 990px
+    /// window: 44px with nothing selected, 77px with a text box selected,
+    /// 44px while typing. The bar is now one row of a fixed height that
+    /// never wraps; what does not fit scrolls sideways.
+    #[test]
+    fn the_format_bar_is_one_fixed_row_so_the_slide_never_changes_size() {
+        let css = UI_HTML.split("  #fmtBar {\n").nth(1).expect("the bar's rule");
+        let css = css.split('}').next().expect("a closed rule");
+        assert!(css.contains("flex-wrap: nowrap;"), "{css}");
+        assert!(css.contains("height: 44px; box-sizing: border-box;"), "a fixed height, not a minimum: {css}");
+        assert!(!css.contains("min-height"), "{css}");
+        assert!(css.contains("overflow-x: auto; overflow-y: hidden;"), "too much scrolls, it does not grow: {css}");
+        assert!(UI_HTML.contains("#fmtBar > * { flex: none; }"), "controls keep their size rather than squash");
+        assert!(!UI_HTML.contains("flex-wrap: wrap;\n    padding: 5px 12px"), "the wrapping rule is gone");
+        // The wheel reaches what is off the edge, and the edge says there is more.
+        assert!(UI_HTML.contains(r#"$("fmtBar").addEventListener("wheel", (e) => {"#));
+        assert!(UI_HTML.contains("function paintBarEdges() {"));
+        let sync = UI_HTML.split("function syncBar() {").nth(1).expect("syncBar");
+        assert!(sync.split("
+}
+").next().expect("its body").contains("setTimeout(paintBarEdges, 0);"));
+    }
+
     /// **The box being typed in is the colour of what is behind it.**
     /// Reported: "when typing with colored text the textbox turns black ...
     /// keep the textbox white while typing unless of course the textbox's

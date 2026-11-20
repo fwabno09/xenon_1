@@ -744,21 +744,40 @@
     content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
     background: var(--warn); margin-left: 8px; vertical-align: middle;
   }
+  /* ONE ROW, ONE HEIGHT, ALWAYS. The bar shows different controls for
+     the slide, a shape, and text being typed, and it used to wrap onto a
+     second row when they did not fit -- which took the height of that row
+     away from the slide, so the slide shrank when a text box was selected
+     and grew back when typing began. Reported, and fixed here: the bar
+     never wraps and its height is fixed, so the slide's size depends on
+     the window and nothing else. What does not fit scrolls sideways (the
+     mouse wheel scrolls it), with a fade at the edge where more is. */
   #fmtBar {
-    display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: wrap;
-    padding: 5px 12px; min-height: 44px;
+    display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: nowrap;
+    padding: 0 12px; height: 44px; box-sizing: border-box;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
     background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  #fmtBar::-webkit-scrollbar { display: none; }
+  #fmtBar.moreRight { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent);
+                      mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); }
+  #fmtBar.moreLeft { -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px);
+                     mask-image: linear-gradient(90deg, transparent, #000 40px); }
+  #fmtBar.moreLeft.moreRight {
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
   }
   #fmtBar[hidden] { display: none; }
   #fmtBar .sp { flex: 1; }
+  #fmtBar > * { flex: none; }
   .fGroup {
-    display: flex; align-items: center; gap: 2px; padding: 0 9px; min-height: 28px;
+    display: flex; align-items: center; gap: 1px; padding: 0 6px; min-height: 28px;
     border-left: 1px solid var(--line-2);
   }
   .fGroup:first-child { border-left: 0; padding-left: 0; }
   .fGroup[hidden] { display: none; }
   #fmtBar button.fb, #fmtBar button.tool {
-    height: 32px; min-width: 32px; padding: 0 8px; border-radius: 8px;
+    height: 32px; min-width: 32px; padding: 0 7px; border-radius: 8px; white-space: nowrap;
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     background: transparent; border-color: transparent; box-shadow: none;
     color: var(--ink); font-size: 13px; line-height: 1;
@@ -788,7 +807,7 @@
     height: 30px; background: rgba(0, 0, 0, .3); color: var(--ink);
     border: 1px solid var(--line-2); border-radius: 8px; font: inherit; font-size: 13px;
   }
-  #fbFont { max-width: 148px; padding: 0 6px; margin-right: 4px; }
+  #fbFont { width: 118px; padding: 0 4px; margin-right: 2px; }
   #fbFont option { background: var(--panel-2); color: var(--ink); }
   #fbSz { width: 42px; text-align: center; padding: 0 2px; }
   #fbFont:focus, #fbSz:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
@@ -6004,6 +6023,16 @@ function setBar(id, hex) {
 }
 
 /// Show the groups that apply to the selection, and what it currently is.
+/// Mark which edges of the format bar have more controls past them, for
+/// the fade that says so. The bar is one fixed row and scrolls sideways
+/// when what it shows is wider than the window (see its stylesheet).
+function paintBarEdges() {
+  const bar = $("fmtBar");
+  const over = bar.scrollWidth - bar.clientWidth > 1;
+  bar.classList.toggle("moreLeft", over && bar.scrollLeft > 1);
+  bar.classList.toggle("moreRight", over && bar.scrollLeft < bar.scrollWidth - bar.clientWidth - 1);
+}
+
 function syncBar() {
   const open = slideCount > 0;
   $("fmtBar").hidden = !open;
@@ -6016,6 +6045,9 @@ function syncBar() {
   // until the typing ends, and the text group shows everything it has.
   const textMode = !!typing;
   $("fmtBar").classList.toggle("textMode", textMode);
+  // Which controls show changes how wide the bar is: re-mark its edges
+  // once this update has been laid out.
+  setTimeout(paintBarEdges, 0);
   $("fgInsert").hidden = textMode;
   $("optSlide").hidden = textMode;
   $("optShape").hidden = textMode;
@@ -9048,6 +9080,16 @@ document.addEventListener("pointerdown", (e) => {
   if (optionsOpen && !e.target.closest("#edit, .optBtn, #palette, #menu")) closeOptions();
 }, true);
 $("palNone").addEventListener("click", () => choosePaletteColour(null));
+// The format bar scrolls sideways when it is wider than the window: the
+// wheel scrolls it, and its edges fade where there is more.
+$("fmtBar").addEventListener("wheel", (e) => {
+  const bar = $("fmtBar");
+  if (bar.scrollWidth <= bar.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  bar.scrollLeft += e.deltaY;
+  e.preventDefault();
+}, { passive: false });
+$("fmtBar").addEventListener("scroll", paintBarEdges);
+window.addEventListener("resize", paintBarEdges);
 $("palApply").addEventListener("click", useCustomColour);
 $("palHex").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); useCustomColour(); }
