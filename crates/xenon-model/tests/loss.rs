@@ -180,6 +180,21 @@ fn zorder_fixture_pkg() -> Vec<u8> {
 const SLIDE_XFRM_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="XfrmReplace"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="XfrmFresh"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="XfrmAttrsReplace"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm rot="0" flipH="0" flipV="0"><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="Bystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
 
+/// A slide with one picture (`id=2`, a `p:pic` with its `p:blipFill` and a
+/// `p:spPr` carrying an `a:xfrm` and the geometry and no-fill children an
+/// export from a web editor writes) and one bystander shape (`id=3`).
+const SLIDE_PIC_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:pic><p:nvPicPr><p:cNvPr id="2" name="Photo"/><p:cNvPicPr preferRelativeResize="0"/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"><a:alphaModFix/></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="4873110" y="621025"/><a:ext cx="3901439" cy="3901439"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr></p:pic><p:sp><p:nvSpPr><p:cNvPr id="3" name="Bystander"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>X</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn pic_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_PIC_XML),
+    ])
+}
+
 fn xfrm_fixture_pkg() -> Vec<u8> {
     build_zip(&[
         ("[Content_Types].xml", CT_XML),
@@ -478,6 +493,65 @@ fn run_highlight_removed_is_explained_and_leaves_no_highlight_behind() {
     )
     .expect("removing an absent highlight must succeed");
     assert_eq!(slide(&again), slide(&cleared));
+}
+
+/// A picture is moved and resized by the op a shape is, and the detector
+/// reads the result as exactly that: the two children of the picture's own
+/// `a:xfrm` rewritten, nothing unexplained. Everything else the `p:pic`
+/// holds -- above all the `p:blipFill` and the relationship id that says
+/// WHICH image it is -- comes through byte for byte, and the shape beside
+/// it is not touched.
+#[test]
+fn a_picture_is_moved_and_resized_and_keeps_its_image() {
+    let original = pic_fixture_pkg();
+    let target = shape_target(2);
+    let edited = set_shape_transform_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        ShapeTransformEdit {
+            off: Some((111, 222)),
+            ext: Some((3333, 4444)),
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .expect("a picture takes a transform");
+
+    let slide = |pkg: &[u8]| {
+        let limits = OpcLimits::default();
+        let inventory = read_inventory(pkg, &limits).expect("a readable package");
+        let entry = inventory
+            .members
+            .iter()
+            .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+            .expect("the slide part");
+        let bytes = read_member_bytes(pkg, entry, &limits).expect("the slide member").bytes;
+        String::from_utf8(bytes).expect("utf-8 xml")
+    };
+    let xml = slide(&edited);
+    assert!(
+        xml.contains(r#"<p:spPr><a:xfrm><a:off x="111" y="222"/><a:ext cx="3333" cy="4444"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr></p:pic>"#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<p:pic><p:nvPicPr><p:cNvPr id="2" name="Photo"/><p:cNvPicPr preferRelativeResize="0"/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"><a:alphaModFix/></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>"#),
+        "the picture keeps its image and its identity: {xml}"
+    );
+    assert!(
+        xml.contains(r#"<a:off x="1" y="2"/><a:ext cx="3" cy="4"/>"#),
+        "the bystander is where it was: {xml}"
+    );
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ShapeOffsetSet, EditOpKind::ShapeExtentSet],
+    )
+    .expect("detect_losses must succeed");
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(!summary.explained.is_empty());
 }
 
 #[test]

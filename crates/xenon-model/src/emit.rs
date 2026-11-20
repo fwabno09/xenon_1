@@ -4034,7 +4034,22 @@ fn emit_shape_run_edit(
 fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<Vec<u8>> {
     let shape = match node {
         ShapeNode::Shape(s) | ShapeNode::Connector(s) => s,
-        ShapeNode::Picture(_) | ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
+        // A picture as the edit target: a transform, and nothing else.
+        // Every other `EditKind` addresses text or a fill or line slot a
+        // `p:pic` does not carry in the form these edits write, and
+        // returning `None` keeps such an edit a hard failure rather than
+        // a successful-looking no-op. The rebuild itself is the one
+        // ungrouping already uses for a picture child
+        // ([`emit_group_child_with_rewritten_xfrm`]): `p:spPr` re-emitted
+        // round the new `a:xfrm`, everything else of the `p:pic` --
+        // `p:nvPicPr`, `p:blipFill` and its relationship id -- verbatim.
+        ShapeNode::Picture(_) => {
+            let EditKind::ShapeTransform { xfrm_edit } = edit_kind else {
+                return None;
+            };
+            return emit_group_child_with_rewritten_xfrm(tree, node, *xfrm_edit);
+        }
+        ShapeNode::Group(_) | ShapeNode::GraphicFrame(_) => return None,
     };
     match edit_kind {
         EditKind::RunStyle {

@@ -5872,7 +5872,10 @@ function syncBar() {
   $("optSlide").hidden = textMode;
   $("optShape").hidden = textMode;
   $("fgSlide").hidden = textMode || !!selectedId;
-  $("fgShape").hidden = textMode || !info;
+  // A picture has no fill or outline of the kind these three set (the
+  // engine would refuse them), so they are not offered for one.
+  const picked1 = selectedId ? slideShapes.find((x) => x.id === selectedId) : null;
+  $("fgShape").hidden = textMode || !info || (!!picked1 && picked1.kind === "pic");
   $("fgText").hidden = !hasText;
   $("fgArrange").hidden = textMode || !selectedId;
   setBar("fbBgBar", lastBgHex);
@@ -6344,8 +6347,23 @@ function boxOf(id) {
   const s = slideShapes.find((x) => x.id === id);
   const x = s && s.info && s.info.xfrm;
   return x && x.off && x.ext
-    ? { id, off: { x: x.off.x, y: x.off.y }, ext: { cx: x.ext.cx, cy: x.ext.cy } }
+    ? { id, kind: s.kind, off: { x: x.off.x, y: x.off.y }, ext: { cx: x.ext.cx, cy: x.ext.cy } }
     : null;
+}
+
+/// The size a box being resized by its corner has now. A PICTURE keeps its
+/// proportions: dragging its corner makes it bigger or smaller, the way
+/// every editor treats a picture, and never squashes it. Whichever way the
+/// pointer has gone further decides the scale.
+function resizedExt(it, d) {
+  let cx = Math.max(slideCx / 100, it.ext.cx + d.dx);
+  let cy = Math.max(slideCy / 100, it.ext.cy + d.dy);
+  if (it.kind === "pic" && it.ext.cx > 0 && it.ext.cy > 0) {
+    const k = Math.max(cx / it.ext.cx, cy / it.ext.cy);
+    cx = it.ext.cx * k;
+    cy = it.ext.cy * k;
+  }
+  return { cx, cy };
 }
 
 function hitDown(e, id) {
@@ -6392,8 +6410,9 @@ function paintDrag() {
     const el = $("overlay").querySelector(`.hit[data-id="${it.id}"]`);
     if (!el) continue;
     if (d.size) {
-      el.style.width = (100 * Math.max(slideCx / 100, it.ext.cx + d.dx) / slideCx) + "%";
-      el.style.height = (100 * Math.max(slideCy / 100, it.ext.cy + d.dy) / slideCy) + "%";
+      const ext = resizedExt(it, d);
+      el.style.width = (100 * ext.cx / slideCx) + "%";
+      el.style.height = (100 * ext.cy / slideCy) + "%";
     } else {
       el.style.left = (100 * (it.off.x + d.dx) / slideCx) + "%";
       el.style.top = (100 * (it.off.y + d.dy) / slideCy) + "%";
@@ -6417,10 +6436,7 @@ async function dragEnd() {
   }
   const ops = d.items.map((it) => {
     if (!d.size) return moveOp(it.id, { x: it.off.x + d.dx, y: it.off.y + d.dy }, it.ext);
-    return moveOp(it.id, it.off, {
-      cx: Math.max(slideCx / 100, it.ext.cx + d.dx),
-      cy: Math.max(slideCy / 100, it.ext.cy + d.dy),
-    });
+    return moveOp(it.id, it.off, resizedExt(it, d));
   });
   if (ops.length) await postEdit({ ops }, d.size ? "resize" : "move");
 }

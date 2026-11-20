@@ -222,6 +222,12 @@
 //!   property: with a selection it goes to the paragraphs the selection
 //!   touches, with only a caret to the caret's paragraph, and with the
 //!   shape selected but not being typed in to all of them.
+//! - **Pictures are objects like any other.** The shape view answers
+//!   for a `p:pic` and `set_shape_transform` accepts one, so a picture
+//!   gets a selection box and is moved, resized (in proportion, from its
+//!   corner), turned, copied, reordered and deleted like a shape. It is
+//!   not offered a fill or an outline. Tables and charts that arrive as
+//!   graphic frames, and groups, still have no box of their own.
 //! - **Known limits:** a new line copies size, weight, colour, font,
 //!   alignment and bullet from the line above, but not its list level,
 //!   spacing or highlight, which the text model does not report; a line
@@ -3639,6 +3645,65 @@ mod tests {
         assert!(off.contains(r#""highlight":null"#), "{off}");
     }
 
+    /// **A picture can be selected, moved and resized.** Reported: "when I
+    /// open a Google Slides [deck] I can't adjust/edit the images, they are
+    /// stuck in place". Nothing about that deck was unusual -- its images
+    /// are ordinary `p:pic` elements -- but the engine's shape view did not
+    /// answer for a picture, so the page had no box to draw a selection on,
+    /// and `set_shape_transform` did not accept one, so there was nothing
+    /// to send had it been selected. Both are fixed in the engine; here the
+    /// page's own part is held, and the round trip is run on a deck with
+    /// pictures the way the page runs it: ask the slide what is on it, ask
+    /// for a picture's box, move it, ask again.
+    #[test]
+    fn a_picture_can_be_selected_moved_and_resized() {
+        // The page asks the shape view about every object on the slide and
+        // draws a box for whatever answers with one -- no kind is left out.
+        let load = UI_HTML.split("async function loadShapes() {").nth(1).expect("loadShapes");
+        assert!(load.contains(r#"JSON.stringify({ kind: "shape", object_id: s.id })"#));
+        let paint = UI_HTML.split("function paintOverlay() {").nth(1).expect("paintOverlay");
+        let paint = paint.split("\n}\n").next().expect("its body");
+        assert!(paint.contains("if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;"));
+        assert!(!paint.contains(r#"kind === "sp""#) && !paint.contains("kind !=="), "a box for every kind that has one");
+
+        // A picture resizes in proportion, in the drag and in the op alike.
+        let ext = UI_HTML.split("function resizedExt(it, d) {").nth(1).expect("resizedExt");
+        let ext = ext.split("\n}\n").next().expect("its body");
+        assert!(ext.contains(r#"if (it.kind === "pic" && it.ext.cx > 0 && it.ext.cy > 0) {"#));
+        assert!(ext.contains("const k = Math.max(cx / it.ext.cx, cy / it.ext.cy);"));
+        assert_eq!(UI_HTML.matches("resizedExt(it, d)").count(), 3, "defined once, used by the outline and by the op");
+
+        // The engine's side, on a real deck with two pictures.
+        let deck = include_bytes!("../../../corpus/00_smoke/anim-media.pptx");
+        let blobs = [Blob {
+            name: "document",
+            bytes: deck,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the deck opens");
+        let slide = engine.model_view(r#"{"kind":"slide","index":0}"#).expect("the slide view");
+        let id = slide
+            .split(r#""shapes":[{"object_id":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the first object on the slide")
+            .to_string();
+        assert!(slide.contains(&format!(r#"{{"object_id":"{id}","node_kind":"pic"}}"#)), "{slide}");
+        let shape = |engine: &mut Engine| {
+            engine
+                .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+                .expect("the shape view answers for a picture")
+        };
+        assert!(shape(&mut engine).contains(r#""xfrm":{"off":{"x":"#), "a box to select");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{id}","off_emu":{{"x":250000,"y":350000}},"ext_emu":{{"cx":2000000,"cy":1500000}}}}}}]}}"#
+            ))
+            .expect("the picture moves and resizes");
+        let moved = shape(&mut engine);
+        assert!(moved.contains(r#""off":{"x":250000,"y":350000}"#), "{moved}");
+        assert!(moved.contains(r#""ext":{"cx":2000000,"cy":1500000}"#), "{moved}");
+    }
+
     /// **The box being typed in is the colour of what is behind it.**
     /// Reported: "when typing with colored text the textbox turns black ...
     /// keep the textbox white while typing unless of course the textbox's
@@ -3988,7 +4053,7 @@ mod tests {
             r#"$("fgInsert").hidden = textMode;"#,
             r#"$("optSlide").hidden = textMode;"#,
             r#"$("optShape").hidden = textMode;"#,
-            r#"$("fgShape").hidden = textMode || !info;"#,
+            r#"$("fgShape").hidden = textMode || !info || (!!picked1 && picked1.kind === "pic");"#,
             r#"$("fgArrange").hidden = textMode || !selectedId;"#,
         ] {
             assert!(sync.contains(hidden), "{hidden}");

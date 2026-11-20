@@ -1053,6 +1053,11 @@ pub(crate) fn unknown_object_error(object_id: &str) -> XnError {
 pub(crate) enum ShapeSearchResult<'a> {
     /// A `p:sp` or `p:cxnSp` node.
     Shape(&'a Shape),
+    /// A `p:pic` node. The `"shape"` query answers for it -- a picture has
+    /// a name, a box and a place in the drawing order like any shape, and a
+    /// caller that cannot read those cannot select or move it. The `"text"`
+    /// query does not: a picture holds no text.
+    Picture(&'a xenon_model::tree::Picture),
     /// A real match of a different node kind — `"picture"`, `"graphicFrame"`,
     /// or `"group"`.
     Unsupported(&'static str),
@@ -1075,7 +1080,7 @@ pub(crate) fn find_shape_by_id<'a>(
         if node.id().to_hex() == target_hex {
             return Some(match node {
                 ShapeNode::Shape(s) | ShapeNode::Connector(s) => ShapeSearchResult::Shape(s),
-                ShapeNode::Picture(_) => ShapeSearchResult::Unsupported("picture"),
+                ShapeNode::Picture(p) => ShapeSearchResult::Picture(p),
                 ShapeNode::GraphicFrame(_) => ShapeSearchResult::Unsupported("graphicFrame"),
                 ShapeNode::Group(_) => ShapeSearchResult::Unsupported("group"),
             });
@@ -2060,7 +2065,7 @@ mod tests {
         ];
         assert!(matches!(
             find_shape_by_id(&nodes, &pic_hex),
-            Some(ShapeSearchResult::Unsupported("picture"))
+            Some(ShapeSearchResult::Picture(_))
         ));
         assert!(matches!(
             find_shape_by_id(&nodes, &frame_hex),

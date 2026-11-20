@@ -2165,6 +2165,15 @@ fn find_transform_container_mut(
             ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => {
                 return Some(&mut s.sp_pr);
             }
+            // A picture's `p:spPr` is the same `SpPr` a shape's is, with
+            // the same `a:xfrm` in it, so it is moved, resized, turned and
+            // flipped by the same code. It was left out here, which made
+            // every picture in a deck immovable: the ops that delete, copy
+            // and reorder one already worked, and the one that puts it
+            // somewhere else answered "no shape with id ...".
+            ShapeNode::Picture(p) if p.id == shape_id => {
+                return Some(&mut p.sp_pr);
+            }
             ShapeNode::Group(g) => {
                 if g.id == shape_id {
                     return Some(&mut g.grp_sp_pr);

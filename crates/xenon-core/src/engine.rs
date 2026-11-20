@@ -2020,8 +2020,43 @@ impl Engine {
             else {
                 continue;
             };
+            // What the rest of this function reads off its target, taken
+            // from whichever kind of node the target is. A picture answers
+            // this query the way a shape does: it has a name, a box, a place
+            // in the drawing order and a `p:spPr` of the very same type. It
+            // has no text body, which is the one thing that differs.
+            struct ShapeFacts<'a> {
+                id: ObjectId,
+                cnvpr_id: u32,
+                name: &'a str,
+                ph: &'a Option<xenon_model::tree::PhRef>,
+                sp_pr: &'a Option<xenon_model::tree::SpPr>,
+                body: &'a Option<xenon_model::tree::TextBody>,
+                unknown: &'a UnknownBag,
+                at: xenon_model::tree::ChildRef,
+            }
+            let no_body: Option<xenon_model::tree::TextBody> = None;
             let shape = match found {
-                ShapeSearchResult::Shape(s) => s,
+                ShapeSearchResult::Shape(s) => ShapeFacts {
+                    id: s.id,
+                    cnvpr_id: s.cnvpr_id,
+                    name: &s.name,
+                    ph: &s.ph,
+                    sp_pr: &s.sp_pr,
+                    body: &s.body,
+                    unknown: &s.unknown,
+                    at: s.at,
+                },
+                ShapeSearchResult::Picture(p) => ShapeFacts {
+                    id: p.id,
+                    cnvpr_id: p.cnvpr_id,
+                    name: &p.name,
+                    ph: &p.ph,
+                    sp_pr: &p.sp_pr,
+                    body: &no_body,
+                    unknown: &p.unknown,
+                    at: p.at,
+                },
                 ShapeSearchResult::Unsupported(label) => {
                     return Err(XnError::new(
                         XnCode::Query,
@@ -2189,7 +2224,7 @@ impl Engine {
             return Ok(crate::model_view::shape_response_json(
                 &shape.id.to_hex(),
                 shape.cnvpr_id,
-                &shape.name,
+                shape.name,
                 crate::shape_kind::node_is_hidden(slide_raw, shape.at.node),
                 shape.ph.as_ref(),
                 xfrm_data.as_ref(),
@@ -2297,7 +2332,13 @@ impl Engine {
             };
             let shape = match found {
                 ShapeSearchResult::Shape(s) => s,
-                ShapeSearchResult::Unsupported(label) => {
+                // A picture holds no text; the wording is the one every
+                // other non-shape gets, so a caller keys on one message.
+                ShapeSearchResult::Picture(_) | ShapeSearchResult::Unsupported(_) => {
+                    let label = match found {
+                        ShapeSearchResult::Unsupported(label) => label,
+                        _ => "picture",
+                    };
                     return Err(XnError::new(
                         XnCode::Query,
                         "model_view",
@@ -9566,6 +9607,75 @@ mod tests {
             !cleared.contains(r#""provenance":{"align":"own"}"#),
             "the paragraph must no longer author its own alignment: {cleared}"
         );
+    }
+
+    /// **A picture can be selected and moved.** The shape view answers for
+    /// a `p:pic` -- where it is, how big, in what order -- and
+    /// `set_shape_transform` puts it somewhere else, at another size,
+    /// turned. Before, the view refused ("names a picture") and the op
+    /// answered "no shape with id": a caller could delete a picture or copy
+    /// it, but never see where it was or move it, so every picture in an
+    /// opened deck was stuck where it lay.
+    ///
+    /// Read back after each write, on a real deck with two pictures, and
+    /// the second picture is compared before and after so that "the right
+    /// one moved" is checked and not assumed.
+    #[test]
+    fn a_picture_answers_the_shape_view_and_takes_a_transform() {
+        let mut engine = open_real_fixture("anim-media.pptx");
+        let slide = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        let ids: Vec<String> = slide
+            .split(r#"{"object_id":""#)
+            .skip(1)
+            .filter(|rest| rest.contains(r#"","node_kind":"pic"}"#) && rest.find('"') == Some(32))
+            .filter_map(|rest| rest.split('"').next().map(str::to_string))
+            .collect();
+        let slide_pics = slide.matches(r#""node_kind":"pic""#).count();
+        assert_eq!(slide_pics, 2, "the fixture's two pictures: {slide}");
+        let pics: Vec<String> = slide
+            .split(r#""shapes":["#)
+            .nth(1)
+            .expect("the shape list")
+            .split(r#"{"object_id":""#)
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next().map(str::to_string))
+            .collect();
+        assert_eq!(pics.len(), 2, "{slide} / {ids:?}");
+        let view = |engine: &mut Engine, id: &str| {
+            engine
+                .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+                .unwrap_or_else(|e| panic!("the shape view must answer for a picture: {}", e.record()))
+        };
+
+        let before = view(&mut engine, &pics[0]);
+        assert!(before.contains(r#""xfrm":{"off":{"x":"#), "a picture has a box: {before}");
+        assert!(before.contains(r#""has_text":false"#), "{before}");
+        let other_before = view(&mut engine, &pics[1]);
+
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{}","off_emu":{{"x":111111,"y":222222}},"ext_emu":{{"cx":3333333,"cy":1111111}},"rot_60kdeg":5400000}}}}]}}"#,
+                pics[0]
+            ))
+            .expect("a picture takes a transform");
+        let after = view(&mut engine, &pics[0]);
+        assert!(after.contains(r#""off":{"x":111111,"y":222222}"#), "{after}");
+        assert!(after.contains(r#""ext":{"cx":3333333,"cy":1111111}"#), "{after}");
+        assert!(after.contains(r#""rot_60kdeg":5400000"#), "{after}");
+        assert_eq!(view(&mut engine, &pics[1]), other_before, "the other picture did not move");
+
+        // It is still a picture, still drawn: the slide renders, and the
+        // text view still says a picture holds no text.
+        let err = engine
+            .model_view(&format!(r#"{{"kind":"text","object_id":"{}"}}"#, pics[0]))
+            .expect_err("a picture has no text view");
+        assert!(err.record().to_string().contains("names a picture"), "{}", err.record());
+        let still = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("a slide model view");
+        assert_eq!(still.matches(r#""node_kind":"pic""#).count(), 2, "{still}");
     }
 
     /// The slide view says what the slide is painted on, and follows the

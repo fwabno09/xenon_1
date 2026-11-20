@@ -4129,9 +4129,45 @@ fn find_shape_in(
                     return Some((child, child_path));
                 }
             }
+        } else if has_tag(tree, child, b"p:pic") {
+            // A picture is a transform target too
+            // (`crate::edit::find_transform_container_mut`), and the paths
+            // a transform's contract names -- `p:spPr/a:xfrm` and its
+            // children -- are spelled the same under a `p:pic`. Without
+            // this arm a moved picture was a target this module could not
+            // find, and so an edit it could not vouch for.
+            if let Some(id) = pic_cnvpr_id(tree, child) {
+                if ObjectId::derive_shape(part_name, id) == shape_id {
+                    return Some((child, child_path));
+                }
+            }
         } else if has_tag(tree, child, b"p:grpSp") {
             if let Some(found) = find_shape_in(tree, child, &child_path, part_name, shape_id) {
                 return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// A `p:pic` element's own authored `cNvPr@id`, read from its `p:nvPicPr`
+/// child's `p:cNvPr` grandchild -- [`cnvpr_id`]'s scheme one tag over.
+/// A function of its own for the reason [`group_cnvpr_id`] is: widening
+/// [`cnvpr_id`] itself would widen the reach of every existing caller of
+/// it, and only target resolution is meant to reach pictures.
+fn pic_cnvpr_id(tree: &RawTree, pic_node: usize) -> Option<u32> {
+    for &child in element_children(tree, pic_node) {
+        if has_tag(tree, child, b"p:nvPicPr") {
+            for &gc in element_children(tree, child) {
+                if has_tag(tree, gc, b"p:cNvPr") {
+                    if let Some(attrs) = element_attrs(tree, gc) {
+                        for a in attrs {
+                            if eq_bytes(&a.name, b"id") {
+                                return core::str::from_utf8(&a.value_raw).ok()?.parse().ok();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
