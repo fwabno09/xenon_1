@@ -2309,6 +2309,12 @@ pub struct TinySkiaBackend {
     /// `Some` while the paint loop is filling one shape's own interior ([`Self::begin_shape_fills`]): how far, in device pixels, the quads it hands over were moved from the shape's
     /// exact geometry (a shape rotated off the pixel grid is placed `(3/32, 5/32)` from it).
     shape_shift: Option<(f32, f32)>,
+    /// `Some` while one shape's own fill and outline are being painted into a layer of their own ([`Self::begin_lit_layer`]): the canvas they will be laid over, and how the layer is to be lit.
+    lit_layer: Option<(
+        Pixmap,
+        crate::light3d::Shape3dPaint,
+        crate::light3d::LitGeometry,
+    )>,
 }
 
 fn sk_paint(color: Rgba8) -> Paint<'static> {
@@ -3570,6 +3576,96 @@ impl TinySkiaBackend {
     /// Back to the ordinary fills: shadows, glows, text decorations and everything else that is not a shape's own interior.
     pub(crate) fn end_shape_fills(&mut self) {
         self.shape_shift = None;
+    }
+
+    /// A shape under `a:scene3d` is about to paint its own fill and outline: from here until [`Self::end_lit_layer`] everything goes into an empty layer of its own instead of onto the canvas,
+    /// so that the shape's picture can be lit by itself ([`crate::light3d`]) -- the surface PowerPoint lights is the shape's fill AND its line, and nothing under it.
+    pub(crate) fn begin_lit_layer(
+        &mut self,
+        paint: crate::light3d::Shape3dPaint,
+        geometry: crate::light3d::LitGeometry,
+    ) {
+        self.end_lit_layer();
+        let Some(canvas) = self.pixmap.take() else {
+            return;
+        };
+        match Pixmap::new(canvas.width(), canvas.height()) {
+            Some(layer) => {
+                self.pixmap = Some(layer);
+                self.lit_layer = Some((canvas, paint, geometry));
+            }
+            None => self.pixmap = Some(canvas),
+        }
+    }
+
+    /// Light the layer [`Self::begin_lit_layer`] opened and lay it over the canvas (a no-op when none is open).
+    pub(crate) fn end_lit_layer(&mut self) {
+        let Some((canvas, paint, geometry)) = self.lit_layer.take() else {
+            return;
+        };
+        let Some(mut layer) = self.pixmap.replace(canvas) else {
+            return;
+        };
+        let (w, h) = (layer.width() as usize, layer.height() as usize);
+        // everything the shape painted
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+        {
+            let data = layer.data();
+            for y in 0..h {
+                let row = &data[y * w * 4..(y + 1) * w * 4];
+                let mut first = None;
+                let mut last = 0;
+                for x in 0..w {
+                    if row[x * 4 + 3] != 0 {
+                        if first.is_none() {
+                            first = Some(x);
+                        }
+                        last = x;
+                    }
+                }
+                if let Some(first) = first {
+                    x0 = x0.min(first);
+                    x1 = x1.max(last);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x0 > x1 || y0 > y1 {
+            return; // the shape painted nothing
+        }
+        // one pixel of margin, so that the silhouette's outside is in the window wherever the canvas has room for it
+        let (x0, y0) = (x0.saturating_sub(1), y0.saturating_sub(1));
+        let (x1, y1) = ((x1 + 1).min(w - 1), (y1 + 1).min(h - 1));
+        crate::light3d::light_layer(
+            layer.data_mut(),
+            w,
+            (x0, y0, x1 - x0 + 1, y1 - y0 + 1),
+            &paint,
+            &geometry,
+        );
+        let Some(canvas) = self.pixmap.as_mut() else {
+            return;
+        };
+        let (src, dst) = (layer.data(), canvas.data_mut());
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let i = (y * w + x) * 4;
+                let a = u32::from(src[i + 3]);
+                if a == 0 {
+                    continue;
+                }
+                for c in 0..4 {
+                    // premultiplied source over premultiplied destination, divided by 255 the way `tiny_skia`'s own source-over does it (`(v + 255) >> 8`), so that a
+                    // see-through fill lands on the canvas exactly as it did when it was painted there directly
+                    let under = (u32::from(dst[i + c]) * (255 - a) + 255) >> 8;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        dst[i + c] = (u32::from(src[i + c]) + under).min(255) as u8;
+                    }
+                }
+            }
+        }
     }
 
     /// Paint `paint` through the sample grid over `contours` (device pixels, non-zero winding).

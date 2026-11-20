@@ -24,6 +24,7 @@ use crate::backend::{
     SymbolBulletOutline, TextDecoration, TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
 };
 use crate::image::ImageDensity;
+use crate::light3d::{LitGeometry, Shape3dPaint};
 use crate::raster::RasterError;
 use crate::scene::{
     build_scene_with_kinds_and_scale, paint_order, CustomPath, PathFillMode, PathKind, SceneNode,
@@ -1008,6 +1009,9 @@ fn paint_scene(
     // the hatch placeholder.
     metafile_faces: &dyn crate::wmf::WmfFaces,
     background_path_gradient: Option<&PathGradient>,
+    // Shapes under `a:scene3d` (`xenon_core::theme::resolve_slide_shape3d`): each paints its own fill and outline into a layer that is lit by its rig, material and bevel
+    // ([`crate::light3d`]) before it is laid over the canvas. Its text is drawn afterwards, unlit, as PowerPoint draws it.
+    shape3d: &[(ObjectId, Shape3dPaint)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -1176,6 +1180,7 @@ fn paint_scene(
             continue; // no other node kind is ever built in this slice
         };
         backend.end_shape_fills();
+        backend.end_lit_layer();
         let Some(corners) = quad_f32(quad_px) else {
             continue; // degenerate/out-of-range coordinates
         };
@@ -1466,6 +1471,31 @@ fn paint_scene(
                     custom_paths,
                 );
             }
+        }
+        // A shape under `a:scene3d` is LIT ([`crate::light3d`]). Its shadow and glow are already on the canvas; from here to the end of the `match` its own fill and outline go into a layer
+        // of their own, which is lit and laid over the canvas before the shape's text is drawn. The lights turn with the shape (a shape turned half way round has its dark edge on top in
+        // PowerPoint's export) and a flip moves nothing, so the turn is read off the quad's top edge, with a horizontal flip taken back out.
+        if let Some((_, lit)) = shape3d.iter().find(|(id, _)| *id == src.id) {
+            let top = (
+                quad.corners[1].0 - quad.corners[0].0,
+                quad.corners[1].1 - quad.corners[0].1,
+            );
+            let turn = top.1.atan2(top.0).to_degrees() + if src.flip_h { 180.0 } else { 0.0 };
+            let bevel = lit.bevel.map(|b| {
+                (
+                    b.preset,
+                    emu_to_px_subpixel(b.width_emu, scale_fx),
+                    emu_to_px_subpixel(b.height_emu, scale_fx),
+                )
+            });
+            backend.begin_lit_layer(
+                *lit,
+                LitGeometry {
+                    bevel,
+                    shape_turn_deg: turn,
+                    solid_base: image.is_none() && gradient.is_none() && path_gradient.is_none(),
+                },
+            );
         }
         // Soft edges (`a:softEdge`): unlike `shadows` just above, this
         // *replaces* the shape's own ordinary crisp fill rather than
@@ -2890,6 +2920,7 @@ fn paint_scene(
             }
         }
         backend.end_shape_fills();
+        backend.end_lit_layer();
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
         // *multiple* `glyph_runs` entries — one per resolved *run*, not
@@ -3024,6 +3055,7 @@ fn paint_scene(
             current_line = Some(run.line_index);
         }
     }
+    backend.end_lit_layer();
     backend.end()
 }
 
@@ -3962,6 +3994,7 @@ fn render_scene_png_core(
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -4016,6 +4049,7 @@ fn render_scene_jpeg_core(
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4094,6 +4128,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -4151,6 +4186,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4267,6 +4303,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -4330,6 +4367,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         None,
         &crate::wmf::NoFaces,
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -4445,6 +4483,78 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_gradient,
         metafile_faces,
         background_path_gradient,
+        &[],
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The entry point just above with one more table: `shape3d`, the shapes under `a:scene3d` and how each is lit ([`crate::light3d`]). An empty table is that entry point exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    custom_paths: &[(ObjectId, CustomPath)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+    glows: &[(ObjectId, GlowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
+    path_gradients: &[(ObjectId, PathGradient)],
+    background_gradient: Option<&LinearGradient>,
+    // The WMF face resolver `paint_scene` needs to paint an embedded
+    // metafile's own `META_EXTTEXTOUT` (see that parameter's own
+    // comment). Only the two widest entry points expose it: they are the
+    // ones a caller with real font machinery -- `xenon_core::render` --
+    // actually uses, and it must agree with whatever that caller uses to
+    // decide a metafile is paintable at all.
+    metafile_faces: &dyn crate::wmf::WmfFaces,
+    background_path_gradient: Option<&PathGradient>,
+    shape3d: &[(ObjectId, Shape3dPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        custom_paths,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        background_fill_rect,
+        background_duotone,
+        background_alpha_pct1000,
+        line_ends,
+        shadows,
+        glows,
+        soft_edges,
+        path_gradients,
+        background_gradient,
+        metafile_faces,
+        background_path_gradient,
+        shape3d,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -4518,6 +4628,78 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_gradient,
         metafile_faces,
         background_path_gradient,
+        &[],
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// The entry point just above with one more table: `shape3d`, the shapes under `a:scene3d` and how each is lit ([`crate::light3d`]). An empty table is that entry point exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    custom_paths: &[(ObjectId, CustomPath)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+    glows: &[(ObjectId, GlowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
+    path_gradients: &[(ObjectId, PathGradient)],
+    background_gradient: Option<&LinearGradient>,
+    // The WMF face resolver `paint_scene` needs to paint an embedded
+    // metafile's own `META_EXTTEXTOUT` (see that parameter's own
+    // comment). Only the two widest entry points expose it: they are the
+    // ones a caller with real font machinery -- `xenon_core::render` --
+    // actually uses, and it must agree with whatever that caller uses to
+    // decide a metafile is paintable at all.
+    metafile_faces: &dyn crate::wmf::WmfFaces,
+    background_path_gradient: Option<&PathGradient>,
+    shape3d: &[(ObjectId, Shape3dPaint)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        custom_paths,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        background_fill_rect,
+        background_duotone,
+        background_alpha_pct1000,
+        line_ends,
+        shadows,
+        glows,
+        soft_edges,
+        path_gradients,
+        background_gradient,
+        metafile_faces,
+        background_path_gradient,
+        shape3d,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }

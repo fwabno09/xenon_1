@@ -33,9 +33,9 @@ use xenon_raster::backend::{
 };
 use xenon_raster::backend::TileRect as RasterTileRect;
 use xenon_raster::render::{
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d,
     render_scene_png_with_fills_kinds_and_strokes,
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d,
 };
 use xenon_raster::scene::{
     CustomContour, CustomPath, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_POINTS,
@@ -94,7 +94,7 @@ use crate::theme::{
     resolve_slide_background_shade_to_title, resolve_slide_fill_overlay_gradients,
     resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
-    resolve_slide_glows, resolve_slide_shadows, resolve_slide_soft_edges,
+    resolve_slide_glows, resolve_slide_shadows, resolve_slide_shape3d, resolve_slide_soft_edges,
     resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
     show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef, FillRef,
@@ -862,6 +862,9 @@ pub struct SlideSceneWithFills {
     /// disclosed v1 scope (softEdge only, no placeholder-chain
     /// inheritance, Picture/GraphicFrame excluded).
     pub soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
+    /// `(shape id, how it is lit)` for every shape under an `a:scene3d` ([`crate::theme::resolve_slide_shape3d`]): the light rig, the material and the
+    /// bevel `xenon_raster::light3d` shades the shape's own fill and outline with.
+    pub shape3d: Vec<(ObjectId, xenon_raster::light3d::Shape3dPaint)>,
     /// `(shape id, resolved glow)` for every shape that resolves one
     /// ([`crate::theme::resolve_slide_glows`]: a direct
     /// `p:spPr/a:effectLst/a:glow`) -- [`Self::shadows`]' own
@@ -1161,6 +1164,7 @@ pub fn resolve_slide_scene_with_theme(
     // identical graceful theme_raw degrade, no clr_map/scheme needed at
     // all (a:softEdge has no color tier to resolve).
     let mut soft_edges = resolve_slide_soft_edges(&lifted.tree, theme_raw);
+    let mut shape3d = resolve_slide_shape3d(&lifted.tree, theme_raw);
 
     // The third effect category, resolved at the same point and the same
     // way: direct `p:spPr/a:effectLst/a:glow` only, so no `theme_raw` is
@@ -1672,6 +1676,7 @@ pub fn resolve_slide_scene_with_theme(
                 paragraph_bullets.extend(bg.paragraph_bullets);
                 shadows.extend(bg.shadows);
                 soft_edges.extend(bg.soft_edges);
+                shape3d.extend(bg.shape3d);
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
             }
@@ -1741,6 +1746,7 @@ pub fn resolve_slide_scene_with_theme(
                 paragraph_bullets.extend(bg.paragraph_bullets);
                 shadows.extend(bg.shadows);
                 soft_edges.extend(bg.soft_edges);
+                shape3d.extend(bg.shape3d);
                 tables.extend(bg.tables);
                 line_ends.extend(bg.line_ends);
             }
@@ -1830,6 +1836,7 @@ pub fn resolve_slide_scene_with_theme(
         background_path_gradient,
         shadows,
         soft_edges,
+        shape3d,
         glows,
         tables,
         table_cell_fills,
@@ -2149,6 +2156,7 @@ struct InheritedBackgroundShapes {
     paragraph_bullets: Vec<ResolvedParagraphBullet>,
     shadows: Vec<(ObjectId, ResolvedOuterShadow)>,
     soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
+    shape3d: Vec<(ObjectId, xenon_raster::light3d::Shape3dPaint)>,
     tables: Vec<(ObjectId, RawTable)>,
     line_ends: Vec<(ObjectId, LineEndArrows)>,
 }
@@ -2255,6 +2263,7 @@ fn resolve_inherited_background_shapes(
     let styles = resolve_slide_stroke_styles(&bg_tree);
     let shadows = resolve_slide_shadows(&bg_tree, theme_raw, clr_map, scheme);
     let soft_edges = resolve_slide_soft_edges(&bg_tree, theme_raw);
+    let shape3d = resolve_slide_shape3d(&bg_tree, theme_raw);
     let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
     let tables = slide_tables(&bg_tree);
     let gradients =
@@ -2348,6 +2357,7 @@ fn resolve_inherited_background_shapes(
         paragraph_bullets,
         shadows,
         soft_edges,
+        shape3d,
         tables,
         line_ends,
     })
@@ -2400,7 +2410,7 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+    render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -2435,6 +2445,7 @@ pub fn render_slide_png_with_theme(
         // the metafile hatch over it.
         &WmfControlFaces,
         inputs.background_path_gradient.as_ref(),
+        &inputs.shape3d,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -2468,7 +2479,7 @@ pub fn render_slide_jpeg_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
-    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
+    render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_and_shape3d(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
@@ -2503,6 +2514,7 @@ pub fn render_slide_jpeg_with_theme(
         // the metafile hatch over it.
         &WmfControlFaces,
         inputs.background_path_gradient.as_ref(),
+        &inputs.shape3d,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -2591,6 +2603,8 @@ struct SlideRenderInputs {
     /// at paint time), unlike `shadows`' own [`resolved_color_to_rgba8`]
     /// step: `a:softEdge` has no color of its own to convert.
     soft_edges: Vec<(ObjectId, SoftEdgePaint)>,
+    /// [`SlideSceneWithFills::shape3d`], with the diagram shapes' own added.
+    shape3d: Vec<(ObjectId, xenon_raster::light3d::Shape3dPaint)>,
     /// [`SlideSceneWithFills::glows`], converted to the raster backend's
     /// own [`GlowPaint`] -- the colour through the same
     /// [`resolved_color_to_rgba8`] every other colour field uses, the
@@ -2787,6 +2801,7 @@ fn resolve_slide_render_inputs(
         background_path_gradient,
         shadows,
         soft_edges,
+        shape3d,
         glows,
         tables,
         table_cell_fills,
@@ -2989,6 +3004,7 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
+    let mut shape3d = shape3d;
     let (
         dsp_shapes,
         dsp_fills,
@@ -3000,8 +3016,10 @@ fn resolve_slide_render_inputs(
         dsp_widths,
         dsp_custom_paths,
         dsp_shadows,
+        dsp_shape3d,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
+    shape3d.extend(dsp_shape3d);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     widths.extend(dsp_widths);
@@ -3101,6 +3119,7 @@ fn resolve_slide_render_inputs(
         background_path_gradient,
         shadows,
         soft_edges,
+        shape3d,
         glows,
         line_ends,
     })
@@ -5619,6 +5638,7 @@ fn diagram_paint_additions(
     Vec<(ObjectId, i64)>,
     Vec<(ObjectId, CustomPath)>,
     Vec<(ObjectId, ResolvedOuterShadow)>,
+    Vec<(ObjectId, xenon_raster::light3d::Shape3dPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -5636,6 +5656,7 @@ fn diagram_paint_additions(
     let mut images = Vec::new();
     let mut gradients = Vec::new();
     let mut shadows = Vec::new();
+    let mut shape3d = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -5728,6 +5749,9 @@ fn diagram_paint_additions(
             if let Some(shadow) = dsp.shadow {
                 shadows.push((id, shadow));
             }
+            if let Some(lit) = dsp.shape3d {
+                shape3d.push((id, lit));
+            }
             // A shape whose geometry this engine SYNTHESIZES (the
             // `leftBrace` of `BracketList+Icon`) registers its vertices
             // against the id minted just above and takes the kind that
@@ -5808,7 +5832,7 @@ fn diagram_paint_additions(
 
     (
         shapes, fills, strokes, kinds, glyph_runs, images, gradients, dsp_widths,
-        dsp_custom_paths, shadows,
+        dsp_custom_paths, shadows, shape3d,
     )
 }
 
@@ -27236,6 +27260,7 @@ mod diagram_text_tests {
                 para("Participate in creating model curricula"),
                 para("Conduct crosswalk activities"),
             ],
+            shape3d: None,
         };
         let runs = diagram_shape_glyph_runs(ObjectId::from_key("dsp#1"), &dsp);
         assert!(
@@ -27307,6 +27332,7 @@ mod diagram_text_tests {
             text_vert: crate::table::CellTextDirection::Horz,
             paragraphs,
             text_typeface: Some("Calibri".to_string()),
+            shape3d: None,
         }
     }
 
@@ -27583,6 +27609,7 @@ mod diagram_text_tests {
                         italic: false,
                     }],
                 }],
+                shape3d: None,
             }
         };
         let lines = |v| {

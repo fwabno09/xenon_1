@@ -438,3 +438,47 @@ how a change is scored on the lab before it goes near the corpus.
 
 Carried by `xenon_core::theme` (`gradient_interpolation_of`, `path_gradient_interpolation_of`, `lin_is_scaled`), `xenon_layout::color` (`GradientInterpolation`, `lerp_gamma22_8`,
 `lerp_premul_thirds8`) and `xenon_raster::backend::linear_gradient_shader`.
+
+## 3-D shapes: light rigs, materials, bevels
+
+A shape under `a:scene3d` is lit, and its `a:sp3d` bevel shaded (`crates/xenon-raster/src/light3d.rs`). `gen_3d_decks.py OUT_DIR` writes the decks that
+measured it, all of plain shapes under `<a:camera prst="orthographicFront"/>`, each with a `<deck>_cases.json` (every case with its slide and its box in px);
+export them with `export_slides.ps1`. Every reader also takes an ENGINE's renders of the same deck under the same names.
+
+* `face3d.pptx` + `report_3d_face.py EXPORT_DIR face3d_cases.json [--csv OUT.csv] [--controls]`: a small rectangle per light rig (27) x material (14), a
+  slide per base colour (6). The middle of each is the FACE colour, the surface looking straight at the camera. The last slide's controls say what switches
+  the renderer on: an `a:scene3d` ALONE lights the shape (default material `warmMatte`); an `a:sp3d` without one is inert.
+* `matcap3d.pptx` + `report_3d_matcap.py EXPORT_DIR matcap3d_cases.json [--npz OUT.npz] [--sheet OUT.png]`: HEMISPHERES -- a disc whose circle bevel is as
+  wide and as high as its radius. With a front orthographic camera and directional lights the shading depends on the surface normal only, so the picture of
+  a hemisphere is the whole colour-by-normal map of its rig, material and base colour. `--npz` stores each on a 65 x 65 grid of normals.
+* `ramp3d.pptx` and `quant3d.pptx` (86 and 256 grey levels under a handful of rig / material pairs): the arithmetic. It is done in GAMMA space on the 8-bit
+  values, `out = base * D + S`, and the diffuse product of a solid fill is kept at 129 LEVELS -- `v = floor(x * 128 / 255)`, `out = round(v * 255 / 128 + S)`:
+  0 of 253 levels wrong under `contrasting` (factor 1) and under `harsh` (0.84). Below the middle the export only ever holds even values, above it odd ones.
+* `side3d.pptx` + `report_3d_side.py EXPORT_DIR side3d_cases.json [--json OUT.json]`: every bevel preset seen EDGE-ON (the camera turned 90 degrees): the
+  strip's front outline is the profile itself, to half a pixel in 150 (`angle` is a straight line, `circle` a quarter circle). The outline is the running
+  maximum of the profile, so where a profile comes back down behind its own rim (relaxedInset, softRound, slope, hardEdge) the rest is read off
+  `profile3d.pptx`'s lit cross-sections: `report_3d_slopes.py EXPORT_DIR profile3d_cases.json MATCAP.npz [--json OUT.json]`, good to a quarter of the slope.
+* `bevel3d.pptx`: every preset at three sizes on a wide rectangle, other outlines, a contour, an extrusion. Not fitted from: the deck the model is checked on.
+* `ctrl3d.pptx`: what else the renderer touches. The see-through materials really are (a green backdrop shows through `clear` and `translucentPowder`,
+  not through `powder`); the OUTLINE is part of the lit surface (the bevel starts at the line's outer edge and the line's colour is lit); TEXT is not lit;
+  a gradient fill is lit pixel by pixel, without the 129 levels; a shape turned 180 degrees has its dark edge on top (the lights turn with the shape).
+* `thru3d.pptx`: the see-through materials as hemispheres over white and over green: `clear` is `1 - 0.9 n_z` opaque and `translucentPowder` `0.7 n_z`
+  (`n_z` the normal's component towards the viewer), under either rig and on either base, to two decimals.
+* `flip3d.pptx`: a flip moves nothing (the lit picture of a flipped rectangle is the unflipped one's).
+* `theme3d.pptx`: a theme whose third effect style carries the Office theme's shadow, `threePt` rig and 5 pt x 2 pt bevel. A shape inherits `a:scene3d`
+  and `a:sp3d` from it SEPARATELY, whatever its own effect list says: its own `a:scene3d` changes the light and keeps the theme's bevel, its own `a:sp3d`
+  replaces the bevel and keeps the theme's light, an empty `a:sp3d` takes the bevel away, and an empty `a:effectLst` takes only the shadow.
+
+`fit_3d_model.py MATCAP.npz FACE.csv SIDE.json SLOPES.json OUT.json [--rust OUT.rs] [--quick]` fits the model and writes the table module
+(`crates/xenon-raster/src/light3d_tables.rs` is its `--quick --rust` output; `--quick` only shortens the optimiser's restarts):
+
+* a RIG is an ambient term and two or three directional lights (fit to a matte hemisphere within 0.4 to 2 levels on a base of 64), plus a highlight at the
+  half vector of each light and the view. `contrasting` and `flat` light nothing diffusely (a factor of exactly 1): all their light is highlight;
+* a MATERIAL scales the highlight (`ks`) and sets its sharpness; `flat` ignores the diffuse light; `dkEdge` darkens and `softEdge` / `metal` glow towards
+  grazing normals; `softmetal` / `legacyMetal` tint part of the highlight with the base colour; `powder` is half base and half white;
+* the FACE values are in the fit with a heavy weight, because a flat face is exact where a hemisphere's highlight is smeared by PowerPoint's own mesh:
+  the model's faces are within 0.04 to 0.9 levels of the export for twelve of the fourteen materials (`powder` and `translucentPowder` 3.4).
+
+Engine against PowerPoint on the decks themselves (mean absolute difference per case, summed; `face3d` 2,316 cases, `bevel3d` 61, `matcap3d` 306):
+88,804 -> 13,597 (the middle of a face: 45.7 levels -> 0.5), 830 -> 217, 8,705 -> 1,193. Not modelled: the contour, the extrusion and the bottom bevel
+(none shows from the front, the contour's ring apart), a rig's `lat` / `lon`, any camera but the front one, and the 3-D of text (`a:bodyPr/a:scene3d`).

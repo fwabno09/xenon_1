@@ -4,6 +4,50 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A shape under `a:scene3d` is LIT, and its `a:sp3d` bevel shaded, the way PowerPoint lights it (rule 60): 10 slides, 9 better; `poi_customGeo` slide 47
+  5.2172 -> 1.6859, `poi_60810` slide 13 4.6923 -> 1.6952, `poi_customGeo` slides 44 / 42 / 41 2.0010 -> 0.6518, 2.3122 -> 1.0946 and 1.6434 -> 0.6454; corpus
+  468.698 -> 457.668** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What it was**: the engine drew every 3-D shape flat, in its
+  fill's own colour (only `legacyWireframe` was modelled). 16 scored slides carry such shapes, four of them among the ten worst: SmartArt's "3-D" quick styles,
+  the Office theme's third effect style (a bevel every "intense effect" shape takes through `p:style/a:effectRef`), bevelled picture styles. **Lab**
+  (`tools/ppt-calibration/gen_3d_decks.py`, ten decks, about 6,000 shapes, all under the front orthographic camera; read by `report_3d_face.py`,
+  `report_3d_matcap.py`, `report_3d_side.py`, `report_3d_slopes.py`, fitted by `fit_3d_model.py` into `crates/xenon-raster/src/light3d_tables.rs`): (1) **the
+  picture depends on the surface NORMAL only** (front orthographic camera, directional lights), and a disc whose circle bevel is as wide and as high as its
+  radius is a HEMISPHERE: PowerPoint's picture of one is the whole colour-by-normal map of its rig, material and base colour. 306 of them were exported. (2) **a
+  rig is an ambient term and two or three directional lights**, each with a highlight at the half vector of itself and the view: fitted to a matte hemisphere
+  within 0.4 to 2 levels on a base of 64 (`threePt`: 1.13 from the upper left front, 0.50 from below, 0.85 from behind and below, no ambient; `harsh`: 0.27
+  ambient and two 0.87 lights from the left; `contrasting` and `flat`: a diffuse light of exactly 1, everything else highlight), and `threePt`'s main highlight
+  sits at (-0.16, -0.36) where its light's half vector predicts (-0.15, -0.35). (3) **the arithmetic is in GAMMA space on the 8-bit values**, `out = base * D +
+  S`, not in linear light (a grey ramp under `harsh` is straight to 1.2 levels; a linear-light fit is 6 off), and a solid fill's diffuse product is kept at
+  **129 levels**: `v = floor(x * 128 / 255)`, `out = round(v * 255 / 128 + S)` reproduces 253 of 253 grey levels under `contrasting` (factor 1: 79 comes back as
+  78, 189 as 187) and under `harsh` (0.84), which is why a lit solid colour only ever holds even values below the middle and odd ones above. A gradient or a
+  picture is lit without that step. (4) **materials**: `matte` is the diffuse light alone; `warmMatte` (the DEFAULT, and what an `a:scene3d` with no `a:sp3d`
+  gets) adds a highlight of exponent 30; `plastic`, `softmetal`, `metal`, the legacy ones scale and sharpen it; `flat` ignores the diffuse light; `dkEdge`
+  darkens towards grazing normals (to 0.63 at 66 degrees, whatever the rig) and `softEdge` / `metal` glow there; `powder` is half base, half white; `clear` and
+  `translucentPowder` are SEE-THROUGH, `1 - 0.9 n_z` and `0.7 n_z` opaque (a green backdrop behind a hemisphere gives both to two decimals, under either rig).
+  (5) **a bevel preset is a fixed profile** scaled by its width and height, read exactly off EDGE-ON views (the camera turned 90 degrees: the strip's outline is
+  the profile; `angle` is a straight line, `circle` a quarter circle to half a pixel in 150); the bevel runs inwards from the OUTER outline -- the line's outer
+  edge, the line being part of the lit surface -- with mitred corners. (6) **what turns the lights**: the rig's `dir` in eighths of a turn and its `a:rot@rev`,
+  and the shape's own rotation (a shape turned 180 degrees has its dark edge on top); a flip moves nothing. Text is not lit. (7) **inheritance**: `a:scene3d`
+  and `a:sp3d` come from the theme's effect style SEPARATELY and whatever the shape's own effect list says (a theme carrying the Office style: an own scene
+  keeps the theme's bevel, an own `a:sp3d` keeps the theme's light, an empty `a:sp3d` removes the bevel, an empty `a:effectLst` removes only the shadow).
+  **Code**: `xenon-raster` `light3d.rs` (`Shader`: rig and material at a normal; `inner_distance`: the exact Euclidean distance transform of the painted layer's
+  coverage, taken to the outline by the edge pixel's own coverage; `light_layer`: distance -> profile slope -> normal -> colour, four samples across a bevel
+  pixel), `backend.rs` `begin_lit_layer` / `end_lit_layer` (the shape's own fill and line are painted into a layer of their own, lit, and laid over the canvas
+  before its text, with the very rounding `tiny_skia` blends with, so that a see-through fill lands where it did), `render.rs` `paint_scene`'s `shape3d` table
+  and two entry points that take it; `xenon-core` `theme.rs` `shape3d_from_markup`, `resolve_shape_3d`, `resolve_slide_shape3d` (shapes, connectors and
+  pictures), `diagram.rs` `ResolvedDiagramShape::shape3d` (a drawing part writes its shapes' 3-D out in full). **On the lab**, engine against PowerPoint (mean
+  absolute difference per case, summed): the 2,316 faces 88,804 -> 13,597 with the middle of a face 45.7 levels -> 0.5; the 61 bevels 830 -> 217; the 306
+  hemispheres 8,705 -> 1,193. The model's own faces are within 0.04 to 0.9 levels of the export for twelve of the fourteen materials (`powder`,
+  `translucentPowder`: 3.4). **Corpus, all 3,383 points: 3,373 byte-identical, 10 changed, 9 better**: beside the five above, `poi_60810` slides 11 and 25
+  2.6168 -> 2.3978 (bevelled pictures), `lo_sd_bnc862510_5` 0.8977 -> 0.6558, `poi_60810` slide 22 3.1716 -> 2.8795; worse: `lo_sd_tdf114848` slide 4 1.4165 ->
+  1.4518 (a `metal` text box, the material this model fits least well). Lighting a gradient WITHOUT the 129 levels is what the lab's own lit gradients ask for
+  (0.3 to 0.9 levels off against 0.5 to 1.3 with them) and costs 0.14 on three `customGeo` banners, whose export sits a level under the model either way. **Not
+  modelled**: the contour ring, the extrusion and the bottom bevel, a rig's `lat` / `lon`, any camera but the front one (two `Scene3d_*` slides), the 3-D of
+  text (`a:bodyPr/a:scene3d`: `lo_sd_tdf114848` slide 1), and a `powder` shape with no bevel, extrusion or contour, which PowerPoint draws by another path.
+  **Tests**: 12 new (`light3d.rs`: matte faces at 129 levels under five rigs, each material's face, the light by direction against the hemisphere, the profiles,
+  the distance transform, a bevelled square bright on top and dark on the right and turned with its shape; `theme.rs`: the markup, what is declined, the theme
+  inheritance; `tests/render_shape3d_e2e.rs`: 27 pixels of PowerPoint's exports on four slides, 8 to 79 levels off at the parent and within 2 now, and the
+  bevel's top row). Full workspace WITH the corpus linked: 3,647 pass, the same 11 failing names as at the parent (3,635 before).
 - **A shape's gradient follows PowerPoint's own laws: a MIRRORED two-colour gradient is eased like a plain one, `a:lin@scaled="1"` turns the axis to a stretched
   square's, a translucent segment is three straight pieces of premultiplied colour, and `rect` / `shape` path gradients are painted at all (rule 59): 63 slides,
   all better; `poi_aascu...5864` slide 32 5.7131 -> 2.4768, `poi_themes` slide 10 2.4788 -> 1.1189, `poi_backgrounds` slide 3 1.3837 -> 0.3392 and slide 2

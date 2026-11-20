@@ -217,6 +217,7 @@ use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
 use xenon_model::package::Package;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::backend::{DashPattern, LineCap, LineEndArrows, LineJoin, StrokeStyle};
+use xenon_raster::light3d::{Bevel3d, BevelPreset, LightRig, Shape3dPaint, SurfaceMaterial};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
@@ -7988,6 +7989,170 @@ fn find_tag_close(text: &str, tag_start: usize, tag: &str) -> Option<usize> {
         }
         search_from = close_start + name_end + 1;
     }
+}
+
+/// `a:bevelT`'s `@w` and `@h` when it states none (ECMA-376 `CT_Bevel`): 6 pt each.
+const BEVEL_DEFAULT_EMU: i64 = 76_200;
+
+/// How a shape under that `a:scene3d` (and `a:sp3d`, when it has one) is lit: the light rig, how far it is turned, the surface material and the top
+/// bevel. `None` when PowerPoint would not draw a lit surface seen from the front there:
+///
+/// * the camera is anything but `orthographicFront`, or is turned by an `a:rot` of its own (another view of the shape altogether: its outline moves);
+/// * the rig is not one of `ST_LightRigType`'s;
+/// * the material is `legacyWireframe` (an outline, drawn by [`crate::shape_kind::scene3d_wireframe_kind`]) or not a material at all.
+///
+/// What each part means was measured on PowerPoint's own exports (`tools/ppt-calibration/gen_3d_decks.py`): an `a:scene3d` ALONE already lights the
+/// shape, with the default material `warmMatte` (a blue `4F81BD` under the `chilly` rig reads `4F80C6` with nothing but the scene, exactly as with an
+/// `a:sp3d` naming `warmMatte`); `a:lightRig@dir` turns the lights about the view axis in eighths of a turn, `t` being the rig as PowerPoint defines it
+/// and `r` a quarter turn clockwise; the rig's own `a:rot@rev` is the same kind of turn (`rev` of 180 degrees is `dir="b"` to the pixel). Its `lat`
+/// and `lon` tilt the lights instead and are not modelled: they are read as zero.
+pub(crate) fn shape3d_from_markup(scene3d: &str, sp3d: Option<&str>) -> Option<Shape3dPaint> {
+    let camera = find_tag_start(scene3d, "camera")?;
+    if extract_own_attr(scene3d, camera, "prst")? != "orthographicFront" {
+        return None;
+    }
+    let light = find_tag_start(scene3d, "lightRig")?;
+    if light < camera {
+        return None;
+    }
+    // an `a:rot` between the camera and the rig is the camera's own
+    if let Some(rot) = find_tag_start(&scene3d[camera..light], "rot") {
+        let turned = ["lat", "lon", "rev"].iter().any(|attr| {
+            extract_own_attr(scene3d, camera + rot, attr)
+                .is_some_and(|v| v.trim_start_matches('-') != "0")
+        });
+        if turned {
+            return None;
+        }
+    }
+    let rig = LightRig::from_name(&extract_own_attr(scene3d, light, "rig")?)?;
+    let dir_60k: i32 = match extract_own_attr(scene3d, light, "dir").as_deref() {
+        Some("tr") => 2_700_000,
+        Some("r") => 5_400_000,
+        Some("br") => 8_100_000,
+        Some("b") => 10_800_000,
+        Some("bl") => 13_500_000,
+        Some("l") => 16_200_000,
+        Some("tl") => 18_900_000,
+        _ => 0,
+    };
+    let rev_60k = find_tag_start(&scene3d[light..], "rot")
+        .and_then(|rot| extract_own_attr(scene3d, light + rot, "rev"))
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0);
+    let mut material = SurfaceMaterial::default_material();
+    let mut bevel = None;
+    if let Some(sp3d) = sp3d {
+        let own = find_tag_start(sp3d, "sp3d")?;
+        if let Some(name) = extract_own_attr(sp3d, own, "prstMaterial") {
+            material = SurfaceMaterial::from_name(&name)?;
+        }
+        if let Some(top) = find_tag_start(sp3d, "bevelT") {
+            let emu = |attr: &str| {
+                extract_own_attr(sp3d, top, attr)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(BEVEL_DEFAULT_EMU)
+            };
+            let preset = extract_own_attr(sp3d, top, "prst")
+                .and_then(|p| BevelPreset::from_name(&p))
+                .unwrap_or_else(BevelPreset::default_preset);
+            let (width_emu, height_emu) = (emu("w"), emu("h"));
+            if width_emu > 0 && height_emu > 0 {
+                bevel = Some(Bevel3d {
+                    preset,
+                    width_emu,
+                    height_emu,
+                });
+            }
+        }
+    }
+    Some(Shape3dPaint {
+        rig,
+        rig_turn_60kdeg: dir_60k.wrapping_add(rev_60k).rem_euclid(21_600_000),
+        material,
+        bevel,
+    })
+}
+
+/// One child of `p:spPr` by local name, as text.
+fn sp_pr_child_markup<'a>(sp_pr_bag: &'a UnknownBag, name: &[u8]) -> Option<&'a str> {
+    sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(name))
+        .and_then(|e| std::str::from_utf8(&e.bytes).ok())
+}
+
+/// How one shape is lit, from its own `p:spPr/a:scene3d` and `a:sp3d` and from the theme effect style its `p:style/a:effectRef` names.
+///
+/// The two elements are inherited SEPARATELY, and neither has anything to do with the effect list. Measured on a deck whose theme carries the Office
+/// theme's own third effect style -- a shadow, the `threePt` rig and a 5 pt x 2 pt circle bevel (`gen_3d_decks.py`'s `theme3d.pptx`):
+///
+/// * a shape with nothing of its own is bevelled and lit by the theme;
+/// * an empty `a:effectLst` of its own takes the theme's shadow away and leaves the bevel and the light;
+/// * an `a:scene3d` of its own (the `harsh` rig) changes the light and KEEPS the theme's bevel;
+/// * an `a:sp3d` of its own (an `angle` bevel in `plastic`) replaces the theme's bevel and is lit by the theme's rig; an EMPTY `a:sp3d` of its own
+///   takes the theme's bevel away and leaves a flat lit face.
+#[must_use]
+pub fn resolve_shape_3d(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: Option<&RawTree>,
+) -> Option<Shape3dPaint> {
+    let style = theme_tree.and_then(|tree| {
+        shape_style_effect_ref(shape_bag)
+            .and_then(|r| find_effect_style_entry(tree, r.idx))
+            .map(|entry| (tree, entry))
+    });
+    let from_style = |name: &[u8]| {
+        style.and_then(|(tree, entry)| {
+            element_child_by_local_name(tree, entry, name)
+                .and_then(|node| std::str::from_utf8(tree.bytes(tree.node(node).span)).ok())
+        })
+    };
+    let scene3d = sp_pr_child_markup(sp_pr_bag, b"scene3d").or_else(|| from_style(b"scene3d"))?;
+    let sp3d = sp_pr_child_markup(sp_pr_bag, b"sp3d").or_else(|| from_style(b"sp3d"));
+    shape3d_from_markup(scene3d, sp3d)
+}
+
+/// `(shape id, how it is lit)` for every shape, connector and picture of a slide that stands under an `a:scene3d` ([`resolve_shape_3d`]): a picture
+/// style's bevel is the same markup on `p:pic/p:spPr`, and the picture is lit like any other fill.
+#[must_use]
+pub fn resolve_slide_shape3d(
+    tree: &ShapeTree,
+    theme_tree: Option<&RawTree>,
+) -> Vec<(xenon_model::object_id::ObjectId, Shape3dPaint)> {
+    fn collect(
+        nodes: &[ShapeNode],
+        theme_tree: Option<&RawTree>,
+        out: &mut Vec<(xenon_model::object_id::ObjectId, Shape3dPaint)>,
+    ) {
+        for node in nodes {
+            match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                    if let Some(sp_pr) = &s.sp_pr {
+                        if let Some(lit) = resolve_shape_3d(&s.unknown, &sp_pr.unknown, theme_tree)
+                        {
+                            out.push((s.id, lit));
+                        }
+                    }
+                }
+                ShapeNode::Picture(p) => {
+                    if let Some(sp_pr) = &p.sp_pr {
+                        if let Some(lit) = resolve_shape_3d(&p.unknown, &sp_pr.unknown, theme_tree)
+                        {
+                            out.push((p.id, lit));
+                        }
+                    }
+                }
+                ShapeNode::Group(g) => collect(&g.children, theme_tree, out),
+                ShapeNode::GraphicFrame(_) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&tree.shapes, theme_tree, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -16309,5 +16474,241 @@ mod tests {
             r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:bgPr></p:bg>"#,
         );
         assert_eq!(bg_blip_fill_alpha_mod_fix(&parse_bytes(&xml)), None);
+    }
+
+    /// The Office theme's own third effect style, as `gen_3d_decks.py`'s `theme3d.pptx` carries it: a shadow, the `threePt` rig turned 20 degrees and
+    /// a 5 pt x 2 pt circle bevel.
+    fn theme_with_a_3d_effect_style() -> RawTree {
+        const THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fmtScheme name="t">
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="5400000" rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="35000"/></a:srgbClr></a:outerShdw></a:effectLst><a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="0"/></a:camera><a:lightRig rig="threePt" dir="t"><a:rot lat="0" lon="0" rev="1200000"/></a:lightRig></a:scene3d><a:sp3d><a:bevelT w="63500" h="25400"/></a:sp3d></a:effectStyle>
+      </a:effectStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+        RawTree::parse(THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    fn bag_of(entries: &[&[u8]]) -> UnknownBag {
+        let mut bag = UnknownBag::new();
+        for bytes in entries {
+            bag.push(xenon_xml::emit::Anchor::AtEnd, bytes.to_vec());
+        }
+        bag
+    }
+
+    const FRONT: &str = r#"<a:scene3d><a:camera prst="orthographicFront"/><a:lightRig rig="chilly" dir="t"/></a:scene3d>"#;
+
+    /// What each part of the markup becomes -- every one of them measured on PowerPoint's own exports (`gen_3d_decks.py`).
+    #[test]
+    fn shape3d_from_markup_reads_the_rig_its_turn_the_material_and_the_bevel() {
+        // the scene alone lights the shape, in the default material, with no bevel
+        let plain = shape3d_from_markup(FRONT, None).expect("lit");
+        assert_eq!(plain.rig, LightRig::from_name("chilly").unwrap());
+        assert_eq!(plain.material, SurfaceMaterial::default_material());
+        assert_eq!((plain.rig_turn_60kdeg, plain.bevel), (0, None));
+        // `customGeo` slide 47's header boxes, verbatim
+        let header = shape3d_from_markup(FRONT, Some(r#"<a:sp3d prstMaterial="translucentPowder"><a:bevelT w="127000" h="25400" prst="softRound"/></a:sp3d>"#)).expect("lit");
+        assert_eq!(
+            header.material,
+            SurfaceMaterial::from_name("translucentPowder").unwrap()
+        );
+        assert_eq!(
+            header.bevel,
+            Some(Bevel3d {
+                preset: BevelPreset::from_name("softRound").unwrap(),
+                width_emu: 127_000,
+                height_emu: 25_400
+            })
+        );
+        // a bevel that says nothing is the circle, 6 pt by 6 pt; a bottom bevel alone is no top bevel; an empty `a:sp3d` is the default material
+        let bare = shape3d_from_markup(FRONT, Some("<a:sp3d><a:bevelT/></a:sp3d>")).expect("lit");
+        assert_eq!(
+            bare.bevel,
+            Some(Bevel3d {
+                preset: BevelPreset::default_preset(),
+                width_emu: 76_200,
+                height_emu: 76_200
+            })
+        );
+        assert_eq!(
+            shape3d_from_markup(FRONT, Some(r#"<a:sp3d><a:bevelB w="1" h="1"/></a:sp3d>"#))
+                .expect("lit")
+                .bevel,
+            None
+        );
+        assert_eq!(shape3d_from_markup(FRONT, Some("<a:sp3d/>")), Some(plain));
+        assert_eq!(
+            shape3d_from_markup(
+                FRONT,
+                Some(r#"<a:sp3d><a:bevelT w="0" h="25400"/></a:sp3d>"#)
+            )
+            .expect("lit")
+            .bevel,
+            None
+        );
+        // the rig's `dir` is an eighth of a turn a step, clockwise from `t`; its own `rev` adds to it; `lat` and `lon` are read as zero
+        let turned = |dir: &str, rot: &str| {
+            shape3d_from_markup(&format!(r#"<a:scene3d><a:camera prst="orthographicFront"/><a:lightRig rig="threePt" dir="{dir}">{rot}</a:lightRig></a:scene3d>"#), None)
+                .expect("lit")
+                .rig_turn_60kdeg
+        };
+        assert_eq!(turned("t", ""), 0);
+        assert_eq!(turned("r", ""), 5_400_000);
+        assert_eq!(turned("b", ""), 10_800_000);
+        assert_eq!(turned("l", ""), 16_200_000);
+        assert_eq!(turned("tl", ""), 18_900_000);
+        assert_eq!(
+            turned("t", r#"<a:rot lat="0" lon="0" rev="1200000"/>"#),
+            1_200_000
+        );
+        assert_eq!(
+            turned("l", r#"<a:rot lat="0" lon="0" rev="5400000"/>"#),
+            0,
+            "a whole turn is no turn"
+        );
+        assert_eq!(
+            turned("t", r#"<a:rot lat="1800000" lon="600000" rev="0"/>"#),
+            0
+        );
+    }
+
+    /// What is NOT a lit surface seen from the front: another camera, a turned camera, a rig or a material PowerPoint does not have, the wireframe.
+    #[test]
+    fn shape3d_from_markup_declines_what_is_not_a_front_view_of_a_lit_surface() {
+        let scene = |camera: &str| {
+            format!(
+                r#"<a:scene3d>{camera}<a:lightRig rig="threePt" dir="t"><a:rot lat="0" lon="0" rev="1200000"/></a:lightRig></a:scene3d>"#
+            )
+        };
+        assert!(shape3d_from_markup(&scene(r#"<a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="0"/></a:camera>"#), None).is_some(), "an unturned camera, as the Office theme writes it");
+        assert_eq!(
+            shape3d_from_markup(&scene(r#"<a:camera prst="isometricRightUp"/>"#), None),
+            None
+        );
+        assert_eq!(
+            shape3d_from_markup(&scene(r#"<a:camera prst="perspectiveFront"/>"#), None),
+            None
+        );
+        assert_eq!(
+            shape3d_from_markup(
+                &scene(
+                    r#"<a:camera prst="orthographicFront"><a:rot lat="0" lon="5400000" rev="0"/></a:camera>"#
+                ),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            shape3d_from_markup(
+                r#"<a:scene3d><a:camera prst="orthographicFront"/><a:lightRig rig="disco" dir="t"/></a:scene3d>"#,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            shape3d_from_markup(
+                r#"<a:scene3d><a:camera prst="orthographicFront"/></a:scene3d>"#,
+                None
+            ),
+            None,
+            "no rig at all"
+        );
+        assert_eq!(
+            shape3d_from_markup(
+                FRONT,
+                Some(r#"<a:sp3d extrusionH="1828800" prstMaterial="legacyWireframe"/>"#)
+            ),
+            None
+        );
+        assert_eq!(
+            shape3d_from_markup(FRONT, Some(r#"<a:sp3d prstMaterial="cheese"/>"#)),
+            None
+        );
+    }
+
+    /// `a:scene3d` and `a:sp3d` are inherited from the theme's effect style SEPARATELY, and an effect list of the shape's own takes neither away: the
+    /// nine boxes of `theme3d.pptx`, as PowerPoint draws them.
+    #[test]
+    fn resolve_shape_3d_inherits_the_scene_and_the_surface_separately_from_the_theme() {
+        let theme = theme_with_a_3d_effect_style();
+        const STYLE_3: &[u8] = br#"<p:style><a:lnRef idx="0"><a:srgbClr val="000000"/></a:lnRef><a:fillRef idx="0"><a:srgbClr val="000000"/></a:fillRef><a:effectRef idx="3"><a:srgbClr val="000000"/></a:effectRef><a:fontRef idx="minor"><a:srgbClr val="000000"/></a:fontRef></p:style>"#;
+        let styled = bag_of(&[STYLE_3]);
+        let office = Shape3dPaint {
+            rig: LightRig::from_name("threePt").unwrap(),
+            rig_turn_60kdeg: 1_200_000,
+            material: SurfaceMaterial::default_material(),
+            bevel: Some(Bevel3d {
+                preset: BevelPreset::default_preset(),
+                width_emu: 63_500,
+                height_emu: 25_400,
+            }),
+        };
+        // nothing of its own: the theme's light and bevel
+        assert_eq!(
+            resolve_shape_3d(&styled, &bag_of(&[]), Some(&theme)),
+            Some(office)
+        );
+        // an effect list of its own, empty or not, changes neither
+        assert_eq!(
+            resolve_shape_3d(&styled, &bag_of(&[b"<a:effectLst/>"]), Some(&theme)),
+            Some(office)
+        );
+        // a scene of its own: its light, the theme's bevel
+        let own_scene = resolve_shape_3d(&styled, &bag_of(&[br#"<a:scene3d><a:camera prst="orthographicFront"/><a:lightRig rig="harsh" dir="t"/></a:scene3d>"#]), Some(&theme)).expect("lit");
+        assert_eq!(
+            (own_scene.rig, own_scene.rig_turn_60kdeg, own_scene.bevel),
+            (LightRig::from_name("harsh").unwrap(), 0, office.bevel)
+        );
+        // a surface of its own: the theme's light, its bevel and material
+        let own_surface = resolve_shape_3d(&styled, &bag_of(&[br#"<a:sp3d prstMaterial="plastic"><a:bevelT w="190500" h="76200" prst="angle"/></a:sp3d>"#]), Some(&theme)).expect("lit");
+        assert_eq!(
+            (own_surface.rig, own_surface.rig_turn_60kdeg),
+            (office.rig, 1_200_000)
+        );
+        assert_eq!(
+            own_surface.material,
+            SurfaceMaterial::from_name("plastic").unwrap()
+        );
+        assert_eq!(
+            own_surface.bevel.map(|b| (b.preset, b.width_emu)),
+            Some((BevelPreset::from_name("angle").unwrap(), 190_500))
+        );
+        // an EMPTY surface of its own takes the theme's bevel away and leaves the lit face
+        assert_eq!(
+            resolve_shape_3d(&styled, &bag_of(&[b"<a:sp3d/>"]), Some(&theme)),
+            Some(Shape3dPaint {
+                bevel: None,
+                ..office
+            })
+        );
+        // a style slot without 3-D, no style at all, no theme: nothing -- and a surface with no scene anywhere is inert
+        const STYLE_2: &[u8] = br#"<p:style><a:lnRef idx="0"><a:srgbClr val="000000"/></a:lnRef><a:fillRef idx="0"><a:srgbClr val="000000"/></a:fillRef><a:effectRef idx="2"><a:srgbClr val="000000"/></a:effectRef><a:fontRef idx="minor"><a:srgbClr val="000000"/></a:fontRef></p:style>"#;
+        assert_eq!(
+            resolve_shape_3d(&bag_of(&[STYLE_2]), &bag_of(&[]), Some(&theme)),
+            None
+        );
+        assert_eq!(
+            resolve_shape_3d(&bag_of(&[]), &bag_of(&[]), Some(&theme)),
+            None
+        );
+        assert_eq!(resolve_shape_3d(&styled, &bag_of(&[]), None), None);
+        assert_eq!(
+            resolve_shape_3d(
+                &bag_of(&[]),
+                &bag_of(&[
+                    br#"<a:sp3d prstMaterial="plastic"><a:bevelT w="190500" h="76200"/></a:sp3d>"#
+                ]),
+                Some(&theme)
+            ),
+            None
+        );
+        // a scene of its own needs no theme
+        assert!(resolve_shape_3d(&bag_of(&[]), &bag_of(&[FRONT.as_bytes()]), None).is_some());
     }
 }

@@ -264,6 +264,9 @@ pub struct ResolvedDiagramShape {
     /// no pixel on any fixture here, and it stays unwired rather than
     /// becoming an unverifiable path.
     pub shadow: Option<ResolvedOuterShadow>,
+    /// How the shape is lit: its own `dsp:spPr/a:scene3d` and `a:sp3d` ([`crate::theme::shape3d_from_markup`]). SmartArt's "3-D" quick styles are these:
+    /// `poi_customGeo` slide 47's header boxes are `translucentPowder` under the `chilly` rig with a `softRound` bevel.
+    pub shape3d: Option<xenon_raster::light3d::Shape3dPaint>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
@@ -662,6 +665,16 @@ pub fn resolve_slide_diagrams(
                         .effect_lst
                         .as_deref()
                         .and_then(|e| outer_shadow_in_diagram_sp_pr(e, clr_map, scheme)),
+                    shape3d: s
+                        .scene3d
+                        .as_deref()
+                        .and_then(|scene| std::str::from_utf8(scene).ok())
+                        .and_then(|scene| {
+                            crate::theme::shape3d_from_markup(
+                                scene,
+                                s.sp3d.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
+                            )
+                        }),
                     text_color: s
                         .font_span
                         .as_deref()
@@ -908,6 +921,9 @@ struct RawDspShape {
     /// `grad_fill` already take, since an `a:outerShdw`'s color is an
     /// `EG_ColorChoice` that only `crate::theme` can turn into RGB.
     effect_lst: Option<Vec<u8>>,
+    /// `dsp:spPr/a:scene3d` and `a:sp3d`, as written: what lights the shape ([`crate::theme::shape3d_from_markup`]).
+    scene3d: Option<Vec<u8>>,
+    sp3d: Option<Vec<u8>>,
     /// `dsp:style/a:fontRef`'s own raw byte span -- the text color's
     /// style-matrix tier, read whole for the same reason [`Self::
     /// fill_span`] is.
@@ -1109,6 +1125,11 @@ fn read_dsp_sp(
     let effect_lst = direct_child_by_local(tree, sp_pr, b"effectLst")
         .map(|n| tree.node(n).span)
         .map(|span| tree.bytes(span).to_vec());
+    // `a:scene3d` / `a:sp3d`: a drawing part always writes its shapes' 3-D out in full, so there is no theme tier to consult.
+    let scene3d = direct_child_by_local(tree, sp_pr, b"scene3d")
+        .map(|n| tree.bytes(tree.node(n).span).to_vec());
+    let sp3d =
+        direct_child_by_local(tree, sp_pr, b"sp3d").map(|n| tree.bytes(tree.node(n).span).to_vec());
     // `dsp:sp`'s own `dsp:style/a:fontRef/a:schemeClr@val` -- a run with
     // no direct color (the common case: PowerPoint's diagram-drawing
     // fallback authors `a:rPr` bare, `<a:t>A</a:t>`, no `a:solidFill`
@@ -1184,6 +1205,8 @@ fn read_dsp_sp(
         line_span,
         line_width_emu,
         effect_lst,
+        scene3d,
+        sp3d,
         font_span,
         text_box_emu,
         text_box_rot_60kdeg,

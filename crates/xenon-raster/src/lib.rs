@@ -21,6 +21,8 @@ pub mod emf;
 pub mod gdip;
 pub mod glyph;
 pub mod image;
+pub mod light3d;
+mod light3d_tables;
 pub mod placeholder;
 pub mod raster;
 pub mod render;

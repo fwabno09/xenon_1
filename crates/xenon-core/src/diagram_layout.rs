@@ -775,6 +775,7 @@ pub(crate) fn synthesize_diagram_shapes(
             text_vert: crate::table::CellTextDirection::Horz,
             paragraphs,
             text_typeface: None,
+            shape3d: None,
         });
     }
     out
