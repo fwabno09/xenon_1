@@ -4,6 +4,39 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A run's `a:reflection` is drawn: PowerPoint mirrors each line of the text about its baseline and fades the copy down a linear alpha ramp (rule 55): 2
+  slides, both better; corpus 485.986 -> 485.689** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What it is**: the Treck theme's
+  title style (`p:titleStyle/a:lvl1pPr/a:defRPr/a:effectLst/a:reflection`: `blurRad="12700" stA="48000" endA="300" endPos="55000" dir="5400000" sy="-90000"
+  algn="bl"`) makes PowerPoint paint a faint mirrored copy of every title under its baseline, and the engine drew nothing there (`theme.rs` listed the whole
+  effect family as a disclosed scope gap). `poi_themes` slides 8 and 9 are the two LibreOffice-ahead slides it reaches: copying PowerPoint's own rows under the
+  title into the engine's render, as an upper bound, is worth 0.22 and 0.27 of blur. **Lab** (`tools/ppt-calibration/gen_text_reflection_decks.py`, four decks,
+  `report_text_reflection.py`): a bold black "I" in eight-box slides at 28, 48 and 72 pt, the run's reflection stepped through `stA` / `endA` / `stPos` /
+  `endPos` / `dist` / `sy` / `blurRad`, plus content variants (a descender, two lines, a bottom-anchored frame, the effect on the shape). **Rule 55**: (1) each
+  LINE of a run is mirrored about its BASELINE, not the ink bottom (an "Ig" reflects like an "I", two paragraphs reflect line by line; the same effect on the
+  SHAPE of a no-fill text box mirrors the whole box about its bottom edge instead, not modelled); (2) the copy's alpha is a linear ramp over `u = depth / (|sy|
+  L)`: `stA` up to `stPos`, falling to `endA` at `endPos`, HELD beyond it (a 50% `endA` stays at 50% to the end of the mirror image), `L` = the line's baseline
+  below the top of its line box (`first_baseline_ascent_at_spacing_pct1000` x the size at single spacing: Arial fitted 35.70 / 61.55 / 92.90 px at 28 / 48 / 72
+  pt against 0.9724 x size = 36.30 / 62.23 / 93.35, rms 0.002 of alpha over six settings per size); (3) the blur is a Gaussian of sigma = a third of `blurRad` x
+  the run-effect law of a text shadow (`0.9847 (size / 72 pt)^(2/3)`, rule 16): fitted 0.40 / 0.90 / 1.40 px for 1 / 2 / 3 pt at 72 pt, predicted 0.44 / 0.88 /
+  1.31; (4) `dist` is NOT the shadow's law: the gap between the baseline and the mirror image is `dist x size in points x 11/192` (4.125 x `dist` at 72 pt, 2.75
+  at 48, 1.6 at 28, linear over 2 to 16 pt of `dist`) and the ramp then runs from `gap (1 - |sy| / 2)` to `gap + |sy| L` (fitted to within a pixel at all 15
+  cells). **Code**: `theme.rs` `ResolvedReflection` + `run_direct_reflection` / `lst_style_level_reflection` / `master_tx_style_reflection` (a run's own
+  `a:effectLst` REPLACES every inherited effect, so `Some(None)` ends the search, unlike the shadow chain, which falls through), `text.rs`
+  `ResolvedTextRun::reflection` through the same placeholder tiers, core `render.rs` `run_reflection_paint` at the three run-to-`GlyphRunPaint` sites,
+  `backend.rs` `ReflectionPaint` / `ReflectionRamp` / `fill_glyph_path_reflected`, raster `render.rs` `paint_glyph_reflection` (the glyph mirrored through
+  `shadow_skew_path(sy = -s, dy = gap)`, painted before the glyph itself, upright unwarped text only; only the downward, flipped, un-skewed, bottom-aligned
+  reflection the presets author is modelled, `ResolvedReflection::is_modelled`). **Corpus, all 3,383 points: 3,381 byte-identical, 2 changed, both better**:
+  `poi_themes_s8` 1.6322 -> 1.5383 (-0.094; LibreOffice 1.514), `poi_themes_s9` 1.5303 -> 1.3270 (-0.203; LibreOffice 1.256). Against PowerPoint's export
+  (column 276 of slide 9, five rows under the baseline) the engine is within 3 levels, where it was 64 / 50 / 37 / 23 / 11 off. **Still open on those two
+  slides**: the title's own letters (Franklin Gothic Medium in PowerPoint, Carlito Bold here: the ramp ends 1.5 px early because the substitute's `L` is 5%
+  short of the authored face's, and the glyph positions drift: a derived face), and the gradient CONNECTOR under the title (a 1 px line whose `a:ln` `gradFill`
+  runs from alpha 0 to full over 17% of its length and which is tilted 0.25 px over its 906: the engine draws it flat at full colour on one row; PowerPoint's
+  rows 362 to 365 are worth 0.043 / 0.038 on slide 9 / 8 as an upper bound). **Tests**: 10 new, all red with the painter disabled (the real-file one: PowerPoint
+  `[159, 142, 122]` at (276, 364) against the engine's `[97, 78, 68]`): four `theme.rs` (the real Treck title style, the unmodelled directions, the run / list /
+  master tiers and the replace-not-fall-through rule), `run_reflection_paint`'s three laws at 72 and 48 pt, the ramp and the mirrored-square fill in
+  `backend.rs`, the Ahem painter test and the ramp geometry in `render.rs`, and `tests/render_reflection_e2e.rs`. Full workspace WITH the corpus linked: 3,615
+  pass, the same 11 failing names as at the parent (3,605 before). **Tooling**: `tools/fidelity-loop/fmt_apply_local.py` applies only the rustfmt hunks whose
+  every original line this branch changed (the branch is not rustfmt-clean, so a hunk that also touches untouched code is reported, not applied).
 - **The WMF decode work of two side branches is on this line: the clip-art of `poi_alterman_security` slide 16 and the OLE-icon preview of `poi_bug64693` stop
   falling back to the hatch / grid placeholder (2 slides, none worse; corpus 489.351 -> 485.986; behind LibreOffice still 13)** (branch
   `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What this is**: `poi_alterman_security` slide 16 (4.13, the worst slide of its deck and

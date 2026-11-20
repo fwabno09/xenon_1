@@ -27,8 +27,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    GlowPaint, LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
-    TextImageFill,
+    GlowPaint, LinearGradient, PathGradient, ReflectionPaint, Rgba8, ShadowPaint, SoftEdgePaint,
+    StrokeStyle, TextImageFill,
     TextWarpBand,
 };
 use xenon_raster::backend::TileRect as RasterTileRect;
@@ -100,7 +100,7 @@ use crate::theme::{
     show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef, FillRef,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
     ResolvedBgGradient, ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient,
-    ResolvedGlow, ResolvedSoftEdge,
+    ResolvedGlow, ResolvedReflection, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`xenon_layout::color::densify_gradient_stops`] generates
@@ -4939,6 +4939,7 @@ fn table_cell_paint_additions(
                                 // same "no rich formatting" posture this
                                 // whole construction already takes for
                                 // underline/strike.
+                                reflection: None,
                                 shadow: None,
                                 // ...but NOT for the highlight box: a
                                 // cell run's own `a:rPr/a:highlight` is
@@ -5101,6 +5102,7 @@ fn table_cell_paint_additions(
                                 line_top_offset_emu: bullet_top_offset_emu,
                                 baseline_from_line_index: Some(line_index),
                                 glyphs,
+                                reflection: None,
                                 shadow: None,
                                 highlight: None,
                                 symbol_bullet: outline,
@@ -7561,6 +7563,7 @@ impl ChartPaintCtx<'_> {
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 glyphs,
+                reflection: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -7648,6 +7651,7 @@ impl ChartPaintCtx<'_> {
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 glyphs,
+                reflection: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -7790,6 +7794,7 @@ impl ChartPaintCtx<'_> {
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 glyphs,
+                reflection: None,
                 shadow: None,
                 symbol_bullet: None,
                 warp: None,
@@ -12537,6 +12542,7 @@ fn diagram_shape_glyph_runs(
                         // author a shadow with" posture as
                         // table_cell_paint_additions's own identical
                         // construction just above.
+                        reflection: None,
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
@@ -12617,6 +12623,7 @@ fn diagram_shape_glyph_runs(
                         (i64::from(bullet_line_index) + 1) * (i64::from(sz_centipt) * 127),
                     ),
                 glyphs,
+                reflection: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
@@ -12763,6 +12770,43 @@ fn resolved_text_shadow_to_paint(shadow: ResolvedOuterShadow, sz_centipt: i32) -
     paint.dy_emu = scaled(paint.dy_emu);
     paint.blur_emu = scaled(paint.blur_emu);
     paint
+}
+
+/// A run's resolved `a:reflection` text effect as the painter's [`ReflectionPaint`], or `None` for a reflection the painter does not model
+/// ([`ResolvedReflection::is_modelled`]) or a face with no line-box metrics. Rule 55 of `docs/PROGRESS.md`, measured on `tools/ppt-calibration/gen_text_reflection_decks.py`:
+///
+/// * each line of the run is mirrored about its baseline and the copy is faded by a linear alpha ramp whose length is `L`, **the baseline's distance below the top of the line box** --
+///   [`crate::text::line_box_ascent_ratio_at_spacing_pct1000`] x the size at single spacing, the same figure that places the first baseline (93 px at 72 pt Arial, fitted to
+///   92.9 +- 0.2 over 28, 48 and 72 pt, rms 0.002 of alpha);
+/// * the blur radius takes the run-effect law of a text shadow ([`text_effect_scale_ppm`]; sigma = a third of it: 0.44 / 0.88 / 1.31 px predicted against 0.40 / 0.90 / 1.40
+///   fitted for 1 / 2 / 3 pt at 72 pt);
+/// * `dist` is scaled by the run's size, linearly: the gap between the baseline and the mirror image is `dist x size in points x 11/192` (4.125 times `dist` at 72 pt, 2.75 at 48 pt,
+///   1.6 at 28 pt, over 2 to 16 pt of `dist`).
+fn run_reflection_paint(
+    reflection: Option<ResolvedReflection>,
+    typeface: Option<&str>,
+    font_bytes: &[u8],
+    sz_centipt: i32,
+) -> Option<ReflectionPaint> {
+    let reflection = reflection.filter(ResolvedReflection::is_modelled)?;
+    let authored_win = typeface.and_then(crate::fonts::typeface_win_ascent_descent_ratios_pct1000);
+    let asc_pct1000 =
+        crate::text::line_box_ascent_ratio_at_spacing_pct1000(authored_win, font_bytes, 100_000)?;
+    let sz_emu = i64::from(sz_centipt) * 127;
+    let ppm = i128::from(text_effect_scale_ppm(sz_centipt));
+    Some(ReflectionPaint {
+        blur_emu: round_emu(i128::from(reflection.blur_emu) * ppm, 1_000_000),
+        gap_emu: round_emu(
+            i128::from(reflection.dist_emu) * i128::from(sz_centipt) * 11,
+            100 * 192,
+        ),
+        fade_len_emu: round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000),
+        st_alpha_pct1000: reflection.st_alpha_pct1000,
+        st_pos_pct1000: reflection.st_pos_pct1000,
+        end_alpha_pct1000: reflection.end_alpha_pct1000,
+        end_pos_pct1000: reflection.end_pos_pct1000,
+        scale_pct1000: reflection.sy_pct1000.saturating_neg(),
+    })
 }
 
 /// One run's own resolved bold/italic/underline/strike/baseline-shift/
@@ -15336,6 +15380,7 @@ fn build_glyph_runs(
                 // same narrower scope this construction already has for
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
+                reflection: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: bullet_outline,
@@ -17049,6 +17094,18 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     baseline_from_line_index: None,
                     glyphs: glyphs_emu,
+                    reflection: run_reflection_paint(
+                        run.reflection,
+                        resolve_run_style(
+                            run.shape_id,
+                            run.paragraph_index,
+                            run.run_index,
+                            run_styles,
+                        )
+                        .6,
+                        font_bytes,
+                        shaping_sz_centipt,
+                    ),
                     shadow: run
                         .shadow
                         .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -17452,6 +17509,18 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         baseline_from_line_index: None,
                         glyphs: glyphs_emu,
+                        reflection: run_reflection_paint(
+                            run.reflection,
+                            resolve_run_style(
+                                run.shape_id,
+                                run.paragraph_index,
+                                run.run_index,
+                                run_styles,
+                            )
+                            .6,
+                            font_bytes,
+                            shaping_sz_centipt,
+                        ),
                         shadow: run
                             .shadow
                             .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -17814,6 +17883,12 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: glyphs_emu,
+            reflection: run_reflection_paint(
+                run.reflection,
+                typeface,
+                selected_font_bytes,
+                shaping_sz_centipt,
+            ),
             shadow: run
                 .shadow
                 .map(|sh| resolved_text_shadow_to_paint(sh, shaping_sz_centipt)),
@@ -17940,6 +18015,7 @@ mod glyph_run_conversion_tests {
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
             kerning: true,
+            reflection: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -18042,6 +18118,80 @@ mod glyph_run_conversion_tests {
             text_effect_scale_ppm(0) > 0 && text_effect_scale_ppm(i32::MAX) > 0,
             "degenerate sizes clamp instead of dividing by zero or overflowing"
         );
+    }
+
+    /// Rule 55's three laws as [`run_reflection_paint`] carries them, at 72 pt Arial (the lab's `gen_text_reflection_decks.py`): the fade length `L` is the line's baseline below the
+    /// top of its line box (fitted 92.9 px, +-0.2 over 28, 48 and 72 pt); a `dist` of 8 pt leaves a gap of `dist x size in points x 11/192` = 44 px (measured 44); a 2 pt blur takes the
+    /// run-effect law of a text shadow, 0.9847 at 72 pt (sigma fitted 0.90 px for a predicted 0.88). A reflection the painter does not model, or none, is `None`.
+    #[test]
+    fn run_reflection_paint_carries_the_three_measured_laws_at_72_pt() {
+        let reflection = ResolvedReflection {
+            blur_emu: 25_400,
+            st_alpha_pct1000: 100_000,
+            st_pos_pct1000: 0,
+            end_alpha_pct1000: 0,
+            end_pos_pct1000: 100_000,
+            dist_emu: 101_600,
+            dir_60000ths: 5_400_000,
+            fade_dir_60000ths: 5_400_000,
+            sx_pct1000: 100_000,
+            sy_pct1000: -100_000,
+            skew_60000ths: (0, 0),
+            algn_bottom: true,
+        };
+        let face = crate::fonts::LIBERATION_SANS_REGULAR;
+        let paint = run_reflection_paint(Some(reflection), Some("Arial"), face, 7200)
+            .expect("a modelled reflection");
+        #[allow(clippy::cast_precision_loss)]
+        let px = |emu: i64| emu as f64 / 9525.0;
+        assert!(
+            (px(paint.fade_len_emu) - 92.9).abs() < 1.0,
+            "fade length {} px",
+            px(paint.fade_len_emu)
+        );
+        assert!(
+            (px(paint.gap_emu) - 44.0).abs() < 0.3,
+            "gap {} px",
+            px(paint.gap_emu)
+        );
+        assert!(
+            (px(paint.blur_emu) - 2.626).abs() < 0.05,
+            "blur {} px",
+            px(paint.blur_emu)
+        );
+        assert_eq!(paint.scale_pct1000, 100_000);
+        assert_eq!(
+            (
+                paint.st_alpha_pct1000,
+                paint.st_pos_pct1000,
+                paint.end_alpha_pct1000,
+                paint.end_pos_pct1000
+            ),
+            (100_000, 0, 0, 100_000)
+        );
+        // the fade length scales with the size (48 pt: 61.55 fitted) and the gap linearly with it (2.75 x dist: 29.3 px)
+        let at_48 =
+            run_reflection_paint(Some(reflection), Some("Arial"), face, 4800).expect("modelled");
+        assert!(
+            (px(at_48.fade_len_emu) - 61.55).abs() < 1.0,
+            "fade length {} px",
+            px(at_48.fade_len_emu)
+        );
+        assert!(
+            (px(at_48.gap_emu) - 29.3).abs() < 0.3,
+            "gap {} px",
+            px(at_48.gap_emu)
+        );
+        let right = ResolvedReflection {
+            dir_60000ths: 0,
+            ..reflection
+        };
+        assert_eq!(
+            run_reflection_paint(Some(right), Some("Arial"), face, 7200),
+            None,
+            "a right-hand reflection is not modelled"
+        );
+        assert_eq!(run_reflection_paint(None, Some("Arial"), face, 7200), None);
     }
 
     /// A run whose kerning is off is painted with its kern pairs at their plain advances: bold Carlito sets "AVAVAV" narrower kerned than not,
@@ -18637,6 +18787,7 @@ mod build_glyph_runs_wrapping_tests {
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
             kerning: true,
+            reflection: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -18718,6 +18869,7 @@ mod build_glyph_runs_wrapping_tests {
             // exercise tracks, so zero -- the untracked advances.
             tracking_centipt: 0,
             kerning: true,
+            reflection: None,
             shadow: None,
             highlight: None,
             kern_after_emu: 0,
@@ -25171,6 +25323,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 baseline_from_line_index: None,
                 glyphs,
+                reflection: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,

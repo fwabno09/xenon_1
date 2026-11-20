@@ -19,9 +19,9 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 use crate::backend::{
     quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlowPaint, GlyphPath,
     GlyphPathCommand, GlyphRunPaint, GlyphZones, GradientStop, ImageCrop, ImagePaint, ImageTilePx,
-    LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
-    ShadowPaint, SoftEdgePaint, StrokeStyle, SymbolBulletOutline, TextDecoration, TinySkiaBackend,
-    SYMBOL_BULLET_UNITS_PER_EM,
+    LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath,
+    ReflectionPaint, ReflectionRamp, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    SymbolBulletOutline, TextDecoration, TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
 };
 use crate::image::ImageDensity;
 use crate::raster::RasterError;
@@ -5199,6 +5199,83 @@ fn quad_is_upright(corners: &[(f32, f32); 4]) -> bool {
         && corners[3].1 > corners[0].1
 }
 
+/// The ramp of a text reflection, in the DEVICE rows of an upright quad whose top edge is at `quad_top`: PowerPoint (rule 55 of `docs/PROGRESS.md`) mirrors the line about its baseline
+/// `axis_y` (local px) at a gap of `gap` px with a vertical scale `s`, and fades the copy from alpha 1 (`stA`) at `gap (1 - s/2)` below the baseline to 0 (`endA`) at `gap + s L`
+/// below it -- `L` being the line's baseline below the top of its line box -- with `stPos`/`endPos` choosing the part of that span the alpha actually falls over and the alpha held
+/// outside it. At `gap = 0` the span is the mirror image itself, `[0, s L]`.
+fn reflection_ramp(
+    reflection: &ReflectionPaint,
+    axis_y: f32,
+    quad_top: f32,
+    scale_fx: i64,
+) -> ReflectionRamp {
+    #[allow(clippy::cast_precision_loss)]
+    let pct = |v: i32| v as f32 / 100_000.0;
+    let s = pct(reflection.scale_pct1000);
+    let gap = emu_to_px_subpixel(reflection.gap_emu, scale_fx);
+    let fade = emu_to_px_subpixel(reflection.fade_len_emu, scale_fx);
+    let axis = quad_top + axis_y;
+    ReflectionRamp {
+        y_start: axis + gap * (1.0 - s / 2.0),
+        y_end: axis + gap + s * fade,
+        st_alpha: pct(reflection.st_alpha_pct1000),
+        st_pos: pct(reflection.st_pos_pct1000),
+        end_alpha: pct(reflection.end_alpha_pct1000),
+        end_pos: pct(reflection.end_pos_pct1000),
+    }
+}
+
+/// Paint one glyph's `a:reflection` text effect: the glyph's outline mirrored about the line's baseline `axis_y` (scaled by the reflection's `sy`, moved down by its gap), blurred by a
+/// third of the blur radius and faded by [`reflection_ramp`], in the run's own colour. Painted BEFORE the glyph itself, after its shadow. Upright, unwarped text only (the caller's guard):
+/// a rotated or warped run's reflection is not modelled.
+#[allow(clippy::too_many_arguments)]
+fn paint_glyph_reflection(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    axis_y: f32,
+    italic: bool,
+    x_scale: f32,
+    fit: Option<&crate::glyph::VerticalFit>,
+    italic_correction: Option<&crate::backend::ItalicCorrection>,
+    outline: Option<crate::backend::GlyphWarp>,
+    color: Rgba8,
+    reflection: &ReflectionPaint,
+    scale_fx: i64,
+) {
+    #[allow(clippy::cast_precision_loss)]
+    let s = reflection.scale_pct1000 as f32 / 100_000.0;
+    if color.a == 0 || s <= 0.0 {
+        return;
+    }
+    let Some(local_path) = crate::glyph::glyph_path_at_fitted(
+        font_bytes,
+        glyph_id,
+        ppem,
+        origin_x,
+        origin_y,
+        italic,
+        x_scale,
+        fit,
+        italic_correction,
+        outline,
+    ) else {
+        return;
+    };
+    let gap = emu_to_px_subpixel(reflection.gap_emu, scale_fx);
+    let mirrored = shadow_skew_path(&local_path, axis_y, -s, 0.0, 0.0, gap);
+    let Some(device_path) = crate::backend::transform_glyph_path_into_quad(quad, &mirrored) else {
+        return;
+    };
+    let ramp = reflection_ramp(reflection, axis_y, quad.corners[0].1, scale_fx);
+    let sigma = shadow_sigma_px(emu_to_px_subpixel(reflection.blur_emu, scale_fx));
+    backend.fill_glyph_path_reflected(&device_path, color, sigma, &ramp);
+}
+
 #[allow(clippy::too_many_arguments)] // one more than the base 7: the decoder resolver a run's own `a:rPr/a:blipFill` needs, threaded from `paint_scene` exactly as every shape-level picture fill's already is
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
@@ -5621,6 +5698,30 @@ fn paint_glyph_run(
                     warp,
                     frame_w,
                     frame_h,
+                );
+            }
+            if let Some(reflection) = run
+                .reflection
+                .as_ref()
+                .filter(|_| warp.is_none() && quad_is_upright(&corners))
+            {
+                paint_glyph_reflection(
+                    backend,
+                    &quad,
+                    resolved_font_bytes,
+                    glyph_id,
+                    ppem,
+                    glyph_pen_x + x_offset_px,
+                    glyph_baseline_y - y_offset_px,
+                    glyph_baseline_y,
+                    apply_faux_italic,
+                    glyph_x_scale,
+                    glyph_fit.as_ref(),
+                    run.italic_correction.as_ref(),
+                    glyph_outline,
+                    run.color,
+                    reflection,
+                    scale_fx,
                 );
             }
             if let Some(mut local_path) = crate::glyph::glyph_path_at_fitted(
@@ -7761,6 +7862,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -7909,6 +8011,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             symbol_bullet,
             warp: None,
@@ -8103,6 +8206,7 @@ mod tests {
             // actually discriminates the two behaviors (confirmed via this
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8225,6 +8329,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8327,6 +8432,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8434,6 +8540,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8556,6 +8663,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8644,6 +8752,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -8753,6 +8862,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9001,6 +9111,7 @@ mod tests {
                     y_offset: 0,
                 })
                 .collect(),
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9118,6 +9229,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph_at(small_sz_centipt)],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9144,6 +9256,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph_at(large_sz_centipt)],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9306,6 +9419,7 @@ mod tests {
             line_top_offset_emu,
             baseline_from_line_index,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9519,6 +9633,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -9632,6 +9747,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow,
             highlight: None,
             symbol_bullet: None,
@@ -9670,6 +9786,155 @@ mod tests {
             "GlyphRunPaint::shadow must paint strictly more ink than the identical \
              run with shadow == None: plain={plain} shadowed={shadowed}"
         );
+    }
+
+    /// A text reflection (`GlyphRunPaint::reflection`, PowerPoint's `a:reflection` on a run: rule 55 of `docs/PROGRESS.md`) mirrors the glyph about the line's baseline and fades the copy
+    /// down a linear alpha ramp. Ahem's glyph is a solid square 0.8 em above the baseline and 0.2 em below it (a 40 px em: rows 8..48, baseline at row 40), so its mirror image
+    /// fills rows 32..72, and below the glyph's own last row (48) only the reflection shows: black on white at `255 (1 - alpha)`, alpha = 1 - depth / L with L = 40 px. Nothing is
+    /// painted past the mirror image's end (row 72) and the run without a reflection paints nothing below row 48.
+    #[test]
+    fn glyph_run_reflection_fades_the_mirrored_glyph_below_the_baseline_down_its_ramp() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 3000i32; // 30pt = a 40px em
+
+        // Ahem's `X` is the solid em box (glyph 0, `.notdef`, is only its frame)
+        let solid = {
+            use skrifa::MetadataProvider;
+            skrifa::FontRef::new(font_test_data::AHEM)
+                .expect("Ahem parses")
+                .charmap()
+                .map('X')
+                .expect("Ahem maps X")
+                .to_u32()
+        };
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: solid,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let reflection = ReflectionPaint {
+            blur_emu: 0,
+            gap_emu: 0,
+            fade_len_emu: 40 * 9525,
+            st_alpha_pct1000: 100_000,
+            st_pos_pct1000: 0,
+            end_alpha_pct1000: 0,
+            end_pos_pct1000: 100_000,
+            scale_pct1000: 100_000,
+        };
+        let run_with = |reflection: Option<ReflectionPaint>| GlyphRunPaint {
+            width_scale_pct1000: 100_000,
+            glyph_zones: None,
+            italic_correction: None,
+            outline_fit: None,
+            text_top_emu: 0,
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs: vec![glyph],
+            reflection,
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: None,
+            text_image: None,
+            unhinted_synthetic_bold: false,
+        };
+        let pixels = |reflection: Option<ReflectionPaint>| {
+            let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(reflection))],
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        let gray = |buf: &[u8], x: usize, y: usize| f32::from(buf[(y * 100 + x) * 4]);
+        let plain = pixels(None);
+        let mirrored = pixels(Some(reflection));
+        assert_eq!(
+            gray(&plain, 20, 56),
+            255.0,
+            "sanity: nothing below the glyph without a reflection"
+        );
+        // row centres 56.5 and 66.5 are 16.5 and 26.5 px below the baseline: alpha 0.5875 and 0.3375
+        for (y, want) in [(56usize, 105.2f32), (66, 168.9)] {
+            let got = gray(&mirrored, 20, y);
+            assert!(
+                (got - want).abs() <= 3.0,
+                "row {y}: the ramp gives gray {want}, painted {got}"
+            );
+        }
+        assert_eq!(
+            gray(&mirrored, 20, 72),
+            255.0,
+            "the mirror image ends at row 72"
+        );
+        assert_eq!(gray(&mirrored, 20, 90), 255.0);
+        assert_eq!(
+            gray(&mirrored, 20, 20),
+            gray(&plain, 20, 20),
+            "above the baseline the glyph itself is painted over its own mirror image"
+        );
+    }
+
+    /// The ramp's device rows (rule 55): with no gap the span is the mirror image itself, `[baseline, baseline + s L]`; a gap moves the mirror image down by `gap` and the ramp's START
+    /// to `gap (1 - s / 2)` below the baseline, its END to `gap + s L`. The lab (`gen_text_reflection_decks.py`, 72 pt, L 92.9) fitted alpha 1 at 21.9 px and alpha 0 at 136.9 px for a
+    /// 44 px gap, and 16.5 / 68.6 px for a 22 px gap at half height.
+    #[test]
+    fn reflection_ramp_starts_at_the_gap_less_half_the_scaled_gap_and_ends_a_scaled_fade_past_it() {
+        let paint = |gap_px: i64, scale_pct1000: i32| ReflectionPaint {
+            blur_emu: 0,
+            gap_emu: gap_px * 9525,
+            fade_len_emu: 93 * 9525,
+            st_alpha_pct1000: 100_000,
+            st_pos_pct1000: 0,
+            end_alpha_pct1000: 0,
+            end_pos_pct1000: 100_000,
+            scale_pct1000,
+        };
+        let ramp = reflection_ramp(&paint(0, 100_000), 113.0, 30.0, SCALE_FX_ONE);
+        assert_eq!((ramp.y_start, ramp.y_end), (143.0, 236.0));
+        let ramp = reflection_ramp(&paint(44, 100_000), 113.0, 0.0, SCALE_FX_ONE);
+        assert_eq!((ramp.y_start, ramp.y_end), (135.0, 250.0));
+        let ramp = reflection_ramp(&paint(22, 50_000), 0.0, 0.0, SCALE_FX_ONE);
+        assert_eq!((ramp.y_start, ramp.y_end), (16.5, 68.5));
     }
 
     /// A warped run's shadow must ride the SAME envelope its glyph does.
@@ -9750,6 +10015,7 @@ mod tests {
             line_top_offset_emu: 2_286_000, // 240px: near the frame's bottom
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow,
             highlight: None,
             symbol_bullet: None,
@@ -9880,6 +10146,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: Some(shadow),
             highlight: None,
             symbol_bullet: None,
@@ -9983,6 +10250,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10142,6 +10410,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10282,6 +10551,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10385,6 +10655,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10484,6 +10755,7 @@ mod tests {
                     line_top_offset_emu: 0,
                     baseline_from_line_index: None,
                     glyphs: vec![glyph],
+                    reflection: None,
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
@@ -10604,6 +10876,7 @@ mod tests {
                     line_top_offset_emu: 0,
                     baseline_from_line_index: None,
                     glyphs: vec![glyph],
+                    reflection: None,
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
@@ -10714,6 +10987,7 @@ mod tests {
                 line_top_offset_emu: 0,
                 baseline_from_line_index: None,
                 glyphs: vec![glyph, glyph],
+                reflection: None,
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
@@ -10839,6 +11113,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph, glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -10941,6 +11216,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11050,6 +11326,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight,
             symbol_bullet: None,
@@ -11196,6 +11473,7 @@ mod tests {
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     glyphs: vec![glyph],
+                    reflection: None,
                     shadow: None,
                     highlight: Some(Rgba8 {
                         r: 255,
@@ -11288,6 +11566,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11426,6 +11705,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11552,6 +11832,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,
@@ -11662,6 +11943,7 @@ mod tests {
             line_top_offset_emu: 0,
             baseline_from_line_index: None,
             glyphs: vec![glyph],
+            reflection: None,
             shadow: None,
             highlight: None,
             symbol_bullet: None,

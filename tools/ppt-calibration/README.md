@@ -183,6 +183,15 @@ shadow distance and blur are not the authored EMU but `0.9847 * (size / 72 pt)^(
 face tried; a shadow on the SHAPE (a no-fill text box casting the glyphs') is unscaled and is `blurRad / 3` at every size. It is the law
 `xenon_core::render::text_effect_scale_ppm` carries.
 
+Text reflections (`gen_text_reflection_decks.py`, `report_text_reflection.py`): the same bold black "I" per box with a run's `a:reflection` (`trefl_a` the fade, `trefl_c` the
+blur, `trefl_d` the distance and the pad past `endPos`, `trefl_b` the content: a descender, two lines, a bottom-anchored frame, the effect on the shape). PowerPoint mirrors EACH LINE
+about its baseline (not the ink bottom: an "Ig" reflects like an "I"; two paragraphs reflect line by line) and fades the copy down a linear alpha ramp over `u = depth / (|sy| L)`
+(`stA` up to `stPos`, `endA` at `endPos`, held beyond it), `L` being the baseline's distance below the top of the line box (`first_baseline_ascent_at_spacing_pct1000` x size at single spacing:
+fitted 35.7 / 61.55 / 92.9 px at 28 / 48 / 72 pt Arial, rms 0.002 of alpha over six settings per size). The blur is the text-shadow law (sigma = a third of `blurRad` x
+`text_effect_scale_ppm`); `dist` is NOT the shadow's: the gap is `dist x size in points x 11/192` (4.125 x `dist` at 72 pt, linear in the size over 2 to 16 pt of `dist`), the ramp then
+starts at `gap (1 - |sy| / 2)` and ends at `gap + |sy| L`. A reflection on the SHAPE of a no-fill text box mirrors the whole box about its bottom edge instead (not modelled). Carried by
+`xenon_core::render::run_reflection_paint` and `xenon_raster::render::paint_glyph_reflection`.
+
 Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
 last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
 box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the

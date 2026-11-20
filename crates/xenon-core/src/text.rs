@@ -151,11 +151,11 @@ use crate::fonts::{
 use crate::shape_kind::PresetTextRect;
 use crate::theme::{
     color_transform_ops_from_children, default_text_style_color, element_local_name,
-    lst_style_level_outer_shadow,
-    master_tx_style_outer_shadow, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
+    lst_style_level_outer_shadow, lst_style_level_reflection, master_tx_style_outer_shadow,
+    master_tx_style_reflection, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
-    run_direct_gradient_mean_color, run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme,
-    ResolvedOuterShadow,
+    run_direct_gradient_mean_color, run_direct_outer_shadow, run_direct_reflection, ClrMap,
+    ColorScheme, FontScheme, ResolvedOuterShadow, ResolvedReflection,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -386,6 +386,11 @@ pub struct ResolvedTextRun {
     /// carries the identical `a:effectLst/a:outerShdw` as a placeholder
     /// default.
     pub shadow: Option<ResolvedOuterShadow>,
+    /// This run's own resolved `a:effectLst/a:reflection` text effect, or `None`: the Treck theme's title style (`p:titleStyle/a:lvl1pPr/a:defRPr/a:effectLst/a:reflection`) is the
+    /// corpus case. The same tiers as [`Self::shadow`] -- the run's own `a:rPr/a:effectLst`, the placeholder shapes' `a:lstStyle` level, the master `p:txStyles` level -- with ONE
+    /// difference: an `a:effectLst` REPLACES every inherited effect, so a tier that authors a list without a reflection ends the search with "none" instead of falling through
+    /// to the next one (the shadow chain falls through; a deck with a shadowed master and a plain title run never showed the difference).
+    pub reflection: Option<ResolvedReflection>,
     /// This run's own resolved `a:rPr/a:highlight` color -- the opaque
     /// box PowerPoint paints BEHIND the run's glyphs -- or `None` when
     /// the run authors none. Same "no fabricated default, absent is the
@@ -5694,6 +5699,18 @@ fn resolve_shape_text_runs(
                         )
                     })
                 });
+            // The same two placeholder tiers for the run's REFLECTION text effect (the Treck theme's title style lives in the master's `p:txStyles`).
+            let placeholder_reflection = shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    placeholder_lst_style_reflection(ph, level, layout_tree, master_shape_tree)
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_reflection(mt, ph.ph_type.as_deref(), level)
+                    })
+                });
             // This paragraph's own placeholder-chain `@cap` tier, on the
             // identical three-tier ladder `placeholder_sz_centipt` above
             // walks (placeholder-shape `a:lstStyle`, then master
@@ -5802,6 +5819,7 @@ fn resolve_shape_text_runs(
                 placeholder_tracking_centipt,
                 placeholder_color,
                 placeholder_shadow,
+                placeholder_reflection,
                 placeholder_caps,
                 placeholder_kern_centipt,
             )
@@ -5889,6 +5907,26 @@ fn placeholder_lst_style_shadow(
         },
     )
     .map(|(shadow, _level)| shadow)
+}
+
+/// [`placeholder_lst_style_shadow`]'s REFLECTION sibling: the layout-then-master placeholder shape's `a:lstStyle` level `a:defRPr/a:effectLst`, `Some(None)` when that level authors an
+/// effect list without a reflection (the search ends there, see [`ResolvedTextRun::reflection`]).
+fn placeholder_lst_style_reflection(
+    ph: &PhRef,
+    level: u8,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+) -> Option<Option<ResolvedReflection>> {
+    xenon_layout::placeholder::resolve_placeholder_property(
+        ph,
+        layout_tree,
+        master_shape_tree,
+        |candidate| {
+            let body = candidate.body.as_ref()?;
+            lst_style_level_reflection(&body.unknown, level)
+        },
+    )
+    .map(|(reflection, _level)| reflection)
 }
 
 /// **FIX-PLAN-001 §3.3**: which of `p:txStyles`' three lists a
@@ -6541,6 +6579,7 @@ fn resolve_paragraph_text_runs(
     placeholder_tracking_centipt: Option<i32>,
     placeholder_color: Option<ResolvedColor>,
     placeholder_shadow: Option<ResolvedOuterShadow>,
+    placeholder_reflection: Option<Option<ResolvedReflection>>,
     placeholder_caps: Option<CapsKind>,
     placeholder_kern_centipt: i32,
 ) -> Vec<ResolvedTextRun> {
@@ -6695,6 +6734,15 @@ fn resolve_paragraph_text_runs(
                 .as_ref()
                 .and_then(|p| run_direct_outer_shadow(&p.unknown, clr_map, scheme))
                 .or(placeholder_shadow);
+            // [`ResolvedTextRun::reflection`]: the run's own `a:effectLst` ends the search whether or not it holds a reflection.
+            let reflection = match run
+                .r_pr
+                .as_ref()
+                .and_then(|p| run_direct_reflection(&p.unknown))
+            {
+                Some(direct) => direct,
+                None => placeholder_reflection.flatten(),
+            };
             // This run's own `a:rPr/a:highlight` -- unlike `shadow` just
             // above, a single direct tier with no placeholder/master
             // fallback (see [`ResolvedTextRun::highlight`]'s own doc
@@ -6807,6 +6855,7 @@ fn resolve_paragraph_text_runs(
                 tracking_centipt,
                 kerning,
                 shadow,
+                reflection,
                 highlight,
                 kern_after_emu: 0,
             })
@@ -13749,6 +13798,7 @@ mod tests {
             tracking_centipt: 0,
             kerning: true,
             shadow: None,
+            reflection: None,
             highlight: None,
             kern_after_emu: 0,
         }

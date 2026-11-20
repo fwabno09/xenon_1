@@ -3537,6 +3537,147 @@ pub fn master_tx_style_outer_shadow(
     )
 }
 
+/// One `a:reflection` TEXT effect (a run's `a:rPr/a:effectLst`, a list-style level's `a:defRPr/a:effectLst`, the master `p:txStyles` level's `a:defRPr/a:effectLst`: the Treck
+/// theme's title style), every attribute as authored with ECMA's defaults filled in. PowerPoint mirrors EACH LINE of the run's text about its baseline and fades the copy with a
+/// linear alpha ramp (`xenon_raster::render::paint_glyph_reflection`, rule 55 of `docs/PROGRESS.md`); only the downward, un-skewed, bottom-aligned reflection is modelled
+/// ([`Self::is_modelled`]), which is what the Reflection presets author, and anything else is recognised and left unpainted rather than guessed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedReflection {
+    /// `@blurRad`, EMU (`0` = a hard copy, ECMA's default).
+    pub blur_emu: i64,
+    /// `@stA`, Pct1000: the alpha at the start of the ramp (`100_000`, ECMA's default).
+    pub st_alpha_pct1000: i32,
+    /// `@stPos`, Pct1000: where along the reflection the ramp starts (`0`).
+    pub st_pos_pct1000: i32,
+    /// `@endA`, Pct1000: the alpha at the end of the ramp, held beyond it (`0`).
+    pub end_alpha_pct1000: i32,
+    /// `@endPos`, Pct1000: where along the reflection the ramp ends (`100_000`).
+    pub end_pos_pct1000: i32,
+    /// `@dist`, EMU: the gap between the text and its mirror image (`0`).
+    pub dist_emu: i64,
+    /// `@dir`, sixty-thousandths of a degree (ECMA's default is `0`, to the right; the presets author `5_400_000`, straight down).
+    pub dir_60000ths: i64,
+    /// `@fadeDir`, sixty-thousandths of a degree (ECMA's default is `5_400_000`, the fade running down).
+    pub fade_dir_60000ths: i64,
+    /// `@sx`, Pct1000 (`100_000`).
+    pub sx_pct1000: i32,
+    /// `@sy`, Pct1000 (ECMA's default is `100_000`, an UNflipped copy; a reflection authors a negative value: `-100_000` a mirror of the same height, `-90_000` nine tenths of it).
+    pub sy_pct1000: i32,
+    /// `@kx` / `@ky`, sixty-thousandths of a degree (`0`): any skew leaves the reflection unmodelled.
+    pub skew_60000ths: (i64, i64),
+    /// Whether `@algn`'s vertical half is bottom (`b`, `bl`, `br`, and an absent `@algn`, ECMA's default `b`).
+    pub algn_bottom: bool,
+}
+
+impl ResolvedReflection {
+    /// Whether this is the reflection PowerPoint's presets author and the painter models: straight down (`dir` and `fadeDir` both 90 degrees), the mirror flipped (`sy < 0`) and
+    /// not stretched sideways (`sx` 100%), un-skewed and bottom-aligned.
+    #[must_use]
+    pub fn is_modelled(&self) -> bool {
+        self.dir_60000ths == 5_400_000
+            && self.fade_dir_60000ths == 5_400_000
+            && self.sx_pct1000 == 100_000
+            && self.sy_pct1000 < 0
+            && self.skew_60000ths == (0, 0)
+            && self.algn_bottom
+    }
+}
+
+/// The `a:reflection` child of an `a:effectLst` span, or `None` when the list has none (including the schema-legal empty `<a:effectLst/>`).
+fn reflection_in_effect_lst_text(text: &str) -> Option<ResolvedReflection> {
+    let start = find_tag_start(text, "reflection")?;
+    let attr_i64_or = |name: &str, default: i64| -> i64 {
+        extract_own_attr(text, start, name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default)
+    };
+    let pct = |name: &str, default: i64| -> i32 {
+        i32::try_from(attr_i64_or(name, default)).unwrap_or(i32::try_from(default).unwrap_or(0))
+    };
+    Some(ResolvedReflection {
+        blur_emu: attr_i64_or("blurRad", 0),
+        st_alpha_pct1000: pct("stA", 100_000),
+        st_pos_pct1000: pct("stPos", 0),
+        end_alpha_pct1000: pct("endA", 0),
+        end_pos_pct1000: pct("endPos", 100_000),
+        dist_emu: attr_i64_or("dist", 0),
+        dir_60000ths: attr_i64_or("dir", 0),
+        fade_dir_60000ths: attr_i64_or("fadeDir", 5_400_000),
+        sx_pct1000: pct("sx", 100_000),
+        sy_pct1000: pct("sy", 100_000),
+        skew_60000ths: (attr_i64_or("kx", 0), attr_i64_or("ky", 0)),
+        algn_bottom: extract_own_attr(text, start, "algn").is_none_or(|s| s.starts_with('b')),
+    })
+}
+
+/// A run's own `a:rPr/a:effectLst` reflection. The outer `Option` is "this run authors an effect list at all": an `a:effectLst` REPLACES every inherited effect, so
+/// `Some(None)` (a list without a reflection, or the empty one) is a final "no reflection" and the placeholder/master tiers must not be consulted; `None` falls through to them.
+#[must_use]
+pub(crate) fn run_direct_reflection(r_pr_bag: &UnknownBag) -> Option<Option<ResolvedReflection>> {
+    let effect_lst_bytes = r_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    Some(reflection_in_effect_lst_text(text))
+}
+
+/// [`run_direct_reflection`]'s list-style sibling: a placeholder shape's own `a:lstStyle` level `a:defRPr/a:effectLst` (the same two-level `Option` contract).
+#[must_use]
+pub fn lst_style_level_reflection(
+    body_bag: &UnknownBag,
+    level: u8,
+) -> Option<Option<ResolvedReflection>> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(text, &lvl_tag)?;
+    let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
+    let lvl_text = &text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let effect_lst_start = find_tag_start(def_rpr_text, "effectLst")?;
+    let effect_lst_end = find_tag_close(def_rpr_text, effect_lst_start, "effectLst")?;
+    Some(reflection_in_effect_lst_text(
+        &def_rpr_text[effect_lst_start..effect_lst_end],
+    ))
+}
+
+/// [`run_direct_reflection`]'s master `p:txStyles` sibling: the `{title,body,other}Style` level's `a:defRPr/a:effectLst` (the Treck theme's `p:titleStyle`).
+#[must_use]
+pub fn master_tx_style_reflection(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<Option<ResolvedReflection>> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_tag = tx_style_tag_name(ph_type);
+    let style_start = find_tag_start(tx_styles_text, style_tag)?;
+    let style_end = find_tag_close(tx_styles_text, style_start, style_tag)?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let effect_lst_start = find_tag_start(def_rpr_text, "effectLst")?;
+    let effect_lst_end = find_tag_close(def_rpr_text, effect_lst_start, "effectLst")?;
+    Some(reflection_in_effect_lst_text(
+        &def_rpr_text[effect_lst_start..effect_lst_end],
+    ))
+}
+
 /// Fully resolve a shape's outer drop shadow: its own direct
 /// `p:spPr/a:effectLst` first -- **direct properties win full stop**
 /// ([`resolve_shape_line_color_full`]'s own guard, mirrored): any
@@ -11363,6 +11504,124 @@ mod tests {
             master_tx_style_outer_shadow(&master, Some("title"), 0, &map, &scheme),
             None
         );
+    }
+
+    // ---- text reflection (a:reflection in a run's / list level's / master title style's a:effectLst) ----
+
+    /// The Treck theme's title style, verbatim from `Test_Examples/pptx/poi_themes.pptx`'s `ppt/slideMasters/slideMaster5.xml`: a `p:titleStyle` whose level-1 `a:defRPr` carries
+    /// `<a:reflection blurRad="12700" stA="48000" endA="300" endPos="55000" dir="5400000" sy="-90000" algn="bl" rotWithShape="0"/>`. Every attribute not authored takes ECMA's default
+    /// (`stPos` 0, `dist` 0, `fadeDir` 90 degrees, `sx` 100%, no skew), `dir` and `sy` are authored because their defaults (0 degrees, +100%) would be a right-hand, unflipped copy.
+    #[test]
+    fn master_tx_style_reflection_reads_the_real_poi_themes_title_style_entry() {
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="l" rtl="0"><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr kumimoji="0" sz="3600" kern="1200" cap="all" baseline="0"><a:solidFill><a:schemeClr val="tx2"/></a:solidFill><a:effectLst><a:reflection blurRad="12700" stA="48000" endA="300" endPos="55000" dir="5400000" sy="-90000" algn="bl" rotWithShape="0"/></a:effectLst><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr sz="2000"/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let reflection = master_tx_style_reflection(&master, Some("title"), 0)
+            .expect("the master titleStyle's level-1 entry authors an effect list")
+            .expect("and the list holds a reflection");
+        assert_eq!(
+            reflection,
+            ResolvedReflection {
+                blur_emu: 12_700,
+                st_alpha_pct1000: 48_000,
+                st_pos_pct1000: 0,
+                end_alpha_pct1000: 300,
+                end_pos_pct1000: 55_000,
+                dist_emu: 0,
+                dir_60000ths: 5_400_000,
+                fade_dir_60000ths: 5_400_000,
+                sx_pct1000: 100_000,
+                sy_pct1000: -90_000,
+                skew_60000ths: (0, 0),
+                algn_bottom: true,
+            }
+        );
+        assert!(reflection.is_modelled());
+        assert_eq!(
+            master_tx_style_reflection(&master, Some("ctrTitle"), 0).flatten(),
+            Some(reflection),
+            "a ctrTitle shares the title list"
+        );
+        assert_eq!(
+            master_tx_style_reflection(&master, Some("body"), 0),
+            None,
+            "the bodyStyle authors no effect list: the title's must not leak into it, and the search goes on"
+        );
+    }
+
+    /// A reflection whose `@dir` / `@sy` stay at ECMA's defaults is a right-hand, unflipped copy: recognised, never modelled (the painter only draws the downward mirror image).
+    #[test]
+    fn a_reflection_with_default_direction_and_scale_is_not_modelled() {
+        let reflection = reflection_in_effect_lst_text(r#"<a:effectLst><a:reflection blurRad="6350" stA="52000" endPos="35000"/></a:effectLst>"#)
+            .expect("parses");
+        assert_eq!(
+            (reflection.dir_60000ths, reflection.sy_pct1000),
+            (0, 100_000)
+        );
+        assert!(!reflection.is_modelled());
+        let skewed = reflection_in_effect_lst_text(
+            r#"<a:effectLst><a:reflection dir="5400000" sy="-100000" kx="-2000000" algn="bl"/></a:effectLst>"#,
+        )
+        .expect("parses");
+        assert!(!skewed.is_modelled(), "a skewed reflection is not modelled");
+        let top = reflection_in_effect_lst_text(
+            r#"<a:effectLst><a:reflection dir="5400000" sy="-100000" algn="tl"/></a:effectLst>"#,
+        )
+        .expect("parses");
+        assert!(
+            !top.is_modelled(),
+            "a top-aligned reflection is not modelled"
+        );
+        assert_eq!(reflection_in_effect_lst_text("<a:effectLst/>"), None);
+    }
+
+    /// The run's own effect list ends the search: an `a:effectLst` REPLACES every inherited effect (`Some(None)` = "this run has a list and it holds no reflection"), where no list at all
+    /// (`None`) lets the placeholder and master tiers speak.
+    #[test]
+    fn run_direct_reflection_tells_no_list_from_an_empty_one_from_a_reflection() {
+        assert_eq!(
+            run_direct_reflection(&bag_with(
+                br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#
+            )),
+            None
+        );
+        assert_eq!(
+            run_direct_reflection(&bag_with(br#"<a:effectLst/>"#)),
+            Some(None)
+        );
+        assert_eq!(
+            run_direct_reflection(&bag_with(br#"<a:effectLst><a:outerShdw blurRad="1" dist="1" dir="0"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>"#)),
+            Some(None),
+            "a shadow-only list holds no reflection and still replaces the inherited one"
+        );
+        let own = run_direct_reflection(&bag_with(
+            br#"<a:effectLst><a:reflection blurRad="0" stA="60000" endPos="40000" dist="25400" dir="5400000" sy="-100000" algn="bl"/></a:effectLst>"#,
+        ))
+        .expect("a list")
+        .expect("with a reflection");
+        assert_eq!(
+            (own.st_alpha_pct1000, own.end_pos_pct1000, own.dist_emu),
+            (60_000, 40_000, 25_400)
+        );
+        assert!(own.is_modelled());
+    }
+
+    /// A placeholder shape's own list-style level carries it the same way.
+    #[test]
+    fn lst_style_level_reflection_reads_a_placeholder_lst_style_level_entry() {
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:effectLst><a:reflection stA="30000" dir="5400000" sy="-100000" algn="bl"/></a:effectLst></a:defRPr></a:lvl1pPr><a:lvl2pPr><a:defRPr/></a:lvl2pPr></a:lstStyle>"#,
+        );
+        let reflection = lst_style_level_reflection(&bag, 0)
+            .expect("level 1 authors a list")
+            .expect("with a reflection");
+        assert_eq!(reflection.st_alpha_pct1000, 30_000);
+        assert_eq!(
+            lst_style_level_reflection(&bag, 1),
+            None,
+            "level 2 has a defRPr and no effect list"
+        );
+        assert_eq!(lst_style_level_reflection(&bag, 5), None, "no entry at all");
     }
 
     // ---- soft edge (a:softEdge@rad direct / p:style/a:effectRef) ----

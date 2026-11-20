@@ -818,6 +818,9 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// This run's `a:reflection` text effect ([`ReflectionPaint`]), or `None` (every run but a Treck-style title): [`crate::render::paint_glyph_run`] paints the mirrored, faded copy of each
+    /// glyph immediately before the glyph itself, after its shadow. Only an upright, unwarped run draws one.
+    pub reflection: Option<ReflectionPaint>,
     /// This run's own resolved `a:rPr/a:highlight` color
     /// (`xenon_core::text::ResolvedTextRun::highlight`), or `None` for
     /// the overwhelmingly common case of a run with no highlight at all.
@@ -1407,6 +1410,68 @@ pub struct ShadowPaint {
     /// `xenon_core::theme::ResolvedOuterShadow`'s own `algn_bottom` for why
     /// only the vertical half can matter to these two).
     pub algn_bottom: bool,
+}
+
+/// One run's resolved `a:reflection` TEXT effect (`xenon_core::theme::ResolvedReflection`, already scaled for the run's size by `xenon_core::render`): PowerPoint mirrors each line of the
+/// run's text about its baseline and fades the copy with a linear alpha ramp ([`crate::render`]'s `paint_glyph_reflection`; the rule, measured on `tools/ppt-calibration/
+/// gen_text_reflection_decks.py`, is rule 55 of `docs/PROGRESS.md`). Only a downward, bottom-aligned, flipped reflection reaches this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflectionPaint {
+    /// The blur radius, EMU, already scaled by the text-effect law of a run's shadow (`xenon_core::render::text_effect_scale_ppm`: sigma = a third of it).
+    pub blur_emu: i64,
+    /// The gap between the baseline and the top of the mirror image, EMU, already scaled by the run's size (`dist` x size in points x 11/192).
+    pub gap_emu: i64,
+    /// The fade length `L`, EMU: the line's baseline below the top of its line box, PowerPoint's ascent portion of the line (`xenon_core::text::line_box_ascent_ratio_at_spacing_pct1000` x the size).
+    pub fade_len_emu: i64,
+    /// `a:reflection@stA` / `@stPos` / `@endA` / `@endPos`, Pct1000: the ramp's alpha and position at its start and end (the alpha is held outside them).
+    pub st_alpha_pct1000: i32,
+    /// See [`Self::st_alpha_pct1000`].
+    pub st_pos_pct1000: i32,
+    /// See [`Self::st_alpha_pct1000`].
+    pub end_alpha_pct1000: i32,
+    /// See [`Self::st_alpha_pct1000`].
+    pub end_pos_pct1000: i32,
+    /// `a:reflection@sy` as a POSITIVE Pct1000 (`100_000` a mirror of the text's own height, `90_000` nine tenths of it): the mirror image's vertical scale.
+    pub scale_pct1000: i32,
+}
+
+/// A reflection's alpha ramp in DEVICE rows: `u` runs 0 -> 1 from `y_start` to `y_end`, the alpha is `st_alpha` up to `st_pos`, falls linearly to `end_alpha` at `end_pos` and stays there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReflectionRamp {
+    /// The device y where `u = 0`.
+    pub y_start: f32,
+    /// The device y where `u = 1`.
+    pub y_end: f32,
+    /// Alpha (0..=1) at and before `st_pos`.
+    pub st_alpha: f32,
+    /// `u` where the ramp starts falling.
+    pub st_pos: f32,
+    /// Alpha (0..=1) at and beyond `end_pos`.
+    pub end_alpha: f32,
+    /// `u` where the ramp stops falling.
+    pub end_pos: f32,
+}
+
+impl ReflectionRamp {
+    /// The ramp's alpha at device row centre `y`.
+    #[must_use]
+    pub fn alpha_at(&self, y: f32) -> f32 {
+        let span = self.y_end - self.y_start;
+        let u = if span > 0.0 {
+            (y - self.y_start) / span
+        } else {
+            1.0
+        };
+        if u <= self.st_pos {
+            self.st_alpha
+        } else if u >= self.end_pos {
+            self.end_alpha
+        } else {
+            self.st_alpha
+                + (self.end_alpha - self.st_alpha) * (u - self.st_pos)
+                    / (self.end_pos - self.st_pos)
+        }
+    }
 }
 
 /// One shape's resolved `a:glow` effect (`xenon_core::theme::
@@ -2474,6 +2539,20 @@ impl TinySkiaBackend {
         }
     }
 
+    /// Paint one MIRRORED glyph outline as a text reflection: its coverage (blurred by `sigma` when that is positive) times `ramp`'s alpha at each device row, in `color`. Same
+    /// reasoning as [`Self::fill_glyph_path_blurred_shadow`] for being an inherent method: the only caller ([`crate::render::paint_glyph_reflection`]) holds a concrete backend.
+    pub(crate) fn fill_glyph_path_reflected(
+        &mut self,
+        path: &GlyphPath,
+        color: Rgba8,
+        sigma: f32,
+        ramp: &ReflectionRamp,
+    ) {
+        if let Some(pixmap) = self.pixmap.as_mut() {
+            fill_glyph_path_reflected(pixmap, path, color, sigma, ramp);
+        }
+    }
+
     /// The one place a [`PathGradient`] becomes paint, shared by all four
     /// `fill_quad*_path_gradient` methods: they differ only in which
     /// outline they build, never in how the gradient itself is realized,
@@ -2884,6 +2963,123 @@ pub(crate) fn fill_glyph_path_blurred(
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
                     (f32::from(s) * a + f32::from(d) * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            let out_a = a + (f32::from(d.alpha()) / 255.0) * (1.0 - a);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let out_a8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            if let Some(px) = tiny_skia::ColorU8::from_rgba(
+                blend(color.r, d.red()),
+                blend(color.g, d.green()),
+                blend(color.b, d.blue()),
+                out_a8,
+            )
+            .premultiply()
+            .into()
+            {
+                dst[idx] = px;
+            }
+        }
+    }
+}
+
+/// [`fill_glyph_path_blurred`]'s sibling for a text REFLECTION: the glyph's coverage, blurred when `sigma` is positive (an unblurred mirror image is plain anti-aliased coverage), is
+/// multiplied by `ramp.alpha_at(row centre)` and composited over `pixmap` in `color` -- straight-alpha source-over by hand, the same arithmetic as [`fill_glyph_path_blurred`]. A degenerate
+/// outline or an outline entirely outside the target paints nothing.
+pub(crate) fn fill_glyph_path_reflected(
+    pixmap: &mut Pixmap,
+    path: &GlyphPath,
+    color: Rgba8,
+    sigma: f32,
+    ramp: &ReflectionRamp,
+) {
+    if color.a == 0 {
+        return;
+    }
+    let Some(sk_path) = glyph_sk_path(path) else {
+        return;
+    };
+    let sigma = if sigma.is_finite() && sigma > 0.0 {
+        sigma
+    } else {
+        0.0
+    };
+    let radius = if sigma > 0.0 {
+        (sigma * 3.0).ceil().max(1.0)
+    } else {
+        0.0
+    };
+    let bounds = sk_path.bounds();
+    let x0 = (bounds.left() - radius).floor();
+    let y0 = (bounds.top() - radius).floor();
+    let w = (bounds.right() + radius).ceil() - x0;
+    let h = (bounds.bottom() + radius).ceil() - y0;
+    if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
+        return;
+    }
+    const MAX_SCRATCH_PX: f32 = 4096.0;
+    if w > MAX_SCRATCH_PX || h > MAX_SCRATCH_PX {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (sw, sh) = (w as u32, h as u32);
+    let Some(mut scratch) = Pixmap::new(sw, sh) else {
+        return;
+    };
+    let mut mask_paint = Paint::default();
+    mask_paint.set_color_rgba8(255, 255, 255, 255);
+    mask_paint.anti_alias = true;
+    scratch.fill_path(
+        &sk_path,
+        &mask_paint,
+        FillRule::Winding,
+        Transform::from_translate(-x0, -y0),
+        None,
+    );
+    let mut cov: Vec<f32> = scratch
+        .data()
+        .chunks_exact(4)
+        .map(|px| f32::from(px[3]) / 255.0)
+        .collect();
+    if sigma > 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        gaussian_blur_alpha(&mut cov, sw as usize, sh as usize, sigma, radius as usize);
+    }
+    let peak = f32::from(color.a) / 255.0;
+    let (pw, ph) = (i64::from(pixmap.width()), i64::from(pixmap.height()));
+    let dst = pixmap.pixels_mut();
+    #[allow(clippy::cast_possible_truncation)]
+    let (origin_x, origin_y) = (x0 as i64, y0 as i64);
+    for sy in 0..i64::from(sh) {
+        let ty = sy + origin_y;
+        if ty < 0 || ty >= ph {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let row_alpha = ramp.alpha_at(ty as f32 + 0.5) * peak;
+        if row_alpha <= 0.0 {
+            continue;
+        }
+        for sx in 0..i64::from(sw) {
+            let tx = sx + origin_x;
+            if tx < 0 || tx >= pw {
+                continue;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            let a = cov[(sy as usize) * (sw as usize) + sx as usize] * row_alpha;
+            if a <= 0.0 {
+                continue;
+            }
+            let a = a.min(1.0);
+            #[allow(clippy::cast_sign_loss)]
+            let idx = (ty * pw + tx) as usize;
+            let d = dst[idx].demultiply();
+            let blend = |s: u8, d: u8| -> u8 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    (f32::from(s) * a + f32::from(d) * (1.0 - a))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
                 }
             };
             let out_a = a + (f32::from(d.alpha()) / 255.0) * (1.0 - a);
@@ -6998,6 +7194,100 @@ mod tests {
         assert_eq!(
             mapped.corners,
             [(2.0, 0.0), (2.0, 20.0), (0.0, 20.0), (0.0, 0.0)]
+        );
+    }
+
+    /// A text reflection's alpha ramp, on the Treck title's own setting (`stA` 48%, `endA` 0.3%, `endPos` 55%) and on a two-sided one (80% -> 20% over 20..80%): the alpha is held
+    /// outside the span, falls linearly inside it, and the end alpha is HELD past `endPos` (measured: a 50% `endA` stays at 50% to the end of the mirror image).
+    #[test]
+    fn a_reflection_ramp_holds_its_start_alpha_falls_linearly_and_holds_its_end_alpha() {
+        let treck = ReflectionRamp {
+            y_start: 100.0,
+            y_end: 200.0,
+            st_alpha: 0.48,
+            st_pos: 0.0,
+            end_alpha: 0.003,
+            end_pos: 0.55,
+        };
+        assert!(
+            (treck.alpha_at(90.0) - 0.48).abs() < 1e-6,
+            "before the start the start alpha holds"
+        );
+        assert!((treck.alpha_at(100.0) - 0.48).abs() < 1e-6);
+        assert!(
+            (treck.alpha_at(127.5) - 0.2415).abs() < 1e-4,
+            "halfway down the span the alpha is halfway"
+        );
+        assert!((treck.alpha_at(155.0) - 0.003).abs() < 1e-6);
+        assert!(
+            (treck.alpha_at(190.0) - 0.003).abs() < 1e-6,
+            "past endPos the end alpha holds"
+        );
+        let two_sided = ReflectionRamp {
+            y_start: 0.0,
+            y_end: 100.0,
+            st_alpha: 0.8,
+            st_pos: 0.2,
+            end_alpha: 0.2,
+            end_pos: 0.8,
+        };
+        for (y, want) in [(10.0, 0.8), (50.0, 0.5), (90.0, 0.2)] {
+            assert!((two_sided.alpha_at(y) - want).abs() < 1e-6, "y {y}: {want}");
+        }
+    }
+
+    /// [`fill_glyph_path_reflected`] multiplies a glyph's coverage by the ramp's alpha at each row centre: a solid black 10 x 10 square on white, ramp 1 -> 0 down its own height, reads
+    /// `255 (1 - alpha)` row by row; a blur spreads it past its edge where an unblurred one stops dead.
+    #[test]
+    fn fill_glyph_path_reflected_scales_a_solid_square_by_each_rows_ramp_alpha() {
+        let square = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(2.0, 10.0),
+                GlyphPathCommand::LineTo(12.0, 10.0),
+                GlyphPathCommand::LineTo(12.0, 20.0),
+                GlyphPathCommand::LineTo(2.0, 20.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let ramp = ReflectionRamp {
+            y_start: 10.0,
+            y_end: 20.0,
+            st_alpha: 1.0,
+            st_pos: 0.0,
+            end_alpha: 0.0,
+            end_pos: 1.0,
+        };
+        let render = |sigma: f32| {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(16, 24, Rgba8::WHITE).expect("alloc ok");
+            backend.fill_glyph_path_reflected(&square, Rgba8::BLACK, sigma, &ramp);
+            backend.end().expect("end ok")
+        };
+        let sharp = render(0.0);
+        let gray = |buf: &RgbaBuf, x: usize, y: usize| buf.pixels[(y * 16 + x) * 4];
+        // row centres 10.5, 15.5, 19.5: alpha 0.95, 0.45, 0.05
+        for (y, want) in [(10usize, 12.75f32), (15, 140.25), (19, 242.25)] {
+            let got = f32::from(gray(&sharp, 6, y));
+            assert!(
+                (got - want).abs() <= 2.0,
+                "row {y}: the ramp's alpha gives {want}, painted {got}"
+            );
+        }
+        assert_eq!(
+            gray(&sharp, 6, 9),
+            255,
+            "above the square nothing is painted"
+        );
+        assert_eq!(gray(&sharp, 6, 20), 255, "below it nothing is painted");
+        assert_eq!(
+            gray(&sharp, 13, 12),
+            255,
+            "an unblurred copy stops at the square's edge"
+        );
+        let blurred = render(2.0);
+        assert!(
+            gray(&blurred, 13, 12) < 255,
+            "a blurred copy spreads past it"
         );
     }
 
