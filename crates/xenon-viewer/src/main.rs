@@ -3843,33 +3843,35 @@ mod tests {
         assert!(body("function paintOverlay() {").contains("setChildren(ov, boxes);"));
     }
 
-    /// **Up and Down change slides: Up is next, Down is previous.** Asked for
-    /// in those words -- "up - next slide, down - before slide" -- which is
-    /// the opposite way round from the strip's top-to-bottom order, so the
-    /// direction is pinned here against a well-meant "fix". With a shape
-    /// selected the arrows still move the shape; in a text field they are
-    /// the field's own; in the slide show they page the same way.
+    /// **Up and Down change slides: Down is next, Up is previous.** First
+    /// asked for the other way round ("up - next slide, down - before
+    /// slide"), then settled: "flip it so down is next and up is previous"
+    /// -- which is also the way the strip runs. With a shape selected the
+    /// arrows still move the shape; in a text field they are the field's
+    /// own; in the slide show they page the same way.
     #[test]
-    fn up_is_the_next_slide_and_down_the_previous() {
+    fn down_is_the_next_slide_and_up_the_previous() {
         assert!(UI_HTML.contains(
-            r#"case "ArrowRight": case "ArrowUp":   case "PageDown": showSlide(current + 1); break;"#
+            r#"case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1); break;"#
         ));
         assert!(UI_HTML.contains(
-            r#"case "ArrowLeft":  case "ArrowDown": case "PageUp":   showSlide(current - 1); break;"#
+            r#"case "ArrowLeft":  case "ArrowUp":   case "PageUp":   showSlide(current - 1); break;"#
         ));
         // The slide show pages the same way round.
         assert!(UI_HTML.contains(
-            r#"case "ArrowRight": case "ArrowUp": case "PageDown": case " ": case "Enter": presentNext(); break;"#
+            r#"case "ArrowRight": case "ArrowDown": case "PageDown": case " ": case "Enter": presentNext(); break;"#
         ));
-        assert!(UI_HTML.contains(r#"case "ArrowLeft": case "ArrowDown": case "PageUp": case "Backspace":"#));
+        assert!(UI_HTML.contains(r#"case "ArrowLeft": case "ArrowUp": case "PageUp": case "Backspace":"#));
         // A selected shape takes the arrows first, and a field before that.
         let keys = UI_HTML.split(r#"document.addEventListener("keydown", (e) => {"#).last().expect("the key handler");
         let field = keys.find("e.target.isContentEditable) return;").expect("fields keep their keys");
         let nudge = keys.find(r#"if (selectedId && e.key.startsWith("Arrow")) {"#).expect("a selected shape is moved");
-        let page = keys.find(r#"case "ArrowRight": case "ArrowUp":   case "PageDown":"#).expect("then paging");
+        let page = keys
+            .find(r#"case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1);"#)
+            .expect("then paging");
         assert!(field < nudge && nudge < page);
         // And the help says so.
-        assert!(UI_HTML.contains("<td>Next / previous slide (with nothing selected)</td>"));
+        assert!(UI_HTML.contains("<td>Previous / next slide (with nothing selected)</td>"));
     }
 
     /// **The box being typed in is the colour of what is behind it.**
