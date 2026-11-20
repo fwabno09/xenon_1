@@ -192,6 +192,15 @@ fitted 35.7 / 61.55 / 92.9 px at 28 / 48 / 72 pt Arial, rms 0.002 of alpha over 
 starts at `gap (1 - |sy| / 2)` and ends at `gap + |sy| L`. A reflection on the SHAPE of a no-fill text box mirrors the whole box about its bottom edge instead (not modelled). Carried by
 `xenon_core::render::run_reflection_paint` and `xenon_raster::render::paint_glyph_reflection`.
 
+Ring WordArt (`gen_warp_decks.py OUT warp_cases_ring.json`, `report_warp_ring.py EXPORT_DIR warp_cases_ring.json`): `textRingInside` / `textRingOutside` frames holding a row of bold
+`I` bars and `.` dots, over frame sizes, `adj` values and strings with and without leading / trailing spaces. The two guide paths are ONE ellipse (half-width `w / 2`, half-height
+`r = adj h / 200000`) against the frame's top and against its bottom, so the line's band is `h - 2r` high (121 / 61 / 151 / 3 px of 300 at `adj` 60000 / 80000 / 50000 / 99000); the line is
+spread round the perimeter BY ARC LENGTH (bars evenly spaced along the arc: not in angle, not in x), its first half on the far arc and its second half mirrored on the near one
+(`textRingOutside` the other way round); "the line" is its ink from the first letter's left edge to the last letter's right edge, a leading or trailing space counting for its whole
+advance. One thing has no rule: PowerPoint spreads the line over the whole perimeter or over 48/49 of it, each path on its own (`u_bottom / u_top` is one of 0.9799 / 1.0000 / 1.0207 --
+700 x 300 leans one way, 700 x 301 not at all, 500 x 200 the other way), so the letters lean by up to 2% of the perimeter. The engine takes 48/49 on both paths (the commoner state, and the
+one both rings of `lo_sd_tdf114848` slide 2 are in): `xenon_raster::backend::RingWarp`.
+
 Line references (`gen_line_ref_decks.py`, `report_line_ref.py`): twelve filled rectangles under no `p:style`, `lnRef idx="0"`, `"1"` and `"2"` (the
 last two name a green), each with an `a:ln` that states only a width, a dash, a join or line ends, or none. PowerPoint draws no outline on any
 box without a style or with `idx="0"` -- ECMA's "no line" slot -- whatever its `a:ln` states about geometry, and draws the green one, at the

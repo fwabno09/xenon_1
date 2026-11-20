@@ -1,0 +1,296 @@
+[
+ {
+  "name": "in_back",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_front",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "............IIIIIIIIIIII"
+ },
+ {
+  "name": "out_first",
+  "prst": "textRingOutside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "out_second",
+  "prst": "textRingOutside",
+  "w": 700,
+  "h": 300,
+  "text": "............IIIIIIIIIIII"
+ },
+ {
+  "name": "in_adj80",
+  "prst": "textRingInside",
+  "adj": 80000,
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_adj50",
+  "prst": "textRingInside",
+  "adj": 50000,
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_adj99",
+  "prst": "textRingInside",
+  "adj": 99000,
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_500x200",
+  "prst": "textRingInside",
+  "w": 500,
+  "h": 200,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_word",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "Ring Inside"
+ },
+ {
+  "name": "out_word",
+  "prst": "textRingOutside",
+  "w": 700,
+  "h": 300,
+  "text": "Ring outside"
+ },
+ {
+  "name": "in_H",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "HHHHHHHHHH"
+ },
+ {
+  "name": "in_2lines",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "lines": [
+   "IIIIIIIIIIII",
+   "HHHHHH"
+  ]
+ },
+ {
+  "name": "in_4",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIII"
+ },
+ {
+  "name": "in_8",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIII"
+ },
+ {
+  "name": "out_4",
+  "prst": "textRingOutside",
+  "w": 700,
+  "h": 300,
+  "text": "IIII"
+ },
+ {
+  "name": "in_6_reg",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIII",
+  "bold": 0
+ },
+ {
+  "name": "in_4_times",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIII",
+  "face": "Times New Roman",
+  "bold": 0
+ },
+ {
+  "name": "in_lead_space",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": " IIII "
+ },
+ {
+  "name": "in_700x300_60000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_700x300_50000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "adj": 50000
+ },
+ {
+  "name": "in_700x300_70000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_700x300_80000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "adj": 80000
+ },
+ {
+  "name": "in_700x300_90000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "adj": 90000
+ },
+ {
+  "name": "in_500x200_60000",
+  "prst": "textRingInside",
+  "w": 500,
+  "h": 200,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_500x200_70000",
+  "prst": "textRingInside",
+  "w": 500,
+  "h": 200,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_297x97_60000",
+  "prst": "textRingInside",
+  "w": 297,
+  "h": 97,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_297x97_70000",
+  "prst": "textRingInside",
+  "w": 297,
+  "h": 97,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_600x150_60000",
+  "prst": "textRingInside",
+  "w": 600,
+  "h": 150,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_600x150_70000",
+  "prst": "textRingInside",
+  "w": 600,
+  "h": 150,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_400x300_60000",
+  "prst": "textRingInside",
+  "w": 400,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_400x300_70000",
+  "prst": "textRingInside",
+  "w": 400,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_640x240_60000",
+  "prst": "textRingInside",
+  "w": 640,
+  "h": 240,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_640x240_70000",
+  "prst": "textRingInside",
+  "w": 640,
+  "h": 240,
+  "text": "IIIIIIIIIIII............",
+  "adj": 70000
+ },
+ {
+  "name": "in_700x300_55000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "adj": 55000,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_700x300_65000",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "adj": 65000,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_700x301",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 301,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_701x300",
+  "prst": "textRingInside",
+  "w": 701,
+  "h": 300,
+  "text": "IIIIIIIIIIII............"
+ },
+ {
+  "name": "in_700x300_sz36",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIII............",
+  "sz": 36
+ },
+ {
+  "name": "in_700x300_24I",
+  "prst": "textRingInside",
+  "w": 700,
+  "h": 300,
+  "text": "IIIIIIIIIIIIIIIIIIIIIIII"
+ }
+]

@@ -2917,9 +2917,27 @@ fn paint_scene(
         let mut line_baselines: Vec<(u32, f32)> = Vec::new();
         let top_frac_sub = shape_top_frac_sub(quad_px, quad_subpx);
         let left_frac_sub = shape_left_frac_sub(quad_px, quad_subpx);
-        for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
+        let shape_runs: Vec<&GlyphRunPaint> = glyph_runs
+            .iter()
+            .filter(|(id, _)| *id == src.id)
+            .map(|(_, run)| run)
+            .collect();
+        let mut ring_line = RingLine::default();
+        for (k, run) in shape_runs.iter().copied().enumerate() {
             let same_line = current_line == Some(run.line_index);
             let start_pen_x = if same_line { pen_x } else { None };
+            if !same_line {
+                // A ring spreads the WHOLE line along its path, so the run that starts a line is told how much advance the line's other runs add after it (a trailing run
+                // of one space is `lo_sd_tdf114848` slide 2's own case) and hands the extent it works out on to them.
+                ring_line = RingLine {
+                    tail_advance_emu: shape_runs[k + 1..]
+                        .iter()
+                        .take_while(|next| next.line_index == run.line_index)
+                        .flat_map(|next| next.glyphs.iter())
+                        .fold(0i64, |acc, g| acc.saturating_add(g.x_advance)),
+                    extent: None,
+                };
+            }
             // A continuing same-line run inherits this line's own pen
             // *and* its baseline. A `baseline_from_line_index` run
             // inherits only the BASELINE -- it still starts its own pen
@@ -2950,6 +2968,7 @@ fn paint_scene(
                 metafile_faces,
                 top_frac_sub,
                 left_frac_sub,
+                &mut ring_line,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -4740,7 +4759,7 @@ fn paint_glyph_shadow(
     outline: Option<crate::backend::GlyphWarp>,
     shadow: &ShadowPaint,
     scale_fx: i64,
-    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    warp: Option<LineWarp>,
     frame_w: f32,
     frame_h: f32,
 ) {
@@ -4896,14 +4915,26 @@ fn symbol_bullet_path_at(
 /// own borrowed `path` in that case.
 fn warped(
     path: &crate::backend::GlyphPath,
-    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    warp: Option<LineWarp>,
     frame_w: f32,
     frame_h: f32,
 ) -> Option<crate::backend::GlyphPath> {
-    let (band, box_top, box_height) = warp?;
+    let (band, box_top, box_height, ink_x) = warp?;
     Some(crate::backend::warp_glyph_path(
-        path, band, box_top, box_height, frame_w, frame_h,
+        path, band, box_top, box_height, ink_x, frame_w, frame_h,
     ))
+}
+
+/// One line's WordArt warp as [`paint_glyph_run`] hands it to [`warped`]: the band, the line's ink top and height (what the envelope stretches), and -- for the ring presets, which
+/// spread the ink along a path -- its ink left edge and width.
+type LineWarp = (crate::backend::TextWarpBand, f32, f32, Option<(f32, f32)>);
+
+/// What the runs of one line share when the line is wrapped round a ring ([`crate::backend::TextWarpPreset::RingInside`]): the advance the runs after the line's first add
+/// to it, and the line's whole horizontal extent (left edge and width) once the first run has measured it.
+#[derive(Debug, Clone, Copy, Default)]
+struct RingLine {
+    tail_advance_emu: i64,
+    extent: Option<(f32, f32)>,
 }
 
 /// Fill one already-device-space glyph outline: with this run's own
@@ -5288,6 +5319,7 @@ fn paint_glyph_run(
     metafile_faces: &dyn crate::wmf::WmfFaces,
     top_frac_sub: i64,
     left_frac_sub: i64,
+    ring_line: &mut RingLine,
 ) -> (f32, f32) {
     // This run own horizontal glyph stretch (`GlyphRunPaint::
     // width_scale_pct1000`): `1.0` for every metric-identical
@@ -5584,34 +5616,84 @@ fn paint_glyph_run(
     // by a zero-height box. An inert warp paints the ordinary straight
     // baseline, which is exactly what this function did before warps
     // existed, and for a run that paints no ink it is also invisible.
-    let warp = run.warp.and_then(|band| {
+    let warp: Option<LineWarp> = run.warp.and_then(|band| {
         let mut ink: Option<(f32, f32)> = None;
+        // A ring spreads the line's ink along its path, so it wants the ink's left and right edges too: this pass does walk the pen for it (an unsnapped walk, the one a warped
+        // run is painted with below).
+        let ring = matches!(
+            band.preset,
+            crate::backend::TextWarpPreset::RingInside
+                | crate::backend::TextWarpPreset::RingOutside
+        );
+        let mut ink_x: Option<(f32, f32)> = None;
+        let mut walked_emu: i64 = 0;
         for glyph in &run.glyphs {
-            let Ok(glyph_id) = u16::try_from(glyph.glyph_id) else {
-                continue;
-            };
-            #[allow(clippy::cast_precision_loss)]
-            let origin_y = glyph_baseline_y - emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
-            let Some(path) = crate::glyph::glyph_path_at(
-                resolved_font_bytes,
-                glyph_id,
-                ppem,
-                0.0,
-                origin_y,
-                apply_faux_italic,
-                glyph_x_scale,
-            ) else {
-                continue;
-            };
-            if let Some((top, bottom)) = crate::backend::glyph_path_vertical_ink(&path) {
+            let glyph_left = run_start_x + advance_subpx_to_px(walked_emu, scale_fx);
+            walked_emu = walked_emu.saturating_add(glyph.x_advance);
+            let glyph_right = run_start_x + advance_subpx_to_px(walked_emu, scale_fx);
+            let path = u16::try_from(glyph.glyph_id).ok().and_then(|glyph_id| {
+                #[allow(clippy::cast_precision_loss)]
+                let origin_y = glyph_baseline_y - emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
+                crate::glyph::glyph_path_at(
+                    resolved_font_bytes,
+                    glyph_id,
+                    ppem,
+                    0.0,
+                    origin_y,
+                    apply_faux_italic,
+                    glyph_x_scale,
+                )
+            });
+            if let Some((top, bottom)) = path
+                .as_ref()
+                .and_then(crate::backend::glyph_path_vertical_ink)
+            {
                 ink = Some(match ink {
                     Some((t, b)) => (t.min(top), b.max(bottom)),
                     None => (top, bottom),
                 });
             }
+            if ring {
+                // a letter counts from its ink edges, a space (no ink) for its whole advance: PowerPoint's ring spreads " IIII " over the six advances and "IIII" over the
+                // four letters' ink
+                #[allow(clippy::cast_precision_loss)]
+                let at = glyph_left + emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
+                let (left, right) = path
+                    .as_ref()
+                    .and_then(crate::backend::glyph_path_horizontal_ink)
+                    .map_or((glyph_left, glyph_right), |(l, r)| (at + l, at + r));
+                ink_x = Some(match ink_x {
+                    Some((l, r)) => (l.min(left), r.max(right)),
+                    None => (left, right),
+                });
+            }
         }
+        // the line's extent, not this run's: a run that continues a line takes the one its first run worked out, and the first run adds the advance of the runs after it
+        let ink_x = if !ring {
+            None
+        } else if let Some(extent) = ring_line.extent {
+            Some(extent)
+        } else {
+            let line_end = run_start_x
+                + advance_subpx_to_px(
+                    walked_emu.saturating_add(ring_line.tail_advance_emu),
+                    scale_fx,
+                );
+            let extent = ink_x
+                .map(|(left, right)| {
+                    if ring_line.tail_advance_emu > 0 {
+                        (left, right.max(line_end))
+                    } else {
+                        (left, right)
+                    }
+                })
+                .filter(|&(left, right)| right > left)
+                .map(|(left, right)| (left, right - left));
+            ring_line.extent = extent;
+            extent
+        };
         ink.filter(|&(top, bottom)| bottom > top)
-            .map(|(top, bottom)| (band, top, bottom - top))
+            .map(|(top, bottom)| (band, top, bottom - top, ink_x))
     });
     let mut pen_x = run_start_x;
     let mut pen_advance_emu: i64 = 0;
@@ -9935,6 +10017,120 @@ mod tests {
         assert_eq!((ramp.y_start, ramp.y_end), (135.0, 250.0));
         let ramp = reflection_ramp(&paint(22, 50_000), 0.0, 0.0, SCALE_FX_ONE);
         assert_eq!((ramp.y_start, ramp.y_end), (16.5, 68.5));
+    }
+
+    /// A ring (`a:prstTxWarp prst="textRingInside"`) spreads the WHOLE LINE round its path, whatever runs the line is made of, and a trailing space counts for its advance:
+    /// four Ahem squares alone go right round a 200 x 100 frame (the fourth ends at the left vertex), and the same four followed by a second run of one space stop a fifth of
+    /// the way short of it -- `lo_sd_tdf114848` slide 2's own "Ring Inside" + " ". The first half of the line stands on the far arc (ink in the top rows), the second on the
+    /// near one (ink in the bottom rows).
+    #[test]
+    fn a_ring_line_is_spread_over_all_of_its_runs_and_a_trailing_space_counts() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200 x 100 px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
+            notes: vec![],
+            child_space_scales: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 3750i32; // a 50px em: four advances fill the frame's 200px
+        let glyph_of = |ch: char| {
+            use skrifa::MetadataProvider;
+            let glyph_id = skrifa::FontRef::new(font_test_data::AHEM)
+                .expect("Ahem parses")
+                .charmap()
+                .map(ch)
+                .expect("Ahem maps the character")
+                .to_u32();
+            xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id,
+                x_advance: xenon_layout::shape::advance_to_emu(
+                    i64::from(upem),
+                    i64::from(sz_centipt),
+                    upem,
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            }
+        };
+        let run_of = |text: &str| GlyphRunPaint {
+            width_scale_pct1000: 100_000,
+            glyph_zones: None,
+            italic_correction: None,
+            outline_fit: None,
+            text_top_emu: 0,
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            baseline_from_line_index: None,
+            glyphs: text.chars().map(glyph_of).collect(),
+            reflection: None,
+            shadow: None,
+            highlight: None,
+            symbol_bullet: None,
+            warp: Some(crate::backend::TextWarpBand {
+                preset: crate::backend::TextWarpPreset::RingInside,
+                adj: 60_000,
+                band: 0,
+            }),
+            text_image: None,
+            unhinted_synthetic_bold: false,
+        };
+        let pixels = |runs: Vec<(ObjectId, GlyphRunPaint)>| {
+            let png_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &runs,
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf
+        };
+        // the leftmost inked column in the rows only the NEAR arc's band reaches (the ring is 30 px high each way: the far arc's band ends at row 70, at the two vertices)
+        let leftmost_near = |buf: &[u8]| {
+            (0..200usize)
+                .find(|&x| (78..98usize).any(|y| buf[(y * 200 + x) * 4] < 128))
+                .expect("ink on the near arc")
+        };
+        let ink_at = |buf: &[u8], x: usize, y: usize| buf[(y * 200 + x) * 4] < 128;
+        let alone = pixels(vec![(id, run_of("XXXX"))]);
+        let spaced = pixels(vec![(id, run_of("XXXX")), (id, run_of(" "))]);
+        assert!(
+            ink_at(&alone, 60, 20) && ink_at(&spaced, 60, 20),
+            "the first half of the line stands on the far arc"
+        );
+        assert!(
+            ink_at(&alone, 60, 85),
+            "four squares alone: the fourth comes back along the near arc"
+        );
+        let (a, b) = (leftmost_near(&alone), leftmost_near(&spaced));
+        assert!(a <= 14, "four squares alone go right round to the left vertex: leftmost near-arc ink at x = {a}");
+        assert!(
+            (70..=95).contains(&b),
+            "with a trailing space run the line is five advances long and the fourth square stops short of the bottom centre: x = {b}"
+        );
     }
 
     /// A warped run's shadow must ride the SAME envelope its glyph does.

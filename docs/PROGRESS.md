@@ -4,6 +4,35 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **The two RING WordArt warps are drawn (`textRingInside`, `textRingOutside`): the line goes once round a ring, its second half mirrored on the other arc (rule
+  56): the corpus's second-worst slide 7.7346 -> 5.2117, nothing else changed; corpus 485.689 -> 483.166** (branch `fidelity/vertical-glyph-fit`, on the entries
+  below; not merged). **How it was picked**: the loop now works down the WORST slides with a three-column view (`tools/fidelity-loop/side_lo.py`: PowerPoint |
+  LibreOffice | engine, each panel titled with its blur). The two worst are both WordArt: `lo_oox_tdf139618_WordArtBitmapFill` (7.85) and `lo_sd_tdf114848`
+  slide 2 (7.73), eight warped words of which the engine drew the last two, "Ring Inside" and "Ring outside", as plain flat text (a test pinned them as
+  deliberately unmodelled). Copying PowerPoint's own rows over the engine's render, band by band, put 3.37 of that slide's blur in the ring row alone. **Lab**
+  (`tools/ppt-calibration/gen_warp_decks.py` with the new `warp_cases_ring.json`, 39 cases; `report_warp_ring.py`): frames holding a row of bold `I` bars and
+  `.` dots under the two presets, over frame sizes, `adj` values and strings with and without spaces. **Rule 56**: (1) the two guide paths are ONE ellipse
+  (half-width `w / 2`, half-height `r = adj h / 200000`, `adj` pinned to 50000..99000, default 60000) against the frame's top and against its bottom, so the
+  line's band is `h - 2r` high (measured 121 / 61 / 151 / 3 px of 300 at `adj` 60000 / 80000 / 50000 / 99000, 81 of 200); (2) the line is spread round the
+  perimeter BY ARC LENGTH (the bars are evenly spaced along the arc, not in angle and not in x: the first of 24 sits at x = 41.9 of 700, where uniform angle
+  gives 11.9), a point `v` of the way down the line's ink sitting `v` of the way from the top ellipse's point to the bottom one's; `textRingInside` runs over
+  the top first (first half on the far arc, second half coming back mirrored on the near one), `textRingOutside` under the bottom first; (3) "the line" is its
+  ink from the first letter's left edge to the last letter's right edge, a leading or trailing space counting for its whole advance (`" IIII "` is spread over
+  six advances, `"IIII"` over the four bars), across ALL of the line's runs (`lo_sd_tdf114848`'s words are a run of letters plus a run of one space: measured
+  per run the letters went right round and overlapped, 6.21); (4) one thing has NO rule: PowerPoint spreads the line over the whole perimeter or over 48/49 of
+  it, each path on its own (`u_bottom / u_top` is one of 0.9799 / 1.0000 / 1.0207 over 21 frames: 700 x 300 leans one way, 700 x 301 has both paths whole, 701 x
+  300 both short, 500 x 200 leans the other way), so its letters lean by up to 2% of the perimeter; the engine takes 48/49 on both paths, the commoner state (13
+  of 21 top paths, 11 of 21 bottom ones) and the one both of the slide's rings are in (its blur by span: 0.97 5.47, 0.98 5.21, 0.99 5.33, 1.00 5.70). With
+  PowerPoint's own span per path the engine's render of the lab is 1.6 to 4.0 grey levels (mean absolute) from the export, where the first cut (advance-fit,
+  whole perimeter) was 15 to 54. **Code**: `backend.rs` `TextWarpPreset::RingInside` / `RingOutside`, `RingWarp` (the ellipse and its arc-length table),
+  `glyph_path_horizontal_ink`, `warp_glyph_path`'s `ink_x`; raster `render.rs` `LineWarp` (the warp tuple gains the line's extent) and `RingLine` (the paint
+  loop tells a line's first run how much advance its other runs add and hands the extent on); `text.rs` resolves the two presets (`RING_DEFAULT_ADJ`, guide
+  `adj`, one band). **Corpus, all 3,383 points: 3,382 byte-identical, 1 changed**: `lo_sd_tdf114848_s2` 7.7346 -> 5.2117 (LibreOffice 9.94). What is left on
+  that slide, in order: the gradient text fill (PowerPoint's letters run dark-light-dark, the engine's are the mean colour: copying PowerPoint's colours where
+  both have ink was worth 2.07 before this), the text outline (`a:ln` on the runs), and the small white-on-blue caption under the words. **Tests**: 6 new (three
+  `RingWarp` geometry tests and `glyph_path_horizontal_ink` in `backend.rs`, the two-run painter test in `render.rs`, `tests/render_ring_warp_e2e.rs`: six
+  pixels PowerPoint inks and the flat text left white, six the flat words covered and PowerPoint leaves white) and the `text.rs` test that pinned the rings as
+  unmodelled now pins their resolution. Full workspace WITH the corpus linked: 3,621 pass, the same 11 failing names as at the parent (3,615 before).
 - **A run's `a:reflection` is drawn: PowerPoint mirrors each line of the text about its baseline and fades the copy down a linear alpha ramp (rule 55): 2
   slides, both better; corpus 485.986 -> 485.689** (branch `fidelity/vertical-glyph-fit`, on the entries below; not merged). **What it is**: the Treck theme's
   title style (`p:titleStyle/a:lvl1pPr/a:defRPr/a:effectLst/a:reflection`: `blurRad="12700" stA="48000" endA="300" endPos="55000" dir="5400000" sy="-90000"

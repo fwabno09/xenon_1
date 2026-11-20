@@ -4877,6 +4877,8 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         "textCanDown" => TextWarpPreset::CanDown,
         "textTriangle" => TextWarpPreset::Triangle,
         "textTriangleInverted" => TextWarpPreset::TriangleInverted,
+        "textRingInside" => TextWarpPreset::RingInside,
+        "textRingOutside" => TextWarpPreset::RingOutside,
         _ => return None,
     };
     // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`, or `adj1` for the six
@@ -4891,6 +4893,7 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
         TextWarpPreset::DoubleWave1 | TextWarpPreset::Wave4 => DOUBLE_WAVE_DEFAULT_ADJ,
         TextWarpPreset::CanUp | TextWarpPreset::CanDown => CAN_DEFAULT_ADJ,
         TextWarpPreset::Triangle | TextWarpPreset::TriangleInverted => TRIANGLE_DEFAULT_ADJ,
+        TextWarpPreset::RingInside | TextWarpPreset::RingOutside => RING_DEFAULT_ADJ,
     });
     Some((preset, adj))
 }
@@ -4905,7 +4908,9 @@ fn warp_adj_guide_name(preset: TextWarpPreset) -> &'static str {
     match preset {
         TextWarpPreset::DeflateInflate
         | TextWarpPreset::Triangle
-        | TextWarpPreset::TriangleInverted => "adj",
+        | TextWarpPreset::TriangleInverted
+        | TextWarpPreset::RingInside
+        | TextWarpPreset::RingOutside => "adj",
         TextWarpPreset::Wave1
         | TextWarpPreset::Wave2
         | TextWarpPreset::DoubleWave1
@@ -4938,6 +4943,10 @@ const CAN_DEFAULT_ADJ: i32 = 9_500;
 /// `textTriangle` / `textTriangleInverted`'s own default `adj`: the side edges sit at half the rect's height (measured in PowerPoint, see
 /// [`xenon_raster::backend::TextWarpPreset::TriangleInverted`]).
 const TRIANGLE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `textRingInside` / `textRingOutside`'s own default `adj`: the ring's two ellipses are `0.3 h` high each way and leave the text a band of `0.4 h` (measured in PowerPoint on a
+/// shape with no `a:avLst` entry: 121 px of 300, 81 px of 200; see [`xenon_raster::backend::TextWarpPreset::RingInside`]).
+const RING_DEFAULT_ADJ: i32 = 60_000;
 
 /// Every `(shape, paragraph)` in this slide's own shape tree that paints
 /// into a WordArt envelope band, with the band it paints into.
@@ -5007,7 +5016,10 @@ fn word_art_band_count(preset: TextWarpPreset) -> usize {
         | TextWarpPreset::CanUp
         | TextWarpPreset::CanDown
         | TextWarpPreset::Triangle
-        | TextWarpPreset::TriangleInverted => 1,
+        | TextWarpPreset::TriangleInverted
+        // a ring is one pair of paths too: one line, wrapped once round
+        | TextWarpPreset::RingInside
+        | TextWarpPreset::RingOutside => 1,
     }
 }
 
@@ -13739,19 +13751,32 @@ mod tests {
         );
     }
 
-    /// `textRingInside`/`textRingOutside` — the two presets on that same
-    /// slide this engine does **not** model — still resolve to no warp
-    /// at all, and so keep painting exactly as they did before the six
-    /// above landed. Their text is bent right around a circle, which a
-    /// vertical envelope cannot express; approximating them with a
-    /// neighbouring preset's band would be worse than leaving them flat.
+    /// `textRingInside`/`textRingOutside` — the two presets on that same slide whose text is bent right round a ring, which a vertical envelope cannot express: they resolve to
+    /// their own presets (`xenon_raster::backend::RingWarp` maps them) with PowerPoint's measured default `adj` of 60000 when the shape authors none, and with the authored one
+    /// (the guide is named `adj`) when it does.
     #[test]
-    fn the_ring_presets_stay_unmodeled_and_resolve_to_no_warp() {
-        for prst in ["textRingInside", "textRingOutside"] {
+    fn the_ring_presets_resolve_with_their_measured_default_adj() {
+        for (prst, preset) in [
+            ("textRingInside", TextWarpPreset::RingInside),
+            ("textRingOutside", TextWarpPreset::RingOutside),
+        ] {
             let shape = shape_with_prst_tx_warp(&format!(
                 "<a:prstTxWarp prst=\"{prst}\"><a:avLst/></a:prstTxWarp>"
             ));
-            assert_eq!(shape_word_art_warp(&shape), None, "{prst}");
+            assert_eq!(
+                shape_word_art_warp(&shape),
+                Some((preset, 60_000)),
+                "{prst}"
+            );
+            let authored = shape_with_prst_tx_warp(&format!(
+                "<a:prstTxWarp prst=\"{prst}\"><a:avLst><a:gd name=\"adj\" fmla=\"val 80000\"/></a:avLst></a:prstTxWarp>"
+            ));
+            assert_eq!(
+                shape_word_art_warp(&authored),
+                Some((preset, 80_000)),
+                "{prst}"
+            );
+            assert_eq!(word_art_band_count(preset), 1);
         }
     }
 

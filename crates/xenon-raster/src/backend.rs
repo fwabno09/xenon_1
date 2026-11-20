@@ -971,6 +971,19 @@ pub enum TextWarpPreset {
     /// 25000, 50000, 75000 and 100000 (where it is the rect's whole
     /// height, a plain band).
     TriangleInverted,
+    /// `textRingInside` -- NOT a band: the line is wrapped once round a ring seen from slightly above. Its two guide paths are the same full ellipse (half-width `w / 2`,
+    /// half-height `r = a h / 2`, `a = adj / 100000` pinned to 0.5..0.99), one against the rect's top (centre `r` down) and one against its bottom (centre `h - r`), both starting at
+    /// the left vertex and running over the TOP first. A point `u` of the way along the line and `v` of the way down its ink sits `u` of the way along the ellipse's perimeter BY ARC
+    /// LENGTH, `v` of the way from the top ellipse's point to the bottom one's: the first half of the text stands on the far arc (rows `0..h - 2r` at the centre), the second half
+    /// comes back along the near arc (rows `2r..h`) right to left, so it reads mirrored. "The line" is its letters' INK from the first letter's left edge to the last one's
+    /// right edge, a leading or trailing space counting for its whole advance (`" IIII "` is spread over six advances, `"IIII"` over the four bars). Measured in PowerPoint
+    /// (`tools/ppt-calibration/gen_warp_decks.py` with `warp_cases_ring.json`, `report_warp_ring.py`: rows of `I` and `.`): band height `h - 2r` = 121 / 61 / 151 / 3 px in a
+    /// 300 px frame at `adj` 60000 (the default) / 80000 / 50000 / 99000, 81 px in a 200 px one, the bars evenly spaced along the arc (not in angle, not in x); with
+    /// PowerPoint's own span per path the engine's render of the lab is 1.6 to 4.0 grey levels (mean absolute) from the export, 15 to 54 before. See [`RingWarp`].
+    RingInside,
+    /// `textRingOutside` -- [`TextWarpPreset::RingInside`] run the other way round: under the BOTTOM first, so the first half of the text reads normally on the near arc and the
+    /// second half comes back mirrored along the far one.
+    RingOutside,
 }
 
 /// One period of the wave [`TextWarpPreset::Wave1`] and its three
@@ -4229,8 +4242,117 @@ impl TextWarpBand {
                     (0.0, h * (1.0 - (1.0 - a) * v))
                 }
             }
+            // A ring moves a point sideways as well as up and down, so it has no envelope: [`warp_glyph_path`] maps it through [`RingWarp`] and never asks. The whole rect is the
+            // honest answer for a caller that does.
+            TextWarpPreset::RingInside | TextWarpPreset::RingOutside => (0.0, frame_h),
         }
     }
+}
+
+/// [`TextWarpPreset::RingInside`] / [`TextWarpPreset::RingOutside`] for one frame: the ellipse both guide paths share and its perimeter by arc length (a table of
+/// [`RingWarp::STEPS`] chords, far finer than a pixel at any frame a slide holds).
+pub(crate) struct RingWarp {
+    centre_x: f32,
+    half_w: f32,
+    r: f32,
+    band: f32,
+    /// `+1` when the path runs over the top first (`RingInside`), `-1` under the bottom first.
+    turn: f32,
+    /// Cumulative chord length at `phi = k * 2 pi / STEPS`, `k = 0..=STEPS`.
+    arc: Vec<f32>,
+}
+
+impl RingWarp {
+    const STEPS: usize = 720;
+    /// The share of the perimeter the line is spread over. PowerPoint spreads a line over the WHOLE path or over 48/49 of it, each of the two paths on its own and with no
+    /// rule this engine could find: in `gen_warp_decks.py`'s ring sweep (21 frames and `adj` values) a 700 x 300 frame at `adj` 60000 has the top path whole and the bottom one
+    /// short (the letters lean, 2% of the perimeter by the end of the line), 700 x 301 has both whole, 701 x 300 both short, 500 x 200 the other way round; the ratio between
+    /// the two paths is always one of 0.9799 / 1.0000 / 1.0207. The short state is the commoner one (13 of 21 top paths, 11 of 21 bottom ones) and the one both rings of
+    /// `lo_sd_tdf114848` slide 2 are in (its blur by span, both paths alike: 0.97 5.47, 0.98 5.21, 0.99 5.33, 1.00 5.70), so both paths take it: upright letters, at most 2%
+    /// of the perimeter from PowerPoint's at the very end of a line whose path PowerPoint happened to take whole.
+    const SPAN: f32 = 48.0 / 49.0;
+
+    pub(crate) fn new(warp: TextWarpBand, frame_w: f32, frame_h: f32) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let a = warp.adj.clamp(50_000, 99_000) as f32 / 100_000.0;
+        let r = a * frame_h / 2.0;
+        let half_w = frame_w / 2.0;
+        let mut arc = Vec::with_capacity(Self::STEPS + 1);
+        let mut total = 0.0_f32;
+        let mut prev = (-half_w, 0.0_f32);
+        arc.push(0.0);
+        for k in 1..=Self::STEPS {
+            #[allow(clippy::cast_precision_loss)]
+            let phi = k as f32 * std::f32::consts::TAU / Self::STEPS as f32;
+            let p = (-half_w * phi.cos(), r * phi.sin());
+            total += (p.0 - prev.0).hypot(p.1 - prev.1);
+            arc.push(total);
+            prev = p;
+        }
+        Self {
+            centre_x: half_w,
+            half_w,
+            r,
+            band: frame_h - 2.0 * r,
+            turn: if warp.preset == TextWarpPreset::RingOutside {
+                -1.0
+            } else {
+                1.0
+            },
+            arc,
+        }
+    }
+
+    /// The angle from the left vertex at `u` of the way round the perimeter by arc length (`u` wraps: a line wider than its frame goes on round).
+    fn phi_at(&self, u: f32) -> f32 {
+        let total = self.arc[Self::STEPS];
+        if total <= 0.0 {
+            return 0.0;
+        }
+        let s = (u - u.floor()) * total;
+        let k = self
+            .arc
+            .partition_point(|&len| len <= s)
+            .clamp(1, Self::STEPS);
+        let (lo, hi) = (self.arc[k - 1], self.arc[k]);
+        let within = if hi > lo { (s - lo) / (hi - lo) } else { 0.0 };
+        #[allow(clippy::cast_precision_loss)]
+        let step = std::f32::consts::TAU / Self::STEPS as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let base = (k - 1) as f32;
+        (base + within) * step
+    }
+
+    /// Where a point `u` of the way along the line (its extent: see [`warp_glyph_path`]'s `ink_x`) and `v` of the way down its ink lands in the frame: on the ellipse
+    /// `u * SPAN` of the way round, `v` of the way from the top path to the bottom one.
+    pub(crate) fn point(&self, u: f32, v: f32) -> (f32, f32) {
+        let phi = self.phi_at(u * Self::SPAN);
+        (
+            self.centre_x - self.half_w * phi.cos(),
+            self.r + v * self.band - self.turn * self.r * phi.sin(),
+        )
+    }
+}
+
+/// [`glyph_path_vertical_ink`] turned on its side: the outline's true left and right ink edges (curve extrema solved, not control points).
+#[must_use]
+pub(crate) fn glyph_path_horizontal_ink(path: &GlyphPath) -> Option<(f32, f32)> {
+    let turned = GlyphPath {
+        commands: path
+            .commands
+            .iter()
+            .map(|cmd| match *cmd {
+                GlyphPathCommand::MoveTo(x, y) => GlyphPathCommand::MoveTo(y, x),
+                GlyphPathCommand::LineTo(x, y) => GlyphPathCommand::LineTo(y, x),
+                GlyphPathCommand::QuadTo(cx, cy, x, y) => GlyphPathCommand::QuadTo(cy, cx, y, x),
+                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                    GlyphPathCommand::CurveTo(cy0, cx0, cy1, cx1, y, x)
+                }
+                GlyphPathCommand::Close => GlyphPathCommand::Close,
+            })
+            .collect(),
+    };
+    glyph_path_vertical_ink(&turned)
 }
 
 /// How far [`TextWarpPreset::CanDown`]'s band stops short of the rect's
@@ -4382,6 +4504,7 @@ pub(crate) fn warp_glyph_path(
     warp: TextWarpBand,
     box_top: f32,
     box_height: f32,
+    ink_x: Option<(f32, f32)>,
     frame_w: f32,
     frame_h: f32,
 ) -> GlyphPath {
@@ -4390,9 +4513,23 @@ pub(crate) fn warp_glyph_path(
             commands: path.commands.clone(),
         };
     }
+    let ring = matches!(
+        warp.preset,
+        TextWarpPreset::RingInside | TextWarpPreset::RingOutside
+    )
+    .then(|| RingWarp::new(warp, frame_w, frame_h));
     let map = |x: f32, y: f32| -> (f32, f32) {
-        let (upper, lower) = warp.envelope_at(x, frame_w, frame_h);
         let frac = (y - box_top) / box_height;
+        if let Some(ring) = &ring {
+            // a ring spreads the line's INK along its perimeter (`ink_x`: its left edge and width); the rect's own width stands in when the caller has none
+            let u = match ink_x {
+                Some((left, width)) if width > 0.0 => (x - left) / width,
+                _ if frame_w > 0.0 => x / frame_w,
+                _ => 0.0,
+            };
+            return ring.point(u, frac);
+        }
+        let (upper, lower) = warp.envelope_at(x, frame_w, frame_h);
         (x, upper + frac * (lower - upper))
     };
     let commands = path
@@ -7195,6 +7332,163 @@ mod tests {
             mapped.corners,
             [(2.0, 0.0), (2.0, 20.0), (0.0, 20.0), (0.0, 0.0)]
         );
+    }
+
+    /// The ring presets' geometry as PowerPoint draws it (`gen_warp_decks.py` with `warp_cases_ring.json`): two copies of one ellipse, half-height `adj h / 200000`, against the
+    /// frame's top and bottom, so the line's band is `h - 2r` high -- 120 / 60 / 150 / 3 px of 300 at `adj` 60000 / 80000 / 50000 / 99000 (measured 121 / 61 / 151 / 3), 80 of
+    /// 200 (measured 81) -- on the far arc (rows `0..band`) a quarter of the way round and on the near arc (rows `2r..h`) three quarters round. `RingOutside` goes the other
+    /// way: near arc first.
+    #[test]
+    fn a_ring_warp_stands_the_line_on_the_far_arc_then_on_the_near_one() {
+        let ring = |preset, adj, w: f32, h: f32| {
+            RingWarp::new(
+                TextWarpBand {
+                    preset,
+                    adj,
+                    band: 0,
+                },
+                w,
+                h,
+            )
+        };
+        let at = |r: &RingWarp, round: f32, v: f32| r.point(round / RingWarp::SPAN, v);
+        let near = |got: (f32, f32), want: (f32, f32)| {
+            assert!(
+                (got.0 - want.0).abs() < 0.3 && (got.1 - want.1).abs() < 0.3,
+                "{got:?} is not {want:?}"
+            );
+        };
+        for (adj, w, h, band) in [
+            (60_000, 700.0, 300.0, 120.0),
+            (80_000, 700.0, 300.0, 60.0),
+            (50_000, 700.0, 300.0, 150.0),
+            (99_000, 700.0, 300.0, 3.0),
+            (60_000, 500.0, 200.0, 80.0),
+        ] {
+            let inside = ring(TextWarpPreset::RingInside, adj, w, h);
+            near(at(&inside, 0.25, 0.0), (w / 2.0, 0.0));
+            near(at(&inside, 0.25, 1.0), (w / 2.0, band));
+            near(at(&inside, 0.75, 0.0), (w / 2.0, h - band));
+            near(at(&inside, 0.75, 1.0), (w / 2.0, h));
+            let outside = ring(TextWarpPreset::RingOutside, adj, w, h);
+            near(at(&outside, 0.25, 0.0), (w / 2.0, h - band));
+            near(at(&outside, 0.75, 1.0), (w / 2.0, band));
+        }
+        // an `adj` outside ECMA's 50000..99000 is pinned, never a ring turned inside out
+        let pinned = ring(TextWarpPreset::RingInside, 10_000, 700.0, 300.0);
+        near(at(&pinned, 0.25, 1.0), (350.0, 150.0));
+    }
+
+    /// The line is spread round the ring BY ARC LENGTH: a twenty-fourth of the way round a 700 x 300 ring (the first of the lab's twenty-four bars) is 62.7 px along the arc from
+    /// the left vertex, at x = 41.9 and 42.7 px above the ellipse's centre line; uniform in ANGLE it would sit at x = 11.9, uniform in x at 58.3. Both ends of the line meet at the
+    /// left vertex, and the line itself covers 48/49 of the perimeter ([`RingWarp::SPAN`]).
+    #[test]
+    fn a_ring_warp_spreads_the_line_evenly_along_the_arc() {
+        let ring = RingWarp::new(
+            TextWarpBand {
+                preset: TextWarpPreset::RingInside,
+                adj: 60_000,
+                band: 0,
+            },
+            700.0,
+            300.0,
+        );
+        let (x, y) = ring.point(1.0 / 24.0 / RingWarp::SPAN, 0.0);
+        assert!(
+            (x - 41.89).abs() < 0.3 && (y - (90.0 - 42.69)).abs() < 0.3,
+            "({x}, {y})"
+        );
+        let (x, y) = ring.point(3.0 / 24.0 / RingWarp::SPAN, 0.0);
+        assert!(
+            (x - 162.49).abs() < 0.3 && (y - (90.0 - 75.99)).abs() < 0.3,
+            "({x}, {y})"
+        );
+        // the start of the line is the left vertex; its end stops a forty-ninth of the perimeter short of it
+        let (x0, y0) = ring.point(0.0, 0.0);
+        assert!(x0.abs() < 0.01 && (y0 - 90.0).abs() < 0.01, "({x0}, {y0})");
+        let (x1, y1) = ring.point(1.0, 0.0);
+        // 30.7 px of arc short, on the near arc: 14.8 px in from the vertex and 25.9 px under the ellipse's centre line
+        assert!(
+            (x1 - 14.76).abs() < 0.3 && (y1 - 115.86).abs() < 0.3,
+            "({x1}, {y1})"
+        );
+        // the second half of the line runs right to left: it reads mirrored
+        let (xa, _) = ring.point(0.6, 0.5);
+        let (xb, _) = ring.point(0.7, 0.5);
+        assert!(xb < xa, "{xb} is left of {xa}");
+    }
+
+    /// [`warp_glyph_path`] spreads a ring's line over the extent it is handed (`ink_x`: the line's left edge and width), not over the frame: a point at the line's own
+    /// quarter lands at the top centre whatever the line's place in the frame, and the frame's width stands in only when there is no extent. A band preset ignores it.
+    #[test]
+    fn warp_glyph_path_spreads_a_ring_over_the_lines_own_extent() {
+        let band = TextWarpBand {
+            preset: TextWarpPreset::RingInside,
+            adj: 60_000,
+            band: 0,
+        };
+        let quarter = 0.25 / RingWarp::SPAN;
+        let mark = |x: f32| GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(x, 50.0),
+                GlyphPathCommand::LineTo(x, 60.0),
+            ],
+        };
+        let first = |path: &GlyphPath| match path.commands[0] {
+            GlyphPathCommand::MoveTo(x, y) => (x, y),
+            _ => unreachable!("a mark starts with a move"),
+        };
+        // a line 400 px wide starting 100 px in: its quarter is at x = 100 + 400 * quarter
+        let own = warp_glyph_path(
+            &mark(100.0 + 400.0 * quarter),
+            band,
+            50.0,
+            10.0,
+            Some((100.0, 400.0)),
+            700.0,
+            300.0,
+        );
+        let (x, y) = first(&own);
+        assert!((x - 350.0).abs() < 0.3 && y.abs() < 0.3, "({x}, {y})");
+        let framed = warp_glyph_path(&mark(700.0 * quarter), band, 50.0, 10.0, None, 700.0, 300.0);
+        let (x, y) = first(&framed);
+        assert!((x - 350.0).abs() < 0.3 && y.abs() < 0.3, "({x}, {y})");
+        let wave = TextWarpBand {
+            preset: TextWarpPreset::Wave1,
+            adj: 12_500,
+            band: 0,
+        };
+        assert_eq!(
+            warp_glyph_path(
+                &mark(200.0),
+                wave,
+                50.0,
+                10.0,
+                Some((100.0, 400.0)),
+                700.0,
+                300.0
+            ),
+            warp_glyph_path(&mark(200.0), wave, 50.0, 10.0, None, 700.0, 300.0),
+            "a band preset keeps x and ignores the extent"
+        );
+    }
+
+    /// [`glyph_path_horizontal_ink`] is the outline's true left and right edges: a curve's extremum, not its control point.
+    #[test]
+    fn glyph_path_horizontal_ink_solves_the_curves_own_extremes() {
+        let bulge = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(10.0, 0.0),
+                GlyphPathCommand::QuadTo(30.0, 10.0, 10.0, 20.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let (left, right) = glyph_path_horizontal_ink(&bulge).expect("ink");
+        assert!(
+            (left - 10.0).abs() < 1e-4 && (right - 20.0).abs() < 1e-4,
+            "({left}, {right})"
+        );
+        assert_eq!(glyph_path_horizontal_ink(&GlyphPath::default()), None);
     }
 
     /// A text reflection's alpha ramp, on the Treck title's own setting (`stA` 48%, `endA` 0.3%, `endPos` 55%) and on a two-sided one (80% -> 20% over 20..80%): the alpha is held
@@ -10770,7 +11064,7 @@ mod tests {
                 GlyphPathCommand::Close,
             ],
         };
-        let warped = warp_glyph_path(&path, band, 300.0, 100.0, W, H);
+        let warped = warp_glyph_path(&path, band, 300.0, 100.0, None, W, H);
         let (upper, lower) = band.envelope_at(400.0, W, H);
         match (&warped.commands[0], &warped.commands[1], &warped.commands[2]) {
             (
@@ -10803,7 +11097,7 @@ mod tests {
         let path = GlyphPath {
             commands: vec![GlyphPathCommand::MoveTo(10.0, 20.0)],
         };
-        let warped = warp_glyph_path(&path, band, 20.0, 0.0, 100.0, 100.0);
+        let warped = warp_glyph_path(&path, band, 20.0, 0.0, None, 100.0, 100.0);
         assert_eq!(warped.commands, path.commands);
     }
 
