@@ -1746,6 +1746,12 @@ impl Engine {
             .and_then(|p| p.xml(&self.xml_limits).ok())
             .and_then(read_notes_text);
 
+        // What the slide is painted on, through the chain the renderer
+        // resolves it through.
+        let background = tree.map_or(crate::model_view::SlideBackgroundView::WHITE, |slide_raw| {
+            self.slide_background_view(part_name, slide_raw)
+        });
+
         Ok(crate::model_view::slide_response_json(
             index,
             &object_id.to_hex(),
@@ -1754,9 +1760,91 @@ impl Engine {
             identity,
             transition.as_ref(),
             notes.as_deref(),
+            background,
             layout_ref.as_ref(),
             &shapes,
         ))
+    }
+
+    /// A slide's background as the `"slide"` view reports it, resolved by
+    /// the very functions the renderer paints it with -- slide, then
+    /// layout, then master -- and in the renderer's own order of
+    /// precedence: a picture covers a gradient, which covers a solid
+    /// colour. So the view and the picture cannot disagree about what is
+    /// behind a slide's shapes.
+    fn slide_background_view(
+        &self,
+        part_name: &str,
+        slide_raw: &xenon_xml::rawtree::RawTree,
+    ) -> crate::model_view::SlideBackgroundView {
+        let layout_name =
+            shape_find_rel_target(&self.package, part_name, SHAPE_SLIDE_LAYOUT_REL_SUFFIX);
+        let master_name = layout_name
+            .as_deref()
+            .and_then(|ln| shape_find_rel_target(&self.package, ln, SHAPE_SLIDE_MASTER_REL_SUFFIX));
+        let theme_name = master_name
+            .as_deref()
+            .and_then(|m| shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX));
+        let layout_raw = layout_name
+            .as_deref()
+            .and_then(|n| self.package.part(n))
+            .and_then(|p| p.xml(&self.xml_limits).ok());
+        let master_raw = master_name
+            .as_deref()
+            .and_then(|n| self.package.part(n))
+            .and_then(|p| p.xml(&self.xml_limits).ok());
+        let theme_raw = theme_name
+            .as_deref()
+            .and_then(|n| self.package.part(n))
+            .and_then(|p| p.xml(&self.xml_limits).ok());
+        let master_map = master_raw.and_then(read_clr_map).unwrap_or_default();
+        let clr_map = effective_clr_map(Some(slide_raw), &master_map);
+        let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
+
+        let picture = crate::image::resolve_slide_background_image(
+            slide_raw,
+            part_name,
+            layout_raw,
+            layout_name.as_deref(),
+            master_raw,
+            master_name.as_deref(),
+            theme_raw,
+            theme_name.as_deref(),
+            &self.package,
+            &clr_map,
+            &scheme,
+        );
+        if picture.is_some() {
+            return crate::model_view::SlideBackgroundView {
+                kind: "picture",
+                srgb: None,
+            };
+        }
+        if let Some(gradient) = crate::theme::resolve_slide_background_gradient(
+            slide_raw, layout_raw, master_raw, &clr_map, &scheme,
+        ) {
+            // One colour to stand for all of it: the mean of its stops.
+            let n = u32::try_from(gradient.stops.len()).unwrap_or(0).max(1);
+            let sum = gradient.stops.iter().fold((0u32, 0u32, 0u32), |acc, stop| {
+                (
+                    acc.0 + u32::from(stop.color.r),
+                    acc.1 + u32::from(stop.color.g),
+                    acc.2 + u32::from(stop.color.b),
+                )
+            });
+            let mean = |total: u32| u8::try_from(total / n).unwrap_or(u8::MAX);
+            return crate::model_view::SlideBackgroundView {
+                kind: "gradient",
+                srgb: Some((mean(sum.0), mean(sum.1), mean(sum.2))),
+            };
+        }
+        let solid = crate::theme::resolve_slide_background(
+            slide_raw, layout_raw, master_raw, theme_raw, &clr_map, &scheme,
+        );
+        crate::model_view::SlideBackgroundView {
+            kind: "solid",
+            srgb: Some((solid.r, solid.g, solid.b)),
+        }
     }
 
     /// A slide part's own `(p:cSld@name, hidden)`, read off its tree.
@@ -7889,6 +7977,7 @@ mod tests {
                  \"object_id\":\"{slide2_id}\",\"part_name\":\"{slide2_part}\",\
                  \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
                  \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
+                 \"background\":{{\"kind\":\"solid\",\"srgb\":\"FFFFFF\"}},\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_on_slide2}\",\"node_kind\":\"sp\"}}]}}"
             ),
@@ -7907,6 +7996,7 @@ mod tests {
                  \"object_id\":\"{slide1_id}\",\"part_name\":\"{slide1_part}\",\
                  \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
                  \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
+                 \"background\":{{\"kind\":\"solid\",\"srgb\":\"FFFFFF\"}},\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_on_slide1}\",\"node_kind\":\"sp\"}},\
                  {{\"object_id\":\"{rect_on_slide1}\",\"node_kind\":\"sp\"}}]}}"
@@ -8018,6 +8108,7 @@ mod tests {
                  \"object_id\":\"{slide_id}\",\"part_name\":\"/ppt/slides/slide1.xml\",\
                  \"slide_size_emu\":{{\"cx\":12192000,\"cy\":6858000}},\
                  \"name\":null,\"hidden\":false,\"transition\":null,\"notes\":null,\
+                 \"background\":{{\"kind\":\"solid\",\"srgb\":\"FFFFFF\"}},\
                  \"layout_ref\":{{\"object_id\":\"{layout_id}\",\
                  \"part_name\":\"/ppt/slideLayouts/slideLayout1.xml\"}},\
                  \"shapes\":[{{\"object_id\":\"{title_id}\",\"node_kind\":\"sp\"}}]}}"
@@ -9473,6 +9564,42 @@ mod tests {
         assert!(
             !cleared.contains(r#""provenance":{"align":"own"}"#),
             "the paragraph must no longer author its own alignment: {cleared}"
+        );
+    }
+
+    /// The slide view says what the slide is painted on, and follows the
+    /// document: white where nothing is authored, the colour
+    /// `set_slide_background` wrote once it has, a gradient as a gradient
+    /// with one colour standing for it, and white again when the fill is
+    /// taken off. Each value is set and then read, so a view that reported
+    /// a constant could not pass.
+    #[test]
+    fn the_slide_view_reports_what_the_slide_is_painted_on() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let view = |engine: &mut Engine| {
+            engine
+                .model_view(r#"{"kind":"slide","index":0}"#)
+                .expect("a slide model view")
+        };
+        let before = view(&mut engine);
+        assert!(
+            before.contains(r#""background":{"kind":"solid","srgb":"FFFFFF"}"#),
+            "{before}"
+        );
+
+        engine
+            .apply_transaction(r#"{"ops":[{"set_slide_background":{"slide":0,"fill":{"solid":"1F2937"}}}]}"#)
+            .expect("a solid background");
+        let dark = view(&mut engine);
+        assert!(dark.contains(r#""background":{"kind":"solid","srgb":"1F2937"}"#), "{dark}");
+
+        engine
+            .apply_transaction(r#"{"ops":[{"set_slide_background":{"slide":0,"fill":"none"}}]}"#)
+            .expect("no background fill");
+        let cleared = view(&mut engine);
+        assert!(
+            cleared.contains(r#""background":{"kind":"solid","srgb":"FFFFFF"}"#),
+            "{cleared}"
         );
     }
 

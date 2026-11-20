@@ -182,6 +182,11 @@
 //!   engine's preview draws it in (`previewFace`: four families, every
 //!   other typeface in the first -- choosing one of those says so in the
 //!   status line), and a bullet or number sits where the engine puts it.
+//!   The box itself is the colour the slide shows behind the text
+//!   (`colourBehind`: the shape's fill, else the shape under it, else the
+//!   slide's background from the slide view) -- never a colour chosen
+//!   from the text's own, which once turned the box black under yellow
+//!   text.
 //!   (It was a plain `textarea`
 //!   first. That could show no formatting, so each pause redrew the slide
 //!   underneath it to let the formatting be glimpsed: coloured or
@@ -3467,6 +3472,54 @@ mod tests {
             .model_view(&format!(r#"{{"kind":"text","object_id":"{id}"}}"#))
             .expect("the text view");
         assert!(text.contains(r#""typeface":"Georgia""#), "{text}");
+    }
+
+    /// **The box being typed in is the colour of what is behind it.**
+    /// Reported: "when typing with colored text the textbox turns black ...
+    /// keep the textbox white while typing unless of course the textbox's
+    /// color is changed by the user", and then: "match text box colors to
+    /// background colors". The veil used to be guessed from the TEXT's
+    /// colour (light text, so a dark veil), which is how yellow text on a
+    /// white slide got a black box. It is now what the slide shows there:
+    /// the shape's own fill, else the shape under it, else the slide's
+    /// background as the engine reports it -- white where none is set.
+    /// The text's colour decides nothing unless a picture is behind it.
+    #[test]
+    fn the_typing_box_is_the_colour_of_what_is_behind_it() {
+        fn body(start: &str) -> &'static str {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("a closed body")
+        }
+        let behind = body("function colourBehind(s) {");
+        let own = behind.find("if (own) return own;").expect("the shape's own fill first");
+        let under = behind.find("const hex = solid(under);").expect("then the shape under it");
+        let slide = behind.find("slideFlags[current].background").expect("then the slide's background");
+        assert!(own < under && under < slide, "in that order");
+        assert!(behind.contains(r#"if (!back) return "FFFFFF";"#), "white when nothing says otherwise");
+        assert!(!behind.contains("hexLuma") && !behind.contains("ink"), "the text's colour is not consulted");
+
+        let layout = body("function layoutTypeBox() {");
+        assert!(layout.contains("const behind = colourBehind(s);"));
+        // The one place the text's colour picks light or dark: nothing is known.
+        let known = layout.split("} else {").next().expect("the known-colour branch");
+        assert!(!known.contains("rgba(22, 20, 30"), "a known colour is never swapped for a dark veil");
+        assert!(UI_HTML.contains("background: v.background || null,"), "read from the slide view");
+
+        // The engine's side of it: the slide view reports the background and
+        // follows the op that sets it.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let view = |engine: &mut Engine| engine.model_view(r#"{"kind":"slide","index":0}"#).expect("the slide view");
+        let blank = view(&mut engine);
+        assert!(blank.contains(r#""background":{"kind":"solid","srgb":"FFFFFF"}"#), "{blank}");
+        engine
+            .apply_transaction(r#"{"ops":[{"set_slide_background":{"slide":0,"fill":{"solid":"0F172A"}}}]}"#)
+            .expect("a dark slide");
+        let dark = view(&mut engine);
+        assert!(dark.contains(r#""background":{"kind":"solid","srgb":"0F172A"}"#), "{dark}");
     }
 
     /// **A dropdown's sections are rows to press, and its button is never

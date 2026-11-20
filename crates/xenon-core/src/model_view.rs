@@ -638,6 +638,41 @@ pub(crate) fn parse_slide_index(query_json: &str) -> Result<u32, XnError> {
 /// is absent is SHOWN, so absent reads `false` here. `name` is
 /// `p:cSld@name`, `None` when unauthored -- distinct from `Some("")`,
 /// which is an authored empty name and is reported as one.
+/// What a slide is painted on, as the `"slide"` view reports it:
+/// `"background":{"kind":..,"srgb":..}`.
+///
+/// `kind` is `"solid"`, `"gradient"` or `"picture"`. `srgb` is ONE colour
+/// that stands for it: the fill itself for a solid, the mean of the stops
+/// for a gradient, and `null` for a picture -- whose colours the engine
+/// would have to decode the image to know, and does not pretend to.
+///
+/// **Why the view reports it.** An editor that lays a text field over a
+/// shape has to put something behind the letters, and the right thing is
+/// what the slide itself puts there. Without this it could only guess
+/// from the text's own colour -- light text, so a dark field -- which
+/// turned the field black under yellow text on a white slide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlideBackgroundView {
+    pub(crate) kind: &'static str,
+    pub(crate) srgb: Option<(u8, u8, u8)>,
+}
+
+impl SlideBackgroundView {
+    /// What an unauthored background resolves to: opaque white
+    /// ([`crate::theme::resolve_slide_background`]'s own default).
+    pub(crate) const WHITE: Self = Self {
+        kind: "solid",
+        srgb: Some((255, 255, 255)),
+    };
+
+    fn json(self) -> String {
+        let srgb = self
+            .srgb
+            .map_or_else(|| "null".to_string(), |(r, g, b)| format!("\"{r:02X}{g:02X}{b:02X}\""));
+        format!("{{\"kind\":{},\"srgb\":{srgb}}}", json_string(self.kind))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SlideIdentity<'a> {
     /// `p:cSld@name`, verbatim (already unescaped by the parser).
@@ -720,6 +755,7 @@ pub(crate) fn slide_response_json(
     identity: SlideIdentity<'_>,
     transition: Option<&SlideTransitionView>,
     notes: Option<&str>,
+    background: SlideBackgroundView,
     layout_ref: Option<&SlideLayout>,
     shapes: &[ShapeNode],
 ) -> String {
@@ -742,10 +778,12 @@ pub(crate) fn slide_response_json(
     let name_json = identity.name.map_or_else(|| "null".to_string(), json_string);
     let transition_json = transition.map_or_else(|| "null".to_string(), transition_json);
     let notes_json = notes.map_or_else(|| "null".to_string(), json_string);
+    let background_json = background.json();
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"slide\",\"index\":{index},\
          \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
          \"name\":{name_json},\"hidden\":{},\"transition\":{transition_json},\"notes\":{notes_json},\
+         \"background\":{background_json},\
          \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
         json_string(object_id_hex),
         json_string(part_name),

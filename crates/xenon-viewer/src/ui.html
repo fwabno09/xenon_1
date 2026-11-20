@@ -5262,15 +5262,62 @@ function layoutTypeBox() {
   box.style.fontSize = ((props.sz_centipt ? props.sz_centipt / 100 : 18) * unit).toFixed(4) + "cqw";
   const ink = props.color && props.color.srgb ? props.color.srgb : "000000";
   box.style.setProperty("--tb-ink", "#" + ink);
-  // The veil: the shape's own fill when it has one, otherwise whichever of
-  // light and dark the text will show up against.
-  const fill = s && s.info && s.info.fill && s.info.fill.resolved;
-  let veil = hexLuma(ink) > 0.6 ? "rgba(22, 20, 30, .9)" : "rgba(255, 255, 255, .93)";
-  if (fill && fill.srgb) {
-    const n = parseInt(fill.srgb, 16);
-    veil = `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, .96)`;
+  // The veil is the colour the slide itself shows behind this text, so the
+  // box does not change colour when the typing starts, whatever colour the
+  // text is: white on a slide nobody has coloured.
+  const behind = colourBehind(s);
+  let veil;
+  if (behind) {
+    const n = parseInt(behind, 16);
+    let rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    // Text of the very colour behind it would be typed blind. The veil
+    // steps a little way off that colour -- enough to see the letters by.
+    if (Math.abs(hexLuma(behind) - hexLuma(ink)) < 0.04) {
+      const step = hexLuma(behind) > 0.5 ? -34 : 34;
+      rgb = rgb.map((c) => Math.max(0, Math.min(255, c + step)));
+    }
+    veil = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, .96)`;
+  } else {
+    // A picture is behind the text and its colours are not known here:
+    // whichever of light and dark the text will show up against.
+    veil = hexLuma(ink) > 0.6 ? "rgba(22, 20, 30, .9)" : "rgba(255, 255, 255, .93)";
   }
   box.style.setProperty("--tb-bg", veil);
+}
+
+/// The colour the slide shows behind shape `s`'s text, as "RRGGBB", or
+/// null when it cannot be known from here (a picture). In order: the
+/// shape's own fill; the fill of the topmost shape lying under the middle
+/// of it (a label on a coloured box); the slide's background, which the
+/// engine reports and which is white where nobody has set one.
+///
+/// **Not the text's colour.** The veil used to be chosen from that --
+/// light text, so a dark veil -- and the box turned black the moment
+/// yellow text was typed on a white slide.
+function colourBehind(s) {
+  const solid = (shape) => {
+    const fill = shape && shape.info && shape.info.fill && shape.info.fill.resolved;
+    return fill && fill.srgb ? fill.srgb : null;
+  };
+  const own = solid(s);
+  if (own) return own;
+  const x = s && s.info && s.info.xfrm;
+  if (x && x.off && x.ext && s.depth === 0) {
+    const cx = x.off.x + x.ext.cx / 2, cy = x.off.y + x.ext.cy / 2;
+    // Earlier in the list is further back on the slide.
+    for (let i = slideShapes.indexOf(s) - 1; i >= 0; i--) {
+      const under = slideShapes[i];
+      const u = under.info && under.info.xfrm;
+      if (under.depth !== 0 || !u || !u.off || !u.ext) continue;
+      if (cx < u.off.x || cx > u.off.x + u.ext.cx || cy < u.off.y || cy > u.off.y + u.ext.cy) continue;
+      if (under.kind === "pic") return null;
+      const hex = solid(under);
+      if (hex) return hex;
+    }
+  }
+  const back = slideFlags[current] && slideFlags[current].background;
+  if (!back) return "FFFFFF";
+  return back.srgb || null;
 }
 
 /// The end of the previous typing session, while it is still putting the
@@ -7311,6 +7358,8 @@ async function refreshSlideFlags() {
           id: v.object_id || null,
           hidden: !!v.hidden, name: v.name, transition: v.transition || null,
           notes: typeof v.notes === "string" ? v.notes : null,
+          // What the slide is painted on, as the engine resolves it.
+          background: v.background || null,
         };
       } catch (e) { /* that slide stays unmarked; the next refresh retries */ }
     }));
