@@ -158,10 +158,14 @@
 //! - **Formatting reaches exactly the selected characters.** A run the
 //!   selection only partly covers is split first (`split_run`, op set
 //!   0.21: two runs with identical formatting), and the splits and the
-//!   style ops go in ONE transaction. The six controls most used on text
-//!   -- font, bold, italic, underline, colour, highlight -- are also shown
-//!   in a small toolbar at the box being typed in; it is the bar's own
-//!   controls again, not a second implementation.
+//!   style ops go in ONE transaction. The controls most used on text --
+//!   font, bold, italic, underline, colour, highlight, and the four
+//!   alignments (left, centre, right, justify) -- are also shown in a small
+//!   toolbar at the box being typed in; it is the bar's own controls
+//!   again, not a second implementation. Alignment is a paragraph's
+//!   property: with a selection it goes to the paragraphs the selection
+//!   touches, with only a caret to the caret's paragraph, and with the
+//!   shape selected but not being typed in to all of them.
 //! - **Known limits, because the engine has no op or report for them yet:**
 //!   a new line copies size, weight, colour and alignment from
 //!   the line above but not its bullet or typeface, which the text model
@@ -3445,6 +3449,50 @@ mod tests {
         // It is there while typing and gone otherwise.
         let place = UI_HTML.split("function placeTextPop() {").nth(1).expect("placeTextPop");
         assert!(place.split("\n}\n").next().expect("its body").contains("if (!typing) { pop.hidden = true; return; }"));
+    }
+
+    /// Left, centre, right and justify: offered in the bar and again at the
+    /// text, all eight buttons on one wiring, each value one the engine's
+    /// `set_paragraph_align` accepts. With a caret and no selection the
+    /// paragraph aligned is the caret's, not the whole box.
+    #[test]
+    fn alignment_is_offered_four_ways_in_the_bar_and_at_the_text() {
+        for (prefix, place) in [("fb", "the bar"), ("mt", "the toolbar at the text")] {
+            for (suffix, value) in [("L", "left"), ("C", "center"), ("R", "right"), ("J", "justify")] {
+                let button = format!(r#"id="{prefix}Al{suffix}" class="fb" type="button" data-al="{value}""#);
+                assert!(UI_HTML.contains(&button), "{place} needs {value}");
+            }
+        }
+        assert!(UI_HTML.contains(
+            r##"for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
+  b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));"##
+        ));
+        // The four values are the engine's own.
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let mut refusal = |value: &str| {
+            engine
+                .apply_transaction(&format!(
+                    r#"{{"ops":[{{"set_paragraph_align":{{"target":"00000000000000000000000000000000:p0","align":"{value}"}}}}]}}"#
+                ))
+                .expect_err("no such shape")
+                .record()
+                .to_string()
+        };
+        for value in ["left", "center", "right", "justify"] {
+            // Refused for the missing shape, never for the alignment word.
+            let record = refusal(value);
+            assert!(record.contains("resolves to no shape"), "{value}: {record}");
+        }
+        // ...which a word the engine does NOT know is: the check above can fail.
+        let record = refusal("sideways");
+        assert!(!record.contains("resolves to no shape"), "{record}");
+        let targets = UI_HTML.split("async function barTargets() {").nth(1).expect("barTargets");
+        let targets = targets.split("\n}\n").next().expect("its body");
+        assert!(targets.contains("textRange(model, from, from).paras"), "a caret aligns its own paragraph");
     }
 
     #[test]

@@ -806,6 +806,8 @@
   #textPop button.fb:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
   #textPop button.fb[aria-pressed="true"] { background: rgba(167, 139, 250, .32); color: #fff; }
   #textPop button.clr { flex-direction: column; }
+  #textPop button.fb svg { width: 17px; height: 17px; display: block; }
+  #textPop .mtSep { width: 1px; height: 20px; background: var(--line-2); margin: 0 4px; }
   #textPop button.clr svg { width: 16px; height: 16px; display: block; }
   #textPop button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
   #mtFont {
@@ -1431,6 +1433,7 @@
     <button id="fbAlL" class="fb" type="button" data-al="left" aria-pressed="false" title="Align left" aria-label="Align left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg></button>
     <button id="fbAlC" class="fb" type="button" data-al="center" aria-pressed="false" title="Centre" aria-label="Centre"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg></button>
     <button id="fbAlR" class="fb" type="button" data-al="right" aria-pressed="false" title="Align right" aria-label="Align right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg></button>
+    <button id="fbAlJ" class="fb" type="button" data-al="justify" aria-pressed="false" title="Justify (both edges)" aria-label="Justify (both edges)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg></button>
     <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6.500h11M9 12h11M9 17.500h11"/><circle cx="4.500" cy="6.500" r="1" fill="currentColor"/><circle cx="4.500" cy="12" r="1" fill="currentColor"/><circle cx="4.500" cy="17.500" r="1" fill="currentColor"/></svg></button>
   </div>
 
@@ -2398,10 +2401,11 @@
      drawn by dragging; a table, a chart and a diagram are built for you
      out of ordinary shapes, so each cell, bar and box can then be moved,
      recoloured and typed in like anything else. -->
-<!-- Where the text is: the six things most often done to text, right at
-     the box being typed in. The same controls as the bar's, and they do
-     the same thing -- to the selected characters when some are selected,
-     to all the text in the box when none are. -->
+<!-- Where the text is: what is most often done to text, right at the box
+     being typed in. The same controls as the bar's, and they do the same
+     thing. Font, weight and colour act on the selected characters (all of
+     the box's text when none are selected); alignment acts on the
+     paragraphs the selection touches, or the one the caret is in. -->
 <div id="textPop" hidden role="toolbar" aria-label="Format the text">
   <select id="mtFont" title="Font" aria-label="Font"></select>
   <button id="mtB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
@@ -2409,6 +2413,11 @@
   <button id="mtU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
   <button id="mtColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="mtColorBar"></span></button>
   <button id="mtHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="mtHlBar"></span></button>
+  <span class="mtSep" aria-hidden="true"></span>
+  <button id="mtAlL" class="fb" type="button" data-al="left" aria-pressed="false" title="Align left" aria-label="Align left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg></button>
+  <button id="mtAlC" class="fb" type="button" data-al="center" aria-pressed="false" title="Centre" aria-label="Centre"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg></button>
+  <button id="mtAlR" class="fb" type="button" data-al="right" aria-pressed="false" title="Align right" aria-label="Align right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg></button>
+  <button id="mtAlJ" class="fb" type="button" data-al="justify" aria-pressed="false" title="Justify (both edges)" aria-label="Justify (both edges)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg></button>
 </div>
 
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
@@ -5189,7 +5198,7 @@ function syncBar() {
     $("mtFont").value = faceOf.get(selectedId) || "";
     const para = (at && at.paras[0]) || (model.paragraphs || [])[0];
     const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
-    for (const b of document.querySelectorAll("#fgText [data-al]")) {
+    for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
       b.setAttribute("aria-pressed", String(b.dataset.al === al));
     }
     $("fbFont").value = faceOf.get(selectedId) || "";
@@ -5212,8 +5221,17 @@ async function barTargets() {
     if (typing !== t) return null;
     const model = t.base;
     if (to > from) return rangeTargets(t.id, model, from, to);
-    const paras = model.paragraphs || [];
-    return { pre: [], runs: paras.flatMap((p) => p.runs || []), paras: paras.map((p) => `${t.id}:p${p.index}`) };
+    // Nothing selected. Character formatting takes all the box's text;
+    // paragraph formatting (alignment, lists) takes the paragraph the
+    // caret is in -- which is what every slide editor does with a caret,
+    // and what the bar's own pressed button is already describing.
+    const all = model.paragraphs || [];
+    const here = textRange(model, from, from).paras;
+    return {
+      pre: [],
+      runs: all.flatMap((p) => p.runs || []),
+      paras: (here.length ? here : all).map((p) => `${t.id}:p${p.index}`),
+    };
   }
   // Not typing: all the text of every selected shape that has any.
   const ids = picked.size ? [...picked] : selectedId ? [selectedId] : [];
@@ -7978,7 +7996,8 @@ $("mtU").addEventListener("click", () => barToggle("underline"));
 $("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));
 $("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));
 $("stage").addEventListener("scroll", placeTextPop);
-for (const b of document.querySelectorAll("#fgText [data-al]")) {
+// Left, centre, right, justify -- the bar's four and the four at the text.
+for (const b of document.querySelectorAll("#fgText [data-al], #textPop [data-al]")) {
   b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));
 }
 $("fbList").addEventListener("click", () => openMenu($("fbList"), [
