@@ -155,9 +155,15 @@
 //!   view does not report the text's vertical anchor, so the field keeps
 //!   its own letters on a veil rather than put a caret where the text is
 //!   not.
+//! - **Formatting reaches exactly the selected characters.** A run the
+//!   selection only partly covers is split first (`split_run`, op set
+//!   0.21: two runs with identical formatting), and the splits and the
+//!   style ops go in ONE transaction. The six controls most used on text
+//!   -- font, bold, italic, underline, colour, highlight -- are also shown
+//!   in a small toolbar at the box being typed in; it is the bar's own
+//!   controls again, not a second implementation.
 //! - **Known limits, because the engine has no op or report for them yet:**
-//!   formatting applies to whole runs (nothing splits a run at a
-//!   selection); a new line copies size, weight, colour and alignment from
+//!   a new line copies size, weight, colour and alignment from
 //!   the line above but not its bullet or typeface, which the text model
 //!   does not report (a typeface chosen in this session is remembered);
 //!   and there is no undo, so deleting a shape asks twice.
@@ -3394,6 +3400,53 @@ mod tests {
         }
     }
 
+    /// **Formatting reaches exactly the selected characters.** With text
+    /// selected in the typing field, a run the selection only partly covers
+    /// is split by the engine first and the style applied to the piece --
+    /// splits and styles in ONE transaction, so a refusal leaves no run
+    /// cut in two for nothing. And the six controls most used on text are
+    /// shown again at the box being typed in, wired to the bar's own
+    /// functions rather than to copies of them.
+    #[test]
+    fn formatting_applies_to_the_selected_text_and_is_offered_at_the_text() {
+        let range = UI_HTML.split("function rangeTargets(").nth(1).expect("rangeTargets");
+        let range = range.split("\n}\n").next().expect("its body");
+        assert!(range.contains("split_run"), "a partly covered run is split, not styled whole");
+        // The last selected run is cut before the first, and the keys allow
+        // for the shift cutting the first one causes.
+        let last = range.find("last.b < last.r.text.length").expect("the last run's cut");
+        let first = range.find("first.a > 0").expect("the first run's cut");
+        assert!(last < first, "cut the last run first: cutting the first renumbers the rest");
+        assert!(range.contains("h.ri + shift"));
+        // Counted in characters, the unit the op takes -- not UTF-16 units.
+        assert!(range.contains("[...text.slice(0, n)].length"));
+
+        // One transaction: the splits ride in front of the style ops.
+        for body in ["async function barRuns(", "async function barToggle("] {
+            let f = UI_HTML.split(body).nth(1).expect("the function");
+            let f = f.split("\n}\n").next().expect("its body");
+            assert!(f.contains("...t.pre"), "{body} must post the splits with its ops");
+            assert_eq!(f.matches("postEdit(").count(), 1, "{body} posts once");
+        }
+
+        // The toolbar at the text: the six controls, calling the bar's functions.
+        for needed in [
+            r#"id="textPop""#,
+            r#"id="mtFont""#,
+            r#"$("mtB").addEventListener("click", () => barToggle("bold"));"#,
+            r#"$("mtI").addEventListener("click", () => barToggle("italic"));"#,
+            r#"$("mtU").addEventListener("click", () => barToggle("underline"));"#,
+            r#"$("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));"#,
+            r#"$("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));"#,
+            r#"$("mtFont").addEventListener("change", () => { if ($("mtFont").value) barFont($("mtFont").value); });"#,
+        ] {
+            assert!(UI_HTML.contains(needed), "the toolbar at the text needs {needed}");
+        }
+        // It is there while typing and gone otherwise.
+        let place = UI_HTML.split("function placeTextPop() {").nth(1).expect("placeTextPop");
+        assert!(place.split("\n}\n").next().expect("its body").contains("if (!typing) { pop.hidden = true; return; }"));
+    }
+
     #[test]
     fn open_deck_reports_the_engines_own_slide_count() {
         let _guard = lock_globals();
@@ -3835,7 +3888,7 @@ mod tests {
         // supervision view together").
         let ops = engine_supported_ops();
         assert!(
-            ops.len() >= 72,
+            ops.len() >= 73,
             "the engine should report its whole op set; got {ops:?}"
         );
         for op in &ops {
@@ -3891,6 +3944,7 @@ mod tests {
             64 => "sixty-four",
             69 => "sixty-nine",
             72 => "seventy-two",
+            73 => "seventy-three",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         // Phrased for a reader ("Seventy-two editing operations"), so the

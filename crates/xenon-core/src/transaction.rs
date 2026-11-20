@@ -426,6 +426,8 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_slide_notes",
     "align_shapes",
     "distribute_shapes",
+    // What formatting PART of a run is made of: split it, then style a half.
+    "split_run",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -759,7 +761,12 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// existing op accepts, additive in exactly the sense above, and the
 /// version moves because a caller reading it must be able to tell an
 /// engine that understands them from one that would refuse them.
-pub(crate) const OP_SET_VERSION: &str = "0.20";
+///
+/// **0.21** adds `split_run`: one run becomes two with identical
+/// formatting. It writes nothing a reader can see; it exists so that the
+/// run-level ops can reach PART of a run -- "make this word bold" is a
+/// split or two, then `set_run_style` on the piece.
+pub(crate) const OP_SET_VERSION: &str = "0.21";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -1080,6 +1087,17 @@ pub(crate) enum TxnOp {
         paragraph: u32,
         at: u32,
         text: String,
+    },
+    /// `split_run{target:"<hex>:p<N>:r<M>", at}` — the run becomes two
+    /// adjacent runs with identical formatting, the first holding its
+    /// first `at` characters (Unicode scalar values). `at` must fall
+    /// strictly inside the run's text.
+    SplitRun {
+        target: String,
+        shape_hex: String,
+        paragraph: u32,
+        run: u32,
+        at: u32,
     },
     /// `delete_run{target:"<hex>:p<N>:r<M>"}`.
     DeleteRun {
@@ -1544,6 +1562,7 @@ impl TxnOp {
             TxnOp::DeleteParagraph { .. } => "delete_paragraph",
             TxnOp::InsertRun { .. } => "insert_run",
             TxnOp::DeleteRun { .. } => "delete_run",
+            TxnOp::SplitRun { .. } => "split_run",
             TxnOp::SetRunHyperlink { .. } => "set_run_hyperlink",
             TxnOp::SetParagraphBullet { .. } => "set_paragraph_bullet",
             TxnOp::SetShapeShadow { .. } => "set_shape_shadow",
@@ -1583,6 +1602,7 @@ impl TxnOp {
             | TxnOp::DeleteParagraph { target, .. }
             | TxnOp::InsertRun { target, .. }
             | TxnOp::DeleteRun { target, .. }
+            | TxnOp::SplitRun { target, .. }
             | TxnOp::SetRunHyperlink { target, .. }
             | TxnOp::SetParagraphBullet { target, .. }
             | TxnOp::SetShapeShadow { target, .. }
@@ -1707,6 +1727,7 @@ impl TxnOp {
             | TxnOp::DeleteParagraph { shape_hex, .. }
             | TxnOp::InsertRun { shape_hex, .. }
             | TxnOp::DeleteRun { shape_hex, .. }
+            | TxnOp::SplitRun { shape_hex, .. }
             | TxnOp::SetRunHyperlink { shape_hex, .. }
             | TxnOp::SetParagraphBullet { shape_hex, .. }
             | TxnOp::SetShapeShadow { shape_hex, .. }
@@ -2021,6 +2042,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "delete_paragraph" => parse_delete_paragraph(index, body),
         "insert_run" => parse_insert_run(index, body),
         "delete_run" => parse_delete_run(index, body),
+        "split_run" => parse_split_run(index, body),
         "set_run_hyperlink" => parse_set_run_hyperlink(index, body),
         "set_paragraph_bullet" => parse_set_paragraph_bullet(index, body),
         "set_shape_shadow" => parse_set_shape_shadow(index, body),
@@ -4185,6 +4207,33 @@ fn parse_insert_run(index: usize, body: &str) -> Result<TxnOp, XnError> {
     })
 }
 
+/// `split_run{target:"<hex>:p<N>:r<M>", at}` — `at` is how many characters
+/// the first half keeps. Zero is refused here: it could never fall inside
+/// a run's text, and saying so before any shape is looked up is the
+/// earlier and clearer refusal. (Past-the-end depends on the document and
+/// is the primitive's to refuse.)
+fn parse_split_run(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "split_run", body)?;
+    let target = required_string(index, "split_run", &fields, "target")?;
+    let (shape_hex, paragraph, run) = parse_run_target(&target)?;
+    let at = required_ordinal(index, "split_run", &fields, "at")?;
+    if at == 0 {
+        return Err(rejected(
+            index,
+            "split_run",
+            Some(&target),
+            "at = 0 leaves nothing in the first half; a split point falls inside the run's text",
+        ));
+    }
+    Ok(TxnOp::SplitRun {
+        target,
+        shape_hex,
+        paragraph,
+        run,
+        at,
+    })
+}
+
 /// `delete_run{target:"<hex>:p<N>:r<M>"}`.
 fn parse_delete_run(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, "delete_run", body)?;
@@ -5178,6 +5227,8 @@ mod tests {
                 "set_slide_notes",
                 "align_shapes",
                 "distribute_shapes",
+                // 0.21: what formatting part of a run is made of.
+                "split_run",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -5232,7 +5283,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.20");
+        assert_eq!(OP_SET_VERSION, "0.21");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -5602,6 +5653,27 @@ mod tests {
                 to_slide: None,
             }]
         );
+    }
+
+    /// 0.21: `split_run` names a run and a point strictly inside it.
+    #[test]
+    fn op_set_0_21_adds_split_run() {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"split_run":{{"target":"{HEX}:p1:r2","at":5}}}}]}}"#
+        ))
+        .expect("split_run parses");
+        match &ops[0] {
+            TxnOp::SplitRun {
+                paragraph, run, at, ..
+            } => assert_eq!((*paragraph, *run, *at), (1, 2, 5)),
+            other => panic!("expected split_run, got {}", other.name()),
+        }
+        let err = parse_transaction(&format!(
+            r#"{{"ops":[{{"split_run":{{"target":"{HEX}:p0:r0","at":0}}}}]}}"#
+        ))
+        .expect_err("a split at 0 is refused");
+        assert_eq!(err.name(), "E_MUTATION_REJECTED", "{}", err.record());
+        assert!(SUPPORTED_OPS.contains(&"split_run"));
     }
 
     /// The 0.20 additions: a line is a shape kind, and a duplicate can be

@@ -470,7 +470,7 @@ use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
 use crate::content_types;
 use crate::emit::{
-    clone_picture_with_new_id, clone_shape_with_new_id, emit_edited_part,
+    clone_picture_with_new_id, clone_run_with_text, clone_shape_with_new_id, emit_edited_part,
     emit_part_with_appended_shape, emit_part_with_bg, emit_part_with_deleted_shape,
     emit_part_with_duplicated_shape, emit_part_with_new_group, emit_part_with_paragraph_op,
     emit_part_with_reordered_shape, emit_part_with_replaced_top_level_shape,
@@ -958,6 +958,15 @@ pub enum EditError {
     /// takes.
     CannotDeleteLastParagraph {
         shape_id: ObjectId,
+    },
+    /// [`split_run_and_reserialize_recording`] found the run but cannot
+    /// split it there: it is a line break or a field, or the split point
+    /// is not strictly inside its text.
+    RunNotSplittable {
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        reason: &'static str,
     },
     /// [`copy_shape_to_part_and_reserialize_recording`] found the shape but
     /// cannot carry it to another slide: it is a picture or a frame, it
@@ -1792,6 +1801,16 @@ impl core::fmt::Display for EditError {
                 f,
                 "shape {}: at_index {at_index} out of range for paragraph insertion (valid \
                  range is 0..=len())",
+                shape_id.to_hex()
+            ),
+            EditError::RunNotSplittable {
+                shape_id,
+                paragraph_index,
+                run_index,
+                reason,
+            } => write!(
+                f,
+                "shape {}: paragraph {paragraph_index}, run {run_index} cannot be split -- {reason}",
                 shape_id.to_hex()
             ),
             EditError::ShapeNotCopyable { shape_id, reason } => write!(
@@ -3825,6 +3844,115 @@ fn deleted_shape_node_path(shape_id: ObjectId) -> String {
     // top-level position here would be wrong for exactly the targets that
     // op reaches and the append-only one does not.
     shape_lifecycle_node_path("", shape_id, "-")
+}
+
+
+/// **Split one run in two** -- the op that lets formatting be applied to
+/// part of a run. The run at `(paragraph_index, run_index)` becomes two
+/// adjacent runs: the first holds its first `at_chars` characters, the
+/// second the rest, and BOTH carry the original's `a:rPr` and every other
+/// child it had, byte for byte ([`crate::emit::clone_run_with_text`]).
+/// Nothing a reader of the slide can see changes; what changes is that the
+/// two halves can now be styled separately.
+///
+/// `at_chars` counts Unicode scalar values, the unit every text limit in
+/// this grammar uses, and must fall strictly inside the text: a split at
+/// 0 or at the end would leave an empty run, which is a different request
+/// (`insert_run`).
+///
+/// Only a plain `a:r` can be split. A line break has no text, and a
+/// field's text is a cached rendering of something else.
+///
+/// # Errors
+/// The identity errors of [`delete_run_and_reserialize`];
+/// [`EditError::RunNotSplittable`] for a break or field, or a split point
+/// not strictly inside the run's text.
+pub fn split_run_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+    at_chars: u32,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let mut lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let run = find_run_mut(&mut lifted.tree, shape_id, paragraph_index, run_index)?.clone();
+    let refuse = |reason: &'static str| EditError::RunNotSplittable {
+        shape_id,
+        paragraph_index,
+        run_index,
+        reason,
+    };
+    if !matches!(run.kind, crate::tree::RunKind::Text) {
+        return Err(refuse("only a plain text run can be split, not a line break or a field"));
+    }
+    let byte_at = run
+        .text
+        .char_indices()
+        .nth(at_chars as usize)
+        .map(|(i, _)| i)
+        .filter(|&i| i > 0)
+        .ok_or_else(|| refuse("the split point must fall strictly inside the run's text"))?;
+    let (left, right) = run.text.split_at(byte_at);
+
+    let halves = clone_run_with_text(&tree, &run, left)
+        .zip(clone_run_with_text(&tree, &run, right))
+        .ok_or_else(|| EditError::Internal {
+            detail: format!("{part_name}: run resolved for a split but could not be re-emitted"),
+        })?;
+    let op = RunOp::Split {
+        paragraph_index,
+        run_index,
+        left_bytes: halves.0,
+        right_bytes: halves.1,
+    };
+
+    let new_part_bytes = emit_part_with_run_op(&tree, &lifted, shape_id, &op).ok_or_else(|| {
+        EditError::Internal {
+            detail: format!(
+                "{part_name}: run identity resolved during validation but not during re-emit"
+            ),
+        }
+    })?;
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(run_lifecycle_node_path(
+            shape_id,
+            paragraph_index,
+            run_index,
+            "|",
+        )),
+    )?;
+    Ok((final_bytes, changeset))
 }
 
 // ----------------------------------------------------- paragraph-lifecycle path

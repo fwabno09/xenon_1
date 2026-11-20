@@ -6,7 +6,8 @@
 
 use xenon_model::edit::{
     add_shape_and_reserialize_recording, copy_shape_to_part_and_reserialize_recording,
-    duplicate_shape_and_reserialize_recording, EditError, NewShapeKind, NewShapeSpec,
+    duplicate_shape_and_reserialize_recording, split_run_and_reserialize_recording, EditError,
+    NewShapeKind, NewShapeSpec,
 };
 use xenon_model::loss::{detect_losses, EditOpKind, EditTarget};
 use xenon_model::object_id::ObjectId;
@@ -341,5 +342,124 @@ fn copying_needs_a_real_shape_and_a_real_destination() {
     assert!(matches!(
         copy_shape_to_part_and_reserialize_recording(&original, SLIDE_1, id, "/ppt/slides/slide9.xml"),
         Err(EditError::PartNotFound { .. })
+    ));
+}
+
+// ------------------------------------------------------------ split_run
+
+/// A text body with three runs, the middle one styled and linked-looking,
+/// plus a line break and a field, so every refusal has something to hit.
+fn text_slide() -> Vec<u8> {
+    let body = concat!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>"#,
+        r#"<p:txBody><a:bodyPr/><a:p><a:pPr algn="ctr"/>"#,
+        r#"<a:r><a:rPr lang="en-US"/><a:t>Hello </a:t></a:r>"#,
+        r#"<a:r><a:rPr lang="en-US" b="1" sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t>big &amp; bold wörld</a:t></a:r>"#,
+        r#"<a:br><a:rPr lang="en-US"/></a:br>"#,
+        r#"<a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr lang="en-US"/><a:t>7</a:t></a:fld>"#,
+        r#"<a:r><a:rPr lang="en-US"/><a:t> end</a:t></a:r>"#,
+        r#"<a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#,
+    );
+    two_slides(&slide("", body), &slide("", ""))
+}
+
+fn split_explained(before: &[u8], after: &[u8], run_index: u32) -> bool {
+    detect_losses(
+        before,
+        after,
+        SLIDE_1,
+        Some(EditTarget::Paragraph {
+            shape_id: ObjectId::derive_shape(SLIDE_1, 2),
+            paragraph_index: 0,
+        }),
+        &[EditOpKind::RunSplit { run_index }],
+    )
+    .expect("detect_losses runs")
+    .is_clean()
+}
+
+/// Both halves carry the original's formatting byte for byte, the text is
+/// divided at the character asked for (counted in characters, not bytes),
+/// and nothing else in the paragraph moves.
+#[test]
+fn a_split_run_becomes_two_with_the_same_formatting() {
+    let original = text_slide();
+    let id = ObjectId::derive_shape(SLIDE_1, 2);
+    // "big & bold wörld" -> "big & bold wö" | "rld": 13 characters in.
+    let (edited, changes) =
+        split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 1, 13).expect("splits");
+    let xml = part_xml(&edited, SLIDE_1);
+    let rpr = r#"<a:rPr lang="en-US" b="1" sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr>"#;
+    assert!(
+        xml.contains(&format!(
+            "<a:r>{rpr}<a:t>big &amp; bold wö</a:t></a:r><a:r>{rpr}<a:t>rld</a:t></a:r><a:br>"
+        )),
+        "{xml}"
+    );
+    assert!(xml.contains(r#"<a:r><a:rPr lang="en-US"/><a:t>Hello </a:t></a:r><a:r>"#), "{xml}");
+    assert!(xml.contains(r#"<a:t> end</a:t></a:r><a:endParaRPr lang="en-US"/></a:p>"#), "{xml}");
+    assert!(changes.covers_part_content_change(SLIDE_1));
+
+    assert!(split_explained(&original, &edited, 1), "the detector accounts for the whole split");
+    assert!(!split_explained(&original, &edited, 0), "but not as a split of some other run");
+}
+
+/// A split that the detector is TOLD happened but that also changed
+/// something else is not waved through.
+#[test]
+fn a_split_does_not_excuse_another_change_beside_it() {
+    let original = text_slide();
+    let id = ObjectId::derive_shape(SLIDE_1, 2);
+    let (edited, _) =
+        split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 1, 3).expect("splits");
+    for (find, put) in [
+        ("<a:t>Hello </a:t>", "<a:t>Jello </a:t>"),
+        ("<a:t>big</a:t>", "<a:t>bog</a:t>"),
+        (r#"sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#,
+         r#"sz="1200"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#),
+    ] {
+        let xml = part_xml(&edited, SLIDE_1);
+        assert_eq!(xml.matches(find).count(), 1, "fixture drift: {find}");
+        let tampered = two_slides(&xml.replacen(find, put, 1), &slide("", ""));
+        assert!(!split_explained(&original, &tampered, 1), "tampering with {find:?} must show");
+    }
+}
+
+/// Splitting twice gives three runs; the pieces can be split again, and a
+/// run that has no `a:rPr` splits just the same.
+#[test]
+fn halves_can_be_split_again() {
+    let original = text_slide();
+    let id = ObjectId::derive_shape(SLIDE_1, 2);
+    let (once, _) = split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 0, 3).expect("first");
+    let (twice, _) = split_run_and_reserialize_recording(&once, SLIDE_1, id, 0, 0, 1).expect("second");
+    let xml = part_xml(&twice, SLIDE_1);
+    let plain = r#"<a:rPr lang="en-US"/>"#;
+    assert!(
+        xml.contains(&format!(
+            "<a:r>{plain}<a:t>H</a:t></a:r><a:r>{plain}<a:t>el</a:t></a:r><a:r>{plain}<a:t>lo </a:t></a:r>"
+        )),
+        "{xml}"
+    );
+    assert!(split_explained(&once, &twice, 0));
+}
+
+/// What cannot be split is refused, and the document is not changed.
+#[test]
+fn a_split_must_fall_inside_a_plain_run() {
+    let original = text_slide();
+    let id = ObjectId::derive_shape(SLIDE_1, 2);
+    // "Hello " is six characters: 0 and 6 are its edges, 7 is past it.
+    for (run, at, why) in [(0, 0, "inside"), (0, 6, "inside"), (0, 7, "inside"), (2, 1, "line break"), (3, 1, "field")] {
+        match split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, run, at) {
+            Err(EditError::RunNotSplittable { reason, .. }) => {
+                assert!(reason.contains(why), "run {run} at {at}: {reason}");
+            }
+            other => panic!("run {run} at {at}: expected RunNotSplittable, got {:?}", other.map(|_| ())),
+        }
+    }
+    assert!(matches!(
+        split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 9, 1),
+        Err(EditError::RunIndexOutOfRange { .. })
     ));
 }

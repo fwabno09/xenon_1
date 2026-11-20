@@ -790,6 +790,31 @@
   #fmtBar #editBtn { color: var(--ink-dim); }
   #fmtBar #editBtn[aria-pressed="true"] { color: #fff; }
 
+  /* --- The toolbar at the text -------------------------------------------- */
+  #textPop {
+    position: fixed; z-index: 55; display: flex; align-items: center; gap: 2px; padding: 4px 6px;
+    border-radius: 11px; background: var(--panel-2); border: 1px solid var(--line-2);
+    box-shadow: var(--sh-3);
+  }
+  #textPop[hidden] { display: none; }
+  #textPop button.fb {
+    height: 30px; min-width: 30px; padding: 0 7px; border-radius: 7px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 2px;
+    background: transparent; border-color: transparent; box-shadow: none;
+    color: var(--ink); font-size: 13px; line-height: 1;
+  }
+  #textPop button.fb:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
+  #textPop button.fb[aria-pressed="true"] { background: rgba(167, 139, 250, .32); color: #fff; }
+  #textPop button.clr { flex-direction: column; }
+  #textPop button.clr svg { width: 16px; height: 16px; display: block; }
+  #textPop button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
+  #mtFont {
+    height: 28px; max-width: 132px; padding: 0 5px; margin-right: 3px; font: inherit; font-size: 12.5px;
+    background: rgba(0, 0, 0, .3); color: var(--ink); border: 1px solid var(--line-2); border-radius: 7px;
+  }
+  #mtFont option { background: var(--panel-2); color: var(--ink); }
+  #mtFont:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+
   /* --- The Insert menu ---------------------------------------------------- */
   #insertPop { width: 320px; padding: 12px; }
   .insHead {
@@ -2358,7 +2383,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-two editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-three editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2373,6 +2398,19 @@
      drawn by dragging; a table, a chart and a diagram are built for you
      out of ordinary shapes, so each cell, bar and box can then be moved,
      recoloured and typed in like anything else. -->
+<!-- Where the text is: the six things most often done to text, right at
+     the box being typed in. The same controls as the bar's, and they do
+     the same thing -- to the selected characters when some are selected,
+     to all the text in the box when none are. -->
+<div id="textPop" hidden role="toolbar" aria-label="Format the text">
+  <select id="mtFont" title="Font" aria-label="Font"></select>
+  <button id="mtB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+  <button id="mtI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+  <button id="mtU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
+  <button id="mtColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="mtColorBar"></span></button>
+  <button id="mtHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="mtHlBar"></span></button>
+</div>
+
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
   <div class="insHead">Shapes <span>choose one, then drag on the slide</span></div>
   <div class="insGrid">
@@ -3837,7 +3875,7 @@ const OP_LABELS = {
   set_run_text: "Text edited", set_run_style: "Text style", set_run_font: "Font",
   set_run_highlight: "Highlight", set_run_strike: "Strikethrough", set_run_caps: "Caps",
   set_run_spacing: "Letter spacing", set_run_baseline: "Baseline", set_run_underline: "Underline",
-  set_run_language: "Language", set_run_hyperlink: "Link",
+  set_run_language: "Language", set_run_hyperlink: "Link", split_run: "Text split for formatting",
   set_paragraph_align: "Alignment", set_paragraph_bullet: "Bullet", set_paragraph_level: "Level",
   set_paragraph_indent: "Indent", set_paragraph_direction: "Direction",
   set_paragraph_line_spacing: "Line spacing", set_paragraph_space_before: "Space before",
@@ -4901,6 +4939,7 @@ function growTypeBox() {
     const top = parseFloat(getComputedStyle(box).paddingTop) || 0;
     box.style.paddingTop = (top + (min - need) / 2) + "px";
   }
+  placeTextPop();
 }
 
 /// Start typing in shape `id`. `opts.fresh` marks a box drawn a moment ago
@@ -4944,6 +4983,7 @@ function dropTyping() {
   clearTimeout(typing.timer);
   typing = null;
   $("typeLayer").hidden = true;
+  $("textPop").hidden = true;
 }
 
 /// Finish typing: send what is still unsent, and take the field away so the
@@ -4954,6 +4994,7 @@ async function stopTyping() {
   t.value = $("typeBox").value;
   typing = null;
   $("typeLayer").hidden = true;
+  $("textPop").hidden = true;
   await flushSession(t);
   // A text box drawn and then left empty is not something anyone meant to
   // add: it would be an invisible shape on the slide.
@@ -5138,11 +5179,14 @@ function syncBar() {
     const run = (at && at.runs[0]) || firstRunOf(model);
     const p = run ? run.props || {} : {};
     if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
-    $("fbB").setAttribute("aria-pressed", String(!!p.b));
-    $("fbI").setAttribute("aria-pressed", String(!!p.i));
-    $("fbU").setAttribute("aria-pressed", String(!!p.u && p.u !== "none"));
-    setBar("fbColorBar", p.color && p.color.srgb ? p.color.srgb : "000000");
-    setBar("fbHlBar", lastHlHex);
+    // The bar's controls and their twins at the text always agree.
+    for (const [pair, on] of [["B", !!p.b], ["I", !!p.i], ["U", !!p.u && p.u !== "none"]]) {
+      $("fb" + pair).setAttribute("aria-pressed", String(on));
+      $("mt" + pair).setAttribute("aria-pressed", String(on));
+    }
+    for (const bar of ["fbColorBar", "mtColorBar"]) setBar(bar, p.color && p.color.srgb ? p.color.srgb : "000000");
+    for (const bar of ["fbHlBar", "mtHlBar"]) setBar(bar, lastHlHex);
+    $("mtFont").value = faceOf.get(selectedId) || "";
     const para = (at && at.paras[0]) || (model.paragraphs || [])[0];
     const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
     for (const b of document.querySelectorAll("#fgText [data-al]")) {
@@ -5167,14 +5211,13 @@ async function barTargets() {
     await flushSession(t);
     if (typing !== t) return null;
     const model = t.base;
-    const part = to > from
-      ? textRange(model, from, to)
-      : { paras: model.paragraphs || [], runs: (model.paragraphs || []).flatMap((p) => p.runs || []) };
-    return { runs: part.runs, paras: part.paras.map((p) => `${t.id}:p${p.index}`) };
+    if (to > from) return rangeTargets(t.id, model, from, to);
+    const paras = model.paragraphs || [];
+    return { pre: [], runs: paras.flatMap((p) => p.runs || []), paras: paras.map((p) => `${t.id}:p${p.index}`) };
   }
   // Not typing: all the text of every selected shape that has any.
   const ids = picked.size ? [...picked] : selectedId ? [selectedId] : [];
-  const out = { runs: [], paras: [] };
+  const out = { pre: [], runs: [], paras: [] };
   for (const id of ids) {
     const mine = id === selectedId && selectedText && selectedText.object_id === id;
     const model = mine ? selectedText : await fetchTextModel(id);
@@ -5184,6 +5227,51 @@ async function barTargets() {
     }
   }
   return ids.length ? out : null;
+}
+
+/// The targets for characters `from`..`to` of a shape's text -- EXACTLY
+/// those characters. A run the selection only partly covers is split
+/// first (`split_run`: two runs, same formatting), so what gets styled is
+/// the piece and not the whole run. `pre` holds those splits; `runs` names
+/// the pieces by the keys they will have once the splits have been
+/// applied, with the formatting they have now. The caller posts `pre` and
+/// its own style ops as ONE transaction.
+///
+/// Within a paragraph only the first and the last selected run can be cut,
+/// and the last is cut first: cutting the first shifts every later run's
+/// index by one, which the keys below allow for.
+function rangeTargets(id, model, from, to) {
+  const out = { pre: [], runs: [], paras: [] };
+  // How many characters (not UTF-16 units) the first `n` units of `text` are.
+  const chars = (text, n) => [...text.slice(0, n)].length;
+  let at = 0;
+  for (const p of model.paragraphs || []) {
+    const start = at;
+    let pos = at;
+    const hits = [];
+    (p.runs || []).forEach((r, ri) => {
+      const s = pos;
+      pos += r.text.length;
+      if (s < to && pos > from) hits.push({ ri, r, a: Math.max(from, s) - s, b: Math.min(to, pos) - s });
+    });
+    at = pos + 1;
+    if (!(from <= pos && to > start)) continue;
+    out.paras.push(`${id}:p${p.index}`);
+    if (hits.length === 0) continue;
+    const first = hits[0], last = hits[hits.length - 1];
+    if (last.b < last.r.text.length) {
+      out.pre.push({ split_run: { target: last.r.key, at: chars(last.r.text, last.b) } });
+    }
+    let shift = 0;
+    if (first.a > 0) {
+      out.pre.push({ split_run: { target: first.r.key, at: chars(first.r.text, first.a) } });
+      shift = 1;
+    }
+    for (const h of hits) {
+      out.runs.push({ key: `${id}:p${p.index}:r${h.ri + shift}`, text: h.r.text.slice(h.a, h.b), props: h.r.props });
+    }
+  }
+  return out;
 }
 
 /// After a bar edit made while typing: the field follows the new look and
@@ -5205,7 +5293,7 @@ async function afterBarEdit() {
 async function barRuns(op, fieldsFor) {
   const t = await barTargets();
   if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
-  await postEdit({ ops: t.runs.map((r) => ({ [op]: { target: r.key, ...fieldsFor(r) } })) }, op);
+  await postEdit({ ops: [...t.pre, ...t.runs.map((r) => ({ [op]: { target: r.key, ...fieldsFor(r) } }))] }, op);
   await afterBarEdit();
 }
 
@@ -5226,8 +5314,42 @@ async function barToggle(field) {
     return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
   };
   const want = !t.runs.every(isOn);
-  await postEdit({ ops: t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } })) }, "set_run_style");
+  await postEdit({
+    ops: [...t.pre, ...t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } }))],
+  }, "set_run_style");
   await afterBarEdit();
+}
+
+/// The text-colour and highlight palettes, opened under whichever button
+/// was pressed: the bar's, or the one at the text.
+function pickTextColour(anchor) {
+  const run = firstRunOf(typing ? typing.base : selectedText);
+  openPalette(anchor, {
+    value: run && run.props && run.props.color ? run.props.color.srgb : "",
+    onPick: (hex) => barRuns("set_run_style", () => ({ color_rgb: hex })),
+  });
+}
+
+function pickHighlight(anchor) {
+  openPalette(anchor, {
+    value: lastHlHex,
+    onPick: (hex) => { lastHlHex = hex; barRuns("set_run_highlight", () => ({ color_rgb: hex })); },
+  });
+}
+
+/// Keep the toolbar at the text just above the box being typed in (below
+/// it when the box is at the top of the slide), and away when not typing.
+function placeTextPop() {
+  const pop = $("textPop");
+  if (!typing) { pop.hidden = true; return; }
+  pop.hidden = false;
+  const box = $("typeBox").getBoundingClientRect();
+  const stage = $("stage").getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let top = box.top - h - 8;
+  if (top < stage.top + 2) top = Math.min(window.innerHeight - h - 8, box.bottom + 8);
+  pop.style.left = Math.max(8, Math.min(box.left, window.innerWidth - w - 8)) + "px";
+  pop.style.top = Math.max(8, top) + "px";
 }
 
 const clampPt = (pt) => Math.round(Math.min(400, Math.max(1, pt)) * 100);
@@ -7844,17 +7966,18 @@ $("fbSz").addEventListener("change", () => barSize(0, Number($("fbSz").value.tri
 $("fbB").addEventListener("click", () => barToggle("bold"));
 $("fbI").addEventListener("click", () => barToggle("italic"));
 $("fbU").addEventListener("click", () => barToggle("underline"));
-$("fbColor").addEventListener("click", () => {
-  const run = firstRunOf(typing ? typing.base : selectedText);
-  openPalette($("fbColor"), {
-    value: run && run.props && run.props.color ? run.props.color.srgb : "",
-    onPick: (hex) => barRuns("set_run_style", () => ({ color_rgb: hex })),
-  });
-});
-$("fbHl").addEventListener("click", () => openPalette($("fbHl"), {
-  value: lastHlHex,
-  onPick: (hex) => { lastHlHex = hex; barRuns("set_run_highlight", () => ({ color_rgb: hex })); },
-}));
+$("fbColor").addEventListener("click", () => pickTextColour($("fbColor")));
+$("fbHl").addEventListener("click", () => pickHighlight($("fbHl")));
+// The toolbar at the text: the same six controls, where the typing is.
+for (const option of $("fbFont").options) $("mtFont").append(option.cloneNode(true));
+$("textPop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+$("mtFont").addEventListener("change", () => { if ($("mtFont").value) barFont($("mtFont").value); });
+$("mtB").addEventListener("click", () => barToggle("bold"));
+$("mtI").addEventListener("click", () => barToggle("italic"));
+$("mtU").addEventListener("click", () => barToggle("underline"));
+$("mtColor").addEventListener("click", () => pickTextColour($("mtColor")));
+$("mtHl").addEventListener("click", () => pickHighlight($("mtHl")));
+$("stage").addEventListener("scroll", placeTextPop);
 for (const b of document.querySelectorAll("#fgText [data-al]")) {
   b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));
 }

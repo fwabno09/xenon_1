@@ -134,6 +134,7 @@ use xenon_model::edit::{
     add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
     add_title_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
     delete_run_and_reserialize_recording, delete_shape_and_reserialize_recording,
+    split_run_and_reserialize_recording,
     copy_shape_to_part_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
     group_shapes_and_reserialize_recording,
     insert_paragraph_and_reserialize_recording, insert_run_and_reserialize_recording,
@@ -3432,6 +3433,38 @@ impl Engine {
         self.adopt_mutation("insert_run", bytes, unit)
     }
 
+    /// `split_run`: turn one run into two adjacent runs with identical
+    /// formatting, the first keeping its first `at` characters.
+    ///
+    /// Nothing visible changes. The point is what comes next: a run-level
+    /// op can then reach one half and not the other, which is how part of
+    /// a run is made bold, coloured or set in another face.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part/shape that does not resolve, `E_RANGE`
+    /// for a paragraph or run ordinal past the end, `E_MUTATION_REJECTED`
+    /// for a line break or field, or a split point not strictly inside the
+    /// run's text.
+    pub fn split_run(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        paragraph: u32,
+        run: u32,
+        at: u32,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) = split_run_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            run,
+            at,
+        )
+        .map_err(|e| map_edit_error("split_run", &e))?;
+        self.adopt_mutation("split_run", bytes, unit)
+    }
+
     /// `delete_run`: remove one `a:r` from a paragraph.
     ///
     /// # Errors
@@ -4211,6 +4244,13 @@ impl Engine {
             TxnOp::DeleteRun { paragraph, run, .. } => {
                 let (part, shape_id) = one(target, "delete_run")?;
                 self.delete_run(part, shape_id, *paragraph, *run)?;
+                Ok(None)
+            }
+            TxnOp::SplitRun {
+                paragraph, run, at, ..
+            } => {
+                let (part, shape_id) = one(target, "split_run")?;
+                self.split_run(part, shape_id, *paragraph, *run, *at)?;
                 Ok(None)
             }
             TxnOp::SetRunHyperlink {

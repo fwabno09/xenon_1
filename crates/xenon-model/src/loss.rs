@@ -1307,6 +1307,23 @@ pub enum EditOpKind {
     /// fails to match this clause set's own `at_run_index`-assuming `new_r`
     /// formula -- the precheck falls through safely rather than needing a
     /// second, separate guard for this case.
+    /// [`crate::edit::split_run_and_reserialize_recording`]: one `a:r`
+    /// became two adjacent ones that differ from it only in their text,
+    /// which joined is the original's. Anchored at
+    /// [`EditTarget::Paragraph`], like [`Self::RunInserted`].
+    ///
+    /// **Established entirely by [`detect_losses`]'s own precheck**, never
+    /// by a per-delta match: a split changes how many children the
+    /// paragraph has, and the precheck verifies the whole shape of the
+    /// change at once -- every other child untouched, each half the
+    /// original in all but text, the text conserved. A paragraph that
+    /// passes has its children exempted from the ordinary walk; one that
+    /// does not is walked and reported like any other change.
+    RunSplit {
+        /// The 0-based index of the run that was split, in this crate's
+        /// combined `a:r`/`a:br`/`a:fld` index space.
+        run_index: u32,
+    },
     RunInserted {
         /// The 0-based run index (this crate's own combined
         /// `a:r`/`a:br`/`a:fld` index space) the fresh `<a:r>` was spliced
@@ -2851,6 +2868,128 @@ pub fn detect_losses(
         }
     }
 
+    // EditOpKind::RunSplit's own precheck. A split changes the NUMBER of
+    // the paragraph's children, so -- like the splice above -- it cannot be
+    // judged delta by delta; it is judged whole, here, and soundly:
+    //   * the paragraph has exactly one more child than it had;
+    //   * every child but the split run is byte-for-byte what it was, in
+    //     the same order, around the two halves;
+    //   * each half is an `a:r` whose attributes and whose every child
+    //     except `a:t` are byte-for-byte the original's;
+    //   * the halves' text, joined, is the original's text, with neither
+    //     half empty.
+    // Anything else falls through to the ordinary walk and is reported.
+    for op in applied_ops {
+        if let EditOpKind::RunSplit { run_index } = op {
+            let Some(EditTarget::Paragraph {
+                shape_id,
+                paragraph_index,
+            }) = target
+            else {
+                continue;
+            };
+            let Some((before_shape, before_shape_path)) =
+                find_shape_node(&before_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((after_shape, after_shape_path)) =
+                find_shape_node(&after_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((before_para, _)) = find_paragraph_in_shape(
+                &before_tree,
+                before_shape,
+                &before_shape_path,
+                paragraph_index,
+            ) else {
+                continue;
+            };
+            let Some((after_para, after_para_path)) = find_paragraph_in_shape(
+                &after_tree,
+                after_shape,
+                &after_shape_path,
+                paragraph_index,
+            ) else {
+                continue;
+            };
+
+            let before_children: Vec<usize> = element_children(&before_tree, before_para).to_vec();
+            let a_pairs = child_paths(&after_tree, after_para, &after_para_path);
+            if a_pairs.len() != before_children.len() + 1 {
+                continue;
+            }
+            let run_like = |t: &[u8]| matches!(t, b"a:r" | b"a:br" | b"a:fld");
+            let Some(pos) = before_children
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| tag_name(&before_tree, **n).is_some_and(run_like))
+                .nth(*run_index as usize)
+                .map(|(i, _)| i)
+            else {
+                continue;
+            };
+            let original = before_children[pos];
+            let (left, left_path) = a_pairs[pos].clone();
+            let (right, right_path) = a_pairs[pos + 1].clone();
+            let untouched = before_children.iter().enumerate().all(|(i, &b_node)| {
+                if i == pos {
+                    return true;
+                }
+                let a_node = a_pairs[if i < pos { i } else { i + 1 }].0;
+                eq_bytes(
+                    element_outer_content(&before_tree, b_node),
+                    element_outer_content(&after_tree, a_node),
+                )
+            });
+            if !untouched
+                || !run_is_half_of(&before_tree, original, &after_tree, left)
+                || !run_is_half_of(&before_tree, original, &after_tree, right)
+            {
+                continue;
+            }
+            let text_of = |tree: &RawTree, run: usize| -> Vec<u8> {
+                element_children(tree, run)
+                    .iter()
+                    .filter(|&&c| tag_name(tree, c) == Some(b"a:t".as_slice()))
+                    .flat_map(|&c| element_inner_content(tree, c).to_vec())
+                    .collect()
+            };
+            let (l_text, r_text) = (text_of(&after_tree, left), text_of(&after_tree, right));
+            let mut joined = l_text.clone();
+            joined.extend_from_slice(&r_text);
+            if l_text.is_empty() || r_text.is_empty() || joined != text_of(&before_tree, original) {
+                continue;
+            }
+
+            suppress_children_of.push(before_para);
+            let mut fresh_deltas: Vec<Delta> = Vec::new();
+            emit_inserted_subtree(
+                &after_tree,
+                right,
+                &after_para_path,
+                &right_path,
+                &mut fresh_deltas,
+            );
+            for delta in fresh_deltas {
+                pre_explained.push(LossRow {
+                    part: touched_part.to_string(),
+                    path: delta.path,
+                    kind: delta.kind,
+                });
+            }
+            pre_explained.push(LossRow {
+                part: touched_part.to_string(),
+                path: format!("{left_path}/a:t#0"),
+                kind: DeltaKind::TextChanged {
+                    before: String::from_utf8_lossy(&joined).into_owned(),
+                    after: String::from_utf8_lossy(&l_text).into_owned(),
+                },
+            });
+        }
+    }
+
     let mut raw_deltas = Vec::new();
     let b_root = before_tree.root_index();
     let a_root = after_tree.root_index();
@@ -3130,6 +3269,29 @@ fn locate_spliced_child_by_position(
         return None;
     }
     Some((new_node, new_path))
+}
+
+/// [`EditOpKind::RunSplit`]'s own precheck: is `half` (in `after`) the run
+/// `original` (in `before`) in everything but its text? Both must be
+/// `a:r`, with equal attributes, the same children in the same order, and
+/// every child except `a:t` byte-for-byte equal.
+fn run_is_half_of(before: &RawTree, original: usize, after: &RawTree, half: usize) -> bool {
+    let is_r = |tree: &RawTree, n: usize| tag_name(tree, n) == Some(b"a:r".as_slice());
+    if !is_r(before, original) || !is_r(after, half) {
+        return false;
+    }
+    if element_attrs(before, original) != element_attrs(after, half) {
+        return false;
+    }
+    let b_kids = element_children(before, original);
+    let a_kids = element_children(after, half);
+    b_kids.len() == a_kids.len()
+        && b_kids.iter().zip(a_kids).all(|(&b, &a)| {
+            let (b_tag, a_tag) = (tag_name(before, b), tag_name(after, a));
+            b_tag == a_tag
+                && (b_tag == Some(b"a:t".as_slice())
+                    || eq_bytes(element_outer_content(before, b), element_outer_content(after, a)))
+        })
 }
 
 // ------------------------------------------------------------- op contracts
@@ -3764,6 +3926,10 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         // at all), and the unsound case must NOT be explained away by
         // broadly accepting "anything under this container" here either.
         EditOpKind::ShapeDuplicated { .. } => false,
+        // Precheck-only, for the reason every precheck-only arm above is:
+        // the sound case leaves nothing under the paragraph for this arm to
+        // see, and the unsound case must not be waved through here.
+        EditOpKind::RunSplit { .. } => false,
     }
 }
 

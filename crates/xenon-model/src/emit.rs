@@ -2193,6 +2193,21 @@ fn emit_run(tree: &RawTree, run: &Run, run_edit: RunEdit) -> Option<Vec<u8>> {
     }
 }
 
+/// One run re-emitted exactly as it is, except that its text is `text` --
+/// the building block of [`RunOp::Split`]: the same `a:rPr`, the same
+/// unmodeled children, a different `a:t`. `None` only on the
+/// caller-invariant violations [`emit_run`] itself degrades on.
+pub(crate) fn clone_run_with_text(tree: &RawTree, run: &Run, text: &str) -> Option<Vec<u8>> {
+    let mut copy = run.clone();
+    copy.text = text.to_string();
+    let text_edit = if run.t.is_some() {
+        TextEdit::Replaced
+    } else {
+        TextEdit::Inserted
+    };
+    emit_run(tree, &copy, RunEdit::Text { text_edit })
+}
+
 /// `a:p`: `a:pPr` (verbatim, if present) plus every run, the target run
 /// recursed and every other run verbatim, in original document order.
 /// `run_edit` says which of [`emit_run`]'s two leaf shapes the recursion
@@ -6218,6 +6233,20 @@ pub enum RunOp {
     /// `0..runs.len()` (already validated by
     /// [`crate::edit::delete_run_and_reserialize`] before this variant is
     /// ever constructed).
+    /// Replace the run at `run_index` with two: `left_bytes` in its place
+    /// and `right_bytes` straight after it. Both are the original run
+    /// re-emitted with part of its text ([`clone_run_with_text`]), so they
+    /// carry its `a:rPr` and everything else it held, byte for byte.
+    Split {
+        /// The target paragraph's index within the shape's `p:txBody`.
+        paragraph_index: u32,
+        /// The run's index within that paragraph.
+        run_index: u32,
+        /// The run with the text before the split point.
+        left_bytes: Vec<u8>,
+        /// The run with the text from the split point on.
+        right_bytes: Vec<u8>,
+    },
     Delete {
         /// The target paragraph's index within the shape's `p:txBody`.
         paragraph_index: u32,
@@ -6233,6 +6262,9 @@ impl RunOp {
     fn paragraph_index(&self) -> u32 {
         match self {
             RunOp::Insert {
+                paragraph_index, ..
+            }
+            | RunOp::Split {
                 paragraph_index, ..
             }
             | RunOp::Delete {
@@ -6326,6 +6358,42 @@ fn emit_paragraph_with_appended_run(
 /// module already takes.
 fn emit_paragraph_run_op(tree: &RawTree, para: &Paragraph, op: &RunOp) -> Option<Vec<u8>> {
     match op {
+        RunOp::Split {
+            run_index,
+            left_bytes,
+            right_bytes,
+            ..
+        } => {
+            let run_index = *run_index as usize;
+            if run_index >= para.runs.len() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(para.runs.len() + 2);
+            if let Some(props) = &para.props {
+                items.push(raw_typed(tree, props.at));
+            }
+            for (idx, run) in para.runs.iter().enumerate() {
+                if idx == run_index {
+                    // The first half keeps the original's place in the
+                    // paragraph; the second is new and follows it directly.
+                    items.push(RawTypedChild {
+                        ordinal: Some(run.at.ordinal),
+                        bytes: left_bytes.clone(),
+                    });
+                    items.push(RawTypedChild {
+                        ordinal: None,
+                        bytes: right_bytes.clone(),
+                    });
+                } else {
+                    items.push(raw_typed(tree, run.at));
+                }
+            }
+            Some(wrap_element(
+                tree,
+                para.at.node,
+                &merged_content(&items, &para.unknown),
+            ))
+        }
         RunOp::Delete { run_index, .. } => {
             let run_index = *run_index as usize;
             if run_index >= para.runs.len() {
