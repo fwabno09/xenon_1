@@ -132,6 +132,39 @@
 //!   what to do ([`unsupported_reason`]) rather than with "not a ZIP
 //!   package".
 //!
+//! # Editing on the slide: the format bar and the typing field
+//!
+//! The everyday way to edit is on the slide itself, with one bar above it;
+//! the long panel of every option is still there, behind "More options".
+//!
+//! - **The bar is not a second editor.** It shows the controls for what is
+//!   selected (the slide, a shape, a shape with text) and each one posts
+//!   ops the engine already has, through the same `/api/edit` the panel
+//!   uses. Selecting, moving and resizing a shape on the slide end in one
+//!   `set_shape_transform`.
+//! - **Typing on the slide is an input, not a renderer** (VV-INV-1). The
+//!   field is a plain `textarea` laid over the shape. What it holds reaches
+//!   the document only as ops -- `set_run_text` for the run a change falls
+//!   in, `insert_paragraph`/`delete_paragraph` for lines -- computed against
+//!   the engine's own text model, re-read before every commit, and posted
+//!   as one transaction when the typing pauses. The slide seen after
+//!   clicking away is the engine's render and nothing else.
+//! - **Where the field shows the engine's picture through itself** (between
+//!   keystrokes, for shapes drawn in this session) it does so only because
+//!   it knows where that shape's text sits. For any other shape the model
+//!   view does not report the text's vertical anchor, so the field keeps
+//!   its own letters on a veil rather than put a caret where the text is
+//!   not.
+//! - **Known limits, because the engine has no op or report for them yet:**
+//!   formatting applies to whole runs (nothing splits a run at a
+//!   selection); a new line copies size, weight, colour and alignment from
+//!   the line above but not its bullet or typeface, which the text model
+//!   does not report (a typeface chosen in this session is remembered);
+//!   and there is no undo, so deleting a shape asks twice.
+//! - **One palette** serves every colour control in the page: a grid of
+//!   common colours, the browser's own chooser, and the exact six-digit
+//!   value the panel has always taken.
+//!
 //! # What this slice does NOT do, stated plainly
 //!
 //! SPEC-09's full v0.2 surface is still wider than this. Not implemented
@@ -2771,12 +2804,14 @@ mod tests {
         assert!(UI_HTML.contains(r#"id="startOpen""#), "an open-a-deck choice");
         assert!(UI_HTML.contains(r#"id="startNew""#), "a create-a-deck choice");
         assert!(UI_HTML.contains("/api/new"), "the create choice must call the endpoint");
-        // The create path must land in the editor, not just open a deck:
-        // a blank deck with no edit panel is a dead end.
-        assert!(
-            UI_HTML.contains("if (!editOpen()) toggleEdit();"),
-            "creating a deck should open the editing panel"
-        );
+        // The create path must land in the editor, not just open a deck.
+        // The editor is the bar above the slide, which every open deck
+        // has; a new one is pointed at it rather than at a side panel.
+        let new_deck = UI_HTML.split("async function newDeck()").nth(1).expect("newDeck");
+        let new_deck = new_deck.split("async function goHome()").next().expect("its body");
+        assert!(new_deck.contains("applyDeck(data)"), "a new deck is applied like any other");
+        assert!(new_deck.contains("Text box"), "and the user is told where to start");
+        assert!(UI_HTML.contains(r#"id="fmtBar""#), "the bar it points at exists");
     }
 
     // ------------------------------------------------------------------
@@ -3135,6 +3170,105 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert!(bad.is_empty(), "control bytes at offsets {bad:?}");
+    }
+
+    /// **The everyday editor: a bar, not a panel.** The format bar shows
+    /// the controls for what is selected and every one of them posts an op
+    /// the engine already has -- it is a shorter way to say what the panel
+    /// says, never a second editor. The draw tools live in it, so the
+    /// earlier test's ids still hold.
+    #[test]
+    fn the_format_bar_offers_the_everyday_controls_through_engine_ops() {
+        for needed in [
+            r#"id="fmtBar""#,
+            r#"id="fgSlide""#,
+            r#"id="fgShape""#,
+            r#"id="fgText""#,
+            r#"id="fbFont""#,
+            r#"id="fbSz""#,
+            r#"id="fbB""#,
+            r#"id="fbI""#,
+            r#"id="fbU""#,
+            r#"id="fbColor""#,
+            r#"id="fbHl""#,
+            r#"id="fbFill""#,
+            r#"id="fbLine""#,
+            r#"id="fbBg""#,
+            r#"id="fbList""#,
+            r#"id="fbDel""#,
+            r#"data-al="center""#,
+            "function syncBar",
+            "async function barTargets",
+        ] {
+            assert!(UI_HTML.contains(needed), "the format bar needs {needed}");
+        }
+        // The bar composes ops; it names none the engine lacks. (That every
+        // op the page names is real is `the_edit_panel_composes_exactly_
+        // the_engines_current_op_set`'s job; this pins that the bar's own
+        // verbs are among them.)
+        let bar = UI_HTML.split("// --- The format bar ---").nth(1).expect("the bar's script");
+        let bar = bar.split("// --- Picking, moving and resizing").next().expect("its end");
+        for op in ["set_run_style", "set_run_font", "set_slide_background"] {
+            assert!(bar.contains(op), "the bar should post {op}");
+        }
+        // The side panel is still there, and it is not what opens first.
+        assert!(UI_HTML.contains(">More options<"), "the panel is reached from the bar");
+        assert!(
+            !UI_HTML.contains("if (!editOpen()) toggleEdit();"),
+            "nothing opens the panel on the user's behalf any more"
+        );
+    }
+
+    /// **Typing on the slide is an input, not a renderer** (VV-INV-1). The
+    /// field is a plain `textarea` laid over the shape; what it holds
+    /// reaches the document only as ops, and the picture of the slide stays
+    /// the engine's. These pins hold the shape of that: one field, no
+    /// rich-text surface, text turned into the engine's own run and
+    /// paragraph ops, one transaction per pause.
+    #[test]
+    fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
+        assert_eq!(UI_HTML.matches("<textarea id=\"typeBox\"").count(), 1);
+        assert!(UI_HTML.contains(r#"id="typeLayer""#));
+        assert!(
+            !UI_HTML.contains("contenteditable") && !UI_HTML.contains("contentEditable = "),
+            "no rich-text surface: the browser must not become a second text layout"
+        );
+        let ops = UI_HTML.split("function typingOps(").nth(1).expect("typingOps");
+        let ops = ops.split("// --- The format bar ---").next().expect("its end");
+        for op in ["insert_paragraph", "delete_paragraph", "set_run_text", "delete_run", "insert_run"] {
+            assert!(ops.contains(op), "typing should be expressed with {op}");
+        }
+        // One commit at a time, and the model is re-read before each.
+        let flush = UI_HTML.split("function flushSession(").nth(1).expect("flushSession");
+        let flush = flush.split("\nfunction ").next().expect("its body");
+        assert!(flush.contains("await fetchTextModel(t.id)"), "ops are computed against the engine's text");
+        assert!(flush.contains("postEdit({ ops }"), "and posted as one transaction");
+    }
+
+    /// Every colour control opens the same palette: a grid of common
+    /// colours, and the exact-value entry the panel has always had.
+    #[test]
+    fn every_colour_control_opens_the_one_palette() {
+        for needed in [
+            r#"id="palette""#,
+            r#"id="palGrid""#,
+            r#"id="palHex""#,
+            r#"id="palNative" type="color""#,
+            "function openPalette",
+            "const PAL_GREYS",
+            "const PAL_VIVID",
+        ] {
+            assert!(UI_HTML.contains(needed), "the palette needs {needed}");
+        }
+        // The seven colour boxes of the panel are all wired to it.
+        let fields = UI_HTML.split("const COLOUR_FIELDS = {").nth(1).expect("the field table");
+        let fields = fields.split("};").next().expect("a closed table");
+        for id in ["bgHex", "fillHex", "gradTo", "lnHex", "txHex", "tHl", "pBulClr"] {
+            assert!(fields.contains(id), "{id} should open the palette");
+            assert!(UI_HTML.contains(&format!(r#"id="{id}""#)), "{id} is a real box");
+        }
+        // No other colour box exists that was left out.
+        assert_eq!(UI_HTML.matches(r#"placeholder="RRGGBB""#).count(), 8, "seven boxes and the palette's own");
     }
 
     #[test]

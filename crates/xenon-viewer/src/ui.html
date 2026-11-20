@@ -587,15 +587,6 @@
     width: 46px; height: 38px; font-size: 15px; line-height: 1; border-radius: var(--r);
     display: flex; align-items: center; justify-content: center;
   }
-  /* The drawing tools, beside the pager: pick one, then drag on the slide. */
-  #nav .navSep { width: 1px; height: 24px; background: var(--line-2); margin: 0 6px; }
-  #nav button.tool { width: auto; padding: 0 12px; gap: 7px; font-size: 13px; }
-  #nav button.tool svg { width: 18px; height: 18px; flex: none; display: block; }
-  #nav button.tool[aria-pressed="true"] {
-    background: linear-gradient(135deg, var(--accent-deep), var(--accent-deep-2));
-    border-color: transparent; color: #fff;
-    box-shadow: 0 2px 10px -2px rgba(167, 139, 250, .5);
-  }
   #counter {
     min-width: 92px; text-align: center; color: var(--ink-dim);
     font: 12px ui-monospace, Consolas, monospace;
@@ -732,6 +723,166 @@
     font: 11px ui-monospace, Consolas, monospace;
   }
 
+  /* --- Format bar ------------------------------------------------------
+     One row of the everyday controls, and only the ones that apply to what
+     is selected: the slide, a shape, or a shape that holds text. Everything
+     rarer lives in the "More options" panel. Each control here posts the
+     same engine ops that panel does -- the bar is a shorter way to say
+     them, not a second editor. */
+  #deckName {
+    font-size: 13.5px; font-weight: 560; color: var(--ink); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
+  }
+  header .sp { flex: 1; }
+  #saveTop.dirty::after {
+    content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warn); margin-left: 8px; vertical-align: middle;
+  }
+  #fmtBar {
+    display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: wrap;
+    padding: 5px 12px; min-height: 44px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  #fmtBar[hidden] { display: none; }
+  #fmtBar .sp { flex: 1; }
+  .fGroup {
+    display: flex; align-items: center; gap: 2px; padding: 0 9px; min-height: 28px;
+    border-left: 1px solid var(--line-2);
+  }
+  .fGroup:first-child { border-left: 0; padding-left: 0; }
+  .fGroup[hidden] { display: none; }
+  #fmtBar button.fb, #fmtBar button.tool {
+    height: 32px; min-width: 32px; padding: 0 8px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: transparent; border-color: transparent; box-shadow: none;
+    color: var(--ink); font-size: 13px; line-height: 1;
+  }
+  #fmtBar button.fb:hover:not(:disabled), #fmtBar button.tool:hover:not(:disabled) {
+    background: rgba(167, 139, 250, .15); border-color: transparent; transform: none; box-shadow: none;
+  }
+  #fmtBar button.fb:focus-visible, #fmtBar button.tool:focus-visible {
+    border-color: var(--accent); box-shadow: var(--ring);
+  }
+  #fmtBar button.fb[aria-pressed="true"], #fmtBar button.tool[aria-pressed="true"] {
+    background: rgba(167, 139, 250, .3); color: #fff;
+  }
+  #fmtBar button svg { width: 18px; height: 18px; flex: none; display: block; }
+  /* A colour control: what it colours on top, the current colour beneath. */
+  #fmtBar button.clr { flex-direction: column; gap: 2px; padding: 0 7px; }
+  #fmtBar button.clr svg { width: 16px; height: 16px; }
+  #fmtBar button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
+  #fmtBar button.clr.wide { flex-direction: row; gap: 8px; padding: 0 10px; }
+  .cbar {
+    display: block; width: 18px; height: 4px; border-radius: 2px; flex: none;
+    background: var(--c, #8a8a8a); box-shadow: 0 0 0 1px rgba(255, 255, 255, .24);
+  }
+  .cbar.none { background: repeating-linear-gradient(45deg, #fff 0 3px, #e25555 3px 5px); }
+  #fmtBar button.clr.wide .cbar { width: 16px; height: 16px; border-radius: 4px; }
+  #fbFont, #fbSz {
+    height: 30px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line-2); border-radius: 8px; font: inherit; font-size: 13px;
+  }
+  #fbFont { max-width: 148px; padding: 0 6px; margin-right: 4px; }
+  #fbFont option { background: var(--panel-2); color: var(--ink); }
+  #fbSz { width: 42px; text-align: center; padding: 0 2px; }
+  #fbFont:focus, #fbSz:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  #fmtBar button.fb.armed { background: rgba(255, 107, 107, .22); color: var(--err); }
+  #fmtBar #editBtn { color: var(--ink-dim); }
+  #fmtBar #editBtn[aria-pressed="true"] { color: #fff; }
+
+  /* --- Pop-ups: the colour palette and the small menus ------------------- */
+  .pop {
+    position: fixed; z-index: 60; padding: 10px; border-radius: 12px;
+    background: var(--panel-2); border: 1px solid var(--line-2); box-shadow: var(--sh-3);
+  }
+  .pop[hidden] { display: none; }
+  #palGrid { display: grid; grid-template-columns: repeat(10, 20px); gap: 4px; }
+  #palGrid .gap { grid-column: 1 / -1; height: 3px; }
+  #palette button.sw {
+    width: 20px; height: 20px; min-width: 0; padding: 0; border-radius: 50%;
+    background: var(--c); border: 1px solid rgba(255, 255, 255, .18); box-shadow: none;
+  }
+  #palette button.sw:hover {
+    background: var(--c); border-color: #fff; transform: scale(1.25);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .55);
+  }
+  #palette button.sw.on { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #palNone { width: 100%; margin-bottom: 9px; font-size: 12.5px; }
+  #palNone[hidden] { display: none; }
+  .palCustom {
+    display: flex; align-items: center; gap: 6px; margin-top: 10px; padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .palCustom label { font-size: 11.5px; color: var(--ink-dim); }
+  #palNative {
+    width: 30px; height: 28px; padding: 0; flex: none; cursor: pointer;
+    border: 1px solid var(--line-2); border-radius: 6px; background: none;
+  }
+  #palHex {
+    width: 76px; padding: 6px 8px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
+    font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  #palHex:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  #palApply { padding: 6px 11px; font-size: 12px; }
+  #menu { padding: 6px; min-width: 150px; }
+  #menu:not([hidden]) { display: flex; flex-direction: column; gap: 2px; }
+  #menu button {
+    text-align: left; padding: 7px 10px; font-size: 13px;
+    background: transparent; border-color: transparent; box-shadow: none;
+  }
+  #menu button:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
+  /* A colour box in the panel: the typed value, and a swatch that opens
+     the same palette the bar uses. */
+  .clrField { display: flex; gap: 5px; min-width: 0; }
+  .clrField input { flex: 1; }
+  .clrField .swBtn {
+    flex: none; width: 28px; min-width: 0; padding: 0; border-radius: var(--r-sm);
+    background: var(--c, transparent); border: 1px solid var(--line-2); box-shadow: none;
+  }
+  .clrField .swBtn.empty {
+    background: repeating-conic-gradient(#3a3350 0 25%, #221d30 0 50%) 0 0 / 10px 10px;
+  }
+  .clrField .swBtn:hover { transform: none; border-color: var(--accent); }
+  .clrField .swBtn:not(.empty):hover { background: var(--c); }
+
+  /* --- Typing on the slide ----------------------------------------------
+     The box you type in is a FIELD laid over the selected shape, not a
+     drawing of the slide: its letters are the browser's, shown only while
+     you type, on a veil that blurs the engine's picture behind it. What
+     you type is sent to the engine when you pause, and the slide you see
+     once you click away is the engine's render and nothing else
+     (VV-INV-1). Sizes are in container units of the slide's own width, so
+     the field tracks the picture at any display size. */
+  #typeLayer { position: absolute; inset: 0; z-index: 3; pointer-events: none; container-type: size; }
+  #typeLayer[hidden] { display: none; }
+  #typeBox {
+    position: absolute; pointer-events: auto; box-sizing: border-box; margin: 0;
+    resize: none; overflow: hidden; border: 0; border-radius: 1px;
+    outline: 2px solid var(--accent);
+    background: var(--tb-bg, rgba(255, 255, 255, .84)); color: var(--tb-ink, #000);
+    caret-color: var(--tb-ink, #000);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif; line-height: 1.2;
+    white-space: pre-wrap; overflow-wrap: break-word; transform-origin: center center;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 10px 28px -10px rgba(0, 0, 0, .65);
+  }
+  /* Between keystrokes the field steps aside. Once what it holds has
+     reached the engine, its own letters and its veil go clear, and what
+     shows through is the engine's drawing of that text -- bold where it is
+     bold, in its real font -- with the caret and the selection still on
+     top. Press a key and the field's letters are back at once. */
+  #typeBox.live {
+    color: transparent; background: transparent;
+    -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, .5);
+  }
+  #typeBox.live::selection { color: transparent; background: rgba(124, 58, 237, .32); }
+  /* Where the field cannot be sure it sits exactly on the engine's text, it
+     does not go see-through; it steps right out of the way for a moment
+     after a change of formatting instead, so the change can be seen. */
+  #typeBox { transition: opacity .12s var(--ease); }
+  #typeBox.peek { opacity: 0; }
+
   /* --- Slide canvas + selection overlay ---------------------------------- */
   /* The overlay is chrome, not picture: it draws selection and hit boxes,
      never slide content. VV-INV-1 forbids a second *rendering* path, and
@@ -742,14 +893,23 @@
   #canvasWrap { position: relative; display: inline-block; max-width: 100%; max-height: 100%; line-height: 0; }
   #canvasWrap[hidden] { display: none; }
   #overlay { position: absolute; inset: 0; pointer-events: none; }
+  /* Nothing is drawn over a shape until the pointer is on it or it is
+     selected: the overlay is always there now, and a slide being read
+     should look like the slide. */
   #overlay .hit {
-    position: absolute; border: 1px solid rgba(167,139,250,.28); border-radius: 1px;
-    pointer-events: auto; cursor: pointer; transform-origin: center center;
+    position: absolute; border: 1px solid transparent; border-radius: 1px;
+    pointer-events: auto; cursor: default; transform-origin: center center; touch-action: none;
   }
-  #overlay .hit:hover { border-color: rgba(167,139,250,.85); background: rgba(167,139,250,.10); }
+  #overlay .hit:hover { border-color: rgba(167,139,250,.85); }
   #overlay .hit.sel {
-    border: 2px solid var(--accent); background: rgba(167,139,250,.13);
+    border: 2px solid var(--accent); cursor: move;
     box-shadow: 0 0 0 1px rgba(0,0,0,.55);
+  }
+  /* The corner you drag to resize. */
+  #overlay .hit .grip {
+    position: absolute; right: -8px; bottom: -8px; width: 15px; height: 15px;
+    background: #fff; border: 2px solid var(--accent-deep); border-radius: 3px;
+    cursor: nwse-resize; pointer-events: auto; box-sizing: border-box;
   }
   /* A hidden shape is not drawn, but stays findable: a dashed ghost of
      its box, so it can be selected and shown again. */
@@ -758,7 +918,6 @@
     content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(167,139,250,.55);
     border-radius: 3px; pointer-events: none;
   }
-  body:not(.picking) #overlay { display: none; }
   /* Drawing a new shape. While a tool is armed this layer sits over the
      slide and takes the pointer, so a drag draws instead of selecting.
      The dashed box is a DOM element following the pointer -- chrome over
@@ -949,10 +1108,10 @@
      "not naming this field" and a number means "write this". */
   #edit ::placeholder { color: var(--ink-dim-2); opacity: 1; }
   .runBlock { margin-bottom: 9px; }
-  .runBlock .rk {
-    font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
-    margin-bottom: 3px; word-break: break-all;
-  }
+  /* The engine's own address for each run. Kept in the document (the
+     boxes are keyed by it) and out of sight: it is not something a person
+     editing a slide needs to read. */
+  .runBlock .rk { display: none; }
   .btnRow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
   .btnRow button { padding: 6px 11px; font-size: 12px; }
   .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 9px; }
@@ -1130,15 +1289,74 @@
     <span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 18 29 32 17 46M47 18 35 32 47 46"/></svg></span>
     <h1>Xenon</h1>
   </button>
-  <button id="browseBtn" title="Browse this machine for a presentation (o)">Browse…</button>
-  <input id="path" type="text" spellcheck="false"
+  <span id="deckName"></span>
+  <!-- Opening another presentation happens on the home page (the mark on
+       the left) or in the picker ("o"). The path box and its two buttons
+       are still what `openDeck` reads, so they stay in the document; they
+       are just no longer in the bar. -->
+  <button id="browseBtn" hidden title="Browse this machine for a presentation (o)">Browse…</button>
+  <input id="path" type="text" spellcheck="false" hidden
          placeholder="path to a .pptx  —  or press Browse"
          aria-label="Path to a .pptx file">
-  <button id="openBtn" class="primary">Open</button>
-  <button id="presentBtn" disabled title="Present full screen (f)">Present</button>
-  <button id="editBtn" aria-pressed="false" disabled title="Edit panel (e)">Edit</button>
-  <button id="verifyBtn" disabled>Verify</button>
+  <button id="openBtn" class="primary" hidden>Open</button>
+  <span class="sp"></span>
+  <button id="saveTop" disabled title="Save a copy of this presentation">Save a copy</button>
+  <button id="verifyBtn" disabled title="Check the presentation (v)">Verify</button>
+  <button id="presentBtn" class="primary" disabled title="Present full screen (f)">Present</button>
 </header>
+
+<div id="fmtBar" hidden role="toolbar" aria-label="Insert and format">
+  <div class="fGroup" id="fgInsert">
+    <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
+            title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 10h7M12 10v5.5"/></svg>Text box</button>
+    <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false"
+            title="Rectangle: drag on the slide to draw it" aria-label="Rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg></button>
+    <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false"
+            title="Ellipse: drag on the slide to draw it" aria-label="Ellipse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg></button>
+  </div>
+
+  <!-- Nothing selected: the slide itself. -->
+  <div class="fGroup" id="fgSlide">
+    <button id="fbBg" class="fb clr wide" type="button" title="Slide background colour">Background<span class="cbar" id="fbBgBar"></span></button>
+  </div>
+
+  <div class="fGroup" id="fgShape" hidden>
+    <button id="fbFill" class="fb clr" type="button" title="Fill colour" aria-label="Fill colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 12 5.5l6.5 6.5-6 6a2 2 0 0 1-2.8 0L5 13.3a.6.6 0 0 1 0-.8Z"/><path d="M9.5 3.5 12 6"/><path d="M19.5 15.5c.9 1.3 1.4 2.200 1.400 3a1.400 1.400 0 0 1-2.800 0c0-.8.5-1.700 1.400-3Z"/></svg><span class="cbar" id="fbFillBar"></span></button>
+    <button id="fbLine" class="fb clr" type="button" title="Outline colour" aria-label="Outline colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.500 4.500a1.800 1.800 0 0 1 2.500 0l.5.5a1.800 1.800 0 0 1 0 2.500L8 19l-4 1Z"/><path d="M14.500 6.500l3 3"/></svg><span class="cbar" id="fbLineBar"></span></button>
+    <button id="fbLineW" class="fb" type="button" title="Outline thickness" aria-label="Outline thickness"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M4 6h16" stroke-width="1"/><path d="M4 11.500h16" stroke-width="2.200"/><path d="M4 18h16" stroke-width="3.600"/></svg></button>
+  </div>
+
+  <div class="fGroup" id="fgText" hidden>
+    <select id="fbFont" title="Font" aria-label="Font">
+      <option value="">Font</option>
+      <option>Arial</option><option>Calibri</option><option>Cambria</option>
+      <option>Century Gothic</option><option>Comic Sans MS</option><option>Courier New</option>
+      <option>Georgia</option><option>Impact</option><option>Lucida Sans</option>
+      <option>Palatino Linotype</option><option>Segoe UI</option><option>Tahoma</option>
+      <option>Times New Roman</option><option>Trebuchet MS</option><option>Verdana</option>
+    </select>
+    <button id="fbSzDn" class="fb" type="button" title="Smaller text" aria-label="Smaller text">&minus;</button>
+    <input id="fbSz" type="text" inputmode="decimal" title="Text size, in points" aria-label="Text size in points">
+    <button id="fbSzUp" class="fb" type="button" title="Larger text" aria-label="Larger text">+</button>
+    <button id="fbB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+    <button id="fbI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+    <button id="fbU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
+    <button id="fbColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="fbColorBar"></span></button>
+    <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="fbHlBar"></span></button>
+    <button id="fbAlL" class="fb" type="button" data-al="left" aria-pressed="false" title="Align left" aria-label="Align left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg></button>
+    <button id="fbAlC" class="fb" type="button" data-al="center" aria-pressed="false" title="Centre" aria-label="Centre"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg></button>
+    <button id="fbAlR" class="fb" type="button" data-al="right" aria-pressed="false" title="Align right" aria-label="Align right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg></button>
+    <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6.500h11M9 12h11M9 17.500h11"/><circle cx="4.500" cy="6.500" r="1" fill="currentColor"/><circle cx="4.500" cy="12" r="1" fill="currentColor"/><circle cx="4.500" cy="17.500" r="1" fill="currentColor"/></svg></button>
+  </div>
+
+  <div class="fGroup" id="fgArrange" hidden>
+    <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8.500" y="8.500" width="11" height="11" rx="2"/><path d="M5.500 15.500h-1a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></svg></button>
+    <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.500 7h15M9.500 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2M6.500 7l.8 11.500a1.500 1.500 0 0 0 1.500 1.400h6.400a1.500 1.500 0 0 0 1.500-1.400L17.500 7M10 11v5.500M14 11v5.500"/></svg></button>
+  </div>
+
+  <span class="sp"></span>
+  <button id="editBtn" class="fb" type="button" aria-pressed="false" disabled title="Every option, in a side panel (e)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>More options</button>
+</div>
 
 <main>
   <div id="stripCol">
@@ -1156,6 +1374,9 @@
       <!-- Chrome, never picture: see #overlay in the stylesheet. -->
       <div id="overlay"></div>
       <div id="drawLayer" hidden><div id="rubber"></div></div>
+      <!-- A field to type in, laid over the selected shape. See #typeLayer
+           in the stylesheet for why this is not a second renderer. -->
+      <div id="typeLayer" hidden><textarea id="typeBox" rows="1" spellcheck="false" aria-label="Text of the selected shape"></textarea></div>
     </div>
     <div id="slideErr" role="alert"></div>
 
@@ -1167,13 +1388,6 @@
       <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)">&#9664;</button>
       <span id="counter" aria-live="polite">-</span>
       <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)">&#9654;</button>
-      <span class="navSep" aria-hidden="true"></span>
-      <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
-              title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 10h7M12 10v5.5"/></svg>Text box</button>
-      <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false"
-              title="Rectangle: drag on the slide to draw it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>Rectangle</button>
-      <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false"
-              title="Ellipse: drag on the slide to draw it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg>Ellipse</button>
     </div>
   </section>
 
@@ -1206,7 +1420,7 @@
   </aside>
 
 <aside id="edit" hidden>
-  <header><h1>Edit<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
+  <header><h1>More options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
   <div id="editBody" class="on-slide">
 
     <!-- The shape list is the SELECTOR for everything under Shape and
@@ -2068,8 +2282,11 @@
         <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
         <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
-        <tr><td><kbd>e</kbd></td><td>Show or hide the edit panel</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
+        <tr><td><kbd>Enter</kbd></td><td>Type in the selected shape</td></tr>
+        <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
+        <tr><td><kbd>Del</kbd></td><td>Delete the selected shape (press twice)</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Show or hide More options</td></tr>
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
         <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
         <tr><td><kbd>?</kbd></td><td>This window</td></tr>
@@ -2084,6 +2301,22 @@
     </div>
   </div>
 </div>
+
+<!-- The colour palette. One of these for every colour control in the
+     page: the format bar's and the panel's. The grid is built by the
+     script from one list; the row under it is the exact-value entry the
+     panel has always had, plus the browser's own colour chooser. -->
+<div id="palette" class="pop" hidden role="dialog" aria-label="Choose a colour">
+  <button id="palNone" type="button" hidden>No colour</button>
+  <div id="palGrid"></div>
+  <div class="palCustom">
+    <label for="palHex">Custom</label>
+    <input id="palNative" type="color" value="#7c3aed" title="Pick any colour" aria-label="Pick any colour">
+    <input id="palHex" type="text" maxlength="7" spellcheck="false" placeholder="RRGGBB" aria-label="Colour, as six hex digits">
+    <button id="palApply" type="button">Use</button>
+  </div>
+</div>
+<div id="menu" class="pop" hidden role="menu"></div>
 
 <footer>
   <span id="status" role="status" aria-live="polite">Ready</span>
@@ -2186,7 +2419,13 @@ function applyDeck(state) {
     $("presentBtn").disabled = true;
     $("editBtn").disabled = true;
     $("stripAdd").hidden = true;
+    $("saveTop").disabled = true;
     disarmDraw();
+    dropTyping();
+    forgetShapeNotes();
+    closePalette();
+    closeMenu();
+    syncBar();
     $("stripWin").replaceChildren();
     $("stripSpacer").style.height = "0px";
     setStatus("No presentation open");
@@ -2237,7 +2476,14 @@ function applyDeck(state) {
   const log = $("editLog");
   log.dataset.empty = "";
   log.replaceChildren(document.createTextNode("no transactions yet"));
-  if (editOpen()) loadShapes();
+  $("deckName").textContent = state.path === UNSAVED_PATH || !base ? "Untitled presentation" : base;
+  $("deckName").title = state.path === UNSAVED_PATH ? "" : String(state.path || "");
+  $("saveTop").disabled = false;
+  $("saveTop").classList.remove("dirty");
+  dropTyping();
+  forgetShapeNotes();
+  syncBar();
+  loadShapes();
 }
 
 async function openDeck() {
@@ -2429,6 +2675,10 @@ async function showSlide(n) {
   const was = current;
   current = Math.max(0, Math.min(n, slideCount - 1));
   const movedSlide = was !== current;
+  // Typing belongs to a shape on the slide being left: send it and put the
+  // field away before anything about that slide is forgotten. (`stopTyping`
+  // takes the field down at once; only the sending waits.)
+  if (movedSlide && typing) stopTyping();
 
   const top = current * thumbH;
   const strip = $("strip");
@@ -2454,7 +2704,10 @@ async function showSlide(n) {
     selectedText = null;
     $("sel").hidden = true;
     $("overlay").replaceChildren();
-    if (editOpen()) loadShapes();
+    closePalette();
+    closeMenu();
+    syncBar();
+    loadShapes();
   }
 
   const img = $("slide");
@@ -3221,9 +3474,10 @@ async function newDeck() {
     }
     applyDeck(data);
     showStart(false);
-    // A new deck is made to be edited, so open the panel rather than
-    // leaving the user to find it.
-    if (!editOpen()) toggleEdit();
+    // A new deck is made to be edited, and the tools for that are already
+    // on screen: the bar above the slide. The side panel stays shut until
+    // it is asked for.
+    setStatus("New presentation \u2014 choose Text box, then drag on the slide");
   } catch (e) {
     startError("could not create a presentation: " + e);
   } finally {
@@ -3547,6 +3801,7 @@ async function postEdit(txn, label) {
   logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
   dirty = true;
   $("dirtyDot").hidden = false;
+  $("saveTop").classList.add("dirty");
   // The document changed, so every cached picture of it is stale. The
   // server dropped its own render cache on the same event; this drops the
   // page's.
@@ -3589,7 +3844,9 @@ function flattenShapes(list, depth, out) {
 }
 
 async function loadShapes() {
-  if (!editOpen() || slideCount === 0) return;
+  // Read whenever a deck is open, not only with the panel up: picking a
+  // shape on the slide is how the format bar knows what to offer.
+  if (slideCount === 0) return;
   const seq = ++shapeSeq;
   $("shapeList").replaceChildren(textNode("div", "hint", "reading the model…"));
   $("shapeNote").textContent = "";
@@ -3734,11 +3991,25 @@ function paintShapeList(pending) {
 function paintOverlay() {
   const ov = $("overlay");
   if (!ov) return;
+  // A shape's box is the SAME element from one repaint to the next. A press
+  // on it selects the shape, which repaints; were the box replaced then,
+  // the release would land on a different element and the browser would
+  // send the click to their common parent instead of to the shape.
+  const had = new Map();
+  for (const el of ov.children) had.set(el.dataset.id, el);
   const boxes = [];
   for (const s of slideShapes) {
     const x = s.info && s.info.xfrm;
     if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;
-    const d = document.createElement("div");
+    let d = had.get(s.id);
+    if (!d) {
+      d = document.createElement("div");
+      d.dataset.id = s.id;
+      const id = s.id;
+      d.addEventListener("pointerdown", (e) => hitDown(e, id));
+      d.addEventListener("click", (e) => e.stopPropagation());
+      d.addEventListener("dblclick", (e) => { e.stopPropagation(); startTyping(id, { say: true }); });
+    }
     d.className = "hit" + (s.id === selectedId ? " sel" : "")
       + (s.info && s.info.hidden ? " ghost" : "");
     d.style.left = (100 * x.off.x / slideCx) + "%";
@@ -3748,25 +4019,51 @@ function paintOverlay() {
     const deg = (x.rot_60kdeg || 0) / 60000;
     const sx = x.flip_h ? -1 : 1;
     const sy = x.flip_v ? -1 : 1;
-    if (deg || sx < 0 || sy < 0) d.style.transform = `rotate(${deg}deg) scale(${sx},${sy})`;
+    d.style.transform = deg || sx < 0 || sy < 0 ? `rotate(${deg}deg) scale(${sx},${sy})` : "";
     d.title = shapeLabel(s);
-    d.addEventListener("click", (e) => { e.stopPropagation(); selectShape(s.id); });
+    // The resize corner, on the selected shape when it sits square: a
+    // turned or mirrored box would need its own arithmetic for which way
+    // "wider" is, and guessing that is how a resize goes the wrong way.
+    const wantsGrip = s.id === selectedId && !deg && sx > 0 && sy > 0;
+    const grip = d.querySelector(".grip");
+    if (wantsGrip && !grip) d.append(textNode("span", "grip", ""));
+    else if (!wantsGrip && grip) grip.remove();
     boxes.push(d);
   }
   ov.replaceChildren(...boxes);
+  // A box being dragged stays where the pointer has it: a repaint that
+  // happens to land mid-drag must not snap it back to where it started.
+  paintDrag();
 }
 
 function clearSelection() {
   disarmDelete();
+  // Clicking away from a shape is how typing in it ends.
+  if (typing) stopTyping();
   selectedId = null;
   selectedShape = null;
   selectedText = null;
   $("sel").hidden = true;
   paintShapeList();
   paintOverlay();
+  syncBar();
 }
 
+/// Select a shape, then bring the format bar and the typing field into
+/// step with whatever the engine reported about it.
 async function selectShape(id, quiet) {
+  try {
+    await pickShape(id, quiet);
+  } finally {
+    syncBar();
+    layoutTypeBox();
+  }
+}
+
+async function pickShape(id, quiet) {
+  // Another shape's text must not be offered for this one while its own is
+  // still being read.
+  if (selectedId !== id) selectedText = null;
   selectedId = id;
   const s = slideShapes.find((x) => x.id === id);
   selectedShape = s && s.info ? s.info : null;
@@ -3821,7 +4118,10 @@ async function selectShape(id, quiet) {
   delete $("spDescr").dataset.touched;
   delete $("spTitle").dataset.touched;
   paintAdjust();
-  if (!selectedShape.has_text) {
+  // `has_text` is false for a shape whose text body is there but empty --
+  // which is exactly the shape someone is about to type in -- so a plain
+  // shape is asked for its text either way, and a "no" is taken quietly.
+  if (!selectedShape.has_text && s.kind !== "sp") {
     $("textWrap").hidden = true;
     selectedText = null;
     // Still seed: fill and z-order apply to a shape with no text at all.
@@ -3832,7 +4132,13 @@ async function selectShape(id, quiet) {
     const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "text", object_id: id })));
     const body = await res.text();
     if (selectedId !== id) return;
-    if (!res.ok) { $("textWrap").hidden = false; setRunEditors(null, body); return; }
+    if (!res.ok) {
+      selectedText = null;
+      $("textWrap").hidden = !selectedShape.has_text;
+      if (selectedShape.has_text) setRunEditors(null, body);
+      seedStyleFields();
+      return;
+    }
     selectedText = JSON.parse(body);
     $("textWrap").hidden = false;
     setRunEditors(selectedText, "");
@@ -4065,6 +4371,824 @@ async function addShape() {
   }
 }
 
+// ===========================================================================
+// The format bar, the colour palette, and typing on the slide.
+//
+// This is the everyday way to edit: pick something on the slide, and the bar
+// above it shows the controls that apply. Nothing here is a second editor --
+// every control posts the same frozen-grammar ops the "More options" panel
+// does, through the same `postEdit`, and the slide is redrawn by the engine
+// afterwards exactly as it is for the panel.
+// ===========================================================================
+
+// --- Colours ---------------------------------------------------------------
+/// The common colours: a row of greys, a row of strong colours, then three
+/// lighter and three darker steps of each strong colour, computed rather
+/// than listed so the columns stay true to the row they come from.
+const PAL_GREYS = ["000000", "434343", "666666", "999999", "B7B7B7", "CCCCCC", "D9D9D9", "EFEFEF", "F3F3F3", "FFFFFF"];
+const PAL_VIVID = ["C00000", "FF0000", "FF9900", "FFD400", "33CC33", "00C2C7", "2E7DF6", "0033CC", "8A2BE2", "FF2D95"];
+
+/// `hex` moved `t` of the way toward `toward` (both "RRGGBB").
+function mixHex(hex, toward, t) {
+  const from = parseInt(hex, 16), to = parseInt(toward, 16);
+  let out = "";
+  for (const shift of [16, 8, 0]) {
+    const a = (from >> shift) & 255, b = (to >> shift) & 255;
+    out += Math.round(a + (b - a) * t).toString(16).padStart(2, "0");
+  }
+  return out.toUpperCase();
+}
+
+function paletteRows() {
+  const rows = [PAL_GREYS, PAL_VIVID];
+  for (const t of [0.8, 0.6, 0.38]) rows.push(PAL_VIVID.map((c) => mixHex(c, "FFFFFF", t)));
+  for (const t of [0.22, 0.44, 0.64]) rows.push(PAL_VIVID.map((c) => mixHex(c, "000000", t)));
+  return rows;
+}
+
+/// What to do with the colour chosen in the open palette, and the control
+/// it hangs from.
+let palPick = null;
+let palAnchor = null;
+let menuAnchor = null;
+
+function buildPalette() {
+  const cells = [];
+  paletteRows().forEach((row, i) => {
+    if (i === 2 || i === 5) cells.push(textNode("div", "gap", ""));
+    for (const hex of row) {
+      const b = textNode("button", "sw", "");
+      b.type = "button";
+      b.dataset.hex = hex;
+      b.style.setProperty("--c", "#" + hex);
+      b.title = "#" + hex;
+      b.setAttribute("aria-label", "Colour " + hex);
+      b.addEventListener("click", () => choosePaletteColour(hex));
+      cells.push(b);
+    }
+  });
+  $("palGrid").replaceChildren(...cells);
+}
+
+/// Put a pop-up under the control it belongs to, kept inside the window.
+function placePop(pop, anchor) {
+  pop.hidden = false;
+  const a = anchor.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let top = a.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, a.top - h - 6);
+  pop.style.left = Math.max(8, Math.min(a.left, window.innerWidth - w - 8)) + "px";
+  pop.style.top = top + "px";
+}
+
+/// Open the palette under `anchor`. `opts.value` is the colour to mark as
+/// current, `opts.none` the label of a "no colour" choice (omitted where
+/// the document has no such thing), `opts.onPick` receives "RRGGBB" or,
+/// for that choice, null.
+function openPalette(anchor, opts) {
+  closeMenu();
+  if (!$("palette").hidden && palAnchor === anchor) { closePalette(); return; }
+  palPick = opts.onPick;
+  palAnchor = anchor;
+  const cur = String(opts.value || "").toUpperCase();
+  for (const b of $("palGrid").querySelectorAll(".sw")) b.classList.toggle("on", b.dataset.hex === cur);
+  $("palNone").hidden = !opts.none;
+  if (opts.none) $("palNone").textContent = opts.none;
+  $("palHex").value = cur;
+  if (/^[0-9A-F]{6}$/.test(cur)) $("palNative").value = "#" + cur.toLowerCase();
+  placePop($("palette"), anchor);
+}
+
+function closePalette() {
+  $("palette").hidden = true;
+  palPick = null;
+  palAnchor = null;
+}
+
+function choosePaletteColour(hex) {
+  const pick = palPick;
+  closePalette();
+  if (pick) pick(hex);
+  refocusTyping();
+}
+
+/// The custom row: whatever is typed in the hex box, if it is a colour.
+function useCustomColour() {
+  const raw = $("palHex").value.trim().replace(/^#/, "").toUpperCase();
+  if (!/^[0-9A-F]{6}$/.test(raw)) {
+    setStatus("A custom colour is six hex digits, such as 1F6FEB");
+    $("palHex").focus();
+    return;
+  }
+  choosePaletteColour(raw);
+}
+
+/// A small list of choices under a bar button. `items` is `[{label, run}]`.
+function openMenu(anchor, items) {
+  closePalette();
+  if (!$("menu").hidden && menuAnchor === anchor) { closeMenu(); return; }
+  menuAnchor = anchor;
+  $("menu").replaceChildren(...items.map((it) => {
+    const b = textNode("button", "", it.label);
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.addEventListener("click", () => { closeMenu(); it.run(); refocusTyping(); });
+    return b;
+  }));
+  placePop($("menu"), anchor);
+}
+
+function closeMenu() {
+  $("menu").hidden = true;
+  menuAnchor = null;
+}
+
+/// The panel's colour boxes, and what applying each one means. Each gets a
+/// swatch that opens the palette; choosing there fills the box and applies
+/// it, the way choosing in the bar does. `null` only fills the box (the
+/// gradient's second colour is applied by its own button, with the first).
+const COLOUR_FIELDS = {
+  bgHex: () => applyBackground("solid"),
+  fillHex: () => applyFill("solid"),
+  gradTo: null,
+  lnHex: () => applyLine(),
+  txHex: () => applyRunStyle(null),
+  tHl: () => applyHl(),
+  pBulClr: () => applyBulClr(),
+};
+
+function paintColourFields() {
+  for (const id of Object.keys(COLOUR_FIELDS)) {
+    const sw = $(id).nextElementSibling;
+    if (!sw) continue;
+    const hex = normHex(id);
+    sw.classList.toggle("empty", !hex);
+    sw.style.setProperty("--c", hex ? "#" + hex : "transparent");
+  }
+}
+
+function initColourFields() {
+  for (const [id, apply] of Object.entries(COLOUR_FIELDS)) {
+    const input = $(id);
+    const wrap = textNode("span", "clrField", "");
+    const sw = textNode("button", "swBtn", "");
+    sw.type = "button";
+    sw.title = "Choose a colour";
+    sw.setAttribute("aria-label", "Choose a colour");
+    input.replaceWith(wrap);
+    wrap.append(input, sw);
+    input.addEventListener("input", paintColourFields);
+    sw.addEventListener("click", () => openPalette(sw, {
+      value: normHex(id) || "",
+      onPick: (hex) => {
+        input.value = hex;
+        paintColourFields();
+        if (apply) apply();
+      },
+    }));
+  }
+  paintColourFields();
+}
+
+// --- Typing on the slide ---------------------------------------------------
+//
+// One session at a time: `typing` names the shape being typed in, the text
+// model the engine last reported for it, and what the field holds now. When
+// the typing pauses, the difference between those two is turned into ops --
+// `set_run_text` for the runs that changed, `insert_paragraph` /
+// `delete_paragraph` for lines added or removed -- and posted as ONE
+// transaction, so a paragraph split is applied whole or not at all.
+//
+// The engine's model is re-read before every commit rather than tracked, so
+// the ops are always computed against what the document really holds.
+// ---------------------------------------------------------------------------
+let typing = null;
+/// The typeface chosen for a shape in this session. The text model does not
+/// report typefaces, so this is how a new line keeps the font of the box.
+const faceOf = new Map();
+/// Where a shape's text sits in its box ("top" or "middle"), for the shapes
+/// this session drew. The model view does not report it, and the typing
+/// field only lets the engine's picture show through (`settleLive`) where
+/// it knows its own caret is sitting on that text.
+const anchorOf = new Map();
+let peekTimer = null;
+
+/// Forget what this session remembered about shapes. An object id names a
+/// place in a document, not a shape for all time: the first shape of
+/// another deck has the same id as the first shape of this one, and a new
+/// shape can take the id of one that was deleted. So the notes go when the
+/// deck changes, and a shape's own go when it does.
+function forgetShapeNotes(id) {
+  if (id === undefined) {
+    faceOf.clear();
+    anchorOf.clear();
+    lastLineHex = null;
+    lastBgHex = null;
+    return;
+  }
+  faceOf.delete(id);
+  anchorOf.delete(id);
+}
+/// Colours the model does not report, remembered so the bars under the
+/// outline, highlight and background buttons show what was last chosen.
+let lastLineHex = null;
+let lastHlHex = "FFE94A";
+let lastBgHex = null;
+
+const ECMA_ALIGN = { l: "left", ctr: "center", r: "right", just: "justify" };
+
+async function fetchTextModel(id) {
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "text", object_id: id })));
+    if (!res.ok) return null;
+    return JSON.parse(await res.text());
+  } catch (e) {
+    return null;
+  }
+}
+
+/// A text model as the field shows it: one line per paragraph.
+function modelText(model) {
+  return (model.paragraphs || []).map((p) => (p.runs || []).map((r) => r.text).join("")).join("\n");
+}
+
+function firstRunOf(model) {
+  for (const p of (model && model.paragraphs) || []) {
+    for (const r of p.runs || []) return r;
+  }
+  return null;
+}
+
+function refocusTyping() {
+  if (typing) $("typeBox").focus();
+}
+
+/// Let the engine's drawing show through the field, when the field holds
+/// nothing the engine has not already drawn.
+function settleLive(t) {
+  if (typing !== t) return;
+  const box = $("typeBox");
+  box.classList.toggle("live",
+    !!t.anchor && !t.timer && !t.job && box.value === modelText(t.base));
+}
+
+/// Take the field out of the way for a moment, so the slide beneath it can
+/// be seen as the engine has just drawn it.
+function peekSlide() {
+  const box = $("typeBox");
+  box.classList.add("peek");
+  clearTimeout(peekTimer);
+  peekTimer = setTimeout(() => box.classList.remove("peek"), 1300);
+}
+
+/// The runs and paragraphs of `model` that characters `from`..`to` of its
+/// text touch. With nothing selected (`from === to`) it is the run the
+/// caret is in -- the one typing would continue -- and its paragraph.
+function textRange(model, from, to) {
+  const out = { runs: [], paras: [] };
+  let at = 0;
+  for (const p of model.paragraphs || []) {
+    const start = at;
+    let pos = at;
+    const mine = [];
+    for (const r of p.runs || []) {
+      const s = pos;
+      pos += r.text.length;
+      const hit = to > from
+        ? s < to && pos > from
+        : (from > s && from <= pos) || (from === start && mine.length === 0 && s === start);
+      if (hit) mine.push(r);
+    }
+    at = pos + 1;
+    if (to > from ? from <= pos && to > start : from >= start && from <= pos) {
+      out.paras.push(p);
+      out.runs.push(...mine);
+    }
+  }
+  return out;
+}
+
+/// Relative luminance of "RRGGBB", 0 (black) to 1 (white).
+function hexLuma(hex) {
+  const n = parseInt(hex, 16);
+  if (!Number.isFinite(n)) return 0;
+  return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+}
+
+/// Put the typing field exactly over its shape and dress it like the text
+/// it stands in for: size, weight, colour and alignment from the engine's
+/// own report of the first run and paragraph.
+function layoutTypeBox() {
+  if (!typing) return;
+  const box = $("typeBox");
+  const s = slideShapes.find((x) => x.id === typing.id);
+  const x = s && s.info && s.info.xfrm;
+  const layer = $("typeLayer").getBoundingClientRect();
+  let minPx = layer.height * 0.2;
+  if (x && x.off && x.ext && slideCx > 0 && slideCy > 0) {
+    box.style.left = (100 * x.off.x / slideCx) + "%";
+    box.style.top = (100 * x.off.y / slideCy) + "%";
+    box.style.width = (100 * x.ext.cx / slideCx) + "%";
+    minPx = layer.height * x.ext.cy / slideCy;
+    const deg = (x.rot_60kdeg || 0) / 60000;
+    box.style.transform = deg ? `rotate(${deg}deg)` : "";
+  } else {
+    // The engine reported no position for this shape, so there is no box
+    // to sit on: a plain field across the middle of the slide instead.
+    box.style.left = "10%";
+    box.style.top = "35%";
+    box.style.width = "80%";
+    box.style.transform = "";
+  }
+  box.dataset.minPx = String(Math.max(18, minPx));
+
+  const run = firstRunOf(typing.base);
+  const props = run ? run.props || {} : {};
+  const pt = props.sz_centipt ? props.sz_centipt / 100 : 18;
+  const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
+  box.style.fontSize = (pt * unit).toFixed(4) + "cqw";
+  // PowerPoint's default text insets: 0.1 in at the sides, 0.05 in above.
+  box.style.padding = `${(3.6 * unit).toFixed(4)}cqw ${(7.2 * unit).toFixed(4)}cqw`;
+  box.dataset.padTop = `${(3.6 * unit).toFixed(4)}cqw`;
+  box.style.fontWeight = props.b ? "700" : "400";
+  box.style.fontStyle = props.i ? "italic" : "normal";
+  box.style.textDecoration = props.u && props.u !== "none" ? "underline" : "none";
+  const face = faceOf.get(typing.id);
+  box.style.fontFamily = face ? `"${face}", Calibri, Carlito, "Segoe UI", Arial, sans-serif` : "";
+  const para = (typing.base.paragraphs || [])[0];
+  box.style.textAlign = ECMA_ALIGN[para && para.props && para.props.align] || "left";
+
+  const ink = props.color && props.color.srgb ? props.color.srgb : "000000";
+  box.style.setProperty("--tb-ink", "#" + ink);
+  // The veil behind the letters: the shape's own fill when it has one,
+  // otherwise whichever of light and dark the text will show up against.
+  const fill = s && s.info && s.info.fill && s.info.fill.resolved;
+  let veil = hexLuma(ink) > 0.6 ? "rgba(22, 20, 30, .8)" : "rgba(255, 255, 255, .84)";
+  if (fill && fill.srgb) {
+    const n = parseInt(fill.srgb, 16);
+    veil = `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, .92)`;
+  }
+  box.style.setProperty("--tb-bg", veil);
+  growTypeBox();
+}
+
+/// The field is at least as tall as its shape, and grows with the text.
+function growTypeBox() {
+  const box = $("typeBox");
+  const min = Number(box.dataset.minPx) || 18;
+  box.style.paddingTop = box.dataset.padTop || "";
+  // Measured at no height, so `scrollHeight` is the text's own.
+  box.style.height = "0px";
+  const need = box.scrollHeight;
+  box.style.height = Math.max(min, need) + "px";
+  // Text that sits in the middle of its shape is typed in the middle.
+  if (need < min && typing && typing.anchor === "middle") {
+    const top = parseFloat(getComputedStyle(box).paddingTop) || 0;
+    box.style.paddingTop = (top + (min - need) / 2) + "px";
+  }
+}
+
+/// Start typing in shape `id`. `opts.fresh` marks a box drawn a moment ago
+/// (left empty, it is removed again); `opts.say` reports why nothing
+/// happened when the shape cannot hold text.
+async function startTyping(id, opts) {
+  if (typing && typing.id === id) { $("typeBox").focus(); return; }
+  if (typing) await stopTyping();
+  const model = await fetchTextModel(id);
+  const paras = model ? model.paragraphs || [] : [];
+  if (paras.length === 0) {
+    if (opts && opts.say) setStatus("This shape cannot hold text");
+    return;
+  }
+  if (paras.some((p) => (p.runs || []).some((r) => /[\n\r\u000b]/.test(r.text)))) {
+    setStatus("This text has line breaks inside a paragraph \u2014 edit it under More options");
+    return;
+  }
+  if (selectedId !== id) await selectShape(id, true);
+  if (selectedId !== id || typing) return;
+  typing = {
+    id, fresh: !!(opts && opts.fresh), anchor: anchorOf.get(id) || null,
+    base: model, value: modelText(model), timer: null, job: null, again: false,
+  };
+  $("typeBox").classList.remove("peek");
+  const box = $("typeBox");
+  box.value = typing.value;
+  $("typeLayer").hidden = false;
+  layoutTypeBox();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  settleLive(typing);
+  syncBar();
+  setStatus("Typing \u2014 click outside the box, or press Esc, when you are done");
+}
+
+/// Leave the field without sending anything: the shape it belonged to is
+/// going away, or the deck is.
+function dropTyping() {
+  if (!typing) return;
+  clearTimeout(typing.timer);
+  typing = null;
+  $("typeLayer").hidden = true;
+}
+
+/// Finish typing: send what is still unsent, and take the field away so the
+/// engine's own drawing of the text is what shows.
+async function stopTyping() {
+  const t = typing;
+  if (!t) return;
+  t.value = $("typeBox").value;
+  typing = null;
+  $("typeLayer").hidden = true;
+  await flushSession(t);
+  // A text box drawn and then left empty is not something anyone meant to
+  // add: it would be an invisible shape on the slide.
+  if (t.fresh && t.value.trim() === "") {
+    if (selectedId === t.id) clearSelection();
+    await postEdit({ ops: [{ delete_shape: { target: t.id } }] }, "delete_shape");
+  }
+  syncBar();
+}
+
+/// Send session `t`'s unsent typing. One commit runs at a time; typing that
+/// arrives while one is in flight is picked up by one more pass after it.
+function flushSession(t) {
+  clearTimeout(t.timer);
+  t.timer = null;
+  if (t.job) { t.again = true; return t.job; }
+  t.job = (async () => {
+    try {
+      do {
+        t.again = false;
+        const model = await fetchTextModel(t.id);
+        if (!model) return;
+        t.base = model;
+        if (modelText(model) === t.value) return;
+        const ops = typingOps(t.id, model, t.value, faceOf.get(t.id));
+        if (ops.length === 0) return;
+        // A refusal is in the log with the engine's reason. Not retried:
+        // the same text would be refused the same way.
+        if (!(await postEdit({ ops }, "set_run_text"))) return;
+        const after = await fetchTextModel(t.id);
+        if (after) t.base = after;
+        if (typing === t) layoutTypeBox();
+      } while (t.again);
+    } finally {
+      t.job = null;
+      settleLive(t);
+    }
+  })();
+  return t.job;
+}
+
+/// The ops that turn `model`'s text into `value` (one line per paragraph).
+///
+/// Lines the two share at the top and at the bottom are left alone. Of the
+/// lines between, those that pair up are edited in place (`lineOps`); extra
+/// new lines become `insert_paragraph`, extra old ones `delete_paragraph`.
+/// Edits come first and touch only lower indices; inserts ascend and
+/// deletes descend, so no op moves the target of one that follows it.
+function typingOps(id, model, value, face) {
+  const paras = model.paragraphs || [];
+  const oldLines = paras.map((p) => (p.runs || []).map((r) => r.text).join(""));
+  const newLines = value.replace(/\r\n?/g, "\n").split("\n");
+  const m = oldLines.length, n = newLines.length;
+  let pre = 0;
+  while (pre < m && pre < n && oldLines[pre] === newLines[pre]) pre++;
+  let suf = 0;
+  while (suf < m - pre && suf < n - pre && oldLines[m - 1 - suf] === newLines[n - 1 - suf]) suf++;
+  const om = m - pre - suf, nm = n - pre - suf;
+  const ops = [];
+  for (let k = 0; k < Math.min(om, nm); k++) {
+    ops.push(...lineOps(id, paras[pre + k], oldLines[pre + k], newLines[pre + k]));
+  }
+  if (nm > om) {
+    // A new line is dressed like the line above it (or, at the very top,
+    // the line below): `insert_paragraph` writes a bare paragraph, and a
+    // person pressing Enter expects the next line to look like this one.
+    let ref = null;
+    for (let i = Math.min(pre + om - 1, m - 1); i >= 0 && !ref; i--) {
+      if ((paras[i].runs || []).length) ref = paras[i];
+    }
+    for (let i = Math.max(0, pre + om); i < m && !ref; i++) {
+      if ((paras[i].runs || []).length) ref = paras[i];
+    }
+    const rp = ref ? ref.runs[ref.runs.length - 1].props || {} : null;
+    const align = ref && ref.props ? ECMA_ALIGN[ref.props.align] : null;
+    for (let j = 0; j < nm - om; j++) {
+      const at = pre + om + j;
+      ops.push({ insert_paragraph: { target: id, at, text: newLines[at] } });
+      if (rp) {
+        const style = { target: `${id}:p${at}:r0`, bold: !!rp.b, italic: !!rp.i, underline: !!rp.u && rp.u !== "none" };
+        if (rp.sz_centipt) style.size_centipt = rp.sz_centipt;
+        if (rp.color && rp.color.srgb) style.color_rgb = rp.color.srgb;
+        ops.push({ set_run_style: style });
+      }
+      if (face) ops.push({ set_run_font: { target: `${id}:p${at}:r0`, typeface: face } });
+      if (align && align !== "left") ops.push({ set_paragraph_align: { target: `${id}:p${at}`, align } });
+    }
+  } else {
+    for (let k = om - 1; k >= nm; k--) {
+      ops.push({ delete_paragraph: { target: `${id}:p${paras[pre + k].index}` } });
+    }
+  }
+  return ops;
+}
+
+/// The ops that turn one paragraph's text from `oldLine` into `newLine`.
+///
+/// Only the part that differs is rewritten, and it is rewritten inside the
+/// run it falls in, so the rest of the paragraph keeps its own formatting.
+/// Typing at the end of a run continues that run, as in every editor. A
+/// change spanning several runs keeps the first (with the new text),
+/// trims the last, and removes the ones swallowed whole -- highest index
+/// first, so each `:r<M>` still names what it named when the op was made.
+function lineOps(id, para, oldLine, newLine) {
+  const runs = para.runs || [];
+  const paraTargetOf = `${id}:p${para.index}`;
+  if (runs.length === 0) {
+    return newLine === "" ? [] : [{ insert_run: { target: paraTargetOf, at: 0, text: newLine } }];
+  }
+  const most = Math.min(oldLine.length, newLine.length);
+  let a = 0;
+  while (a < most && oldLine[a] === newLine[a]) a++;
+  let z = 0;
+  while (z < most - a && oldLine[oldLine.length - 1 - z] === newLine[newLine.length - 1 - z]) z++;
+  // Never cut between the two halves of one character outside the BMP.
+  const high = (c) => c >= 0xD800 && c <= 0xDBFF;
+  const low = (c) => c >= 0xDC00 && c <= 0xDFFF;
+  if (a > 0 && high(oldLine.charCodeAt(a - 1))) a--;
+  if (z > 0 && low(oldLine.charCodeAt(oldLine.length - z))) z--;
+  const b = oldLine.length - z;
+  const put = newLine.slice(a, newLine.length - z);
+
+  let pos = 0;
+  const spans = runs.map((r) => { const s = pos; pos += r.text.length; return [s, pos]; });
+  let first, last;
+  if (a === b) {
+    first = spans.findIndex(([s, e]) => a > s && a <= e);
+    if (first < 0) first = 0;
+    last = first;
+  } else {
+    first = spans.findIndex(([s, e]) => a >= s && a < e);
+    last = first;
+    for (let i = first; i < spans.length; i++) {
+      if (b > spans[i][0] && b <= spans[i][1]) last = i;
+    }
+  }
+  if (first < 0) return [];
+  const setText = (run, text) => ({ set_run_text: { target: run.key, text } });
+  const fs = spans[first][0];
+  if (last === first) {
+    const was = runs[first].text;
+    return [setText(runs[first], was.slice(0, a - fs) + put + was.slice(b - fs))];
+  }
+  const ops = [];
+  const tail = runs[last].text.slice(b - spans[last][0]);
+  ops.push(tail === "" ? { delete_run: { target: runs[last].key } } : setText(runs[last], tail));
+  for (let i = last - 1; i > first; i--) ops.push({ delete_run: { target: runs[i].key } });
+  ops.push(setText(runs[first], runs[first].text.slice(0, a - fs) + put));
+  return ops;
+}
+
+// --- The format bar --------------------------------------------------------
+
+function setBar(id, hex) {
+  const el = $(id);
+  el.classList.toggle("none", !hex);
+  el.style.setProperty("--c", hex ? "#" + hex : "transparent");
+}
+
+/// Show the groups that apply to the selection, and what it currently is.
+function syncBar() {
+  const open = slideCount > 0;
+  $("fmtBar").hidden = !open;
+  if (!open) return;
+  const info = selectedId ? selectedShape : null;
+  const model = typing ? typing.base : (selectedText && selectedText.object_id === selectedId ? selectedText : null);
+  const hasText = !!selectedId && !!model && (model.paragraphs || []).length > 0;
+  $("fgSlide").hidden = !!selectedId;
+  $("fgShape").hidden = !info;
+  $("fgText").hidden = !hasText;
+  $("fgArrange").hidden = !selectedId;
+  setBar("fbBgBar", lastBgHex);
+  if (info) {
+    const fill = info.fill && info.fill.resolved;
+    setBar("fbFillBar", fill && fill.srgb ? fill.srgb : null);
+    setBar("fbLineBar", lastLineHex);
+  }
+  if (hasText) {
+    // While typing, the bar describes the text at the caret or in the
+    // selection; otherwise the first of the shape's text.
+    const at = typing ? textRange(model, $("typeBox").selectionStart, $("typeBox").selectionEnd) : null;
+    const run = (at && at.runs[0]) || firstRunOf(model);
+    const p = run ? run.props || {} : {};
+    if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
+    $("fbB").setAttribute("aria-pressed", String(!!p.b));
+    $("fbI").setAttribute("aria-pressed", String(!!p.i));
+    $("fbU").setAttribute("aria-pressed", String(!!p.u && p.u !== "none"));
+    setBar("fbColorBar", p.color && p.color.srgb ? p.color.srgb : "000000");
+    setBar("fbHlBar", lastHlHex);
+    const para = (at && at.paras[0]) || (model.paragraphs || [])[0];
+    const al = ECMA_ALIGN[para && para.props && para.props.align] || "left";
+    for (const b of document.querySelectorAll("#fgText [data-al]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.al === al));
+    }
+    $("fbFont").value = faceOf.get(selectedId) || "";
+  }
+}
+
+/// What a text control in the bar acts on.
+///
+/// With text selected in the typing field: the runs and paragraphs that
+/// selection touches (whole runs -- the engine has no op that splits one).
+/// Otherwise: all the text in the selected shape. Unsent typing is sent
+/// first, so the answer is about the text as it is now.
+async function barTargets() {
+  let model = selectedText;
+  let from = null, to = null;
+  if (typing) {
+    const t = typing;
+    from = $("typeBox").selectionStart;
+    to = $("typeBox").selectionEnd;
+    t.value = $("typeBox").value;
+    await flushSession(t);
+    if (typing !== t) return null;
+    model = t.base;
+  }
+  if (!selectedId || !model || model.object_id !== selectedId) return null;
+  if (from !== null && to > from) return { id: selectedId, ...textRange(model, from, to) };
+  const paras = model.paragraphs || [];
+  return { id: selectedId, paras, runs: paras.flatMap((p) => p.runs || []) };
+}
+
+/// After a bar edit made while typing: the field follows the new look and
+/// keeps the keyboard.
+async function afterBarEdit() {
+  const t = typing;
+  if (!t) return;
+  const model = await fetchTextModel(t.id);
+  if (typing !== t) return;
+  if (model) t.base = model;
+  layoutTypeBox();
+  settleLive(t);
+  if (!t.anchor) peekSlide();
+  syncBar();
+  $("typeBox").focus();
+}
+
+/// One run-level op on every targeted run, as one transaction.
+async function barRuns(op, fieldsFor) {
+  const t = await barTargets();
+  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+  await postEdit({ ops: t.runs.map((r) => ({ [op]: { target: r.key, ...fieldsFor(r) } })) }, op);
+  await afterBarEdit();
+}
+
+/// One paragraph-level op on every targeted paragraph, as one transaction.
+async function barParas(op, fields) {
+  const t = await barTargets();
+  if (!t || t.paras.length === 0) { setStatus("Select a shape with text first"); return; }
+  await postEdit({ ops: t.paras.map((p) => ({ [op]: { target: `${t.id}:p${p.index}`, ...fields } })) }, op);
+  await afterBarEdit();
+}
+
+/// Bold, italic or underline: on for all of it unless all of it already is.
+async function barToggle(field) {
+  const t = await barTargets();
+  if (!t || t.runs.length === 0) { setStatus("Select a shape with text first"); return; }
+  const isOn = (r) => {
+    const p = r.props || {};
+    return field === "underline" ? !!p.u && p.u !== "none" : !!p[field === "bold" ? "b" : "i"];
+  };
+  const want = !t.runs.every(isOn);
+  await postEdit({ ops: t.runs.map((r) => ({ set_run_style: { target: r.key, [field]: want } })) }, "set_run_style");
+  await afterBarEdit();
+}
+
+const clampPt = (pt) => Math.round(Math.min(400, Math.max(1, pt)) * 100);
+
+/// Text size: `by` steps each run from its own size; `to` sets them all.
+async function barSize(by, to) {
+  if (to !== null && !(Number.isFinite(to) && to > 0)) {
+    setStatus("Text size is a number of points, such as 18");
+    return;
+  }
+  await barRuns("set_run_style", (r) => ({
+    size_centipt: to !== null ? clampPt(to) : clampPt(((r.props && r.props.sz_centipt) || 1800) / 100 + by),
+  }));
+}
+
+async function barFont(face) {
+  if (selectedId) faceOf.set(selectedId, face);
+  await barRuns("set_run_font", () => ({ typeface: face }));
+}
+
+async function barBackground(hex) {
+  lastBgHex = hex;
+  const fill = hex ? { solid: hex } : "none";
+  await postEdit({ ops: [{ set_slide_background: { slide: current, fill } }] }, "set_slide_background");
+  syncBar();
+}
+
+// --- Picking, moving and resizing on the slide -----------------------------
+//
+// Press on a shape to select it; drag to move it; drag the corner square to
+// resize it; click the selected shape again (or press Enter) to type in it.
+// While the pointer is down the selection outline follows it -- chrome over
+// the picture, as ever -- and the shape itself moves when the engine has
+// applied one `set_shape_transform` and drawn the slide again.
+// ---------------------------------------------------------------------------
+let drag = null;
+/// True from a press on a shape until just after the click it ends in, so
+/// the stage's own "click on nothing clears the selection" does not fire
+/// for a press that selected something.
+let hitPress = false;
+
+function hitDown(e, id) {
+  if (e.button !== 0) return;
+  hitPress = true;
+  closePalette();
+  closeMenu();
+  if (typing && typing.id !== id) stopTyping();
+  const s = slideShapes.find((x) => x.id === id);
+  const x = s && s.info && s.info.xfrm;
+  const box = $("overlay").getBoundingClientRect();
+  drag = {
+    id, size: e.target.classList.contains("grip"),
+    x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
+    was: selectedId === id, moved: false,
+    off: x && x.off ? { x: x.off.x, y: x.off.y } : null,
+    ext: x && x.ext ? { cx: x.ext.cx, cy: x.ext.cy } : null,
+    dx: 0, dy: 0,
+  };
+  if (!drag.was) selectShape(id);
+  e.preventDefault();
+}
+
+function dragMove(e) {
+  const d = drag;
+  if (!d || !d.off || !d.ext || d.w <= 0 || d.h <= 0) return;
+  const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
+  if (!d.moved && Math.hypot(dx, dy) < 4) return;
+  d.moved = true;
+  d.dx = dx / d.w * slideCx;
+  d.dy = dy / d.h * slideCy;
+  paintDrag();
+}
+
+/// Show the dragged box where the drag has taken it so far.
+function paintDrag() {
+  const d = drag;
+  if (!d || !d.moved) return;
+  const el = $("overlay").querySelector(`.hit[data-id="${d.id}"]`);
+  if (!el) return;
+  if (d.size) {
+    el.style.width = (100 * Math.max(slideCx / 100, d.ext.cx + d.dx) / slideCx) + "%";
+    el.style.height = (100 * Math.max(slideCy / 100, d.ext.cy + d.dy) / slideCy) + "%";
+  } else {
+    el.style.left = (100 * (d.off.x + d.dx) / slideCx) + "%";
+    el.style.top = (100 * (d.off.y + d.dy) / slideCy) + "%";
+  }
+}
+
+async function dragEnd() {
+  const d = drag;
+  drag = null;
+  if (!d) return;
+  setTimeout(() => { hitPress = false; }, 0);
+  if (!d.moved) {
+    // A click on the shape that was already selected: type in it.
+    if (d.was && !d.size) startTyping(d.id);
+    return;
+  }
+  const op = {
+    target: d.id,
+    off_emu: { x: Math.round(d.off.x), y: Math.round(d.off.y) },
+    ext_emu: { cx: Math.round(d.ext.cx), cy: Math.round(d.ext.cy) },
+  };
+  if (d.size) {
+    op.ext_emu = {
+      cx: Math.round(Math.max(slideCx / 100, d.ext.cx + d.dx)),
+      cy: Math.round(Math.max(slideCy / 100, d.ext.cy + d.dy)),
+    };
+  } else {
+    op.off_emu = { x: Math.round(d.off.x + d.dx), y: Math.round(d.off.y + d.dy) };
+  }
+  await postEdit({ ops: [{ set_shape_transform: op }] }, d.size ? "resize" : "move");
+}
+
+/// Move the selected shape one step with the arrow keys.
+async function keyNudge(dx, dy, big) {
+  const x = selectedShape && selectedShape.xfrm;
+  if (!selectedId || !x || !x.off || !x.ext) return;
+  const step = Math.round(slideCx / (big ? 40 : 200));
+  await postEdit({ ops: [{ set_shape_transform: {
+    target: selectedId,
+    off_emu: { x: x.off.x + dx * step, y: x.off.y + dy * step },
+    ext_emu: { cx: x.ext.cx, cy: x.ext.cy },
+  } }] }, "nudge");
+}
+
 // ---------------------------------------------------------------------------
 // Drawing a shape on the slide.
 //
@@ -4094,9 +5218,10 @@ function armDraw(kind) {
   drawFrom = null;
   $("drawLayer").hidden = false;
   $("rubber").style.display = "none";
-  for (const b of document.querySelectorAll("#nav .tool")) {
+  for (const b of document.querySelectorAll(".tool[data-draw]")) {
     b.setAttribute("aria-pressed", String(b.dataset.draw === kind));
   }
+  if (typing) stopTyping();
   setStatus(`Drag on the slide to draw the ${DRAW_WORDS[kind]}. Press Esc to cancel.`);
 }
 
@@ -4105,7 +5230,7 @@ function disarmDraw() {
   drawFrom = null;
   $("drawLayer").hidden = true;
   $("rubber").style.display = "none";
-  for (const b of document.querySelectorAll("#nav .tool")) b.setAttribute("aria-pressed", "false");
+  for (const b of document.querySelectorAll(".tool[data-draw]")) b.setAttribute("aria-pressed", "false");
 }
 
 /// The pointer's place on the slide as fractions 0..1, clamped to it: a
@@ -4168,32 +5293,35 @@ async function drawEnd(e) {
     off_emu: { x: Math.round(x), y: Math.round(y) },
     ext_emu: { cx: Math.max(1, Math.round(w)), cy: Math.max(1, Math.round(h)) },
   };
-  // A text box is made to be typed into, so it starts with a word to
-  // replace rather than with no text body at all.
-  if (kind === "textbox") op.text = "Text";
+  // Every drawn shape gets a text body, empty: a text box is made to be
+  // typed in, and a rectangle or an ellipse can be typed in later. (With
+  // no `text` at all the engine writes a shape that can never hold any.)
+  op.text = "";
 
   const result = await postEdit({ ops: [{ add_shape: op }] }, "add_shape");
   const created = result && (result.applied || []).map((done) => done.created).find(Boolean);
   if (!created) return;
-  if (kind !== "textbox") {
-    await postEdit({ ops: [{ set_shape_fill: { target: created, fill: { solid: DRAWN_FILL } } }] },
-      "set_shape_fill");
+  forgetShapeNotes(created);
+  if (kind === "textbox") {
+    anchorOf.set(created, "top");
+  } else {
+    // A drawn shape starts the way every editor starts one: filled, with
+    // whatever is typed in it later white and in the middle.
+    const done = await postEdit({ ops: [
+      { set_shape_fill: { target: created, fill: { solid: DRAWN_FILL } } },
+      { set_shape_text_anchor: { target: created, anchor: "middle" } },
+      { set_paragraph_align: { target: `${created}:p0`, align: "center" } },
+      { set_run_style: { target: `${created}:p0:r0`, color_rgb: "FFFFFF" } },
+    ] }, "set_shape_fill");
+    if (done) anchorOf.set(created, "middle");
   }
-  // Show what was made, in the panel that edits it. `postEdit` has
-  // already re-read the slide's shapes when the panel was open; a panel
-  // opened just now has to read them before there is anything to select.
-  if (!editOpen()) {
-    toggleEdit();
-    await loadShapes();
-  }
-  showTab(kind === "textbox" ? "text" : "shape");
   await selectShape(created);
   if (kind === "textbox") {
-    // Straight into typing: the placeholder word is selected, so the
-    // first keystroke replaces it.
-    const box = $("runs").querySelector("textarea");
-    if (box) { box.focus(); box.select(); }
-    setStatus("Text box added \u2014 type your text");
+    // Straight into typing, on the slide, in the box just drawn. Left
+    // empty, the box is taken away again when the typing ends.
+    await startTyping(created, { fresh: true });
+  } else {
+    setStatus(`${DRAW_WORDS[kind][0].toUpperCase()}${DRAW_WORDS[kind].slice(1)} added \u2014 drag it to move it`);
   }
 }
 
@@ -4215,6 +5343,7 @@ function disarmDelete() {
   deleteArmed = false;
   const b = $("deleteShapeBtn");
   if (b) { b.textContent = "Delete shape"; b.classList.remove("primary"); }
+  $("fbDel").classList.remove("armed");
 }
 
 async function deleteSelected() {
@@ -4224,11 +5353,18 @@ async function deleteSelected() {
     const b = $("deleteShapeBtn");
     b.textContent = "Click again to delete";
     b.classList.add("primary");
+    $("fbDel").classList.add("armed");
+    // There is no undo, so a delete is asked for twice wherever it comes
+    // from: the panel's button, the bar's bin or the Delete key.
+    setStatus("Press Delete again \u2014 or click the bin again \u2014 to remove this shape");
     setTimeout(disarmDelete, 4000);
     return;
   }
   disarmDelete();
+  // Whatever was being typed in it goes with it.
+  dropTyping();
   const target = selectedId;
+  forgetShapeNotes(target);
   // Cleared before the round trip: the shape is about to stop existing, and
   // leaving it selected would have `loadShapes` try to re-read it.
   clearSelection();
@@ -5067,8 +6203,8 @@ function seedStyleFields() {
   const align = para && para.props && para.props.align;
   // The model view reports ECMA's own short names; the picker uses the
   // grammar's long ones, so the two are mapped rather than assumed equal.
-  const fromEcma = { l: "left", ctr: "center", r: "right", just: "justify" };
-  $("align").value = fromEcma[align] || "";
+  $("align").value = ECMA_ALIGN[align] || "";
+  paintColourFields();
 }
 
 // ---------------------------------------------------------------------------
@@ -5100,7 +6236,11 @@ async function applyBackground(kind) {
     if (!hex) { logEdit("Background colour must be a six-digit hex value, such as 0F1A2E", "bad"); return; }
     fill = { solid: hex };
   }
+  // The bar's Background button shows the colour last chosen, wherever it
+  // was chosen.
+  lastBgHex = kind === "none" ? null : fill.solid;
   await postEdit({ ops: [{ set_slide_background: { slide: current, fill } }] }, "set_slide_background");
+  syncBar();
 }
 
 /// The shapes collected for grouping. Separate from the single selection
@@ -5163,9 +6303,12 @@ async function setBullet(kind) {
 }
 
 async function resetAll() {
+  dropTyping();
+  forgetShapeNotes();
   await postEdit({ ops: [{ reset_all: {} }] }, "reset_all");
   dirty = false;
   $("dirtyDot").hidden = true;
+  $("saveTop").classList.remove("dirty");
 }
 
 // --- Save ------------------------------------------------------------------
@@ -5555,12 +6698,16 @@ function playTransition(t, img, old, anims) {
 // own logic (`#textWrap`, `#previewGap`) goes back to obeying that
 // attribute rather than being forced visible by this.
 // ---------------------------------------------------------------------------
-const FOLD_KEY = "xenon.viewer.folded";
+const FOLD_KEY = "xenon.viewer.folded.2";
 let foldedSections = new Set();
+/// False until this browser has a remembered set of its own: the panel
+/// then opens with every section folded -- a short list of headings to
+/// choose from, not sixty controls at once.
+let foldsRemembered = false;
 
 try {
   const saved = localStorage.getItem(FOLD_KEY);
-  if (saved) foldedSections = new Set(JSON.parse(saved));
+  if (saved) { foldedSections = new Set(JSON.parse(saved)); foldsRemembered = true; }
 } catch (e) {
   // A private window, blocked site data, or a value someone else
   // wrote. The panel works unfolded; remembering is a convenience.
@@ -5611,6 +6758,9 @@ function setFold(h2, folded) {
 }
 
 function initFolding() {
+  if (!foldsRemembered) {
+    for (const h2 of document.querySelectorAll("#edit h2")) foldedSections.add(sectionKey(h2));
+  }
   for (const h2 of document.querySelectorAll("#edit h2")) {
     h2.tabIndex = 0;
     h2.setAttribute("role", "button");
@@ -5797,13 +6947,127 @@ for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => showTab(tab.dataset.tab));
 }
 $("stripAdd").addEventListener("click", addSlide);
-for (const tool of document.querySelectorAll("#nav .tool")) {
+for (const tool of document.querySelectorAll(".tool[data-draw]")) {
   tool.addEventListener("click", () => armDraw(tool.dataset.draw));
 }
 $("drawLayer").addEventListener("pointerdown", drawStart);
 $("drawLayer").addEventListener("pointermove", drawMove);
 $("drawLayer").addEventListener("pointerup", drawEnd);
 $("drawLayer").addEventListener("pointercancel", drawCancel);
+
+// --- The format bar, the palette and the typing field ----------------------
+buildPalette();
+initColourFields();
+// A press on a bar button or a swatch must not take the keyboard away from
+// the typing field: the click still happens, the focus stays put.
+for (const id of ["fmtBar", "palette", "menu"]) {
+  $(id).addEventListener("mousedown", (e) => {
+    if (e.target.closest("button")) e.preventDefault();
+  });
+}
+document.addEventListener("pointerdown", (e) => {
+  if (!$("palette").hidden && !e.target.closest("#palette") && !(palAnchor && palAnchor.contains(e.target))) {
+    closePalette();
+  }
+  if (!$("menu").hidden && !e.target.closest("#menu") && !(menuAnchor && menuAnchor.contains(e.target))) {
+    closeMenu();
+  }
+}, true);
+$("palNone").addEventListener("click", () => choosePaletteColour(null));
+$("palApply").addEventListener("click", useCustomColour);
+$("palHex").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); useCustomColour(); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePalette(); refocusTyping(); }
+});
+$("palNative").addEventListener("input", () => { $("palHex").value = $("palNative").value.slice(1).toUpperCase(); });
+$("palNative").addEventListener("change", useCustomColour);
+
+$("saveTop").addEventListener("click", openSave);
+$("fbBg").addEventListener("click", () => openPalette($("fbBg"), {
+  value: lastBgHex || "", none: "No background fill", onPick: barBackground,
+}));
+$("fbFill").addEventListener("click", () => {
+  const fill = selectedShape && selectedShape.fill && selectedShape.fill.resolved;
+  openPalette($("fbFill"), {
+    value: fill && fill.srgb ? fill.srgb : "", none: "No fill",
+    onPick: (hex) => shapeOp("set_shape_fill", selectedId, { fill: hex ? { solid: hex } : "none" }),
+  });
+});
+$("fbLine").addEventListener("click", () => openPalette($("fbLine"), {
+  value: lastLineHex || "",
+  onPick: (hex) => { lastLineHex = hex; shapeOp("set_shape_line", selectedId, { color_rgb: hex }); },
+}));
+$("fbLineW").addEventListener("click", () => openMenu($("fbLineW"),
+  [["Hairline", 0.25], ["Thin", 0.75], ["1 pt", 1], ["2 pt", 2], ["3 pt", 3], ["4.5 pt", 4.5], ["6 pt", 6]].map(([label, pt]) => ({
+    label, run: () => shapeOp("set_shape_line", selectedId, { width_emu: Math.round(pt * 12700) }),
+  }))));
+$("fbFont").addEventListener("change", () => { if ($("fbFont").value) barFont($("fbFont").value); });
+$("fbSzDn").addEventListener("click", () => barSize(-1, null));
+$("fbSzUp").addEventListener("click", () => barSize(1, null));
+$("fbSz").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("fbSz").blur(); }
+});
+$("fbSz").addEventListener("change", () => barSize(0, Number($("fbSz").value.trim().replace(",", "."))));
+$("fbB").addEventListener("click", () => barToggle("bold"));
+$("fbI").addEventListener("click", () => barToggle("italic"));
+$("fbU").addEventListener("click", () => barToggle("underline"));
+$("fbColor").addEventListener("click", () => {
+  const run = firstRunOf(typing ? typing.base : selectedText);
+  openPalette($("fbColor"), {
+    value: run && run.props && run.props.color ? run.props.color.srgb : "",
+    onPick: (hex) => barRuns("set_run_style", () => ({ color_rgb: hex })),
+  });
+});
+$("fbHl").addEventListener("click", () => openPalette($("fbHl"), {
+  value: lastHlHex,
+  onPick: (hex) => { lastHlHex = hex; barRuns("set_run_highlight", () => ({ color_rgb: hex })); },
+}));
+for (const b of document.querySelectorAll("#fgText [data-al]")) {
+  b.addEventListener("click", () => barParas("set_paragraph_align", { align: b.dataset.al }));
+}
+$("fbList").addEventListener("click", () => openMenu($("fbList"), [
+  { label: "No list", run: () => barParas("set_paragraph_bullet", { bullet: "none" }) },
+  { label: "\u2022  Bullets", run: () => barParas("set_paragraph_bullet", { bullet: { char: "\u2022" } }) },
+  { label: "1.  Numbers", run: () => barParas("set_paragraph_bullet", { bullet: { auto_num: "arabicPeriod" } }) },
+]));
+$("fbDup").addEventListener("click", duplicateSelected);
+$("fbDel").addEventListener("click", deleteSelected);
+
+$("typeBox").addEventListener("input", () => {
+  if (!typing) return;
+  const t = typing;
+  t.value = $("typeBox").value;
+  // The field's own letters again: what is being typed is not on the
+  // engine's picture yet.
+  $("typeBox").classList.remove("live", "peek");
+  growTypeBox();
+  // Sent when the typing pauses, never per keystroke: each commit is one
+  // whole-document transaction and one fresh render.
+  clearTimeout(t.timer);
+  t.timer = setTimeout(() => { flushSession(t); }, 650);
+});
+// Moving the caret or the selection changes what the bar is describing.
+for (const kind of ["keyup", "mouseup", "select"]) {
+  $("typeBox").addEventListener(kind, () => { if (typing) syncBar(); });
+}
+$("typeBox").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    // Esc closes what is on top first: a pop-up, then the typing itself.
+    if (!$("palette").hidden || !$("menu").hidden) { closePalette(); closeMenu(); }
+    else stopTyping();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const field = { b: "bold", i: "italic", u: "underline" }[e.key.toLowerCase()];
+    if (field) { e.preventDefault(); barToggle(field); }
+  }
+});
+window.addEventListener("pointermove", dragMove);
+window.addEventListener("pointerup", dragEnd);
+window.addEventListener("pointercancel", dragEnd);
+window.addEventListener("resize", () => { closePalette(); closeMenu(); layoutTypeBox(); });
 
 $("applyGrad").addEventListener("click", applyGradient);
 $("applyPic").addEventListener("click", () => {
@@ -5859,6 +7123,7 @@ $("saveSheet").addEventListener("click", (e) => { if (e.target === $("saveSheet"
 // the margin around it. The overlay is `pointer-events: none` except on its
 // hit boxes, so a click that lands on a shape never reaches here.
 $("stage").addEventListener("click", (e) => {
+  if (hitPress) return;
   if (e.target === $("stage") || e.target === $("slide") || e.target === $("overlay")) {
     clearSelection();
   }
@@ -5930,10 +7195,30 @@ document.addEventListener("keydown", (e) => {
   // Typing in a field is typing, not navigating -- including the edit
   // panel's own textareas, which the original INPUT-only guard missed.
   const tag = e.target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || e.target.isContentEditable) return;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
+  // A pop-up that is open takes Esc before anything else does.
+  if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden)) {
+    closePalette();
+    closeMenu();
+    e.preventDefault();
+    return;
+  }
+  // Ctrl+V is paste, not "verify"; Ctrl+T is the browser's. A single-key
+  // shortcut is a key pressed on its own.
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // With a shape selected the arrow keys move IT, as in every slide editor;
+  // Esc lets go of it and they page through the slides again.
+  if (selectedId && e.key.startsWith("Arrow")) {
+    const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    keyNudge(step[0], step[1], e.shiftKey);
+    e.preventDefault();
+    return;
+  }
   switch (e.key) {
     case "ArrowRight": case "PageDown": showSlide(current + 1); break;
     case "ArrowLeft":  case "PageUp":   showSlide(current - 1); break;
+    case "Enter": if (selectedId && tag !== "BUTTON") startTyping(selectedId, { say: true }); else return; break;
+    case "Delete": case "Backspace": if (selectedId) deleteSelected(); else return; break;
     case "Home": showSlide(0); break;
     case "End": showSlide(slideCount - 1); break;
     case "v": if (!$("verifyBtn").disabled) runVerify(); break;
