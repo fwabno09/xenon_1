@@ -271,6 +271,10 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "smileyFace" => PathKind::SmileyFace {
             adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
         },
+        // The two straight members of the line family -- by far the most
+        // authored connectors there are. Through the `Rect` fallback a
+        // diagonal one was stroked as its whole bounding box.
+        "line" | "straightConnector1" => PathKind::Line,
         _ => PathKind::Rect,
     }
 }

@@ -476,7 +476,8 @@ use crate::emit::{
     emit_part_with_reordered_shape, emit_part_with_replaced_top_level_shape,
     emit_part_with_run_op, emit_part_with_ungrouped_group, emit_shape_with_replaced_txbody,
     shape_or_subtree_contains, synthesize_bg_pr_xml, synthesize_new_paragraph_xml,
-    synthesize_new_run_xml, synthesize_new_shape_xml, synthesize_new_title_placeholder_xml,
+    synthesize_new_connector_xml, synthesize_new_run_xml, synthesize_new_shape_xml,
+    synthesize_new_title_placeholder_xml,
     synthesize_new_txbody_xml, ColorEdit, EditKind, FillWrite, LnWrite, ParagraphOp, RunOp,
     ShadowWrite, TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
 };
@@ -957,6 +958,15 @@ pub enum EditError {
     /// takes.
     CannotDeleteLastParagraph {
         shape_id: ObjectId,
+    },
+    /// [`copy_shape_to_part_and_reserialize_recording`] found the shape but
+    /// cannot carry it to another slide: it is a picture or a frame, it
+    /// refers to a relationship of its own slide, or it uses a namespace
+    /// prefix the destination does not declare the same way. `reason` is
+    /// the sentence for the person who asked.
+    ShapeNotCopyable {
+        shape_id: ObjectId,
+        reason: &'static str,
     },
     /// [`group_shapes_and_reserialize`]'s own `shape_ids` had fewer than 2
     /// entries — ECMA's own `p:grpSp` is meaningless around fewer than two
@@ -1782,6 +1792,11 @@ impl core::fmt::Display for EditError {
                 f,
                 "shape {}: at_index {at_index} out of range for paragraph insertion (valid \
                  range is 0..=len())",
+                shape_id.to_hex()
+            ),
+            EditError::ShapeNotCopyable { shape_id, reason } => write!(
+                f,
+                "shape {}: cannot be copied to another slide -- {reason}",
                 shape_id.to_hex()
             ),
             EditError::CannotDeleteLastParagraph { shape_id } => write!(
@@ -3344,17 +3359,17 @@ pub fn set_shape_transform_and_reserialize_recording(
 
 // ----------------------------------------------------------- add-shape path
 
-/// Which of this crate's three v1 insertable shape kinds
-/// [`add_shape_and_reserialize`] should synthesize.
+/// Which insertable shape kind [`add_shape_and_reserialize`] should
+/// synthesize.
 ///
-/// **No fourth `Line` variant, deliberately** — see
-/// [`add_shape_and_reserialize`]'s own "Scope, precisely" section for the
-/// full reasoning: a line is ECMA `p:cxnSp` (`CT_Connector`), a
-/// structurally different element from `p:sp` (`CT_Shape`) entirely (no
-/// `p:txBody`, a different non-visual-properties wrapper), not a
-/// `prstGeom` variant of the same element the way `Rectangle`/`Ellipse`
-/// are of each other — folding it into this enum would misrepresent it as
-/// "just another preset geometry", which it structurally is not.
+/// **`Line` is not "one more preset".** A line is ECMA `p:cxnSp`
+/// (`CT_Connector`), a structurally different element from `p:sp`
+/// (`CT_Shape`): no `p:txBody`, a different non-visual-properties
+/// wrapper. It is a variant here because inserting one is the same
+/// request from a caller's side -- a kind, a place, a size -- but it is
+/// written by its own synthesizer
+/// ([`crate::emit::synthesize_new_connector_xml`]) and never passes
+/// through the `p:sp` one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewShapeKind {
     /// `p:cNvSpPr@txBox="1"` + `a:prstGeom@prst="rect"` — ECMA's own
@@ -3369,6 +3384,13 @@ pub enum NewShapeKind {
     Rectangle,
     /// `a:prstGeom@prst="ellipse"`, no `txBox` flag.
     Ellipse,
+    /// A straight line: `p:cxnSp` with `a:prstGeom@prst="line"` and a
+    /// plain pen, drawn from the box's top-left corner to its bottom-right
+    /// one. Carries no text ([`NewShapeSpec::text`] is not written for
+    /// it -- the transaction grammar refuses the combination before it
+    /// can get here). Either extent may be zero, which is how a perfectly
+    /// horizontal or vertical line is authored.
+    Line,
 }
 
 /// One new shape's full creation request for [`add_shape_and_reserialize`]
@@ -3487,6 +3509,8 @@ fn default_shape_name(kind: NewShapeKind, cnvpr_id: u32) -> String {
         NewShapeKind::TextBox => format!("TextBox {cnvpr_id}"),
         NewShapeKind::Rectangle => format!("Rectangle {cnvpr_id}"),
         NewShapeKind::Ellipse => format!("Oval {cnvpr_id}"),
+        // PowerPoint's own name for a line drawn with its Line tool.
+        NewShapeKind::Line => format!("Straight Connector {cnvpr_id}"),
     }
 }
 
@@ -3626,20 +3650,26 @@ pub fn add_shape_and_reserialize(
         .clone()
         .unwrap_or_else(|| default_shape_name(spec.kind, minted_id));
     let is_text_box = matches!(spec.kind, NewShapeKind::TextBox);
-    let prst = match spec.kind {
-        NewShapeKind::TextBox | NewShapeKind::Rectangle => "rect",
-        NewShapeKind::Ellipse => "ellipse",
+    let new_shape_bytes = match spec.kind {
+        // A different element altogether, with no text body to give.
+        NewShapeKind::Line => synthesize_new_connector_xml(minted_id, &name, spec.off, spec.ext),
+        NewShapeKind::TextBox | NewShapeKind::Rectangle | NewShapeKind::Ellipse => {
+            let prst = if matches!(spec.kind, NewShapeKind::Ellipse) {
+                "ellipse"
+            } else {
+                "rect"
+            };
+            synthesize_new_shape_xml(
+                minted_id,
+                &name,
+                is_text_box,
+                prst,
+                spec.off,
+                spec.ext,
+                spec.text.as_deref(),
+            )
+        }
     };
-
-    let new_shape_bytes = synthesize_new_shape_xml(
-        minted_id,
-        &name,
-        is_text_box,
-        prst,
-        spec.off,
-        spec.ext,
-        spec.text.as_deref(),
-    );
 
     let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, new_shape_bytes);
 
@@ -6027,6 +6057,242 @@ pub fn duplicate_shape_and_reserialize_recording(
         ObjectId::derive_shape(part_name, minted_id),
         changeset,
     ))
+}
+
+/// **Copy one top-level shape onto another slide** -- what `duplicate_shape`
+/// becomes when it is told where to put the copy. With `dest_part_name`
+/// equal to `part_name` this IS [`duplicate_shape_and_reserialize_recording`]
+/// and nothing else.
+///
+/// The copy is the source shape's own bytes with a `p:cNvPr@id` minted for
+/// the destination ([`crate::emit::clone_shape_with_new_id`], the very clone
+/// the same-slide duplicate makes), appended as the destination slide's
+/// last top-level shape ([`crate::emit::emit_part_with_appended_shape`]).
+/// The source part is not touched.
+///
+/// # Scope, precisely
+///
+/// - **`p:sp` and `p:cxnSp` only.** A picture or a graphic frame lives on
+///   relationships of the slide it is on; carrying one to another slide
+///   means carrying those too, which this primitive does not do --
+///   [`EditError::ShapeNotCopyable`], not a broken copy.
+/// - **No relationship references inside the shape.** A picture fill
+///   (`r:embed`), a link (`r:id`) or anything else in the relationships
+///   namespace would arrive pointing at a relationship the destination
+///   slide does not have. Refused for the same reason.
+/// - **No prefix the destination cannot read.** A shape may use a namespace
+///   prefix declared on its own slide's root element (an `mc:` or `p14:`
+///   extension, say). Unless the copy declares that prefix itself, it is
+///   only well-formed on a destination whose root binds the same prefix to
+///   the same namespace; otherwise the copy is refused rather than written
+///   as XML that no longer parses.
+/// - **Top-level shapes only**, as for the same-slide duplicate.
+///
+/// # Errors
+/// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for either
+/// part; [`EditError::ShapeNotFound`] when `shape_id` names no top-level
+/// node of the source; [`EditError::ShapeNotCopyable`] for the three
+/// refusals above; [`EditError::ChangeSet`] on a ceiling breach one record
+/// cannot reach.
+pub fn copy_shape_to_part_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    dest_part_name: &str,
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
+    if dest_part_name == part_name {
+        return duplicate_shape_and_reserialize_recording(pptx_bytes, part_name, shape_id);
+    }
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+
+    let read_part = |name: &str| -> Result<Vec<u8>, EditError> {
+        let entry = inventory
+            .members
+            .iter()
+            .find(|m| m.part_name().as_deref() == Some(name))
+            .ok_or_else(|| EditError::PartNotFound {
+                name: name.to_string(),
+            })?;
+        Ok(read_member_bytes(pptx_bytes, entry, &opc_limits)?.bytes)
+    };
+
+    let src_bytes = read_part(part_name)?;
+    let src_tree = RawTree::parse(&src_bytes, &xml_limits)?;
+    let mut diags = Vec::new();
+    let src_lifted = lift_part(&src_tree, part_name, &mut diags)?.ok_or_else(|| {
+        EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        }
+    })?;
+
+    let not_copyable = |reason: &'static str| EditError::ShapeNotCopyable { shape_id, reason };
+    let mut shape: Option<&Shape> = None;
+    for node in &src_lifted.tree.shapes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => shape = Some(s),
+            ShapeNode::Picture(p) if p.id == shape_id => {
+                return Err(not_copyable(
+                    "a picture is tied to its own slide's relationships and cannot be copied to another slide yet",
+                ));
+            }
+            ShapeNode::GraphicFrame(gf) if gf.id == shape_id => {
+                return Err(not_copyable(
+                    "a table, chart or diagram frame is tied to its own slide's relationships and cannot be copied to another slide yet",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let shape = shape.ok_or(EditError::ShapeNotFound { shape_id })?;
+
+    let dst_bytes = read_part(dest_part_name)?;
+    let dst_tree = RawTree::parse(&dst_bytes, &xml_limits)?;
+    let dst_lifted = lift_part(&dst_tree, dest_part_name, &mut diags)?.ok_or_else(|| {
+        EditError::PartNotShapeBearing {
+            name: dest_part_name.to_string(),
+        }
+    })?;
+
+    let minted_id = mint_next_cnvpr_id(&dst_lifted.tree.shapes);
+    let copy = clone_shape_with_new_id(&src_tree, shape, minted_id).ok_or_else(|| {
+        EditError::Internal {
+            detail: format!(
+                "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
+                shape_id.to_hex()
+            ),
+        }
+    })?;
+
+    // What the copy leans on that its own bytes do not carry.
+    let src_root = root_start_tag(&src_bytes);
+    let dst_root = root_start_tag(&dst_bytes);
+    let copy_text = String::from_utf8_lossy(&copy);
+    for prefix in used_namespace_prefixes(&copy_text) {
+        if prefix == "xml" || copy_text.contains(&format!("xmlns:{prefix}=")) {
+            continue;
+        }
+        let from = declared_namespace(&src_root, &prefix);
+        if from.as_deref() == Some(RELATIONSHIPS_NS) {
+            return Err(not_copyable(
+                "it refers to a relationship of its own slide (a picture fill or a link) and cannot be copied to another slide yet",
+            ));
+        }
+        if from.is_none() || from != declared_namespace(&dst_root, &prefix) {
+            return Err(not_copyable(
+                "it uses a namespace prefix the destination slide does not declare the same way",
+            ));
+        }
+    }
+
+    let new_part_bytes = emit_part_with_appended_shape(&dst_tree, &dst_lifted, copy);
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        dest_part_name,
+        &new_part_bytes,
+    )?;
+
+    let new_id = ObjectId::derive_shape(dest_part_name, minted_id);
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(dest_part_name, Some(added_shape_node_path(new_id)))?;
+    Ok((final_bytes, new_id, changeset))
+}
+
+/// The officeDocument relationships namespace: what an `r:embed`/`r:id`
+/// attribute's prefix is bound to.
+const RELATIONSHIPS_NS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// The root element's own start tag (from its `<` to its `>`), where a
+/// part declares the namespace prefixes its content uses. Empty when the
+/// bytes hold no element at all.
+fn root_start_tag(part_bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(part_bytes);
+    let mut from = 0;
+    while let Some(lt) = text[from..].find('<') {
+        let at = from + lt;
+        match text[at + 1..].chars().next() {
+            // The XML declaration, a comment, a doctype: not the root.
+            Some('?' | '!') => from = at + 1,
+            Some(_) => {
+                let end = text[at..].find('>').map_or(text.len(), |e| at + e + 1);
+                return text[at..end].to_string();
+            }
+            None => break,
+        }
+    }
+    String::new()
+}
+
+/// The namespace a start tag binds `prefix` to, if it declares it.
+fn declared_namespace(start_tag: &str, prefix: &str) -> Option<String> {
+    let needle = format!("xmlns:{prefix}=");
+    let at = start_tag.find(&needle)? + needle.len();
+    let quote = start_tag[at..].chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &start_tag[at + 1..];
+    Some(rest[..rest.find(quote)?].to_string())
+}
+
+/// Every namespace prefix a fragment of markup uses, on an element name or
+/// an attribute name, in first-seen order without repeats. Text content and
+/// attribute values are skipped, so a colon in a sentence is not a prefix.
+fn used_namespace_prefixes(fragment: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut note = |name: &str| {
+        if let Some((prefix, _)) = name.split_once(':') {
+            if !prefix.is_empty() && prefix != "xmlns" && !found.iter().any(|p| p == prefix) {
+                found.push(prefix.to_string());
+            }
+        }
+    };
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Inside a tag: its name, then its attributes.
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'/' {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+        note(&fragment[name_start..i]);
+        while i < bytes.len() && bytes[i] != b'>' {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i].is_ascii_whitespace() || bytes[i] == b'/' {
+                i += 1;
+                continue;
+            }
+            let attr_start = i;
+            while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'>' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            note(&fragment[attr_start..i]);
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+            }
+        }
+    }
+    found
 }
 
 // ------------------------------------------------------- shape-fill edit path

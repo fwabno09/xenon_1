@@ -752,7 +752,14 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `set_shape_transform` and `reduce_text` through `set_run_text`. The op
 /// set grew; the hint story did not, and a reader who saw "the op set
 /// grew" and assumed otherwise would be wrong.
-pub(crate) const OP_SET_VERSION: &str = "0.19";
+///
+/// **0.20** is the first growth that adds no op: `add_shape` learned a
+/// fourth kind (`line`, a `p:cxnSp`) and `duplicate_shape` an optional
+/// `slide` (put the copy on another slide). Both are new VALUES an
+/// existing op accepts, additive in exactly the sense above, and the
+/// version moves because a caller reading it must be able to tell an
+/// engine that understands them from one that would refuse them.
+pub(crate) const OP_SET_VERSION: &str = "0.20";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -775,11 +782,11 @@ pub(crate) const SUPPORTED_ALIGNMENTS: &[&str] = &[
 pub(crate) const SUPPORTED_Z_DIRECTIONS: &[&str] = &["forward", "backward", "front", "back"];
 
 /// DM-REQ-17's `add_shape` kinds, matching
-/// [`xenon_model::edit::NewShapeKind`]'s three v1 variants one-for-one.
-/// A line is deliberately absent: ECMA models it as `p:cxnSp`, a different
-/// element entirely, and the write primitive cannot synthesize one — see
+/// [`xenon_model::edit::NewShapeKind`]'s variants one-for-one. `line`
+/// arrived with op set 0.20: ECMA models it as `p:cxnSp`, a different
+/// element from the other three, and it has its own synthesizer — see
 /// `NewShapeKind`'s own doc comment.
-pub(crate) const SUPPORTED_SHAPE_KINDS: &[&str] = &["textbox", "rectangle", "ellipse"];
+pub(crate) const SUPPORTED_SHAPE_KINDS: &[&str] = &["textbox", "rectangle", "ellipse", "line"];
 
 /// DM-REQ-17: `set_run_text{target, text <= 100k chars UTF-8}`. Counted in
 /// `char`s (Unicode scalar values), not bytes — "chars" is the spec's own
@@ -1029,11 +1036,17 @@ pub(crate) enum TxnOp {
         shape_hex: String,
         direction: ZOrderMove,
     },
-    /// `duplicate_shape{target:"<hex>"}` — reports the copy's own id in the
-    /// result's `created` field, the same way `add_shape` does.
+    /// `duplicate_shape{target:"<hex>", slide?}` — reports the copy's own
+    /// id in the result's `created` field, the same way `add_shape` does.
+    ///
+    /// `slide` (op set 0.20) is the 0-based slide to put the copy ON.
+    /// Absent, the copy lands beside the original, as it always has;
+    /// naming the original's own slide means the same thing. Naming another
+    /// slide is what a paste onto a different slide is made of.
     DuplicateShape {
         target: String,
         shape_hex: String,
+        to_slide: Option<u32>,
     },
     /// `set_shape_line{target:"<hex>", color_rgb?, width_emu?}`.
     SetShapeLine {
@@ -1201,17 +1214,19 @@ impl PartialEq for TxnOp {
                     target: b_target,
                     shape_hex: b_hex,
                 },
-            )
-            | (
+            ) => (a_target, a_hex) == (b_target, b_hex),
+            (
                 TxnOp::DuplicateShape {
                     target: a_target,
                     shape_hex: a_hex,
+                    to_slide: a_to,
                 },
                 TxnOp::DuplicateShape {
                     target: b_target,
                     shape_hex: b_hex,
+                    to_slide: b_to,
                 },
-            ) => (a_target, a_hex) == (b_target, b_hex),
+            ) => (a_target, a_hex, a_to) == (b_target, b_hex, b_to),
             (
                 TxnOp::SetRunStyle {
                     target: a_target,
@@ -1640,6 +1655,9 @@ impl TxnOp {
     pub(crate) fn destination_slide_index(&self) -> Option<u32> {
         match self {
             TxnOp::ReorderSlide { to, .. } => Some(*to),
+            // `duplicate_shape`'s own optional destination: a slide the
+            // copy is to land on, checked up front like any other ordinal.
+            TxnOp::DuplicateShape { to_slide, .. } => *to_slide,
             _ => None,
         }
     }
@@ -1788,6 +1806,7 @@ fn shape_kind_name(kind: NewShapeKind) -> &'static str {
         NewShapeKind::TextBox => "textbox",
         NewShapeKind::Rectangle => "rectangle",
         NewShapeKind::Ellipse => "ellipse",
+        NewShapeKind::Line => "line",
     }
 }
 
@@ -2147,6 +2166,7 @@ fn parse_add_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
         "textbox" => NewShapeKind::TextBox,
         "rectangle" => NewShapeKind::Rectangle,
         "ellipse" => NewShapeKind::Ellipse,
+        "line" => NewShapeKind::Line,
         other => {
             return Err(XnError::with_details(
                 XnCode::InvalidArg,
@@ -2156,11 +2176,16 @@ fn parse_add_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
             ))
         }
     };
+    let is_line = matches!(kind, NewShapeKind::Line);
 
     let off = required_pair(index, "add_shape", &fields, "off_emu", "x", "y")?;
     let ext = required_pair(index, "add_shape", &fields, "ext_emu", "cx", "cy")?;
     for (label, value) in [("cx", ext.0), ("cy", ext.1)] {
-        if value <= 0 || value > MAX_EXTENT_EMU {
+        // A line's box may be flat: a perfectly horizontal line has no
+        // height and a vertical one no width. For every other kind a zero
+        // extent is a shape nobody can see or select.
+        let too_small = if is_line { value < 0 } else { value <= 0 };
+        if too_small || value > MAX_EXTENT_EMU {
             return Err(rejected(
                 index,
                 "add_shape",
@@ -2171,8 +2196,26 @@ fn parse_add_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
             ));
         }
     }
+    if is_line && ext == (0, 0) {
+        return Err(rejected(
+            index,
+            "add_shape",
+            None,
+            "a line needs some length: ext_emu.cx and ext_emu.cy are both 0",
+        ));
+    }
 
     let text = optional_string(index, "add_shape", &fields, "text")?;
+    if is_line && text.is_some() {
+        // Refused rather than dropped: a connector has no text body, and a
+        // request that names text and gets none back was silently changed.
+        return Err(rejected(
+            index,
+            "add_shape",
+            None,
+            "a line cannot hold text; leave \"text\" out, or add a text box beside it",
+        ));
+    }
     if let Some(text) = text.as_deref() {
         if text.chars().count() > MAX_RUN_TEXT_CHARS {
             return Err(rejected(
@@ -4013,13 +4056,25 @@ fn parse_reorder_shape_z(index: usize, body: &str) -> Result<TxnOp, XnError> {
     })
 }
 
-/// `duplicate_shape{target:"<hex>"}` — no options, the same bare shape
-/// target `delete_shape` takes.
+/// `duplicate_shape{target:"<hex>", slide?}` — the same bare shape target
+/// `delete_shape` takes, and optionally the 0-based slide the copy goes on.
 fn parse_duplicate_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, "duplicate_shape", body)?;
     let target = required_string(index, "duplicate_shape", &fields, "target")?;
     let shape_hex = parse_shape_target(&target)?;
-    Ok(TxnOp::DuplicateShape { target, shape_hex })
+    let to_slide = match integer_field(index, "duplicate_shape", &fields, "slide")? {
+        None => None,
+        Some(slide) => Some(u32::try_from(slide).map_err(|_| {
+            invalid_arg(&format!(
+                "ops[{index}].duplicate_shape.slide {slide} is not a 0-based slide index"
+            ))
+        })?),
+    };
+    Ok(TxnOp::DuplicateShape {
+        target,
+        shape_hex,
+        to_slide,
+    })
 }
 
 /// `set_shape_line{target:"<hex>", color_rgb?, width_emu?}` — the natural
@@ -5177,7 +5232,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.19");
+        assert_eq!(OP_SET_VERSION, "0.20");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
@@ -5544,8 +5599,56 @@ mod tests {
             vec![TxnOp::DuplicateShape {
                 target: HEX.to_string(),
                 shape_hex: HEX.to_string(),
+                to_slide: None,
             }]
         );
+    }
+
+    /// The 0.20 additions: a line is a shape kind, and a duplicate can be
+    /// told which slide to land on. Both are additive -- every transaction
+    /// that parsed before parses to the value it did.
+    #[test]
+    fn op_set_0_20_adds_a_line_kind_and_a_duplicate_destination() {
+        let ops = parse_transaction(
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"line","off_emu":{"x":5,"y":6},"ext_emu":{"cx":100,"cy":0}}}]}"#,
+        )
+        .expect("a flat line parses");
+        let TxnOp::AddShape { spec, .. } = &ops[0] else {
+            panic!("expected add_shape");
+        };
+        assert_eq!(spec.kind, NewShapeKind::Line);
+        assert_eq!(spec.ext, (100, 0), "a horizontal line has no height");
+        assert_eq!(spec.text, None);
+
+        // No length at all, and text on a line, are both refused.
+        for bad in [
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"line","off_emu":{"x":0,"y":0},"ext_emu":{"cx":0,"cy":0}}}]}"#,
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"line","off_emu":{"x":0,"y":0},"ext_emu":{"cx":9,"cy":9},"text":"x"}}]}"#,
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"line","off_emu":{"x":0,"y":0},"ext_emu":{"cx":-1,"cy":9}}}]}"#,
+        ] {
+            let err = parse_transaction(bad).expect_err("must be refused");
+            assert_eq!(err.name(), "E_MUTATION_REJECTED", "{}", err.record());
+        }
+        // A zero extent is still refused for the kinds it always was.
+        parse_transaction(
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":0,"y":0},"ext_emu":{"cx":100,"cy":0}}}]}"#,
+        )
+        .expect_err("a flat rectangle is still nothing");
+
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"duplicate_shape":{{"target":"{HEX}","slide":2}}}}]}}"#
+        ))
+        .expect("a destination parses");
+        assert_eq!(
+            ops,
+            vec![TxnOp::DuplicateShape {
+                target: HEX.to_string(),
+                shape_hex: HEX.to_string(),
+                to_slide: Some(2),
+            }]
+        );
+        assert_eq!(ops[0].destination_slide_index(), Some(2));
+        assert!(SUPPORTED_SHAPE_KINDS.contains(&"line"));
     }
 
     /// **`align: null` and an absent `align` are different things**, and

@@ -1184,8 +1184,40 @@ fn paint_scene(
         } else {
             None
         };
+        // A straight line (`PathKind::Line`) is its box's DIAGONAL. Its
+        // box is collapsed onto that diagonal here -- `[TL, BR, BR, TL]`,
+        // the same there-and-back shape a flat (`cx="0"`/`cy="0"`) box
+        // already has -- and then painted by the `Rect` arm unchanged, so
+        // the stroke, its end shortening and both arrowhead paths are the
+        // ones every horizontal and vertical connector already uses.
+        // `corners[0]`/`corners[2]` stay the two line ends, which is all
+        // that arm reads them as. Nothing is filled: the collapsed box has
+        // no area, and the preset declares no fill path at all.
+        let is_line = matches!(kind, PathKind::Line);
+        let (quad, stroke_quad_path) = if is_line {
+            (
+                QuadPath {
+                    corners: [quad.corners[0], quad.corners[2], quad.corners[2], quad.corners[0]],
+                },
+                QuadPath {
+                    corners: [
+                        stroke_quad_path.corners[0],
+                        stroke_quad_path.corners[2],
+                        stroke_quad_path.corners[2],
+                        stroke_quad_path.corners[0],
+                    ],
+                },
+            )
+        } else {
+            (quad, stroke_quad_path)
+        };
+        let (image, gradient, path_gradient, fill, soft_edge_fill) = if is_line {
+            (None, None, None, None, None)
+        } else {
+            (image, gradient, path_gradient, fill, soft_edge_fill)
+        };
         match kind {
-            PathKind::Rect => {
+            PathKind::Rect | PathKind::Line => {
                 // The true (possibly rotated/flipped) quad, not the AABB
                 // (RN-REQ-16): a shape with no rotation anywhere in its
                 // ancestor chain has quad_px == rect_px's four corners,

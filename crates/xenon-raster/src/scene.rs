@@ -451,6 +451,20 @@ pub enum PathKind {
     /// h)`. See [`Self::arrow_points`] for the exact seven-vertex
     /// closed form.
     RightArrow,
+    /// `prstGeom prst="line"` / `"straightConnector1"` — one straight
+    /// segment from the local frame's top-left corner to its bottom-right
+    /// one, never filled (ECMA-376's own `<a:path fill="none">` for both).
+    ///
+    /// **Why this variant exists rather than riding [`Self::Rect`]'s
+    /// fallback.** `Rect` strokes all four edges of the box, so a
+    /// diagonal line came out as a rectangle -- fabricated ink. A
+    /// perfectly horizontal or vertical line was already right, because
+    /// its box is flat and the rectangle *is* the segment; the painter
+    /// keeps exactly that path for this kind, with the box collapsed onto
+    /// its diagonal first (`crate::render`'s `Rect | Line` arm). The same
+    /// name the fidelity line of development uses for the same preset
+    /// pair, so the two meet without a rename.
+    Line,
     /// `prstGeom prst="leftArrow"` — the exact horizontal mirror of
     /// [`Self::RightArrow`] (independently fetched and verified as such,
     /// not assumed — see the module docs' round-5 note): shaft on the
@@ -788,6 +802,7 @@ impl PathKind {
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
             PathKind::Rect
+            | PathKind::Line
             | PathKind::Ellipse
             | PathKind::RoundRect { .. }
             | PathKind::RightArrow

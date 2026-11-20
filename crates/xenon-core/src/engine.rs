@@ -134,7 +134,8 @@ use xenon_model::edit::{
     add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
     add_title_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
     delete_run_and_reserialize_recording, delete_shape_and_reserialize_recording,
-    duplicate_shape_and_reserialize_recording, group_shapes_and_reserialize_recording,
+    copy_shape_to_part_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
+    group_shapes_and_reserialize_recording,
     insert_paragraph_and_reserialize_recording, insert_run_and_reserialize_recording,
     reorder_shape_z_order_and_reserialize_recording,
     set_paragraph_alignment_and_reserialize_recording,
@@ -2865,6 +2866,35 @@ impl Engine {
         Ok(new_id)
     }
 
+    /// `duplicate_shape` with a destination: put a copy of one shape on
+    /// another slide, and return the copy's own [`ObjectId`] there.
+    ///
+    /// The source slide is not changed. What can be carried is narrower
+    /// than what can be duplicated in place -- a `p:sp` or a line, with no
+    /// picture fill and no link -- because those lean on the source slide's
+    /// own relationships; anything else is refused with the reason rather
+    /// than copied broken.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when either part or the shape does not resolve;
+    /// `E_MUTATION_REJECTED` for a shape that cannot be carried.
+    pub fn copy_shape_to_slide(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        dest_part_name: &str,
+    ) -> Result<ObjectId, XnError> {
+        let (bytes, new_id, unit) = copy_shape_to_part_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            dest_part_name,
+        )
+        .map_err(|e| map_edit_error("duplicate_shape", &e))?;
+        self.adopt_mutation("duplicate_shape", bytes, unit)?;
+        Ok(new_id)
+    }
+
     /// `set_shape_line`: write a solid outline colour and/or width into one
     /// shape's `a:ln`.
     ///
@@ -4145,9 +4175,15 @@ impl Engine {
                 self.reorder_shape_z(part, shape_id, *direction)?;
                 Ok(None)
             }
-            TxnOp::DuplicateShape { .. } => {
+            TxnOp::DuplicateShape { to_slide, .. } => {
                 let (part, shape_id) = one(target, "duplicate_shape")?;
-                let id = self.duplicate_shape(part, shape_id)?;
+                let id = match to_slide {
+                    Some(slide) => {
+                        let dest = slide_part(self, *slide, "duplicate_shape")?;
+                        self.copy_shape_to_slide(part, shape_id, &dest)?
+                    }
+                    None => self.duplicate_shape(part, shape_id)?,
+                };
                 Ok(Some(Created::Shape(id)))
             }
             TxnOp::SetShapeLine { line, .. } => {

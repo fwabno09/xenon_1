@@ -4624,6 +4624,54 @@ pub(crate) fn synthesize_new_shape_xml(
     out
 }
 
+/// Hand-synthesizes one brand-new straight line, `<p:cxnSp>...</p:cxnSp>`,
+/// for [`crate::edit::add_shape_and_reserialize`]'s `Line` kind -- the
+/// connector counterpart of [`synthesize_new_shape_xml`].
+///
+/// A line is ECMA's `CT_Connector`, not a `p:sp` with another preset: a
+/// different element with its own non-visual wrapper (`p:nvCxnSpPr` /
+/// `p:cNvCxnSpPr`) and no `p:txBody` at all. Always exactly
+///
+/// ```text
+/// <p:cxnSp><p:nvCxnSpPr><p:cNvPr id name/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+///   <p:spPr><a:xfrm><a:off x y/><a:ext cx cy/></a:xfrm>
+///     <a:prstGeom prst="line"><a:avLst/></a:prstGeom>
+///     <a:ln w="19050"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>
+///   </p:spPr></p:cxnSp>
+/// ```
+///
+/// **Why this one carries an `a:ln` when a new `p:sp` carries no fill and
+/// no outline.** A shape with neither is still a place to put text; a line
+/// with no pen is nothing at all -- PowerPoint's own new line gets its pen
+/// from a `p:style` reference into the theme, which this writer does not
+/// fabricate. So the line is given the plainest explicit pen there is
+/// (1.5 pt, black), every part of which `set_shape_line` can then change.
+/// The path runs from the box's top-left to its bottom-right; the other
+/// diagonal is the same line flipped (`set_shape_transform`'s `flip_v`).
+pub(crate) fn synthesize_new_connector_xml(
+    cnvpr_id: u32,
+    name: &str,
+    off: (i64, i64),
+    ext: (i64, i64),
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(320 + name.len());
+    out.extend_from_slice(b"<p:cxnSp><p:nvCxnSpPr><p:cNvPr");
+    push_attr(&mut out, b"id", cnvpr_id.to_string().as_bytes());
+    push_attr(&mut out, b"name", escape_attr_value(name).as_bytes());
+    out.extend_from_slice(b"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm><a:off");
+    push_attr(&mut out, b"x", off.0.to_string().as_bytes());
+    push_attr(&mut out, b"y", off.1.to_string().as_bytes());
+    out.extend_from_slice(b"/><a:ext");
+    push_attr(&mut out, b"cx", ext.0.to_string().as_bytes());
+    push_attr(&mut out, b"cy", ext.1.to_string().as_bytes());
+    out.extend_from_slice(
+        b"/></a:xfrm><a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>\
+          <a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill></a:ln>\
+          </p:spPr></p:cxnSp>",
+    );
+    out
+}
+
 /// `p:spTree` (append path): every existing top-level shape, wrapped
 /// verbatim in original document order, PLUS `new_shape_bytes` appended
 /// as one more [`RawTypedChild`] at the very end with `ordinal: None`

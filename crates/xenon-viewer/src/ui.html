@@ -790,6 +790,51 @@
   #fmtBar #editBtn { color: var(--ink-dim); }
   #fmtBar #editBtn[aria-pressed="true"] { color: #fff; }
 
+  /* --- The Insert menu ---------------------------------------------------- */
+  #insertPop { width: 320px; padding: 12px; }
+  .insHead {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--ink-dim);
+    margin: 12px 0 7px; display: flex; justify-content: space-between; align-items: baseline;
+  }
+  .insHead:first-child { margin-top: 0; }
+  .insHead span { text-transform: none; letter-spacing: 0; color: var(--ink-dim-2); }
+  .insGrid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; }
+  .pop button.tool {
+    height: 34px; min-width: 0; padding: 0; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; border-color: transparent; box-shadow: none; color: var(--ink);
+  }
+  .pop button.tool svg { width: 20px; height: 20px; display: block; }
+  .pop button.tool:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
+  .pop button.tool[aria-pressed="true"] { background: rgba(167, 139, 250, .3); color: #fff; }
+  .insBtns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .insBtns button { padding: 6px 11px; font-size: 12.5px; }
+  #tblGrid { display: grid; grid-template-columns: repeat(8, 18px); gap: 3px; }
+  #tblGrid button {
+    width: 18px; height: 18px; min-width: 0; padding: 0; border-radius: 3px;
+    background: rgba(255, 255, 255, .06); border: 1px solid var(--line-2); box-shadow: none;
+  }
+  #tblGrid button:hover { transform: none; box-shadow: none; }
+  #tblGrid button.on { background: rgba(167, 139, 250, .55); border-color: var(--accent); }
+  .chartForm { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; }
+  .chartForm label { font-size: 12px; color: var(--ink-dim); }
+  .chartForm input, .chartForm select {
+    padding: 7px 9px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line-2); border-radius: var(--r-sm); font: inherit; font-size: 13px;
+  }
+  .chartForm input:focus, .chartForm select:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  #chartMsg[hidden] { display: none; }
+  /* The line tool's rubber band is the line, not its box. */
+  #rubber.line {
+    border-color: transparent; box-shadow: none; min-width: 3px; min-height: 3px;
+    background: linear-gradient(to bottom right, transparent calc(50% - 1.3px), var(--accent) calc(50% - 1.3px),
+                var(--accent) calc(50% + 1.3px), transparent calc(50% + 1.3px));
+  }
+  #rubber.line.rising {
+    background: linear-gradient(to top right, transparent calc(50% - 1.3px), var(--accent) calc(50% - 1.3px),
+                var(--accent) calc(50% + 1.3px), transparent calc(50% + 1.3px));
+  }
+
   /* --- Pop-ups: the colour palette and the small menus ------------------- */
   .pop {
     position: fixed; z-index: 60; padding: 10px; border-radius: 12px;
@@ -832,6 +877,8 @@
     background: transparent; border-color: transparent; box-shadow: none;
   }
   #menu button:hover { background: rgba(167, 139, 250, .16); border-color: transparent; transform: none; box-shadow: none; }
+  #menu button { display: flex; justify-content: space-between; align-items: baseline; gap: 26px; }
+  #menu .mHint { color: var(--ink-dim-2); font-size: 11.5px; }
   /* A colour box in the panel: the typed value, and a swatch that opens
      the same palette the bar uses. */
   .clrField { display: flex; gap: 5px; min-width: 0; }
@@ -905,6 +952,20 @@
     border: 2px solid var(--accent); cursor: move;
     box-shadow: 0 0 0 1px rgba(0,0,0,.55);
   }
+  /* One of several selected; cut and waiting to be pasted; a line too
+     thin to press on without a little more room. */
+  #overlay .hit.cut { border: 2px dashed var(--warn); opacity: .6; }
+  #overlay .hit.thinH { min-height: 14px; margin-top: -7px; }
+  #overlay .hit.thinV { min-width: 14px; margin-left: -7px; }
+  #marquee {
+    position: absolute; display: none; z-index: 2; pointer-events: none;
+    border: 1px solid var(--accent); background: rgba(167, 139, 250, .14);
+  }
+  /* A transition being shown in the editor: the picture moves inside its
+     own frame, over black, as it would on a screen. */
+  #canvasWrap.previewing { overflow: hidden; background: #000; }
+  #canvasWrap.previewing #overlay { visibility: hidden; }
+  .thumb.cut { opacity: .45; }
   /* The corner you drag to resize. */
   #overlay .hit .grip {
     position: absolute; right: -8px; bottom: -8px; width: 15px; height: 15px;
@@ -1307,17 +1368,16 @@
 
 <div id="fmtBar" hidden role="toolbar" aria-label="Insert and format">
   <div class="fGroup" id="fgInsert">
+    <button id="fbInsert" class="fb" type="button" title="Shapes, lines, tables, charts and diagrams"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Insert</button>
     <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
-            title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.5 10h7M12 10v5.5"/></svg>Text box</button>
-    <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false"
-            title="Rectangle: drag on the slide to draw it" aria-label="Rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg></button>
-    <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false"
-            title="Ellipse: drag on the slide to draw it" aria-label="Ellipse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg></button>
+            title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.500 10h7M12 10v5.500"/></svg>Text box</button>
+    <button id="fbEdit" class="fb" type="button" title="Cut, copy, paste, duplicate, select all">Edit</button>
   </div>
 
   <!-- Nothing selected: the slide itself. -->
   <div class="fGroup" id="fgSlide">
     <button id="fbBg" class="fb clr wide" type="button" title="Slide background colour">Background<span class="cbar" id="fbBgBar"></span></button>
+    <button id="fbTrans" class="fb" type="button" title="How this slide arrives in the slide show">Transition</button>
   </div>
 
   <div class="fGroup" id="fgShape" hidden>
@@ -1370,9 +1430,10 @@
       <code>xenon-viewer path/to/deck.pptx</code>
     </div>
     <div id="canvasWrap" hidden>
-      <img id="slide" alt="" hidden>
+      <img id="slide" alt="" hidden draggable="false">
       <!-- Chrome, never picture: see #overlay in the stylesheet. -->
       <div id="overlay"></div>
+      <div id="marquee"></div>
       <div id="drawLayer" hidden><div id="rubber"></div></div>
       <!-- A field to type in, laid over the selected shape. See #typeLayer
            in the stylesheet for why this is not a second renderer. -->
@@ -1497,8 +1558,7 @@
       </div>
       <div class="hint" id="trNow"></div>
       <div class="btnRow">
-        <button id="applyTransition" class="primary">Apply transition</button>
-        <button id="applyAdvance">Apply timing</button>
+        <button id="applyTransition" class="primary">Play it again</button>
       </div>
       <details class="why"><summary>About transitions</summary>
         <p>A transition plays as this slide appears in slide show. Push and wipe come in from the side you choose; split opens out from the centre or closes in from the edges. <em>Through black</em> applies to fade and cut.</p>
@@ -2284,6 +2344,9 @@
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
         <tr><td><kbd>Enter</kbd></td><td>Type in the selected shape</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> <kbd>X</kbd> <kbd>V</kbd></td><td>Copy, cut and paste the selected shapes &mdash; or, with nothing selected, the slide</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate the selected shapes</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
         <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
         <tr><td><kbd>Del</kbd></td><td>Delete the selected shape (press twice)</td></tr>
         <tr><td><kbd>e</kbd></td><td>Show or hide More options</td></tr>
@@ -2306,6 +2369,74 @@
      page: the format bar's and the panel's. The grid is built by the
      script from one list; the row under it is the exact-value entry the
      panel has always had, plus the browser's own colour chooser. -->
+<!-- Insert: everything that can be put on a slide. Shapes and lines are
+     drawn by dragging; a table, a chart and a diagram are built for you
+     out of ordinary shapes, so each cell, bar and box can then be moved,
+     recoloured and typed in like anything else. -->
+<div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
+  <div class="insHead">Shapes <span>choose one, then drag on the slide</span></div>
+  <div class="insGrid">
+    <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-name="rectangle" title="Rectangle" aria-label="Rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="roundRect" data-name="rounded rectangle" title="Rounded rectangle" aria-label="Rounded rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="4"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="snip1Rect" data-name="snipped corner" title="Snipped corner" aria-label="Snipped corner"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12l4 4v8H4z"/></svg></button>
+    <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false" data-name="ellipse" title="Ellipse" aria-label="Ellipse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="triangle" data-name="triangle" title="Triangle" aria-label="Triangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5l8 14H4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="rtTriangle" data-name="right-angle triangle" title="Right-angle triangle" aria-label="Right-angle triangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14h14z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="diamond" data-name="diamond" title="Diamond" aria-label="Diamond"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l8 8-8 8-8-8z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartPreparation" data-name="hexagon" title="Hexagon" aria-label="Hexagon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6h10l4 6-4 6H7l-4-6z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="dodecagon" data-name="twelve sides" title="Twelve sides" aria-label="Twelve sides"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l4 2.5 2 4v3l-2 4-4 2.5H9l-4-2.5-2-4v-3l2-4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartInputOutput" data-name="parallelogram" title="Parallelogram" aria-label="Parallelogram"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13l-5 12H3z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartManualOperation" data-name="trapezoid" title="Trapezoid" aria-label="Trapezoid"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18l-4 12H7z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartOffpageConnector" data-name="pointer" title="Pointer" aria-label="Pointer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v9l-7 5-7-5z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="rightArrow" data-name="right arrow" title="Right arrow" aria-label="Right arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h9V6l7 6-7 6v-4H4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="leftArrow" data-name="left arrow" title="Left arrow" aria-label="Left arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10h-9V6l-7 6 7 6v-4h9z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartMagneticDisk" data-name="cylinder" title="Cylinder" aria-label="Cylinder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7v10c0 1.700 3.100 3 7 3s7-1.300 7-3V7"/><ellipse cx="12" cy="7" rx="7" ry="3"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="smileyFace" data-name="smiley" title="Smiley" aria-label="Smiley"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M9 14.500c1.600 1.600 4.400 1.600 6 0"/><circle cx="9.500" cy="10" r=".7" fill="currentColor"/><circle cx="14.500" cy="10" r=".7" fill="currentColor"/></svg></button>
+  </div>
+  <div class="insHead">Lines</div>
+  <div class="insGrid">
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-name="line" title="Line" aria-label="Line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5"/></svg></button>
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-arrow="end" data-name="arrow" title="Arrow" aria-label="Arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M19 5h-6M19 5v6"/></svg></button>
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-arrow="both" data-name="arrow at both ends" title="Arrow at both ends" aria-label="Arrow at both ends"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M19 5h-6M19 5v6M5 19h6M5 19v-6"/></svg></button>
+  </div>
+  <div class="insHead">Table <span id="tblSize">move over the grid, then click</span></div>
+  <div id="tblGrid" role="grid" aria-label="Table size"></div>
+  <div class="insHead">Chart</div>
+  <div class="insBtns">
+    <button type="button" data-chart="column">Column</button>
+    <button type="button" data-chart="bar">Bar</button>
+    <button type="button" data-chart="line">Line</button>
+  </div>
+  <div class="insHead">Diagram</div>
+  <div class="insBtns">
+    <button type="button" data-diagram="process">Process</button>
+    <button type="button" data-diagram="cycle">Cycle</button>
+    <button type="button" data-diagram="hierarchy">Hierarchy</button>
+    <button type="button" data-diagram="timeline">Timeline</button>
+  </div>
+</div>
+
+<div id="chartSheet" class="modal" hidden role="dialog" aria-modal="true" aria-label="Insert a chart">
+  <div class="sheet">
+    <header><h2>Insert a chart</h2><span class="sp"></span><button id="chartClose" type="button">Close</button></header>
+    <div class="sheetBody">
+      <div class="chartForm">
+        <label for="chartType">Kind</label>
+        <select id="chartType"><option value="column">Column</option><option value="bar">Bar</option><option value="line">Line</option></select>
+        <label for="chartName">Title</label>
+        <input id="chartName" type="text" placeholder="optional">
+        <label for="chartLabels">Labels</label>
+        <input id="chartLabels" type="text" placeholder="Q1, Q2, Q3, Q4">
+        <label for="chartValues">Values</label>
+        <input id="chartValues" type="text" placeholder="12, 30, 21, 44">
+      </div>
+      <div class="hint">Separate labels and values with commas. The chart is drawn from ordinary shapes, so every bar and label can be moved, recoloured and retyped afterwards. It is a drawing of your numbers, not a chart linked to a spreadsheet.</div>
+      <div id="chartMsg" class="hint warn" hidden></div>
+    </div>
+    <div class="sheetFoot"><span class="sp"></span><button id="chartInsert" class="primary" type="button">Insert chart</button></div>
+  </div>
+</div>
+
 <div id="palette" class="pop" hidden role="dialog" aria-label="Choose a colour">
   <button id="palNone" type="button" hidden>No colour</button>
   <div id="palGrid"></div>
@@ -2587,6 +2718,7 @@ function makeThumb(i) {
     btn.append(textNode("span", "hiddenTag", "hidden"));
     btn.title = `Slide ${i + 1} is hidden: skipped when presenting`;
   }
+  if (clip && clip.cut && clip.kind === "slide" && flags && flags.id === clip.id) btn.classList.add("cut");
   btn.addEventListener("click", () => showSlide(i));
   return btn;
 }
@@ -2699,6 +2831,7 @@ async function showSlide(n) {
   if (movedSlide) {
     slideShapes = [];
     shapesAsked = false;
+    picked.clear();
     selectedId = null;
     selectedShape = null;
     selectedText = null;
@@ -3905,8 +4038,15 @@ async function loadShapes() {
   // and returning left a window in which the transaction had been applied,
   // the dirty flag cleared, and the run boxes still showing the pre-edit
   // text -- a transient, but one that reads as "the edit did not take".
-  if (selectedId && !flat.some((s) => s.id === selectedId)) clearSelection();
-  else if (selectedId) await selectShape(selectedId, true);
+  for (const id of [...picked]) {
+    if (!flat.some((s) => s.id === id)) picked.delete(id);
+  }
+  if (selectedId && !flat.some((s) => s.id === selectedId)) {
+    // The one the bar described is gone; another picked shape takes over.
+    const next = [...picked].pop();
+    if (next) await selectShape(next, true);
+    else clearSelection();
+  } else if (selectedId) await selectShape(selectedId, true);
 }
 
 /// The engine reports a node's XML element name; the panel shows the
@@ -4010,7 +4150,12 @@ function paintOverlay() {
       d.addEventListener("click", (e) => e.stopPropagation());
       d.addEventListener("dblclick", (e) => { e.stopPropagation(); startTyping(id, { say: true }); });
     }
-    d.className = "hit" + (s.id === selectedId ? " sel" : "")
+    // A level line has no height to press on, and an upright one no width.
+    const thinH = x.ext.cy < slideCy / 100, thinV = x.ext.cx < slideCx / 100;
+    const cutOut = !!clip && clip.cut && clip.kind === "shapes" && clip.ids.includes(s.id);
+    d.className = "hit" + (picked.has(s.id) ? " sel" : "")
+      + (picked.size > 1 && picked.has(s.id) ? " multi" : "")
+      + (cutOut ? " cut" : "") + (thinH ? " thinH" : "") + (thinV ? " thinV" : "")
       + (s.info && s.info.hidden ? " ghost" : "");
     d.style.left = (100 * x.off.x / slideCx) + "%";
     d.style.top = (100 * x.off.y / slideCy) + "%";
@@ -4024,7 +4169,8 @@ function paintOverlay() {
     // The resize corner, on the selected shape when it sits square: a
     // turned or mirrored box would need its own arithmetic for which way
     // "wider" is, and guessing that is how a resize goes the wrong way.
-    const wantsGrip = s.id === selectedId && !deg && sx > 0 && sy > 0;
+    const wantsGrip = s.id === selectedId && picked.size === 1 && !deg && sx > 0 && sy > 0
+      && !thinH && !thinV;
     const grip = d.querySelector(".grip");
     if (wantsGrip && !grip) d.append(textNode("span", "grip", ""));
     else if (!wantsGrip && grip) grip.remove();
@@ -4040,6 +4186,7 @@ function clearSelection() {
   disarmDelete();
   // Clicking away from a shape is how typing in it ends.
   if (typing) stopTyping();
+  picked.clear();
   selectedId = null;
   selectedShape = null;
   selectedText = null;
@@ -4052,6 +4199,13 @@ function clearSelection() {
 /// Select a shape, then bring the format bar and the typing field into
 /// step with whatever the engine reported about it.
 async function selectShape(id, quiet) {
+  // A quiet re-select of something already picked (after an edit, or as
+  // one of several) leaves the rest of the selection alone; anything else
+  // is "this one, and only this one".
+  if (!(quiet && picked.has(id))) {
+    picked.clear();
+    picked.add(id);
+  }
   try {
     await pickShape(id, quiet);
   } finally {
@@ -4490,6 +4644,7 @@ function openMenu(anchor, items) {
   menuAnchor = anchor;
   $("menu").replaceChildren(...items.map((it) => {
     const b = textNode("button", "", it.label);
+    if (it.hint) b.append(textNode("span", "mHint", it.hint));
     b.type = "button";
     b.setAttribute("role", "menuitem");
     b.addEventListener("click", () => { closeMenu(); it.run(); refocusTyping(); });
@@ -5004,21 +5159,31 @@ function syncBar() {
 /// Otherwise: all the text in the selected shape. Unsent typing is sent
 /// first, so the answer is about the text as it is now.
 async function barTargets() {
-  let model = selectedText;
-  let from = null, to = null;
   if (typing) {
     const t = typing;
-    from = $("typeBox").selectionStart;
-    to = $("typeBox").selectionEnd;
+    const from = $("typeBox").selectionStart;
+    const to = $("typeBox").selectionEnd;
     t.value = $("typeBox").value;
     await flushSession(t);
     if (typing !== t) return null;
-    model = t.base;
+    const model = t.base;
+    const part = to > from
+      ? textRange(model, from, to)
+      : { paras: model.paragraphs || [], runs: (model.paragraphs || []).flatMap((p) => p.runs || []) };
+    return { runs: part.runs, paras: part.paras.map((p) => `${t.id}:p${p.index}`) };
   }
-  if (!selectedId || !model || model.object_id !== selectedId) return null;
-  if (from !== null && to > from) return { id: selectedId, ...textRange(model, from, to) };
-  const paras = model.paragraphs || [];
-  return { id: selectedId, paras, runs: paras.flatMap((p) => p.runs || []) };
+  // Not typing: all the text of every selected shape that has any.
+  const ids = picked.size ? [...picked] : selectedId ? [selectedId] : [];
+  const out = { runs: [], paras: [] };
+  for (const id of ids) {
+    const mine = id === selectedId && selectedText && selectedText.object_id === id;
+    const model = mine ? selectedText : await fetchTextModel(id);
+    for (const p of (model && model.paragraphs) || []) {
+      out.paras.push(`${id}:p${p.index}`);
+      out.runs.push(...(p.runs || []));
+    }
+  }
+  return ids.length ? out : null;
 }
 
 /// After a bar edit made while typing: the field follows the new look and
@@ -5048,7 +5213,7 @@ async function barRuns(op, fieldsFor) {
 async function barParas(op, fields) {
   const t = await barTargets();
   if (!t || t.paras.length === 0) { setStatus("Select a shape with text first"); return; }
-  await postEdit({ ops: t.paras.map((p) => ({ [op]: { target: `${t.id}:p${p.index}`, ...fields } })) }, op);
+  await postEdit({ ops: t.paras.map((target) => ({ [op]: { target, ...fields } })) }, op);
   await afterBarEdit();
 }
 
@@ -5104,30 +5269,71 @@ let drag = null;
 /// for a press that selected something.
 let hitPress = false;
 
+/// Every selected shape. `selectedId` is the one the bar and the panel
+/// describe -- the last one picked -- and is always a member.
+const picked = new Set();
+/// What Copy or Cut last took: shapes (by id) or a slide (by its id).
+/// A cut is carried out when it is PASTED. Until then the shapes or the
+/// slide stay where they are, marked, the way a cut file does in a file
+/// manager -- so nothing is ever taken out of the document that the user
+/// then forgets to put back.
+let clip = null;
+/// A selection rectangle being dragged out over the empty slide.
+let marq = null;
+
+function closePops() {
+  closePalette();
+  closeMenu();
+  const ins = document.getElementById("insertPop");
+  if (ins) ins.hidden = true;
+}
+
+/// A move (and, when the box has a size to keep, that size with it: a shape
+/// whose position comes from its layout has no box of its own until it is
+/// given both). A flat line has no size the grammar would accept, and
+/// never needs one.
+function moveOp(id, off, ext) {
+  const op = { target: id, off_emu: { x: Math.round(off.x), y: Math.round(off.y) } };
+  if (ext && ext.cx > 0 && ext.cy > 0) op.ext_emu = { cx: Math.round(ext.cx), cy: Math.round(ext.cy) };
+  return { set_shape_transform: op };
+}
+
+function boxOf(id) {
+  const s = slideShapes.find((x) => x.id === id);
+  const x = s && s.info && s.info.xfrm;
+  return x && x.off && x.ext
+    ? { id, off: { x: x.off.x, y: x.off.y }, ext: { cx: x.ext.cx, cy: x.ext.cy } }
+    : null;
+}
+
 function hitDown(e, id) {
   if (e.button !== 0) return;
   hitPress = true;
-  closePalette();
-  closeMenu();
+  closePops();
   if (typing && typing.id !== id) stopTyping();
-  const s = slideShapes.find((x) => x.id === id);
-  const x = s && s.info && s.info.xfrm;
+  e.preventDefault();
+  // Shift or Ctrl adds a shape to the selection, or takes it back out.
+  if (e.shiftKey || e.ctrlKey || e.metaKey) {
+    drag = { toggle: true };
+    togglePicked(id);
+    return;
+  }
   const box = $("overlay").getBoundingClientRect();
+  const group = picked.has(id) && picked.size > 1;
   drag = {
-    id, size: e.target.classList.contains("grip"),
+    id, size: e.target.classList.contains("grip"), group,
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
-    was: selectedId === id, moved: false,
-    off: x && x.off ? { x: x.off.x, y: x.off.y } : null,
-    ext: x && x.ext ? { cx: x.ext.cx, cy: x.ext.cy } : null,
+    was: selectedId === id && picked.size === 1, moved: false,
+    items: (group ? [...picked] : [id]).map(boxOf).filter(Boolean),
     dx: 0, dy: 0,
   };
-  if (!drag.was) selectShape(id);
-  e.preventDefault();
+  if (!group && !drag.was) selectShape(id);
 }
 
 function dragMove(e) {
+  if (marq) { marqueeMove(e); return; }
   const d = drag;
-  if (!d || !d.off || !d.ext || d.w <= 0 || d.h <= 0) return;
+  if (!d || d.toggle || d.items.length === 0 || d.w <= 0 || d.h <= 0) return;
   const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
   if (!d.moved && Math.hypot(dx, dy) < 4) return;
   d.moved = true;
@@ -5136,57 +5342,633 @@ function dragMove(e) {
   paintDrag();
 }
 
-/// Show the dragged box where the drag has taken it so far.
+/// Show the dragged boxes where the drag has taken them so far.
 function paintDrag() {
   const d = drag;
   if (!d || !d.moved) return;
-  const el = $("overlay").querySelector(`.hit[data-id="${d.id}"]`);
-  if (!el) return;
-  if (d.size) {
-    el.style.width = (100 * Math.max(slideCx / 100, d.ext.cx + d.dx) / slideCx) + "%";
-    el.style.height = (100 * Math.max(slideCy / 100, d.ext.cy + d.dy) / slideCy) + "%";
-  } else {
-    el.style.left = (100 * (d.off.x + d.dx) / slideCx) + "%";
-    el.style.top = (100 * (d.off.y + d.dy) / slideCy) + "%";
+  for (const it of d.items) {
+    const el = $("overlay").querySelector(`.hit[data-id="${it.id}"]`);
+    if (!el) continue;
+    if (d.size) {
+      el.style.width = (100 * Math.max(slideCx / 100, it.ext.cx + d.dx) / slideCx) + "%";
+      el.style.height = (100 * Math.max(slideCy / 100, it.ext.cy + d.dy) / slideCy) + "%";
+    } else {
+      el.style.left = (100 * (it.off.x + d.dx) / slideCx) + "%";
+      el.style.top = (100 * (it.off.y + d.dy) / slideCy) + "%";
+    }
   }
 }
 
 async function dragEnd() {
+  if (marq) { marqueeEnd(); return; }
   const d = drag;
   drag = null;
   if (!d) return;
   setTimeout(() => { hitPress = false; }, 0);
+  if (d.toggle) return;
   if (!d.moved) {
-    // A click on the shape that was already selected: type in it.
-    if (d.was && !d.size) startTyping(d.id);
+    // A click on one of several selected shapes: that one alone. A click
+    // on the shape that was already the only selection: type in it.
+    if (d.group) selectShape(d.id);
+    else if (d.was && !d.size) startTyping(d.id);
     return;
   }
-  const op = {
-    target: d.id,
-    off_emu: { x: Math.round(d.off.x), y: Math.round(d.off.y) },
-    ext_emu: { cx: Math.round(d.ext.cx), cy: Math.round(d.ext.cy) },
-  };
-  if (d.size) {
-    op.ext_emu = {
-      cx: Math.round(Math.max(slideCx / 100, d.ext.cx + d.dx)),
-      cy: Math.round(Math.max(slideCy / 100, d.ext.cy + d.dy)),
-    };
-  } else {
-    op.off_emu = { x: Math.round(d.off.x + d.dx), y: Math.round(d.off.y + d.dy) };
-  }
-  await postEdit({ ops: [{ set_shape_transform: op }] }, d.size ? "resize" : "move");
+  const ops = d.items.map((it) => {
+    if (!d.size) return moveOp(it.id, { x: it.off.x + d.dx, y: it.off.y + d.dy }, it.ext);
+    return moveOp(it.id, it.off, {
+      cx: Math.max(slideCx / 100, it.ext.cx + d.dx),
+      cy: Math.max(slideCy / 100, it.ext.cy + d.dy),
+    });
+  });
+  if (ops.length) await postEdit({ ops }, d.size ? "resize" : "move");
 }
 
-/// Move the selected shape one step with the arrow keys.
+/// Move every selected shape one step with the arrow keys.
 async function keyNudge(dx, dy, big) {
-  const x = selectedShape && selectedShape.xfrm;
-  if (!selectedId || !x || !x.off || !x.ext) return;
   const step = Math.round(slideCx / (big ? 40 : 200));
-  await postEdit({ ops: [{ set_shape_transform: {
-    target: selectedId,
-    off_emu: { x: x.off.x + dx * step, y: x.off.y + dy * step },
-    ext_emu: { cx: x.ext.cx, cy: x.ext.cy },
-  } }] }, "nudge");
+  const ops = [...picked].map(boxOf).filter(Boolean)
+    .map((it) => moveOp(it.id, { x: it.off.x + dx * step, y: it.off.y + dy * step }, it.ext));
+  if (ops.length) await postEdit({ ops }, "nudge");
+}
+
+// --- Several shapes at once -------------------------------------------------
+
+function saySelection() {
+  if (picked.size > 1) setStatus(`${picked.size} shapes selected \u2014 drag one to move them all`);
+}
+
+/// Add a shape to the selection, or take it out again.
+async function togglePicked(id) {
+  if (picked.has(id)) {
+    picked.delete(id);
+    if (picked.size === 0) { clearSelection(); return; }
+    await selectShape(selectedId === id ? [...picked].pop() : selectedId, true);
+  } else {
+    picked.add(id);
+    await selectShape(id, true);
+  }
+  saySelection();
+}
+
+/// Select exactly these shapes; the last becomes the one the bar describes.
+async function selectMany(ids) {
+  if (typing) await stopTyping();
+  if (ids.length === 0) { clearSelection(); return; }
+  picked.clear();
+  for (const id of ids) picked.add(id);
+  await selectShape(ids[ids.length - 1], true);
+  saySelection();
+}
+
+function selectAllShapes() {
+  // Top-level shapes only: a group moves its own children, and selecting
+  // both would move them twice.
+  const ids = slideShapes.filter((s) => s.depth === 0 && s.info && s.info.xfrm).map((s) => s.id);
+  if (ids.length === 0) { setStatus("There is nothing on this slide to select"); return; }
+  selectMany(ids);
+}
+
+function marqueeStart(e) {
+  if (e.button !== 0 || e.target !== $("slide") || drawKind) return;
+  marq = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, moved: false };
+  // Also what stops the browser dragging the slide picture away as a file.
+  e.preventDefault();
+}
+
+function marqueeMove(e) {
+  const m = marq;
+  if (!m.moved && Math.hypot(e.clientX - m.x0, e.clientY - m.y0) < 5) return;
+  m.moved = true;
+  m.x1 = e.clientX;
+  m.y1 = e.clientY;
+  const r = $("canvasWrap").getBoundingClientRect();
+  const box = $("marquee").style;
+  box.display = "block";
+  box.left = (100 * (Math.min(m.x0, m.x1) - r.left) / r.width) + "%";
+  box.top = (100 * (Math.min(m.y0, m.y1) - r.top) / r.height) + "%";
+  box.width = (100 * Math.abs(m.x1 - m.x0) / r.width) + "%";
+  box.height = (100 * Math.abs(m.y1 - m.y0) / r.height) + "%";
+}
+
+function marqueeEnd() {
+  const m = marq;
+  marq = null;
+  $("marquee").style.display = "none";
+  // A plain click on the empty slide is the stage's to handle: it clears.
+  if (!m || !m.moved) return;
+  hitPress = true;
+  setTimeout(() => { hitPress = false; }, 0);
+  const r = $("canvasWrap").getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return;
+  const left = (Math.min(m.x0, m.x1) - r.left) / r.width * slideCx;
+  const right = (Math.max(m.x0, m.x1) - r.left) / r.width * slideCx;
+  const top = (Math.min(m.y0, m.y1) - r.top) / r.height * slideCy;
+  const bottom = (Math.max(m.y0, m.y1) - r.top) / r.height * slideCy;
+  const ids = slideShapes.filter((s) => {
+    const x = s.depth === 0 && s.info && s.info.xfrm;
+    return x && x.off && x.ext
+      && x.off.x <= right && x.off.x + x.ext.cx >= left
+      && x.off.y <= bottom && x.off.y + x.ext.cy >= top;
+  }).map((s) => s.id);
+  selectMany(ids);
+}
+
+/// One shape-level op on every selected shape of a kind that takes it.
+async function pickedOp(op, fields, kinds) {
+  const ids = (picked.size ? [...picked] : selectedId ? [selectedId] : []).filter((id) => {
+    const s = slideShapes.find((x) => x.id === id);
+    return s && (!kinds || kinds.includes(s.kind));
+  });
+  if (ids.length === 0) { setStatus("Nothing selected takes that"); return; }
+  await postEdit({ ops: ids.map((target) => ({ [op]: { target, ...fields } })) }, op);
+}
+
+// --- Copy, cut, paste -------------------------------------------------------
+
+/// Post ops without redrawing anything: the first half of a two-step edit
+/// whose second half (`postEdit`) will. Logged exactly as `postEdit` logs.
+async function sendTxn(ops, label) {
+  let res, body;
+  try {
+    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify({ ops }) });
+    body = await res.text();
+  } catch (e) {
+    logEdit(`${opLabel(label)} \u2014 could not reach the viewer: ${e}`, "bad");
+    return null;
+  }
+  if (!res.ok) {
+    logEdit(`${opLabel(label)} \u2014 not applied: ${refusalReason(body)}`, "bad", body);
+    setStatus(`${opLabel(label)} was not applied`);
+    return null;
+  }
+  logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
+  dirty = true;
+  $("dirtyDot").hidden = false;
+  $("saveTop").classList.add("dirty");
+  try { return JSON.parse(body); } catch (e) { return null; }
+}
+
+/// Redraw after `sendTxn` when no `postEdit` followed it.
+async function refreshAfterEdits() {
+  dropThumbs();
+  paintStrip();
+  await showSlide(current);
+  await loadShapes();
+  await refreshSlideFlags();
+}
+
+/// Copy the selected shapes -- or, with nothing selected, this slide.
+function copySelection(cut) {
+  if (slideCount === 0) return;
+  if (picked.size > 0) {
+    // In drawing order, so a pasted pile keeps its own back-to-front.
+    const ids = slideShapes.filter((s) => picked.has(s.id)).map((s) => s.id);
+    clip = { kind: "shapes", ids, cut, pastes: 0 };
+    const what = ids.length === 1 ? "Shape" : `${ids.length} shapes`;
+    setStatus(cut ? `${what} cut \u2014 go to where it belongs and paste (Ctrl+V)` : `${what} copied \u2014 Ctrl+V to paste`);
+  } else {
+    const flags = slideFlags[current];
+    if (!flags || !flags.id) {
+      setStatus("This slide is still being read \u2014 try again in a moment");
+      return;
+    }
+    clip = { kind: "slide", id: flags.id, cut };
+    setStatus(cut ? `Slide ${current + 1} cut \u2014 go to where it belongs and paste (Ctrl+V)`
+      : `Slide ${current + 1} copied \u2014 Ctrl+V to paste it after the slide you are on`);
+  }
+  paintOverlay();
+  paintStrip();
+}
+
+/// Copies of these shapes on this slide, set off down and right so they
+/// are not hidden exactly on top of their originals.
+async function duplicateIds(ids, steps) {
+  const first = await sendTxn(ids.map((target) => ({ duplicate_shape: { target } })), "duplicate_shape");
+  if (!first) return;
+  const made = (first.applied || []).map((a) => a.created);
+  const gap = Math.round(slideCx / 50) * steps;
+  const ops = [];
+  ids.forEach((id, i) => {
+    const it = boxOf(id);
+    if (made[i] && it) ops.push(moveOp(made[i], { x: it.off.x + gap, y: it.off.y + gap }, null));
+  });
+  if (!ops.length || !(await postEdit({ ops }, "duplicate_shape"))) await refreshAfterEdits();
+  await selectMany(made.filter(Boolean));
+}
+
+async function pasteSlide() {
+  const c = clip;
+  const src = slideFlags.findIndex((f) => f && f.id === c.id);
+  if (src < 0) {
+    clip = null;
+    paintStrip();
+    setStatus("The slide that was copied is no longer in this presentation");
+    return;
+  }
+  if (c.cut) {
+    clip = null;
+    // After the slide is lifted out, this is where "just after the one
+    // being looked at" is.
+    const to = current < src ? current + 1 : current;
+    if (src === current || to === src) { paintStrip(); setStatus("That slide is already here"); return; }
+    await postEdit({ ops: [{ reorder_slide: { slide: src, to } }] }, "reorder_slide");
+    await refreshDeck(to);
+    setStatus(`Slide moved: it is now slide ${to + 1}`);
+    return;
+  }
+  // The copy is made right after its source, then carried to just after
+  // the slide being looked at -- one transaction, so there is never a
+  // moment with the copy in the wrong place.
+  const to = current + 1;
+  const ops = [{ duplicate_slide: { slide: src } }];
+  if (src + 1 !== to) ops.push({ reorder_slide: { slide: src + 1, to } });
+  if (!(await postEdit({ ops }, "duplicate_slide"))) return;
+  await refreshDeck(to);
+  setStatus(`Slide pasted as slide ${to + 1}`);
+}
+
+async function pasteClip() {
+  if (!clip) { setStatus("Nothing to paste yet \u2014 copy a shape or a slide first"); return; }
+  if (typing) await stopTyping();
+  if (clip.kind === "slide") { await pasteSlide(); return; }
+  const c = clip;
+  if (c.ids.some((id) => slideShapes.some((s) => s.id === id))) {
+    // Same slide as the originals.
+    if (c.cut) { clip = null; paintOverlay(); setStatus("Already on this slide \u2014 nothing was moved"); return; }
+    c.pastes += 1;
+    await duplicateIds(c.ids, c.pastes);
+    return;
+  }
+  // Another slide: copies there and, for a cut, the originals removed --
+  // one transaction, so a cut is never half done.
+  const ops = c.ids.map((target) => ({ duplicate_shape: { target, slide: current } }));
+  if (c.cut) for (const target of c.ids) ops.push({ delete_shape: { target } });
+  const result = await postEdit({ ops }, c.cut ? "move" : "duplicate_shape");
+  if (!result) return;
+  const made = (result.applied || []).map((a) => a.created).filter(Boolean);
+  if (c.cut) clip = { kind: "shapes", ids: made, cut: false, pastes: 0 };
+  await selectMany(made);
+  const what = made.length === 1 ? "Shape" : `${made.length} shapes`;
+  setStatus(c.cut ? `${what} moved here` : `${what} pasted`);
+}
+
+// --- Transitions: applied as chosen, and shown --------------------------------
+
+/// Play the current slide's transition once, here, on the slide's own
+/// picture -- the engine's bytes, moved and clipped by the browser, as the
+/// slide show does. So a direction can be seen the moment it is chosen.
+function previewTransition(t) {
+  const img = $("slide");
+  if (!t || t.effect === "none" || img.hidden) return;
+  const ms = Math.max(350, TRANSITION_MS[t.speed] || TRANSITION_MS.fast);
+  const dir = t.direction || "";
+  const from = { left: "translate(100%, 0)", right: "translate(-100%, 0)", up: "translate(0, 100%)", down: "translate(0, -100%)" };
+  const reveal = { left: "inset(0 0 0 100%)", right: "inset(0 100% 0 0)", up: "inset(100% 0 0 0)", down: "inset(0 0 100% 0)" };
+  const whole = "0 0, 100% 0, 100% 100%, 0 100%, 0 0";
+  let frames;
+  switch (t.effect) {
+    case "fade": frames = [{ opacity: 0 }, { opacity: 1 }]; break;
+    case "cut": frames = [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }]; break;
+    case "push": frames = [{ transform: from[dir] || from.left }, { transform: "translate(0, 0)" }]; break;
+    case "wipe": frames = [{ clipPath: reveal[dir] || reveal.left }, { clipPath: "inset(0 0 0 0)" }]; break;
+    case "split":
+      if (dir.endsWith("_in")) {
+        // Closing in from two edges: everything but a middle band, and the
+        // band shrinks to nothing. An even-odd polygon is the page with a
+        // hole in it; both ends have the same number of points.
+        frames = dir.startsWith("vertical")
+          ? [{ clipPath: `polygon(evenodd, ${whole}, 0 0, 0 100%, 100% 100%, 100% 0, 0 0)` },
+             { clipPath: `polygon(evenodd, ${whole}, 50% 0, 50% 100%, 50% 100%, 50% 0, 50% 0)` }]
+          : [{ clipPath: `polygon(evenodd, ${whole}, 0 0, 100% 0, 100% 100%, 0 100%, 0 0)` },
+             { clipPath: `polygon(evenodd, ${whole}, 0 50%, 100% 50%, 100% 50%, 0 50%, 0 50%)` }];
+      } else {
+        frames = [{ clipPath: dir.startsWith("vertical") ? "inset(0 50% 0 50%)" : "inset(50% 0 50% 0)" },
+                  { clipPath: "inset(0 0 0 0)" }];
+      }
+      break;
+    default: return;
+  }
+  const wrap = $("canvasWrap");
+  wrap.classList.add("previewing");
+  const a = img.animate(frames, { duration: ms, easing: "ease-in-out" });
+  a.finished.catch(() => {}).then(() => wrap.classList.remove("previewing"));
+}
+
+/// A transition control was changed: write it, then show it.
+async function applyTransitionNow() {
+  await applyTransition();
+  previewTransition(slideFlags[current] && slideFlags[current].transition);
+}
+
+/// The bar's Transition button: the full options, opened at that section.
+function openTransitionOptions() {
+  if (!editOpen()) toggleEdit();
+  showTab("slide");
+  const h2 = [...document.querySelectorAll("#edit h2")].find((h) => h.textContent.trim() === "Transition");
+  if (!h2) return;
+  setFold(h2, false);
+  saveFolds();
+  paintFoldCount();
+  h2.scrollIntoView({ block: "start" });
+}
+
+// ===========================================================================
+// Insert: shapes and lines drawn by hand; tables, charts and diagrams built
+// out of ordinary shapes.
+//
+// **What a table, a chart and a diagram are here.** Each is a set of
+// rectangles, ellipses, lines and text boxes made with `add_shape` and
+// dressed with the ordinary style ops -- so every cell can be typed in,
+// every bar recoloured, every box moved, with the tools that already exist.
+// They are NOT PowerPoint's own table, chart and SmartArt objects: this
+// engine has no op that writes those yet, and the page says so wherever it
+// offers them rather than letting the name imply it.
+// ===========================================================================
+
+/// Make several shapes on the current slide, then dress them, then select
+/// them all -- so what was just inserted can be moved as one thing.
+///
+/// Two transactions: the shapes first (their ids come back in the result),
+/// then every style op against those ids. A spec is `{kind: "rectangle" |
+/// "ellipse" | "textbox", x, y, w, h, text?, preset?, fill?, line?,
+/// lineWidth?, anchor?, align?, size?, color?, bold?}` or `{kind: "line",
+/// x0, y0, x1, y1, color?, width?, arrow?}`, all in EMU and points.
+async function buildShapes(specs, label) {
+  if (typing) await stopTyping();
+  const adds = specs.map((s) => {
+    if (s.kind === "line") {
+      return { add_shape: {
+        slide: current, kind: "line",
+        off_emu: { x: Math.round(Math.min(s.x0, s.x1)), y: Math.round(Math.min(s.y0, s.y1)) },
+        ext_emu: { cx: Math.round(Math.abs(s.x1 - s.x0)), cy: Math.round(Math.abs(s.y1 - s.y0)) },
+      } };
+    }
+    return { add_shape: {
+      slide: current, kind: s.kind,
+      off_emu: { x: Math.round(s.x), y: Math.round(s.y) },
+      ext_emu: { cx: Math.max(1, Math.round(s.w)), cy: Math.max(1, Math.round(s.h)) },
+      // Always a text body, even an empty one: it is what makes the shape
+      // something that can be typed in later.
+      text: s.text || "",
+    } };
+  });
+  const first = await sendTxn(adds, label);
+  if (!first) return [];
+  const made = (first.applied || []).map((a) => a.created);
+
+  const ops = [];
+  specs.forEach((s, i) => {
+    const id = made[i];
+    if (!id) return;
+    forgetShapeNotes(id);
+    if (s.kind === "line") {
+      // The line is written top-left to bottom-right; a drag the other way
+      // is the same line flipped, which also puts its far end -- where an
+      // arrowhead goes -- where the drag ended.
+      if (s.x1 < s.x0 || s.y1 < s.y0) {
+        ops.push({ set_shape_transform: { target: id, flip_h: s.x1 < s.x0, flip_v: s.y1 < s.y0 } });
+      }
+      if (s.color || s.width) {
+        const pen = { target: id };
+        if (s.color) pen.color_rgb = s.color;
+        if (s.width) pen.width_emu = Math.round(s.width * 12700);
+        ops.push({ set_shape_line: pen });
+      }
+      if (s.arrow) {
+        const ends = { target: id, tail: "triangle" };
+        if (s.arrow === "both") ends.head = "triangle";
+        ops.push({ set_shape_line_arrows: ends });
+      }
+      return;
+    }
+    if (s.preset) ops.push({ set_shape_geometry: { target: id, preset: s.preset } });
+    if (s.fill !== undefined) ops.push({ set_shape_fill: { target: id, fill: s.fill ? { solid: s.fill } : "none" } });
+    if (s.line) {
+      ops.push({ set_shape_line: { target: id, color_rgb: s.line, width_emu: Math.round((s.lineWidth || 1) * 12700) } });
+    }
+    if (s.anchor) ops.push({ set_shape_text_anchor: { target: id, anchor: s.anchor } });
+    anchorOf.set(id, s.anchor === "middle" ? "middle" : "top");
+    if (s.align) ops.push({ set_paragraph_align: { target: `${id}:p0`, align: s.align } });
+    const style = { target: `${id}:p0:r0` };
+    if (s.size) style.size_centipt = Math.round(s.size * 100);
+    if (s.color) style.color_rgb = s.color;
+    if (s.bold) style.bold = true;
+    if (Object.keys(style).length > 1) ops.push({ set_run_style: style });
+  });
+  if (!ops.length || !(await postEdit({ ops }, label))) await refreshAfterEdits();
+  const ids = made.filter(Boolean);
+  await selectMany(ids);
+  return ids;
+}
+
+/// A line from where the drag began to where it ended.
+async function drawLine(a, b, dragged, arrow) {
+  const x0 = a.x * slideCx, y0 = a.y * slideCy;
+  let x1 = b.x * slideCx, y1 = b.y * slideCy;
+  // A click without a drag: a level line of a sensible length from there.
+  if (!dragged) { x1 = Math.min(slideCx, x0 + slideCx / 4); y1 = y0; }
+  // Nearly level, or nearly upright, was meant to be exactly so.
+  if (Math.abs(y1 - y0) < slideCy / 70) y1 = y0;
+  if (Math.abs(x1 - x0) < slideCx / 70) x1 = x0;
+  if (x0 === x1 && y0 === y1) return;
+  const made = await buildShapes([{ kind: "line", x0, y0, x1, y1, arrow }], "add_shape");
+  if (made.length) setStatus(`${arrow ? "Arrow" : "Line"} added \u2014 drag it to move it; its colour and thickness are in the bar`);
+}
+
+const TABLE_INK = "1F1F1F";
+
+/// A table: one rectangle per cell, a filled header row, banded rows.
+async function insertTable(rows, cols) {
+  const w = slideCx * 0.78, rowH = slideCy * 0.085;
+  const x = (slideCx - w) / 2;
+  const y = Math.max(slideCy * 0.06, (slideCy - rowH * rows) / 2);
+  const cw = w / cols;
+  const specs = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const head = r === 0;
+      specs.push({
+        kind: "rectangle", x: x + c * cw, y: y + r * rowH, w: cw, h: rowH,
+        fill: head ? "4472C4" : r % 2 ? "E9EDF7" : "D2DAEE", line: "FFFFFF", lineWidth: 1,
+        anchor: "middle", align: "left", size: 14, color: head ? "FFFFFF" : TABLE_INK, bold: head,
+      });
+    }
+  }
+  const made = await buildShapes(specs, "add_shape");
+  if (made.length) {
+    setStatus(`Table added \u2014 click a cell, then click it again, to type in it. All ${made.length} cells are selected: drag one to move the table`);
+  }
+}
+
+/// The shapes that draw `values` as a column, bar or line chart.
+function chartSpecs(type, title, names, values) {
+  const W = slideCx, H = slideCy, n = values.length;
+  const most = Math.max(...values, 0) || 1;
+  const show = (v) => String(Math.round(v * 100) / 100);
+  const ink = "333333", accent = "4472C4", axis = "808080";
+  const specs = [];
+  if (title) {
+    specs.push({ kind: "textbox", x: W * 0.1, y: H * 0.06, w: W * 0.8, h: H * 0.11, text: title, size: 24, bold: true, align: "center", color: ink });
+  }
+  const left = W * 0.14, right = W * 0.9, top = H * 0.24, bottom = H * 0.8;
+  const labelH = H * 0.07;
+  if (type === "bar") {
+    const slot = (bottom - top) / n;
+    const x0 = W * 0.27, room = right - x0 - W * 0.08;
+    for (let i = 0; i < n; i++) {
+      const len = Math.max(1, room * values[i] / most);
+      const mid = top + slot * i + (slot - labelH) / 2;
+      specs.push({ kind: "textbox", x: W * 0.05, y: mid, w: x0 - W * 0.06, h: labelH, text: names[i], size: 14, align: "right", color: ink });
+      specs.push({ kind: "rectangle", x: x0, y: top + slot * (i + 0.2), w: len, h: slot * 0.6, fill: accent });
+      specs.push({ kind: "textbox", x: x0 + len, y: mid, w: W * 0.1, h: labelH, text: show(values[i]), size: 13, align: "left", color: ink });
+    }
+    specs.push({ kind: "line", x0, y0: top, x1: x0, y1: bottom, color: axis, width: 1 });
+    return specs;
+  }
+  const slot = (right - left) / n;
+  // The tallest value stops short of the top, leaving room for its label.
+  const plotH = bottom - top - labelH;
+  const yOf = (v) => bottom - plotH * v / most;
+  for (let i = 0; i < n; i++) {
+    const cx = left + slot * (i + 0.5), y = yOf(values[i]);
+    if (type === "column") {
+      specs.push({ kind: "rectangle", x: cx - slot * 0.3, y, w: slot * 0.6, h: Math.max(1, bottom - y), fill: accent });
+    }
+    specs.push({ kind: "textbox", x: cx - slot / 2, y: y - labelH * 1.05, w: slot, h: labelH, text: show(values[i]), size: 13, align: "center", color: ink });
+    specs.push({ kind: "textbox", x: cx - slot / 2, y: bottom + H * 0.012, w: slot, h: labelH, text: names[i], size: 14, align: "center", color: ink });
+  }
+  if (type === "line") {
+    for (let i = 0; i + 1 < n; i++) {
+      specs.push({ kind: "line", x0: left + slot * (i + 0.5), y0: yOf(values[i]), x1: left + slot * (i + 1.5), y1: yOf(values[i + 1]), color: accent, width: 2.25 });
+    }
+    const dot = Math.min(W, H) * 0.022;
+    for (let i = 0; i < n; i++) {
+      specs.push({ kind: "ellipse", x: left + slot * (i + 0.5) - dot / 2, y: yOf(values[i]) - dot / 2, w: dot, h: dot, fill: accent });
+    }
+  }
+  specs.push({ kind: "line", x0: left, y0: bottom, x1: right, y1: bottom, color: axis, width: 1 });
+  return specs;
+}
+
+function openChartSheet(type) {
+  closePops();
+  $("chartType").value = type;
+  $("chartMsg").hidden = true;
+  $("chartSheet").hidden = false;
+  $("chartLabels").focus();
+}
+
+function closeChartSheet() {
+  $("chartSheet").hidden = true;
+}
+
+async function insertChart() {
+  const fail = (text) => { $("chartMsg").textContent = text; $("chartMsg").hidden = false; };
+  const labels = $("chartLabels").value.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  const raw = $("chartValues").value.split(/[,;]+/).map((s) => s.trim()).filter((s) => s !== "");
+  const values = raw.map((s) => Number(s.replace(/\s/g, "")));
+  if (values.length === 0 || values.some((v) => !Number.isFinite(v))) {
+    fail("Values: type numbers with commas between them, such as 12, 30, 21");
+    return;
+  }
+  if (values.some((v) => v < 0)) { fail("Values below zero cannot be drawn yet \u2014 use zero or more"); return; }
+  if (values.length > 12) { fail("Up to twelve values fit across one slide"); return; }
+  if (labels.length > 0 && labels.length !== values.length) {
+    fail(`There are ${labels.length} labels and ${values.length} values \u2014 one label for each value, or none at all`);
+    return;
+  }
+  closeChartSheet();
+  const names = labels.length ? labels : values.map((_, i) => String(i + 1));
+  const made = await buildShapes(chartSpecs($("chartType").value, $("chartName").value.trim(), names, values), "add_shape");
+  if (made.length) setStatus("Chart added \u2014 every bar and label is its own shape, all selected: drag one to move the chart");
+}
+
+/// The shapes of a ready-made diagram, with words to replace.
+function diagramSpecs(kind) {
+  const W = slideCx, H = slideCy, accent = "4472C4", soft = "8EA9DB", grey = "7F7F7F";
+  const box = (x, y, w, h, text, fill) => ({
+    kind: "rectangle", preset: "roundRect", x, y, w, h, text, fill: fill || accent,
+    anchor: "middle", align: "center", size: 16, color: "FFFFFF",
+  });
+  const specs = [];
+  if (kind === "process") {
+    const n = 4, bw = W * 0.17, gap = W * 0.055, bh = H * 0.2;
+    const x0 = (W - (n * bw + (n - 1) * gap)) / 2, y = (H - bh) / 2;
+    for (let i = 0; i < n; i++) {
+      const x = x0 + i * (bw + gap);
+      specs.push(box(x, y, bw, bh, `Step ${i + 1}`));
+      if (i + 1 < n) {
+        specs.push({ kind: "rectangle", preset: "rightArrow", x: x + bw + gap * 0.12, y: y + bh * 0.3, w: gap * 0.76, h: bh * 0.4, fill: soft });
+      }
+    }
+  } else if (kind === "cycle") {
+    const bw = W * 0.17, bh = H * 0.16, cx = W / 2, cy = H / 2, rx = W * 0.25, ry = H * 0.3;
+    [[cx, cy - ry], [cx + rx, cy], [cx, cy + ry], [cx - rx, cy]]
+      .forEach(([x, y], i) => specs.push(box(x - bw / 2, y - bh / 2, bw, bh, `Stage ${i + 1}`)));
+    // Clockwise, each arrow from one box's side to the next box's.
+    for (const [x0, y0, x1, y1] of [
+      [cx + bw / 2, cy - ry, cx + rx, cy - bh / 2],
+      [cx + rx, cy + bh / 2, cx + bw / 2, cy + ry],
+      [cx - bw / 2, cy + ry, cx - rx, cy + bh / 2],
+      [cx - rx, cy - bh / 2, cx - bw / 2, cy - ry],
+    ]) specs.push({ kind: "line", x0, y0, x1, y1, color: grey, width: 2, arrow: "end" });
+  } else if (kind === "hierarchy") {
+    const bw = W * 0.2, bh = H * 0.15, top = H * 0.2, low = H * 0.58;
+    const mid = (top + bh + low) / 2, xs = [W * 0.2, W * 0.5, W * 0.8];
+    specs.push(box(W / 2 - bw / 2, top, bw, bh, "Lead"));
+    xs.forEach((x, i) => specs.push(box(x - bw / 2, low, bw, bh, `Team ${i + 1}`, soft)));
+    const rule = (x0, y0, x1, y1) => specs.push({ kind: "line", x0, y0, x1, y1, color: grey, width: 1.5 });
+    rule(W / 2, top + bh, W / 2, mid);
+    rule(xs[0], mid, xs[2], mid);
+    xs.forEach((x) => rule(x, mid, x, low));
+  } else {
+    const y = H * 0.5, left = W * 0.1, right = W * 0.9, n = 4, dot = Math.min(W, H) * 0.045;
+    specs.push({ kind: "line", x0: left, y0: y, x1: right, y1: y, color: grey, width: 2.25, arrow: "end" });
+    for (let i = 0; i < n; i++) {
+      const x = left + (right - left) * (i + 0.5) / n;
+      specs.push({ kind: "ellipse", x: x - dot / 2, y: y - dot / 2, w: dot, h: dot, fill: accent });
+      specs.push({ kind: "textbox", x: x - W * 0.09, y: i % 2 === 0 ? y - H * 0.17 : y + H * 0.06, w: W * 0.18, h: H * 0.1, text: `Milestone ${i + 1}`, size: 14, align: "center", color: "333333" });
+    }
+  }
+  return specs;
+}
+
+async function insertDiagram(kind) {
+  closePops();
+  const made = await buildShapes(diagramSpecs(kind), "add_shape");
+  if (made.length) setStatus("Diagram added \u2014 click a box, then click it again, to change its words. Everything is selected: drag one piece to move it all");
+}
+
+function openInsert() {
+  const pop = $("insertPop");
+  const wasOpen = !pop.hidden;
+  closePops();
+  if (!wasOpen) placePop(pop, $("fbInsert"));
+}
+
+/// The table-size grid: move over it to choose, click to insert.
+function buildTableGrid() {
+  const ROWS = 6, COLS = 8;
+  const cells = [];
+  const paint = (r, c) => {
+    cells.forEach((cell) => cell.classList.toggle("on", Number(cell.dataset.r) <= r && Number(cell.dataset.c) <= c));
+    $("tblSize").textContent = r < 0 ? "move over the grid, then click" : `${c + 1} across, ${r + 1} down`;
+  };
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const cell = textNode("button", "", "");
+      cell.type = "button";
+      cell.dataset.r = String(r);
+      cell.dataset.c = String(c);
+      cell.setAttribute("aria-label", `Table ${c + 1} across, ${r + 1} down`);
+      cell.addEventListener("mouseenter", () => paint(r, c));
+      cell.addEventListener("focus", () => paint(r, c));
+      cell.addEventListener("click", () => { closePops(); insertTable(r + 1, c + 1); });
+      cells.push(cell);
+    }
+  }
+  $("tblGrid").replaceChildren(...cells);
+  $("tblGrid").addEventListener("mouseleave", () => paint(-1, -1));
 }
 
 // ---------------------------------------------------------------------------
@@ -5203,7 +5985,10 @@ let drawKind = null;
 /// Where the current drag started, in client pixels; null between drags.
 let drawFrom = null;
 
-const DRAW_WORDS = { textbox: "text box", rectangle: "rectangle", ellipse: "ellipse" };
+const DRAW_WORDS = { textbox: "text box", rectangle: "rectangle", ellipse: "ellipse", line: "line" };
+/// Which outline a drawn rectangle becomes, whether a drawn line gets
+/// arrowheads, and what to call it while it is being drawn.
+let drawOpts = { preset: null, arrow: null, name: null };
 /// The fill a drawn rectangle or ellipse starts with. `add_shape` gives a
 /// shape no fill and no outline, which for a shape with no text is nothing
 /// to see at all; a person who has just drawn a rectangle expects to see a
@@ -5211,18 +5996,23 @@ const DRAW_WORDS = { textbox: "text box", rectangle: "rectangle", ellipse: "elli
 /// click under Shape, Fill.
 const DRAWN_FILL = "4472C4";
 
-function armDraw(kind) {
+function armDraw(kind, opts) {
   if (slideCount === 0) return;
-  if (drawKind === kind) { disarmDraw(); return; }
+  const next = { preset: (opts && opts.preset) || null, arrow: (opts && opts.arrow) || null, name: (opts && opts.name) || null };
+  if (drawKind === kind && drawOpts.preset === next.preset && drawOpts.arrow === next.arrow) { disarmDraw(); return; }
   drawKind = kind;
+  drawOpts = next;
   drawFrom = null;
   $("drawLayer").hidden = false;
   $("rubber").style.display = "none";
+  $("rubber").className = kind === "line" ? "line" : "";
   for (const b of document.querySelectorAll(".tool[data-draw]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.draw === kind));
+    b.setAttribute("aria-pressed", String(b.dataset.draw === kind
+      && (b.dataset.preset || null) === next.preset && (b.dataset.arrow || null) === next.arrow));
   }
   if (typing) stopTyping();
-  setStatus(`Drag on the slide to draw the ${DRAW_WORDS[kind]}. Press Esc to cancel.`);
+  closePops();
+  setStatus(`Drag on the slide to draw the ${next.name || DRAW_WORDS[kind]}. Press Esc to cancel.`);
 }
 
 function disarmDraw() {
@@ -5245,6 +6035,8 @@ function slideFraction(e) {
 }
 
 function paintRubber(a, b) {
+  // The line tool shows the line: which diagonal of the dragged box it is.
+  $("rubber").classList.toggle("rising", drawKind === "line" && (b.x - a.x) * (b.y - a.y) < 0);
   const box = $("rubber").style;
   box.display = "block";
   box.left = (100 * Math.min(a.x, b.x)) + "%";
@@ -5269,6 +6061,7 @@ function drawMove(e) {
 async function drawEnd(e) {
   if (!drawFrom || !drawKind) return;
   const kind = drawKind;
+  const opts = drawOpts;
   const a = drawFrom.at;
   const b = slideFraction(e);
   // A press and release in one place is a click, not a drag. It still
@@ -5276,6 +6069,7 @@ async function drawEnd(e) {
   // rather than a shape a few pixels across.
   const dragged = Math.hypot(e.clientX - drawFrom.cx, e.clientY - drawFrom.cy) >= 6;
   disarmDraw();
+  if (kind === "line") { await drawLine(a, b, dragged, opts.arrow); return; }
 
   let x = Math.min(a.x, b.x) * slideCx;
   let y = Math.min(a.y, b.y) * slideCy;
@@ -5294,8 +6088,8 @@ async function drawEnd(e) {
     ext_emu: { cx: Math.max(1, Math.round(w)), cy: Math.max(1, Math.round(h)) },
   };
   // Every drawn shape gets a text body, empty: a text box is made to be
-  // typed in, and a rectangle or an ellipse can be typed in later. (With
-  // no `text` at all the engine writes a shape that can never hold any.)
+  // typed in, and any other shape can be typed in later. (With no `text`
+  // at all the engine writes a shape that can never hold any.)
   op.text = "";
 
   const result = await postEdit({ ops: [{ add_shape: op }] }, "add_shape");
@@ -5305,15 +6099,18 @@ async function drawEnd(e) {
   if (kind === "textbox") {
     anchorOf.set(created, "top");
   } else {
-    // A drawn shape starts the way every editor starts one: filled, with
-    // whatever is typed in it later white and in the middle.
-    const done = await postEdit({ ops: [
+    // A drawn shape starts the way every editor starts one: the outline
+    // that was chosen, filled, with whatever is typed in it later white
+    // and in the middle.
+    const ops = [];
+    if (opts.preset) ops.push({ set_shape_geometry: { target: created, preset: opts.preset } });
+    ops.push(
       { set_shape_fill: { target: created, fill: { solid: DRAWN_FILL } } },
       { set_shape_text_anchor: { target: created, anchor: "middle" } },
       { set_paragraph_align: { target: `${created}:p0`, align: "center" } },
       { set_run_style: { target: `${created}:p0:r0`, color_rgb: "FFFFFF" } },
-    ] }, "set_shape_fill");
-    if (done) anchorOf.set(created, "middle");
+    );
+    if (await postEdit({ ops }, "set_shape_fill")) anchorOf.set(created, "middle");
   }
   await selectShape(created);
   if (kind === "textbox") {
@@ -5321,7 +6118,8 @@ async function drawEnd(e) {
     // empty, the box is taken away again when the typing ends.
     await startTyping(created, { fresh: true });
   } else {
-    setStatus(`${DRAW_WORDS[kind][0].toUpperCase()}${DRAW_WORDS[kind].slice(1)} added \u2014 drag it to move it`);
+    const word = opts.name || DRAW_WORDS[kind];
+    setStatus(`${word[0].toUpperCase()}${word.slice(1)} added \u2014 drag it to move it, click it again to type in it`);
   }
 }
 
@@ -5356,19 +6154,20 @@ async function deleteSelected() {
     $("fbDel").classList.add("armed");
     // There is no undo, so a delete is asked for twice wherever it comes
     // from: the panel's button, the bar's bin or the Delete key.
-    setStatus("Press Delete again \u2014 or click the bin again \u2014 to remove this shape");
+    setStatus(`Press Delete again \u2014 or click the bin again \u2014 to remove ${
+      picked.size > 1 ? `these ${picked.size} shapes` : "this shape"}`);
     setTimeout(disarmDelete, 4000);
     return;
   }
   disarmDelete();
   // Whatever was being typed in it goes with it.
   dropTyping();
-  const target = selectedId;
-  forgetShapeNotes(target);
-  // Cleared before the round trip: the shape is about to stop existing, and
-  // leaving it selected would have `loadShapes` try to re-read it.
+  const targets = picked.size ? [...picked] : [selectedId];
+  for (const target of targets) forgetShapeNotes(target);
+  // Cleared before the round trip: the shapes are about to stop existing,
+  // and leaving them selected would have `loadShapes` try to re-read them.
   clearSelection();
-  await postEdit({ ops: [{ delete_shape: { target } }] }, "delete_shape");
+  await postEdit({ ops: targets.map((target) => ({ delete_shape: { target } })) }, "delete_shape");
 }
 
 /// Seed the insert boxes with a shape that will actually be visible: a
@@ -5789,6 +6588,7 @@ async function refreshSlideFlags() {
         if (!res.ok) return;
         const v = await res.json();
         next[n] = {
+          id: v.object_id || null,
           hidden: !!v.hidden, name: v.name, transition: v.transition || null,
           notes: typeof v.notes === "string" ? v.notes : null,
         };
@@ -5864,6 +6664,7 @@ function paintTransitionDirs(want) {
   }));
   if (want && dirs.some(([v]) => v === want)) sel.value = want;
   sel.disabled = dirs.length === 0;
+  sel.title = dirs.length === 0 && effect !== "none" ? "This effect has no direction. Push, Wipe and Split do." : "";
   const black = effect === "fade" || effect === "cut";
   $("trBlack").disabled = !black;
   if (!black) $("trBlack").checked = false;
@@ -6171,16 +6972,10 @@ async function moveZ(direction) {
 
 async function duplicateSelected() {
   if (!selectedId) return;
-  const result = await postEdit(
-    { ops: [{ duplicate_shape: { target: selectedId } }] },
-    "duplicate_shape"
-  );
-  if (result && Array.isArray(result.applied)) {
-    const created = result.applied.map((a) => a.created).find(Boolean);
-    // Select the copy, not the original: it is what the user just made and
-    // almost certainly what they want to move next.
-    if (created) await selectShape(created);
-  }
+  if (typing) await stopTyping();
+  // The copies are what end up selected, not the originals: they are what
+  // the user just made and almost certainly what they want to move next.
+  await duplicateIds(slideShapes.filter((s) => picked.has(s.id)).map((s) => s.id), 1);
 }
 
 /// Seed the appearance/style boxes from the engine's own reported values
@@ -6887,8 +7682,27 @@ function alphaOp(op, box) {
 }
 $("applyFillAlpha").addEventListener("click", () => alphaOp("set_shape_fill_alpha", "fillAlpha"));
 $("applyLnAlpha").addEventListener("click", () => alphaOp("set_shape_line_alpha", "lnAlpha"));
-$("trEffect").addEventListener("change", () => paintTransitionDirs($("trDir").value));
-$("applyTransition").addEventListener("click", applyTransition);
+// Every transition control applies as it is changed, and the slide plays
+// the result: a choice that waited for a second button looked, to anyone
+// who did not press it, like a control that did nothing.
+$("trEffect").addEventListener("change", () => {
+  paintTransitionDirs($("trDir").value);
+  applyTransitionNow();
+});
+for (const id of ["trDir", "trSpeed", "trBlack"]) $(id).addEventListener("change", applyTransitionNow);
+for (const id of ["advClick", "advAfter"]) $(id).addEventListener("change", applyAdvance);
+$("applyTransition").addEventListener("click", () =>
+  previewTransition(slideFlags[current] && slideFlags[current].transition));
+$("fbTrans").addEventListener("click", openTransitionOptions);
+$("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
+  { label: "Cut", hint: "Ctrl+X", run: () => copySelection(true) },
+  { label: "Copy", hint: "Ctrl+C", run: () => copySelection(false) },
+  { label: "Paste", hint: "Ctrl+V", run: pasteClip },
+  { label: "Duplicate", hint: "Ctrl+D", run: () => (selectedId ? duplicateSelected() : duplicateSlide()) },
+  { label: "Select all", hint: "Ctrl+A", run: selectAllShapes },
+  { label: "Delete", hint: "Del", run: () => (selectedId ? deleteSelected() : setStatus("Select a shape to delete it")) },
+]));
+$("canvasWrap").addEventListener("pointerdown", marqueeStart);
 $("applyNotes").addEventListener("click", applyNotes);
 for (const b of document.querySelectorAll(".alignRow button")) {
   b.addEventListener("click", () => alignShapes(b.dataset.align));
@@ -6897,7 +7711,6 @@ $("distH").addEventListener("click", () => distributeShapes("horizontal"));
 $("distV").addEventListener("click", () => distributeShapes("vertical"));
 $("pNotes").addEventListener("click", (e) => { e.stopPropagation(); togglePresentNotes(); });
 paintArrangeNote();
-$("applyAdvance").addEventListener("click", applyAdvance);
 $("applyAltText").addEventListener("click", applyAltText);
 $("applyBulSz").addEventListener("click", applyBulSz);
 $("applyBulClr").addEventListener("click", applyBulClr);
@@ -6948,7 +7761,24 @@ for (const tab of document.querySelectorAll(".tab")) {
 }
 $("stripAdd").addEventListener("click", addSlide);
 for (const tool of document.querySelectorAll(".tool[data-draw]")) {
-  tool.addEventListener("click", () => armDraw(tool.dataset.draw));
+  tool.addEventListener("click", () => armDraw(tool.dataset.draw, {
+    preset: tool.dataset.preset, arrow: tool.dataset.arrow, name: tool.dataset.name,
+  }));
+}
+buildTableGrid();
+$("fbInsert").addEventListener("click", openInsert);
+$("insertPop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+for (const b of document.querySelectorAll("#insertPop [data-chart]")) {
+  b.addEventListener("click", () => openChartSheet(b.dataset.chart));
+}
+for (const b of document.querySelectorAll("#insertPop [data-diagram]")) {
+  b.addEventListener("click", () => insertDiagram(b.dataset.diagram));
+}
+$("chartClose").addEventListener("click", closeChartSheet);
+$("chartInsert").addEventListener("click", insertChart);
+$("chartSheet").addEventListener("click", (e) => { if (e.target === $("chartSheet")) closeChartSheet(); });
+for (const id of ["chartName", "chartLabels", "chartValues"]) {
+  $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); insertChart(); } });
 }
 $("drawLayer").addEventListener("pointerdown", drawStart);
 $("drawLayer").addEventListener("pointermove", drawMove);
@@ -6972,6 +7802,9 @@ document.addEventListener("pointerdown", (e) => {
   if (!$("menu").hidden && !e.target.closest("#menu") && !(menuAnchor && menuAnchor.contains(e.target))) {
     closeMenu();
   }
+  if (!$("insertPop").hidden && !e.target.closest("#insertPop") && !$("fbInsert").contains(e.target)) {
+    $("insertPop").hidden = true;
+  }
 }, true);
 $("palNone").addEventListener("click", () => choosePaletteColour(null));
 $("palApply").addEventListener("click", useCustomColour);
@@ -6990,16 +7823,16 @@ $("fbFill").addEventListener("click", () => {
   const fill = selectedShape && selectedShape.fill && selectedShape.fill.resolved;
   openPalette($("fbFill"), {
     value: fill && fill.srgb ? fill.srgb : "", none: "No fill",
-    onPick: (hex) => shapeOp("set_shape_fill", selectedId, { fill: hex ? { solid: hex } : "none" }),
+    onPick: (hex) => pickedOp("set_shape_fill", { fill: hex ? { solid: hex } : "none" }, ["sp"]),
   });
 });
 $("fbLine").addEventListener("click", () => openPalette($("fbLine"), {
   value: lastLineHex || "",
-  onPick: (hex) => { lastLineHex = hex; shapeOp("set_shape_line", selectedId, { color_rgb: hex }); },
+  onPick: (hex) => { lastLineHex = hex; pickedOp("set_shape_line", { color_rgb: hex }, ["sp", "cxnSp"]); },
 }));
 $("fbLineW").addEventListener("click", () => openMenu($("fbLineW"),
   [["Hairline", 0.25], ["Thin", 0.75], ["1 pt", 1], ["2 pt", 2], ["3 pt", 3], ["4.5 pt", 4.5], ["6 pt", 6]].map(([label, pt]) => ({
-    label, run: () => shapeOp("set_shape_line", selectedId, { width_emu: Math.round(pt * 12700) }),
+    label, run: () => pickedOp("set_shape_line", { width_emu: Math.round(pt * 12700) }, ["sp", "cxnSp"]),
   }))));
 $("fbFont").addEventListener("change", () => { if ($("fbFont").value) barFont($("fbFont").value); });
 $("fbSzDn").addEventListener("click", () => barSize(-1, null));
@@ -7067,7 +7900,7 @@ $("typeBox").addEventListener("keydown", (e) => {
 window.addEventListener("pointermove", dragMove);
 window.addEventListener("pointerup", dragEnd);
 window.addEventListener("pointercancel", dragEnd);
-window.addEventListener("resize", () => { closePalette(); closeMenu(); layoutTypeBox(); });
+window.addEventListener("resize", () => { closePops(); layoutTypeBox(); });
 
 $("applyGrad").addEventListener("click", applyGradient);
 $("applyPic").addEventListener("click", () => {
@@ -7183,8 +8016,8 @@ document.addEventListener("keydown", (e) => {
   }
   // A modal likewise: Esc closes it, and nothing else pages the deck behind
   // it. Checked before the INPUT guard so Esc works from the path box.
-  if (!$("picker").hidden || !$("saveSheet").hidden || !$("aboutSheet").hidden) {
-    if (e.key === "Escape") { closePicker(); closeSave(); closeAbout(); e.preventDefault(); }
+  if (!$("picker").hidden || !$("saveSheet").hidden || !$("aboutSheet").hidden || !$("chartSheet").hidden) {
+    if (e.key === "Escape") { closePicker(); closeSave(); closeAbout(); closeChartSheet(); e.preventDefault(); }
     return;
   }
   if (e.key === "?" && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
@@ -7197,14 +8030,22 @@ document.addEventListener("keydown", (e) => {
   const tag = e.target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
   // A pop-up that is open takes Esc before anything else does.
-  if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden)) {
-    closePalette();
-    closeMenu();
+  if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden || !$("insertPop").hidden)) {
+    closePops();
     e.preventDefault();
     return;
   }
-  // Ctrl+V is paste, not "verify"; Ctrl+T is the browser's. A single-key
-  // shortcut is a key pressed on its own.
+  // Copy, cut, paste, duplicate, select all -- on the slide, not in a field
+  // (fields were turned away above and keep the browser's own).
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && slideCount > 0) {
+    const act = {
+      c: () => copySelection(false), x: () => copySelection(true), v: pasteClip,
+      d: duplicateSelected, a: selectAllShapes,
+    }[e.key.toLowerCase()];
+    if (act) { act(); e.preventDefault(); return; }
+  }
+  // Ctrl+T is the browser's, and so on: a single-key shortcut is a key
+  // pressed on its own.
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   // With a shape selected the arrow keys move IT, as in every slide editor;
   // Esc lets go of it and they page through the slides again.
@@ -7228,6 +8069,7 @@ document.addEventListener("keydown", (e) => {
     case "f": if (!$("presentBtn").disabled) enterPresent(); break;
     case "Escape":
       if (drawKind) disarmDraw();
+      else if (clip && clip.cut) { clip = null; paintOverlay(); paintStrip(); setStatus("Cut cancelled"); }
       else if (verifyJob !== null) cancelVerify();
       else if (selectedId) clearSelection();
       else return;

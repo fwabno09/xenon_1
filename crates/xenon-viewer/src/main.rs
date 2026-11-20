@@ -164,6 +164,21 @@
 //! - **One palette** serves every colour control in the page: a grid of
 //!   common colours, the browser's own chooser, and the exact six-digit
 //!   value the panel has always taken.
+//! - **Insert** offers shapes (an `add_shape` plus an outline the renderer
+//!   really draws -- the gallery is checked against the engine's own
+//!   list), lines (`add_shape`'s `line` kind, op set 0.20), and three
+//!   things built *from* shapes: a table, a chart and a diagram. Those are
+//!   rectangles, lines and text boxes laid out by the page, each one
+//!   editable like any other shape. They are **not** `a:tbl`, chart parts
+//!   or SmartArt, which this engine cannot write yet, and the page says so
+//!   where it offers them rather than letting the names imply it.
+//! - **Copy, cut and paste** hold ids, never content, and never touch the
+//!   system clipboard. A paste on the same slide is `duplicate_shape`; on
+//!   another slide it is `duplicate_shape` with a `slide` (op set 0.20),
+//!   which the engine refuses for shapes that lean on their own slide's
+//!   relationships; a slide is `duplicate_slide` and `reorder_slide`. A
+//!   cut is carried out when it is pasted, in one transaction -- until
+//!   then nothing has left the document.
 //!
 //! # What this slice does NOT do, stated plainly
 //!
@@ -3212,11 +3227,16 @@ mod tests {
             assert!(bar.contains(op), "the bar should post {op}");
         }
         // The side panel is still there, and it is not what opens first.
+        // Exactly one thing opens it besides its own button: the bar's
+        // Transition button, which is a person asking for those options.
         assert!(UI_HTML.contains(">More options<"), "the panel is reached from the bar");
-        assert!(
-            !UI_HTML.contains("if (!editOpen()) toggleEdit();"),
-            "nothing opens the panel on the user's behalf any more"
+        assert_eq!(
+            UI_HTML.matches("if (!editOpen()) toggleEdit();").count(),
+            1,
+            "nothing opens the panel on the user's behalf"
         );
+        let asked = UI_HTML.split("function openTransitionOptions() {").nth(1).expect("the one opener");
+        assert!(asked.split("\n}\n").next().expect("its body").contains("if (!editOpen()) toggleEdit();"));
     }
 
     /// **Typing on the slide is an input, not a renderer** (VV-INV-1). The
@@ -3269,6 +3289,109 @@ mod tests {
         }
         // No other colour box exists that was left out.
         assert_eq!(UI_HTML.matches(r#"placeholder="RRGGBB""#).count(), 8, "seven boxes and the palette's own");
+    }
+
+    /// **Insert offers what the engine can really make, and says what the
+    /// rest is.** Shapes are `add_shape` plus a preset the renderer draws;
+    /// a line is the engine's own `line` kind; a table, a chart and a
+    /// diagram are built from those same shapes -- and the page says so in
+    /// words where it offers them, because their names would otherwise
+    /// promise PowerPoint's own table, chart and SmartArt objects.
+    #[test]
+    fn insert_builds_only_from_shapes_the_engine_can_make() {
+        for needed in [
+            r#"id="fbInsert""#,
+            r#"id="insertPop""#,
+            r#"data-draw="line""#,
+            r#"data-arrow="end""#,
+            r#"id="tblGrid""#,
+            r#"data-chart="column""#,
+            r#"data-diagram="process""#,
+            "async function buildShapes",
+            "function chartSpecs",
+            "function diagramSpecs",
+            "async function insertTable",
+        ] {
+            assert!(UI_HTML.contains(needed), "Insert needs {needed}");
+        }
+        // Every outline the menu offers is one the renderer draws -- the
+        // engine's own list, read from its refusal of a preset it lacks.
+        let supported = engine_supported_geometries();
+        let mut offered = 0;
+        for piece in UI_HTML.split(r#"data-preset=""#).skip(1) {
+            let preset = piece.split('"').next().expect("a closed attribute");
+            assert!(
+                supported.iter().any(|s| s == preset),
+                "Insert offers the outline {preset:?}, which the renderer would draw as a plain box"
+            );
+            offered += 1;
+        }
+        assert!(offered >= 10, "the gallery should offer a real choice, found {offered}");
+        // The builders make nothing but shapes: no op is named in them that
+        // writes a table, a chart or a diagram part.
+        let build = UI_HTML.split("async function buildShapes").nth(1).expect("buildShapes");
+        let build = build.split("\n/// A line from where the drag began").next().expect("its body");
+        assert!(build.contains("add_shape"), "everything inserted is an add_shape");
+        for honest in [
+            "not PowerPoint's own table, chart and SmartArt objects".to_lowercase(),
+            "it is a drawing of your numbers, not a chart linked to a spreadsheet".to_string(),
+        ] {
+            assert!(
+                UI_HTML.to_lowercase().contains(&honest),
+                "the page must say what these are: {honest:?}"
+            );
+        }
+    }
+
+    /// **Copy, cut, paste and several shapes at once.** A cut is carried out
+    /// when it is pasted, as one transaction; a paste onto another slide is
+    /// the engine's own `duplicate_shape` with a destination; and nothing
+    /// here keeps a copy of document content in the page.
+    #[test]
+    fn the_clipboard_is_made_of_engine_ops_and_holds_only_ids() {
+        for needed in [
+            "function copySelection",
+            "async function pasteClip",
+            "async function pasteSlide",
+            "function selectAllShapes",
+            "function marqueeStart",
+            r#"id="fbEdit""#,
+            r#"id="marquee""#,
+            "duplicate_shape: { target, slide: current }",
+            "reorder_slide",
+            "duplicate_slide",
+        ] {
+            assert!(UI_HTML.contains(needed), "the clipboard needs {needed}");
+        }
+        // What is remembered is which shapes or which slide -- ids -- never
+        // their markup, and never through the system clipboard, which would
+        // be document content leaving the page by a route nothing audits.
+        assert!(!UI_HTML.contains("navigator.clipboard"), "no system clipboard access");
+        let copy = UI_HTML.split("function copySelection(cut) {").nth(1).expect("copySelection");
+        let copy = copy.split("\n}\n").next().expect("its body");
+        assert!(copy.contains(r#"kind: "shapes", ids"#) && copy.contains(r#"kind: "slide", id:"#));
+        // A cut on another slide is copies plus deletes in ONE transaction.
+        let paste = UI_HTML.split("async function pasteClip() {").nth(1).expect("pasteClip");
+        let paste = paste.split("\n}\n").next().expect("its body");
+        assert!(paste.contains("delete_shape") && paste.matches("postEdit(").count() == 1);
+    }
+
+    /// A transition control applies when it is changed and the slide plays
+    /// the result -- a direction that waited for a second button read, to
+    /// anyone who did not press it, as a control that did nothing.
+    #[test]
+    fn a_transition_applies_as_it_is_chosen_and_is_shown() {
+        assert!(UI_HTML.contains(r#"for (const id of ["trDir", "trSpeed", "trBlack"]) $(id).addEventListener("change", applyTransitionNow);"#));
+        assert!(UI_HTML.contains("function previewTransition"));
+        assert!(!UI_HTML.contains(r#"id="applyAdvance""#), "no second button to forget");
+        // The preview moves the engine's own picture; it draws nothing.
+        let preview = UI_HTML.split("function previewTransition(t) {").nth(1).expect("previewTransition");
+        let preview = preview.split("\n}\n").next().expect("its body");
+        assert!(preview.contains(r#"$("slide")"#) && preview.contains(".animate("));
+        // Every direction the menu offers is one the engine accepts.
+        for dir in ["up", "left", "down", "right", "horizontal_out", "horizontal_in", "vertical_out", "vertical_in"] {
+            assert!(UI_HTML.contains(&format!(r#"["{dir}", "#)), "direction {dir} is offered");
+        }
     }
 
     #[test]
@@ -3989,6 +4112,30 @@ mod tests {
     /// transaction names it: `E_INVALID_ARG`'s record carries
     /// `"supported_ops":[...]`. Provoking one is a smaller price than
     /// keeping a second copy of the list in this file.
+    /// Every preset outline the renderer draws, asked of the engine the
+    /// same way: its refusal of a preset it lacks lists the ones it has.
+    fn engine_supported_geometries() -> Vec<String> {
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let err = engine
+            .apply_transaction(
+                r#"{"ops":[{"set_shape_geometry":{"target":"00000000000000000000000000000000","preset":"xenon_no_such_outline"}}]}"#,
+            )
+            .expect_err("an unknown preset must be refused");
+        let record = err.record().to_string();
+        let key = r#""supported_geometries":["#;
+        let from = record.find(key).expect("the refusal names the presets") + key.len();
+        let len = record[from..].find(']').expect("a closed array");
+        record[from..from + len]
+            .split(',')
+            .map(|name| name.trim().trim_matches('"').to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
     fn engine_supported_ops() -> Vec<String> {
         let blobs = [Blob {
             name: "document",

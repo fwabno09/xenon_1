@@ -1426,6 +1426,34 @@ pub enum EditOpKind {
         /// BEFORE this call -- the fresh `<p:sp>`'s own `#k`-pinned index.
         at_sp_index: u32,
     },
+    /// [`crate::edit::add_shape_and_reserialize`] with
+    /// [`crate::edit::NewShapeKind::Line`]: one fresh `<p:cxnSp>` appended
+    /// to `p:spTree`. Anchored and indexed exactly as
+    /// [`Self::ShapeInserted`] is, by the per-tag count of `p:cxnSp`
+    /// children that existed before. The contract tracks
+    /// [`crate::emit::synthesize_new_connector_xml`]'s fixed output one
+    /// element and one attribute at a time: `p:cxnSp`; `p:nvCxnSpPr` with
+    /// `p:cNvPr@id`/`@name`, `p:cNvCxnSpPr`, `p:nvPr`; `p:spPr` with
+    /// `a:xfrm` (`a:off@x`/`@y`, `a:ext@cx`/`@cy`), `a:prstGeom@prst` and
+    /// its `a:avLst`, and `a:ln@w` with `a:solidFill/a:srgbClr@val`.
+    ConnectorInserted {
+        /// The count of `p:cxnSp`-tagged `p:spTree` children before.
+        at_cxn_index: u32,
+    },
+    /// [`crate::edit::copy_shape_to_part_and_reserialize_recording`], seen
+    /// from the DESTINATION part (the source is not touched and has no
+    /// delta to explain): one top-level shape that did not exist, with
+    /// whatever it holds. Unlike every synthesized subtree above, what is
+    /// under the new node is not this crate's fixed output -- it is another
+    /// shape's markup, carried over -- so the contract is the node and
+    /// everything beneath it, and nothing anywhere else.
+    ShapeCopiedIn {
+        /// True for a `p:cxnSp`, false for a `p:sp`.
+        connector: bool,
+        /// The per-tag count of that kind among `p:spTree`'s children
+        /// before the copy arrived.
+        at_index: u32,
+    },
     /// [`crate::edit::add_title_and_reserialize`]'s own fresh-insert branch
     /// ONLY (no pre-existing `p:ph@type="title"` shape found) -- that
     /// function's own OTHER branch, replacing an already-existing title
@@ -3589,6 +3617,55 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 // for any document that gained text.
                 || (delta.path == sh_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == sh_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
+        }
+        EditOpKind::ConnectorInserted { at_cxn_index } => {
+            // The connector twin of ShapeInserted's own ladder, element for
+            // element against synthesize_new_connector_xml's output.
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let new_cxn = format!("{sp_tree}/p:cxnSp#{at_cxn_index}");
+            let nv = format!("{new_cxn}/p:nvCxnSpPr#0");
+            let cxn_sp_pr = format!("{new_cxn}/p:spPr#0");
+            let cnv_pr = format!("{nv}/p:cNvPr#0");
+            let cxn_xfrm = format!("{cxn_sp_pr}/a:xfrm#0");
+            let cxn_off = format!("{cxn_xfrm}/a:off#0");
+            let cxn_ext = format!("{cxn_xfrm}/a:ext#0");
+            let prst_geom = format!("{cxn_sp_pr}/a:prstGeom#0");
+            let ln = format!("{cxn_sp_pr}/a:ln#0");
+            let ln_fill = format!("{ln}/a:solidFill#0");
+            let ln_clr = format!("{ln_fill}/a:srgbClr#0");
+            (delta.path == sp_tree && inserted_tag("p:cxnSp"))
+                || (delta.path == new_cxn
+                    && (inserted_tag("p:nvCxnSpPr") || inserted_tag("p:spPr")))
+                || (delta.path == nv
+                    && (inserted_tag("p:cNvPr")
+                        || inserted_tag("p:cNvCxnSpPr")
+                        || inserted_tag("p:nvPr")))
+                || (delta.path == cnv_pr && (attr_touch("id") || attr_touch("name")))
+                || (delta.path == cxn_sp_pr
+                    && (inserted_tag("a:xfrm")
+                        || inserted_tag("a:prstGeom")
+                        || inserted_tag("a:ln")))
+                || (delta.path == cxn_xfrm && (inserted_tag("a:off") || inserted_tag("a:ext")))
+                || (delta.path == cxn_off && (attr_touch("x") || attr_touch("y")))
+                || (delta.path == cxn_ext && (attr_touch("cx") || attr_touch("cy")))
+                || (delta.path == prst_geom && (attr_touch("prst") || inserted_tag("a:avLst")))
+                || (delta.path == ln && (attr_touch("w") || inserted_tag("a:solidFill")))
+                || (delta.path == ln_fill && inserted_tag("a:srgbClr"))
+                || (delta.path == ln_clr && attr_touch("val"))
+        }
+        EditOpKind::ShapeCopiedIn {
+            connector,
+            at_index,
+        } => {
+            // The node, and everything under it: the copy is another
+            // shape's markup, so there is no fixed ladder to walk -- but
+            // nothing outside the new node is explained by this op.
+            let tag = if connector { "p:cxnSp" } else { "p:sp" };
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let new_node = format!("{sp_tree}/{tag}#{at_index}");
+            (delta.path == sp_tree && inserted_tag(tag))
+                || delta.path == new_node
+                || delta.path.starts_with(&format!("{new_node}/"))
         }
         EditOpKind::TitlePlaceholderInserted { at_sp_index } => {
             // Anchored at EditTarget::Part's own p:cSld path, the same
