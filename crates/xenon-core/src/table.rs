@@ -164,6 +164,11 @@ pub struct RawTableRun {
     /// or the flat engine default," the same posture the task's own scope
     /// note states for cell text generally.
     pub sz_centipt: Option<i32>,
+    /// This run's own `a:rPr/a:solidFill`, unresolved.
+    pub color_ref: Option<crate::theme::FillRef>,
+    /// `color_ref` against the slide's theme, filled in as the scene is
+    /// built; `None` is drawn black.
+    pub color: Option<xenon_layout::color::ResolvedColor>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -421,7 +426,12 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
-        runs.push(RawTableRun { text, sz_centipt });
+        runs.push(RawTableRun {
+            text,
+            sz_centipt,
+            color_ref: run_color_ref(r_text),
+            color: None,
+        });
         rest = &rest[r_end..];
     }
     runs
@@ -438,6 +448,21 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
 /// decode rules are identical for text content, so reusing it here avoids
 /// a second hand-rolled unescaper for the same five-entity-plus-numeric-
 /// refs grammar quick-xml already implements once.
+/// A run's own text colour: the `a:solidFill` of its `a:rPr`, which is
+/// not the one inside that element's `a:ln`.
+fn run_color_ref(r_text: &str) -> Option<crate::theme::FillRef> {
+    let start = find_tag_start(r_text, "rPr")?;
+    let end = find_tag_close(r_text, start, "rPr")?;
+    let props = r_text.get(start..end)?;
+    let from = find_tag_start(props, "ln")
+        .and_then(|ln| find_tag_close(props, ln, "ln"))
+        .unwrap_or(0);
+    let rest = props.get(from..)?;
+    let fill = find_tag_start(rest, "solidFill")?;
+    let fill_end = find_tag_close(rest, fill, "solidFill")?;
+    crate::theme::color_ref_in(rest.get(fill..fill_end)?)
+}
+
 fn element_text_in(text: &str, tag_start: usize, tag: &str) -> String {
     let Some(attrs_end) = text[tag_start..].find(['>', '/']).map(|p| p + tag_start) else {
         return String::new();

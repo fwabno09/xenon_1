@@ -1342,6 +1342,7 @@ pub fn resolve_slide_scene_with_theme(
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
     let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    resolve_table_text_colors(&mut tables, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -2345,6 +2346,25 @@ fn resolve_table_cell_fills(
     fills
 }
 
+/// Each table run's own colour against the slide's theme.
+fn resolve_table_text_colors(tables: &mut [(ObjectId, RawTable)], clr_map: &ClrMap, scheme: &ColorScheme) {
+    for (_, table) in tables {
+        let cells = table.rows.iter_mut().flat_map(|row| row.cells.iter_mut());
+        for run in cells.flat_map(|cell| cell.paragraphs.iter_mut().flatten()) {
+            let Some(authored) = &run.color_ref else { continue };
+            let base = match &authored.base {
+                crate::theme::FillColorRef::Srgb(rgb) => Some(*rgb),
+                crate::theme::FillColorRef::Scheme(name) => {
+                    crate::theme::resolve_scheme_color_name(name, clr_map, scheme)
+                }
+            };
+            run.color = base.map(|c| {
+                xenon_layout::color::apply_color_transforms((c.r, c.g, c.b), &authored.transforms)
+            });
+        }
+    }
+}
+
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
 /// tables`]) into paint parameters the *existing* raster pipeline already
 /// understands, with **zero new `xenon_raster` API surface**: brand-new
@@ -2528,7 +2548,7 @@ fn table_cell_paint_additions(
                             GlyphRunPaint {
                                 line_index,
                                 sz_centipt,
-                                color: Rgba8::BLACK,
+                                color: run.color.map_or(Rgba8::BLACK, resolved_color_to_rgba8),
                                 bold: false,
                                 italic: false,
                                 font_bytes: None,

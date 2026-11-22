@@ -372,6 +372,18 @@ pub struct Engine {
     /// `verify` again sees the pre-mutation report, which is stated here
     /// rather than silently true.
     last_report: Option<xenon_verify::report::Report>,
+    /// Where the document was before its first theme of this session.
+    before_theme: Option<BeforeTheme>,
+}
+
+/// What [`Engine::restore_look`] needs: the document as it was before a
+/// theme was put on it, and what has been done to it since. A theme reads
+/// many colours into few, so it cannot be worked out backwards.
+#[derive(Debug)]
+struct BeforeTheme {
+    bytes: Vec<u8>,
+    log: ChangeSet,
+    since: Vec<Vec<crate::transaction::TxnOp>>,
 }
 
 /// SPEC-05 §"Thumbnails & output" (RN-REQ-9..12, "defaults 96 DPI /
@@ -1002,6 +1014,7 @@ impl Engine {
             xml_limits: opts.xml_limits,
             cancel: CancelHandle::new(),
             last_report: None,
+            before_theme: None,
         })
     }
 
@@ -4196,7 +4209,77 @@ impl Engine {
     ///   primitive's own stage (`set_run_text`, not `apply_transaction`),
     ///   deliberately: the stage names where the failure was detected.
     pub fn apply_transaction(&mut self, txn_json: &str) -> Result<String, XnError> {
+        use crate::transaction::{rejected, TxnOp, ORIGINAL_LOOK};
+
         let ops = crate::transaction::parse_transaction(txn_json)?;
+        let back = ops
+            .iter()
+            .position(|op| matches!(op, TxnOp::SetTheme { id } if id == ORIGINAL_LOOK));
+        if let Some(index) = back {
+            if ops.len() != 1 {
+                return Err(rejected(index, "set_theme", None, "going back to the original look is sent alone"));
+            }
+            self.restore_look()?;
+            // Every picture of the document is out of date.
+            let mut parts = self.ordered_slide_part_names();
+            parts.push("/ppt/presentation.xml".to_string());
+            return Ok(transaction_result_json(&ops, &[None], parts));
+        }
+
+        let themes = ops.iter().any(|op| matches!(op, TxnOp::SetTheme { .. }));
+        let first_theme = (themes && self.before_theme.is_none()).then(|| BeforeTheme {
+            bytes: self.current.clone(),
+            log: self.changeset.clone(),
+            since: Vec::new(),
+        });
+        let result = self.apply_ops(&ops)?;
+        if first_theme.is_some() {
+            self.before_theme = first_theme;
+        }
+        if let Some(before) = self.before_theme.as_mut() {
+            let edits: Vec<TxnOp> = ops
+                .into_iter()
+                .filter(|op| !matches!(op, TxnOp::SetTheme { .. }))
+                .collect();
+            if !edits.is_empty() {
+                before.since.push(edits);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Whether [`ORIGINAL_LOOK`](crate::transaction::ORIGINAL_LOOK) has
+    /// anything to go back to.
+    #[must_use]
+    pub fn can_restore_look(&self) -> bool {
+        self.before_theme.is_some()
+    }
+
+    /// Take the themes off and keep the work: the document from before the
+    /// first one, with every edit made since applied to it again. Refused
+    /// whole if one of those edits will not apply there.
+    fn restore_look(&mut self) -> Result<(), XnError> {
+        let Some(before) = self.before_theme.take() else {
+            return Err(XnError::new(
+                XnCode::InvalidArg,
+                "set_theme",
+                "set_theme: this document has had no theme put on it since it was opened".to_string(),
+            ));
+        };
+        let (bytes, log) = (self.current.clone(), self.changeset.clone());
+        self.restore(before.bytes.clone(), before.log.clone());
+        for ops in &before.since {
+            if let Err(error) = self.apply_ops(ops) {
+                self.restore(bytes, log);
+                self.before_theme = Some(before);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// One parsed transaction, all of it or none.
+    fn apply_ops(&mut self, ops: &[crate::transaction::TxnOp]) -> Result<String, XnError> {
 
         // DM-REQ-17's "targets resolve" pre-validation, before any op runs:
         // one lookup per op, answered from the document as it is *now*.
@@ -4307,7 +4390,7 @@ impl Engine {
         }
 
         Ok(transaction_result_json(
-            &ops,
+            ops,
             &created,
             self.dirty_parts_since(touches_before, structure_before),
         ))
@@ -4613,6 +4696,10 @@ impl Engine {
                 self.set_shape_alpha(part, shape_id, *which, *alpha_pct1000)?;
                 Ok(None)
             }
+            TxnOp::SetTheme { id } => {
+                self.set_theme(id)?;
+                Ok(None)
+            }
             TxnOp::SetSlideBackground { slide, fill } => {
                 let part = slide_part(self, *slide, "set_slide_background")?;
                 self.set_slide_background(&part, fill.clone())?;
@@ -4755,6 +4842,42 @@ impl Engine {
     /// whose slides have been reordered or whose parts were minted out of
     /// order would send an `add_shape` to the wrong slide under the naive
     /// reading.
+    /// The built-in theme this document has, if it has one.
+    #[must_use]
+    pub fn deck_theme(&self) -> Option<&'static crate::themes::DeckTheme> {
+        crate::theme_apply::current_theme(&self.package, &self.xml_limits)
+    }
+
+    /// Put a built-in theme into the document (`set_theme`): the theme
+    /// parts, every master, layout and slide, and the charts and diagram
+    /// drawings on them. See [`crate::theme_apply`] for what changes.
+    ///
+    /// # Errors
+    /// An id that is no theme, or a document with no master to carry one.
+    pub fn set_theme(&mut self, id: &str) -> Result<(), XnError> {
+        let refuse = |why: String| XnError::new(XnCode::InvalidArg, "set_theme", format!("set_theme: {why}"));
+        let theme = crate::themes::deck_theme(id).ok_or_else(|| refuse(format!("{id:?} is not a theme")))?;
+        let slides = self.ordered_slide_part_names();
+        let edits = crate::theme_apply::themed_parts(
+            &self.package,
+            &self.xml_limits,
+            &slides,
+            self.slide_size_emu(),
+            theme,
+        )
+        .map_err(refuse)?;
+        if edits.is_empty() {
+            return Ok(()); // the theme it already has
+        }
+        let parts: Vec<(&str, &[u8], &str)> = edits
+            .iter()
+            .map(|e| (e.part.as_str(), e.bytes.as_slice(), e.path.as_str()))
+            .collect();
+        let (bytes, unit) = xenon_model::edit::replace_parts_and_reserialize_recording(&self.current, &parts)
+            .map_err(|e| map_edit_error("set_theme", &e))?;
+        self.adopt_mutation("set_theme", bytes, unit)
+    }
+
     fn slide_part_name(&self, slide: u32) -> Option<String> {
         let index = usize::try_from(slide).ok()?;
         self.ordered_slide_part_names().into_iter().nth(index)
@@ -4878,6 +5001,7 @@ impl Engine {
         }
         self.current.clone_from(&self.opened);
         self.changeset = ChangeSet::new();
+        self.before_theme = None;
     }
 
     /// The session's current document bytes — every mutation applied so
@@ -9906,6 +10030,66 @@ mod tests {
             .expect("longer text");
         assert!(lines(&engine) > 1, "wrapped where it is drawn wrapped");
         assert!(engine.slide_text_layout(99).is_err(), "no such slide");
+    }
+
+    /// **Every theme applies, and what it replaces is not left behind.**
+    /// Going straight to a theme and going there through another draw the
+    /// same slide.
+    #[test]
+    fn set_theme_applies_every_theme_and_switching_matches_going_straight_there() {
+        let themed = |engine: &mut Engine, id: &str| {
+            engine
+                .apply_transaction(&format!(r#"{{"ops":[{{"set_theme":{{"id":"{id}"}}}}]}}"#))
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+        };
+        let picture = |engine: &mut Engine| engine.render_png(0, r#"{"scale":0.5}"#).expect("a render");
+        let plain = picture(&mut open_real_fixture("one-title.pptx"));
+        let mut walked = open_real_fixture("one-title.pptx");
+        let mut seen = vec![plain];
+        for theme in &crate::themes::DECK_THEMES {
+            let mut direct = open_real_fixture("one-title.pptx");
+            themed(&mut direct, theme.id);
+            themed(&mut walked, theme.id);
+            assert_eq!(walked.deck_theme().map(|t| t.id), Some(theme.id));
+            let drawn = picture(&mut direct);
+            assert!(drawn == picture(&mut walked), "{}: switching differs", theme.id);
+            assert!(!seen.contains(&drawn), "{} looks like another", theme.id);
+            seen.push(drawn);
+        }
+        assert!(walked
+            .apply_transaction(r#"{"ops":[{"set_theme":{"id":"no-such-theme"}}]}"#)
+            .is_err());
+    }
+
+    /// **The way back keeps the work.** "original" gives the document from
+    /// before the first theme with the edits made since applied to it.
+    #[test]
+    fn set_theme_original_restores_the_look_and_keeps_later_edits() {
+        let hex = one_title_shape().to_hex();
+        let edit = format!(r#"{{"ops":[{{"set_run_text":{{"target":"{hex}:p0:r0","text":"Edited"}}}}]}}"#);
+        let mut plain = open_real_fixture("one-title.pptx");
+        plain.apply_transaction(&edit).expect("the edit");
+
+        let mut engine = open_real_fixture("one-title.pptx");
+        let back = r#"{"ops":[{"set_theme":{"id":"original"}}]}"#;
+        assert!(engine.apply_transaction(back).is_err(), "nothing to go back to");
+        engine
+            .apply_transaction(r#"{"ops":[{"set_theme":{"id":"harbour"}}]}"#)
+            .expect("a theme");
+        engine.apply_transaction(&edit).expect("the edit, themed");
+        engine
+            .apply_transaction(r#"{"ops":[{"set_theme":{"id":"citrus"}}]}"#)
+            .expect("another theme");
+        assert!(engine.can_restore_look());
+        engine.apply_transaction(back).expect("back");
+        assert!(engine.deck_theme().is_none() && !engine.can_restore_look());
+        assert_eq!(engine.current, plain.current, "the same bytes as never having had a theme");
+
+        engine
+            .apply_transaction(r#"{"ops":[{"set_theme":{"id":"slate"}}]}"#)
+            .expect("again");
+        engine.apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#).expect("discard");
+        assert!(!engine.can_restore_look(), "discarding everything leaves nothing to go back to");
     }
 
     /// The slide view says what the slide is painted on, and follows the

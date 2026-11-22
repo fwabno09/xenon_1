@@ -255,6 +255,10 @@
 //!   thumbnail, no saved file and no slide show can contain one. Text in
 //!   table frames, SmartArt and charts is not checked; nor is a slide that
 //!   is mostly another language; British spellings are marked.
+//! - **Themes** are the engine's twelve (`set_theme`): the picker's cards
+//!   are the engine's own renders of a small sample in each, so a card
+//!   cannot show a theme other than the one it applies. "Original look"
+//!   takes them off with later edits kept, until the file is closed.
 //! - **Known limits:** a new line copies size, weight, colour, font,
 //!   alignment and bullet from the line above, but not its list level,
 //!   spacing or highlight, which the text model does not report; a line
@@ -838,6 +842,8 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
             http::respond(stream, 200, "application/json", body.as_bytes())
         }
         ("GET", "/api/model") => serve_model(stream, &request),
+        ("GET", "/api/themes") => http::respond(stream, 200, "application/json", themes_json().as_bytes()),
+        ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),
         ("GET", "/api/proof") => serve_proof(stream, &request),
         ("POST", "/api/proof/text") => http::respond(
             stream,
@@ -888,6 +894,116 @@ fn close_session() -> Result<(), String> {
         jobs.job = None;
     }
     Ok(())
+}
+
+/// `GET /api/themes` -- the engine's themes, as the picker lists them.
+fn themes_json() -> String {
+    let items: Vec<String> = xenon_core::themes::DECK_THEMES
+        .iter()
+        .map(|t| {
+            let colors: Vec<String> = t.colors.iter().map(|c| format!(r#""{c}""#)).collect();
+            format!(
+                r#"{{"id":"{}","label":"{}","colors":[{}]}}"#,
+                t.id,
+                http::json_escape(t.label),
+                colors.join(",")
+            )
+        })
+        .collect();
+    format!(r#"{{"themes":[{}]}}"#, items.join(","))
+}
+
+/// The picker's cards, each drawn once.
+static THEME_CARDS: Mutex<std::collections::BTreeMap<&'static str, Vec<u8>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// A small sample slide in one theme, drawn by the engine that will apply
+/// it: heading, a line of text, a panel and three of the accents.
+fn theme_card(theme: &'static xenon_core::themes::DeckTheme) -> Result<Vec<u8>, String> {
+    let fail = |e: xenon_core::error::XnError| format!("{e}");
+    let blobs = [Blob {
+        name: "document",
+        bytes: BLANK_DECK,
+    }];
+    let mut engine = Engine::open(&blobs, "{}").map_err(fail)?;
+    engine
+        .apply_transaction(&format!(r#"{{"ops":[{{"set_theme":{{"id":"{}"}}}}]}}"#, theme.id))
+        .map_err(fail)?;
+    let (w, h) = engine.slide_size_emu();
+    let at = |x: i64, y: i64, cx: i64, cy: i64| {
+        format!(
+            r#""off_emu":{{"x":{},"y":{}}},"ext_emu":{{"cx":{},"cy":{}}}"#,
+            w * x / 100,
+            h * y / 100,
+            w * cx / 100,
+            h * cy / 100
+        )
+    };
+    let mut pieces: Vec<(String, String)> = vec![
+        ("rectangle".to_string(), at(10, 56, 48, 24)),
+        ("textbox".to_string(), at(8, 12, 84, 24)),
+        ("textbox".to_string(), at(9, 36, 84, 18)),
+    ];
+    for x in [64, 72, 80] {
+        pieces.push(("rectangle".to_string(), at(x, 56, 6, 24)));
+    }
+    let words = ["", "Heading", "Your words here", "", "", ""];
+    for (index, ((kind, place), word)) in pieces.iter().zip(words).enumerate() {
+        let made = engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"add_shape":{{"slide":0,"kind":"{kind}",{place},"text":"{word}"}}}}]}}"#
+            ))
+            .map_err(fail)?;
+        let id = made
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .ok_or_else(|| "the sample shape was not made".to_string())?;
+        let style = |colour: &str, size: u32, face: &str| {
+            format!(
+                r#"{{"set_run_style":{{"target":"{id}:p0:r0","size_centipt":{size},"color_rgb":"{colour}"}}}},{{"set_run_font":{{"target":"{id}:p0:r0","typeface":"{face}"}}}}"#
+            )
+        };
+        let fill = |colour: &str| format!(r#"{{"set_shape_fill":{{"target":"{id}","fill":{{"solid":"{colour}"}}}}}}"#);
+        let ops = match index {
+            0 => fill(theme.colors[3]),
+            1 => style(theme.colors[4], 9600, theme.heading),
+            2 => style(theme.colors[0], 5400, theme.body),
+            n => fill(theme.colors[n + 1]),
+        };
+        engine
+            .apply_transaction(&format!(r#"{{"ops":[{ops}]}}"#))
+            .map_err(fail)?;
+    }
+    engine.render_png(0, r#"{"scale":0.25}"#).map_err(fail)
+}
+
+/// `GET /api/theme/preview?id=` -- one card of the picker.
+fn serve_theme_preview(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let Some(theme) = request
+        .query
+        .get("id")
+        .and_then(|id| xenon_core::themes::deck_theme(id.as_str()))
+    else {
+        return http::respond(stream, 404, "application/json", br#"{"error":"no such theme"}"#);
+    };
+    let kept = THEME_CARDS.lock().ok().and_then(|cards| cards.get(theme.id).cloned());
+    let png = match kept {
+        Some(png) => png,
+        None => match theme_card(theme) {
+            Ok(png) => {
+                if let Ok(mut cards) = THEME_CARDS.lock() {
+                    cards.insert(theme.id, png.clone());
+                }
+                png
+            }
+            Err(why) => {
+                let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+                return http::respond(stream, 500, "application/json", body.as_bytes());
+            }
+        },
+    };
+    http::respond(stream, 200, "image/png", &png)
 }
 
 /// Open the compiled-in [`BLANK_DECK`] as a new session.
@@ -1052,13 +1168,18 @@ fn deck_state_json() -> String {
         Ok(guard) => match guard.as_ref() {
             Some(session) => {
                 let (cx, cy) = session.engine.slide_size_emu();
+                let theme = session
+                    .engine
+                    .deck_theme()
+                    .map_or_else(|| "null".to_string(), |t| format!(r#""{}""#, t.id));
                 format!(
-                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{}}}"#,
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"theme":{theme},"original_look":{}}}"#,
                     http::json_escape(&session.path),
                     session.engine.slide_count(),
                     cx,
                     cy,
-                    session.edited
+                    session.edited,
+                    session.engine.can_restore_look(),
                 )
             }
             None => r#"{"open":false,"path":"","slide_count":0}"#.to_string(),
@@ -4109,6 +4230,37 @@ mod tests {
         assert!(cell.contains(r#""bounds":{"x":4000000,"y":2000000,"cx":1000000,"cy":500000}"#), "{cell}");
     }
 
+    /// **A Themes button with twelve to choose from, and a way back.**
+    #[test]
+    fn themes_are_offered_drawn_applied_and_taken_off() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
+        let get = |path: &str| http_call(port, "GET", path);
+        let text = |path: &str| String::from_utf8_lossy(&get(path).1).into_owned();
+
+        assert_eq!(text("/api/themes").matches(r#""id":""#).count(), 12);
+        for theme in &xenon_core::themes::DECK_THEMES {
+            let (code, card) = get(&format!("/api/theme/preview?id={}", theme.id));
+            assert_eq!(code, 200, "{}", theme.id);
+            assert!(card.starts_with(b"\x89PNG"), "{}", theme.id);
+        }
+        assert_eq!(get("/api/theme/preview?id=none").0, 404);
+
+        let plain = get("/api/slide?n=0&scale=1").1;
+        assert!(text("/api/deck").contains(r#""theme":null,"original_look":false"#));
+        let set = |id: &str| http_post(port, "/api/edit", &format!(r#"{{"ops":[{{"set_theme":{{"id":"{id}"}}}}]}}"#)).0;
+        assert_eq!(set("espresso"), 200);
+        assert!(text("/api/deck").contains(r#""theme":"espresso","original_look":true"#));
+        assert!(get("/api/slide?n=0&scale=1").1 != plain, "the slide shows it");
+        assert_eq!(set("original"), 200);
+        assert!(get("/api/slide?n=0&scale=1").1 == plain, "and shows the original again");
+
+        // One button on the bar, out of the way while text is being typed.
+        assert_eq!(UI_HTML.matches(r#"id="fbThemes""#).count(), 1);
+        assert!(UI_HTML.contains(r#"$("fbThemes").hidden = textMode;"#));
+    }
+
     /// **The box being typed in is the colour of what is behind it.**
     /// Reported: "when typing with colored text the textbox turns black ...
     /// keep the textbox white while typing unless of course the textbox's
@@ -4990,6 +5142,7 @@ mod tests {
             69 => "sixty-nine",
             72 => "seventy-two",
             73 => "seventy-three",
+            74 => "seventy-four",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         // Phrased for a reader ("Seventy-two editing operations"), so the

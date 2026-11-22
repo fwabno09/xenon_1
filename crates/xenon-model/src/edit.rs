@@ -12324,6 +12324,35 @@ fn mint_fresh_relationship_id(rows: &[rels::RawRel]) -> String {
 /// the order given in `edits` -- `xenon_opc::writer::write_zip`'s own
 /// documented "original slots, then any new parts" member-order
 /// convention (that module's own doc comment).
+/// Replace several existing parts whole, in one write: what a deck-wide
+/// restyle (`set_theme`) comes to. Each is `(part, bytes, root path)`, and
+/// each is declared in the changeset at its root, because any of it may
+/// have changed. No new part can be made this way.
+///
+/// # Errors
+/// A named part that is not in the package, or bytes that do not parse.
+pub fn replace_parts_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    parts: &[(&str, &[u8], &str)],
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    let opc_limits = OpcLimits::default();
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let mut changeset = ChangeSet::new();
+    let mut edits: Vec<(&str, &[u8])> = Vec::new();
+    for &(name, bytes, path) in parts {
+        if find_part_entry(&inventory, name).is_none() {
+            return Err(EditError::PartNotFound {
+                name: name.to_string(),
+            });
+        }
+        RawTree::parse(bytes, &XmlLimits::default())?;
+        changeset.record_touch(name, Some(path.to_string()))?;
+        edits.push((name, bytes));
+    }
+    let out = reassemble_with_edited_parts(pptx_bytes, &inventory, &opc_limits, &edits)?;
+    Ok((out, changeset))
+}
+
 fn reassemble_with_edited_parts(
     pptx_bytes: &[u8],
     inventory: &PartInventory,

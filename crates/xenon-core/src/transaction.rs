@@ -412,6 +412,7 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "set_shape_soft_edge",
     // The deck and its slides, rather than what is on them.
     "set_slide_size",
+    "set_theme",
     "set_slide_hidden",
     "set_slide_name",
     // The Selection Pane's eye, and the Transparency slider every
@@ -771,7 +772,7 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// which takes the run's highlight off. Until now a highlight, once set,
 /// could only be recoloured. A new VALUE an existing op accepts, and the
 /// version moves for the reason 0.20's did: an older engine refuses it.
-pub(crate) const OP_SET_VERSION: &str = "0.22";
+pub(crate) const OP_SET_VERSION: &str = "0.23";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -968,6 +969,11 @@ pub(crate) enum TxnOp {
         cx_emu: i64,
         cy_emu: i64,
         size_type: Option<String>,
+    },
+    /// `set_theme`: one built-in theme for the whole deck. Not a slide
+    /// target: it reaches every master, layout and slide at once.
+    SetTheme {
+        id: String,
     },
     /// `set_slide_hidden{slide, hidden}` — skip this slide when the
     /// deck is presented.
@@ -1543,6 +1549,7 @@ impl TxnOp {
             TxnOp::SetBodyAttr { op, .. } => op.name(),
             TxnOp::SetLineAttr { op, .. } => op.name(),
             TxnOp::SetSlideSize { .. } => "set_slide_size",
+            TxnOp::SetTheme { .. } => "set_theme",
             TxnOp::SetSlideHidden { .. } => "set_slide_hidden",
             TxnOp::SetSlideName { .. } => "set_slide_name",
             TxnOp::SetShapeAlpha { which, .. } => alpha_op_name(*which),
@@ -1627,6 +1634,7 @@ impl TxnOp {
             | TxnOp::ReorderSlide { .. }
             | TxnOp::DuplicateSlide { .. }
             | TxnOp::SetSlideSize { .. }
+            | TxnOp::SetTheme { .. }
             | TxnOp::SetSlideHidden { .. }
             | TxnOp::SetSlideName { .. }
             | TxnOp::SetSlideTransition { .. }
@@ -1747,6 +1755,7 @@ impl TxnOp {
             | TxnOp::ReorderSlide { .. }
             | TxnOp::DuplicateSlide { .. }
             | TxnOp::SetSlideSize { .. }
+            | TxnOp::SetTheme { .. }
             | TxnOp::SetSlideHidden { .. }
             | TxnOp::SetSlideName { .. }
             | TxnOp::SetSlideTransition { .. }
@@ -2016,6 +2025,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_adjust" => parse_set_shape_adjust(index, body),
         "set_shape_soft_edge" => parse_set_shape_soft_edge(index, body),
         "set_slide_size" => parse_set_slide_size(index, body),
+        "set_theme" => parse_set_theme(index, body),
         "set_slide_hidden" => parse_set_slide_hidden(index, body),
         "set_slide_name" => parse_set_slide_name(index, body),
         "set_shape_name" => parse_set_shape_identity(index, body, IdentityOp::Name),
@@ -4593,6 +4603,30 @@ fn check_text_ceiling(
 /// than stripped: accepting two spellings for one value leaves a caller
 /// unsure which is canonical, and the write primitives accept only this
 /// one.
+/// The `set_theme` id that takes the themes off again, for as long as the
+/// document stays open: see `Engine::restore_look`.
+pub(crate) const ORIGINAL_LOOK: &str = "original";
+
+/// `{"set_theme":{"id":"harbour"}}`: one of [`crate::themes::DECK_THEMES`]
+/// for the whole deck, or [`ORIGINAL_LOOK`], which is sent alone.
+fn parse_set_theme(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "set_theme", body)?;
+    let ids: Vec<&str> = crate::themes::DECK_THEMES
+        .iter()
+        .map(|t| t.id)
+        .chain([ORIGINAL_LOOK])
+        .collect();
+    match optional_string(index, "set_theme", &fields, "id")? {
+        Some(id) if ids.contains(&id.as_str()) => Ok(TxnOp::SetTheme { id }),
+        other => Err(XnError::with_details(
+            XnCode::InvalidArg,
+            STAGE,
+            format!("ops[{index}].set_theme.id {other:?} is not a theme"),
+            &named_list_detail("supported_themes", &ids),
+        )),
+    }
+}
+
 fn parse_rgb_triplet(
     index: usize,
     op: &str,
@@ -5229,6 +5263,7 @@ mod tests {
                 "set_shape_alt_text",
                 "set_shape_soft_edge",
                 "set_slide_size",
+                "set_theme",
                 "set_slide_hidden",
                 "set_slide_name",
                 "set_shape_hidden",
@@ -5295,7 +5330,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.22");
+        assert_eq!(OP_SET_VERSION, "0.23");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

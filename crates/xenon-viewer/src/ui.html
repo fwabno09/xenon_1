@@ -813,6 +813,20 @@
   #fbFont:focus, #fbSz:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
   #fmtBar button.fb.armed { background: rgba(255, 107, 107, .22); color: var(--err); }
 
+  /* --- The Themes menu ---------------------------------------------------- */
+  #themePop { width: min(500px, calc(100vw - 16px)); max-height: calc(100vh - 126px); overflow-y: auto; padding: 12px; }
+  .themeGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  #themePop button.themeCard {
+    min-width: 0; height: auto; padding: 4px; border-radius: 9px; box-shadow: none;
+    display: flex; flex-direction: column; gap: 5px; align-items: stretch;
+    background: transparent; border: 2px solid transparent; color: var(--ink); font-size: 12.5px;
+  }
+  #themePop button.themeCard img { width: 100%; aspect-ratio: 16 / 9; display: block; border-radius: 5px; background: rgba(255, 255, 255, .06); }
+  #themePop button.themeCard:hover { background: rgba(167, 139, 250, .16); transform: none; box-shadow: none; }
+  #themePop button.themeCard[aria-pressed="true"] { border-color: var(--accent); background: rgba(167, 139, 250, .22); }
+  #themeBack { width: 100%; margin-bottom: 10px; }
+  #themeBack[hidden] { display: none; }
+
   /* --- The Insert menu ---------------------------------------------------- */
   #insertPop { width: 320px; padding: 12px; }
   .insHead {
@@ -1474,6 +1488,7 @@
        slide, lists everything that tab held, and takes no room from the
        slide when it is shut. -->
   <div class="fGroup" id="fgTabs">
+    <button id="fbThemes" class="fb" type="button" aria-haspopup="dialog" title="A ready-made design for the whole presentation">Themes</button>
     <button id="optSlide" class="fb optBtn" type="button" data-opt="slide" aria-haspopup="true" aria-expanded="false" title="This slide: background, notes, transition, page size, order">Slide<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
     <button id="optShape" class="fb optBtn" type="button" data-opt="shape" aria-haspopup="true" aria-expanded="false" title="The selected shape: position, fill, outline, effects, order">Shape<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
     <button id="optText" class="fb optBtn" type="button" data-opt="text" aria-haspopup="true" aria-expanded="false" title="The selected shape's text: every text setting">Text<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
@@ -2472,7 +2487,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-three editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-four editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2495,6 +2510,11 @@
     <button id="fbLinkApply" class="primary" type="button">Add link</button>
     <button id="fbLinkRemove" type="button">Remove link</button>
   </div>
+</div>
+
+<div id="themePop" class="pop" hidden role="dialog" aria-label="Themes">
+  <button id="themeBack" type="button" hidden>Back to the original look</button>
+  <div id="themeGrid" class="themeGrid"></div>
 </div>
 
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
@@ -5858,6 +5878,8 @@ function colourBehind(s) {
   }
   const back = slideFlags[current] && slideFlags[current].background;
   if (!back) return "FFFFFF";
+  // A theme's shaded page is its page colour running into its panel colour.
+  if (!back.srgb && back.kind === "gradient") return tone("lt1", null);
   return back.srgb || null;
 }
 
@@ -6433,6 +6455,7 @@ function syncBar() {
   setTimeout(paintBarEdges, 0);
   $("fgInsert").hidden = textMode;
   $("optSlide").hidden = textMode;
+  $("fbThemes").hidden = textMode;
   $("optShape").hidden = textMode;
   $("fgSlide").hidden = textMode || !!selectedId;
   // A picture has no fill or outline of the kind these three set (the
@@ -6889,7 +6912,7 @@ let marq = null;
 function closePops() {
   closePalette();
   closeMenu();
-  for (const id of ["insertPop", "linkPop"]) {
+  for (const id of ["insertPop", "linkPop", "themePop"]) {
     const pop = document.getElementById(id);
     if (pop) pop.hidden = true;
   }
@@ -7429,8 +7452,10 @@ async function insertTable(rows, cols) {
       const head = r === 0;
       specs.push({
         kind: "rectangle", x: x + c * cw, y: y + r * rowH, w: cw, h: rowH,
-        fill: head ? "4472C4" : r % 2 ? "E9EDF7" : "D2DAEE", line: "FFFFFF", lineWidth: 1,
-        anchor: "middle", align: "left", size: 14, color: head ? "FFFFFF" : TABLE_INK, bold: head,
+        fill: head ? tone("accent1", "4472C4") : r % 2 ? tone("lt1", "E9EDF7") : tone("lt2", "D2DAEE"),
+        line: tone("lt2", "FFFFFF"), lineWidth: 1,
+        anchor: "middle", align: "left", size: 14, bold: head,
+        color: head ? tone("lt1", "FFFFFF") : tone("dk1", TABLE_INK),
       });
     }
   }
@@ -7443,7 +7468,7 @@ function chartSpecs(type, title, names, values) {
   const W = slideCx, H = slideCy, n = values.length;
   const most = Math.max(...values, 0) || 1;
   const show = (v) => String(Math.round(v * 100) / 100);
-  const ink = "333333", accent = "4472C4", axis = "808080";
+  const ink = tone("dk1", "333333"), accent = tone("accent1", "4472C4"), axis = tone("dk2", "808080");
   const specs = [];
   if (title) {
     specs.push({ kind: "textbox", x: W * 0.1, y: H * 0.06, w: W * 0.8, h: H * 0.11, text: title, size: 24, bold: true, align: "center", color: ink });
@@ -7521,12 +7546,85 @@ async function insertChart() {
   if (made.length) setStatus("Chart added \u2014 drag it to move it, or its corner to resize it; double-click a label to change it");
 }
 
+// --- Themes ------------------------------------------------------------------
+
+/// The engine's themes (`/api/themes`), and the id of this deck's own.
+let themeList = [];
+let themeId = null;
+let themeBusy = false;
+const THEME_SLOTS = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3"];
+
+/// A colour of this deck's theme, or `plain` when it has none: what is
+/// inserted starts in the theme it is being inserted into.
+function tone(slot, plain) {
+  const theme = themeList.find((t) => t.id === themeId);
+  return theme ? theme.colors[THEME_SLOTS.indexOf(slot)] : plain;
+}
+
+/// Read which theme the deck has, and whether there is a look to go back to.
+async function readTheme() {
+  try {
+    if (!themeList.length) themeList = (await (await fetch("/api/themes")).json()).themes;
+    const deck = await (await fetch("/api/deck")).json();
+    themeId = deck.theme || null;
+    $("themeBack").hidden = !deck.original_look;
+  } catch (e) { /* the cards are asked for again when the menu next opens */ }
+  for (const card of $("themeGrid").children) {
+    card.setAttribute("aria-pressed", String(card.dataset.theme === themeId));
+  }
+}
+
+async function openThemes() {
+  const pop = $("themePop");
+  const wasOpen = !pop.hidden;
+  closePops();
+  if (wasOpen) return;
+  await readTheme();
+  const grid = $("themeGrid");
+  if (!grid.children.length) {
+    for (const theme of themeList) {
+      const card = textNode("button", "themeCard", "");
+      card.type = "button";
+      card.dataset.theme = theme.id;
+      card.setAttribute("aria-pressed", String(theme.id === themeId));
+      const picture = document.createElement("img");
+      picture.alt = "";
+      picture.src = `/api/theme/preview?id=${theme.id}`;
+      card.append(picture, textNode("span", "", theme.label));
+      card.addEventListener("click", () => applyTheme(theme.id));
+      grid.append(card);
+    }
+  }
+  placePop(pop, $("fbThemes"));
+}
+
+/// Put a theme on the whole deck, or ("original") take them off again.
+async function applyTheme(id) {
+  if (themeBusy) return;
+  themeBusy = true;
+  closePops();
+  setStatus(id === "original" ? "Putting the original look back\u2026" : "Applying the theme\u2026");
+  try {
+    if (typing || typingStop) await stopTyping();
+    if (await postEdit({ ops: [{ set_theme: { id } }] }, "set_theme")) {
+      await readTheme();
+      const theme = themeList.find((t) => t.id === id);
+      setStatus(theme
+        ? `${theme.label} is on every slide. To undo it: Themes, Back to the original look`
+        : "The original look is back, with your edits kept");
+    }
+  } finally {
+    themeBusy = false;
+  }
+}
+
 /// The shapes of a ready-made diagram, with words to replace.
 function diagramSpecs(kind) {
-  const W = slideCx, H = slideCy, accent = "4472C4", soft = "8EA9DB", grey = "7F7F7F";
+  const W = slideCx, H = slideCy, accent = tone("accent1", "4472C4");
+  const soft = tone("accent2", "8EA9DB"), grey = tone("dk2", "7F7F7F");
   const box = (x, y, w, h, text, fill) => ({
     kind: "rectangle", preset: "roundRect", x, y, w, h, text, fill: fill || accent,
-    anchor: "middle", align: "center", size: 16, color: "FFFFFF",
+    anchor: "middle", align: "center", size: 16, color: tone("lt1", "FFFFFF"),
   });
   const specs = [];
   if (kind === "process") {
@@ -7565,7 +7663,7 @@ function diagramSpecs(kind) {
     for (let i = 0; i < n; i++) {
       const x = left + (right - left) * (i + 0.5) / n;
       specs.push({ kind: "ellipse", x: x - dot / 2, y: y - dot / 2, w: dot, h: dot, fill: accent });
-      specs.push({ kind: "textbox", x: x - W * 0.09, y: i % 2 === 0 ? y - H * 0.17 : y + H * 0.06, w: W * 0.18, h: H * 0.1, text: `Milestone ${i + 1}`, size: 14, align: "center", color: "333333" });
+      specs.push({ kind: "textbox", x: x - W * 0.09, y: i % 2 === 0 ? y - H * 0.17 : y + H * 0.06, w: W * 0.18, h: H * 0.1, text: `Milestone ${i + 1}`, size: 14, align: "center", color: tone("dk1", "333333") });
     }
   }
   return specs;
@@ -7743,10 +7841,10 @@ async function drawEnd(e) {
     const ops = [];
     if (opts.preset) ops.push({ set_shape_geometry: { target: created, preset: opts.preset } });
     ops.push(
-      { set_shape_fill: { target: created, fill: { solid: DRAWN_FILL } } },
+      { set_shape_fill: { target: created, fill: { solid: tone("accent1", DRAWN_FILL) } } },
       { set_shape_text_anchor: { target: created, anchor: "middle" } },
       { set_paragraph_align: { target: `${created}:p0`, align: "center" } },
-      { set_run_style: { target: `${created}:p0:r0`, color_rgb: "FFFFFF" } },
+      { set_run_style: { target: `${created}:p0:r0`, color_rgb: tone("lt1", "FFFFFF") } },
     );
     if (await postEdit({ ops }, "set_shape_fill")) anchorOf.set(created, "middle");
   }
@@ -8216,6 +8314,7 @@ let slideFlags = [];
 let flagsSeq = 0;
 
 async function refreshSlideFlags() {
+  readTheme();
   const seq = ++flagsSeq;
   const next = new Array(slideCount).fill(null);
   for (let i = 0; i < slideCount; i += 6) {
@@ -9453,6 +9552,9 @@ for (const tool of document.querySelectorAll(".tool[data-draw]")) {
 }
 buildTableGrid();
 $("fbInsert").addEventListener("click", openInsert);
+$("fbThemes").addEventListener("click", openThemes);
+$("themeBack").addEventListener("click", () => applyTheme("original"));
+$("themePop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
 $("insertPop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
 for (const b of document.querySelectorAll("#insertPop [data-chart]")) {
   b.addEventListener("click", () => openChartSheet(b.dataset.chart));
@@ -9491,6 +9593,9 @@ document.addEventListener("pointerdown", (e) => {
   }
   if (!$("insertPop").hidden && !e.target.closest("#insertPop") && !$("fbInsert").contains(e.target)) {
     $("insertPop").hidden = true;
+  }
+  if (!$("themePop").hidden && !e.target.closest("#themePop") && !$("fbThemes").contains(e.target)) {
+    $("themePop").hidden = true;
   }
   if (!$("linkPop").hidden && !e.target.closest("#linkPop") && !$("fbLink").contains(e.target)) {
     $("linkPop").hidden = true;
@@ -9795,7 +9900,7 @@ document.addEventListener("keydown", (e) => {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable) return;
   // A pop-up that is open takes Esc before anything else does.
   if (e.key === "Escape" && (!$("palette").hidden || !$("menu").hidden || !$("insertPop").hidden
-      || !$("linkPop").hidden || optionsOpen)) {
+      || !$("linkPop").hidden || !$("themePop").hidden || optionsOpen)) {
     closePops();
     e.preventDefault();
     return;

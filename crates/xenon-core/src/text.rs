@@ -586,6 +586,13 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                         .and_then(|p| p.latin.as_ref())
                         .map(|f| f.typeface.as_str())
                         .filter(|t| !t.is_empty())
+                        // A run may name a theme slot outright, as
+                        // `set_theme` and PowerPoint both write.
+                        .and_then(|t| match t {
+                            "+mj-lt" => font_scheme.major_latin.as_deref(),
+                            "+mn-lt" => font_scheme.minor_latin.as_deref(),
+                            face => Some(face),
+                        })
                         .or(inherited_typeface)
                         .map(str::to_string);
                     let family = typeface

@@ -172,6 +172,8 @@ pub mod table_style;
 pub mod text;
 pub mod text_layout;
 pub mod theme;
+mod theme_apply;
+pub mod themes;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production
 /// consumer `xenon-anim` has. See the module's own doc comment for
 /// exactly which Appendix E §3 fields it fills and which it cannot.
@@ -197,3 +199,4 @@ pub mod verify;
 /// [`image::resolve_slide_ole_preview_images`] drives. See the module's
 /// own doc comment for the full `vmlDrawing`-relationship mechanism.
 pub(crate) mod vml;
+mod xml_edit;

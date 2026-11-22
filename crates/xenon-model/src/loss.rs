@@ -463,6 +463,11 @@
 //! (verified by running the full `xenon-model` test suite after the
 //! refactor); the helper's own externally-visible contract ("every part
 //! other than `edited_part` must be byte-identical") is unchanged.
+//!
+//! **Not contracted: `crate::edit::replace_parts_and_reserialize_recording`**
+//! (`set_theme`). It declares each part it rewrites at that part's root,
+//! because a restyle may change any colour or face in it; there is no
+//! narrower place to hold it to.
 use std::collections::BTreeMap;
 
 use xenon_opc::container::{
