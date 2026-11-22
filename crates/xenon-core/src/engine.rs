@@ -802,6 +802,29 @@ enum Created {
     Slide { id: ObjectId, index: u32 },
 }
 
+/// A box as it lies on the slide, from its four resolved corners (top-left,
+/// top-right, bottom-left, bottom-right): where it would be unturned about
+/// its own centre, and how far it is turned -- every group it is in
+/// included. A mirrored box is read along its top edge as it is seen, which
+/// is the way its text runs.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn upright_box([tl, tr, bl, br]: [(i64, i64); 4]) -> (i64, i64, i64, i64, i64) {
+    let side = |a: (i64, i64), b: (i64, i64)| ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+    let (across, down) = (side(tl, tr), side(tl, bl));
+    let (w, h) = (across.0.hypot(across.1), down.0.hypot(down.1));
+    let mirrored = across.0 * down.1 - across.1 * down.0 < 0.0;
+    let along = if mirrored { side(tr, tl) } else { across };
+    let turn = (along.1.atan2(along.0).to_degrees() * 60_000.0).round() as i64;
+    let (cx, cy) = ((tl.0 + br.0) as f64 / 2.0, (tl.1 + br.1) as f64 / 2.0);
+    (
+        (cx - w / 2.0).round() as i64,
+        (cy - h / 2.0).round() as i64,
+        w.round() as i64,
+        h.round() as i64,
+        turn.rem_euclid(21_600_000),
+    )
+}
+
 fn transaction_result_json(
     ops: &[TxnOp],
     created: &[Option<Created>],
@@ -2209,6 +2232,10 @@ impl Engine {
                 }
                 acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
             };
+            let placed = (!shape.is_group)
+                .then(|| scene.shapes.iter().find(|rs| rs.id == shape.id))
+                .flatten()
+                .map(|rs| upright_box(rs.device_corners()));
             // A group is not in the resolved scene's list; its transform is
             // read from its own `p:grpSpPr` instead.
             let group_xfrm = if shape.is_group {
@@ -2334,6 +2361,7 @@ impl Engine {
                 xfrm_data.as_ref(),
                 bounds,
                 shape.frame,
+                placed,
                 &geometry,
                 &fill,
                 has_text,
@@ -9987,6 +10015,23 @@ mod tests {
         let m = view(&mut engine, &member);
         assert!(m.contains(r#""off":{"x":2000000,"y":3000000}"#), "own coordinates unchanged: {m}");
         assert!(m.contains(r#""bounds":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000}"#), "{m}");
+        assert!(m.contains(r#""placed":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000,"rot_60kdeg":0}"#), "{m}");
+
+        // Turned with its group, the member says how it really lies: its
+        // own box of 1000000 square, not the bigger box round that.
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{group}","rot_60kdeg":2700000}}}}]}}"#
+            ))
+            .expect("a group turns");
+        let m = view(&mut engine, &member);
+        let placed = m.split(r#""placed":"#).nth(1).and_then(|p| p.split('}').next()).expect("placed");
+        let number = |key: &str| -> i64 {
+            let rest = placed.split(&format!(r#""{key}":"#)).nth(1).expect("the field");
+            rest.split(',').next().expect("its value").parse().expect("a number")
+        };
+        assert!((number("cx") - 1_000_000).abs() < 2_000 && (number("cy") - 1_000_000).abs() < 2_000, "{placed}");
+        assert!((number("rot_60kdeg") - 2_700_000).abs() < 6_000, "{placed}");
     }
 
     /// **The layout report covers the text it reports, and stays on the

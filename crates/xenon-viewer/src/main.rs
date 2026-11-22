@@ -3235,6 +3235,84 @@ mod tests {
         assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
     }
 
+    /// **Every corner and side resizes, and a circle turns, holding at 0,
+    /// 45, 90...** A picture has those in place of the Arrange button,
+    /// whose other choices are still under Shape.
+    #[test]
+    fn a_picture_has_eight_handles_and_a_circle_to_turn_it() {
+        assert!(UI_HTML.contains(
+            "const HANDLE_AT = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];"
+        ));
+        assert!(UI_HTML.contains("const SNAP_EVERY = 45, SNAP_WITHIN = 6;"));
+        let part = |start: &str| {
+            let rest = UI_HTML.split(start).nth(1).expect("the function");
+            rest.split("\n}\n").next().expect("its body")
+        };
+        assert!(part("function turnedBox(it, d) {").contains("deg = wholeTurn(held)"));
+        assert!(part("function syncBar() {")
+            .contains(r#"$("fbArrange").hidden = picked.size === 1 && !!picked1 && picked1.kind === "pic";"#));
+        for kept in ["zFront", "zBack", "flipH", "flipV"] {
+            assert!(UI_HTML.contains(&format!(r#"<button id="{kept}""#)), "{kept} is still under Shape");
+        }
+        // The slide keeps its size when a handle reaches past its edge.
+        let stage = UI_HTML.split("  #stage {").nth(1).expect("the stage");
+        assert!(stage.split('}').next().expect("its rule").contains("overflow: clip;"));
+
+        // What a handle writes: box, angle and mirroring in the one op.
+        let deck = include_bytes!("../../../corpus/00_smoke/anim-media.pptx");
+        let blobs = [Blob {
+            name: "document",
+            bytes: deck,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the deck opens");
+        let slide = engine.model_view(r#"{"kind":"slide","index":0}"#).expect("the slide view");
+        let id = slide
+            .split(r#""shapes":[{"object_id":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the picture")
+            .to_string();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{id}","off_emu":{{"x":250000,"y":350000}},"ext_emu":{{"cx":2000000,"cy":1500000}},"rot_60kdeg":2700000,"flip_h":false,"flip_v":false}}}}]}}"#
+            ))
+            .expect("the picture turns");
+        let view = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+            .expect("the shape view");
+        assert!(view.contains(r#""rot_60kdeg":2700000"#), "{view}");
+
+        // That it shows, on something that can be seen (that picture is blank).
+        let blobs = [Blob {
+            name: "document",
+            bytes: BLANK_DECK,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the blank template opens");
+        let made = engine
+            .apply_transaction(
+                r#"{"ops":[{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":1000000,"y":1000000},"ext_emu":{"cx":4000000,"cy":1500000},"text":""}}]}"#,
+            )
+            .expect("a rectangle");
+        let id = made
+            .split(r#""created":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("its id")
+            .to_string();
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_fill":{{"target":"{id}","fill":{{"solid":"C00000"}}}}}}]}}"#
+            ))
+            .expect("a fill to see it by");
+        let square = engine.render_png(0, r#"{"scale":0.25}"#).expect("a render");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{id}","rot_60kdeg":2700000}}}}]}}"#
+            ))
+            .expect("it turns");
+        assert!(engine.render_png(0, r#"{"scale":0.25}"#).expect("a render") != square, "and it shows");
+    }
+
     /// **Nothing lies on the Xenon button.** A tall menu scrolls in the
     /// room under what opened it, and an open window passes the press on.
     #[test]
@@ -4071,12 +4149,15 @@ mod tests {
         assert!(paint.contains("if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;"));
         assert!(!paint.contains(r#"kind === "sp""#) && !paint.contains("kind !=="), "a box for every kind that has one");
 
-        // A picture resizes in proportion, in the drag and in the op alike.
-        let ext = UI_HTML.split("function resizedExt(it, d) {").nth(1).expect("resizedExt");
+        // A picture resizes in proportion by a corner, and the drag and the
+        // op get their box from the one function.
+        let ext = UI_HTML.split("function reshapedBox(it, d) {").nth(1).expect("reshapedBox");
         let ext = ext.split("\n}\n").next().expect("its body");
-        assert!(ext.contains(r#"if (it.kind === "pic" && it.ext.cx > 0 && it.ext.cy > 0) {"#));
-        assert!(ext.contains("const k = Math.max(cx / it.ext.cx, cy / it.ext.cy);"));
-        assert_eq!(UI_HTML.matches("resizedExt(it, d)").count(), 3, "defined once, used by the outline and by the op");
+        assert!(ext.contains(r#"if (d.hx && d.hy && w0 > 0 && h0 > 0 && (it.kind === "pic") !== !!d.shift) {"#));
+        for user in ["function paintDrag() {", "async function dragEnd() {", "function paintFrame() {"] {
+            let body = UI_HTML.split(user).nth(1).expect("a user of it");
+            assert!(body.split("\n}\n").next().expect("its body").contains("draggedBox("), "{user}");
+        }
 
         // The engine's side, on a real deck with two pictures.
         let deck = include_bytes!("../../../corpus/00_smoke/anim-media.pptx");
@@ -4266,7 +4347,7 @@ mod tests {
         assert!(UI_HTML.contains(r#"d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });"#));
         assert!(body("function layoutTypeBox() {").contains("const inGroup = !!s && s.depth > 0 && !!slideBox(s);"));
         // A table frame has no resize corner.
-        assert!(body("function paintOverlay() {").contains(r#"s.info.frame === "table""#));
+        assert!(body("function paintFrame() {").contains(r#"(it.kind === "graphicFrame" && it.frame === "table")"#));
 
         // The engine's side, on a slide with a table frame and a group.
         let blobs = [Blob {

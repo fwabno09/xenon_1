@@ -1352,6 +1352,7 @@ pub(crate) fn shape_response_json(
     xfrm: Option<&ShapeXfrmView>,
     bounds: Option<(i64, i64, i64, i64)>,
     frame: Option<&str>,
+    placed: Option<(i64, i64, i64, i64, i64)>,
     geometry: &ShapeGeometryView,
     fill: &ShapeFillView,
     has_text: bool,
@@ -1390,6 +1391,13 @@ pub(crate) fn shape_response_json(
     // is in the coordinates of the object's own parent (a group's child
     // space), which is what a transform op takes; this is what a caller
     // drawing an outline over the slide needs.
+    // "placed": the object as it lies on the slide -- its box unturned
+    // about its own centre, and its whole turning, groups included.
+    // "bounds" is the upright box round that.
+    let placed_json = placed.map_or_else(
+        || "null".to_string(),
+        |(x, y, cx, cy, rot)| format!("{{\"x\":{x},\"y\":{y},\"cx\":{cx},\"cy\":{cy},\"rot_60kdeg\":{rot}}}"),
+    );
     let bounds_json = bounds.map_or_else(
         || "null".to_string(),
         |(x, y, cx, cy)| format!("{{\"x\":{x},\"y\":{y},\"cx\":{cx},\"cy\":{cy}}}"),
@@ -1431,7 +1439,7 @@ pub(crate) fn shape_response_json(
     format!(
         "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"shape\",\"object_id\":{},\"cnvpr_id\":{cnvpr_id},\
          \"name\":{},\"hidden\":{hidden},\"placeholder\":{placeholder_json},\"xfrm\":{xfrm_json},\
-         \"bounds\":{bounds_json},\"frame\":{frame_json},\
+         \"bounds\":{bounds_json},\"frame\":{frame_json},\"placed\":{placed_json},\
          \"geometry\":{geometry_json},\"fill\":{fill_json},\"has_text\":{has_text},\
          \"z_index\":{},\"diagnostic_ids\":[{}],\"source\":{{\"part\":{}}}}}",
         json_string(object_id_hex),
@@ -2262,7 +2270,7 @@ mod tests {
             provenance: "none".to_string(),
         };
         let json = shape_response_json(
-            "abc123", 2, "Orphan", false, None, None, None, None, &geom, &fill, false, None, &[],
+            "abc123", 2, "Orphan", false, None, None, None, None, None, &geom, &fill, false, None, &[],
             "/ppt/slides/slide1.xml",
         );
         assert!(json.contains("\"xfrm\":null"));
@@ -2303,6 +2311,7 @@ mod tests {
             Some(&xfrm),
             Some((838200, 365125, 10515600, 1325563)),
             None,
+            None,
             &geom,
             &fill,
             true,
@@ -2318,7 +2327,7 @@ mod tests {
              \"xfrm\":{\"off\":{\"x\":838200,\"y\":365125},\
              \"ext\":{\"cx\":10515600,\"cy\":1325563},\"rot_60kdeg\":0,\
              \"flip_h\":false,\"flip_v\":false,\"provenance\":\"slide\"},\
-             \"bounds\":{\"x\":838200,\"y\":365125,\"cx\":10515600,\"cy\":1325563},\"frame\":null,\
+             \"bounds\":{\"x\":838200,\"y\":365125,\"cx\":10515600,\"cy\":1325563},\"frame\":null,\"placed\":null,\
              \"geometry\":{\"kind\":\"preset\",\"preset\":\"rect\",\"adjust\":{}},\
              \"fill\":{\"resolved\":{\"kind\":\"solid\",\"srgb\":\"FFFFFF\",\"alpha\":255},\
              \"provenance\":\"theme.fillStyleLst[0]\"},\"has_text\":true,\"z_index\":2,\

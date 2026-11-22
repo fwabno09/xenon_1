@@ -269,7 +269,11 @@
 
   #stage {
     flex: 1; min-width: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; padding: 18px; overflow: auto;
+    align-items: center; justify-content: center; padding: 18px;
+    /* The slide is fitted to this, so nothing needs scrolling. Were it to
+       scroll, a handle past the slide's edge would bring a scrollbar with
+       it, and the scrollbar would shrink the slide. */
+    overflow: clip;
     container-type: size;
   }
   #slide {
@@ -1038,16 +1042,62 @@
   #canvasWrap.previewing { overflow: hidden; background: #000; }
   #canvasWrap.previewing #overlay { visibility: hidden; }
   .thumb.cut { opacity: .45; }
-  /* The corner you drag to resize. */
-  #overlay .hit .grip {
-    position: absolute; right: -8px; bottom: -8px; width: 15px; height: 15px;
-    background: #fff; border: 2px solid var(--accent-deep); border-radius: 3px;
-    cursor: nwse-resize; pointer-events: auto; box-sizing: border-box;
+  /* The selection's handles: eight to resize, and the circle on its stem
+     to turn. They are a layer of their own over every box, so they can
+     always be taken hold of, and whatever lies on the selected shape can
+     still be picked. */
+  #overlay .frame {
+    position: absolute; pointer-events: none; transform-origin: center center; box-sizing: border-box;
   }
+  #overlay .frame[hidden] { display: none; }
+  #overlay .frame.thinH { min-height: 14px; margin-top: -7px; }
+  #overlay .frame.thinV { min-width: 14px; margin-left: -7px; }
+  #overlay .handle {
+    position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px;
+    pointer-events: auto; touch-action: none;
+  }
+  #overlay .handle::after {
+    content: ""; position: absolute; left: 4px; top: 4px; width: 10px; height: 10px; box-sizing: border-box;
+    background: #fff; border: 1.5px solid var(--accent-deep); border-radius: 2px;
+  }
+  #overlay .handle.round::after { border-radius: 50%; }
+  #overlay .handle.round { cursor: crosshair; }
+  #overlay .handle[hidden] { display: none; }
+  #overlay .knob {
+    position: absolute; left: 50%; top: -25px; width: 24px; height: 24px; margin: -12px 0 0 -12px;
+    pointer-events: auto; touch-action: none; cursor: grab;
+  }
+  #overlay .knob::before {
+    content: ""; position: absolute; left: 11px; top: 17px; width: 2px; height: 20px;
+    background: var(--accent); pointer-events: none;
+  }
+  #overlay .knob::after {
+    content: ""; position: absolute; left: 5px; top: 5px; width: 14px; height: 14px; box-sizing: border-box;
+    background: var(--accent); border: 2px solid #fff; border-radius: 50%;
+  }
+  /* Where there is no room over the shape the circle hangs under it, and
+     where there is none there either it sits inside the top edge. */
+  #overlay .knob.below { top: calc(100% + 25px); }
+  #overlay .knob.below::before { top: -13px; }
+  #overlay .knob.inside { top: 25px; }
+  #overlay .knob.inside::before { top: -13px; }
+  #overlay .knob[hidden] { display: none; }
+  body.turning, body.turning * { cursor: grabbing !important; }
+  #angleTip {
+    position: fixed; z-index: 55; pointer-events: none; padding: 3px 8px; border-radius: 6px;
+    background: rgba(12, 10, 18, .92); border: 1px solid var(--line-2); color: var(--ink);
+    font: 12px ui-monospace, Consolas, monospace;
+  }
+  #angleTip.snapped { background: var(--accent-deep); border-color: var(--accent); color: #fff; }
+  #angleTip[hidden] { display: none; }
   /* A hidden shape is not drawn, but stays findable: a dashed ghost of
      its box, so it can be selected and shown again. */
   #overlay .hit.ghost { border: 1px dashed rgba(230, 180, 80, .55); }
-  #overlay .hit.sel::after {
+  /* A straight line is marked by its two ends, not by a box round it. */
+  #overlay .hit.line, #overlay .hit.line:hover { border-color: transparent; box-shadow: none; }
+  #overlay .hit.sel.multi.line { border-color: var(--accent); }
+  /* One thing selected wears handles; several, a second outline each. */
+  #overlay .hit.sel.multi::after {
     content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(167,139,250,.55);
     border-radius: 3px; pointer-events: none;
   }
@@ -2672,6 +2722,7 @@
   </div>
 </div>
 <div id="menu" class="pop" hidden role="menu"></div>
+<div id="angleTip" hidden aria-hidden="true"></div>
 
 <footer>
   <span id="status" role="status" aria-live="polite">Ready</span>
@@ -4971,8 +5022,11 @@ function memberAt(id, clientX, clientY) {
   const px = (clientX - r.left) / r.width * slideCx;
   const py = (clientY - r.top) / r.height * slideCy;
   const hits = membersOf(g).filter((m) => {
-    const b = m.kind === "sp" ? slideBox(m) : null;
-    return b && px >= b.x && px <= b.x + b.cx && py >= b.y && py <= b.y + b.cy;
+    const b = m.kind === "sp" ? (m.info && m.info.placed) || slideBox(m) : null;
+    if (!b) return false;
+    // The point in the piece's own axes: it may be turned with its group.
+    const at = turned(px - (b.x + b.cx / 2), py - (b.y + b.cy / 2), -(b.rot_60kdeg || 0) / 60000);
+    return Math.abs(at.x) <= b.cx / 2 && Math.abs(at.y) <= b.cy / 2;
   });
   return hits.length ? hits[hits.length - 1].id : null;
 }
@@ -5011,7 +5065,7 @@ function paintOverlay() {
       d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });
       // Marked words answer a click, so the pointer says so over them.
       d.addEventListener("pointermove", (e) => {
-        d.style.cursor = !e.target.classList.contains("grip") && proofAt(id, e.clientX, e.clientY) ? "pointer" : "";
+        d.style.cursor = proofAt(id, e.clientX, e.clientY) ? "pointer" : "";
       });
     }
     // A level line has no height to press on, and an upright one no width.
@@ -5020,30 +5074,17 @@ function paintOverlay() {
     d.className = "hit" + (picked.has(s.id) ? " sel" : "")
       + (picked.size > 1 && picked.has(s.id) ? " multi" : "")
       + (cutOut ? " cut" : "") + (thinH ? " thinH" : "") + (thinV ? " thinV" : "")
+      + (picked.has(s.id) && isStraightLine({ preset: s.info.geometry && s.info.geometry.preset }) ? " line" : "")
       + (s.info && s.info.hidden ? " ghost" : "");
-    d.style.left = (100 * x.off.x / slideCx) + "%";
-    d.style.top = (100 * x.off.y / slideCy) + "%";
-    d.style.width = (100 * x.ext.cx / slideCx) + "%";
-    d.style.height = (100 * x.ext.cy / slideCy) + "%";
-    const deg = (x.rot_60kdeg || 0) / 60000;
-    const sx = x.flip_h ? -1 : 1;
-    const sy = x.flip_v ? -1 : 1;
-    d.style.transform = deg || sx < 0 || sy < 0 ? `rotate(${deg}deg) scale(${sx},${sy})` : "";
+    // A mirrored box is the same box, so only its turning is drawn.
+    placeBox(d, { off: x.off, ext: x.ext, deg: (x.rot_60kdeg || 0) / 60000 }, thinH, thinV);
     d.title = shapeLabel(s);
-    // The resize corner, on the selected shape when it sits square: a
-    // turned or mirrored box would need its own arithmetic for which way
-    // "wider" is, and guessing that is how a resize goes the wrong way.
-    // Not on a table frame: a table's size comes from its columns and
-    // rows, so stretching its frame would change nothing on the slide.
-    const tableFrame = s.kind === "graphicFrame" && s.info && s.info.frame === "table";
-    const wantsGrip = s.id === selectedId && picked.size === 1 && !deg && sx > 0 && sy > 0
-      && !thinH && !thinV && !tableFrame;
-    const grip = d.querySelector(".grip");
-    if (wantsGrip && !grip) d.append(textNode("span", "grip", ""));
-    else if (!wantsGrip && grip) grip.remove();
     boxes.push(d);
   }
+  // The handles last, so they are over every box.
+  boxes.push(frameLayer());
   setChildren(ov, boxes);
+  paintFrame();
   // A box being dragged stays where the pointer has it: a repaint that
   // happens to land mid-drag must not snap it back to where it started.
   paintDrag();
@@ -6271,14 +6312,16 @@ function layoutTypeBox() {
   // A piece of a group is placed by where it is ON THE SLIDE: its own
   // transform is in the group's coordinates, which move with the group.
   const inGroup = !!s && s.depth > 0 && !!slideBox(s);
-  const b = inGroup ? slideBox(s) : x && x.off && x.ext ? { x: x.off.x, y: x.off.y, cx: x.ext.cx, cy: x.ext.cy } : null;
+  const placed = inGroup ? s.info.placed : null;
+  const b = placed || (inGroup ? slideBox(s)
+    : x && x.off && x.ext ? { x: x.off.x, y: x.off.y, cx: x.ext.cx, cy: x.ext.cy } : null);
   if (b && slideCx > 0 && slideCy > 0) {
     box.style.left = (100 * b.x / slideCx) + "%";
     box.style.top = (100 * b.y / slideCy) + "%";
     box.style.width = (100 * b.cx / slideCx) + "%";
     // At least as tall as the shape; it grows with the text by itself.
     box.style.minHeight = (100 * b.cy / slideCy) + "%";
-    const deg = inGroup ? 0 : (x.rot_60kdeg || 0) / 60000;
+    const deg = (placed ? placed.rot_60kdeg : inGroup ? 0 : x.rot_60kdeg || 0) / 60000;
     box.style.transform = deg ? `rotate(${deg}deg)` : "";
   } else {
     // The engine reported no position for this shape, so there is no box
@@ -6926,6 +6969,7 @@ function syncBar() {
   // slide's and the shape's own controls and arranging all step aside
   // until the typing ends, and the text group shows everything it has.
   const textMode = !!typing;
+  if (frameEl) paintFrame();
   $("fmtBar").classList.toggle("textMode", textMode);
   // Which controls show changes how wide the bar is: re-mark its edges
   // once this update has been laid out.
@@ -6941,6 +6985,10 @@ function syncBar() {
   $("fgShape").hidden = textMode || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));
   $("fgText").hidden = !hasText;
   $("fgArrange").hidden = textMode || !selectedId;
+  // A picture is sized and turned by its handles, so it has no Arrange
+  // button. Its order and mirroring are under Shape. Several at once keep
+  // the button, which is where they are grouped.
+  $("fbArrange").hidden = picked.size === 1 && !!picked1 && picked1.kind === "pic";
   setBar("fbBgBar", lastBgHex);
   if (info) {
     const fill = info.fill && info.fill.resolved;
@@ -7414,24 +7462,276 @@ function moveOp(id, off, ext) {
 function boxOf(id) {
   const s = slideShapes.find((x) => x.id === id);
   const x = s && s.info && s.info.xfrm;
-  return x && x.off && x.ext
-    ? { id, kind: s.kind, off: { x: x.off.x, y: x.off.y }, ext: { cx: x.ext.cx, cy: x.ext.cy } }
-    : null;
+  if (!x || !x.off || !x.ext) return null;
+  return {
+    id, kind: s.kind, off: { x: x.off.x, y: x.off.y }, ext: { cx: x.ext.cx, cy: x.ext.cy },
+    deg: (x.rot_60kdeg || 0) / 60000, flipH: !!x.flip_h, flipV: !!x.flip_v,
+    preset: s.info.geometry ? s.info.geometry.preset : null, frame: s.info.frame,
+  };
 }
 
-/// The size a box being resized by its corner has now. A PICTURE keeps its
-/// proportions: dragging its corner makes it bigger or smaller, the way
-/// every editor treats a picture, and never squashes it. Whichever way the
-/// pointer has gone further decides the scale.
-function resizedExt(it, d) {
-  let cx = Math.max(slideCx / 100, it.ext.cx + d.dx);
-  let cy = Math.max(slideCy / 100, it.ext.cy + d.dy);
-  if (it.kind === "pic" && it.ext.cx > 0 && it.ext.cy > 0) {
-    const k = Math.max(cx / it.ext.cx, cy / it.ext.cy);
-    cx = it.ext.cx * k;
-    cy = it.ext.cy * k;
+// --- Handles -----------------------------------------------------------------
+//
+// Resizing and turning, as slide editors do it: a square on each corner and
+// each side, a circle on a stem to turn. The arithmetic is in the shape's
+// own axes, so a turned or mirrored shape grows the way it is pulled and
+// the side opposite the one held stays where it is.
+
+/// Which way each square pulls: -1, 0 or 1 across and down the shape.
+const HANDLE_AT = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];
+/// Turning holds at every one of these, from this many degrees either side.
+const SNAP_EVERY = 45, SNAP_WITHIN = 6;
+let frameEl = null;
+
+function wholeTurn(deg) { return ((deg % 360) + 360) % 360; }
+
+/// A vector turned clockwise on the screen by `deg`.
+function turned(x, y, deg) {
+  const a = deg * Math.PI / 180;
+  return { x: x * Math.cos(a) - y * Math.sin(a), y: x * Math.sin(a) + y * Math.cos(a) };
+}
+
+function centreOf(it) { return { x: it.off.x + it.ext.cx / 2, y: it.off.y + it.ext.cy / 2 }; }
+
+/// A straight line is its two ends, and is edited by them.
+function isStraightLine(it) { return it.preset === "line" || it.preset === "straightConnector1"; }
+
+/// The ends of a straight line, where they are on the slide.
+function lineEnds(it) {
+  const c = centreOf(it);
+  return [-1, 1].map((end) => {
+    const v = turned(end * (it.flipH ? -1 : 1) * it.ext.cx / 2, end * (it.flipV ? -1 : 1) * it.ext.cy / 2, it.deg);
+    return { x: c.x + v.x, y: c.y + v.y };
+  });
+}
+
+/// The box a resize has reached. `d.hx`/`d.hy` is the handle, `d.dx`/`d.dy`
+/// how far the pointer has gone. A PICTURE keeps its proportions by its
+/// corners and stretches by its sides; Shift swaps that for a corner, and
+/// gives any other shape's corner proportions to keep.
+function reshapedBox(it, d) {
+  const pull = turned(d.dx, d.dy, -it.deg);
+  const w0 = it.ext.cx, h0 = it.ext.cy;
+  const least = slideCx / 100;
+  let w = d.hx ? Math.max(Math.min(w0, least), w0 + d.hx * pull.x) : w0;
+  let h = d.hy ? Math.max(Math.min(h0, least), h0 + d.hy * pull.y) : h0;
+  if (d.hx && d.hy && w0 > 0 && h0 > 0 && (it.kind === "pic") !== !!d.shift) {
+    // The nearest point to the pointer on the box's own diagonal.
+    const reach = ((w0 + d.hx * pull.x) * w0 + (h0 + d.hy * pull.y) * h0) / (w0 * w0 + h0 * h0);
+    const k = Math.max(Math.min(1, least / Math.min(w0, h0)), reach);
+    w = w0 * k;
+    h = h0 * k;
   }
-  return { cx, cy };
+  const c = centreOf(it);
+  const shift = turned(d.hx * (w - w0) / 2, d.hy * (h - h0) / 2, it.deg);
+  return { ...it, off: { x: c.x + shift.x - w / 2, y: c.y + shift.y - h / 2 }, ext: { cx: w, cy: h } };
+}
+
+/// The box a turn has reached: held at 0, 45, 90... unless Alt is down;
+/// Shift goes in steps of 15.
+function turnedBox(it, d) {
+  let deg = wholeTurn(it.deg + d.turn);
+  if (d.shift) deg = wholeTurn(Math.round(deg / 15) * 15);
+  else if (!d.alt) {
+    const held = Math.round(deg / SNAP_EVERY) * SNAP_EVERY;
+    if (Math.abs(deg - held) <= SNAP_WITHIN) deg = wholeTurn(held);
+  }
+  return { ...it, deg };
+}
+
+/// The box a line has once one of its ends has been dragged.
+function endMovedBox(it, d) {
+  const ends = lineEnds(it);
+  const fixed = ends[1 - d.end];
+  let vx = ends[d.end].x + d.dx - fixed.x, vy = ends[d.end].y + d.dy - fixed.y;
+  if (!d.alt) {
+    const way = Math.atan2(vy, vx) * 180 / Math.PI;
+    const held = Math.round(way / SNAP_EVERY) * SNAP_EVERY;
+    if (d.shift || Math.abs(way - held) <= SNAP_WITHIN / 2) {
+      const len = Math.hypot(vx, vy), a = held * Math.PI / 180;
+      vx = Math.round(len * Math.cos(a));
+      vy = Math.round(len * Math.sin(a));
+    }
+  }
+  const moving = { x: fixed.x + vx, y: fixed.y + vy };
+  const [a, b] = d.end === 0 ? [moving, fixed] : [fixed, moving];
+  return {
+    ...it, deg: 0, flipH: b.x < a.x, flipV: b.y < a.y,
+    off: { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) },
+    // The op takes no size of zero: a level line is one EMU high.
+    ext: { cx: Math.max(1, Math.abs(b.x - a.x)), cy: Math.max(1, Math.abs(b.y - a.y)) },
+  };
+}
+
+/// Where a drag has one of its boxes now.
+function draggedBox(it, d) {
+  if (d.mode === "size") return reshapedBox(it, d);
+  if (d.mode === "turn") return turnedBox(it, d);
+  if (d.mode === "end") return endMovedBox(it, d);
+  return { ...it, off: { x: it.off.x + d.dx, y: it.off.y + d.dy } };
+}
+
+/// What has to be written for the box a handle left. Its turning and
+/// mirroring go along: a placeholder placed by its layout gets a transform
+/// of its own here, and would lose them otherwise.
+function reshapeOp(it) {
+  const built = moveOp(it.id, it.off, { cx: Math.max(1, it.ext.cx), cy: Math.max(1, it.ext.cy) });
+  Object.assign(built.set_shape_transform, {
+    rot_60kdeg: Math.round(wholeTurn(it.deg) * 60000), flip_h: it.flipH, flip_v: it.flipV,
+  });
+  return built;
+}
+
+/// Put a box of chrome where a shape's box is. One too thin to press is
+/// given height (or width) about its own middle.
+function placeBox(el, box, thinH, thinV) {
+  el.style.left = (100 * (box.off.x + (thinV ? box.ext.cx / 2 : 0)) / slideCx) + "%";
+  el.style.top = (100 * (box.off.y + (thinH ? box.ext.cy / 2 : 0)) / slideCy) + "%";
+  el.style.width = (thinV ? 0 : 100 * box.ext.cx / slideCx) + "%";
+  el.style.height = (thinH ? 0 : 100 * box.ext.cy / slideCy) + "%";
+  el.style.transform = box.deg ? `rotate(${box.deg}deg)` : "";
+  el.classList.toggle("thinH", !!thinH);
+  el.classList.toggle("thinV", !!thinV);
+}
+
+function frameLayer() {
+  if (frameEl) return frameEl;
+  frameEl = textNode("div", "frame", "");
+  frameEl.hidden = true;
+  for (let i = 0; i < HANDLE_AT.length; i++) {
+    const square = textNode("span", "handle", "");
+    square.addEventListener("pointerdown", (e) => frameDown(e, i));
+    frameEl.append(square);
+  }
+  const knob = textNode("span", "knob", "");
+  knob.title = "Drag to rotate. It holds at 0, 45, 90\u2026 degrees (Alt: freely; Shift: steps of 15)";
+  knob.addEventListener("pointerdown", (e) => frameDown(e, "turn"));
+  frameEl.append(knob);
+  frameEl.addEventListener("click", (e) => e.stopPropagation());
+  return frameEl;
+}
+
+/// Draw the handles round the one selected shape, or round where a drag
+/// has it.
+function paintFrame() {
+  const el = frameLayer();
+  const d = drag;
+  const it = picked.size === 1 && selectedId && !typing ? boxOf(selectedId) : null;
+  const top = it && slideShapes.find((x) => x.id === it.id);
+  // A table's size comes from its columns and rows, so stretching its
+  // frame would change nothing; and a piece of a group goes with the group.
+  if (!it || top.depth !== 0 || (it.kind === "graphicFrame" && it.frame === "table")) {
+    el.hidden = true;
+    return;
+  }
+  const dragged = d && d.moved && !d.toggle && d.items[0] && d.items[0].id === it.id;
+  const now = dragged ? draggedBox(d.items[0], d) : it;
+  el.hidden = false;
+  const line = isStraightLine(it);
+  const thinH = now.ext.cy < slideCy / 100, thinV = now.ext.cx < slideCx / 100;
+  placeBox(el, now, thinH, thinV);
+  // While a handle is held, which ones show and where the knob is stay put.
+  if (dragged && d.mode && !line) return;
+
+  const r = $("overlay").getBoundingClientRect();
+  const w = now.ext.cx / slideCx * r.width, h = now.ext.cy / slideCy * r.height;
+  const squares = el.querySelectorAll(".handle");
+  HANDLE_AT.forEach(([hx, hy], i) => {
+    const square = squares[i];
+    let at = [hx, hy], show;
+    if (line) {
+      const sign = i === 0 ? -1 : 1;
+      at = [sign * (now.flipH ? -1 : 1), sign * (now.flipV ? -1 : 1)];
+      if (thinH) at[1] = 0;
+      if (thinV) at[0] = 0;
+      show = i < 2;
+    } else if (thinH || thinV) {
+      show = thinH ? hy === 0 : hx === 0;
+    } else if (hx && hy) {
+      // A shape too small for four corners keeps the two that oppose.
+      show = w >= 22 || h >= 22 || hx === hy;
+    } else {
+      show = hx ? h >= 34 : w >= 34;
+    }
+    square.hidden = !show;
+    square.classList.toggle("round", line);
+    square.style.left = (50 + 50 * at[0]) + "%";
+    square.style.top = (50 + 50 * at[1]) + "%";
+    const way = Math.atan2(hx, -hy) * 180 / Math.PI + now.deg;
+    const which = ((Math.round(way / 45) % 4) + 4) % 4;
+    square.style.cursor = line ? "" : ["ns", "nesw", "ew", "nwse"][which] + "-resize";
+    square.title = line ? "Drag this end of the line" : hx && hy ? "Drag to resize" : "Drag to stretch";
+  });
+
+  const knob = el.querySelector(".knob");
+  // PowerPoint's own charts, tables and diagrams do not turn.
+  knob.hidden = line || it.kind === "graphicFrame";
+  if (knob.hidden) return;
+  const stage = $("stage").getBoundingClientRect();
+  const c = centreOf(now);
+  const cx = r.left + c.x / slideCx * r.width, cy = r.top + c.y / slideCy * r.height;
+  const high = Math.max(h, thinH ? 14 : 0) / 2 + 25;
+  const inView = (sign) => {
+    const v = turned(0, sign * high, now.deg);
+    const x = cx + v.x, y = cy + v.y;
+    return x >= stage.left + 10 && x <= stage.right - 10 && y >= stage.top + 10 && y <= stage.bottom - 10;
+  };
+  const above = inView(-1);
+  const below = !above && inView(1);
+  knob.classList.toggle("below", below);
+  knob.classList.toggle("inside", !above && !below);
+}
+
+/// Take hold of a handle (its index in HANDLE_AT) or of the knob ("turn").
+function frameDown(e, which) {
+  if (e.button !== 0 || !selectedId) return;
+  const it = boxOf(selectedId);
+  if (!it) return;
+  hitPress = true;
+  closePops();
+  e.preventDefault();
+  const box = $("overlay").getBoundingClientRect();
+  const mode = which === "turn" ? "turn" : isStraightLine(it) ? "end" : "size";
+  drag = {
+    id: it.id, mode, group: false, was: true, moved: false, items: [it],
+    x0: e.clientX, y0: e.clientY, w: box.width, h: box.height, dx: 0, dy: 0,
+    hx: mode === "size" ? HANDLE_AT[which][0] : 0, hy: mode === "size" ? HANDLE_AT[which][1] : 0,
+    end: which === 0 ? 0 : 1, turn: 0, shift: e.shiftKey, alt: e.altKey,
+  };
+  if (mode === "turn") {
+    const c = centreOf(it);
+    drag.cx = box.left + c.x / slideCx * box.width;
+    drag.cy = box.top + c.y / slideCy * box.height;
+    drag.a0 = Math.atan2(e.clientY - drag.cy, e.clientX - drag.cx);
+    document.body.classList.add("turning");
+    showAngle(drag, e.clientX, e.clientY);
+  }
+}
+
+/// The angle, by the pointer, for as long as the knob is held.
+function showAngle(d, x, y) {
+  const tip = $("angleTip");
+  const deg = Math.round(wholeTurn(turnedBox(d.items[0], d).deg)) % 360;
+  tip.textContent = `${deg}\u00b0`;
+  tip.classList.toggle("snapped", deg % SNAP_EVERY === 0);
+  tip.hidden = false;
+  tip.style.left = Math.min(x + 16, window.innerWidth - 54) + "px";
+  tip.style.top = Math.min(y + 16, window.innerHeight - 30) + "px";
+}
+
+function endTurning() {
+  $("angleTip").hidden = true;
+  document.body.classList.remove("turning");
+}
+
+/// Esc while dragging: everything back where it was.
+function cancelDrag() {
+  drag = null;
+  endTurning();
+  proofMoving = null;
+  setTimeout(() => { hitPress = false; }, 0);
+  paintOverlay();
+  paintProof();
 }
 
 function hitDown(e, id) {
@@ -7449,7 +7749,7 @@ function hitDown(e, id) {
   const box = $("overlay").getBoundingClientRect();
   const group = picked.has(id) && picked.size > 1;
   drag = {
-    id, size: e.target.classList.contains("grip"), group,
+    id, mode: null, group,
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
     was: selectedId === id && picked.size === 1, moved: false,
     items: (group ? [...picked] : [id]).map(boxOf).filter(Boolean),
@@ -7463,7 +7763,13 @@ function dragMove(e) {
   const d = drag;
   if (!d || d.toggle || d.items.length === 0 || d.w <= 0 || d.h <= 0) return;
   const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
-  if (!d.moved && Math.hypot(dx, dy) < 4) return;
+  d.shift = e.shiftKey;
+  d.alt = e.altKey;
+  if (!d.moved && Math.hypot(dx, dy) < (d.mode ? 2 : 4)) return;
+  if (d.mode === "turn") {
+    d.turn = (Math.atan2(e.clientY - d.cy, e.clientX - d.cx) - d.a0) * 180 / Math.PI;
+    showAngle(d, e.clientX, e.clientY);
+  }
   if (!d.moved) {
     proofMoving = new Set(d.items.map((it) => it.id));
     paintProof();
@@ -7481,15 +7787,10 @@ function paintDrag() {
   for (const it of d.items) {
     const el = $("overlay").querySelector(`.hit[data-id="${it.id}"]`);
     if (!el) continue;
-    if (d.size) {
-      const ext = resizedExt(it, d);
-      el.style.width = (100 * ext.cx / slideCx) + "%";
-      el.style.height = (100 * ext.cy / slideCy) + "%";
-    } else {
-      el.style.left = (100 * (it.off.x + d.dx) / slideCx) + "%";
-      el.style.top = (100 * (it.off.y + d.dy) / slideCy) + "%";
-    }
+    const now = draggedBox(it, d);
+    placeBox(el, now, now.ext.cy < slideCy / 100, now.ext.cx < slideCx / 100);
   }
+  paintFrame();
 }
 
 async function dragEnd() {
@@ -7497,13 +7798,14 @@ async function dragEnd() {
   const d = drag;
   drag = null;
   if (!d) return;
+  endTurning();
   setTimeout(() => { hitPress = false; }, 0);
   if (d.toggle) return;
   if (!d.moved) {
     // A click on one of several selected shapes: that one alone. A click
     // on the shape that was already the only selection: type in it.
     if (d.group) { selectShape(d.id); return; }
-    if (d.size) return;
+    if (d.mode) return;
     // A click on marked words offers their fix, whether or not the shape
     // was selected; its menu leads on to typing, as a double-click does.
     const marked = proofAt(d.id, d.x0, d.y0);
@@ -7513,11 +7815,27 @@ async function dragEnd() {
     } else if (d.was) typeAt(d.id, d.x0, d.y0);
     return;
   }
-  const ops = d.items.map((it) => {
-    if (!d.size) return moveOp(it.id, { x: it.off.x + d.dx, y: it.off.y + d.dy }, it.ext);
-    return moveOp(it.id, it.off, resizedExt(it, d));
+  const now = d.items.map((it) => draggedBox(it, d));
+  const ops = now.map((it) => (d.mode ? reshapeOp(it) : moveOp(it.id, it.off, it.ext)));
+  // The outline stays where it was let go until the slide has been drawn
+  // again, and goes back if the engine would not have it.
+  const before = now.map((it) => {
+    const x = slideShapes.find((s) => s.id === it.id).info.xfrm;
+    const was = { ...x };
+    Object.assign(x, {
+      off: { ...it.off }, ext: { ...it.ext },
+      rot_60kdeg: Math.round(wholeTurn(it.deg) * 60000), flip_h: it.flipH, flip_v: it.flipV,
+    });
+    return [x, was];
   });
-  if (ops.length) await postEdit({ ops }, d.size ? "resize" : "move");
+  paintOverlay();
+  if (ops.length) {
+    const label = d.mode === "turn" ? "rotate" : d.mode ? "resize" : "move";
+    if (!(await postEdit({ ops }, label))) {
+      for (const [x, was] of before) Object.assign(x, was);
+      paintOverlay();
+    }
+  }
   proofMoving = null;
   paintProof();
 }
@@ -10269,6 +10587,8 @@ $("typeBox").addEventListener("paste", (e) => {
   });
 });
 window.addEventListener("pointermove", dragMove);
+// Which handles fit, and where the knob has room, depend on the size of things.
+window.addEventListener("resize", () => paintOverlay());
 window.addEventListener("pointerup", dragEnd);
 window.addEventListener("pointercancel", dragEnd);
 window.addEventListener("resize", () => { closePops(); layoutTypeBox(); });
@@ -10364,6 +10684,11 @@ document.addEventListener("keydown", (e) => {
       choices[(at + choices.length) % choices.length].focus();
       e.preventDefault();
     }
+    return;
+  }
+  if (e.key === "Escape" && drag && drag.moved) {
+    cancelDrag();
+    e.preventDefault();
     return;
   }
   // Presentation mode owns the keyboard while it is up.
