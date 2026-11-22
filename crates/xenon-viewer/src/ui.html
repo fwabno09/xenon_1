@@ -963,14 +963,17 @@
 
   /* Spelling and grammar lines: editor chrome over the slide's picture,
      never in it, and never in the slide show. */
-  #proofLayer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
+  #proofLayer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; container-type: size; }
   #proofLayer[hidden], #canvasWrap.previewing #proofLayer { display: none; }
   .proofBox { position: absolute; transform-origin: 0 0; min-width: 5px; }
   .proofBox::after {
-    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 4px;
+    /* Sized to the words: on a small slide, or under small text, a wave of
+       a fixed size was as tall as the letters and struck them out. */
+    --wh: clamp(1.5px, var(--wave-size, 4px), 4px);
+    content: ""; position: absolute; left: 0; right: 0; top: 100%; height: var(--wh);
     background:
-      linear-gradient(45deg, transparent 38%, var(--wave) 38% 62%, transparent 62%) 0 0 / 8px 4px,
-      linear-gradient(135deg, transparent 38%, var(--wave) 38% 62%, transparent 62%) 4px 0 / 8px 4px;
+      linear-gradient(45deg, transparent 34%, var(--wave) 34% 66%, transparent 66%) 0 0 / calc(2 * var(--wh)) var(--wh),
+      linear-gradient(135deg, transparent 34%, var(--wave) 34% 66%, transparent 66%) var(--wh) 0 / calc(2 * var(--wh)) var(--wh);
     background-repeat: repeat-x;
   }
   .proofBox.spelling { --wave: #e5231b; }
@@ -5184,6 +5187,8 @@ function paintProof() {
       line.style.top = (100 * b.y / slideCy) + "%";
       line.style.width = (100 * b.w / slideCx) + "%";
       line.style.height = (100 * b.h / slideCy) + "%";
+      // A wave is about a seventh of the line of text it is under.
+      line.style.setProperty("--wave-size", (14 * b.h / slideCy) + "cqh");
       if (b.deg) line.style.transform = `rotate(${b.deg}deg)`;
       lines.push(line);
     }
