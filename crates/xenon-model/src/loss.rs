@@ -886,6 +886,12 @@ pub enum EditOpKind {
     /// [`EditOpKind::ShapeShadowSet`], which has never covered
     /// `a:softEdge`.
     ShapeSoftEdgeSet,
+    /// [`crate::edit::set_picture_crop_and_reserialize_recording`].
+    /// Contract: `a:srcRect` inserted or removed under the target
+    /// picture's own `p:blipFill`, or its `@l`/`@t`/`@r`/`@b` changed.
+    /// Nothing else of `p:blipFill` -- the image reference above all --
+    /// is covered: a crop that moved `a:blip` would be reported.
+    PictureCropSet,
     /// [`crate::edit::set_slide_show_and_reserialize_recording`].
     /// Contract: an attribute add/change on the slide's own
     /// `p:sld@show` -- one attribute on the part's root element, one
@@ -3529,6 +3535,14 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == effect_lst
                     && (inserted_tag("a:softEdge") || removed_tag("a:softEdge")))
                 || (delta.path == soft_edge && attr_touch("rad"))
+        }
+        EditOpKind::PictureCropSet => {
+            let blip_fill = format!("{target_path}/p:blipFill#0");
+            let src_rect = format!("{blip_fill}/a:srcRect#0");
+            (delta.path == blip_fill
+                && (inserted_tag("a:srcRect") || removed_tag("a:srcRect")))
+                || (delta.path == src_rect
+                    && (attr_touch("l") || attr_touch("t") || attr_touch("r") || attr_touch("b")))
         }
         EditOpKind::ShapeIdentitySet => {
             is_own_cnvpr(target_path, &delta.path)

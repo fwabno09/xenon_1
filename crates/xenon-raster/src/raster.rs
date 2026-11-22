@@ -199,6 +199,71 @@ fn i32_px(emu: i64) -> Option<i32> {
     i32::try_from(emu_to_px(emu)).ok()
 }
 
+/// A picture's WHOLE image, uncropped, as a PNG no larger than
+/// `max_edge` pixels on its longer side -- what an editor's crop view
+/// shows faintly round the part the frame keeps.
+///
+/// The same decoders the slide renderer uses (PNG, JPEG, GIF, WMF), so
+/// the crop view shows what the slide draws; `grayscale` applies the
+/// picture's own `a:grayscl`. Shrunk by averaging whole source pixels
+/// into each output pixel. `None` when no decoder recognises the bytes:
+/// the slide paints a placeholder for those, and there is no image to
+/// show round it.
+#[must_use]
+pub fn source_image_png(raw_bytes: &[u8], grayscale: bool, max_edge: u32) -> Option<Vec<u8>> {
+    let mut img = crate::image::decode_png(raw_bytes)
+        .or_else(|| crate::image::decode_jpeg(raw_bytes))
+        .or_else(|| crate::image::decode_gif(raw_bytes))
+        .or_else(|| crate::wmf::decode_wmf(raw_bytes))?;
+    if grayscale {
+        crate::image::apply_grayscale(&mut img.premultiplied_rgba);
+    }
+    let (w, h) = (img.width.max(1), img.height.max(1));
+    let longer = w.max(h);
+    let max_edge = max_edge.max(1);
+    let (ow, oh) = if longer > max_edge {
+        let k = f64::from(max_edge) / f64::from(longer);
+        (
+            ((f64::from(w) * k).round() as u32).max(1),
+            ((f64::from(h) * k).round() as u32).max(1),
+        )
+    } else {
+        (w, h)
+    };
+    let src = &img.premultiplied_rgba;
+    let mut out = vec![0_u8; (ow * oh * 4) as usize];
+    for oy in 0..oh {
+        let y0 = (u64::from(oy) * u64::from(h) / u64::from(oh)) as u32;
+        let y1 = ((u64::from(oy + 1) * u64::from(h)).div_ceil(u64::from(oh)) as u32).max(y0 + 1);
+        for ox in 0..ow {
+            let x0 = (u64::from(ox) * u64::from(w) / u64::from(ow)) as u32;
+            let x1 =
+                ((u64::from(ox + 1) * u64::from(w)).div_ceil(u64::from(ow)) as u32).max(x0 + 1);
+            let mut acc = [0_u64; 4];
+            let mut n = 0_u64;
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        *a += u64::from(src.get(i + c).copied().unwrap_or(0));
+                    }
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let px = [acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n];
+            // Back to straight alpha, which is what a PNG holds.
+            let a = px[3];
+            let o = ((oy * ow + ox) * 4) as usize;
+            for c in 0..3 {
+                out[o + c] = if a == 0 { 0 } else { ((px[c] * 255 + a / 2) / a).min(255) as u8 };
+            }
+            out[o + 3] = a as u8;
+        }
+    }
+    encode_png(ow, oh, &out).ok()
+}
+
 fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterError> {
     let mut buf = Vec::new();
     {

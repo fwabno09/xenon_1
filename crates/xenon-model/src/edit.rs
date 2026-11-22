@@ -488,6 +488,7 @@ use crate::tree::{
     AlignKind, FillChoiceKind, Paragraph, Picture, PointEmu, Run, RunProps, Shape, ShapeNode,
     ShapeTree, SizeEmu, Xfrm,
 };
+use crate::tree::SrcRect;
 // Own cluster, own line -- same "avoid editing an existing, actively
 // shared import list mid-line" posture the bullet/hyperlink/ChangeSet
 // clusters below already state for themselves. [`GraphicFrame`] and
@@ -801,6 +802,24 @@ pub enum EditError {
         shape_id: ObjectId,
         radius_emu: i64,
     },
+    /// `set_picture_crop` named an object that is not a picture
+    /// (`p:pic`). A shape filled with a picture keeps its crop in a
+    /// different place, and this op does not reach it.
+    NotAPicture { shape_id: ObjectId },
+    /// `set_picture_crop` was given a crop that leaves nothing of the
+    /// picture (the two sides of one axis meet), or reaches more than
+    /// ten times the picture's own size past an edge.
+    InvalidCrop {
+        shape_id: ObjectId,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+    },
+    /// `set_picture_crop` on a TILED picture (`a:tile`). There a source
+    /// rectangle does not cut the picture's edges the way a crop is
+    /// understood to, so it is refused rather than written.
+    PictureIsTiled { shape_id: ObjectId },
     /// `set_shape_adjust` named a guide the shape's own preset does not
     /// define. Written, it would be a `<a:gd>` no consumer reads; this
     /// engine says so instead of reporting a success nothing acts on.
@@ -1724,6 +1743,28 @@ impl core::fmt::Display for EditError {
                 "shape {} has no solid {} colour of its own to make transparent",
                 shape_id.to_hex(),
                 if *line { "outline" } else { "fill" }
+            ),
+            EditError::NotAPicture { shape_id } => write!(
+                f,
+                "object {} is not a picture (p:pic), so it has no crop of its own",
+                shape_id.to_hex()
+            ),
+            EditError::InvalidCrop {
+                shape_id,
+                l,
+                t,
+                r,
+                b,
+            } => write!(
+                f,
+                "picture {}: crop l={l} t={t} r={r} b={b} (thousandths of a percent) leaves \
+                 nothing of the picture or reaches more than ten times its size past an edge",
+                shape_id.to_hex()
+            ),
+            EditError::PictureIsTiled { shape_id } => write!(
+                f,
+                "picture {} is tiled (a:tile); a crop is not written to a tiled picture",
+                shape_id.to_hex()
             ),
             EditError::InvalidSoftEdgeRadius {
                 shape_id,
@@ -7217,6 +7258,130 @@ pub fn set_shape_soft_edge_and_reserialize_recording(
         Some(shape_pr_node_path(shape_id, "/effectLst/softEdge")),
     )?;
     Ok((final_bytes, changeset))
+}
+
+// ------------------------------------------------------ picture-crop edit path
+
+/// The furthest a crop side may reach PAST the picture's own edge, in
+/// thousandths of a percent: ten times the picture's size. ECMA puts no
+/// bound on `a:srcRect`'s sides; this one only keeps a slip of the
+/// mouse from writing a number no editor would.
+pub const CROP_MIN_PCT1000: i32 = -1_000_000;
+
+/// The least of the picture a crop must leave on each axis, in
+/// thousandths of a percent (0.1%).
+pub const CROP_MIN_KEPT_PCT1000: i32 = 100;
+
+/// **Crop one picture** -- write `p:pic/p:blipFill/a:srcRect`, the part
+/// of the picture's own image the frame shows.
+///
+/// Each side is measured inward from that edge of the IMAGE, in
+/// thousandths of a percent of its width (`l`, `r`) or height (`t`,
+/// `b`); a negative side reaches past the image (PowerPoint draws the
+/// gap empty). All four zero REMOVES the element, which is how an
+/// uncropped picture is written.
+///
+/// **Only `a:srcRect` moves.** The frame (`a:xfrm`) is the caller's to
+/// set in the same transaction -- cropping the left edge in by a fifth
+/// both trims the image and moves the frame's left edge, and those are
+/// two separate facts in the file. Everything else of `p:blipFill`
+/// (`a:blip` and its effects, `a:stretch`, `@dpi`, `@rotWithShape`) is
+/// kept byte for byte; the splice touches only the element itself.
+///
+/// # Errors
+///
+/// [`EditError::NotAPicture`] for any other kind of object;
+/// [`EditError::InvalidCrop`] for a crop that leaves less than
+/// [`CROP_MIN_KEPT_PCT1000`] on an axis or reaches past
+/// [`CROP_MIN_PCT1000`]; [`EditError::PictureIsTiled`] for a tiled
+/// picture; plus the usual lookup, package and XML errors.
+pub fn set_picture_crop_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    shape_id: ObjectId,
+    crop: SrcRect,
+) -> Result<(Vec<u8>, ChangeSet), EditError> {
+    let SrcRect {
+        l_pct1000: l,
+        t_pct1000: t,
+        r_pct1000: r,
+        b_pct1000: b,
+    } = crop;
+    let kept = |a: i32, z: i32| 100_000_i64 - i64::from(a) - i64::from(z);
+    if [l, t, r, b].iter().any(|&v| v < CROP_MIN_PCT1000)
+        || kept(l, r) < i64::from(CROP_MIN_KEPT_PCT1000)
+        || kept(t, b) < i64::from(CROP_MIN_KEPT_PCT1000)
+    {
+        return Err(EditError::InvalidCrop {
+            shape_id,
+            l,
+            t,
+            r,
+            b,
+        });
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(part_name))
+        .ok_or_else(|| EditError::PartNotFound {
+            name: part_name.to_string(),
+        })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let node = find_any_node(&lifted.tree.shapes, shape_id)
+        .ok_or(EditError::ShapeNotFound { shape_id })?;
+    let ShapeNode::Picture(picture) = node else {
+        return Err(EditError::NotAPicture { shape_id });
+    };
+    let blip_fill = child_element_named(&tree, picture.at.node, b"blipFill").ok_or_else(|| {
+        EditError::Internal {
+            detail: format!("{part_name}: picture {} has no p:blipFill", shape_id.to_hex()),
+        }
+    })?;
+    if child_element_named(&tree, blip_fill, b"tile").is_some() {
+        return Err(EditError::PictureIsTiled { shape_id });
+    }
+
+    let new_blip_fill = crate::emit::blip_fill_with_crop(&tree, blip_fill, crop);
+    let new_part_bytes = splice_node(&tree, blip_fill, &new_blip_fill);
+
+    let final_bytes = reassemble_with_edited_part(
+        pptx_bytes,
+        &inventory,
+        &opc_limits,
+        part_name,
+        &new_part_bytes,
+    )?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.record_touch(
+        part_name,
+        Some(format!("/pic[{}]/blipFill/srcRect", shape_id.to_hex())),
+    )?;
+    Ok((final_bytes, changeset))
+}
+
+/// The first element child of `node` whose LOCAL name is `local`.
+fn child_element_named(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children.iter().copied().find(|&c| {
+        matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_name(name) == local)
+    })
 }
 
 // ----------------------------------------------------- slide-level edit paths

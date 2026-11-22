@@ -429,6 +429,8 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "distribute_shapes",
     // What formatting PART of a run is made of: split it, then style a half.
     "split_run",
+    // 0.24: the crop tool -- which part of a picture's image its frame shows.
+    "set_picture_crop",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -772,7 +774,10 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// which takes the run's highlight off. Until now a highlight, once set,
 /// could only be recoloured. A new VALUE an existing op accepts, and the
 /// version moves for the reason 0.20's did: an older engine refuses it.
-pub(crate) const OP_SET_VERSION: &str = "0.23";
+///
+/// **0.23** adds `set_theme`, and **0.24** `set_picture_crop`: which part
+/// of a picture's own image its frame shows (`p:blipFill/a:srcRect`).
+pub(crate) const OP_SET_VERSION: &str = "0.24";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -1003,6 +1008,15 @@ pub(crate) enum TxnOp {
         op: ArrangeOp,
         targets: Vec<String>,
         to_slide: bool,
+    },
+    /// `set_picture_crop{target, l, t, r, b}` — which part of a
+    /// picture's own image its frame shows: each side inward from that
+    /// edge of the image, in thousandths of a percent; all four `0`
+    /// removes the crop.
+    SetPictureCrop {
+        target: String,
+        shape_hex: String,
+        crop: xenon_model::tree::SrcRect,
     },
     /// `set_shape_soft_edge{target, radius_emu}` — feather the
     /// shape's outline; `null` removes the effect.
@@ -1557,6 +1571,7 @@ impl TxnOp {
             TxnOp::SetSlideNotes { .. } => "set_slide_notes",
             TxnOp::ArrangeShapes { op, .. } => op.name(),
             TxnOp::SetShapeSoftEdge { .. } => "set_shape_soft_edge",
+            TxnOp::SetPictureCrop { .. } => "set_picture_crop",
             TxnOp::SetShapeAdjust { .. } => "set_shape_adjust",
             TxnOp::SetShapeIdentity { op, .. } => op.name(),
             TxnOp::SetShapeGeometry { .. } => "set_shape_geometry",
@@ -1599,6 +1614,7 @@ impl TxnOp {
             | TxnOp::SetBodyAttr { target, .. }
             | TxnOp::SetLineAttr { target, .. }
             | TxnOp::SetShapeSoftEdge { target, .. }
+            | TxnOp::SetPictureCrop { target, .. }
             | TxnOp::SetShapeAlpha { target, .. }
             | TxnOp::SetShapeAdjust { target, .. }
             | TxnOp::SetShapeIdentity { target, .. }
@@ -1725,6 +1741,7 @@ impl TxnOp {
             | TxnOp::SetBodyAttr { shape_hex, .. }
             | TxnOp::SetLineAttr { shape_hex, .. }
             | TxnOp::SetShapeSoftEdge { shape_hex, .. }
+            | TxnOp::SetPictureCrop { shape_hex, .. }
             | TxnOp::SetShapeAlpha { shape_hex, .. }
             | TxnOp::SetShapeAdjust { shape_hex, .. }
             | TxnOp::SetShapeIdentity { shape_hex, .. }
@@ -2024,6 +2041,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_shape_geometry" => parse_set_shape_geometry(index, body),
         "set_shape_adjust" => parse_set_shape_adjust(index, body),
         "set_shape_soft_edge" => parse_set_shape_soft_edge(index, body),
+        "set_picture_crop" => parse_set_picture_crop(index, body),
         "set_slide_size" => parse_set_slide_size(index, body),
         "set_theme" => parse_set_theme(index, body),
         "set_slide_hidden" => parse_set_slide_hidden(index, body),
@@ -3413,6 +3431,45 @@ fn parse_set_shape_soft_edge(index: usize, body: &str) -> Result<TxnOp, XnError>
         target,
         shape_hex,
         radius_emu,
+    })
+}
+
+/// `set_picture_crop{target, l, t, r, b}`.
+///
+/// **All four sides are required.** The op states the whole crop, not a
+/// change to one side of it, so a missing side would be a guess; `0`
+/// leaves a side uncropped. Each must fit an `ST_Percentage` (`i32`);
+/// whether the crop leaves anything of the picture is the write
+/// primitive's check, made where the picture is known.
+fn parse_set_picture_crop(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "set_picture_crop";
+    let fields = op_body_fields(index, OP, body)?;
+    let target = required_string(index, OP, &fields, "target")?;
+    let shape_hex = parse_shape_target(&target)?;
+    let side = |key: &str| -> Result<i32, XnError> {
+        let v = integer_field(index, OP, &fields, key)?.ok_or_else(|| {
+            invalid_arg(&format!(
+                "ops[{index}].{OP} has no \"{key}\" field (0 leaves that side uncropped)"
+            ))
+        })?;
+        i32::try_from(v).map_err(|_| {
+            XnError::new(
+                XnCode::Range,
+                OP,
+                format!("E_RANGE: {OP} target {target}: {key} {v} does not fit ST_Percentage"),
+            )
+        })
+    };
+    let crop = xenon_model::tree::SrcRect {
+        l_pct1000: side("l")?,
+        t_pct1000: side("t")?,
+        r_pct1000: side("r")?,
+        b_pct1000: side("b")?,
+    };
+    Ok(TxnOp::SetPictureCrop {
+        target,
+        shape_hex,
+        crop,
     })
 }
 
@@ -5276,6 +5333,8 @@ mod tests {
                 "distribute_shapes",
                 // 0.21: what formatting part of a run is made of.
                 "split_run",
+                // 0.24: the crop tool.
+                "set_picture_crop",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -5330,7 +5389,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.23");
+        assert_eq!(OP_SET_VERSION, "0.24");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

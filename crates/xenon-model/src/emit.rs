@@ -3360,6 +3360,103 @@ fn build_cnvpr_identity_start_tag(
 /// else in the node -- whatever KIND of node it is -- is reproduced
 /// without being walked at all, which is both the cheapest and the most
 /// obviously loss-free way to change a few attributes four levels down.
+/// `p:blipFill` with its `a:srcRect` set to `crop` -- the one child
+/// [`crate::edit::set_picture_crop_and_reserialize_recording`] writes.
+///
+/// `CT_BlipFillProperties` is `a:blip?, a:srcRect?, (a:tile | a:stretch)?`,
+/// so a new `a:srcRect` goes straight after `a:blip` (or first, with no
+/// blip); an existing one is replaced where it stands. All four sides
+/// zero removes it. Each side is written only when it is not zero --
+/// ECMA's default, and what PowerPoint writes. The prefix is the one the
+/// element already uses, else `a:blip`'s, else `a`. Every other byte of
+/// `p:blipFill`, its own start tag included, is copied as it was.
+pub(crate) fn blip_fill_with_crop(tree: &RawTree, blip_fill: usize, crop: crate::tree::SrcRect) -> Vec<u8> {
+    let span = tree.node(blip_fill).span;
+    let whole = tree.bytes(span).to_vec();
+    let RawKind::Element {
+        children,
+        empty_form,
+        start_tag,
+        ..
+    } = &tree.node(blip_fill).kind
+    else {
+        return whole;
+    };
+    let named = |local: &[u8]| {
+        children.iter().copied().find(|&c| {
+            matches!(&tree.node(c).kind, RawKind::Element { name, .. }
+                if name.rsplit(|&b| b == b':').next() == Some(local))
+        })
+    };
+    let prefix_of = |node: usize| match &tree.node(node).kind {
+        RawKind::Element { name, .. } => name
+            .iter()
+            .rposition(|&b| b == b':')
+            .map(|i| name[..=i].to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let existing = named(b"srcRect");
+    let blip = named(b"blip");
+    let prefix = existing
+        .or(blip)
+        .map_or_else(|| b"a:".to_vec(), prefix_of);
+
+    let sides = [
+        ("l", crop.l_pct1000),
+        ("t", crop.t_pct1000),
+        ("r", crop.r_pct1000),
+        ("b", crop.b_pct1000),
+    ];
+    let mut element = Vec::new();
+    if sides.iter().any(|(_, v)| *v != 0) {
+        element.push(b'<');
+        element.extend_from_slice(&prefix);
+        element.extend_from_slice(b"srcRect");
+        for (name, v) in sides.iter().filter(|(_, v)| *v != 0) {
+            element.extend_from_slice(format!(" {name}=\"{v}\"").as_bytes());
+        }
+        element.extend_from_slice(b"/>");
+    }
+
+    let base = span.start;
+    let (at, end) = if let Some(old) = existing {
+        let s = tree.node(old).span;
+        (s.start - base, s.end - base)
+    } else if element.is_empty() {
+        return whole;
+    } else if let Some(b) = blip {
+        let e = tree.node(b).span.end - base;
+        (e, e)
+    } else if !*empty_form {
+        let e = start_tag.end - base;
+        (e, e)
+    } else {
+        // `<p:blipFill/>`: open it up round the one child.
+        let name = match &tree.node(blip_fill).kind {
+            RawKind::Element { name, .. } => name.clone(),
+            _ => return whole,
+        };
+        let tag = tree.bytes(*start_tag);
+        let open = tag
+            .strip_suffix(b"/>")
+            .map(<[u8]>::trim_ascii_end)
+            .unwrap_or(tag);
+        let mut out = open.to_vec();
+        out.push(b'>');
+        out.extend_from_slice(&element);
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(&name);
+        out.push(b'>');
+        return out;
+    };
+    let mut out = Vec::with_capacity(whole.len() + element.len());
+    out.extend_from_slice(&whole[..at]);
+    out.extend_from_slice(&element);
+    out.extend_from_slice(&whole[end..]);
+    out
+}
+
 pub(crate) fn cnvpr_with_identity(tree: &RawTree, cnvpr_node: usize, edit: &IdentityWrite) -> Vec<u8> {
     let start_tag = build_cnvpr_identity_start_tag(tree, cnvpr_node, edit);
     let content = original_run_props_content(tree, cnvpr_node);

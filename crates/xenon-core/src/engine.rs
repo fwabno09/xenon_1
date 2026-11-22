@@ -150,6 +150,7 @@ use xenon_model::edit::{
     set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
     set_shape_adjust_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
     set_shape_soft_edge_and_reserialize_recording,
+    set_picture_crop_and_reserialize_recording,
     set_slide_name_and_reserialize_recording, set_slide_show_and_reserialize_recording,
     set_slide_size_and_reserialize_recording,
     set_shape_geometry_and_reserialize_recording,
@@ -2079,6 +2080,8 @@ impl Engine {
                 is_group: bool,
                 /// For a graphic frame: what it holds (see `"frame"`).
                 frame: Option<&'static str>,
+                /// For a picture: its `a:srcRect` (see `"crop"`).
+                crop: Option<xenon_model::tree::SrcRect>,
             }
             fn member_ids(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
                 for node in nodes {
@@ -2105,6 +2108,7 @@ impl Engine {
                     members: Vec::new(),
                     is_group: false,
                     frame: None,
+                    crop: None,
                 },
                 ShapeSearchResult::Picture(p) => ShapeFacts {
                     id: p.id,
@@ -2119,6 +2123,7 @@ impl Engine {
                     members: Vec::new(),
                     is_group: false,
                     frame: None,
+                    crop: Some(p.src_rect),
                 },
                 // A table, chart or diagram: no `p:spPr` (so no geometry or
                 // fill of the kind a shape has) and no text body of its own.
@@ -2140,6 +2145,7 @@ impl Engine {
                         Some(uri) if uri.ends_with("/diagram") => "diagram",
                         _ => "other",
                     }),
+                    crop: None,
                 },
                 ShapeSearchResult::Group(g) => {
                     let mut members = Vec::new();
@@ -2157,6 +2163,7 @@ impl Engine {
                         members,
                         is_group: true,
                         frame: None,
+                        crop: None,
                     }
                 }
             };
@@ -2362,6 +2369,9 @@ impl Engine {
                 bounds,
                 shape.frame,
                 placed,
+                shape
+                    .crop
+                    .map(|c| (c.l_pct1000, c.t_pct1000, c.r_pct1000, c.b_pct1000)),
                 &geometry,
                 &fill,
                 has_text,
@@ -3596,6 +3606,67 @@ impl Engine {
         self.adopt_mutation("set_shape_soft_edge", bytes, unit)
     }
 
+    /// `set_picture_crop`: which part of one picture's own image its
+    /// frame shows. The frame itself is `set_shape_transform`'s to move,
+    /// in the same transaction.
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` for a part or object that does not resolve,
+    /// `E_MUTATION_REJECTED` for an object that is not a picture, a
+    /// tiled picture, or a crop that leaves nothing of it.
+    pub fn set_picture_crop(
+        &mut self,
+        part_name: &str,
+        shape_id: ObjectId,
+        crop: xenon_model::tree::SrcRect,
+    ) -> Result<(), XnError> {
+        let (bytes, unit) =
+            set_picture_crop_and_reserialize_recording(&self.current, part_name, shape_id, crop)
+                .map_err(|e| map_edit_error("set_picture_crop", &e))?;
+        self.adopt_mutation("set_picture_crop", bytes, unit)
+    }
+
+    /// A picture's WHOLE image, uncropped, as a PNG at most `max_edge`
+    /// pixels on its longer side -- for an editor's crop view, which
+    /// shows the part the frame leaves out faintly round the part it
+    /// keeps. `Ok(None)` when the picture has no image this engine can
+    /// decode (it draws a placeholder for those).
+    ///
+    /// # Errors
+    /// `E_UNKNOWN_OBJECT` when `object_hex` names no picture.
+    pub fn picture_source_png(
+        &self,
+        object_hex: &str,
+        max_edge: u32,
+    ) -> Result<Option<Vec<u8>>, XnError> {
+        let target = object_hex.to_lowercase();
+        for part_name in self.ordered_slide_part_names() {
+            let Some(part) = self.package.part(&part_name) else {
+                continue;
+            };
+            let Ok(slide_raw) = part.xml(&self.xml_limits) else {
+                continue;
+            };
+            let mut diags = Vec::new();
+            let Ok(Some(lifted)) = lift_part(slide_raw, &part_name, &mut diags) else {
+                continue;
+            };
+            let Some(ShapeSearchResult::Picture(pic)) =
+                crate::model_view::find_shape_by_id(&lifted.tree.shapes, &target)
+            else {
+                continue;
+            };
+            let images = crate::image::resolve_slide_images(&lifted.tree, &self.package, &part_name);
+            return Ok(images
+                .into_iter()
+                .find(|(id, _, _)| *id == pic.id)
+                .and_then(|(_, bytes, crop)| {
+                    xenon_raster::raster::source_image_png(&bytes, crop.grayscale, max_edge)
+                }));
+        }
+        Err(crate::model_view::unknown_object_error(object_hex))
+    }
+
     /// `set_shape_adjust`: move one shape's adjustment handles.
     ///
     /// # Errors
@@ -4566,6 +4637,11 @@ impl Engine {
             TxnOp::SetLineAttr { op, line, .. } => {
                 let (part, shape_id) = one(target, op.name())?;
                 self.set_shape_line(part, shape_id, line.clone())?;
+                Ok(None)
+            }
+            TxnOp::SetPictureCrop { crop, .. } => {
+                let (part, shape_id) = one(target, "set_picture_crop")?;
+                self.set_picture_crop(part, shape_id, *crop)?;
                 Ok(None)
             }
             TxnOp::SetShapeSoftEdge { radius_emu, .. } => {

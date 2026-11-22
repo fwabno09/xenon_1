@@ -1083,6 +1083,48 @@
   #overlay .knob.inside::before { top: -13px; }
   #overlay .knob[hidden] { display: none; }
   body.turning, body.turning * { cursor: grabbing !important; }
+  /* Cropping: the whole picture, faint, over a dark ground that hides the
+     slide's own drawing of it; the part kept, at full strength, in a
+     window with black marks on its corners and sides to pull. */
+  #overlay .cropStage {
+    position: absolute; transform-origin: center center; box-sizing: border-box; pointer-events: none;
+  }
+  #overlay .cropStage[hidden] { display: none; }
+  #overlay .cropWhole, #overlay .cropWin, #overlay .cropMarks { position: absolute; box-sizing: border-box; }
+  #overlay .cropWhole {
+    background: rgba(14, 11, 20, .9); outline: 1px dashed rgba(255, 255, 255, .55);
+    pointer-events: auto; cursor: move; touch-action: none;
+  }
+  #overlay .cropWhole img { opacity: .4; }
+  #overlay .cropWin { overflow: hidden; pointer-events: auto; cursor: move; touch-action: none; }
+  #overlay .cropWin img, #overlay .cropWhole img {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block;
+    pointer-events: none; user-select: none;
+  }
+  #overlay .cropStage img[hidden] { display: none; }
+  #overlay .cropMarks { pointer-events: none; outline: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .55); }
+  #overlay .cropMark {
+    position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px;
+    pointer-events: auto; touch-action: none;
+  }
+  #overlay .cropMark[hidden] { display: none; }
+  /* A corner is an L of two black bars, a side one bar along its edge,
+     each edged in white so it shows on any picture. */
+  #overlay .cropMark::before, #overlay .cropMark::after {
+    content: ""; position: absolute; background: #111; border: 1.5px solid #fff; box-sizing: border-box;
+  }
+  #overlay .cropMark.corner::before { width: 18px; height: 6px; }
+  #overlay .cropMark.corner::after { width: 6px; height: 18px; }
+  #overlay .cropMark.corner.l::before, #overlay .cropMark.corner.l::after { left: 8px; }
+  #overlay .cropMark.corner.r::before { left: -4px; }
+  #overlay .cropMark.corner.r::after { left: 8px; }
+  #overlay .cropMark.corner.t::before, #overlay .cropMark.corner.t::after { top: 8px; }
+  #overlay .cropMark.corner.b::before { top: 8px; }
+  #overlay .cropMark.corner.b::after { top: -4px; }
+  #overlay .cropMark.side.h::before { width: 20px; height: 6px; left: 1px; top: 8px; }
+  #overlay .cropMark.side.v::before { width: 6px; height: 20px; left: 8px; top: 1px; }
+  #overlay .cropMark.side::after { display: none; }
+  body.cropping #overlay .hit.sel { outline: none; }
   #angleTip {
     position: fixed; z-index: 55; pointer-events: none; padding: 3px 8px; border-radius: 6px;
     background: rgba(12, 10, 18, .92); border: 1px solid var(--line-2); color: var(--ink);
@@ -1651,6 +1693,8 @@
 
   <div class="fGroup" id="fgArrange" hidden>
     <button id="fbArrange" class="fb" type="button" aria-haspopup="menu" title="Order, rotate, flip, group">Arrange<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbCrop" class="fb" type="button" aria-pressed="false" hidden title="Crop: cut the picture down by its sides (or double-click it)">Crop</button>
+    <button id="fbCropReset" class="fb" type="button" hidden title="Show the whole picture again">Uncrop</button>
     <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"></button>
     <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"></button>
   </div>
@@ -2605,7 +2649,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-four editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-five editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2826,6 +2870,8 @@
 <svg class="i" data-i="rotateRight" viewBox="0 0 24 24"><rect class="b t" x="3" y="12" width="9.5" height="9.5" rx="1.2"/><path class="g s" d="M8 8a7.5 7.5 0 0 1 11.5 6.3"/><path class="g s" d="M16.5 12l3 3 2.5-3.5"/></svg>
 <svg class="i" data-i="rotateLeft" viewBox="0 0 24 24"><rect class="b t" x="11.5" y="12" width="9.5" height="9.5" rx="1.2"/><path class="g s" d="M16 8A7.5 7.5 0 0 0 4.5 14.3"/><path class="g s" d="M7.5 12l-3 3L2 11.5"/></svg>
 <svg class="i" data-i="fillGradient" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.2"/><rect class="b f" x="4.5" y="5.5" width="4.5" height="13" rx="0.3"/><rect class="b t" x="9.8" y="5.5" width="4.5" height="13" rx="0.3"/></svg>
+<svg class="i" data-i="crop" viewBox="0 0 24 24"><path d="M6.5 2.5v15h15"/><path class="b s" d="M2.5 6.5h15v15"/></svg>
+<svg class="i" data-i="uncrop" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><path class="b s" d="M8 8h8v8H8z"/><path class="o s" d="M8 8 4.5 4.5M16 16l3.5 3.5"/></svg>
 <svg class="i" data-i="picture" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="1.2"/><path class="g t" d="M4.5 18l5-7 4 5 2.5-3 3.5 5z"/><circle class="y f" cx="16.5" cy="8.5" r="1.8"/></svg>
 <svg class="i" data-i="fillNone" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="1.2"/><path class="r s" d="M4 20 20 4"/></svg>
 <svg class="i" data-i="transparency" viewBox="0 0 24 24"><circle class="b t" cx="9" cy="12" r="6.5"/><circle cx="15" cy="12" r="6.5"/></svg>
@@ -2993,6 +3039,10 @@ const thumbVer = new Map();
 /// Counts every time ALL pictures were dropped (`dropThumbs`).
 let thumbGen = 0;
 const thumbQueue = [];
+/// The crop being changed (see "Cropping"): the picture, the box it had,
+/// and in its own axes the whole image (`img`) and the part kept (`win`).
+let cropping = null;
+let cropEl = null;
 const thumbInFlight = new Set();
 let thumbActive = 0;
 let thumbH = 128;
@@ -3026,7 +3076,7 @@ const ICON_FOR = {
   '#applyStrike': "strike", '#fbHl': "highlight", '#applyHl': "highlight", '#fbList': "bullets",
   '#bulDot': "bullets", '#fbSpacing': "spacing", '#applyLine2': "spacing", '#fbCase': "case", '#fbBox': "boxLayout",
   '#fbLink': "link", '#fbLinkApply': "link", '#setLink': "link", '#fbLinkRemove': "unlink", '#clearLink': "unlink",
-  '#fbArrange': "arrange", '#fbDup': "duplicate", '#dupBtn': "duplicate", '#fbDel': "trash",
+  '#fbArrange': "arrange", '#fbCrop': "crop", '#fbCropReset': "uncrop", '#fbDup': "duplicate", '#dupBtn': "duplicate", '#fbDel': "trash",
   '#deleteShapeBtn': "trash", '#stripAdd': "slideNew", '#addSlideBtn': "slideNew", '#prevBtn': "prev",
   '#pPrev': "prev", '#nextBtn': "next", '#pNext': "next", '#cancelBtn': "cancel", '#gCancel': "cancel",
   '[data-sev="all"]': "all", '[data-sev="error"]': "error", '[data-sev="warning"]': "warning",
@@ -3073,7 +3123,7 @@ const HEAD_ICON = {
   'Diagram': "hierarchy",
 };
 /// The bar's main commands, shown as a picture over a name.
-const TILE_BUTTONS = "#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange";
+const TILE_BUTTONS = "#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange,#fbCrop,#fbCropReset";
 
 /// A copy of the named icon.
 function icon(name) {
@@ -3506,6 +3556,7 @@ function startRenderTicker(seq, n, total) {
 }
 
 async function showSlide(n) {
+  if (cropping) finishCrop(true);
   if (slideCount === 0) return;
   const was = current;
   current = Math.max(0, Math.min(n, slideCount - 1));
@@ -4656,6 +4707,7 @@ const OP_LABELS = {
   set_run_highlight: "Highlight", set_run_strike: "Strikethrough", set_run_caps: "Caps",
   set_run_spacing: "Letter spacing", set_run_baseline: "Baseline", set_run_underline: "Underline",
   set_run_language: "Language", set_run_hyperlink: "Link", split_run: "Text split for formatting",
+  set_picture_crop: "Crop",
   set_paragraph_align: "Alignment", set_paragraph_bullet: "Bullet", set_paragraph_level: "Level",
   set_paragraph_indent: "Indent", set_paragraph_direction: "Direction",
   set_paragraph_line_spacing: "Line spacing", set_paragraph_space_before: "Space before",
@@ -4735,6 +4787,9 @@ function refusalReason(body) {
 /// mutation UI that paraphrased a rejection would be hiding the one string
 /// that says why.
 async function postEdit(txn, label) {
+  // Any other change while a crop is open: the crop is made first, so the
+  // two do not pull the picture's frame two ways at once.
+  if (cropping && label !== "set_picture_crop") await finishCrop(true);
   let res, body;
   try {
     res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(txn) });
@@ -5062,7 +5117,13 @@ function paintOverlay() {
       const id = s.id;
       d.addEventListener("pointerdown", (e) => hitDown(e, id));
       d.addEventListener("click", (e) => e.stopPropagation());
-      d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });
+      // A double-click types in a shape, and crops a picture.
+      d.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        const now = slideShapes.find((x) => x.id === id);
+        if (now && now.kind === "pic") startCrop(id);
+        else typeAt(id, e.clientX, e.clientY);
+      });
       // Marked words answer a click, so the pointer says so over them.
       d.addEventListener("pointermove", (e) => {
         d.style.cursor = proofAt(id, e.clientX, e.clientY) ? "pointer" : "";
@@ -5081,16 +5142,19 @@ function paintOverlay() {
     d.title = shapeLabel(s);
     boxes.push(d);
   }
-  // The handles last, so they are over every box.
-  boxes.push(frameLayer());
+  // The handles last, so they are over every box -- and the crop view
+  // over those.
+  boxes.push(frameLayer(), cropLayer());
   setChildren(ov, boxes);
   paintFrame();
+  paintCrop();
   // A box being dragged stays where the pointer has it: a repaint that
   // happens to land mid-drag must not snap it back to where it started.
   paintDrag();
 }
 
 function clearSelection() {
+  if (cropping) finishCrop(true);
   disarmDelete();
   // Clicking away from a shape is how typing in it ends.
   if (typing) stopTyping();
@@ -5107,6 +5171,7 @@ function clearSelection() {
 /// Select a shape, then bring the format bar and the typing field into
 /// step with whatever the engine reported about it.
 async function selectShape(id, quiet) {
+  if (cropping && cropping.id !== id) finishCrop(true);
   // A quiet re-select of something already picked (after an edit, or as
   // one of several) leaves the rest of the selection alone; anything else
   // is "this one, and only this one".
@@ -6989,6 +7054,12 @@ function syncBar() {
   // button. Its order and mirroring are under Shape. Several at once keep
   // the button, which is where they are grouped.
   $("fbArrange").hidden = picked.size === 1 && !!picked1 && picked1.kind === "pic";
+  // In its place, for one picture on the slide (not one inside a group):
+  // Crop, which reads Done while the crop is being changed.
+  $("fbCrop").hidden = !(picked.size === 1 && !!picked1 && picked1.kind === "pic" && picked1.depth === 0);
+  $("fbCrop").setAttribute("aria-pressed", String(!!cropping));
+  cropWord($("fbCrop"), cropping ? "Done" : "Crop");
+  $("fbCropReset").hidden = !cropping;
   setBar("fbBgBar", lastBgHex);
   if (info) {
     const fill = info.fill && info.fill.resolved;
@@ -7616,7 +7687,7 @@ function frameLayer() {
 function paintFrame() {
   const el = frameLayer();
   const d = drag;
-  const it = picked.size === 1 && selectedId && !typing ? boxOf(selectedId) : null;
+  const it = picked.size === 1 && selectedId && !typing && !cropping ? boxOf(selectedId) : null;
   const top = it && slideShapes.find((x) => x.id === it.id);
   // A table's size comes from its columns and rows, so stretching its
   // frame would change nothing; and a piece of a group goes with the group.
@@ -7734,6 +7805,254 @@ function cancelDrag() {
   paintProof();
 }
 
+// --- Cropping -----------------------------------------------------------------
+//
+// Double-click a picture (or press Crop) and the whole of it shows, faint,
+// round the part its frame keeps. Pull the black marks on the corners and
+// sides to cut it down or let more of it back in; drag the picture to slide
+// it about inside the frame. Enter, Crop (now Done) or a click anywhere else
+// keeps the crop; Esc puts it back as it was.
+//
+// All of it is worked in the picture's own axes, measured from the middle
+// of the frame it had when the crop began -- so a turned picture crops
+// along its own sides, and the part kept stays exactly where it is on the
+// slide. One transaction writes the frame (`set_shape_transform`) and the
+// crop (`set_picture_crop`) together.
+
+
+/// A crop mark's words on a tile button.
+function cropWord(el, word) {
+  const name = el.querySelector(".tName");
+  if (name) name.textContent = word;
+  el.setAttribute("aria-label", word);
+}
+
+function cropLayer() {
+  if (cropEl) return cropEl;
+  cropEl = textNode("div", "cropStage", "");
+  cropEl.hidden = true;
+  const whole = textNode("div", "cropWhole", "");
+  const win = textNode("div", "cropWin", "");
+  const marks = textNode("div", "cropMarks", "");
+  for (const holder of [whole, win]) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.addEventListener("error", () => { img.hidden = true; });
+    holder.append(img);
+    holder.addEventListener("pointerdown", (e) => cropDown(e, "pan"));
+    holder.addEventListener("dblclick", (e) => { e.stopPropagation(); finishCrop(true); });
+  }
+  HANDLE_AT.forEach(([hx, hy], i) => {
+    const mark = textNode("span", "cropMark " + (hx && hy ? "corner" : "side " + (hx ? "v" : "h"))
+      + (hx < 0 ? " l" : hx > 0 ? " r" : "") + (hy < 0 ? " t" : hy > 0 ? " b" : ""), "");
+    mark.style.left = (50 + 50 * hx) + "%";
+    mark.style.top = (50 + 50 * hy) + "%";
+    mark.title = "Drag to crop";
+    mark.addEventListener("pointerdown", (e) => cropDown(e, i));
+    marks.append(mark);
+  });
+  cropEl.append(whole, win, marks);
+  cropEl.addEventListener("click", (e) => e.stopPropagation());
+  return cropEl;
+}
+
+/// Begin cropping one picture.
+async function startCrop(id) {
+  const s = slideShapes.find((x) => x.id === id);
+  if (!s || s.kind !== "pic" || s.depth !== 0) return;
+  if (cropping) {
+    if (cropping.id === id) return;
+    await finishCrop(true);
+  }
+  if (typing) stopTyping();
+  if (selectedId !== id || picked.size !== 1) await selectShape(id);
+  const it = boxOf(id);
+  const now = slideShapes.find((x) => x.id === id);
+  if (!it || !now || it.ext.cx <= 0 || it.ext.cy <= 0) return;
+  const c = (now.info && now.info.crop) || { l: 0, t: 0, r: 0, b: 0 };
+  const part = (v) => (v || 0) / 100000;
+  const L = part(c.l), T = part(c.t), R = part(c.r), B = part(c.b);
+  const fw = it.ext.cx, fh = it.ext.cy;
+  const iw = fw / Math.max(0.001, 1 - L - R), ih = fh / Math.max(0.001, 1 - T - B);
+  // A mirrored picture shows its image's left side on the right.
+  const ix = -fw / 2 - (it.flipH ? R : L) * iw, iy = -fh / 2 - (it.flipV ? B : T) * ih;
+  const img = { x0: ix, y0: iy, x1: ix + iw, y1: iy + ih };
+  const win = { x0: -fw / 2, y0: -fh / 2, x1: fw / 2, y1: fh / 2 };
+  cropping = { id, it, img, win, was: { img: { ...img }, win: { ...win } }, drag: null };
+  const el = cropLayer();
+  const url = `/api/picture/whole?id=${encodeURIComponent(id)}&at=${Date.now()}`;
+  for (const im of el.querySelectorAll("img")) {
+    im.hidden = false;
+    im.src = url;
+  }
+  document.body.classList.add("cropping");
+  closePops();
+  paintOverlay();
+  syncBar();
+  setStatus("Cropping — drag the black marks to cut the picture down, drag the picture to move it inside. Enter keeps it, Esc puts it back.");
+}
+
+/// Where a box in the picture's own axes sits, as a share of its frame.
+function cropPlace(el, r, fw, fh) {
+  el.style.left = (100 * (r.x0 + fw / 2) / fw) + "%";
+  el.style.top = (100 * (r.y0 + fh / 2) / fh) + "%";
+  el.style.width = (100 * (r.x1 - r.x0) / fw) + "%";
+  el.style.height = (100 * (r.y1 - r.y0) / fh) + "%";
+}
+
+function paintCrop() {
+  const el = cropLayer();
+  const k = cropping;
+  if (!k || !slideShapes.some((x) => x.id === k.id)) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const it = k.it, fw = it.ext.cx, fh = it.ext.cy;
+  placeBox(el, it, false, false);
+  const [whole, win, marks] = el.children;
+  cropPlace(whole, k.img, fw, fh);
+  cropPlace(win, k.win, fw, fh);
+  cropPlace(marks, k.win, fw, fh);
+  // The kept part's copy of the image, lined up with the faint one.
+  const ww = k.win.x1 - k.win.x0, wh = k.win.y1 - k.win.y0;
+  const inner = win.querySelector("img");
+  inner.style.left = (100 * (k.img.x0 - k.win.x0) / ww) + "%";
+  inner.style.top = (100 * (k.img.y0 - k.win.y0) / wh) + "%";
+  inner.style.width = (100 * (k.img.x1 - k.img.x0) / ww) + "%";
+  inner.style.height = (100 * (k.img.y1 - k.img.y0) / wh) + "%";
+  const mirror = `scale(${it.flipH ? -1 : 1}, ${it.flipV ? -1 : 1})`;
+  for (const im of el.querySelectorAll("img")) im.style.transform = mirror;
+  // A window too small for every mark keeps the corners.
+  const r = $("overlay").getBoundingClientRect();
+  const w = ww / slideCx * r.width, h = wh / slideCy * r.height;
+  [...marks.children].forEach((mark, i) => {
+    const [hx, hy] = HANDLE_AT[i];
+    mark.hidden = hx && hy ? false : hx ? h < 40 : w < 40;
+    const way = Math.atan2(hx, -hy) * 180 / Math.PI + it.deg;
+    const which = ((Math.round(way / 45) % 4) + 4) % 4;
+    mark.style.cursor = ["ns", "nesw", "ew", "nwse"][which] + "-resize";
+  });
+}
+
+/// Take hold of a mark (its index in HANDLE_AT) or of the picture ("pan").
+function cropDown(e, which) {
+  if (e.button !== 0 || !cropping) return;
+  e.preventDefault();
+  e.stopPropagation();
+  hitPress = true;
+  const box = $("overlay").getBoundingClientRect();
+  cropping.drag = {
+    which, x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
+    img: { ...cropping.img }, win: { ...cropping.win },
+  };
+}
+
+function cropMove(e) {
+  const k = cropping, d = k.drag;
+  if (d.w <= 0 || d.h <= 0) return;
+  const p = turned((e.clientX - d.x0) / d.w * slideCx, (e.clientY - d.y0) / d.h * slideCy, -k.it.deg);
+  const fit = (v, lo, hi) => (lo > hi ? (lo + hi) / 2 : Math.min(hi, Math.max(lo, v)));
+  if (d.which === "pan") {
+    // The picture slides, the window stays: as far as the picture still
+    // covers the window (or, where it never did, no further out than it was).
+    const span = (a0, a1, w0, w1) => [Math.min(0, w1 - a1), Math.max(0, w0 - a0)];
+    const [xl, xh] = span(d.img.x0, d.img.x1, d.win.x0, d.win.x1);
+    const [yl, yh] = span(d.img.y0, d.img.y1, d.win.y0, d.win.y1);
+    const mx = fit(p.x, xl, xh), my = fit(p.y, yl, yh);
+    k.img = { x0: d.img.x0 + mx, x1: d.img.x1 + mx, y0: d.img.y0 + my, y1: d.img.y1 + my };
+  } else {
+    const [hx, hy] = HANDLE_AT[d.which];
+    const least = Math.min(slideCx / 100, (d.win.x1 - d.win.x0), (d.win.y1 - d.win.y0));
+    // Out to the picture's own edge, and no further -- unless the frame
+    // already reached past it when the crop began.
+    const was = k.was.win;
+    const lim = {
+      x0: Math.min(d.img.x0, was.x0), x1: Math.max(d.img.x1, was.x1),
+      y0: Math.min(d.img.y0, was.y0), y1: Math.max(d.img.y1, was.y1),
+    };
+    const w = { ...d.win };
+    if (hx < 0) w.x0 = fit(d.win.x0 + p.x, lim.x0, w.x1 - least);
+    if (hx > 0) w.x1 = fit(d.win.x1 + p.x, w.x0 + least, lim.x1);
+    if (hy < 0) w.y0 = fit(d.win.y0 + p.y, lim.y0, w.y1 - least);
+    if (hy > 0) w.y1 = fit(d.win.y1 + p.y, w.y0 + least, lim.y1);
+    k.win = w;
+  }
+  paintCrop();
+}
+
+/// Esc while a mark or the picture is held: back to where it was taken.
+function cropCancelDrag() {
+  const k = cropping;
+  if (!k || !k.drag) return;
+  k.img = k.drag.img;
+  k.win = k.drag.win;
+  k.drag = null;
+  setTimeout(() => { hitPress = false; }, 0);
+  paintCrop();
+}
+
+/// The whole picture again: the window opened out to every edge of it.
+function uncropAll() {
+  if (!cropping) return;
+  cropping.win = { ...cropping.img };
+  paintCrop();
+  setStatus("The whole picture is in the frame — Enter keeps it, or pull the marks in again.");
+}
+
+/// Leave cropping: `keep` writes what the crop now is, otherwise the
+/// picture stays as it was.
+async function finishCrop(keep) {
+  const k = cropping;
+  if (!k) return;
+  cropping = null;
+  document.body.classList.remove("cropping");
+  if (cropEl) cropEl.hidden = true;
+  const near = (a, b) => ["x0", "y0", "x1", "y1"].every((key) => Math.abs(a[key] - b[key]) < 0.5);
+  if (!keep || (near(k.img, k.was.img) && near(k.win, k.was.win))) {
+    paintOverlay();
+    syncBar();
+    setStatus(keep ? "Crop unchanged" : "Crop put back as it was");
+    return;
+  }
+  const { it, img, win } = k;
+  const iw = img.x1 - img.x0, ih = img.y1 - img.y0;
+  // Each side's share of the image, from its own edge inward.
+  const share = (v) => {
+    const n = Math.round(v * 100000);
+    return Math.abs(n) <= 2 ? 0 : n;
+  };
+  const fromL = (win.x0 - img.x0) / iw, fromR = (img.x1 - win.x1) / iw;
+  const fromT = (win.y0 - img.y0) / ih, fromB = (img.y1 - win.y1) / ih;
+  const crop = {
+    l: share(it.flipH ? fromR : fromL), r: share(it.flipH ? fromL : fromR),
+    t: share(it.flipV ? fromB : fromT), b: share(it.flipV ? fromT : fromB),
+  };
+  // The frame is the window: its middle, turned back onto the slide.
+  const cx = win.x1 - win.x0, cy = win.y1 - win.y0;
+  const mid = turned((win.x0 + win.x1) / 2, (win.y0 + win.y1) / 2, it.deg);
+  const c0 = centreOf(it);
+  const box = { ...it, off: { x: c0.x + mid.x - cx / 2, y: c0.y + mid.y - cy / 2 }, ext: { cx, cy } };
+  const ops = [reshapeOp(box), { set_picture_crop: { target: it.id, ...crop } }];
+  // Shown cropped straight away; put back if the engine will not have it.
+  const s = slideShapes.find((x) => x.id === it.id);
+  const x = s && s.info && s.info.xfrm;
+  const before = x ? { xfrm: { ...x }, crop: s.info.crop } : null;
+  if (x) {
+    Object.assign(x, { off: { x: box.off.x, y: box.off.y }, ext: { cx, cy } });
+    s.info.crop = crop;
+  }
+  paintOverlay();
+  syncBar();
+  if (await postEdit({ ops }, "set_picture_crop")) setStatus("Picture cropped");
+  else if (before) {
+    Object.assign(x, before.xfrm);
+    s.info.crop = before.crop;
+    paintOverlay();
+  }
+}
+
 function hitDown(e, id) {
   if (e.button !== 0) return;
   hitPress = true;
@@ -7759,6 +8078,7 @@ function hitDown(e, id) {
 }
 
 function dragMove(e) {
+  if (cropping && cropping.drag) { cropMove(e); return; }
   if (marq) { marqueeMove(e); return; }
   const d = drag;
   if (!d || d.toggle || d.items.length === 0 || d.w <= 0 || d.h <= 0) return;
@@ -7794,6 +8114,11 @@ function paintDrag() {
 }
 
 async function dragEnd() {
+  if (cropping && cropping.drag) {
+    cropping.drag = null;
+    setTimeout(() => { hitPress = false; }, 0);
+    return;
+  }
   if (marq) { marqueeEnd(); return; }
   const d = drag;
   drag = null;
@@ -7812,7 +8137,12 @@ async function dragEnd() {
     if (marked) {
       openProofMenu(marked.issue, marked.rect, (to) => fixOnSlide(marked.issue, to),
         () => typeAt(d.id, d.x0, d.y0));
-    } else if (d.was) typeAt(d.id, d.x0, d.y0);
+    } else if (d.was) {
+      // A picture holds no text: a second click on it is the first half
+      // of the double-click that crops it, and says nothing of its own.
+      const s = slideShapes.find((x) => x.id === d.id);
+      if (!s || s.kind !== "pic") typeAt(d.id, d.x0, d.y0);
+    }
     return;
   }
   const now = d.items.map((it) => draggedBox(it, d));
@@ -10293,6 +10623,11 @@ $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
   { label: "Discard all changes\u2026", ic: "discard", run: resetAllAsk },
 ]));
 $("fbArrange").addEventListener("click", openArrangeMenu);
+$("fbCrop").addEventListener("click", () => {
+  if (cropping) finishCrop(true);
+  else if (selectedId) startCrop(selectedId);
+});
+$("fbCropReset").addEventListener("click", uncropAll);
 $("canvasWrap").addEventListener("pointerdown", marqueeStart);
 $("applyNotes").addEventListener("click", applyNotes);
 for (const b of document.querySelectorAll(".alignRow button")) {
@@ -10686,6 +11021,20 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
+  // Cropping: Enter keeps the crop, Esc puts it back as it was (or, while
+  // a mark is held, lets go of it where it started).
+  if (cropping && !presenting) {
+    const tag = e.target.tagName;
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && !e.target.isContentEditable) {
+      if (e.key === "Escape") {
+        if (cropping.drag) cropCancelDrag();
+        else finishCrop(false);
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Enter") { finishCrop(true); e.preventDefault(); return; }
+    }
+  }
   if (e.key === "Escape" && drag && drag.moved) {
     cancelDrag();
     e.preventDefault();
@@ -10772,7 +11121,12 @@ document.addEventListener("keydown", (e) => {
     // two never get here: the arrows move the shape (above).
     case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1); break;
     case "ArrowLeft":  case "ArrowUp":   case "PageUp":   showSlide(current - 1); break;
-    case "Enter": if (selectedId && tag !== "BUTTON") startTyping(selectedId, { say: true }); else return; break;
+    case "Enter":
+      if (!selectedId || tag === "BUTTON") return;
+      // Enter on a picture crops it; on anything else, types in it.
+      if (picked.size === 1 && (slideShapes.find((x) => x.id === selectedId) || {}).kind === "pic") startCrop(selectedId);
+      else startTyping(selectedId, { say: true });
+      break;
     case "Delete": case "Backspace": if (selectedId) deleteSelected(); else return; break;
     case "Home": showSlide(0); break;
     case "End": showSlide(slideCount - 1); break;

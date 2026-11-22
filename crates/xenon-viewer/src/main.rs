@@ -847,6 +847,7 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
             http::respond(stream, 200, "application/json", body.as_bytes())
         }
         ("GET", "/api/model") => serve_model(stream, &request),
+        ("GET", "/api/picture/whole") => serve_picture_whole(stream, &request),
         ("GET", "/api/themes") => http::respond(stream, 200, "application/json", themes_json().as_bytes()),
         ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),
         ("GET", "/api/proof") => serve_proof(stream, &request),
@@ -1951,6 +1952,59 @@ fn serve_model(stream: &mut TcpStream, request: &http::Request) -> std::io::Resu
     };
     match answered {
         Ok(json) => http::respond(stream, 200, "application/json", json.as_bytes()),
+        Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// `GET /api/picture/whole?id=<object id>` -> a picture's WHOLE image,
+/// uncropped, as a PNG at most 1600 pixels on its longer side: what the
+/// crop view shows faintly round the part the frame keeps. `404` when
+/// the picture's image is not one the engine can decode (the slide shows
+/// a placeholder for those); the crop view then shows a plain box.
+///
+/// Reads only, and is not the slide: the slide on screen is still the
+/// engine's own picture (VV-INV-1), and this image is editor chrome over
+/// it for as long as the crop is being changed.
+fn serve_picture_whole(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let id = request.query.get("id").map_or("", String::as_str);
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"id must be an object id"}"#,
+        );
+    }
+    let answered = {
+        let guard = match SESSION.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return http::respond(
+                    stream,
+                    500,
+                    "application/json",
+                    br#"{"error":"session lock poisoned"}"#,
+                )
+            }
+        };
+        let Some(session) = guard.as_ref() else {
+            return http::respond(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"no deck open"}"#,
+            );
+        };
+        session.engine.picture_source_png(id, 1600)
+    };
+    match answered {
+        Ok(Some(png)) => http::respond(stream, 200, "image/png", &png),
+        Ok(None) => http::respond(
+            stream,
+            404,
+            "application/json",
+            br#"{"error":"this picture's image is not one that can be shown"}"#,
+        ),
         Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
     }
 }
@@ -3235,6 +3289,56 @@ mod tests {
         assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
     }
 
+    /// **Double-click a picture and pull its sides in to crop it.** The
+    /// page's half: a double-click, Enter and the Crop button all lead to
+    /// the crop view; what it writes is the frame and the crop in ONE
+    /// transaction; Esc puts it back. The engine's half: the op the page
+    /// sends is accepted for a real picture, and the whole image is asked
+    /// for at the route the page uses.
+    #[test]
+    fn a_picture_is_cropped_by_pulling_its_sides_in() {
+        assert!(UI_HTML.contains(r#"if (now && now.kind === "pic") startCrop(id);"#), "double-click");
+        assert!(UI_HTML.contains("startCrop(selectedId);"), "Enter and the Crop button");
+        assert!(UI_HTML.contains(r#"const ops = [reshapeOp(box), { set_picture_crop: { target: it.id, ...crop } }];"#));
+        assert!(UI_HTML.contains("else finishCrop(false);"), "Esc puts it back");
+        assert!(UI_HTML.contains("/api/picture/whole?id="));
+        // The crop view is editor chrome: it sits in the overlay, never in
+        // the slide's own picture.
+        assert!(UI_HTML.contains("boxes.push(frameLayer(), cropLayer());"));
+        // Only a picture on the slide itself, not a piece of a group.
+        assert!(UI_HTML.contains(r#"if (!s || s.kind !== "pic" || s.depth !== 0) return;"#));
+
+        let deck = include_bytes!("../../../corpus/00_smoke/anim-media.pptx");
+        let blobs = [Blob {
+            name: "document",
+            bytes: deck,
+        }];
+        let mut engine = Engine::open(&blobs, "{}").expect("the deck opens");
+        let slide = engine.model_view(r#"{"kind":"slide","index":0}"#).expect("the slide view");
+        let id = slide
+            .split(r#""shapes":[{"object_id":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the picture")
+            .to_string();
+        let view = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+            .expect("the shape view");
+        assert!(view.contains(r#""crop":{"l":0,"t":0,"r":0,"b":0}"#), "{view}");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_shape_transform":{{"target":"{id}","off_emu":{{"x":700000,"y":500000}},"ext_emu":{{"cx":1800000,"cy":1500000}},"rot_60kdeg":0,"flip_h":false,"flip_v":false}}}},{{"set_picture_crop":{{"target":"{id}","l":10000,"t":0,"r":0,"b":0}}}}]}}"#
+            ))
+            .expect("cropped");
+        let view = engine
+            .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
+            .expect("the shape view");
+        assert!(view.contains(r#""crop":{"l":10000,"t":0,"r":0,"b":0}"#), "{view}");
+        // This deck's picture is a video's poster frame with no image the
+        // engine can decode: the route says so rather than inventing one.
+        assert_eq!(engine.picture_source_png(&id, 1600).expect("a picture"), None);
+    }
+
     /// **Every corner and side resizes, and a circle turns, holding at 0,
     /// 45, 90...** A picture has those in place of the Arrange button,
     /// whose other choices are still under Shape.
@@ -4344,7 +4448,8 @@ mod tests {
         }
         // Typing reaches a piece of a group, placed where it really is.
         assert!(body("function memberAt(id, clientX, clientY) {").contains("membersOf(g).filter"));
-        assert!(UI_HTML.contains(r#"d.addEventListener("dblclick", (e) => { e.stopPropagation(); typeAt(id, e.clientX, e.clientY); });"#));
+        // (A picture's double-click crops it instead.)
+        assert!(UI_HTML.contains("        else typeAt(id, e.clientX, e.clientY);"));
         assert!(body("function layoutTypeBox() {").contains("const inGroup = !!s && s.depth > 0 && !!slideBox(s);"));
         // A table frame has no resize corner.
         assert!(body("function paintFrame() {").contains(r#"(it.kind === "graphicFrame" && it.frame === "table")"#));
@@ -5371,6 +5476,7 @@ mod tests {
             72 => "seventy-two",
             73 => "seventy-three",
             74 => "seventy-four",
+            75 => "seventy-five",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         // Phrased for a reader ("Seventy-two editing operations"), so the
