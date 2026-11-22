@@ -424,6 +424,11 @@ struct Session {
     /// on, and a fresh page that believed "nothing has changed" let those
     /// edits be discarded without a word.
     edited: bool,
+    /// Whether the bytes staged for saving are this document as it is now.
+    staged: bool,
+    /// Whether the document as it is now has been written to a file: what
+    /// decides if leaving it has to ask.
+    saved: bool,
 }
 
 /// Process-wide open deck, if any. `Engine`'s render/verify methods take
@@ -1053,6 +1058,8 @@ fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
         path,
         engine,
         edited: false,
+        staged: false,
+        saved: false,
     });
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
@@ -1173,12 +1180,13 @@ fn deck_state_json() -> String {
                     .deck_theme()
                     .map_or_else(|| "null".to_string(), |t| format!(r#""{}""#, t.id));
                 format!(
-                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"theme":{theme},"original_look":{}}}"#,
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"saved":{},"theme":{theme},"original_look":{}}}"#,
                     http::json_escape(&session.path),
                     session.engine.slide_count(),
                     cx,
                     cy,
                     session.edited,
+                    session.saved,
                     session.engine.can_restore_look(),
                 )
             }
@@ -2041,6 +2049,8 @@ fn serve_edit(stream: &mut TcpStream, request: &http::Request) -> std::io::Resul
             // page sends alone for "Discard all changes").
             let last_op = result.rsplit(r#""op":""#).next().unwrap_or("");
             session.edited = !last_op.starts_with("reset_all\"");
+            session.staged = false;
+            session.saved = false;
         }
         applied
     };
@@ -2118,7 +2128,9 @@ fn serve_save(stream: &mut TcpStream) -> std::io::Result<()> {
                 br#"{"error":"no deck open"}"#,
             );
         };
-        session.engine.serialize()
+        let serialized = session.engine.serialize();
+        session.staged = serialized.is_ok();
+        serialized
     };
 
     match serialized {
@@ -2290,6 +2302,11 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
 
     match std::fs::write(&path, &bytes) {
         Ok(()) => {
+            if let Ok(mut guard) = SESSION.lock() {
+                if let Some(session) = guard.as_mut() {
+                    session.saved = session.staged;
+                }
+            }
             // A file written here is a file this person made here: it
             // belongs on the start page as much as one they opened. Its
             // picture is the small first-slide render already in the cache,
@@ -3186,10 +3203,78 @@ mod tests {
         assert!(UI_HTML.contains("/api/close"), "it must really close the deck");
         // Closing discards unsaved edits, so it must not be a single
         // unguarded click when there are any.
+        let home = UI_HTML.split("async function goHome() {").nth(1).expect("goHome");
+        let home = home.split("\n}\n").next().expect("its body");
         assert!(
-            UI_HTML.contains("confirm(") && UI_HTML.contains("goHome"),
+            home.find("okToLeave()").expect("returning home asks first")
+                < home.find("/api/close").expect("and then closes"),
             "returning home with unsaved edits must ask first"
         );
+    }
+
+    /// **Xenon asks its own questions.** An embedded browser may switch
+    /// `confirm()` off and answer "no" for the person: the Xenon button
+    /// then did nothing at all whenever there were unsaved edits, as did
+    /// Delete slide, Discard all changes and Clear list.
+    #[test]
+    fn no_feature_waits_on_a_browser_dialog() {
+        for native in ["confirm(", "alert(", "prompt("] {
+            assert!(!UI_HTML.contains(native), "{native} can be switched off by the browser");
+        }
+        let part = |start: &str| {
+            let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+            rest.split("\n}\n").next().expect("its body").to_string()
+        };
+        for start in ["async function deleteSlide() {", "async function resetAllAsk() {", "async function clearRecents() {"] {
+            assert!(part(start).contains("await askUser({"), "{start} asks in the page");
+        }
+        // Every way out of a deck with unsaved work asks, the picker's too.
+        assert!(part("async function openDeck() {").contains("await okToLeave()"));
+        // A double click on Xenon must not answer its own question: only
+        // the dialog's buttons and Esc do.
+        assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
+    }
+
+    /// **Nothing lies on the Xenon button.** A tall menu scrolls in the
+    /// room under what opened it, and an open window passes the press on.
+    #[test]
+    fn the_xenon_button_works_the_first_time() {
+        let place = UI_HTML.split("function placePop(").nth(1).expect("placePop");
+        let place = place.split("
+}
+").next().expect("its body");
+        assert!(place.contains("const below = full <= under || under >= over;"));
+        assert!(UI_HTML.contains(r#"e.target.classList.contains("modal")"#));
+    }
+
+    /// **Saved work can be left without a question, and only saved work.**
+    /// `saved` is the document as it is now being in a file: a later edit,
+    /// or an edit between staging and writing, takes it back.
+    #[test]
+    fn saved_means_the_document_as_it_is_now_is_in_a_file() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
+        let says = |flag: &str| String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).contains(flag);
+        let edit = || http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#).0;
+        let stage = || http_post(port, "/api/save", "").0;
+        let write = |name: &str| {
+            let path = std::env::temp_dir().join(format!("xenon-saved-{}-{port}-{name}.pptx", std::process::id()));
+            let code = http_post(port, "/api/save/to", &path.to_string_lossy()).0;
+            let _ = std::fs::remove_file(&path);
+            code
+        };
+
+        assert_eq!(edit(), 200);
+        assert!(says(r#""saved":false"#));
+        assert_eq!(stage(), 200);
+        assert!(says(r#""saved":false"#), "staged is not yet written");
+        assert_eq!(write("a"), 200);
+        assert!(says(r#""saved":true"#));
+        assert_eq!(edit(), 200);
+        assert!(says(r#""saved":false"#), "edited since");
+        assert_eq!(write("b"), 200);
+        assert!(says(r#""saved":false"#), "what was written is the older document");
     }
 
     /// The page and the server must agree on the never-saved sentinel.

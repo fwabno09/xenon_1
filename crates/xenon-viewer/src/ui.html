@@ -1359,6 +1359,12 @@
     border-top: 1px solid var(--line); background: var(--panel-2);
   }
   .sheetFoot .sp { flex: 1; }
+  /* A question from Xenon, over whatever asked it. */
+  #askSheet { z-index: 70; user-select: none; }
+  #askSheet .sheet { width: min(470px, 100%); }
+  #askText { margin: 4px 2px 6px; font-size: 13px; line-height: 1.5; color: var(--ink); }
+  #askSheet .sheetFoot { flex-wrap: wrap; justify-content: flex-end; }
+  #askSheet button[hidden] { display: none; }
   #crumbs {
     display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-bottom: 10px;
     font: 11.5px ui-monospace, Consolas, monospace;
@@ -2643,6 +2649,18 @@
   </div>
 </div>
 
+<div id="askSheet" class="modal" hidden role="alertdialog" aria-modal="true" aria-labelledby="askTitle" aria-describedby="askText">
+  <div class="sheet">
+    <header><h2 id="askTitle"></h2></header>
+    <div class="sheetBody"><p id="askText"></p></div>
+    <div class="sheetFoot">
+      <button id="askCancel" type="button">Cancel</button>
+      <button id="askOther" class="danger" type="button" hidden></button>
+      <button id="askOk" class="primary" type="button"></button>
+    </div>
+  </div>
+</div>
+
 <div id="palette" class="pop" hidden role="dialog" aria-label="Choose a colour">
   <button id="palNone" type="button" hidden>No colour</button>
   <div id="palGrid"></div>
@@ -2947,6 +2965,7 @@ function textNode(tag, cls, text) {
 
 /// Which control wears which icon.
 const ICON_FOR = {
+  '#askCancel': "close", '#askOk': "check", '#askOther': "exit",
   '#saveTop': "save", '#saveBtn': "save", '#verifyBtn': "verify", '#presentBtn': "present", '#browseBtn': "open",
   '#openBtn': "open", '#pickGo': "open", '#gOpen': "open", '#aboutBtn': "help", '#startAbout': "help",
   '#fbInsert': "insert", '#toolText': "textbox", '#fbEdit': "edit", '#fbThemes': "themes", '#optSlide': "slide",
@@ -3017,6 +3036,7 @@ function icon(name) {
 function setLabel(el, text, name) {
   const kept = name ? [icon(name)] : [...el.querySelectorAll(":scope > svg.i")];
   el.replaceChildren(...kept, text);
+  if (text) el.classList.remove("icOnly");
 }
 
 function dressIcons() {
@@ -3074,6 +3094,9 @@ function applyDeck(state) {
   dropThumbs();
   if (!state.open) {
     slideCount = 0;
+    dirty = false;
+    openPath = "";
+    markSaved(false);
     // No document: the start screen IS the no-deck state, so the old
     // inline "no deck open" line stays hidden behind it.
     showStart(true);
@@ -3104,6 +3127,7 @@ function applyDeck(state) {
   slideCx = state.slide_cx_emu > 0 ? state.slide_cx_emu : 9144000;
   slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
   $("path").value = state.path;
+  openPath = state.path;
   $("empty").hidden = true;
   showStart(false);
   $("canvasWrap").hidden = false;
@@ -3148,6 +3172,7 @@ function applyDeck(state) {
   $("deckName").title = state.path === UNSAVED_PATH ? "" : String(state.path || "");
   $("saveTop").disabled = false;
   $("saveTop").classList.toggle("dirty", dirty);
+  markSaved(!!state.saved);
   dropTyping();
   forgetShapeNotes();
   forgetProof();
@@ -3158,6 +3183,10 @@ function applyDeck(state) {
 async function openDeck() {
   const path = $("path").value.trim();
   if (!path) return;
+  if (!(await okToLeave())) {
+    $("path").value = openPath;
+    return;
+  }
   setStatus("Opening…");
   $("openBtn").disabled = true;
   try {
@@ -4064,10 +4093,11 @@ async function forgetRecent(key) {
 /// touched, which the question says, because "clear" next to a set of
 /// documents is otherwise an alarming word.
 async function clearRecents() {
-  if (!confirm("Clear the list of recent presentations?\n\nOnly the list is cleared. "
-        + "The presentations themselves stay where they are.")) {
-    return;
-  }
+  if (await askUser({
+    title: "Clear the list of recent presentations?",
+    text: "Only the list is cleared. The presentations themselves stay where they are.",
+    ok: "Clear list", okIcon: "clear", danger: true,
+  }) !== "ok") return;
   try {
     const res = await fetch("/api/recent/clear", { method: "POST" });
     paintRecents(await res.json());
@@ -4270,11 +4300,8 @@ async function newDeck() {
 /// Unsaved edits are discarded, because the viewer holds no document state
 /// of its own to carry forward -- so ask first when there are any.
 async function goHome() {
-  if (dirty && !confirm(
-        "This deck has edits that have not been saved to a file.\n\n" +
-        "Returning to the start screen discards them. Continue?")) {
-    return;
-  }
+  if (!(await okToLeave())) return;
+  closePops();
   setStatus("Closing…");
   try {
     const res = await fetch("/api/close", { method: "POST" });
@@ -4455,6 +4482,61 @@ let selectedShape = null;
 let selectedText = null;
 let shapeSeq = 0;
 let dirty = false;
+/// Whether the document as it is now has been saved to a file (the server's
+/// `saved`): edits that are in a file can be left without a question.
+let savedCopy = false;
+/// The path of the deck that is open, whatever the path box says.
+let openPath = "";
+/// The answer a question on screen is waiting to give.
+let askDone = null;
+
+function markSaved(saved) {
+  savedCopy = saved;
+  $("saveTop").classList.toggle("dirty", dirty && !saved);
+}
+
+/// Xenon's own question. Never the browser's: an embedded browser may
+/// switch those off and answer "no" unseen, which looks like a button that
+/// does nothing. Resolves to "ok", "other" or null (Cancel, Esc).
+function askUser(question) {
+  if (askDone) return Promise.resolve(null);
+  closePops();
+  $("askTitle").textContent = question.title;
+  $("askText").textContent = question.text;
+  setLabel($("askOk"), question.ok, question.okIcon);
+  $("askOk").className = question.danger ? "danger hasIc" : "primary hasIc";
+  $("askOther").hidden = !question.other;
+  if (question.other) setLabel($("askOther"), question.other, question.otherIcon);
+  $("askOther").classList.add("hasIc");
+  $("askSheet").hidden = false;
+  // After whatever opened it has finished putting the focus back.
+  setTimeout(() => { if (askDone) $("askCancel").focus(); }, 0);
+  return new Promise((resolve) => { askDone = resolve; });
+}
+
+function answerAsk(answer) {
+  const done = askDone;
+  askDone = null;
+  $("askSheet").hidden = true;
+  if (document.activeElement) document.activeElement.blur();
+  if (done) done(answer);
+}
+
+/// Whether the open deck may be left: typing is put away, and work that is
+/// in no file is asked about, with saving it one of the answers.
+async function okToLeave() {
+  if (slideCount === 0) return true;
+  if (typing || typingStop) await stopTyping();
+  if (!dirty || savedCopy) return true;
+  const answer = await askUser({
+    title: "Save your changes?",
+    text: "This presentation has changes that aren't saved. If you leave without saving, they will be lost.",
+    ok: "Save a copy", okIcon: "save",
+    other: "Leave without saving", otherIcon: "exit",
+  });
+  if (answer === "ok") await openSave();
+  return answer === "other";
+}
 
 function editOpen() {
   return !$("edit").hidden;
@@ -4618,6 +4700,7 @@ async function postEdit(txn, label) {
   }
   logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
   dirty = true;
+  savedCopy = false;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
   // The document changed, so pictures of it are out of date -- but which?
@@ -5371,10 +5454,25 @@ function buildPalette() {
 /// Put a pop-up under the control it belongs to, kept inside the window.
 function placePop(pop, anchor) {
   pop.hidden = false;
+  pop.style.maxHeight = "";
+  pop.style.overflowY = "";
   const a = anchor.getBoundingClientRect();
+  const full = pop.offsetHeight;
+  // Under what opened it, or over it where only that has the room; never
+  // ON it. A pop-up taller than its room scrolls: moved to the top of the
+  // window it covered the Xenon button, which then could not be pressed.
+  const under = window.innerHeight - a.bottom - 14, over = a.top - 14;
+  const below = full <= under || under >= over;
+  const room = Math.max(80, below ? under : over);
+  if (full > room) {
+    pop.style.overflowY = "auto";
+    pop.style.maxHeight = room + "px";
+    // max-height may not count the padding: take off what it left over.
+    const extra = pop.offsetHeight - room;
+    if (extra > 0) pop.style.maxHeight = (room - extra) + "px";
+  }
   const w = pop.offsetWidth, h = pop.offsetHeight;
-  let top = a.bottom + 6;
-  if (top + h > window.innerHeight - 8) top = Math.max(8, a.top - h - 6);
+  const top = below ? a.bottom + 6 : Math.max(8, a.top - h - 6);
   pop.style.left = Math.max(8, Math.min(a.left, window.innerWidth - w - 8)) + "px";
   pop.style.top = top + "px";
 }
@@ -7055,7 +7153,12 @@ function openArrangeMenu() {
 /// is no undo, so this is the one way back -- and it asks first.
 async function resetAllAsk() {
   if (!dirty) { setStatus("There are no changes to discard"); return; }
-  if (!confirm("Discard every change made since this presentation was opened?")) return;
+  if (typing || typingStop) await stopTyping();
+  if (await askUser({
+    title: "Discard all changes?",
+    text: "Every change made since this presentation was opened will be undone. This cannot be reversed.",
+    ok: "Discard changes", okIcon: "discard", danger: true,
+  }) !== "ok") return;
   await resetAll();
   setStatus("All changes discarded");
 }
@@ -7539,6 +7642,7 @@ async function sendTxn(ops, label) {
   }
   logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
   dirty = true;
+  savedCopy = false;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
   try { return JSON.parse(body); } catch (e) { return null; }
@@ -8558,10 +8662,12 @@ async function deleteSlide() {
     logEdit("This is the only slide; a presentation must keep at least one", "bad");
     return;
   }
-  if (!confirm(`Delete slide ${current + 1} of ${slideCount}?\n\n` +
-               "Reset all edits still undoes it, but nothing else will.")) {
-    return;
-  }
+  if (typing || typingStop) await stopTyping();
+  if (await askUser({
+    title: `Delete slide ${current + 1} of ${slideCount}?`,
+    text: "The only way to get it back is Discard all changes, which undoes your other changes too.",
+    ok: "Delete slide", okIcon: "slideDel", danger: true,
+  }) !== "ok") return;
   const wasAt = current;
   await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide");
   // The slide that was here is gone, so there is no "stay where you
@@ -9230,6 +9336,8 @@ async function resetAll() {
 
 // --- Save ------------------------------------------------------------------
 async function openSave() {
+  // What is being typed is part of what is saved.
+  if (typing || typingStop) await stopTyping();
   $("saveSheet").hidden = false;
   $("saveMsg").textContent = "";
   $("lossBox").textContent = "Preparing…";
@@ -9325,6 +9433,7 @@ async function writeSaved() {
     const body = await res.text();
     $("saveMsg").className = res.ok ? "hint" : "hint warn";
     $("saveMsg").textContent = body;
+    if (res.ok) markSaved(!!(await (await fetch("/api/deck")).json()).saved);
   } catch (e) {
     $("saveMsg").className = "hint warn";
     $("saveMsg").textContent = "Could not save: " + e;
@@ -9883,6 +9992,20 @@ $("applyCols").addEventListener("click", applyCols);
 $("applyCtr").addEventListener("click", () =>
   shapeOp("set_shape_text_anchor_center", selectedId, { center: $("bCtr").value === "true" }));
 $("homeBtn").addEventListener("click", goHome);
+// A press on Xenon through the dimming of an open window is a press on
+// Xenon: the window shuts (its own handler has done that) and it works the
+// first time. A question is the exception -- it has to be answered.
+document.addEventListener("click", (e) => {
+  if (askDone || slideCount === 0 || !e.target.classList || !e.target.classList.contains("modal")) return;
+  const r = $("homeBtn").getBoundingClientRect();
+  if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+    e.target.hidden = true;
+    goHome();
+  }
+});
+$("askCancel").addEventListener("click", () => answerAsk(null));
+$("askOther").addEventListener("click", () => answerAsk("other"));
+$("askOk").addEventListener("click", () => answerAsk("ok"));
 $("startOpen").addEventListener("click", openPicker);
 $("startNew").addEventListener("click", newDeck);
 $("recentClear").addEventListener("click", clearRecents);
@@ -10232,6 +10355,17 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  // A question has the keyboard to itself until it is answered.
+  if (askDone) {
+    if (e.key === "Escape") { answerAsk(null); e.preventDefault(); }
+    else if (e.key === "Tab") {
+      const choices = [...$("askSheet").querySelectorAll("button:not([hidden])")];
+      const at = choices.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1);
+      choices[(at + choices.length) % choices.length].focus();
+      e.preventDefault();
+    }
+    return;
+  }
   // Presentation mode owns the keyboard while it is up.
   if (presenting) {
     switch (e.key) {
