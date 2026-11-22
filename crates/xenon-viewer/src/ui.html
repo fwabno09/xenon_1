@@ -754,7 +754,7 @@
      mouse wheel scrolls it), with a fade at the edge where more is. */
   #fmtBar {
     display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: nowrap;
-    padding: 0 12px; height: 44px; box-sizing: border-box;
+    padding: 0 12px; height: 58px; box-sizing: border-box;
     overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
     background: var(--panel); border-bottom: 1px solid var(--line);
   }
@@ -814,7 +814,7 @@
   #fmtBar button.fb.armed { background: rgba(255, 107, 107, .22); color: var(--err); }
 
   /* --- The Themes menu ---------------------------------------------------- */
-  #themePop { width: min(500px, calc(100vw - 16px)); max-height: calc(100vh - 126px); overflow-y: auto; padding: 12px; }
+  #themePop { width: min(500px, calc(100vw - 16px)); max-height: calc(100vh - 140px); overflow-y: auto; padding: 12px; }
   .themeGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
   #themePop button.themeCard {
     min-width: 0; height: auto; padding: 4px; border-radius: 9px; box-shadow: none;
@@ -1448,6 +1448,65 @@
     min-height: 84px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
     font-size: 13px; line-height: 1.45;
   }
+  /* --- Icons --------------------------------------------------------------
+     One line weight, one colour each, as an office ribbon does it: the main
+     commands are a picture over their name, the small ones a picture alone,
+     and a menu has a picture in front of every choice. */
+  svg.i {
+    --k: currentColor;
+    display: inline-block; width: 16px; height: 16px; flex: none; pointer-events: none;
+    vertical-align: -3px; margin-right: 6px;
+    fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .i .b { --k: #6cb6ff; } .i .g { --k: #5fd39a; } .i .o { --k: #ffad5c; }
+  .i .p { --k: #c09bff; } .i .r { --k: #ff7d87; } .i .y { --k: #ffd666; }
+  .i .s { stroke: var(--k); }
+  .i .t { stroke: var(--k); fill: var(--k); fill-opacity: .24; }
+  .i .f { stroke: none; fill: var(--k); }
+  .i .n { stroke: none; fill: currentColor; }
+  .i .w { stroke: #15121f; stroke-width: 2; }
+  /* On the purple buttons the picture is white, like the words. */
+  button.primary .i [class] { --k: currentColor; }
+  button.primary .i .w { stroke: var(--accent-deep-2); }
+  .icOnly > svg.i, #menu svg.i, #edit h2 > svg.i, #fmtBar svg.i, .pop button.tool svg.i { margin-right: 0; }
+  #edit h2 > svg.i { width: 18px; height: 18px; }
+  h1 > svg.i, h2 > svg.i, h3 > svg.i { width: 18px; height: 18px; vertical-align: -4px; }
+  .insHead > svg.i { margin-right: 6px; align-self: center; }
+  .insHead > svg.i + .insWord { margin-right: auto; }
+  #nav button svg.i, .nudge button svg.i { width: 17px; height: 17px; }
+  #nav button svg.i, #presentBar button svg.i { stroke-width: 2.2; }
+  .fsList .ic svg.i { margin: 0; }
+  .fsList .ic { width: 18px; }
+  #stripAdd { font-size: 12.5px; }
+  #stripAdd svg.i { width: 19px; height: 19px; }
+  .hiddenTag svg.i { width: 11px; height: 11px; margin-right: 3px; vertical-align: -1px; }
+  #start .recentX svg.i { width: 13px; height: 13px; }
+  /* A picture and its words stay on one line. */
+  button.hasIc { white-space: nowrap; }
+  #presentBar { width: max-content; max-width: calc(100vw - 16px); }
+
+  /* A main command: its picture over its name. */
+  #fmtBar button[data-tile].fb:not([hidden]), #fmtBar button[data-tile].tool:not([hidden]) {
+    display: grid; grid-template-columns: auto auto; grid-template-rows: 22px 13px;
+    align-content: center; justify-content: center; align-items: center; justify-items: center;
+    column-gap: 3px; row-gap: 3px; height: 50px; min-width: 48px; padding: 0 5px; font-size: 11.5px;
+  }
+  #fmtBar button[data-tile] > svg.i { grid-column: 1 / 3; grid-row: 1; width: 22px; height: 22px; }
+  #fmtBar button[data-tile] > .tName { grid-column: 1 / 3; grid-row: 2; }
+  #fmtBar button[data-tile].withTail > .tName { grid-column: 1; }
+  #fmtBar button[data-tile] > svg.alCaret, #fmtBar button[data-tile] > .cbar { grid-column: 2; grid-row: 2; }
+  #fmtBar button[data-tile] > .cbar { width: 10px; height: 10px; border-radius: 3px; }
+
+  /* Insert: charts and diagrams are tiles as well, and shapes are in colour. */
+  .insBtns button[data-chart], .insBtns button[data-diagram] {
+    display: flex; flex-direction: column; align-items: center; gap: 5px; width: 69px; padding: 8px 2px 6px;
+  }
+  .insBtns button svg.i { width: 26px; height: 26px; margin: 0; }
+  .pop button.tool[data-draw="rectangle"] svg, .pop button.tool[data-draw="ellipse"] svg {
+    stroke: #6cb6ff; fill: rgba(108, 182, 255, .2);
+  }
+  .pop button.tool[data-draw="line"] svg { stroke: #6cb6ff; }
+
   .alignRow button { min-width: 0; }
   .inlineCheck { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-dim); }
 </style>
@@ -1477,9 +1536,9 @@
 
 <div id="fmtBar" hidden role="toolbar" aria-label="Insert and format">
   <div class="fGroup" id="fgInsert">
-    <button id="fbInsert" class="fb" type="button" title="Shapes, lines, tables, charts and diagrams"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>Insert</button>
+    <button id="fbInsert" class="fb" type="button" title="Shapes, lines, tables, charts and diagrams">Insert</button>
     <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
-            title="Text box: drag on the slide to draw it (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8.500 10h7M12 10v5.500"/></svg>Text box</button>
+            title="Text box: drag on the slide to draw it (T)">Text box</button>
     <button id="fbEdit" class="fb" type="button" title="Cut, copy, paste, duplicate, select all">Edit</button>
   </div>
 
@@ -1500,9 +1559,9 @@
   </div>
 
   <div class="fGroup" id="fgShape" hidden>
-    <button id="fbFill" class="fb clr" type="button" title="Fill colour" aria-label="Fill colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 12 5.5l6.5 6.5-6 6a2 2 0 0 1-2.8 0L5 13.3a.6.6 0 0 1 0-.8Z"/><path d="M9.5 3.5 12 6"/><path d="M19.5 15.5c.9 1.3 1.4 2.200 1.400 3a1.400 1.400 0 0 1-2.800 0c0-.8.5-1.700 1.400-3Z"/></svg><span class="cbar" id="fbFillBar"></span></button>
-    <button id="fbLine" class="fb clr" type="button" title="Outline colour" aria-label="Outline colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.500 4.500a1.800 1.800 0 0 1 2.500 0l.5.5a1.800 1.800 0 0 1 0 2.500L8 19l-4 1Z"/><path d="M14.500 6.500l3 3"/></svg><span class="cbar" id="fbLineBar"></span></button>
-    <button id="fbLineW" class="fb" type="button" title="Outline thickness" aria-label="Outline thickness"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M4 6h16" stroke-width="1"/><path d="M4 11.500h16" stroke-width="2.200"/><path d="M4 18h16" stroke-width="3.600"/></svg></button>
+    <button id="fbFill" class="fb clr" type="button" title="Fill colour" aria-label="Fill colour"><span class="cbar" id="fbFillBar"></span></button>
+    <button id="fbLine" class="fb clr" type="button" title="Outline colour" aria-label="Outline colour"><span class="cbar" id="fbLineBar"></span></button>
+    <button id="fbLineW" class="fb" type="button" title="Outline thickness" aria-label="Outline thickness"></button>
   </div>
 
   <div class="fGroup" id="fgText" hidden>
@@ -1514,27 +1573,27 @@
       <option>Palatino Linotype</option><option>Segoe UI</option><option>Tahoma</option>
       <option>Times New Roman</option><option>Trebuchet MS</option><option>Verdana</option>
     </select>
-    <button id="fbSzDn" class="fb" type="button" title="Smaller text" aria-label="Smaller text">&minus;</button>
+    <button id="fbSzDn" class="fb" type="button" title="Smaller text" aria-label="Smaller text"></button>
     <input id="fbSz" type="text" inputmode="decimal" title="Text size, in points" aria-label="Text size in points">
-    <button id="fbSzUp" class="fb" type="button" title="Larger text" aria-label="Larger text">+</button>
+    <button id="fbSzUp" class="fb" type="button" title="Larger text" aria-label="Larger text"></button>
     <button id="fbB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
     <button id="fbI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
     <button id="fbU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
-    <button id="fbStrike" class="fb" type="button" aria-pressed="false" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
+    <button id="fbStrike" class="fb" type="button" aria-pressed="false" title="Strikethrough" aria-label="Strikethrough"></button>
     <button id="fbColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="fbColorBar"></span></button>
-    <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19l1.500-4.500L15 6l3 3-8.500 8.500L5 19Z"/><path d="M13 8l3 3"/></svg><span class="cbar" id="fbHlBar"></span></button>
+    <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><span class="cbar" id="fbHlBar"></span></button>
     <button id="fbAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
-    <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6.500h11M9 12h11M9 17.500h11"/><circle cx="4.500" cy="6.500" r="1" fill="currentColor"/><circle cx="4.500" cy="12" r="1" fill="currentColor"/><circle cx="4.500" cy="17.500" r="1" fill="currentColor"/></svg></button>
-    <button id="fbSpacing" class="fb" type="button" aria-haspopup="menu" title="Line, paragraph and letter spacing" aria-label="Spacing"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h10M10 12h10M10 18h10M5 7.500v9M5 7.500 3.200 9.500M5 7.500l1.800 2M5 16.500l-1.800-2M5 16.500l1.800-2"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
-    <button id="fbCase" class="fb" type="button" aria-haspopup="menu" title="Superscript, subscript, strikethrough, underline, capitals" aria-label="More text styles">Aa<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
-    <button id="fbBox" class="fb" type="button" aria-haspopup="menu" title="Where the text sits in its box, fitting, columns, direction" aria-label="Text box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 10h8M8 14h8"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
-    <button id="fbLink" class="fb" type="button" title="Link" aria-label="Link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.700 0l3-3a4 4 0 0 0-5.700-5.700l-1 1"/><path d="M14 10a4 4 0 0 0-5.700 0l-3 3a4 4 0 0 0 5.700 5.700l1-1"/></svg></button>
+    <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"></button>
+    <button id="fbSpacing" class="fb" type="button" aria-haspopup="menu" title="Line, paragraph and letter spacing" aria-label="Spacing"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbCase" class="fb" type="button" aria-haspopup="menu" title="Superscript, subscript, strikethrough, underline, capitals" aria-label="More text styles"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbBox" class="fb" type="button" aria-haspopup="menu" title="Where the text sits in its box, fitting, columns, direction" aria-label="Text box"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbLink" class="fb" type="button" title="Link" aria-label="Link"></button>
   </div>
 
   <div class="fGroup" id="fgArrange" hidden>
     <button id="fbArrange" class="fb" type="button" aria-haspopup="menu" title="Order, rotate, flip, group">Arrange<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
-    <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8.500" y="8.500" width="11" height="11" rx="2"/><path d="M5.500 15.500h-1a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></svg></button>
-    <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.500 7h15M9.500 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2M6.500 7l.8 11.500a1.500 1.500 0 0 0 1.500 1.400h6.400a1.500 1.500 0 0 0 1.500-1.400L17.500 7M10 11v5.500M14 11v5.500"/></svg></button>
+    <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"></button>
+    <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"></button>
   </div>
 
 </div>
@@ -1542,7 +1601,7 @@
 <main>
   <div id="stripCol">
     <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
-    <button id="stripAdd" type="button" hidden title="Add a new slide" aria-label="Add a new slide">+</button>
+    <button id="stripAdd" type="button" hidden title="Add a new slide" aria-label="Add a new slide">New slide</button>
   </div>
 
   <section id="stage">
@@ -1568,9 +1627,9 @@
          these exist because a control you can see is discoverable and a
          keybinding is not. -->
     <div id="nav" hidden>
-      <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)">&#9664;</button>
+      <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)"></button>
       <span id="counter" aria-live="polite">-</span>
-      <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)">&#9654;</button>
+      <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)"></button>
     </div>
   </section>
 
@@ -1724,7 +1783,7 @@
 
       <h2>Slides</h2>
       <div class="btnRow">
-        <button id="addSlideBtn" class="primary">+ New slide</button>
+        <button id="addSlideBtn" class="primary">New slide</button>
         <button id="dupSlideBtn">Duplicate</button>
         <button id="delSlideBtn" class="danger">Delete</button>
       </div>
@@ -1732,8 +1791,8 @@
         <label for="moveTo">Move to</label><input id="moveTo" type="number" min="1" step="1">
       </div>
       <div class="btnRow">
-        <button id="slideLeft">&larr; Earlier</button>
-        <button id="slideRight">Later &rarr;</button>
+        <button id="slideLeft">Earlier</button>
+        <button id="slideRight">Later</button>
         <button id="moveSlideBtn">Move</button>
       </div>
       <details class="why"><summary>About slides</summary>
@@ -1786,16 +1845,16 @@
           <label for="fstep">Step</label><input id="fstep" type="number" step="1" value="91440">
         </div>
         <div class="nudge">
-          <button id="nLeft" title="Move left one step">&larr;</button>
-          <button id="nUp" title="Move up one step">&uarr;</button>
-          <button id="nDown" title="Move down one step">&darr;</button>
-          <button id="nRight" title="Move right one step">&rarr;</button>
+          <button id="nLeft" title="Move left one step" aria-label="Move left"></button>
+          <button id="nUp" title="Move up one step" aria-label="Move up"></button>
+          <button id="nDown" title="Move down one step" aria-label="Move down"></button>
+          <button id="nRight" title="Move right one step" aria-label="Move right"></button>
         </div>
         <div class="btnRow">
           <button id="flipH">Flip H</button>
           <button id="flipV">Flip V</button>
-          <button id="rotCcw">&#8634; 15&deg;</button>
-          <button id="rotCw">&#8635; 15&deg;</button>
+          <button id="rotCcw">15&deg;</button>
+          <button id="rotCw">15&deg;</button>
           <button id="applyXfrm" class="primary">Apply</button>
         </div>
         <details class="why"><summary>About units</summary>
@@ -2022,8 +2081,8 @@
           <button data-align="bottom" title="Align bottom edges">Bottom</button>
         </div>
         <div class="btnRow">
-          <button id="distH" title="Equal gaps from left to right">Distribute &harr;</button>
-          <button id="distV" title="Equal gaps from top to bottom">Distribute &varr;</button>
+          <button id="distH" title="Equal gaps from left to right">Distribute across</button>
+          <button id="distV" title="Equal gaps from top to bottom">Distribute down</button>
           <label class="inlineCheck"><input id="arrangeToSlide" type="checkbox"> Relative to slide</label>
         </div>
         <div class="hint" id="arrangeNote"></div>
@@ -2166,8 +2225,8 @@
         </div>
         <div class="btnRow">
           <button id="bulNone">No bullet</button>
-          <button id="bulDot">&bull; Bullet</button>
-          <button id="bulNum">1. Numbered</button>
+          <button id="bulDot">Bullet</button>
+          <button id="bulNum">Numbered</button>
         </div>
         <div class="fieldGrid">
           <label for="pBulSz">Bullet size</label><input id="pBulSz" type="number" min="25" max="400" step="5" placeholder="% of text">
@@ -2246,10 +2305,10 @@
           <label for="linkUrl">Link</label><input id="linkUrl" type="text" placeholder="a URL to link to">
         </div>
         <div class="btnRow">
-          <button id="insPara">+ Paragraph</button>
-          <button id="delPara" class="danger">&minus; Paragraph</button>
-          <button id="insRun">+ Run</button>
-          <button id="delRun" class="danger">&minus; Run</button>
+          <button id="insPara">Add paragraph</button>
+          <button id="delPara" class="danger">Remove paragraph</button>
+          <button id="insRun">Add run</button>
+          <button id="delRun" class="danger">Remove run</button>
         </div>
         <div class="btnRow">
           <button id="setLink">Set link</button>
@@ -2295,7 +2354,7 @@
     <header>
       <h2>Open a presentation</h2>
       <span class="sp"></span>
-      <button id="pickUp" title="Parent folder">↑ Up</button>
+      <button id="pickUp" title="Parent folder">Up</button>
       <button id="pickClose">Close</button>
     </header>
     <div class="sheetBody">
@@ -2344,9 +2403,9 @@
   <div id="presentMsg" hidden></div>
   <div id="presentNotes" hidden></div>
   <div id="presentBar">
-    <button id="pPrev" aria-label="Previous slide">&#9664;</button>
+    <button id="pPrev" aria-label="Previous slide"></button>
     <span id="presentCount">-</span>
-    <button id="pNext" aria-label="Next slide">&#9654;</button>
+    <button id="pNext" aria-label="Next slide"></button>
     <button id="pNotes" title="Speaker notes (N)">Notes</button>
     <button id="pExit">Exit</button>
   </div>
@@ -2600,6 +2659,209 @@
   <button id="aboutBtn" type="button" title="Shortcuts, version and licence (?)">Help &amp; about</button>
 </footer>
 
+<!-- The icons, each drawn for Xenon on a 24 unit grid: a neutral line and one
+     colour for the kind of thing it is. `icon(name)` hands out copies. -->
+<div id="iconSet" hidden aria-hidden="true">
+<svg class="i" data-i="save" viewBox="0 0 24 24"><path class="b t" d="M4 4h12.5L20 7.5V20H4z"/><rect x="7.5" y="4" width="8" height="5.5" rx="1.2"/><rect x="7" y="13" width="10" height="7" rx="1.2"/></svg>
+<svg class="i" data-i="saveAs" viewBox="0 0 24 24"><path class="b t" d="M3.5 3.5H15L18 6.5V18H3.5z"/><rect x="6.5" y="3.5" width="7" height="4.5" rx="1.2"/><path class="o t" d="M12 21l1-3.5 6-6 2.5 2.5-6 6z"/></svg>
+<svg class="i" data-i="open" viewBox="0 0 24 24"><path class="y s" d="M2.5 19V5.5h6l2 2.5h9v3"/><path class="y t" d="M2.5 19 6 11h16l-3.5 8z"/></svg>
+<svg class="i" data-i="folder" viewBox="0 0 24 24"><path class="y t" d="M2.5 19V5.5h6l2 2.5h11v11z"/></svg>
+<svg class="i" data-i="folderUp" viewBox="0 0 24 24"><path class="y t" d="M2.5 19V5.5h6l2 2.5h11v11z"/><path d="M12 17v-6M9.2 13.5 12 10.7l2.8 2.8"/></svg>
+<svg class="i" data-i="deckFile" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><rect class="o t" x="8.5" y="11" width="7.5" height="6" rx="1.2"/></svg>
+<svg class="i" data-i="blockedFile" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><circle class="r s" cx="12.2" cy="14.5" r="3.8"/><path class="r s" d="M9.5 17.2 15 11.8"/></svg>
+<svg class="i" data-i="desktop" viewBox="0 0 24 24"><rect class="b t" x="3" y="4" width="18" height="12.5" rx="1.2"/><path d="M12 16.5V20M8 20h8"/></svg>
+<svg class="i" data-i="download" viewBox="0 0 24 24"><path class="b s" d="M12 3v11.5M7.5 10 12 14.5l4.5-4.5"/><path d="M4 16v4.5h16V16"/></svg>
+<svg class="i" data-i="drive" viewBox="0 0 24 24"><rect class="b t" x="3" y="8" width="18" height="8.5" rx="1.2"/><circle class="n" cx="17" cy="12.2" r="1.2"/></svg>
+<svg class="i" data-i="house" viewBox="0 0 24 24"><path d="M5 10.5V20h14v-9.5"/><path class="o s" d="M2.5 12 12 3.5l9.5 8.5"/><rect class="o t" x="10" y="14" width="4" height="6" rx="1.2"/></svg>
+<svg class="i" data-i="writeFile" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><path class="b s" d="M12.2 10v7.5M9.2 14.5l3 3 3-3"/></svg>
+<svg class="i" data-i="verify" viewBox="0 0 24 24"><path class="g t" d="M12 2.5 20 5.5v6c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10v-6z"/><path d="M8 12l3 3 5.5-6"/></svg>
+<svg class="i" data-i="present" viewBox="0 0 24 24"><path d="M2.5 4h19"/><rect x="4" y="4" width="16" height="11.5" rx="1.2"/><path class="o f" d="M10 7v5.8l4.8-2.9z"/><path d="M12 15.5v2M8 21l4-3.5 4 3.5"/></svg>
+<svg class="i" data-i="help" viewBox="0 0 24 24"><circle class="b t" cx="12" cy="12" r="9"/><path d="M9.2 9.3a2.9 2.9 0 1 1 4.3 3c-1 .6-1.5 1.1-1.5 2.2"/><circle class="n" cx="12" cy="17.4" r="1"/></svg>
+<svg class="i" data-i="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+<svg class="i" data-i="cancel" viewBox="0 0 24 24"><circle class="r t" cx="12" cy="12" r="9"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/></svg>
+<svg class="i" data-i="check" viewBox="0 0 24 24"><path class="g s" d="M4.5 12.5l5 5 10-11"/></svg>
+<svg class="i" data-i="exit" viewBox="0 0 24 24"><path d="M14 4H4.5v16H14"/><path class="r s" d="M10 12h11M17.5 8.5 21 12l-3.5 3.5"/></svg>
+<svg class="i" data-i="prev" viewBox="0 0 24 24"><path d="M15 5 8 12l7 7"/></svg>
+<svg class="i" data-i="next" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+<svg class="i" data-i="all" viewBox="0 0 24 24"><path d="M9 6H20 M9 12H20 M9 18H20"/><circle class="r f" cx="4.8" cy="6" r="1.5"/><circle class="y f" cx="4.8" cy="12" r="1.5"/><circle class="b f" cx="4.8" cy="18" r="1.5"/></svg>
+<svg class="i" data-i="error" viewBox="0 0 24 24"><circle class="r t" cx="12" cy="12" r="9"/><path d="M12 7v6.5"/><circle class="n" cx="12" cy="17" r="1.1"/></svg>
+<svg class="i" data-i="warning" viewBox="0 0 24 24"><path class="y t" d="M12 3.5 21.5 20h-19z"/><path d="M12 9v5.5"/><circle class="n" cx="12" cy="17.3" r="1"/></svg>
+<svg class="i" data-i="info" viewBox="0 0 24 24"><circle class="b t" cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle class="n" cx="12" cy="7.5" r="1.1"/></svg>
+<svg class="i" data-i="report" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><path class="g s" d="M8.5 12l1.5 1.5 2.5-3M8.5 17.5l1.5 1.5 2.5-3"/><path d="M14.5 13h1.5M14.5 18.5h1.5"/></svg>
+<svg class="i" data-i="history" viewBox="0 0 24 24"><path d="M5 7.5A8.5 8.5 0 1 1 3.5 13"/><path class="b s" d="M5 3v4.5h4.5"/><path d="M12 8v4.5l3.5 2"/></svg>
+<svg class="i" data-i="undo" viewBox="0 0 24 24"><path class="b s" d="M8.5 4 4 8.5 8.5 13"/><path d="M4 8.5h10a5.8 5.8 0 0 1 0 11.6H9"/></svg>
+<svg class="i" data-i="keyboard" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="6" width="19" height="12" rx="1.2"/><path d="M6 10h.1M10 10h.1M14 10h.1M18 10h.1M7 14.5h10"/></svg>
+<svg class="i" data-i="recent" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path class="b s" d="M12 7v5.5l4 2"/></svg>
+<svg class="i" data-i="cut" viewBox="0 0 24 24"><path d="M7.5 3 15 16M16.5 3 9 16"/><circle class="b s" cx="6.8" cy="18" r="2.8"/><circle class="b s" cx="17.2" cy="18" r="2.8"/></svg>
+<svg class="i" data-i="copy" viewBox="0 0 24 24"><rect x="3.5" y="3" width="11.5" height="14" rx="1.2"/><rect class="b t" x="9" y="7.5" width="11.5" height="14" rx="1.2"/></svg>
+<svg class="i" data-i="paste" viewBox="0 0 24 24"><rect class="o t" x="3.5" y="4" width="14" height="17" rx="1.2"/><rect x="7.5" y="2.5" width="6" height="3.5" rx="1.2"/><rect x="11" y="11" width="10" height="10.5" rx="1.2"/></svg>
+<svg class="i" data-i="duplicate" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="13" height="13" rx="1.2"/><rect class="b t" x="7.5" y="7.5" width="13" height="13" rx="1.2"/><path class="g s" d="M14 11v6M11 14h6"/></svg>
+<svg class="i" data-i="selectAll" viewBox="0 0 24 24"><path d="M3 6V3h3M10 3h4M18 3h3v3M21 10v4M21 18v3h-3M14 21h-4M6 21H3v-3M3 14v-4"/><rect class="b t" x="7.5" y="7.5" width="9" height="9" rx="1.2"/></svg>
+<svg class="i" data-i="trash" viewBox="0 0 24 24"><path class="r t" d="M6 7l1 14h10l1-14"/><path d="M3.5 6.5h17M9 6.5V3h6v3.5M10 11v6M14 11v6"/></svg>
+<svg class="i" data-i="discard" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><path class="r s" d="M9.5 11 6.5 14l3 3M6.5 14h6a2.7 2.7 0 0 1 0 5.4h-1"/></svg>
+<svg class="i" data-i="edit" viewBox="0 0 24 24"><rect x="3.5" y="4" width="13" height="17" rx="1.2"/><rect class="o t" x="7" y="2.5" width="6" height="3.5" rx="1.2"/><path class="b t" d="M12 21.5l1-4 6-6 3 3-6 6z"/></svg>
+<svg class="i" data-i="editText" viewBox="0 0 24 24"><path d="M3 18 7.5 7 12 18M4.8 14h5.4"/><path class="b t" d="M12.5 21l1-4 6-6 2.5 2.5-6 6z"/></svg>
+<svg class="i" data-i="clear" viewBox="0 0 24 24"><path class="r t" d="M8.5 20 3 14.5 13.5 4 21 11.5 12.5 20z"/><path d="M8 9.5l7.5 7.5M9 20h12"/></svg>
+<svg class="i" data-i="insert" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="3" width="11" height="11" rx="1.2"/><circle class="o t" cx="8.5" cy="16" r="5.5"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="textbox" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="4" width="19" height="16" rx="1.2"/><path d="M7 9V7.5h10V9M12 7.5V17M10 17h4"/></svg>
+<svg class="i" data-i="themes" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><rect class="p f" x="4.5" y="7" width="15" height="4" rx="0.5"/><rect class="b f" x="4.5" y="13" width="4" height="4" rx="0.5"/><rect class="o f" x="10" y="13" width="4" height="4" rx="0.5"/><rect class="g f" x="15.5" y="13" width="4" height="4" rx="0.5"/></svg>
+<svg class="i" data-i="slide" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><rect class="o f" x="5" y="7.5" width="14" height="3" rx="0.5"/><path class="b s" d="M6 13.5h12M6 16h7"/></svg>
+<svg class="i" data-i="shape" viewBox="0 0 24 24"><rect class="b t" x="3" y="10" width="11" height="11" rx="1.2"/><circle class="o t" cx="15" cy="9" r="6.2"/></svg>
+<svg class="i" data-i="text" viewBox="0 0 24 24"><path d="M4 18 9.5 5 15 18M6.2 13h6.6"/><path class="o s" d="M16.5 9H21.5 M16.5 13.5H21.5 M16.5 18H21.5"/></svg>
+<svg class="i" data-i="background" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><path class="g t" d="M4 17.5V14l5-4.5 4 4 3-2.5 4 3.5v3z"/><circle class="y f" cx="16.5" cy="8.5" r="1.5"/></svg>
+<svg class="i" data-i="fill" viewBox="0 0 24 24"><path class="b t" d="M5 11 11.5 4.5 18 11l-6.5 6.5z"/><path d="M9 7 5.5 3.5"/><path class="o f" d="M20 14s2 2.8 2 4.4a2 2 0 0 1-4 0c0-1.6 2-4.4 2-4.4z"/></svg>
+<svg class="i" data-i="outline" viewBox="0 0 24 24"><path class="b s" d="M3 4h13M3 4v15h6"/><path class="o t" d="M11 19l1-4 7-7 3 3-7 7z"/></svg>
+<svg class="i" data-i="lineWeight" viewBox="0 0 24 24"><path d="M3 5h18"/><rect class="b f" x="3" y="9" width="18" height="3" rx="0.3"/><rect class="b f" x="3" y="15" width="18" height="5.5" rx="0.3"/></svg>
+<svg class="i" data-i="fontUp" viewBox="0 0 24 24"><path d="M3 18 7.5 7 12 18M4.8 14h5.4"/><path class="b s" d="M15 9.5 18.5 6 22 9.5"/></svg>
+<svg class="i" data-i="fontDown" viewBox="0 0 24 24"><path d="M3 18 7.5 7 12 18M4.8 14h5.4"/><path class="b s" d="M15 6l3.5 3.5L22 6"/></svg>
+<svg class="i" data-i="strike" viewBox="0 0 24 24"><path d="M16.5 6.5c-1-3-9-3.5-9 1 0 2.5 2.5 3.5 4.5 4.5M16.5 16c0 5-9 4.5-10 1"/><path class="r s" d="M3.5 12h17"/></svg>
+<svg class="i" data-i="highlight" viewBox="0 0 24 24"><path d="M9 12.5 16 4l4.5 4-7 8.5z"/><path class="y t" d="M9 12.5l4.5 4-2 2H6z"/><rect class="y f" x="3" y="20" width="18" height="2.5" rx="0.3"/></svg>
+<svg class="i" data-i="bullets" viewBox="0 0 24 24"><path d="M9.5 6H20 M9.5 12H20 M9.5 18H20"/><circle class="b f" cx="4.8" cy="6" r="1.8"/><circle class="b f" cx="4.8" cy="12" r="1.8"/><circle class="b f" cx="4.8" cy="18" r="1.8"/></svg>
+<svg class="i" data-i="numbers" viewBox="0 0 24 24"><path d="M10 6H20 M10 12H20 M10 18H20"/><path class="b s" d="M3.5 4 5 3v5M3 11h3l-3 4h3M3 17.5h3l-1.7 2c2.5 0 2.2 3-1.3 2.5"/></svg>
+<svg class="i" data-i="listNone" viewBox="0 0 24 24"><path d="M4 6H20 M4 12H20 M4 18H20"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="spacing" viewBox="0 0 24 24"><path d="M11 5H21 M11 10H21 M11 15H21 M11 20H21"/><path class="b s" d="M5 4v16M2 7l3-3 3 3M2 17l3 3 3-3"/></svg>
+<svg class="i" data-i="case" viewBox="0 0 24 24"><path d="M2.5 18 7 5l4.5 13M4 13.5h6"/><circle class="b s" cx="16.5" cy="14.5" r="3.5"/><path class="b s" d="M20 11v7"/></svg>
+<svg class="i" data-i="boxLayout" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="3" width="19" height="18" rx="1.2"/><path d="M7 10H17 M7 14H17"/><path d="M12 4.8v2.4M12 16.8v2.4"/></svg>
+<svg class="i" data-i="link" viewBox="0 0 24 24"><path class="b s" d="M10 14l4-4"/><path d="M11 6.5 14 3.5a4.6 4.6 0 0 1 6.5 6.5l-3 3"/><path d="M13 17.5l-3 3A4.6 4.6 0 0 1 3.5 14l3-3"/></svg>
+<svg class="i" data-i="unlink" viewBox="0 0 24 24"><path d="M11 6.5 14 3.5a4.6 4.6 0 0 1 6.5 6.5l-3 3M13 17.5l-3 3A4.6 4.6 0 0 1 3.5 14l3-3"/><path class="r s" d="M4 4l16 16"/></svg>
+<svg class="i" data-i="arrange" viewBox="0 0 24 24"><rect x="3" y="3" width="10" height="10" rx="1.2"/><rect x="11" y="11" width="10" height="10" rx="1.2"/><rect class="o t" x="7" y="7" width="10" height="10" rx="1.2"/></svg>
+<svg class="i" data-i="slideNew" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><rect class="o f" x="5" y="7.5" width="14" height="3" rx="0.5"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="slideDup" viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="15" height="11" rx="1.2"/><rect class="o t" x="6.5" y="8.5" width="15" height="11" rx="1.2"/></svg>
+<svg class="i" data-i="slideDel" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><circle class="r f" cx="18" cy="18" r="4.8"/><path class="w" d="M15.4 18h5.2"/></svg>
+<svg class="i" data-i="slideTitle" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><rect class="o f" x="5" y="7.5" width="14" height="4" rx="0.5"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="bgApply" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><rect class="g f" x="4.5" y="7" width="15" height="10" rx="0.5"/><path class="w" d="M8.5 12l2.5 2.5 4.5-5"/></svg>
+<svg class="i" data-i="bgNone" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><path class="r s" d="M4 18 20 6"/></svg>
+<svg class="i" data-i="name" viewBox="0 0 24 24"><path class="y t" d="M3 12V3.5h8.5l9.5 9-8.5 8.5z"/><circle cx="7.5" cy="8" r="1.6"/></svg>
+<svg class="i" data-i="eye" viewBox="0 0 24 24"><path d="M2 12s3.7-6.5 10-6.5S22 12 22 12s-3.7 6.5-10 6.5S2 12 2 12z"/><circle class="b t" cx="12" cy="12" r="3.3"/></svg>
+<svg class="i" data-i="eyeOff" viewBox="0 0 24 24"><path d="M2 12s3.7-6.5 10-6.5S22 12 22 12s-3.7 6.5-10 6.5S2 12 2 12z"/><circle class="b t" cx="12" cy="12" r="3.3"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="notes" viewBox="0 0 24 24"><rect class="y t" x="3.5" y="3" width="17" height="18" rx="1.2"/><path d="M7.5 8H16.5 M7.5 12H16.5 M7.5 16H16.5"/></svg>
+<svg class="i" data-i="notesSave" viewBox="0 0 24 24"><rect class="y t" x="3.5" y="3" width="17" height="18" rx="1.2"/><path d="M7.5 8H16.5 M7.5 12H16.5"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M15.8 18l1.6 1.6 2.8-3.2"/></svg>
+<svg class="i" data-i="transition" viewBox="0 0 24 24"><rect class="p t" x="11" y="5" width="10.5" height="14" rx="1.2"/><path class="p s" d="M3 8h4.5M2 12h5.5M3 16h4.5"/></svg>
+<svg class="i" data-i="replay" viewBox="0 0 24 24"><path class="g t" d="M7.5 4.5v15L19.5 12z"/></svg>
+<svg class="i" data-i="pageSize" viewBox="0 0 24 24"><rect class="b t" x="6.5" y="6.5" width="15" height="12.5" rx="1.2"/><path d="M6.5 2.5h15M8.5 1l-2 1.5 2 1.5M19.5 1l2 1.5-2 1.5M2.5 6.5V19M1 8.5l1.5-2 1.5 2M1 17l1.5 2 1.5-2"/></svg>
+<svg class="i" data-i="slides" viewBox="0 0 24 24"><rect class="o t" x="2.5" y="3" width="9" height="7.5" rx="1.2"/><rect x="13" y="3" width="8.5" height="7.5" rx="1.2"/><rect x="2.5" y="13.5" width="9" height="7.5" rx="1.2"/><rect x="13" y="13.5" width="8.5" height="7.5" rx="1.2"/></svg>
+<svg class="i" data-i="earlier" viewBox="0 0 24 24"><rect class="o t" x="12" y="5" width="9.5" height="14" rx="1.2"/><path class="b s" d="M9 12H2.5M5.5 9l-3 3 3 3"/></svg>
+<svg class="i" data-i="later" viewBox="0 0 24 24"><rect class="o t" x="2.5" y="5" width="9.5" height="14" rx="1.2"/><path class="b s" d="M15 12h6.5M18.5 9l3 3-3 3"/></svg>
+<svg class="i" data-i="move" viewBox="0 0 24 24"><path class="b s" d="M12 2.5v19M2.5 12h19M9 5.5l3-3 3 3M9 18.5l3 3 3-3M5.5 9l-3 3 3 3M18.5 9l3 3-3 3"/></svg>
+<svg class="i" data-i="shapeAdd" viewBox="0 0 24 24"><rect class="b t" x="3" y="3" width="14" height="14" rx="1.2"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="position" viewBox="0 0 24 24"><rect class="b t" x="8" y="8" width="13" height="13" rx="1.2"/><path d="M3 3v18M3 3h18"/></svg>
+<svg class="i" data-i="left" viewBox="0 0 24 24"><path class="b s" d="M20 12H4M10 6l-6 6 6 6"/></svg>
+<svg class="i" data-i="up" viewBox="0 0 24 24"><path class="b s" d="M12 20V4M6 10l6-6 6 6"/></svg>
+<svg class="i" data-i="down" viewBox="0 0 24 24"><path class="b s" d="M12 4v16M6 14l6 6 6-6"/></svg>
+<svg class="i" data-i="right" viewBox="0 0 24 24"><path class="b s" d="M4 12h16M14 6l6 6-6 6"/></svg>
+<svg class="i" data-i="flipH" viewBox="0 0 24 24"><path d="M9 5v14H2.5z"/><path class="b t" d="M15 5v14h6.5z"/><path d="M12 2.5v19"/></svg>
+<svg class="i" data-i="flipV" viewBox="0 0 24 24"><path d="M5 9h14V2.5z"/><path class="b t" d="M5 15h14v6.5z"/><path d="M2.5 12h19"/></svg>
+<svg class="i" data-i="rotateRight" viewBox="0 0 24 24"><rect class="b t" x="3" y="12" width="9.5" height="9.5" rx="1.2"/><path class="g s" d="M8 8a7.5 7.5 0 0 1 11.5 6.3"/><path class="g s" d="M16.5 12l3 3 2.5-3.5"/></svg>
+<svg class="i" data-i="rotateLeft" viewBox="0 0 24 24"><rect class="b t" x="11.5" y="12" width="9.5" height="9.5" rx="1.2"/><path class="g s" d="M16 8A7.5 7.5 0 0 0 4.5 14.3"/><path class="g s" d="M7.5 12l-3 3L2 11.5"/></svg>
+<svg class="i" data-i="fillGradient" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.2"/><rect class="b f" x="4.5" y="5.5" width="4.5" height="13" rx="0.3"/><rect class="b t" x="9.8" y="5.5" width="4.5" height="13" rx="0.3"/></svg>
+<svg class="i" data-i="picture" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="1.2"/><path class="g t" d="M4.5 18l5-7 4 5 2.5-3 3.5 5z"/><circle class="y f" cx="16.5" cy="8.5" r="1.8"/></svg>
+<svg class="i" data-i="fillNone" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="1.2"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="transparency" viewBox="0 0 24 24"><circle class="b t" cx="9" cy="12" r="6.5"/><circle cx="15" cy="12" r="6.5"/></svg>
+<svg class="i" data-i="shadow" viewBox="0 0 24 24"><rect class="p f" x="8" y="8" width="13" height="13" rx="1.2"/><rect class="b t" x="3" y="3" width="13" height="13" rx="1.2"/></svg>
+<svg class="i" data-i="shadowNone" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="1.2"/><rect x="3" y="3" width="13" height="13" rx="1.2"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="softEdge" viewBox="0 0 24 24"><rect class="p f" x="6.5" y="6.5" width="11" height="11" rx="3"/><path class="p s" d="M3 8V6a3 3 0 0 1 3-3h2M16 3h2a3 3 0 0 1 3 3v2M21 16v2a3 3 0 0 1-3 3h-2M8 21H6a3 3 0 0 1-3-3v-2"/></svg>
+<svg class="i" data-i="softEdgeNone" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="4"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="effects" viewBox="0 0 24 24"><path class="p t" d="M12 2.5l2.6 6.5 6.9.5-5.3 4.4 1.7 6.7L12 16.9l-5.9 3.7 1.7-6.7-5.3-4.4 6.9-.5z"/></svg>
+<svg class="i" data-i="changeShape" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="3" width="9" height="9" rx="1.2"/><circle class="o t" cx="17" cy="17" r="4.5"/><path class="g s" d="M15 5c3 0 4 2 4 5M9 19c-3 0-4-2-4-4.5"/></svg>
+<svg class="i" data-i="handles" viewBox="0 0 24 24"><path class="b t" d="M6 18V9a3 3 0 0 1 3-3h9v12z"/><rect class="y f" x="7" y="4" width="4" height="4" rx="1.2"/><rect class="y f" x="4" y="16" width="4" height="4" rx="1.2"/></svg>
+<svg class="i" data-i="dash" viewBox="0 0 24 24"><path d="M3 7h18"/><path class="b s" d="M3 12h5M10 12h4M16 12h5"/><path class="b s" d="M3 17h1M7.5 17h1M12 17h1M16.5 17h1M20 17h1"/></svg>
+<svg class="i" data-i="corners" viewBox="0 0 24 24"><path class="b s" d="M4 21V10a6 6 0 0 1 6-6h11"/><path d="M9 21V11a2 2 0 0 1 2-2h10"/></svg>
+<svg class="i" data-i="lineEnds" viewBox="0 0 24 24"><rect class="b t" x="3" y="7" width="18" height="10" rx="5"/><path d="M8 12h8"/><circle class="n" cx="8" cy="12" r="1.2"/><circle class="n" cx="16" cy="12" r="1.2"/></svg>
+<svg class="i" data-i="arrows" viewBox="0 0 24 24"><path class="b s" d="M4 8h16M8 4 4 8l4 4"/><path d="M4 17h16M16 13l4 4-4 4"/></svg>
+<svg class="i" data-i="altText" viewBox="0 0 24 24"><rect class="g t" x="2.5" y="3" width="15" height="12" rx="1.2"/><rect x="8" y="12" width="13.5" height="9.5" rx="1.2"/><path class="b s" d="M11 17h7.5"/></svg>
+<svg class="i" data-i="front" viewBox="0 0 24 24"><rect x="2.5" y="2.5" width="8" height="8" rx="1.2"/><rect x="13.5" y="13.5" width="8" height="8" rx="1.2"/><rect class="o f" x="6.5" y="6.5" width="11" height="11" rx="1.2"/></svg>
+<svg class="i" data-i="forward" viewBox="0 0 24 24"><rect x="3" y="3" width="11.5" height="11.5" rx="1.2"/><rect class="o f" x="9" y="9" width="12" height="12" rx="1.2"/></svg>
+<svg class="i" data-i="backward" viewBox="0 0 24 24"><rect class="o f" x="3" y="3" width="11.5" height="11.5" rx="1.2"/><rect x="9" y="9" width="12" height="12" rx="1.2"/></svg>
+<svg class="i" data-i="back" viewBox="0 0 24 24"><rect class="o t" x="6.5" y="6.5" width="11" height="11" rx="1.2"/><rect class="n" x="2.5" y="2.5" width="9.5" height="9.5" rx="1.2"/><rect class="n" x="12" y="12" width="9.5" height="9.5" rx="1.2"/></svg>
+<svg class="i" data-i="group" viewBox="0 0 24 24"><rect class="b t" x="5" y="5" width="8" height="8" rx="1.2"/><rect class="b t" x="11" y="11" width="8" height="8" rx="1.2"/><path d="M2 5V2h3M19 2h3v3M22 19v3h-3M5 22H2v-3"/></svg>
+<svg class="i" data-i="ungroup" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="2.5" width="8.5" height="8.5" rx="1.2"/><rect class="b t" x="13" y="13" width="8.5" height="8.5" rx="1.2"/><path class="r s" d="M15 4.5l4.5 4.5M19.5 4.5 15 9"/></svg>
+<svg class="i" data-i="alignL" viewBox="0 0 24 24"><path d="M3 2.5v19"/><rect class="b t" x="6" y="5" width="15" height="5.5" rx="1.2"/><rect class="o t" x="6" y="14" width="9" height="5.5" rx="1.2"/></svg>
+<svg class="i" data-i="alignC" viewBox="0 0 24 24"><rect class="b t" x="4" y="5" width="16" height="5.5" rx="1.2"/><rect class="o t" x="7.5" y="14" width="9" height="5.5" rx="1.2"/><path d="M12 2.5v19"/></svg>
+<svg class="i" data-i="alignR" viewBox="0 0 24 24"><path d="M21 2.5v19"/><rect class="b t" x="3" y="5" width="15" height="5.5" rx="1.2"/><rect class="o t" x="9" y="14" width="9" height="5.5" rx="1.2"/></svg>
+<svg class="i" data-i="alignT" viewBox="0 0 24 24"><path d="M2.5 3h19"/><rect class="b t" x="5" y="6" width="5.5" height="15" rx="1.2"/><rect class="o t" x="14" y="6" width="5.5" height="9" rx="1.2"/></svg>
+<svg class="i" data-i="alignM" viewBox="0 0 24 24"><rect class="b t" x="5" y="4" width="5.5" height="16" rx="1.2"/><rect class="o t" x="14" y="7.5" width="5.5" height="9" rx="1.2"/><path d="M2.5 12h19"/></svg>
+<svg class="i" data-i="alignB" viewBox="0 0 24 24"><path d="M2.5 21h19"/><rect class="b t" x="5" y="3" width="5.5" height="15" rx="1.2"/><rect class="o t" x="14" y="9" width="5.5" height="9" rx="1.2"/></svg>
+<svg class="i" data-i="distH" viewBox="0 0 24 24"><path d="M3 3v18M21 3v18"/><rect class="b t" x="9" y="5.5" width="6" height="13" rx="1.2"/><path class="g s" d="M5 12h2.5M16.5 12H19"/></svg>
+<svg class="i" data-i="distV" viewBox="0 0 24 24"><path d="M3 3h18M3 21h18"/><rect class="b t" x="5.5" y="9" width="13" height="6" rx="1.2"/><path class="g s" d="M12 5v2.5M12 16.5V19"/></svg>
+<svg class="i" data-i="whichText" viewBox="0 0 24 24"><path d="M4 5H20 M4 19H20"/><rect class="y t" x="2.5" y="8" width="13" height="8" rx="1.2"/><path d="M5 12h8"/><path d="M17.5 9v6M16 9h3M16 15h3"/></svg>
+<svg class="i" data-i="textStyle" viewBox="0 0 24 24"><path d="M4 18 9.5 5 15 18M6.2 13h6.6"/><path class="p t" d="M15 20l1-3.5 4-4 2 2-4 4z"/></svg>
+<svg class="i" data-i="applyText" viewBox="0 0 24 24"><path d="M3 18 7.5 7 12 18M4.8 14h5.4"/><path class="g s" d="M13.5 13l3 3 5-7"/></svg>
+<svg class="i" data-i="font" viewBox="0 0 24 24"><path d="M3 19 8 6l5 13M4.8 14.5h6.4"/><path class="b s" d="M14.5 19 17 12l2.5 7M15.5 16.5h3M13 19h3M18.5 19H22"/></svg>
+<svg class="i" data-i="caps" viewBox="0 0 24 24"><path d="M2 19 7 5l5 14M3.8 14h6.4"/><path class="b s" d="M13.5 19 17 9.5l3.5 9.5M14.8 15.5h4.4"/></svg>
+<svg class="i" data-i="tracking" viewBox="0 0 24 24"><path d="M7 13.5 9.5 4l2.5 9.5M8 10h3M13.5 4l2.5 9.5L18.5 4"/><path class="b s" d="M3 19h18M6 16l-3 3 3 3M18 16l3 3-3 3"/></svg>
+<svg class="i" data-i="baseline" viewBox="0 0 24 24"><path d="M3 18 7.5 7 12 18M4.8 14h5.4"/><path class="b s" d="M15 5.5c3-3.5 7 1 0 5h6"/></svg>
+<svg class="i" data-i="underline" viewBox="0 0 24 24"><path d="M7 3v8a5 5 0 0 0 10 0V3"/><path class="b s" d="M5 20.5h14"/></svg>
+<svg class="i" data-i="language" viewBox="0 0 24 24"><circle class="b t" cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+<svg class="i" data-i="paragraph" viewBox="0 0 24 24"><path d="M11 21V3.5h7M15 21V3.5M11 12H9a4.25 4.25 0 0 1 0-8.5h2"/><path class="b s" d="M3 21h5"/></svg>
+<svg class="i" data-i="paraAlign" viewBox="0 0 24 24"><path d="M4 5H20 M4 14H20"/><path class="b s" d="M4 9.5H14 M4 19H14"/></svg>
+<svg class="i" data-i="level" viewBox="0 0 24 24"><path d="M4 5H20 M4 19H20"/><path d="M11 10H20 M11 14.5H20"/><path class="b s" d="M4 9l3.5 3L4 15"/></svg>
+<svg class="i" data-i="indent" viewBox="0 0 24 24"><path d="M4 3v18"/><path d="M8 6H20 M8 18H20"/><path d="M13 12H20"/><path class="b s" d="M6 12h4M8.5 10l2 2-2 2"/></svg>
+<svg class="i" data-i="ltr" viewBox="0 0 24 24"><path d="M4 5H20 M4 10H20"/><path class="b s" d="M4 17h16M16 13.5l4 3.5-4 3.5"/></svg>
+<svg class="i" data-i="rtl" viewBox="0 0 24 24"><path d="M4 5H20 M4 10H20"/><path class="b s" d="M20 17H4M8 13.5 4 17l4 3.5"/></svg>
+<svg class="i" data-i="lineGap1" viewBox="0 0 24 24"><path d="M4 6H20 M4 10H20 M4 14H20 M4 18H20"/></svg>
+<svg class="i" data-i="lineGap2" viewBox="0 0 24 24"><path d="M4 5H20 M4 10H20 M4 15H20 M4 20H20"/><path class="b s" d="M2 5v5"/></svg>
+<svg class="i" data-i="lineGap3" viewBox="0 0 24 24"><path d="M7 5H20 M7 12H20 M7 19H20"/><path class="b s" d="M3.5 5v7M1.8 7l1.7-2 1.7 2M1.8 10l1.7 2 1.7-2"/></svg>
+<svg class="i" data-i="lineGap4" viewBox="0 0 24 24"><path d="M7 3.5H20 M7 20.5H20"/><path class="b s" d="M3.5 4v16M1.5 7l2-3 2 3M1.5 17l2 3 2-3"/></svg>
+<svg class="i" data-i="before0" viewBox="0 0 24 24"><path d="M4 6H20 M4 11H20 M4 16H20"/></svg>
+<svg class="i" data-i="before1" viewBox="0 0 24 24"><path d="M7 10H20 M7 14.5H20 M7 19H20"/><path class="b s" d="M3.5 3v7M1.8 8l1.7 2 1.7-2"/><path d="M7 3H20"/></svg>
+<svg class="i" data-i="before2" viewBox="0 0 24 24"><path d="M7 15H20 M7 20H20"/><path class="b s" d="M3.5 3v12M1.5 12l2 3 2-3"/><path d="M7 3H20"/></svg>
+<svg class="i" data-i="after0" viewBox="0 0 24 24"><path d="M4 8H20 M4 13H20 M4 18H20"/></svg>
+<svg class="i" data-i="after1" viewBox="0 0 24 24"><path d="M7 5H20 M7 9.5H20 M7 14H20"/><path class="b s" d="M3.5 14v7M1.8 16l1.7-2 1.7 2"/><path d="M7 21H20"/></svg>
+<svg class="i" data-i="after2" viewBox="0 0 24 24"><path d="M7 4H20 M7 9H20"/><path class="b s" d="M3.5 9v12M1.5 12l2-3 2 3"/><path d="M7 21H20"/></svg>
+<svg class="i" data-i="trackTight" viewBox="0 0 24 24"><path d="M4 4l3 10 3-10M9.5 14l3-10 3 10"/><path class="b s" d="M3 19h5M6 17l2 2-2 2M21 19h-5M18 17l-2 2 2 2"/></svg>
+<svg class="i" data-i="trackNormal" viewBox="0 0 24 24"><path d="M3 4l3.5 10L10 4M13 14l3.5-10L20 14"/><path class="b s" d="M5 19h14"/></svg>
+<svg class="i" data-i="trackLoose" viewBox="0 0 24 24"><path d="M1.5 4l3 10 3-10M16.5 14l3-10 3 10"/><path class="b s" d="M4 19h16M7 16l-3 3 3 3M17 16l3 3-3 3"/></svg>
+<svg class="i" data-i="plainText" viewBox="0 0 24 24"><path d="M4 18 9.5 5 15 18M6.2 13h6.6"/></svg>
+<svg class="i" data-i="super" viewBox="0 0 24 24"><path d="M3 8l10 12M13 8 3 20"/><path class="b s" d="M15 4.5c3-3.5 7 1 0 5h6"/></svg>
+<svg class="i" data-i="sub" viewBox="0 0 24 24"><path d="M3 4l10 12M13 4 3 16"/><path class="b s" d="M15 16.5c3-3.5 7 1 0 5h6"/></svg>
+<svg class="i" data-i="strikeNone" viewBox="0 0 24 24"><path d="M6 19 12 4l6 15M8 14h8"/></svg>
+<svg class="i" data-i="strikeOne" viewBox="0 0 24 24"><path d="M6 19 12 4l6 15M8 14h8"/><path class="r s" d="M3 12h18"/></svg>
+<svg class="i" data-i="strikeTwo" viewBox="0 0 24 24"><path d="M6 19 12 4l6 15M8 14h8"/><path class="r s" d="M3 10h18M3 13h18"/></svg>
+<svg class="i" data-i="underTwo" viewBox="0 0 24 24"><path d="M7 3v7.5a5 5 0 0 0 10 0V3"/><path class="b s" d="M5 18.5h14M5 21.5h14"/></svg>
+<svg class="i" data-i="underNone" viewBox="0 0 24 24"><path d="M7 3v8a5 5 0 0 0 10 0V3"/><path class="r s" d="M4 20 20 4"/></svg>
+<svg class="i" data-i="smallCaps" viewBox="0 0 24 24"><path d="M2 19 7.5 4 13 19M4 14h7"/><path class="b s" d="M14.5 19 18 10l3.5 9M16 16h4"/></svg>
+<svg class="i" data-i="bulletSize" viewBox="0 0 24 24"><circle class="b f" cx="6" cy="12" r="4"/><circle class="b f" cx="17" cy="16" r="1.8"/><path d="M12 6H21"/><path d="M12 12h3"/></svg>
+<svg class="i" data-i="bulletColour" viewBox="0 0 24 24"><path d="M9.5 6H20 M9.5 12H20 M9.5 18H20"/><circle class="r f" cx="4.8" cy="6" r="1.8"/><circle class="y f" cx="4.8" cy="12" r="1.8"/><circle class="g f" cx="4.8" cy="18" r="1.8"/></svg>
+<svg class="i" data-i="bulletFont" viewBox="0 0 24 24"><path d="M13 7H20 M13 12H20 M13 17H20"/><path class="b s" d="M3 18 6.5 6 10 18M4.3 14h4.4"/></svg>
+<svg class="i" data-i="inset" viewBox="0 0 24 24"><rect x="2.5" y="3" width="19" height="18" rx="1.2"/><rect class="b t" x="7" y="7.5" width="10" height="9" rx="0.4"/></svg>
+<svg class="i" data-i="top" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><path class="b s" d="M6.5 7H17.5 M6.5 10.5H17.5"/></svg>
+<svg class="i" data-i="middle" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><path class="b s" d="M6.5 10.2H17.5 M6.5 13.8H17.5"/></svg>
+<svg class="i" data-i="bottom" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><path class="b s" d="M6.5 13.5H17.5 M6.5 17H17.5"/></svg>
+<svg class="i" data-i="overflow" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="12" rx="1.2"/><path d="M7 7H17 M7 11H17"/><path class="r s" d="M7 19H17"/></svg>
+<svg class="i" data-i="shrink" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><path d="M8 10H16 M8 12H16 M8 14H16"/><path class="b s" d="M6 6l2 2M18 6l-2 2M6 18l2-2M18 18l-2-2"/></svg>
+<svg class="i" data-i="grow" viewBox="0 0 24 24"><rect class="b t" x="5" y="2.5" width="14" height="14" rx="1.2"/><path d="M8 6.5H16 M8 10H16"/><path class="g s" d="M12 17v5M9.5 19.5 12 22l2.5-2.5"/></svg>
+<svg class="i" data-i="wrap" viewBox="0 0 24 24"><path d="M4 5H20 M4 19H20"/><path class="b s" d="M4 12h13a3 3 0 0 1 0 6h-5"/></svg>
+<svg class="i" data-i="noWrap" viewBox="0 0 24 24"><path class="b s" d="M2 12h20"/><path d="M4 5v14M20 5v14"/></svg>
+<svg class="i" data-i="col1" viewBox="0 0 24 24"><path d="M4 5H20 M4 9.7H20 M4 14.3H20 M4 19H20"/></svg>
+<svg class="i" data-i="col2" viewBox="0 0 24 24"><path d="M3 5H10 M3 9.7H10 M3 14.3H10 M3 19H10"/><path class="b s" d="M14 5H21 M14 9.7H21 M14 14.3H21 M14 19H21"/></svg>
+<svg class="i" data-i="col3" viewBox="0 0 24 24"><path d="M2 5H7 M2 9.7H7 M2 14.3H7 M2 19H7"/><path class="b s" d="M9.5 5H14.5 M9.5 9.7H14.5 M9.5 14.3H14.5 M9.5 19H14.5"/><path d="M17 5H22 M17 9.7H22 M17 14.3H22 M17 19H22"/></svg>
+<svg class="i" data-i="across" viewBox="0 0 24 24"><path d="M4 16 8 5l4 11M5.5 12h5"/><path class="b s" d="M4 20h16M17 17.5l3 2.5-3 2.5"/></svg>
+<svg class="i" data-i="readDown" viewBox="0 0 24 24"><path d="M7 4l11 4-11 4M11 5.5v5"/><path class="b s" d="M4 4v16M1.5 17 4 20l2.5-3"/></svg>
+<svg class="i" data-i="readUp" viewBox="0 0 24 24"><path d="M17 20 6 16l11-4M13 18.5v-5"/><path class="b s" d="M20 20V4M17.5 7 20 4l2.5 3"/></svg>
+<svg class="i" data-i="stacked" viewBox="0 0 24 24"><rect class="b t" x="8" y="2.5" width="8" height="5.5" rx="1.2"/><rect class="b t" x="8" y="9.5" width="8" height="5.5" rx="1.2"/><rect class="b t" x="8" y="16.5" width="8" height="5.5" rx="1.2"/></svg>
+<svg class="i" data-i="centreBlock" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="1.2"/><rect class="b t" x="7.5" y="8" width="9" height="8" rx="1.2"/></svg>
+<svg class="i" data-i="paraAdd" viewBox="0 0 24 24"><path d="M4 4.5H20 M4 9H20 M4 13.5H20"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="paraDel" viewBox="0 0 24 24"><path d="M4 4.5H20 M4 9H20 M4 13.5H20"/><circle class="r f" cx="18" cy="18" r="4.8"/><path class="w" d="M15.4 18h5.2"/></svg>
+<svg class="i" data-i="runAdd" viewBox="0 0 24 24"><path d="M3 15 7 4l4 11M4.5 11h5"/><circle class="g f" cx="18" cy="18" r="4.8"/><path class="w" d="M18 15.4v5.2M15.4 18h5.2"/></svg>
+<svg class="i" data-i="runDel" viewBox="0 0 24 24"><path d="M3 15 7 4l4 11M4.5 11h5"/><circle class="r f" cx="18" cy="18" r="4.8"/><path class="w" d="M15.4 18h5.2"/></svg>
+<svg class="i" data-i="weight1" viewBox="0 0 24 24"><rect class="b f" x="2" y="11.75" width="20" height="0.5" rx="0.25"/></svg>
+<svg class="i" data-i="weight2" viewBox="0 0 24 24"><rect class="b f" x="2" y="11.45" width="20" height="1.1" rx="0.55"/></svg>
+<svg class="i" data-i="weight3" viewBox="0 0 24 24"><rect class="b f" x="2" y="11.1" width="20" height="1.8" rx="0.9"/></svg>
+<svg class="i" data-i="weight4" viewBox="0 0 24 24"><rect class="b f" x="2" y="10.7" width="20" height="2.6" rx="1"/></svg>
+<svg class="i" data-i="weight5" viewBox="0 0 24 24"><rect class="b f" x="2" y="10.2" width="20" height="3.6" rx="1"/></svg>
+<svg class="i" data-i="weight6" viewBox="0 0 24 24"><rect class="b f" x="2" y="9.5" width="20" height="5" rx="1"/></svg>
+<svg class="i" data-i="weight7" viewBox="0 0 24 24"><rect class="b f" x="2" y="8.5" width="20" height="7" rx="1"/></svg>
+<svg class="i" data-i="table" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="1.2"/><rect class="g f" x="2.5" y="4" width="19" height="5" rx="1.2"/><path d="M2.5 14.5h19M9 9v11M15 9v11"/></svg>
+<svg class="i" data-i="chartColumn" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect class="b f" x="6" y="12" width="4" height="7" rx="0.4"/><rect class="o f" x="11" y="5" width="4" height="14" rx="0.4"/><rect class="g f" x="16" y="9" width="4" height="10" rx="0.4"/></svg>
+<svg class="i" data-i="chartBar" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect class="b f" x="5" y="4.5" width="9" height="4" rx="0.4"/><rect class="o f" x="5" y="10" width="15" height="4" rx="0.4"/><rect class="g f" x="5" y="15.5" width="6" height="4" rx="0.4"/></svg>
+<svg class="i" data-i="chartLine" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path class="b s" d="M6 16l5-6 4 3 5.5-8"/><circle class="o f" cx="11" cy="10" r="1.7"/><circle class="o f" cx="15" cy="13" r="1.7"/></svg>
+<svg class="i" data-i="process" viewBox="0 0 24 24"><rect class="b t" x="1.5" y="8" width="6" height="8" rx="1.2"/><rect class="g t" x="16.5" y="8" width="6" height="8" rx="1.2"/><path class="o s" d="M9.5 12h5M12.5 9.5 15 12l-2.5 2.5"/></svg>
+<svg class="i" data-i="cycle" viewBox="0 0 24 24"><circle class="b f" cx="12" cy="4.8" r="3"/><circle class="o f" cx="5" cy="17.5" r="3"/><circle class="g f" cx="19" cy="17.5" r="3"/><path d="M8 6.5c-3 1.5-4.2 4-4 6.5M16 6.5c3 1.5 4.2 4 4 6.5M9.5 20c1.7.6 3.3.6 5 0"/></svg>
+<svg class="i" data-i="hierarchy" viewBox="0 0 24 24"><path d="M12 8v4M5.5 16v-4h13v4"/><rect class="b f" x="8" y="2.5" width="8" height="5.5" rx="1.2"/><rect class="o f" x="2" y="16" width="7" height="5.5" rx="1.2"/><rect class="g f" x="15" y="16" width="7" height="5.5" rx="1.2"/></svg>
+<svg class="i" data-i="timeline" viewBox="0 0 24 24"><path d="M2 12h20M6 12V6M12 12v6M18 12V6"/><circle class="b f" cx="6" cy="5" r="2.3"/><circle class="o f" cx="12" cy="19" r="2.3"/><circle class="g f" cx="18" cy="5" r="2.3"/></svg>
+<svg class="i" data-i="charts" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect class="b f" x="6" y="12" width="4" height="7" rx="0.4"/><rect class="o f" x="11" y="5" width="4" height="14" rx="0.4"/><rect class="g f" x="16" y="9" width="4" height="10" rx="0.4"/></svg>
+</div>
+
 <script>
 "use strict";
 // ---------------------------------------------------------------------------
@@ -2676,6 +2938,107 @@ function textNode(tag, cls, text) {
   if (cls) el.className = cls;
   if (text !== undefined) el.textContent = text;
   return el;
+}
+
+// --- Icons ---------------------------------------------------------------------
+
+/// Which control wears which icon.
+const ICON_FOR = {
+  '#saveTop': "save", '#saveBtn': "save", '#verifyBtn': "verify", '#presentBtn': "present", '#browseBtn': "open",
+  '#openBtn': "open", '#pickGo': "open", '#gOpen': "open", '#aboutBtn': "help", '#startAbout': "help",
+  '#fbInsert': "insert", '#toolText': "textbox", '#fbEdit': "edit", '#fbThemes': "themes", '#optSlide': "slide",
+  '#tabSlide': "slide", '#optShape': "shape", '#tabShape': "shape", '#optText': "text", '#tabText': "text",
+  '#fbBg': "background", '#fbFill': "fill", '#applyFill': "fill", '#fbLine': "outline", '#applyLine': "outline",
+  '#fbLineW': "lineWeight", '#fbSzDn': "fontDown", '#fbSzUp': "fontUp", '#fbStrike': "strike",
+  '#applyStrike': "strike", '#fbHl': "highlight", '#applyHl': "highlight", '#fbList': "bullets",
+  '#bulDot': "bullets", '#fbSpacing': "spacing", '#applyLine2': "spacing", '#fbCase': "case", '#fbBox': "boxLayout",
+  '#fbLink': "link", '#fbLinkApply': "link", '#setLink': "link", '#fbLinkRemove': "unlink", '#clearLink': "unlink",
+  '#fbArrange': "arrange", '#fbDup': "duplicate", '#dupBtn': "duplicate", '#fbDel': "trash",
+  '#deleteShapeBtn': "trash", '#stripAdd': "slideNew", '#addSlideBtn': "slideNew", '#prevBtn': "prev",
+  '#pPrev': "prev", '#nextBtn': "next", '#pNext': "next", '#cancelBtn': "cancel", '#gCancel': "cancel",
+  '[data-sev="all"]': "all", '[data-sev="error"]': "error", '[data-sev="warning"]': "warning",
+  '[data-sev="info"]': "info", '#foldAll': "up", '#nUp': "up", '#unfoldAll': "down", '#nDown': "down",
+  '#nLeft': "left", '#nRight': "right", '#applyBg': "bgApply", '#clearBg': "bgNone", '#addTitleBtn': "slideTitle",
+  '#applySlideName': "name", '#applyName': "name", '#toggleHidden': "eyeOff", '#hideShape': "eyeOff",
+  '#showShape': "eye", '#applyNotes': "notesSave", '#applyTransition': "replay", '#applyPageSize': "pageSize",
+  '#dupSlideBtn': "slideDup", '#delSlideBtn': "slideDel", '#slideLeft': "earlier", '#slideRight': "later",
+  '#moveSlideBtn': "move", '#addShapeBtn': "shapeAdd", '#flipH': "flipH", '#flipV': "flipV",
+  '#rotCcw': "rotateLeft", '#rotCw': "rotateRight", '#applyXfrm': "position", '#applyGrad': "fillGradient",
+  '#applyPic': "picture", '#clearFill': "fillNone", '#palNone': "fillNone", '#applyFillAlpha': "transparency",
+  '#applyLnAlpha': "transparency", '#shadowOn': "shadow", '#shadowOff': "shadowNone", '#applySoftEdge': "softEdge",
+  '#clearSoftEdge': "softEdgeNone", '#applyGeometry': "changeShape", '#applyAdjust': "handles",
+  '#applyDash': "dash", '#applyJoin': "corners", '#applyCap': "lineEnds", '#applyArrows': "arrows",
+  '#applyAltText': "altText", '#zBack': "back", '#zBackward': "backward", '#zForward': "forward",
+  '#zFront': "front", '#groupBtn': "group", '#ungroupBtn': "ungroup", '[data-align="left"]': "alignL",
+  '[data-align="center"]': "alignC", '[data-align="right"]': "alignR", '[data-align="top"]': "alignT",
+  '[data-align="middle"]': "alignM", '[data-align="bottom"]': "alignB", '#distH': "distH", '#distV': "distV",
+  '#applyStyle': "applyText", '#applyFont': "font", '#applyCaps': "caps", '#applySpc': "tracking",
+  '#applyBase': "baseline", '#applyULine': "underline", '#applyLang': "language", '#applyAlign': "paraAlign",
+  '#applyLvl': "level", '#applyIndent': "indent", '#applyRtl': "ltr", '#applyBefore': "before1",
+  '#applyAfter': "after1", '#bulNone': "listNone", '#bulNum': "numbers", '#applyBulSz': "bulletSize",
+  '#applyBulClr': "bulletColour", '#applyBulFont': "bulletFont", '#applyAnchor': "middle", '#applyWrap': "wrap",
+  '#applyInset': "inset", '#applyVert': "readDown", '#applyAutofit': "shrink", '#applyCols': "col2",
+  '#applyCtr': "centreBlock", '#insPara': "paraAdd", '#delPara': "paraDel", '#insRun': "runAdd",
+  '#delRun': "runDel", '#resetBtn': "discard", '#pickUp': "folderUp", '#pickClose': "close", '#saveClose': "close",
+  '#aboutClose': "close", '#chartClose': "close", '#saveDownload': "download", '#saveWrite': "writeFile",
+  '#pNotes': "notes", '#pExit': "exit", '#recentClear': "clear", '#clearGroupSet': "clear", '#themeBack': "undo",
+  '[data-chart="column"]': "chartColumn", '#chartInsert': "chartColumn", '[data-chart="bar"]': "chartBar",
+  '[data-chart="line"]': "chartLine", '[data-diagram="process"]': "process", '[data-diagram="cycle"]': "cycle",
+  '[data-diagram="hierarchy"]': "hierarchy", '[data-diagram="timeline"]': "timeline", '#palApply': "check",
+};
+/// The icon of each section or sheet, by the words of its heading.
+const HEAD_ICON = {
+  'This slide': "slide", 'Speaker notes': "notes", 'Transition': "transition", 'Page setup': "pageSize",
+  'Slides': "slides", 'Add a shape': "shapeAdd", 'Position & size': "position", 'Fill': "fill",
+  'Outline, shadow & edges': "effects", 'Shape': "changeShape", 'Line style': "dash",
+  'Name, alt text & visibility': "altText", 'Arrange': "arrange", 'Which text': "whichText",
+  'Run style': "textStyle", 'Paragraph': "paragraph", 'Text box': "boxLayout", 'Add & remove': "paraAdd",
+  'The text itself': "editText", 'Edit history': "history", 'Report': "report", 'Open a presentation': "open",
+  'Save a copy': "saveAs", 'Write to a file on this machine': "writeFile", 'Insert a chart': "charts",
+  'About Xenon': "info", 'Keyboard shortcuts': "keyboard", 'What this version covers': "all",
+  'Recent presentations': "recent", 'Shapes': "shape", 'Lines': "arrows", 'Table': "table", 'Chart': "charts",
+  'Diagram': "hierarchy",
+};
+/// The bar's main commands, shown as a picture over a name.
+const TILE_BUTTONS = "#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange";
+
+/// A copy of the named icon.
+function icon(name) {
+  const copy = $("iconSet").querySelector(`[data-i="${name}"]`).cloneNode(true);
+  copy.removeAttribute("data-i");
+  copy.setAttribute("aria-hidden", "true");
+  return copy;
+}
+
+/// New words for a button that keeps its icon, or takes another.
+function setLabel(el, text, name) {
+  const kept = name ? [icon(name)] : [...el.querySelectorAll(":scope > svg.i")];
+  el.replaceChildren(...kept, text);
+}
+
+function dressIcons() {
+  for (const [selector, name] of Object.entries(ICON_FOR)) {
+    for (const el of document.querySelectorAll(`button${selector}`)) {
+      el.classList.add(el.textContent.trim() ? "hasIc" : "icOnly");
+      el.prepend(icon(name));
+    }
+  }
+  for (const el of document.querySelectorAll(TILE_BUTTONS)) {
+    el.dataset.tile = "";
+    for (const node of [...el.childNodes]) {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      if (node.textContent.trim()) node.replaceWith(textNode("span", "tName", node.textContent.trim()));
+      else node.remove();
+    }
+    if (el.querySelector(":scope > .alCaret, :scope > .cbar")) el.classList.add("withTail");
+  }
+  for (const el of document.querySelectorAll("h1, h2, h3, .insHead, #logBox > summary")) {
+    const first = el.firstChild;
+    const words = first && first.nodeType === Node.TEXT_NODE ? first.textContent.trim() : "";
+    if (!Object.prototype.hasOwnProperty.call(HEAD_ICON, words)) continue;
+    if (el.classList.contains("insHead")) first.replaceWith(textNode("span", "insWord", words));
+    el.prepend(icon(HEAD_ICON[words]));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2921,7 +3284,11 @@ function makeThumb(i, old) {
   if (n.textContent !== label) n.textContent = label;
   const tag = btn.querySelector(".hiddenTag");
   if (flags && flags.hidden) {
-    if (!tag) btn.append(textNode("span", "hiddenTag", "hidden"));
+    if (!tag) {
+      const mark = textNode("span", "hiddenTag", "");
+      mark.append(icon("eyeOff"), "hidden");
+      btn.append(mark);
+    }
     btn.title = `Slide ${i + 1} is hidden: skipped when presenting`;
   } else {
     if (tag) tag.remove();
@@ -3660,7 +4027,8 @@ function recentCard(r) {
   open.append(pic, meta);
   open.addEventListener("click", () => openRecent(r));
 
-  const forget = textNode("button", "recentX", "\u00d7");
+  const forget = textNode("button", "recentX icOnly", "");
+  forget.append(icon("close"));
   forget.type = "button";
   forget.title = "Remove from this list";
   forget.setAttribute("aria-label", `Remove ${r.name} from this list`);
@@ -3963,6 +4331,11 @@ async function browseTo(dir) {
   const roots = $("rootRow");
   roots.replaceChildren(...(data.roots || []).map((r) => {
     const b = textNode("button", null, r.label);
+    const place = r.label.toLowerCase();
+    b.prepend(icon(place.includes("desktop") ? "desktop"
+      : place.includes("download") ? "download"
+      : place.includes("home") ? "house"
+      : place.includes(":") ? "drive" : "folder"));
     b.title = r.path;
     b.addEventListener("click", () => browseTo(r.path));
     return b;
@@ -3994,9 +4367,9 @@ async function browseTo(dir) {
 
   const dirs = data.dirs || [];
   const decks = data.decks || [];
-  $("fsDirs").replaceChildren(...dirs.map((d) => fsRow("\u{1F4C1}", d.name, null, "dir", () => browseTo(d.path))));
+  $("fsDirs").replaceChildren(...dirs.map((d) => fsRow("folder", d.name, null, "dir", () => browseTo(d.path))));
   $("fsDecks").replaceChildren(...decks.map((d) =>
-    fsRow("\u{1F4C4}", d.name, humanBytes(d.size), "deck", () => {
+    fsRow("deckFile", d.name, humanBytes(d.size), "deck", () => {
       closePicker();
       $("path").value = d.path;
       openDeck();
@@ -4007,7 +4380,7 @@ async function browseTo(dir) {
   // choosing one says what it is and what to do about it.
   const others = data.others || [];
   $("fsDecks").append(...others.map((o) => {
-    const row = fsRow("\u{1F6AB}", o.name, "cannot open", "deck other", () => {
+    const row = fsRow("blockedFile", o.name, "cannot open", "deck other", () => {
       $("pickErr").hidden = false;
       $("pickErr").textContent = `${o.name}: ${o.why}`;
       $("pickErr").scrollIntoView({ block: "nearest" });
@@ -4024,11 +4397,13 @@ async function browseTo(dir) {
   }
 }
 
-function fsRow(icon, name, size, cls, onClick) {
+function fsRow(kind, name, size, cls, onClick) {
   const li = document.createElement("li");
   const b = document.createElement("button");
   b.className = cls;
-  b.append(textNode("span", "ic", icon), textNode("span", "nm", name));
+  const mark = textNode("span", "ic", "");
+  mark.append(icon(kind));
+  b.append(mark, textNode("span", "nm", name));
   if (size) b.append(textNode("span", "sz", size));
   b.addEventListener("click", onClick);
   li.append(b);
@@ -5013,7 +5388,7 @@ function openPalette(anchor, opts) {
   const cur = String(opts.value || "").toUpperCase();
   for (const b of $("palGrid").querySelectorAll(".sw")) b.classList.toggle("on", b.dataset.hex === cur);
   $("palNone").hidden = !opts.none;
-  if (opts.none) $("palNone").textContent = opts.none;
+  if (opts.none) setLabel($("palNone"), opts.none);
   $("palHex").value = cur;
   if (/^[0-9A-F]{6}$/.test(cur)) $("palNative").value = "#" + cur.toLowerCase();
   placePop($("palette"), anchor);
@@ -5060,6 +5435,7 @@ function openMenu(anchor, items) {
     // A picture, when the choice has one: a copy of an icon already on the
     // page, so nothing is drawn from markup here.
     if (it.icon) b.prepend(it.icon.cloneNode(true));
+    else if (it.ic) b.prepend(icon(it.ic));
     if (it.hint) b.append(textNode("span", "mHint", it.hint));
     b.type = "button";
     b.setAttribute("role", "menuitem");
@@ -5265,10 +5641,10 @@ async function openProofMenu(issue, rect, fix, edit) {
     if (seq !== proofMenuSeq || presenting) return;
   }
   const items = [{ note: spelling ? "Spelling" : issue.message, kind: issue.kind }];
-  for (const to of fixes) items.push({ label: to === " " ? "Use one space" : to, run: () => fix(to) });
+  for (const to of fixes) items.push({ label: to === " " ? "Use one space" : to, ic: "check", run: () => fix(to) });
   if (fixes.length === 0) items.push({ note: "No suggestions", kind: "none" });
-  items.push({ label: "Ignore", cls: "mMinor", run: () => ignoreIssue(issue) });
-  if (edit) items.push({ label: "Edit text", cls: "mMinor", run: edit });
+  items.push({ label: "Ignore", ic: "eyeOff", cls: "mMinor", run: () => ignoreIssue(issue) });
+  if (edit) items.push({ label: "Edit text", ic: "editText", cls: "mMinor", run: edit });
   // Placed under the words; there is no button it belongs to.
   openMenu({ getBoundingClientRect: () => rect, contains: () => false }, items);
 }
@@ -6658,17 +7034,17 @@ async function groupPicked() {
 /// tab had that a slide cannot be built without.
 function openArrangeMenu() {
   const items = [
-    { label: "Bring to front", run: () => arrangeZ("front") },
-    { label: "Bring forward", run: () => arrangeZ("forward") },
-    { label: "Send backward", run: () => arrangeZ("backward") },
-    { label: "Send to back", run: () => arrangeZ("back") },
-    { label: "Rotate right 90\u00b0", run: () => spin(90) },
-    { label: "Rotate left 90\u00b0", run: () => spin(-90) },
-    { label: "Flip left to right", run: () => flip("h") },
-    { label: "Flip top to bottom", run: () => flip("v") },
+    { label: "Bring to front", ic: "front", run: () => arrangeZ("front") },
+    { label: "Bring forward", ic: "forward", run: () => arrangeZ("forward") },
+    { label: "Send backward", ic: "backward", run: () => arrangeZ("backward") },
+    { label: "Send to back", ic: "back", run: () => arrangeZ("back") },
+    { label: "Rotate right 90\u00b0", ic: "rotateRight", run: () => spin(90) },
+    { label: "Rotate left 90\u00b0", ic: "rotateLeft", run: () => spin(-90) },
+    { label: "Flip left to right", ic: "flipH", run: () => flip("h") },
+    { label: "Flip top to bottom", ic: "flipV", run: () => flip("v") },
   ];
-  if (picked.size > 1) items.push({ label: `Group these ${picked.size} shapes`, run: groupPicked });
-  else items.push({ label: "Ungroup", run: ungroupSelected });
+  if (picked.size > 1) items.push({ label: `Group these ${picked.size} shapes`, ic: "group", run: groupPicked });
+  else items.push({ label: "Ungroup", ic: "ungroup", run: ungroupSelected });
   openMenu($("fbArrange"), items);
 }
 
@@ -6685,7 +7061,7 @@ async function resetAllAsk() {
 const GAP_NOTE = "Saved in the file. This preview does not draw that yet \u2014 PowerPoint will show it.";
 
 /// A dropdown of settings in groups, under a bar button. `groups` is
-/// `[[heading, previewGap, [[label, run], ...]], ...]`. A group this
+/// `[[heading, previewGap, [[label, run, icon], ...]], ...]`. A group this
 /// preview cannot draw says so in its heading and again in the status line
 /// once one of its choices is made -- a setting that changes the file and
 /// nothing on screen must not look like a button that did nothing.
@@ -6693,8 +7069,8 @@ function openSettings(anchor, groups) {
   const items = [];
   for (const [heading, gap, choices] of groups) {
     items.push({ heading: gap ? `${heading} \u00b7 not shown in this preview` : heading });
-    for (const [label, run] of choices) {
-      items.push({ label, run: gap ? async () => { await run(); setStatus(GAP_NOTE); } : run });
+    for (const [label, run, ic] of choices) {
+      items.push({ label, ic, run: gap ? async () => { await run(); setStatus(GAP_NOTE); } : run });
     }
   }
   openMenu(anchor, items);
@@ -6745,8 +7121,8 @@ function openListMenu() {
   const list = (bullet) => () => barParas("set_paragraph_bullet", { bullet });
   const level = (n) => () => barParas("set_paragraph_level", { level: n });
   openSettings($("fbList"), [
-    ["List", false, [["None", list("none")], ["\u2022  Bullets", list({ char: "\u2022" })], ["1.  Numbers", list({ auto_num: "arabicPeriod" })]]],
-    ["List level", true, [["First", level(0)], ["Second", level(1)], ["Third", level(2)]]],
+    ["List", false, [["None", list("none"), "listNone"], ["Bullets", list({ char: "\u2022" }), "bullets"], ["Numbers", list({ auto_num: "arabicPeriod" }), "numbers"]]],
+    ["List level", true, [["First", level(0), "paraAlign"], ["Second", level(1), "level"], ["Third", level(2), "indent"]]],
   ]);
 }
 
@@ -6756,10 +7132,10 @@ function openSpacingMenu() {
   const after = (points) => () => barParas("set_paragraph_space_after", { points });
   const letters = (spacing_centipt) => () => barRuns("set_run_spacing", () => ({ spacing_centipt }));
   openSettings($("fbSpacing"), [
-    ["Line spacing", false, [["Single", line(100)], ["1.15", line(115)], ["1.5", line(150)], ["Double", line(200)]]],
-    ["Space before a paragraph", false, [["None", before(0)], ["Small", before(6)], ["Large", before(12)]]],
-    ["Space after a paragraph", false, [["None", after(0)], ["Small", after(6)], ["Large", after(12)]]],
-    ["Letter spacing", true, [["Tight", letters(-100)], ["Normal", letters(0)], ["Loose", letters(200)]]],
+    ["Line spacing", false, [["Single", line(100), "lineGap1"], ["1.15", line(115), "lineGap2"], ["1.5", line(150), "lineGap3"], ["Double", line(200), "lineGap4"]]],
+    ["Space before a paragraph", false, [["None", before(0), "before0"], ["Small", before(6), "before1"], ["Large", before(12), "before2"]]],
+    ["Space after a paragraph", false, [["None", after(0), "after0"], ["Small", after(6), "after1"], ["Large", after(12), "after2"]]],
+    ["Letter spacing", true, [["Tight", letters(-100), "trackTight"], ["Normal", letters(0), "trackNormal"], ["Loose", letters(200), "trackLoose"]]],
   ]);
 }
 
@@ -6769,10 +7145,10 @@ function openCaseMenu() {
   const under = (v) => () => barRuns("set_run_underline", () => ({ underline: v }));
   const caps = (v) => () => barRuns("set_run_caps", () => ({ caps: v }));
   openSettings($("fbCase"), [
-    ["Raised or lowered", false, [["Normal", base(0)], ["Superscript", base(30000)], ["Subscript", base(-25000)]]],
-    ["Strikethrough", false, [["None", strike("none")], ["Single", strike("single")], ["Double", strike("double")]]],
-    ["Underline", false, [["None", under("none")], ["Single", under("single")], ["Double", under("double")]]],
-    ["Capitals", true, [["As typed", caps("none")], ["Small capitals", caps("small")], ["All capitals", caps("all")]]],
+    ["Raised or lowered", false, [["Normal", base(0), "plainText"], ["Superscript", base(30000), "super"], ["Subscript", base(-25000), "sub"]]],
+    ["Strikethrough", false, [["None", strike("none"), "strikeNone"], ["Single", strike("single"), "strikeOne"], ["Double", strike("double"), "strikeTwo"]]],
+    ["Underline", false, [["None", under("none"), "underNone"], ["Single", under("single"), "underline"], ["Double", under("double"), "underTwo"]]],
+    ["Capitals", true, [["As typed", caps("none"), "case"], ["Small capitals", caps("small"), "smallCaps"], ["All capitals", caps("all"), "caps"]]],
   ]);
 }
 
@@ -6784,13 +7160,13 @@ function openBoxMenu() {
   const turn = (v) => () => boxOp("set_shape_text_vertical", { vert: v });
   const rtl = (v) => () => barParas("set_paragraph_direction", { rtl: v });
   openSettings($("fbBox"), [
-    ["Where the text sits in its box", false, [["Top", anchor("top")], ["Middle", anchor("middle")], ["Bottom", anchor("bottom")]]],
-    ["When the text does not fit", true, [["Leave it", fit("none")], ["Shrink the text", fit("shrink")], ["Grow the box", fit("resize")]]],
-    ["Lines", true, [["Wrap inside the box", wrap(true)], ["Keep on one line", wrap(false)]]],
-    ["Columns", true, [["One", cols(1)], ["Two", cols(2)], ["Three", cols(3)]]],
-    ["Direction of the text", true, [["Across", turn("horizontal")], ["Turned to read downwards", turn("rotate90")],
-      ["Turned to read upwards", turn("rotate270")], ["Stacked", turn("stacked")]]],
-    ["Reading direction", true, [["Left to right", rtl(false)], ["Right to left", rtl(true)]]],
+    ["Where the text sits in its box", false, [["Top", anchor("top"), "top"], ["Middle", anchor("middle"), "middle"], ["Bottom", anchor("bottom"), "bottom"]]],
+    ["When the text does not fit", true, [["Leave it", fit("none"), "overflow"], ["Shrink the text", fit("shrink"), "shrink"], ["Grow the box", fit("resize"), "grow"]]],
+    ["Lines", true, [["Wrap inside the box", wrap(true), "wrap"], ["Keep on one line", wrap(false), "noWrap"]]],
+    ["Columns", true, [["One", cols(1), "col1"], ["Two", cols(2), "col2"], ["Three", cols(3), "col3"]]],
+    ["Direction of the text", true, [["Across", turn("horizontal"), "across"], ["Turned to read downwards", turn("rotate90"), "readDown"],
+      ["Turned to read upwards", turn("rotate270"), "readUp"], ["Stacked", turn("stacked"), "stacked"]]],
+    ["Reading direction", true, [["Left to right", rtl(false), "ltr"], ["Right to left", rtl(true), "rtl"]]],
   ]);
 }
 
@@ -7876,7 +8252,7 @@ let deleteArmed = false;
 function disarmDelete() {
   deleteArmed = false;
   const b = $("deleteShapeBtn");
-  if (b) { b.textContent = "Delete shape"; b.classList.remove("primary"); }
+  if (b) { setLabel(b, "Delete shape"); b.classList.remove("primary"); }
   $("fbDel").classList.remove("armed");
 }
 
@@ -7885,7 +8261,7 @@ async function deleteSelected() {
   if (!deleteArmed) {
     deleteArmed = true;
     const b = $("deleteShapeBtn");
-    b.textContent = "Click again to delete";
+    setLabel(b, "Click again to delete");
     b.classList.add("primary");
     $("fbDel").classList.add("armed");
     // There is no undo, so a delete is asked for twice wherever it comes
@@ -8346,7 +8722,8 @@ async function refreshSlideFlags() {
 /// The "This slide" box follows the current slide.
 function paintSlideControls() {
   const f = slideFlags[current];
-  $("toggleHidden").textContent = f && f.hidden ? "Show slide" : "Hide slide";
+  if (f && f.hidden) setLabel($("toggleHidden"), "Show slide", "eye");
+  else setLabel($("toggleHidden"), "Hide slide", "eyeOff");
   paintTransitionControls(f ? f.transition : null);
   if (document.activeElement !== $("notesText")) $("notesText").value = (f && f.notes) || "";
   if (presenting) paintPresentNotes();
@@ -8788,7 +9165,7 @@ const groupSet = new Set();
 function paintGroupSet() {
   if ($("arrangeNote")) paintArrangeNote();
   const n = groupSet.size;
-  $("groupBtn").textContent = `Group ${n} shape${n === 1 ? "" : "s"}`;
+  setLabel($("groupBtn"), `Group ${n} shape${n === 1 ? "" : "s"}`);
   $("groupBtn").disabled = n < 2;
   for (const row of document.querySelectorAll(".shapeRow")) {
     row.classList.toggle("inGroupSet", groupSet.has(row.dataset.id));
@@ -9364,6 +9741,7 @@ $("unfoldAll").addEventListener("click", () => {
   saveFolds();
   paintFoldCount();
 });
+dressIcons();
 initFolding();
 
 // ---------------------------------------------------------------------------
@@ -9476,13 +9854,13 @@ for (const id of ["advClick", "advAfter"]) $(id).addEventListener("change", appl
 $("applyTransition").addEventListener("click", () =>
   previewTransition(slideFlags[current] && slideFlags[current].transition));
 $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
-  { label: "Cut", hint: "Ctrl+X", run: () => copySelection(true) },
-  { label: "Copy", hint: "Ctrl+C", run: () => copySelection(false) },
-  { label: "Paste", hint: "Ctrl+V", run: pasteClip },
-  { label: "Duplicate", hint: "Ctrl+D", run: () => (selectedId ? duplicateSelected() : duplicateSlide()) },
-  { label: "Select all", hint: "Ctrl+A", run: selectAllShapes },
-  { label: "Delete", hint: "Del", run: () => (selectedId ? deleteSelected() : setStatus("Select a shape to delete it")) },
-  { label: "Discard all changes\u2026", run: resetAllAsk },
+  { label: "Cut", ic: "cut", hint: "Ctrl+X", run: () => copySelection(true) },
+  { label: "Copy", ic: "copy", hint: "Ctrl+C", run: () => copySelection(false) },
+  { label: "Paste", ic: "paste", hint: "Ctrl+V", run: pasteClip },
+  { label: "Duplicate", ic: "duplicate", hint: "Ctrl+D", run: () => (selectedId ? duplicateSelected() : duplicateSlide()) },
+  { label: "Select all", ic: "selectAll", hint: "Ctrl+A", run: selectAllShapes },
+  { label: "Delete", ic: "trash", hint: "Del", run: () => (selectedId ? deleteSelected() : setStatus("Select a shape to delete it")) },
+  { label: "Discard all changes\u2026", ic: "discard", run: resetAllAsk },
 ]));
 $("fbArrange").addEventListener("click", openArrangeMenu);
 $("canvasWrap").addEventListener("pointerdown", marqueeStart);
@@ -9639,8 +10017,8 @@ $("fbLine").addEventListener("click", () => openPalette($("fbLine"), {
   onPick: (hex) => { lastLineHex = hex; pickedOp("set_shape_line", { color_rgb: hex }, ["sp", "cxnSp"]); },
 }));
 $("fbLineW").addEventListener("click", () => openMenu($("fbLineW"),
-  [["Hairline", 0.25], ["Thin", 0.75], ["1 pt", 1], ["2 pt", 2], ["3 pt", 3], ["4.5 pt", 4.5], ["6 pt", 6]].map(([label, pt]) => ({
-    label, run: () => pickedOp("set_shape_line", { width_emu: Math.round(pt * 12700) }, ["sp", "cxnSp"]),
+  [["Hairline", 0.25], ["Thin", 0.75], ["1 pt", 1], ["2 pt", 2], ["3 pt", 3], ["4.5 pt", 4.5], ["6 pt", 6]].map(([label, pt], i) => ({
+    label, ic: `weight${i + 1}`, run: () => pickedOp("set_shape_line", { width_emu: Math.round(pt * 12700) }, ["sp", "cxnSp"]),
   }))));
 $("fbFont").addEventListener("change", () => { if ($("fbFont").value) barFont($("fbFont").value); });
 $("fbSzDn").addEventListener("click", () => barSize(-1, null));

@@ -4137,7 +4137,7 @@ mod tests {
         let css = UI_HTML.split("  #fmtBar {\n").nth(1).expect("the bar's rule");
         let css = css.split('}').next().expect("a closed rule");
         assert!(css.contains("flex-wrap: nowrap;"), "{css}");
-        assert!(css.contains("height: 44px; box-sizing: border-box;"), "a fixed height, not a minimum: {css}");
+        assert!(css.contains("height: 58px; box-sizing: border-box;"), "a fixed height, not a minimum: {css}");
         assert!(!css.contains("min-height"), "{css}");
         assert!(css.contains("overflow-x: auto; overflow-y: hidden;"), "too much scrolls, it does not grow: {css}");
         assert!(UI_HTML.contains("#fmtBar > * { flex: none; }"), "controls keep their size rather than squash");
@@ -4259,6 +4259,59 @@ mod tests {
         // One button on the bar, out of the way while text is being typed.
         assert_eq!(UI_HTML.matches(r#"id="fbThemes""#).count(), 1);
         assert!(UI_HTML.contains(r#"$("fbThemes").hidden = textMode;"#));
+    }
+
+    /// **Almost every feature has an icon.** Every named button wears one
+    /// (or a letter that is its picture: B, I, U, the A of text colour),
+    /// and every icon that is asked for is in the set.
+    #[test]
+    fn every_button_and_menu_choice_has_an_icon_that_exists() {
+        let have = |name: &str| UI_HTML.contains(&format!(r#"data-i="{name}""#));
+        let table = |start: &str| {
+            let rest = UI_HTML.split(start).nth(1).expect("the table");
+            rest.split("\n};").next().expect("its end")
+        };
+        let mut asked: Vec<&str> = Vec::new();
+        for start in ["const ICON_FOR = {", "const HEAD_ICON = {"] {
+            for piece in table(start).split("': \"").skip(1) {
+                asked.push(piece.split('"').next().expect("a name"));
+            }
+        }
+        for piece in UI_HTML.split(", ic: \"").skip(1) {
+            asked.push(piece.split('"').next().expect("a name"));
+        }
+        assert!(asked.len() > 150, "found {}", asked.len());
+        for name in asked {
+            assert!(have(name), "no icon called {name}");
+        }
+        for at in 1..=7 {
+            assert!(have(&format!("weight{at}")), "line weight {at}");
+        }
+
+        let wears = table("const ICON_FOR = {");
+        // These are their own picture.
+        let own = [
+            "homeBtn", "fbB", "fbI", "fbU", "fbColor", "fbAlign", "styB", "styI", "styU",
+            "startOpen", "startNew", "toolRect", "toolEllipse",
+        ];
+        let markup = UI_HTML.split("<script>").next().expect("the markup");
+        for button in markup.split("<button").skip(1) {
+            let tag = button.split('>').next().expect("a tag");
+            let Some(id) = tag.split(" id=\"").nth(1).and_then(|rest| rest.split('"').next()) else {
+                continue;
+            };
+            assert!(own.contains(&id) || wears.contains(&format!("'#{id}'")), "{id} has no icon");
+        }
+
+        // Every choice of the text dropdowns, too.
+        let menus = UI_HTML.split("function openListMenu() {").nth(1).expect("the menus");
+        let menus = menus.split("\n/// ").next().expect("their end");
+        for line in menus.lines().filter(|l| l.trim_start().starts_with("[\"") || l.contains(", false, [[")) {
+            for choice in line.split("), \"").skip(1) {
+                let name = choice.split('"').next().expect("a name");
+                assert!(have(name), "no icon called {name}");
+            }
+        }
     }
 
     /// **The box being typed in is the colour of what is behind it.**
