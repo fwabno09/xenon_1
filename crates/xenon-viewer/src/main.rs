@@ -4261,6 +4261,15 @@ mod tests {
         assert!(UI_HTML.contains(r#"$("fbThemes").hidden = textMode;"#));
     }
 
+    /// **The whole slide is in view in any window.** What it may be tall
+    /// is the stage less the arrows under it: "100%" left those out, and
+    /// in a short window the slide's top went behind the bar.
+    #[test]
+    fn the_slide_leaves_room_for_the_arrows_under_it() {
+        assert!(UI_HTML.contains("container-type: size;"));
+        assert!(UI_HTML.contains("max-height: max(80px, calc(100cqh - 52px));"));
+    }
+
     /// **Almost every feature has an icon.** Every named button wears one
     /// (or a letter that is its picture: B, I, U, the A of text colour),
     /// and every icon that is asked for is in the set.
