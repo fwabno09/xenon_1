@@ -2,3 +2,5 @@
 # line-ending normalization would silently change fixture bytes. Pin LF.
 tools/fixture-src/** text eol=lf
 *.pptx binary
+# The bundled spelling dictionary is pinned by hash in specs/assets.lock.
+crates/xenon-viewer/assets/dict/** -text

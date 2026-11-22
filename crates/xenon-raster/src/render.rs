@@ -5602,6 +5602,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5740,6 +5741,7 @@ mod tests {
             glyphs: vec![glyph; 6],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5851,6 +5853,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5942,6 +5945,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6038,6 +6042,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6149,6 +6154,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -6226,6 +6232,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6324,6 +6331,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6441,6 +6449,7 @@ mod tests {
             glyphs: vec![glyph_at(small_sz_centipt)],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -6457,6 +6466,7 @@ mod tests {
             glyphs: vec![glyph_at(large_sz_centipt)],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6565,6 +6575,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6664,6 +6675,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow,
             highlight: None,
+            source: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6763,6 +6775,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: Some(shadow),
             highlight: None,
+            source: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6855,6 +6868,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7003,6 +7017,7 @@ mod tests {
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
             shadow: None,
             highlight: None,
+            source: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -7132,6 +7147,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7224,6 +7240,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7307,6 +7324,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight,
+            source: None,
         };
         // (pixels of exactly the highlight colour, pixels of pure black)
         let count = |png_bytes: &[u8]| -> (usize, usize) {
@@ -7382,6 +7400,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7462,6 +7481,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7589,6 +7609,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -7704,6 +7725,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7803,6 +7825,7 @@ mod tests {
             glyphs: vec![glyph],
             shadow: None,
             highlight: None,
+            source: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

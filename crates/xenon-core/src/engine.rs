@@ -2643,6 +2643,47 @@ impl Engine {
             .map_err(|e| map_render_slide_error("render_png", &e))
     }
 
+    /// Where this slide's own text was drawn, word by word
+    /// ([`crate::text_layout`]). Not one of App L C.2's frozen calls: a
+    /// Rust-surface helper for an editor, which reads and never mutates.
+    ///
+    /// # Errors
+    /// `E_RANGE` for a slide outside the deck, or what resolving the slide
+    /// for rendering returns.
+    pub fn slide_text_layout(
+        &self,
+        slide: u32,
+    ) -> Result<crate::text_layout::SlideTextLayout, XnError> {
+        fn all_ids(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+            for node in nodes {
+                out.push(node.id());
+                if let ShapeNode::Group(group) = node {
+                    all_ids(&group.children, out);
+                }
+            }
+        }
+        let part = self.slide_part_name(slide).ok_or_else(|| {
+            slide_index_range_error(
+                "slide_text_layout",
+                slide,
+                self.ordered_slide_part_names().len(),
+            )
+        })?;
+        let mut own = Vec::new();
+        if let Some(tree) = self
+            .package
+            .part(&part)
+            .and_then(|p| p.xml(&self.xml_limits).ok())
+        {
+            let mut diags = Vec::new();
+            if let Ok(Some(lifted)) = lift_part(tree, &part, &mut diags) {
+                all_ids(&lifted.tree.shapes, &mut own);
+            }
+        }
+        crate::render::slide_text_layout(&self.current, &part, &own)
+            .map_err(|e| map_render_slide_error("slide_text_layout", &e))
+    }
+
     /// SPEC-07's `serialize` (Rust surface listing:
     /// `serialize(&mut self) -> Result<(Vec<u8>, String), XnError>`) —
     /// **the zero-edit verbatim round trip, and nothing else**.
@@ -9822,6 +9863,49 @@ mod tests {
         let m = view(&mut engine, &member);
         assert!(m.contains(r#""off":{"x":2000000,"y":3000000}"#), "own coordinates unchanged: {m}");
         assert!(m.contains(r#""bounds":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000}"#), "{m}");
+    }
+
+    /// **The layout report covers the text it reports, and stays on the
+    /// slide.** Every run's pieces tile that run's text, each has a length
+    /// and lies inside the page; and a longer text in the same box is
+    /// reported on more than one line, as it is drawn.
+    #[test]
+    fn slide_text_layout_places_every_word_and_follows_wrapping() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let hex = one_title_shape().to_hex();
+        let lines = |engine: &Engine| {
+            let layout = engine.slide_text_layout(0).expect("a layout");
+            let (cx, cy) = engine.slide_size_emu();
+            #[allow(clippy::cast_precision_loss)]
+            let (cx, cy) = (cx as f64, cy as f64);
+            for run in &layout.runs {
+                let joined: String = layout
+                    .pieces
+                    .iter()
+                    .filter(|p| p.object == run.object && p.paragraph == run.paragraph && p.run == run.run)
+                    .map(|p| &run.text[p.start..p.end])
+                    .collect();
+                assert_eq!(joined.replace(' ', ""), run.text.replace(' ', ""), "every word is placed");
+            }
+            let mut tops: Vec<i64> = Vec::new();
+            for p in layout.pieces.iter().filter(|p| p.object == hex) {
+                assert!(p.w >= 0.0 && p.h > 0.0, "{p:?}");
+                assert!(p.x >= 0.0 && p.x < cx && p.y > -p.h && p.y < cy, "on the page: {p:?}");
+                #[allow(clippy::cast_possible_truncation)]
+                tops.push(p.y as i64);
+            }
+            tops.sort_unstable();
+            tops.dedup();
+            tops.len()
+        };
+        assert_eq!(lines(&engine), 1, "a short title is one line");
+        engine
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"set_run_text":{{"target":"{hex}:p0:r0","text":"A very much longer title that cannot possibly fit on one line of this slide because it keeps going and going"}}}}]}}"#
+            ))
+            .expect("longer text");
+        assert!(lines(&engine) > 1, "wrapped where it is drawn wrapped");
+        assert!(engine.slide_text_layout(99).is_err(), "no such slide");
     }
 
     /// The slide view says what the slide is painted on, and follows the

@@ -245,6 +245,16 @@
 //!   group again). A table, chart or diagram made from the Insert menu is
 //!   built as one group, so it moves as one thing. Copying a group is not
 //!   available yet (the engine's `duplicate_shape` does not take one).
+//! - **Spelling and grammar are checked on this machine** (`spell`,
+//!   `grammar`, `proof`): a bundled US English word list and a set of
+//!   rules; no text is sent anywhere. Red is spelling, blue is grammar; a
+//!   click on the words offers the fix, which is made with the same text
+//!   ops typing uses, so formatting is kept. The lines are chrome over the
+//!   editor -- boxes where `Engine::slide_text_layout` says the words were
+//!   drawn, and highlight ranges in the typing field -- so no render, no
+//!   thumbnail, no saved file and no slide show can contain one. Text in
+//!   table frames, SmartArt and charts is not checked; nor is a slide that
+//!   is mostly another language; British spellings are marked.
 //! - **Known limits:** a new line copies size, weight, colour, font,
 //!   alignment and bullet from the line above, but not its list level,
 //!   spacing or highlight, which the text model does not report; a line
@@ -310,8 +320,11 @@
 //! supports -- and the page says so in its own footer rather than implying
 //! completeness.
 
+mod grammar;
 mod http;
+mod proof;
 mod recent;
+mod spell;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -825,6 +838,19 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
             http::respond(stream, 200, "application/json", body.as_bytes())
         }
         ("GET", "/api/model") => serve_model(stream, &request),
+        ("GET", "/api/proof") => serve_proof(stream, &request),
+        ("POST", "/api/proof/text") => http::respond(
+            stream,
+            200,
+            "application/json",
+            proof::text_json(&String::from_utf8_lossy(&request.body)).as_bytes(),
+        ),
+        ("POST", "/api/proof/suggest") => http::respond(
+            stream,
+            200,
+            "application/json",
+            proof::suggest_json(&String::from_utf8_lossy(&request.body)).as_bytes(),
+        ),
         ("POST", "/api/edit") => serve_edit(stream, &request),
         ("POST", "/api/save") => serve_save(stream),
         ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
@@ -1797,6 +1823,46 @@ fn serve_model(stream: &mut TcpStream, request: &http::Request) -> std::io::Resu
     match answered {
         Ok(json) => http::respond(stream, 200, "application/json", json.as_bytes()),
         Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// `GET /api/proof?n=<slide>` -> the spelling and grammar mistakes on a
+/// slide, each with the boxes the engine drew those words in
+/// ([`proof::slide_json`]). Reads only: the document, the render cache and
+/// the saved file are none of them touched, which is why the lines can
+/// appear in the editor and nowhere else.
+///
+/// The engine is held just long enough to lay the text out; the checking
+/// is done after it is let go.
+fn serve_proof(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let refuse = |stream: &mut TcpStream, body: &[u8]| {
+        http::respond(stream, 400, "application/json", body)
+    };
+    let Some(slide) = request.query.get("n").and_then(|n| n.parse::<u32>().ok()) else {
+        return refuse(stream, br#"{"error":"n must be a slide number"}"#);
+    };
+    let layout = {
+        let Ok(guard) = SESSION.lock() else {
+            return http::respond(
+                stream,
+                500,
+                "application/json",
+                br#"{"error":"session lock poisoned"}"#,
+            );
+        };
+        let Some(session) = guard.as_ref() else {
+            return refuse(stream, br#"{"error":"no deck open"}"#);
+        };
+        session.engine.slide_text_layout(slide)
+    };
+    match layout {
+        Ok(layout) => http::respond(
+            stream,
+            200,
+            "application/json",
+            proof::slide_json(&layout).as_bytes(),
+        ),
+        Err(e) => refuse(stream, e.record().as_bytes()),
     }
 }
 
@@ -2833,6 +2899,57 @@ mod tests {
         assert!(UI_HTML.contains(r#"$("saveTop").classList.toggle("dirty", dirty);"#));
     }
 
+    /// **Spelling and grammar lines live in the editor and nowhere else.**
+    /// Asked for: red under a spelling mistake, blue under a grammar one,
+    /// a click for the fix -- and "all of the spell check lines should also
+    /// not be seen in present mode if the user does not want to make the
+    /// suggested fixes". The check reports boxes; it changes neither the
+    /// document, nor the picture of it that the slide show is made of.
+    #[test]
+    fn proofreading_reports_boxes_and_leaves_slide_show_and_document_alone() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
+        let (code, made) = http_post(
+            port,
+            "/api/edit",
+            r#"{"ops":[{"add_shape":{"slide":0,"kind":"textbox","off_emu":{"x":500000,"y":500000},"ext_emu":{"cx":6000000,"cy":900000},"text":"He don't like teh rings"}}]}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&made));
+        let get = |path: &str| http_call(port, "GET", path).1;
+        let picture = get("/api/slide?n=0&scale=1");
+        let saved = || http_post(port, "/api/save", "").1;
+        let document = saved();
+
+        let found = String::from_utf8_lossy(&get("/api/proof?n=0")).into_owned();
+        assert!(found.contains(r#""kind":"grammar""#) && found.contains(r#""fixes":["doesn't"]"#), "{found}");
+        assert!(found.contains(r#""kind":"spelling","message":"Spelling","was":"teh""#), "{found}");
+        assert!(found.contains(r#""boxes":[{"x":"#), "placed on the slide: {found}");
+        let (code, fixes) = http_post(port, "/api/proof/suggest", "teh");
+        assert_eq!(code, 200);
+        assert!(String::from_utf8_lossy(&fixes).starts_with(r#"{"fixes":["the""#));
+
+        assert_eq!(get("/api/slide?n=0&scale=1"), picture, "no line is in the slide's picture");
+        assert_eq!(saved(), document, "and none is in the document");
+
+        // The page: presenting takes the layer and the typing marks away.
+        let part = |start: &str| {
+            let rest = UI_HTML.split(start).nth(1).expect("the function");
+            rest.split("\n}\n").next().expect("its body").to_string()
+        };
+        let enter = part("async function enterPresent() {");
+        assert!(enter.contains("paintProof();") && enter.contains("clearTypedProof();"));
+        let paint = part("function paintProof() {");
+        assert!(paint.contains("layer.hidden = presenting;"));
+        assert!(paint.contains("if (presenting || slideCx <= 0 || slideCy <= 0) { layer.replaceChildren(); return; }"));
+        assert!(part("async function exitPresent() {").contains("paintProof();"));
+        let show = UI_HTML.split(r#"<div id="present" hidden>"#).nth(1).expect("the slide show");
+        let show = show.split("</section>").next().unwrap_or("");
+        assert!(!show.contains(r#"id="proofLayer""#), "the layer is not inside the slide show");
+        // A fix goes through the text ops, so formatting is kept.
+        assert!(part("async function fixOnSlide(issue, to) {").contains("lineOps(issue.id, para, was,"));
+    }
+
     /// `/api/new` opens a real, editable deck from the compiled-in template.
     ///
     /// Asserting it returns 200 would prove nothing; this asserts the
@@ -3817,7 +3934,10 @@ mod tests {
         let guard = show.find("if (!refresh) {\n      // Restart the fade-up").expect("guarded by !refresh");
         assert!(guard < fade, "the fade is only for a slide that was turned to");
         assert_eq!(show.matches(r#"img.classList.add("in");"#).count(), 1);
-        assert!(show.contains("await ready.decode();"), "the new picture is ready before it is shown");
+        assert!(
+            show.contains("await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);"),
+            "the new picture is ready before it is shown, and an unpainted page cannot stall the edit"
+        );
         // The old picture is not given up before the new one is on screen.
         assert!(!show.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
         assert!(show.contains(r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#));

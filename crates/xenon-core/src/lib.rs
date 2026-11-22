@@ -170,6 +170,7 @@ pub mod table;
 /// scope.
 pub mod table_style;
 pub mod text;
+pub mod text_layout;
 pub mod theme;
 /// SPEC-07 API-REQ-18's Timeline IR serializer — the only production
 /// consumer `xenon-anim` has. See the module's own doc comment for

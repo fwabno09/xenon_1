@@ -419,6 +419,7 @@ fn paint_label_over_tile(text: &str, font_bytes: &[u8], base: &ImagePaint) -> Op
         glyphs,
         shadow: None,
         highlight: None,
+        source: None,
     };
 
     let tile_w_i64 = i64::from(base.width);

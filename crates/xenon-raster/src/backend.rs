@@ -358,6 +358,24 @@ pub struct GlyphRunPaint {
     /// `None` paints nothing extra, byte-identical to this type's
     /// pre-highlight behaviour.
     pub highlight: Option<Rgba8>,
+    /// Which stretch of which authored run these glyphs are. Carried, never
+    /// painted: it lets a caller report where a word was drawn. `None` for
+    /// what is not authored run text (a bullet) or is not yet traced.
+    pub source: Option<GlyphSource>,
+}
+
+/// The authored text behind one [`GlyphRunPaint`]: bytes `start..end` of
+/// run `run` in paragraph `paragraph` of the entry's own shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphSource {
+    /// The paragraph's index in the shape.
+    pub paragraph: u32,
+    /// The run's index in the paragraph.
+    pub run: u32,
+    /// Start of the byte range in the run's text.
+    pub start: usize,
+    /// End of the byte range.
+    pub end: usize,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved

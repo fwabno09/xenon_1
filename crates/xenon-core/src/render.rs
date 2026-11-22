@@ -2545,6 +2545,7 @@ fn table_cell_paint_additions(
                                 // bold/italic/underline/strike.
                                 shadow: None,
                                 highlight: None,
+                                source: None,
                             },
                         ));
                     }
@@ -2770,6 +2771,7 @@ fn diagram_paint_additions(
                             // construction just above.
                             shadow: None,
                             highlight: None,
+                            source: None,
                         },
                     ));
                 }
@@ -3866,6 +3868,7 @@ fn build_glyph_runs(
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
                 highlight: None,
+                source: None,
             },
         ));
     }
@@ -4404,6 +4407,7 @@ fn wrap_single_run_paragraph(
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
                     highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
+                    source: glyph_source(run, start, end),
                 },
             ));
         }
@@ -4612,6 +4616,7 @@ fn wrap_multi_run_paragraph(
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
                         highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
+                        source: glyph_source(run, start - bounds.start, end - bounds.start),
                     },
                 ));
             }
@@ -4732,6 +4737,47 @@ fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16)
         .unwrap_or(0)
 }
 
+/// Bytes `start..end` of `run`, as a paint entry's source.
+fn glyph_source(
+    run: &ResolvedTextRun,
+    start: usize,
+    end: usize,
+) -> Option<xenon_raster::backend::GlyphSource> {
+    Some(xenon_raster::backend::GlyphSource {
+        paragraph: run.paragraph_index,
+        run: run.run_index,
+        start,
+        end,
+    })
+}
+
+/// Where one slide's own text was drawn ([`crate::text_layout`]): the
+/// renderer's own line building on the renderer's own inputs, stopped
+/// before anything is painted.
+pub(crate) fn slide_text_layout(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    own: &[ObjectId],
+) -> Result<crate::text_layout::SlideTextLayout, RenderSlideError> {
+    let resolved = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
+    let glyph_runs = build_glyph_runs(
+        resolved.text_runs.clone(),
+        &resolved.run_styles,
+        &resolved.paragraph_aligns,
+        &resolved.text_insets,
+        &resolved.paragraph_spacing,
+        &resolved.paragraph_bullets,
+        &resolved.scene,
+    );
+    Ok(crate::text_layout::place(
+        &glyph_runs,
+        &resolved.text_runs,
+        &resolved.scene.shapes,
+        own,
+        |text, paint| reshape_glyphs(text, paint.sz_centipt, paint.font_bytes?).map(|g| g.len()),
+    ))
+}
+
 /// [`ResolvedTextRun`] -> the raster layer's own [`GlyphRunPaint`] —
 /// factored out as its own pure function (rather than inlined in
 /// [`render_slide_png_with_theme`]) specifically so this exact mapping —
@@ -4821,6 +4867,7 @@ fn text_run_to_glyph_run(
     // missing the next one added.
     let selected_is_the_shaping_font =
         std::ptr::eq(selected_font_bytes.as_ptr(), CARLITO_REGULAR.as_ptr());
+    let source = glyph_source(&run, 0, run.text.len());
     let glyphs_emu = if selected_is_the_shaping_font {
         run.glyphs_emu
     } else {
@@ -4851,6 +4898,7 @@ fn text_run_to_glyph_run(
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
             highlight: run_highlight(run.shape_id, run.paragraph_index, run.run_index, run_styles),
+            source,
         },
     )
 }
@@ -7535,6 +7583,7 @@ mod justify_line_tests {
                 glyphs,
                 shadow: None,
                 highlight: None,
+                source: None,
             },
         )
     }
