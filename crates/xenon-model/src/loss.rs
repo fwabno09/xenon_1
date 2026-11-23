@@ -1470,6 +1470,15 @@ pub enum EditOpKind {
         /// The count of `p:cxnSp`-tagged `p:spTree` children before.
         at_cxn_index: u32,
     },
+    /// [`crate::edit::add_picture_and_reserialize_recording`], seen from
+    /// the slide: one fresh top-level `p:pic` appended to `p:spTree`,
+    /// indexed by the per-tag count of `p:pic` children before. The
+    /// contract is the node and everything under it (the image itself is
+    /// a new package part, which the container check accounts for).
+    PictureInserted {
+        /// The count of `p:pic`-tagged `p:spTree` children before.
+        at_pic_index: u32,
+    },
     /// [`crate::edit::copy_shape_to_part_and_reserialize_recording`], seen
     /// from the DESTINATION part (the source is not touched and has no
     /// delta to explain): one top-level shape that did not exist, with
@@ -3845,6 +3854,13 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ln && (attr_touch("w") || inserted_tag("a:solidFill")))
                 || (delta.path == ln_fill && inserted_tag("a:srgbClr"))
                 || (delta.path == ln_clr && attr_touch("val"))
+        }
+        EditOpKind::PictureInserted { at_pic_index } => {
+            let sp_tree = format!("{target_path}/p:spTree#0");
+            let new_pic = format!("{sp_tree}/p:pic#{at_pic_index}");
+            (delta.path == sp_tree && inserted_tag("p:pic"))
+                || delta.path == new_pic
+                || delta.path.starts_with(&format!("{new_pic}/"))
         }
         EditOpKind::ShapeCopiedIn {
             connector,

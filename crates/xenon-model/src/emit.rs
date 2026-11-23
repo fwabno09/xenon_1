@@ -4821,6 +4821,54 @@ pub(crate) fn synthesize_new_connector_xml(
     out
 }
 
+/// A fresh `p:pic` showing the image at relationship `rid`, stretched over
+/// its frame -- what PowerPoint writes for Insert > Picture, aspect lock
+/// included (`a:picLocks@noChangeAspect`, which PowerPoint's own resize
+/// handles honour). `embed_attr` is the `r:embed` attribute spelled with
+/// the prefix the owning part binds to the relationships namespace.
+pub(crate) fn synthesize_new_picture_xml(
+    cnvpr_id: u32,
+    name: &str,
+    embed_attr: &str,
+    rid: &str,
+    frame: &crate::edit::NewPictureSpec,
+) -> Vec<u8> {
+    let (off, ext) = (frame.off, frame.ext);
+    let mut out = Vec::with_capacity(480 + name.len());
+    out.extend_from_slice(b"<p:pic><p:nvPicPr><p:cNvPr");
+    push_attr(&mut out, b"id", cnvpr_id.to_string().as_bytes());
+    push_attr(&mut out, b"name", escape_attr_value(name).as_bytes());
+    out.extend_from_slice(
+        b"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
+          <p:blipFill><a:blip",
+    );
+    push_attr(&mut out, embed_attr.as_bytes(), escape_attr_value(rid).as_bytes());
+    out.extend_from_slice(
+        b"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm",
+    );
+    // PowerPoint's order and its habit: only what is not the default.
+    let rot = frame.rot_60kdeg.rem_euclid(21_600_000);
+    if rot != 0 {
+        push_attr(&mut out, b"rot", rot.to_string().as_bytes());
+    }
+    if frame.flip_h {
+        push_attr(&mut out, b"flipH", b"1");
+    }
+    if frame.flip_v {
+        push_attr(&mut out, b"flipV", b"1");
+    }
+    out.extend_from_slice(b"><a:off");
+    push_attr(&mut out, b"x", off.0.to_string().as_bytes());
+    push_attr(&mut out, b"y", off.1.to_string().as_bytes());
+    out.extend_from_slice(b"/><a:ext");
+    push_attr(&mut out, b"cx", ext.0.to_string().as_bytes());
+    push_attr(&mut out, b"cy", ext.1.to_string().as_bytes());
+    out.extend_from_slice(
+        b"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>",
+    );
+    out
+}
+
 /// `p:spTree` (append path): every existing top-level shape, wrapped
 /// verbatim in original document order, PLUS `new_shape_bytes` appended
 /// as one more [`RawTypedChild`] at the very end with `ordinal: None`

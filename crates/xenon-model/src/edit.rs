@@ -476,7 +476,8 @@ use crate::emit::{
     emit_part_with_reordered_shape, emit_part_with_replaced_top_level_shape,
     emit_part_with_run_op, emit_part_with_ungrouped_group, emit_shape_with_replaced_txbody,
     shape_or_subtree_contains, synthesize_bg_pr_xml, synthesize_new_paragraph_xml,
-    synthesize_new_connector_xml, synthesize_new_run_xml, synthesize_new_shape_xml,
+    synthesize_new_connector_xml, synthesize_new_picture_xml, synthesize_new_run_xml,
+    synthesize_new_shape_xml,
     synthesize_new_title_placeholder_xml,
     synthesize_new_txbody_xml, ColorEdit, EditKind, FillWrite, LnWrite, ParagraphOp, RunOp,
     ShadowWrite, TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
@@ -6723,72 +6724,9 @@ pub fn set_shape_picture_fill_and_reserialize_recording(
         }
     }
 
-    // ---- 1. The new media part.
-    let image_num = mint_next_media_number(&inventory);
-    let extension = format.extension();
-    let media_part = format!("/ppt/media/image{image_num}.{extension}");
-    let media_member = format!("ppt/media/image{image_num}.{extension}");
-    if inventory.contains_member(&media_member) {
-        return Err(EditError::NewPartNameCollision { name: media_part });
-    }
-    changeset.record_part_added(media_part.clone())?;
-
-    // ---- 2. The owning part's own rels, and the `r:` prefix IT uses.
-    let rels_part = sibling_rels_part_name(part_name);
-    let rels_bytes = match find_part_entry(&inventory, &rels_part) {
-        Some(entry) => read_member_bytes(pptx_bytes, entry, &opc_limits)?.bytes,
-        None => EMPTY_RELS_XML.to_vec(),
-    };
-    let had_rels = find_part_entry(&inventory, &rels_part).is_some();
-    let rels_tree = RawTree::parse(&rels_bytes, &xml_limits)?;
-    let rels_rows = rels::parse_rels_tree(&rels_tree, part_name, &mut diags);
-    let new_rid = format!(
-        "rId{}",
-        max_numeric_rid(&rels_rows).map_or(1, |m| m.saturating_add(1))
-    );
-
-    // The `r:embed` attribute is spelled with whatever prefix THIS part
-    // binds to the relationships namespace -- `r` by overwhelming
-    // convention, but a document is free to choose another, and writing
-    // a prefix the part never declared produces XML no reader can
-    // resolve.
-    let r_prefix = root_ns_prefix(&tree, NS_REL).ok_or_else(|| {
-        EditError::PartMissingNamespaceDeclaration {
-            part_name: part_name.to_string(),
-        }
-    })?;
-    let embed_attr = if r_prefix.is_empty() {
-        "embed".to_string()
-    } else {
-        format!("{r_prefix}:embed")
-    };
-
-    // `../media/image1.png` -- relative to the owning part's own folder,
-    // which is how every authoring tool writes it.
-    let new_rels_xml = rels::append_relationship(
-        &rels_tree,
-        &new_rid,
-        rels::IMAGE_RELATIONSHIP_TYPE,
-        &format!("../media/image{image_num}.{extension}"),
-    );
-    changeset.record_rel_added(&rels_part, new_rid.clone())?;
-    if !had_rels {
-        changeset.record_part_added(rels_part.clone())?;
-    }
-
-    // ---- 3. The content-type Default, if the extension has none.
-    let ct_entry = find_part_entry(&inventory, "/[Content_Types].xml").ok_or_else(|| {
-        EditError::PartNotFound {
-            name: "/[Content_Types].xml".to_string(),
-        }
-    })?;
-    let ct_bytes = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?.bytes;
-    let ct_tree = RawTree::parse(&ct_bytes, &xml_limits)?;
-    let new_ct_xml =
-        content_types::append_default_if_absent(&ct_tree, extension, format.content_type());
-    if new_ct_xml != ct_bytes {
-        changeset.record_content_type_changed(media_part.clone())?;
-    }
+    // ---- 1-3. The new media part, its relationship, its content type.
+    let embedded = embed_image(pptx_bytes, &inventory, part_name, &tree, format, &mut changeset)?;
+    let (embed_attr, new_rid) = (embedded.embed_attr.clone(), embedded.rid.clone());
 
     // ---- 4. The fill itself.
     let new_part_bytes = emit_edited_part(
@@ -6808,27 +6746,259 @@ pub fn set_shape_picture_fill_and_reserialize_recording(
     changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/fill")))?;
 
     // ---- 5. Reassemble: two or three parts replaced, one or two added.
-    let rels_member = rels_part.trim_start_matches('/').to_string();
-    let mut replaced: Vec<(&str, &[u8])> = vec![
-        (part_name, new_part_bytes.as_slice()),
-        ("/[Content_Types].xml", new_ct_xml.as_slice()),
-    ];
-    let mut appended: Vec<(&str, &[u8])> = vec![(media_member.as_str(), image)];
-    if had_rels {
-        replaced.push((rels_part.as_str(), new_rels_xml.as_slice()));
-    } else {
-        appended.push((rels_member.as_str(), new_rels_xml.as_slice()));
-    }
-
-    let final_bytes = reassemble_parts(
+    let final_bytes = reassemble_with_image(
         pptx_bytes,
         &inventory,
-        &opc_limits,
+        part_name,
+        &new_part_bytes,
+        image,
+        &embedded,
+    )?;
+    Ok((final_bytes, changeset))
+}
+
+/// What storing one image in the package takes, worked out (and recorded
+/// in the change log) before anything is written: a new
+/// `/ppt/media/imageN.ext` part, a relationship to it from the part that
+/// shows it, and a content-type Default for its extension if there is
+/// none yet.
+struct EmbeddedImage {
+    media_member: String,
+    rels_part: String,
+    had_rels: bool,
+    new_rels_xml: Vec<u8>,
+    new_ct_xml: Vec<u8>,
+    /// `r:embed`, spelled with the prefix the owning part uses.
+    embed_attr: String,
+    rid: String,
+}
+
+fn embed_image(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    part_name: &str,
+    tree: &RawTree,
+    format: ImageFormat,
+    changeset: &mut ChangeSet,
+) -> Result<EmbeddedImage, EditError> {
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let mut diags = Vec::new();
+
+    // The new media part.
+    let image_num = mint_next_media_number(inventory);
+    let extension = format.extension();
+    let media_part = format!("/ppt/media/image{image_num}.{extension}");
+    let media_member = format!("ppt/media/image{image_num}.{extension}");
+    if inventory.contains_member(&media_member) {
+        return Err(EditError::NewPartNameCollision { name: media_part });
+    }
+    changeset.record_part_added(media_part.clone())?;
+
+    // The owning part's own rels, and the `r:` prefix IT uses.
+    let rels_part = sibling_rels_part_name(part_name);
+    let rels_bytes = match find_part_entry(inventory, &rels_part) {
+        Some(entry) => read_member_bytes(pptx_bytes, entry, &opc_limits)?.bytes,
+        None => EMPTY_RELS_XML.to_vec(),
+    };
+    let had_rels = find_part_entry(inventory, &rels_part).is_some();
+    let rels_tree = RawTree::parse(&rels_bytes, &xml_limits)?;
+    let rels_rows = rels::parse_rels_tree(&rels_tree, part_name, &mut diags);
+    let rid = format!(
+        "rId{}",
+        max_numeric_rid(&rels_rows).map_or(1, |m| m.saturating_add(1))
+    );
+
+    // The `r:embed` attribute is spelled with whatever prefix THIS part
+    // binds to the relationships namespace -- `r` by overwhelming
+    // convention, but a document is free to choose another, and writing
+    // a prefix the part never declared produces XML no reader can
+    // resolve.
+    let r_prefix = root_ns_prefix(tree, NS_REL).ok_or_else(|| {
+        EditError::PartMissingNamespaceDeclaration {
+            part_name: part_name.to_string(),
+        }
+    })?;
+    let embed_attr = if r_prefix.is_empty() {
+        "embed".to_string()
+    } else {
+        format!("{r_prefix}:embed")
+    };
+
+    // `../media/image1.png` -- relative to the owning part's own folder,
+    // which is how every authoring tool writes it.
+    let new_rels_xml = rels::append_relationship(
+        &rels_tree,
+        &rid,
+        rels::IMAGE_RELATIONSHIP_TYPE,
+        &format!("../media/image{image_num}.{extension}"),
+    );
+    changeset.record_rel_added(&rels_part, rid.clone())?;
+    if !had_rels {
+        changeset.record_part_added(rels_part.clone())?;
+    }
+
+    // The content-type Default, if the extension has none.
+    let ct_entry = find_part_entry(inventory, "/[Content_Types].xml").ok_or_else(|| {
+        EditError::PartNotFound {
+            name: "/[Content_Types].xml".to_string(),
+        }
+    })?;
+    let ct_bytes = read_member_bytes(pptx_bytes, ct_entry, &opc_limits)?.bytes;
+    let ct_tree = RawTree::parse(&ct_bytes, &xml_limits)?;
+    let new_ct_xml =
+        content_types::append_default_if_absent(&ct_tree, extension, format.content_type());
+    if new_ct_xml != ct_bytes {
+        changeset.record_content_type_changed(media_part.clone())?;
+    }
+
+    Ok(EmbeddedImage {
+        media_member,
+        rels_part,
+        had_rels,
+        new_rels_xml,
+        new_ct_xml,
+        embed_attr,
+        rid,
+    })
+}
+
+/// The package with `part_name` rewritten and the image of `embedded`
+/// stored: two or three parts replaced, one or two added.
+fn reassemble_with_image(
+    pptx_bytes: &[u8],
+    inventory: &PartInventory,
+    part_name: &str,
+    new_part_bytes: &[u8],
+    image: &[u8],
+    embedded: &EmbeddedImage,
+) -> Result<Vec<u8>, EditError> {
+    let rels_member = embedded.rels_part.trim_start_matches('/').to_string();
+    let mut replaced: Vec<(&str, &[u8])> = vec![
+        (part_name, new_part_bytes),
+        ("/[Content_Types].xml", embedded.new_ct_xml.as_slice()),
+    ];
+    let mut appended: Vec<(&str, &[u8])> = vec![(embedded.media_member.as_str(), image)];
+    if embedded.had_rels {
+        replaced.push((embedded.rels_part.as_str(), embedded.new_rels_xml.as_slice()));
+    } else {
+        appended.push((rels_member.as_str(), embedded.new_rels_xml.as_slice()));
+    }
+    Ok(reassemble_parts(
+        pptx_bytes,
+        inventory,
+        &OpcLimits::default(),
         &replaced,
         &appended,
         &[],
+    )?)
+}
+
+/// Where a new picture goes ([`add_picture_and_reserialize_recording`]):
+/// its frame, in EMU, as `a:xfrm` spells it -- the UNTURNED box, then a
+/// turn about its middle and mirrorings. A photo whose camera stored it
+/// sideways is put upright with the turn, so every reader shows it the
+/// same way whether or not it reads the photo's own orientation tag.
+#[derive(Debug, Clone, Default)]
+pub struct NewPictureSpec {
+    pub off: (i64, i64),
+    pub ext: (i64, i64),
+    /// Clockwise, in 60000ths of a degree.
+    pub rot_60kdeg: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// `Picture N` when `None`.
+    pub name: Option<String>,
+}
+
+/// **Insert a picture**: `image` stored in the package as a new media part
+/// and shown on the slide `part_name` by a fresh top-level `p:pic` with
+/// the frame `off`/`ext` (EMU), stretched to fill it -- what PowerPoint
+/// writes for Insert > Picture. The picture is the new LAST child of
+/// `p:spTree`, so it lands in front of everything already there.
+///
+/// `name` defaults to PowerPoint's own `Picture N`. The frame is the
+/// caller's to choose: keeping the image's proportions is a question of
+/// what size to ask for, which only the caller (who knows the pixels and
+/// the slide) can answer.
+///
+/// # Errors
+/// [`EditError::InvalidShapeExtent`] for a frame that is not positive both
+/// ways; [`EditError::InvalidShapeName`] for a name XML cannot carry;
+/// [`EditError::InvalidImage`] for an empty image or one over
+/// [`MAX_EMBEDDED_IMAGE_BYTES`]; the identity errors of
+/// [`add_shape_and_reserialize`] for the part itself.
+pub fn add_picture_and_reserialize_recording(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    spec: &NewPictureSpec,
+    image: &[u8],
+    format: ImageFormat,
+) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
+    let ext = spec.ext;
+    if ext.0 <= 0 || ext.1 <= 0 {
+        return Err(EditError::InvalidShapeExtent { cx: ext.0, cy: ext.1 });
+    }
+    let name = spec.name.as_deref();
+    if name.is_some_and(contains_illegal_xml_char) {
+        return Err(EditError::InvalidShapeName);
+    }
+
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let inventory = read_inventory(pptx_bytes, &opc_limits)?;
+    let target_entry = find_part_entry(&inventory, part_name).ok_or_else(|| {
+        EditError::PartNotFound {
+            name: part_name.to_string(),
+        }
+    })?;
+    let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
+    let tree = RawTree::parse(&member.bytes, &xml_limits)?;
+    let mut diags = Vec::new();
+    let lifted =
+        lift_part(&tree, part_name, &mut diags)?.ok_or_else(|| EditError::PartNotShapeBearing {
+            name: part_name.to_string(),
+        })?;
+
+    let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
+    let new_id = ObjectId::derive_shape(part_name, minted_id);
+    if image.is_empty() {
+        return Err(EditError::InvalidImage {
+            shape_id: new_id,
+            detail: "the image is empty".to_string(),
+        });
+    }
+    if image.len() > MAX_EMBEDDED_IMAGE_BYTES {
+        return Err(EditError::InvalidImage {
+            shape_id: new_id,
+            detail: format!(
+                "the image is {} bytes, over the {MAX_EMBEDDED_IMAGE_BYTES}-byte ceiling",
+                image.len()
+            ),
+        });
+    }
+
+    let mut changeset = ChangeSet::new();
+    let embedded = embed_image(pptx_bytes, &inventory, part_name, &tree, format, &mut changeset)?;
+    // PowerPoint numbers its pictures from the id, one below it (the
+    // group root holds id 1).
+    let name = name.map_or_else(
+        || format!("Picture {}", minted_id.saturating_sub(1)),
+        str::to_string,
+    );
+    let pic = synthesize_new_picture_xml(minted_id, &name, &embedded.embed_attr, &embedded.rid, spec);
+    let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, pic);
+    changeset.record_touch(part_name, Some(added_shape_node_path(new_id)))?;
+
+    let final_bytes = reassemble_with_image(
+        pptx_bytes,
+        &inventory,
+        part_name,
+        &new_part_bytes,
+        image,
+        &embedded,
     )?;
-    Ok((final_bytes, changeset))
+    Ok((final_bytes, new_id, changeset))
 }
 
 

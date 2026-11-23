@@ -435,6 +435,8 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     // forward again. Each is the sole op in its transaction.
     "undo",
     "redo",
+    // 0.26: a picture from a file, onto a slide.
+    "add_picture",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -786,7 +788,11 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// `undo_group`: consecutive transactions carrying the same group are
 /// one step back. Both ops are sole in their transaction, like
 /// `reset_all`, and like it they address the whole document.
-pub(crate) const OP_SET_VERSION: &str = "0.25";
+///
+/// **0.26** adds `add_picture`: an image (base64, one of the formats
+/// `set_shape_picture_fill` takes) stored in the package and shown on a
+/// slide in a new `p:pic`, reported back as `created` like `add_shape`.
+pub(crate) const OP_SET_VERSION: &str = "0.26";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -865,6 +871,14 @@ pub(crate) enum TxnOp {
     Undo,
     /// `redo` -- no fields, sole op: the step `undo` last took back.
     Redo,
+    /// `add_picture{slide, off_emu, ext_emu, format, image_base64, name?}`:
+    /// a new picture, in front of everything on the slide.
+    AddPicture {
+        slide: u32,
+        spec: xenon_model::edit::NewPictureSpec,
+        image: Vec<u8>,
+        format: ImageFormat,
+    },
     /// `add_shape{slide, kind, off_emu, ext_emu, text?, name?}`.
     ///
     /// **Targets a slide, not a shape** — the one op in this set that
@@ -1571,6 +1585,7 @@ impl TxnOp {
             TxnOp::Undo => "undo",
             TxnOp::Redo => "redo",
             TxnOp::AddShape { .. } => "add_shape",
+            TxnOp::AddPicture { .. } => "add_picture",
             TxnOp::DeleteShape { .. } => "delete_shape",
             TxnOp::SetRunStyle { .. } => "set_run_style",
             // The one arm in this match that reads its name from a value
@@ -1662,6 +1677,7 @@ impl TxnOp {
             | TxnOp::Undo
             | TxnOp::Redo
             | TxnOp::AddShape { .. }
+            | TxnOp::AddPicture { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
@@ -1690,6 +1706,7 @@ impl TxnOp {
     pub(crate) fn slide_index(&self) -> Option<u32> {
         match self {
             TxnOp::AddShape { slide, .. }
+            | TxnOp::AddPicture { slide, .. }
             | TxnOp::SetSlideBackground { slide, .. }
             | TxnOp::AddTitle { slide, .. }
             // The slide-lifecycle ops address a slide the same way.
@@ -1786,6 +1803,7 @@ impl TxnOp {
             | TxnOp::Undo
             | TxnOp::Redo
             | TxnOp::AddShape { .. }
+            | TxnOp::AddPicture { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
@@ -2082,6 +2100,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "set_run_text" => parse_set_run_text(index, body),
         "set_shape_transform" => parse_set_shape_transform(index, body),
         "add_shape" => parse_add_shape(index, body),
+        "add_picture" => parse_add_picture(index, body),
         "delete_shape" => parse_delete_shape(index, body),
         "set_run_style" => parse_set_run_style(index, body),
         "set_run_strike" => parse_set_run_attr(index, body, RunAttrOp::Strike),
@@ -2383,6 +2402,79 @@ fn parse_add_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
 /// write primitive explicitly does not do (see
 /// [`xenon_model::edit::delete_shape_and_reserialize`]'s own "No cascading
 /// reference cleanup" scope note).
+/// `add_picture{slide, off_emu, ext_emu, format, image_base64, name?,
+/// rot_60kdeg?, flip_h?, flip_v?}`: the frame as `a:xfrm` spells it, the
+/// turn in `0..21600000`.
+/// The frame is required and positive both ways, as `add_shape`'s is for
+/// anything but a line; the image is checked for size by the write
+/// primitive.
+fn parse_add_picture(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    const OP: &str = "add_picture";
+    let fields = op_body_fields(index, OP, body)?;
+    let slide = integer_field(index, OP, &fields, "slide")?
+        .ok_or_else(|| invalid_arg(&format!("ops[{index}].{OP} has no \"slide\" field")))?;
+    let slide = u32::try_from(slide).map_err(|_| {
+        invalid_arg(&format!("ops[{index}].{OP}.slide {slide} is not a 0-based slide index"))
+    })?;
+    let off = required_pair(index, OP, &fields, "off_emu", "x", "y")?;
+    let ext = required_pair(index, OP, &fields, "ext_emu", "cx", "cy")?;
+    for (label, value) in [("cx", ext.0), ("cy", ext.1)] {
+        if value <= 0 || value > MAX_EXTENT_EMU {
+            return Err(rejected(
+                index,
+                OP,
+                None,
+                &format!("ext_emu.{label} = {value} is outside DM-REQ-17's 0 < c <= {MAX_EXTENT_EMU}"),
+            ));
+        }
+    }
+    let format_word = required_string(index, OP, &fields, "format")?;
+    let format = match format_word.to_ascii_lowercase().as_str() {
+        "png" => ImageFormat::Png,
+        "jpeg" | "jpg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "bmp" => ImageFormat::Bmp,
+        "tiff" | "tif" => ImageFormat::Tiff,
+        other => {
+            return Err(rejected(
+                index,
+                OP,
+                None,
+                &format!(
+                    "format {other:?} is not one of \"png\", \"jpeg\", \"gif\", \"bmp\", \"tiff\""
+                ),
+            ))
+        }
+    };
+    let encoded = required_string(index, OP, &fields, "image_base64")?;
+    let image = decode_base64(&encoded).map_err(|e| {
+        invalid_arg(&format!("ops[{index}].{OP}.image_base64 is not valid base64: {e}"))
+    })?;
+    let name = optional_string(index, OP, &fields, "name")?;
+    let rot = integer_field(index, OP, &fields, "rot_60kdeg")?.unwrap_or(0);
+    if !(0..21_600_000).contains(&rot) {
+        return Err(rejected(
+            index,
+            OP,
+            None,
+            &format!("rot_60kdeg = {rot} is outside 0..21600000 (a whole turn)"),
+        ));
+    }
+    Ok(TxnOp::AddPicture {
+        slide,
+        spec: xenon_model::edit::NewPictureSpec {
+            off,
+            ext,
+            rot_60kdeg: i32::try_from(rot).unwrap_or(0),
+            flip_h: bool_field(index, OP, &fields, "flip_h")?.unwrap_or(false),
+            flip_v: bool_field(index, OP, &fields, "flip_v")?.unwrap_or(false),
+            name,
+        },
+        image,
+        format,
+    })
+}
+
 fn parse_delete_shape(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, "delete_shape", body)?;
     let target = required_string(index, "delete_shape", &fields, "target")?;
@@ -5450,6 +5542,8 @@ mod tests {
                 // 0.25: steps back and forward.
                 "undo",
                 "redo",
+                // 0.26: a picture from a file.
+                "add_picture",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -5504,7 +5598,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.25");
+        assert_eq!(OP_SET_VERSION, "0.26");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 

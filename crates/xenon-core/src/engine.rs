@@ -131,7 +131,7 @@ use xenon_layout::math::{emu_to_px, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_O
 use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
 use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
-    add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
+    add_picture_and_reserialize_recording, add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
     add_title_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
     delete_run_and_reserialize_recording, delete_shape_and_reserialize_recording,
     split_run_and_reserialize_recording,
@@ -3011,6 +3011,27 @@ impl Engine {
     /// own refusal as — `E_UNKNOWN_OBJECT` for a part name that names no
     /// shape-bearing part, `E_MUTATION_REJECTED` for a negative extent or
     /// for text/name carrying a character XML 1.0 forbids.
+    /// `add_picture`: store `image` in the package and show it on the slide
+    /// `part_name` in a new picture with the frame `spec` (EMU).
+    ///
+    /// # Errors
+    /// Whatever [`map_edit_error`] makes of the write primitive's refusal:
+    /// an empty or oversized image, a frame that is not positive, a part
+    /// that is not a slide.
+    pub fn add_picture(
+        &mut self,
+        part_name: &str,
+        spec: &xenon_model::edit::NewPictureSpec,
+        image: &[u8],
+        format: ImageFormat,
+    ) -> Result<ObjectId, XnError> {
+        let (bytes, new_id, unit) =
+            add_picture_and_reserialize_recording(&self.current, part_name, spec, image, format)
+        .map_err(|e| map_edit_error("add_picture", &e))?;
+        self.adopt_mutation("add_picture", bytes, unit)?;
+        Ok(new_id)
+    }
+
     pub fn add_shape(&mut self, part_name: &str, spec: NewShapeSpec) -> Result<ObjectId, XnError> {
         let (bytes, new_id, unit) =
             add_shape_and_reserialize_recording(&self.current, part_name, spec)
@@ -4734,6 +4755,16 @@ impl Engine {
                 None,
                 "undo and redo are sent alone",
             )),
+            TxnOp::AddPicture {
+                slide,
+                spec,
+                image,
+                format,
+            } => {
+                let part = slide_part(self, *slide, "add_picture")?;
+                let id = self.add_picture(&part, spec, image, *format)?;
+                Ok(Some(Created::Shape(id)))
+            }
             TxnOp::AddShape { slide, spec } => {
                 let part = slide_part(self, *slide, "add_shape")?;
                 // Handed back so the result can report it: the caller has

@@ -3293,6 +3293,44 @@ mod tests {
         assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
     }
 
+    /// **A picture from this computer goes on the slide.** Insert > Image
+    /// opens the file chooser and a picture file dropped on the editor is
+    /// placed where it lands; either way the page sends one `add_picture`
+    /// at the picture's own size (made to fit), and the engine takes it
+    /// through the server and reports the new picture.
+    #[test]
+    fn a_picture_from_this_computer_goes_on_the_slide() {
+        assert!(UI_HTML.contains(r#"<button id="insImage" type="button" title="A picture from this computer">"#));
+        assert!(UI_HTML.contains(r#"<input id="imgFile" type="file" hidden accept="image/*">"#));
+        assert!(UI_HTML.contains("insertImageFile(file, slideFraction(e));"), "a drop lands where it is let go");
+        assert!(UI_HTML.contains("let w = pic.width * 9525;"), "its own size, 96 to the inch");
+        assert!(UI_HTML.contains("const k = Math.min(1, (slideCx * 0.8) / w, (slideCy * 0.8) / h);"), "made to fit");
+        assert!(UI_HTML.contains(r#"const KEPT_IMAGE_TYPES = { "image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif" };"#));
+        assert!(UI_HTML.contains("if (v.getUint16(entry, little) === 0x0112) {"), "a sideways phone photo is found");
+        assert!(UI_HTML.contains("rot_60kdeg: turn.rot * 60000, flip_h: !!turn.flipH, flip_v: !!turn.flipV,"), "and turned upright by its frame");
+        assert!(UI_HTML.contains("Xenon can add PNG, JPEG and GIF pictures"), "other kinds are turned away, saying why");
+
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
+        // A 1 x 1 PNG.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        let (code, result) = http_post(
+            port,
+            "/api/edit",
+            &format!(r#"{{"ops":[{{"add_picture":{{"slide":0,"off_emu":{{"x":100,"y":100}},"ext_emu":{{"cx":952500,"cy":952500}},"format":"png","image_base64":"{png}"}}}}]}}"#),
+        );
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "{result}");
+        assert!(result.contains(r#""op":"add_picture""#) && result.contains(r#""created":""#), "{result}");
+        let id = result.split(r#""created":""#).nth(1).and_then(|r| r.split('"').next()).expect("the id");
+        let q = format!(r#"{{"kind":"shape","object_id":"{id}"}}"#);
+        let (code, view) = http_call(port, "GET", &format!("/api/model?q={}", percent_encode_for_test(&q)));
+        let view = String::from_utf8_lossy(&view).into_owned();
+        assert_eq!(code, 200, "{view}");
+        assert!(view.contains(r#""crop":{"l":0,"t":0,"r":0,"b":0}"#), "a picture: {view}");
+    }
+
     /// **Undo and redo.** The engine keeps the versions; the server says
     /// whether there is a step either way, and that the deck is no longer
     /// edited once every step is undone; the page offers the two buttons,
@@ -5537,6 +5575,7 @@ mod tests {
             74 => "seventy-four",
             75 => "seventy-five",
             77 => "seventy-seven",
+            78 => "seventy-eight",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         // Phrased for a reader ("Seventy-two editing operations"), so the
