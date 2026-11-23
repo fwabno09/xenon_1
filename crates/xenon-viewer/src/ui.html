@@ -1636,6 +1636,10 @@
 </header>
 
 <div id="fmtBar" hidden role="toolbar" aria-label="Insert and format">
+  <div class="fGroup" id="fgHistory">
+    <button id="fbUndo" class="fb" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
+    <button id="fbRedo" class="fb" type="button" disabled title="Redo (Ctrl+Y)">Redo</button>
+  </div>
   <div class="fGroup" id="fgInsert">
     <button id="fbInsert" class="fb" type="button" title="Shapes, lines, tables, charts and diagrams">Insert</button>
     <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
@@ -2634,11 +2638,13 @@
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
         <tr><td><kbd>Enter</kbd></td><td>Type in the selected shape</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo the last change (again for the one before)</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Redo what was undone (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>)</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> <kbd>X</kbd> <kbd>V</kbd></td><td>Copy, cut and paste the selected shapes &mdash; or, with nothing selected, the slide</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate the selected shapes</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
         <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
-        <tr><td><kbd>Del</kbd></td><td>Delete the selected shape (press twice)</td></tr>
+        <tr><td><kbd>Del</kbd></td><td>Delete the selected shape</td></tr>
         <tr><td>Red or blue line</td><td>A spelling or grammar mistake: click the words for the fix. The lines never show when presenting.</td></tr>
         <tr><td><kbd>e</kbd></td><td>Open the options for what is selected</td></tr>
         <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
@@ -2649,7 +2655,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Seventy-five editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Every change can be undone and redone. Seventy-seven editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -2806,6 +2812,7 @@
 <svg class="i" data-i="report" viewBox="0 0 24 24"><path d="M6 2.5h8l4.5 4.5v14.5H6zM14 2.5V7h4.5"/><path class="g s" d="M8.5 12l1.5 1.5 2.5-3M8.5 17.5l1.5 1.5 2.5-3"/><path d="M14.5 13h1.5M14.5 18.5h1.5"/></svg>
 <svg class="i" data-i="history" viewBox="0 0 24 24"><path d="M5 7.5A8.5 8.5 0 1 1 3.5 13"/><path class="b s" d="M5 3v4.5h4.5"/><path d="M12 8v4.5l3.5 2"/></svg>
 <svg class="i" data-i="undo" viewBox="0 0 24 24"><path class="b s" d="M8.5 4 4 8.5 8.5 13"/><path d="M4 8.5h10a5.8 5.8 0 0 1 0 11.6H9"/></svg>
+<svg class="i" data-i="redo" viewBox="0 0 24 24"><path class="b s" d="M15.5 4 20 8.5 15.5 13"/><path d="M20 8.5H10a5.8 5.8 0 0 0 0 11.6h5"/></svg>
 <svg class="i" data-i="keyboard" viewBox="0 0 24 24"><rect class="b t" x="2.5" y="6" width="19" height="12" rx="1.2"/><path d="M6 10h.1M10 10h.1M14 10h.1M18 10h.1M7 14.5h10"/></svg>
 <svg class="i" data-i="recent" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path class="b s" d="M12 7v5.5l4 2"/></svg>
 <svg class="i" data-i="cut" viewBox="0 0 24 24"><path d="M7.5 3 15 16M16.5 3 9 16"/><circle class="b s" cx="6.8" cy="18" r="2.8"/><circle class="b s" cx="17.2" cy="18" r="2.8"/></svg>
@@ -3069,6 +3076,7 @@ const ICON_FOR = {
   '#askCancel': "close", '#askOk': "check", '#askOther': "exit",
   '#saveTop': "save", '#saveBtn': "save", '#verifyBtn': "verify", '#presentBtn': "present", '#browseBtn': "open",
   '#openBtn': "open", '#pickGo': "open", '#gOpen': "open", '#aboutBtn': "help", '#startAbout': "help",
+  '#fbUndo': "undo", '#fbRedo': "redo",
   '#fbInsert': "insert", '#toolText': "textbox", '#fbEdit': "edit", '#fbThemes': "themes", '#optSlide': "slide",
   '#tabSlide': "slide", '#optShape': "shape", '#tabShape': "shape", '#optText': "text", '#tabText': "text",
   '#fbBg': "background", '#fbFill': "fill", '#applyFill': "fill", '#fbLine': "outline", '#applyLine': "outline",
@@ -3123,7 +3131,7 @@ const HEAD_ICON = {
   'Diagram': "hierarchy",
 };
 /// The bar's main commands, shown as a picture over a name.
-const TILE_BUTTONS = "#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange,#fbCrop,#fbCropReset";
+const TILE_BUTTONS = "#fbUndo,#fbRedo,#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange,#fbCrop,#fbCropReset";
 
 /// A copy of the named icon.
 function icon(name) {
@@ -3266,6 +3274,7 @@ function applyDeck(state) {
   // sitting in the server, one click from being discarded unannounced.
   dirty = !!state.edited;
   $("dirtyDot").hidden = !dirty;
+  paintHistory(state);
   const log = $("editLog");
   log.dataset.empty = "";
   log.replaceChildren(document.createTextNode("no transactions yet"));
@@ -4734,7 +4743,7 @@ const OP_LABELS = {
   set_shape_line_alpha: "Outline transparency", set_slide_transition: "Transition",
   set_slide_advance: "Slide timing", set_slide_notes: "Speaker notes",
   align_shapes: "Aligned", distribute_shapes: "Distributed",
-  reset_all: "All edits reset",
+  reset_all: "All edits reset", undo: "Undo", redo: "Redo", nudge: "Moved",
 };
 
 function opLabel(name) {
@@ -4786,13 +4795,13 @@ function refusalReason(body) {
 /// refusal -- and in both cases logs the engine's own bytes, because a
 /// mutation UI that paraphrased a rejection would be hiding the one string
 /// that says why.
-async function postEdit(txn, label) {
+async function postEdit(txn, label, group) {
   // Any other change while a crop is open: the crop is made first, so the
   // two do not pull the picture's frame two ways at once.
   if (cropping && label !== "set_picture_crop") await finishCrop(true);
   let res, body;
   try {
-    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(txn) });
+    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(withGroup(txn, group)) });
     body = await res.text();
   } catch (e) {
     logEdit(`${opLabel(label)} \u2014 could not reach the viewer: ${e}`, "bad");
@@ -4809,6 +4818,7 @@ async function postEdit(txn, label) {
   savedCopy = false;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
+  stepTaken();
   // The document changed, so pictures of it are out of date -- but which?
   // An edit to something on a slide changes that slide's own part and no
   // other, and then only that slide's thumbnail is drawn again, keeping its
@@ -4830,6 +4840,14 @@ async function postEdit(txn, label) {
   // reason `/api/deck` reads the engine rather than a cache.
   try {
     const deck = await (await fetch("/api/deck")).json();
+    paintHistory(deck);
+    // A step through the history can land on the document as it was
+    // opened, which has nothing left to save.
+    if (deck.open && WHOLE_DOCUMENT_STEPS.has(label)) {
+      dirty = !!deck.edited;
+      $("dirtyDot").hidden = !dirty;
+      $("saveTop").classList.toggle("dirty", dirty);
+    }
     // A size change resizes every thumbnail and every overlay box, so
     // it has to re-measure exactly as a count change does.
     const sizeChanged = deck.open
@@ -6497,6 +6515,9 @@ async function startTyping(id, opts) {
     timer: null, queue: Promise.resolve(), stale: false, composing: false,
     // Formatting chosen with only a caret, waiting for the letters it is for.
     pends: new Map(), pendSeq: 0, dropped: false,
+    // Everything this session sends is one step back. A text box drawn to
+    // type in shares the step it was drawn in.
+    group: (opts && opts.group) || stepGroup || newGroup("typing"),
   };
   const box = $("typeBox");
   box.contentEditable = "true";
@@ -6545,7 +6566,7 @@ async function stopTyping() {
     // to add: it would be an invisible shape on the slide.
     if (t.fresh && t.value.trim() === "") {
       if (selectedId === t.id) clearSelection();
-      await postEdit({ ops: [{ delete_shape: { target: t.id } }] }, "delete_shape");
+      await postEdit({ ops: [{ delete_shape: { target: t.id } }] }, "delete_shape", t.group);
     } else if (t.stale) {
       await refreshAfterEdits();
     }
@@ -6771,7 +6792,7 @@ async function applyPend(t, piece) {
   for (const { op, fields } of piece.ops) {
     for (const r of targets.runs) ops.push({ [op]: { target: r.key, ...fields } });
   }
-  if (!(await sendTxn(ops, piece.ops[0].op))) return;
+  if (!(await sendTxn(ops, piece.ops[0].op, t.group))) return;
   t.stale = true;
   const after = await fetchTextModel(t.id);
   if (after) t.base = after;
@@ -6804,7 +6825,7 @@ async function commitTyping(t, value) {
   const ops = typingOps(t.id, model, value, faceOf.get(t.id));
   if (ops.length === 0) return;
   // A refusal is in the log with the engine's reason.
-  if (!(await sendTxn(ops, "set_run_text"))) return;
+  if (!(await sendTxn(ops, "set_run_text", t.group))) return;
   t.stale = true;
   const after = await fetchTextModel(t.id);
   if (after) t.base = after;
@@ -6879,7 +6900,7 @@ function textJob(fn) {
 async function textEdit(ops, label) {
   const t = typing;
   if (!t) return postEdit({ ops }, label);
-  const done = await sendTxn(ops, label);
+  const done = await sendTxn(ops, label, t.group);
   if (done) t.stale = true;
   return done;
 }
@@ -7268,14 +7289,14 @@ function openArrangeMenu() {
   openMenu($("fbArrange"), items);
 }
 
-/// Throw away every change made since the presentation was opened. There
-/// is no undo, so this is the one way back -- and it asks first.
+/// Throw away every change made since the presentation was opened. It
+/// asks first, being so much at once; Undo brings it all back.
 async function resetAllAsk() {
   if (!dirty) { setStatus("There are no changes to discard"); return; }
   if (typing || typingStop) await stopTyping();
   if (await askUser({
     title: "Discard all changes?",
-    text: "Every change made since this presentation was opened will be undone. This cannot be reversed.",
+    text: "Every change made since this presentation was opened will be taken away. Undo (Ctrl+Z) brings them back.",
     ok: "Discard changes", okIcon: "discard", danger: true,
   }) !== "ok") return;
   await resetAll();
@@ -8175,8 +8196,15 @@ async function keyNudge(dx, dy, big) {
   const step = Math.round(slideCx / (big ? 40 : 200));
   const ops = [...picked].map(boxOf).filter(Boolean)
     .map((it) => moveOp(it.id, { x: it.off.x + dx * step, y: it.off.y + dy * step }, it.ext));
-  if (ops.length) await postEdit({ ops }, "nudge");
+  // A run of presses is one move: one step back.
+  clearTimeout(nudgeRun.timer);
+  if (!nudgeRun.group) nudgeRun.group = newGroup("nudge");
+  nudgeRun.timer = setTimeout(() => { nudgeRun.group = null; }, 1000);
+  if (ops.length) await postEdit({ ops }, "nudge", nudgeRun.group);
 }
+
+/// The group a run of arrow-key moves shares, until the keys rest a second.
+const nudgeRun = { group: null, timer: null };
 
 // --- Several shapes at once -------------------------------------------------
 
@@ -8274,10 +8302,10 @@ async function pickedOp(op, fields, kinds) {
 
 /// Post ops without redrawing anything: the first half of a two-step edit
 /// whose second half (`postEdit`) will. Logged exactly as `postEdit` logs.
-async function sendTxn(ops, label) {
+async function sendTxn(ops, label, group) {
   let res, body;
   try {
-    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify({ ops }) });
+    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(withGroup({ ops }, group)) });
     body = await res.text();
   } catch (e) {
     logEdit(`${opLabel(label)} \u2014 could not reach the viewer: ${e}`, "bad");
@@ -8293,7 +8321,95 @@ async function sendTxn(ops, label) {
   savedCopy = false;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
+  stepTaken();
   try { return JSON.parse(body); } catch (e) { return null; }
+}
+
+// --- Undo and redo ------------------------------------------------------------
+//
+// The engine keeps the versions (`undo`/`redo`, op set 0.25): each
+// transaction is a step back, unless it carries the same `undo_group` as
+// the one before it, when it joins that step. The page's part is to say
+// which transactions are ONE thing to the person making them -- a burst
+// of typing, a shape drawn and then styled, a paste in two halves -- and
+// to offer the two buttons and the keys.
+
+/// Whether there is a step to take back, or one to take again.
+let canUndo = false;
+let canRedo = false;
+/// The group every transaction sent now joins, while an action of several
+/// transactions is running (`asOneStep`).
+let stepGroup = null;
+let groupSerial = 0;
+/// The ops that move the whole document to another version of itself.
+const WHOLE_DOCUMENT_STEPS = new Set(["undo", "redo", "reset_all"]);
+
+/// A group name no earlier one shares -- not even one from before the
+/// page was last loaded, which the engine may still be holding open.
+function newGroup(kind) {
+  return `${kind}-${Date.now().toString(36)}-${++groupSerial}`;
+}
+
+/// The transaction, in `group` (or the running action's group) when there
+/// is one.
+function withGroup(txn, group) {
+  const g = group || stepGroup;
+  return g ? { ...txn, undo_group: g } : txn;
+}
+
+/// Run `fn`, an action that sends several transactions, as one step.
+async function asOneStep(fn) {
+  if (stepGroup) return fn();
+  stepGroup = newGroup("step");
+  try { return await fn(); } finally { stepGroup = null; }
+}
+
+/// An edit was applied: there is now a step to take back, and nothing to
+/// take again -- what the engine does on every edit.
+function stepTaken() {
+  canUndo = true;
+  canRedo = false;
+  paintHistory();
+}
+
+function paintHistory(deck) {
+  if (deck) {
+    canUndo = !!deck.can_undo;
+    canRedo = !!deck.can_redo;
+  }
+  $("fbUndo").disabled = !canUndo;
+  $("fbRedo").disabled = !canRedo;
+}
+
+let historyBusy = false;
+
+/// Take the last step back (`back`), or take again the one last taken back.
+async function stepHistory(back) {
+  const name = back ? "undo" : "redo";
+  if (historyBusy || slideCount === 0) return;
+  historyBusy = true;
+  try {
+    // An open crop is not a step yet: Undo puts the picture back as it
+    // was, the way Esc does.
+    if (cropping) {
+      await finishCrop(false);
+      if (back) { setStatus("Crop cancelled"); return; }
+    }
+    // What is being typed is sent first, so it is part of what is undone.
+    if (typing || typingStop) await stopTyping();
+    if (!(back ? canUndo : canRedo)) {
+      setStatus(back ? "Nothing to undo" : "Nothing to redo");
+      return;
+    }
+    dropTyping();
+    forgetShapeNotes();
+    const result = await postEdit({ ops: [{ [name]: {} }] }, name);
+    if (!result) return;
+    await readTheme();
+    setStatus(back ? "Undone \u2014 Ctrl+Y puts it back" : "Redone");
+  } finally {
+    historyBusy = false;
+  }
 }
 
 /// Redraw after `sendTxn` when no `postEdit` followed it.
@@ -8331,7 +8447,11 @@ function copySelection(cut) {
 
 /// Copies of these shapes on this slide, set off down and right so they
 /// are not hidden exactly on top of their originals.
-async function duplicateIds(ids, steps) {
+function duplicateIds(ids, steps) {
+  return asOneStep(() => duplicateIdsNow(ids, steps));
+}
+
+async function duplicateIdsNow(ids, steps) {
   const first = await sendTxn(ids.map((target) => ({ duplicate_shape: { target } })), "duplicate_shape");
   if (!first) return;
   const made = (first.applied || []).map((a) => a.created);
@@ -8376,7 +8496,11 @@ async function pasteSlide() {
   setStatus(`Slide pasted as slide ${to + 1}`);
 }
 
-async function pasteClip() {
+function pasteClip() {
+  return asOneStep(pasteClipNow);
+}
+
+async function pasteClipNow() {
   if (!clip) { setStatus("Nothing to paste yet \u2014 copy a shape or a slide first"); return; }
   if (typing) await stopTyping();
   if (clip.kind === "slide") { await pasteSlide(); return; }
@@ -8472,7 +8596,11 @@ async function applyTransitionNow() {
 /// x0, y0, x1, y1, color?, width?, arrow?}`, all in EMU and points.
 /// `asOne`: put everything made into one group, which is then selected --
 /// a table, a chart or a diagram is one thing to move, not forty.
-async function buildShapes(specs, label, asOne) {
+function buildShapes(specs, label, asOne) {
+  return asOneStep(() => buildShapesNow(specs, label, asOne));
+}
+
+async function buildShapesNow(specs, label, asOne) {
   if (typing) await stopTyping();
   const adds = specs.map((s) => {
     if (s.kind === "line") {
@@ -8925,7 +9053,11 @@ function drawMove(e) {
   paintRubber(drawFrom.at, slideFraction(e));
 }
 
-async function drawEnd(e) {
+function drawEnd(e) {
+  return asOneStep(() => drawEndNow(e));
+}
+
+async function drawEndNow(e) {
   if (!drawFrom || !drawKind) return;
   const kind = drawKind;
   const opts = drawOpts;
@@ -8996,12 +9128,8 @@ function drawCancel() {
   $("rubber").style.display = "none";
 }
 
-/// Delete the selected shape, behind a two-click confirm.
-///
-/// **Why a confirm at all, when every edit here is undoable by reopening
-/// the deck:** because the only undo the engine offers is `reset_all`,
-/// which drops *every* edit in the session, not just this one. A mis-click
-/// that costs an afternoon of other edits deserves a second click.
+/// Delete the selected shapes. Straight away, as in every editor: Undo
+/// brings them back. (It used to ask twice, when there was no undo.)
 let deleteArmed = false;
 
 function disarmDelete() {
@@ -9013,19 +9141,6 @@ function disarmDelete() {
 
 async function deleteSelected() {
   if (!selectedId) return;
-  if (!deleteArmed) {
-    deleteArmed = true;
-    const b = $("deleteShapeBtn");
-    setLabel(b, "Click again to delete");
-    b.classList.add("primary");
-    $("fbDel").classList.add("armed");
-    // There is no undo, so a delete is asked for twice wherever it comes
-    // from: the panel's button, the bar's bin or the Delete key.
-    setStatus(`Press Delete again \u2014 or click the bin again \u2014 to remove ${
-      picked.size > 1 ? `these ${picked.size} shapes` : "this shape"}`);
-    setTimeout(disarmDelete, 4000);
-    return;
-  }
   disarmDelete();
   // Whatever was being typed in it goes with it.
   dropTyping();
@@ -9034,7 +9149,10 @@ async function deleteSelected() {
   // Cleared before the round trip: the shapes are about to stop existing,
   // and leaving them selected would have `loadShapes` try to re-read them.
   clearSelection();
-  await postEdit({ ops: targets.map((target) => ({ delete_shape: { target } })) }, "delete_shape");
+  if (await postEdit({ ops: targets.map((target) => ({ delete_shape: { target } })) }, "delete_shape")) {
+    setStatus(`${targets.length > 1 ? `${targets.length} shapes` : "Shape"} deleted \u2014 Ctrl+Z brings ${
+      targets.length > 1 ? "them" : "it"} back`);
+  }
 }
 
 /// Seed the insert boxes with a shape that will actually be visible: a
@@ -9300,27 +9418,19 @@ async function applyAlign() {
 // they are in, so each reloads the deck state rather than just the slide.
 // ---------------------------------------------------------------------------
 
-/// Delete the slide being viewed.
-///
-/// Confirmed first: this is the one control here whose effect cannot be
-/// undone by doing the opposite thing. (Reset-all still rewinds the whole
-/// session, which is a different promise.)
+/// Delete the slide being viewed. Not asked first: Undo brings it back.
 async function deleteSlide() {
   if (slideCount <= 1) {
     logEdit("This is the only slide; a presentation must keep at least one", "bad");
     return;
   }
   if (typing || typingStop) await stopTyping();
-  if (await askUser({
-    title: `Delete slide ${current + 1} of ${slideCount}?`,
-    text: "The only way to get it back is Discard all changes, which undoes your other changes too.",
-    ok: "Delete slide", okIcon: "slideDel", danger: true,
-  }) !== "ok") return;
   const wasAt = current;
-  await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide");
+  const gone = await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide");
   // The slide that was here is gone, so there is no "stay where you
   // were": clamp to whatever now occupies this position, or the new last.
   await refreshDeck(Math.min(wasAt, slideCount - 1));
+  if (gone) setStatus(`Slide ${wasAt + 1} deleted \u2014 Ctrl+Z brings it back`);
 }
 
 /// Copy the slide being viewed, and follow the copy.
@@ -10614,6 +10724,8 @@ for (const id of ["advClick", "advAfter"]) $(id).addEventListener("change", appl
 $("applyTransition").addEventListener("click", () =>
   previewTransition(slideFlags[current] && slideFlags[current].transition));
 $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
+  { label: "Undo", ic: "undo", hint: "Ctrl+Z", run: () => stepHistory(true) },
+  { label: "Redo", ic: "redo", hint: "Ctrl+Y", run: () => stepHistory(false) },
   { label: "Cut", ic: "cut", hint: "Ctrl+X", run: () => copySelection(true) },
   { label: "Copy", ic: "copy", hint: "Ctrl+C", run: () => copySelection(false) },
   { label: "Paste", ic: "paste", hint: "Ctrl+V", run: pasteClip },
@@ -10623,6 +10735,8 @@ $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
   { label: "Discard all changes\u2026", ic: "discard", run: resetAllAsk },
 ]));
 $("fbArrange").addEventListener("click", openArrangeMenu);
+$("fbUndo").addEventListener("click", () => stepHistory(true));
+$("fbRedo").addEventListener("click", () => stepHistory(false));
 $("fbCrop").addEventListener("click", () => {
   if (cropping) finishCrop(true);
   else if (selectedId) startCrop(selectedId);
@@ -11033,6 +11147,11 @@ document.addEventListener("keydown", (e) => {
         return;
       }
       if (e.key === "Enter") { finishCrop(true); e.preventDefault(); return; }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        finishCrop(false);
+        e.preventDefault();
+        return;
+      }
     }
   }
   if (e.key === "Escape" && drag && drag.moved) {
@@ -11097,10 +11216,18 @@ document.addEventListener("keydown", (e) => {
   // Copy, cut, paste, duplicate, select all -- on the slide, not in a field
   // (fields were turned away above and keep the browser's own).
   if ((e.ctrlKey || e.metaKey) && !e.altKey && slideCount > 0) {
+    // Undo and redo, by the keys every editor uses. (In a field, typing
+    // included, the browser's own undo has them: see the guard above.)
+    const key = e.key.toLowerCase();
+    if (key === "z" || key === "y") {
+      stepHistory(key === "z" && !e.shiftKey);
+      e.preventDefault();
+      return;
+    }
     const act = {
       c: () => copySelection(false), x: () => copySelection(true), v: pasteClip,
       d: duplicateSelected, a: selectAllShapes,
-    }[e.key.toLowerCase()];
+    }[key];
     if (act) { act(); e.preventDefault(); return; }
   }
   // Ctrl+T is the browser's, and so on: a single-key shortcut is a key

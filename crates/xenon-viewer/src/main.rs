@@ -1181,7 +1181,7 @@ fn deck_state_json() -> String {
                     .deck_theme()
                     .map_or_else(|| "null".to_string(), |t| format!(r#""{}""#, t.id));
                 format!(
-                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"saved":{},"theme":{theme},"original_look":{}}}"#,
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"saved":{},"theme":{theme},"original_look":{},"can_undo":{},"can_redo":{}}}"#,
                     http::json_escape(&session.path),
                     session.engine.slide_count(),
                     cx,
@@ -1189,6 +1189,8 @@ fn deck_state_json() -> String {
                     session.edited,
                     session.saved,
                     session.engine.can_restore_look(),
+                    session.engine.can_undo(),
+                    session.engine.can_redo(),
                 )
             }
             None => r#"{"open":false,"path":"","slide_count":0}"#.to_string(),
@@ -2097,12 +2099,11 @@ fn serve_edit(stream: &mut TcpStream, request: &http::Request) -> std::io::Resul
             );
         };
         let applied = session.engine.apply_transaction(&txn);
-        if let Ok(result) = &applied {
-            // Edited, unless the last thing this transaction did was put
-            // the document back as it was opened (`reset_all`, which the
-            // page sends alone for "Discard all changes").
-            let last_op = result.rsplit(r#""op":""#).next().unwrap_or("");
-            session.edited = !last_op.starts_with("reset_all\"");
+        if applied.is_ok() {
+            // Edited, unless the document is now byte for byte the one
+            // that was opened: after "Discard all changes" (`reset_all`),
+            // or after undoing every step.
+            session.edited = !session.engine.is_as_opened();
             session.staged = false;
             session.saved = false;
         }
@@ -3279,14 +3280,72 @@ mod tests {
             let rest = UI_HTML.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
             rest.split("\n}\n").next().expect("its body").to_string()
         };
-        for start in ["async function deleteSlide() {", "async function resetAllAsk() {", "async function clearRecents() {"] {
+        for start in ["async function resetAllAsk() {", "async function clearRecents() {"] {
             assert!(part(start).contains("await askUser({"), "{start} asks in the page");
         }
+        // A slide is deleted at once, as in every editor: Undo brings it
+        // back, so there is nothing to ask.
+        assert!(!part("async function deleteSlide() {").contains("askUser"));
         // Every way out of a deck with unsaved work asks, the picker's too.
         assert!(part("async function openDeck() {").contains("await okToLeave()"));
         // A double click on Xenon must not answer its own question: only
         // the dialog's buttons and Esc do.
         assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
+    }
+
+    /// **Undo and redo.** The engine keeps the versions; the server says
+    /// whether there is a step either way, and that the deck is no longer
+    /// edited once every step is undone; the page offers the two buttons,
+    /// the Edit menu entries and Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z, and sends
+    /// a burst of typing (or one action made of several transactions) as
+    /// one step.
+    #[test]
+    fn undo_and_redo_step_through_the_changes() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
+        let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
+        assert!(state().contains(r#""can_undo":false,"can_redo":false"#), "{}", state());
+
+        let add = r#"{"ops":[{"add_slide":{}}],"undo_group":"g1"}"#;
+        for _ in 0..2 {
+            let (code, result) = http_post(port, "/api/edit", add);
+            assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
+        }
+        assert!(state().contains(r#""slide_count":3"#), "{}", state());
+        assert!(state().contains(r#""edited":true"#));
+        assert!(state().contains(r#""can_undo":true,"can_redo":false"#), "{}", state());
+
+        let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"undo":{}}]}"#);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
+        // One group, one step: both slides went.
+        assert!(state().contains(r#""slide_count":1"#), "{}", state());
+        assert!(state().contains(r#""edited":false"#), "every step undone: {}", state());
+        assert!(state().contains(r#""can_undo":false,"can_redo":true"#), "{}", state());
+        let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"undo":{}}]}"#);
+        assert_eq!(code, 400, "nothing left to undo");
+
+        let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"redo":{}}]}"#);
+        assert_eq!(code, 200);
+        assert!(state().contains(r#""slide_count":3"#), "{}", state());
+        assert!(state().contains(r#""edited":true"#));
+
+        // The page: two buttons on the bar, the Edit menu, the keys.
+        assert!(UI_HTML.contains(r#"<button id="fbUndo" class="fb" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>"#));
+        assert!(UI_HTML.contains(r#"<button id="fbRedo" class="fb" type="button" disabled title="Redo (Ctrl+Y)">Redo</button>"#));
+        assert!(UI_HTML.contains(r#"{ label: "Undo", ic: "undo", hint: "Ctrl+Z", run: () => stepHistory(true) },"#));
+        assert!(UI_HTML.contains(r#"if (key === "z" || key === "y") {"#));
+        assert!(UI_HTML.contains(r#"stepHistory(key === "z" && !e.shiftKey);"#));
+        assert!(UI_HTML.contains(r#"data-i="redo""#), "redo has an icon");
+        // What makes one step of several transactions.
+        assert!(UI_HTML.contains(r#"return g ? { ...txn, undo_group: g } : txn;"#));
+        assert!(UI_HTML.contains(r#"group: (opts && opts.group) || stepGroup || newGroup("typing"),"#));
+        assert!(UI_HTML.contains(r#"if (!(await sendTxn(ops, "set_run_text", t.group))) return;"#));
+        for action in ["drawEndNow(e)", "buildShapesNow(specs, label, asOne)", "duplicateIdsNow(ids, steps)", "asOneStep(pasteClipNow)"] {
+            assert!(UI_HTML.contains(action), "{action} runs as one step");
+        }
+        // A shape goes at the first press of Delete.
+        assert!(!UI_HTML.contains("Click again to delete"));
     }
 
     /// **Double-click a picture and pull its sides in to crop it.** The
@@ -4011,7 +4070,7 @@ mod tests {
         // Typing and formatting reach the engine without the slide being
         // drawn again...
         let commit = body("async function commitTyping(t, value) {");
-        assert!(commit.contains(r#"await sendTxn(ops, "set_run_text")"#));
+        assert!(commit.contains(r#"await sendTxn(ops, "set_run_text", t.group)"#));
         let flush = body("function flushSession(t) {");
         for quiet in [commit, flush] {
             for redraw in ["postEdit(", "showSlide(", "refreshAfterEdits("] {
@@ -4020,9 +4079,9 @@ mod tests {
         }
         let edit = body("async function textEdit(ops, label) {");
         assert!(edit.contains("if (!t) return postEdit({ ops }, label);"), "not typing: the usual redraw");
-        assert!(edit.contains("await sendTxn(ops, label)"), "typing: quietly");
+        assert!(edit.contains("await sendTxn(ops, label, t.group)"), "typing: quietly");
         // ...which `sendTxn` really does not do.
-        let send = body("async function sendTxn(ops, label) {");
+        let send = body("async function sendTxn(ops, label, group) {");
         assert!(!send.contains("showSlide(") && !send.contains("loadShapes("));
         // ...and it is drawn once, at the end, before the field goes away.
         let stop = body("async function stopTyping() {");
@@ -4334,7 +4393,7 @@ mod tests {
         assert!(show.contains(r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#));
 
         // An edit: only the slides it changed are out of date.
-        let post = body("async function postEdit(txn, label) {");
+        let post = body("async function postEdit(txn, label, group) {");
         assert!(post.contains("JSON.parse(body).dirty_parts"), "read from the engine's own result");
         assert!(post.contains("if (touched && !reshaped) staleThumbs(touched);\n  else dropThumbs();"));
         assert_eq!(post.matches("dropThumbs()").count(), 1, "everything is dropped only when it has to be");
@@ -4438,7 +4497,7 @@ mod tests {
         // One box per top-level object.
         assert!(body("function paintOverlay() {").contains("if (s.depth !== 0) continue;"));
         // Insert builds one group, and selects it.
-        let build = body("async function buildShapes(specs, label, asOne) {");
+        let build = body("async function buildShapesNow(specs, label, asOne) {");
         assert!(build.contains("{ group_shapes: { targets: ids } }"));
         assert!(build.contains("await selectShape(group);"));
         for insert in ["async function insertTable(", "async function insertChart(", "async function insertDiagram("] {
@@ -4778,7 +4837,7 @@ mod tests {
         let copy = copy.split("\n}\n").next().expect("its body");
         assert!(copy.contains(r#"kind: "shapes", ids"#) && copy.contains(r#"kind: "slide", id:"#));
         // A cut on another slide is copies plus deletes in ONE transaction.
-        let paste = UI_HTML.split("async function pasteClip() {").nth(1).expect("pasteClip");
+        let paste = UI_HTML.split("async function pasteClipNow() {").nth(1).expect("pasteClip");
         let paste = paste.split("\n}\n").next().expect("its body");
         assert!(paste.contains("delete_shape") && paste.matches("postEdit(").count() == 1);
     }
@@ -5477,6 +5536,7 @@ mod tests {
             73 => "seventy-three",
             74 => "seventy-four",
             75 => "seventy-five",
+            77 => "seventy-seven",
             n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
         };
         // Phrased for a reader ("Seventy-two editing operations"), so the

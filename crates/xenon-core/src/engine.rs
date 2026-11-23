@@ -375,16 +375,84 @@ pub struct Engine {
     last_report: Option<xenon_verify::report::Report>,
     /// Where the document was before its first theme of this session.
     before_theme: Option<BeforeTheme>,
+    /// The versions `undo` and `redo` step between.
+    history: History,
 }
 
 /// What [`Engine::restore_look`] needs: the document as it was before a
 /// theme was put on it, and what has been done to it since. A theme reads
 /// many colours into few, so it cannot be worked out backwards.
-#[derive(Debug)]
+///
+/// Cloned into every [`Step`] taken while a theme is on, so the bytes are
+/// shared rather than copied: they never change once taken.
+#[derive(Debug, Clone)]
 struct BeforeTheme {
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
     log: ChangeSet,
     since: Vec<Vec<crate::transaction::TxnOp>>,
+}
+
+/// One version of the document `undo` or `redo` can go back to: all the
+/// state a transaction can change, as it was. The bytes and the log are a
+/// matched pair -- the log is what explains those bytes to the loss check
+/// -- so they are only ever restored together.
+#[derive(Debug)]
+struct Step {
+    bytes: Vec<u8>,
+    log: ChangeSet,
+    before_theme: Option<BeforeTheme>,
+}
+
+/// The most steps kept back. The oldest is let go past this.
+const MAX_UNDO_STEPS: usize = 100;
+
+/// The most document bytes kept back across all steps: past this the
+/// oldest steps are let go, down to one. A 7.5 MB deck keeps about 70.
+const MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
+
+/// Whole-document snapshots, one per transaction (or per run of
+/// transactions sharing an `undo_group`).
+///
+/// **Why snapshots and not inverse ops.** Every op would need an exact
+/// inverse, and several cannot have one cheaper than the document itself
+/// (a theme reads many colours into few; a delete takes a shape's
+/// relationships with it). A snapshot is the one undo that is right for
+/// every op there is now and every op added later, at the price of memory,
+/// which [`MAX_UNDO_BYTES`] bounds.
+///
+/// **Only transactions are recorded.** The typed mutation methods
+/// (`set_run_text` and the rest, called directly) are not steps: an undo
+/// after one goes back past it, to the version before the last
+/// transaction.
+#[derive(Debug, Default)]
+struct History {
+    back: std::collections::VecDeque<Step>,
+    forward: Vec<Step>,
+    /// Bytes held by `back`.
+    held: usize,
+    /// The `undo_group` of the last transaction, while the next one could
+    /// still join its step. Cleared by `undo` and `redo`.
+    open_group: Option<String>,
+}
+
+impl History {
+    fn push_back(&mut self, step: Step) {
+        self.held += step.bytes.len();
+        self.back.push_back(step);
+        while self.back.len() > MAX_UNDO_STEPS
+            || (self.held > MAX_UNDO_BYTES && self.back.len() > 1)
+        {
+            if let Some(gone) = self.back.pop_front() {
+                self.held -= gone.bytes.len();
+            }
+        }
+    }
+
+    fn pop_back(&mut self) -> Option<Step> {
+        let step = self.back.pop_back()?;
+        self.held -= step.bytes.len();
+        Some(step)
+    }
 }
 
 /// SPEC-05 §"Thumbnails & output" (RN-REQ-9..12, "defaults 96 DPI /
@@ -1039,6 +1107,7 @@ impl Engine {
             cancel: CancelHandle::new(),
             last_report: None,
             before_theme: None,
+            history: History::default(),
         })
     }
 
@@ -4308,9 +4377,93 @@ impl Engine {
     ///   primitive's own stage (`set_run_text`, not `apply_transaction`),
     ///   deliberately: the stage names where the failure was detected.
     pub fn apply_transaction(&mut self, txn_json: &str) -> Result<String, XnError> {
-        use crate::transaction::{rejected, TxnOp, ORIGINAL_LOOK};
+        use crate::transaction::TxnOp;
 
         let ops = crate::transaction::parse_transaction(txn_json)?;
+        match ops.as_slice() {
+            [TxnOp::Undo] => return self.step_history(true, &ops),
+            [TxnOp::Redo] => return self.step_history(false, &ops),
+            _ => {}
+        }
+        let group = crate::transaction::parse_undo_group(txn_json)?;
+        // A transaction in the same group as the one before it joins that
+        // step: the version to go back to is the one from before the group.
+        let joins = group.is_some()
+            && group == self.history.open_group
+            && !self.history.back.is_empty();
+        let before = (!joins).then(|| self.snapshot());
+        let result = self.apply_parsed(ops)?;
+        if let Some(step) = before {
+            self.history.push_back(step);
+        }
+        self.history.forward.clear();
+        self.history.open_group = group;
+        Ok(result)
+    }
+
+    /// Whether `undo` has a step to take back.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.history.back.is_empty()
+    }
+
+    /// Whether `redo` has a step to take again.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.history.forward.is_empty()
+    }
+
+    /// Whether the document is, byte for byte, the one that was opened.
+    #[must_use]
+    pub fn is_as_opened(&self) -> bool {
+        self.current == self.opened
+    }
+
+    /// Everything a transaction can change, as it is now.
+    fn snapshot(&self) -> Step {
+        Step {
+            bytes: self.current.clone(),
+            log: self.changeset.clone(),
+            before_theme: self.before_theme.clone(),
+        }
+    }
+
+    /// `undo` (`back`) or `redo`: swap the document for the step's, and
+    /// keep where it was on the other stack.
+    fn step_history(
+        &mut self,
+        back: bool,
+        ops: &[crate::transaction::TxnOp],
+    ) -> Result<String, XnError> {
+        let name = if back { "undo" } else { "redo" };
+        let taken = if back { self.history.pop_back() } else { self.history.forward.pop() };
+        let Some(step) = taken else {
+            return Err(crate::transaction::rejected(
+                0,
+                name,
+                None,
+                &format!("there is nothing to {name}"),
+            ));
+        };
+        let here = self.snapshot();
+        if back {
+            self.history.forward.push(here);
+        } else {
+            self.history.push_back(here);
+        }
+        self.restore(step.bytes, step.log);
+        self.before_theme = step.before_theme;
+        self.history.open_group = None;
+        // Any part may differ, slides added or taken away among them.
+        let mut parts = self.ordered_slide_part_names();
+        parts.push("/ppt/presentation.xml".to_string());
+        Ok(transaction_result_json(ops, &[None], parts))
+    }
+
+    /// A parsed transaction other than `undo`/`redo`, all of it or none.
+    fn apply_parsed(&mut self, ops: Vec<crate::transaction::TxnOp>) -> Result<String, XnError> {
+        use crate::transaction::{rejected, TxnOp, ORIGINAL_LOOK};
+
         let back = ops
             .iter()
             .position(|op| matches!(op, TxnOp::SetTheme { id } if id == ORIGINAL_LOOK));
@@ -4327,7 +4480,7 @@ impl Engine {
 
         let themes = ops.iter().any(|op| matches!(op, TxnOp::SetTheme { .. }));
         let first_theme = (themes && self.before_theme.is_none()).then(|| BeforeTheme {
-            bytes: self.current.clone(),
+            bytes: self.current.clone().into(),
             log: self.changeset.clone(),
             since: Vec::new(),
         });
@@ -4366,7 +4519,7 @@ impl Engine {
             ));
         };
         let (bytes, log) = (self.current.clone(), self.changeset.clone());
-        self.restore(before.bytes.clone(), before.log.clone());
+        self.restore(before.bytes.to_vec(), before.log.clone());
         for ops in &before.since {
             if let Err(error) = self.apply_ops(ops) {
                 self.restore(bytes, log);
@@ -4573,6 +4726,14 @@ impl Engine {
                 self.reset_mutations();
                 Ok(None)
             }
+            // Taken in `apply_transaction`, never dispatched: each is the
+            // sole op of its transaction and moves the whole document.
+            TxnOp::Undo | TxnOp::Redo => Err(crate::transaction::rejected(
+                0,
+                op.name(),
+                None,
+                "undo and redo are sent alone",
+            )),
             TxnOp::AddShape { slide, spec } => {
                 let part = slide_part(self, *slide, "add_shape")?;
                 // Handed back so the result can report it: the caller has

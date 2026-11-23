@@ -431,6 +431,10 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "split_run",
     // 0.24: the crop tool -- which part of a picture's image its frame shows.
     "set_picture_crop",
+    // 0.25: step back to the document before the last transaction, and
+    // forward again. Each is the sole op in its transaction.
+    "undo",
+    "redo",
 ];
 
 /// Which `p:cNvPr` attributes a [`TxnOp::SetShapeIdentity`] writes.
@@ -777,7 +781,12 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 ///
 /// **0.23** adds `set_theme`, and **0.24** `set_picture_crop`: which part
 /// of a picture's own image its frame shows (`p:blipFill/a:srcRect`).
-pub(crate) const OP_SET_VERSION: &str = "0.24";
+///
+/// **0.25** adds `undo` and `redo`, and the envelope's optional
+/// `undo_group`: consecutive transactions carrying the same group are
+/// one step back. Both ops are sole in their transaction, like
+/// `reset_all`, and like it they address the whole document.
+pub(crate) const OP_SET_VERSION: &str = "0.25";
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`
@@ -851,6 +860,11 @@ pub(crate) enum TxnOp {
     /// `reset_all` — no fields, sole op in its transaction, equals
     /// [`crate::engine::Engine::reset_mutations`].
     ResetAll,
+    /// `undo` -- no fields, sole op in its transaction: the document as it
+    /// was before the last step ([`crate::engine::Engine::can_undo`]).
+    Undo,
+    /// `redo` -- no fields, sole op: the step `undo` last took back.
+    Redo,
     /// `add_shape{slide, kind, off_emu, ext_emu, text?, name?}`.
     ///
     /// **Targets a slide, not a shape** — the one op in this set that
@@ -1237,7 +1251,9 @@ impl PartialEq for TxnOp {
                     && a_hex == b_hex
                     && transform_fields(a_edit) == transform_fields(b_edit)
             }
-            (TxnOp::ResetAll, TxnOp::ResetAll) => true,
+            (TxnOp::ResetAll, TxnOp::ResetAll)
+            | (TxnOp::Undo, TxnOp::Undo)
+            | (TxnOp::Redo, TxnOp::Redo) => true,
             (
                 TxnOp::AddShape {
                     slide: a_slide,
@@ -1552,6 +1568,8 @@ impl TxnOp {
             TxnOp::SetRunText { .. } => "set_run_text",
             TxnOp::SetShapeTransform { .. } => "set_shape_transform",
             TxnOp::ResetAll => "reset_all",
+            TxnOp::Undo => "undo",
+            TxnOp::Redo => "redo",
             TxnOp::AddShape { .. } => "add_shape",
             TxnOp::DeleteShape { .. } => "delete_shape",
             TxnOp::SetRunStyle { .. } => "set_run_style",
@@ -1641,6 +1659,8 @@ impl TxnOp {
             // [`TxnOp::slide_index`]. `group_shapes` has a LIST of targets,
             // reached through [`TxnOp::shape_hexes`].
             TxnOp::ResetAll
+            | TxnOp::Undo
+            | TxnOp::Redo
             | TxnOp::AddShape { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
@@ -1763,6 +1783,8 @@ impl TxnOp {
             | TxnOp::SetShapeShadow { shape_hex, .. }
             | TxnOp::UngroupShapes { shape_hex, .. } => Some(shape_hex),
             TxnOp::ResetAll
+            | TxnOp::Undo
+            | TxnOp::Redo
             | TxnOp::AddShape { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
@@ -1994,7 +2016,56 @@ pub(crate) fn parse_transaction(txn_json: &str) -> Result<Vec<TxnOp>, XnError> {
             ));
         }
     }
+    // `undo` and `redo` move the whole document to another version of
+    // itself, for the same reason as `reset_all`: beside other edits, it
+    // would be undefined which came first.
+    if let Some(index) = ops
+        .iter()
+        .position(|op| matches!(op, TxnOp::Undo | TxnOp::Redo))
+    {
+        if ops.len() > 1 {
+            let name = ops[index].name();
+            return Err(rejected(
+                index,
+                name,
+                None,
+                &format!("{name} must be the sole op in its transaction"),
+            ));
+        }
+    }
     Ok(ops)
+}
+
+/// The longest `undo_group` accepted: a key, not a document.
+pub(crate) const MAX_UNDO_GROUP_CHARS: usize = 200;
+
+/// The envelope's optional `undo_group`: consecutive transactions carrying
+/// the same one are a single step for `undo` (a burst of typing, or one
+/// action the caller has to send in two halves). Absent or `null` is no
+/// group: the transaction is a step of its own.
+///
+/// # Errors
+/// `E_INVALID_ARG` when it is present and not a string of 1 to
+/// [`MAX_UNDO_GROUP_CHARS`] characters.
+pub(crate) fn parse_undo_group(txn_json: &str) -> Result<Option<String>, XnError> {
+    let fields = object_fields(txn_json).map_err(|e| invalid_arg(&e))?;
+    let Some(raw) = last_field(&fields, "undo_group") else {
+        return Ok(None);
+    };
+    if raw.trim() == "null" {
+        return Ok(None);
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let group = parse_string(&chars, 0)
+        .map(|(value, _)| value)
+        .map_err(|_| invalid_arg("\"undo_group\" must be a JSON string"))?;
+    let count = group.chars().count();
+    if count == 0 || count > MAX_UNDO_GROUP_CHARS {
+        return Err(invalid_arg(&format!(
+            "\"undo_group\" must be 1 to {MAX_UNDO_GROUP_CHARS} characters, not {count}"
+        )));
+    }
+    Ok(Some(group))
 }
 
 /// One `ops[]` element: an object naming exactly one op.
@@ -2103,6 +2174,13 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
                 ))
             })?;
             Ok(TxnOp::ResetAll)
+        }
+        "undo" | "redo" => {
+            // No fields; an object all the same, as `reset_all`.
+            object_fields(body).map_err(|e| {
+                invalid_arg(&format!("ops[{index}].{name} must be a JSON object: {e}"))
+            })?;
+            Ok(if name == "undo" { TxnOp::Undo } else { TxnOp::Redo })
         }
         other => Err(invalid_arg(&format!(
             "ops[{index}] names unknown op {other:?}"
@@ -5213,6 +5291,40 @@ mod tests {
         assert!(parse_transaction(&json).is_ok());
     }
 
+    /// `undo` and `redo` parse alone, are refused beside anything else,
+    /// and the envelope's `undo_group` is a short string or nothing.
+    #[test]
+    fn undo_and_redo_are_sole_ops_and_the_group_is_a_short_string() {
+        assert_eq!(parse_transaction(r#"{"ops":[{"undo":{}}]}"#).unwrap(), vec![TxnOp::Undo]);
+        assert_eq!(parse_transaction(r#"{"ops":[{"redo":{}}]}"#).unwrap(), vec![TxnOp::Redo]);
+        assert_eq!(TxnOp::Undo.target(), None);
+        assert_eq!(TxnOp::Redo.shape_hex(), None);
+        let mixed = format!(
+            r#"{{"ops":[{{"undo":{{}}}},{{"set_shape_transform":{{"target":"{HEX}","flip_h":true}}}}]}}"#
+        );
+        assert_eq!(parse_transaction(&mixed).unwrap_err().code(), 8);
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"redo":{}},{"undo":{}}]}"#).unwrap_err().code(),
+            8
+        );
+        assert_eq!(parse_transaction(r#"{"ops":[{"undo":true}]}"#).unwrap_err().code(), 1);
+
+        assert_eq!(parse_undo_group(r#"{"ops":[]}"#).unwrap(), None);
+        assert_eq!(parse_undo_group(r#"{"ops":[],"undo_group":null}"#).unwrap(), None);
+        assert_eq!(
+            parse_undo_group(r#"{"ops":[],"undo_group":"typing-7"}"#).unwrap(),
+            Some("typing-7".to_string())
+        );
+        let long = "g".repeat(MAX_UNDO_GROUP_CHARS + 1);
+        for bad in [
+            r#"{"ops":[],"undo_group":5}"#.to_string(),
+            r#"{"ops":[],"undo_group":""}"#.to_string(),
+            format!(r#"{{"ops":[],"undo_group":"{long}"}}"#),
+        ] {
+            assert_eq!(parse_undo_group(&bad).unwrap_err().code(), 1, "{bad}");
+        }
+    }
+
     /// `reset_all` alone is fine; the refusal above is specifically about
     /// sharing a transaction — asserted so that test cannot pass for the
     /// wrong reason.
@@ -5335,6 +5447,9 @@ mod tests {
                 "split_run",
                 // 0.24: the crop tool.
                 "set_picture_crop",
+                // 0.25: steps back and forward.
+                "undo",
+                "redo",
             ],
             "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -5389,7 +5504,7 @@ mod tests {
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
-        assert_eq!(OP_SET_VERSION, "0.24");
+        assert_eq!(OP_SET_VERSION, "0.25");
         assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
     }
 
