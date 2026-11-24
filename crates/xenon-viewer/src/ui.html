@@ -747,6 +747,14 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
   }
   header .sp { flex: 1; }
+  /* Saving / Saved / Not saved, beside the name, as Google Slides does. */
+  #saveState {
+    font-size: 12.5px; font-weight: 500; color: var(--ink); background: none; border: 0;
+    box-shadow: none; padding: 3px 7px; gap: 5px; white-space: nowrap; opacity: .85;
+  }
+  #saveState[hidden] { display: none; }
+  #saveState svg.i { width: 15px; height: 15px; }
+  #saveState.bad { color: var(--warn); opacity: 1; }
   #saveTop.dirty::after {
     content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
     background: var(--warn); margin-left: 8px; vertical-align: middle;
@@ -1620,6 +1628,7 @@
     <h1>Xenon</h1>
   </button>
   <span id="deckName"></span>
+  <button id="saveState" type="button" hidden></button>
   <!-- Opening another presentation happens on the home page (the mark on
        the left) or in the picker ("o"). The path box and its two buttons
        are still what `openDeck` reads, so they stay in the document; they
@@ -2492,8 +2501,9 @@
       <h2 style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--ink-dim);margin:16px 0 7px">Write to a file on this machine</h2>
       <input id="savePath" type="text" spellcheck="false" aria-label="Destination path"
              style="width:100%;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
-      <div class="hint">This never overwrites. If the path already exists the engine&rsquo;s host
-        refuses and says so &mdash; pick a new filename.</div>
+      <div class="hint">If a file is already there, Xenon asks before replacing it, and keeps the
+        old one in its backups. A replaced file becomes this presentation&rsquo;s own: changes are
+        saved there from then on.</div>
       <div id="saveMsg" class="hint"></div>
     </div>
     <div class="sheetFoot">
@@ -2656,7 +2666,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened. Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened, and changes are saved automatically a moment after they are made (the file as it was is kept in Xenon's backups first). Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -3052,6 +3062,11 @@ const thumbVer = new Map();
 /// Counts every time ALL pictures were dropped (`dropThumbs`).
 let thumbGen = 0;
 const thumbQueue = [];
+// Saving (Ctrl+S and automatically): declared up here so nothing that
+// runs while the page loads can reach them before they exist.
+let saveHereBusy = false;
+let autosaveTimer = null;
+let autosaveHeld = null;
 /// The crop being changed (see "Cropping"): the picture, the box it had,
 /// and in its own axes the whole image (`img`) and the part kept (`win`).
 let cropping = null;
@@ -3082,7 +3097,7 @@ const ICON_FOR = {
   '#askCancel': "close", '#askOk': "check", '#askOther': "exit",
   '#saveTop': "save", '#saveBtn': "save", '#verifyBtn': "verify", '#presentBtn': "present", '#browseBtn': "open",
   '#openBtn': "open", '#pickGo': "open", '#gOpen': "open", '#aboutBtn': "help", '#startAbout': "help",
-  '#fbUndo': "undo", '#fbRedo': "redo", '#insImage': "picture",
+  '#fbUndo': "undo", '#fbRedo': "redo", '#saveState': "check", '#insImage': "picture",
   '#fbInsert': "insert", '#toolText': "textbox", '#fbEdit': "edit", '#fbThemes': "themes", '#optSlide': "slide",
   '#tabSlide': "slide", '#optShape': "shape", '#tabShape': "shape", '#optText': "text", '#tabText': "text",
   '#fbBg': "background", '#fbFill': "fill", '#applyFill': "fill", '#fbLine': "outline", '#applyLine': "outline",
@@ -3289,6 +3304,7 @@ function applyDeck(state) {
   $("saveTop").disabled = false;
   $("saveTop").classList.toggle("dirty", dirty);
   markSaved(!!state.saved);
+  resetAutosave(state);
   dropTyping();
   forgetShapeNotes();
   forgetProof();
@@ -4645,6 +4661,12 @@ async function okToLeave() {
   if (slideCount === 0) return true;
   if (typing || typingStop) await stopTyping();
   if (!dirty || savedCopy) return true;
+  // A deck with a file is saved on the way out, as it would have been a
+  // moment later; only if that fails is there anything to ask.
+  if (hasOwnFile() && !autosaveHeld) {
+    clearTimeout(autosaveTimer);
+    if ((await saveHereGuarded(false, true)) === "saved") return true;
+  }
   const hasFile = openPath && openPath !== UNSAVED_PATH;
   const answer = await askUser({
     title: "Save your changes?",
@@ -4667,35 +4689,123 @@ async function okToLeave() {
 // has saved since it was opened here is asked about, never replaced
 // unasked. A presentation with no file yet opens the save sheet instead.
 
-let saveHereBusy = false;
 
-/// One try: "saved", "changed", "choose" or "failed".
-async function saveHereOnce(replace) {
-  setStatus("Saving\u2026");
+/// One try: "saved", "changed", "choose" or "failed". `quiet` (saving
+/// automatically) says nothing in the status line: the note beside the
+/// name says it.
+async function saveHereOnce(replace, quiet) {
+  if (!quiet) setStatus("Saving\u2026");
+  paintSaveState("saving");
   let res, body;
   try {
     res = await fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });
     body = await res.json().catch(() => ({}));
   } catch (e) {
-    setStatus("Could not save: " + e);
+    if (!quiet) setStatus("Could not save: " + e);
+    paintSaveState("failed", "Could not reach Xenon: " + e);
     return "failed";
   }
   if (res.ok) {
     dirty = false;
     $("dirtyDot").hidden = true;
     markSaved(true);
-    setStatus(`Saved \u2014 ${String(body.written || "").split(/[\\/]/).pop()}`);
+    const leaf = String(body.written || "").split(/[\\/]/).pop();
+    if (!quiet) setStatus(`Saved \u2014 ${leaf}`);
+    paintSaveState("saved", `All changes saved to ${body.written || leaf}`);
     return "saved";
   }
-  if (body.choose) return "choose";
-  if (body.changed) return "changed";
-  setStatus(String(body.error || body.message || "Could not save").replace(/^E_[A-Z_]+:\s*/, ""));
+  if (body.choose) { paintSaveState(dirty ? "untitled" : null); return "choose"; }
+  if (body.changed) { paintSaveState("changed"); return "changed"; }
+  const why = String(body.error || body.message || "Could not save").replace(/^E_[A-Z_]+:\s*/, "");
+  if (!quiet) setStatus(why);
+  paintSaveState("failed", why);
   return "failed";
+}
+
+/// `saveHereOnce`, one at a time with every other save.
+async function saveHereGuarded(replace, quiet) {
+  if (saveHereBusy) return "failed";
+  saveHereBusy = true;
+  try { return await saveHereOnce(replace, quiet); } finally { saveHereBusy = false; }
+}
+
+// --- Saving automatically ------------------------------------------------------
+//
+// As Google Slides does: a moment after each change the presentation is
+// saved over its own file, and the note beside its name says "Saving..."
+// then "Saved". The server keeps a copy of the file as it was before the
+// first save of the session, in Xenon's backups folder. A file another
+// program has saved over is not written to again until the person says
+// so (Ctrl+S asks); a file that could not be written (open in PowerPoint)
+// is tried again. A new presentation has no file to save to until it is
+// given one (Ctrl+S, or Save a copy).
+
+const AUTOSAVE_AFTER_MS = 2000;
+const AUTOSAVE_RETRY_MS = 10000;
+// `autosaveTimer` and `autosaveHeld` (declared at the top) are the pending
+// save, and "changed" while the file was saved over elsewhere: no saving
+// automatically until the person decides.
+
+function hasOwnFile() {
+  return !!openPath && openPath !== UNSAVED_PATH;
+}
+
+/// The note beside the name: null (nothing to say), "saving", "saved",
+/// "failed", "changed" or "untitled".
+function paintSaveState(state, why) {
+  const el = $("saveState");
+  if (!el) return;
+  const look = {
+    saving: ["Saving\u2026", "save", "Saving to " + openPath],
+    saved: ["Saved", "check", why || "All changes saved"],
+    failed: ["Not saved", "warning", (why || "Could not save") + " \u2014 click to try again"],
+    changed: ["Not saved", "warning", "Another program has saved over this file since it was opened here. Click (or press Ctrl+S) to choose what to keep."],
+    untitled: ["Not saved yet", "save", "This presentation has no file yet: click (or press Ctrl+S) to choose where to save it"],
+  }[state];
+  el.hidden = !look;
+  if (!look) return;
+  setLabel(el, look[0], look[1]);
+  el.title = look[2];
+  el.classList.toggle("bad", state === "failed" || state === "changed");
+}
+
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (!hasOwnFile()) { paintSaveState("untitled"); return; }
+  if (autosaveHeld) { paintSaveState("changed"); return; }
+  paintSaveState("saving");
+  autosaveTimer = setTimeout(autosaveNow, AUTOSAVE_AFTER_MS);
+}
+
+async function autosaveNow() {
+  autosaveTimer = null;
+  if (!hasOwnFile() || autosaveHeld || slideCount === 0) return;
+  // Another save, an undo or the end of a typing session is under way:
+  // this one waits its turn rather than racing it.
+  if (saveHereBusy || historyBusy || typingStop) {
+    autosaveTimer = setTimeout(autosaveNow, AUTOSAVE_AFTER_MS);
+    return;
+  }
+  const result = await saveHereGuarded(false, true);
+  if (result === "changed") autosaveHeld = "changed";
+  else if (result === "failed") autosaveTimer = setTimeout(autosaveNow, AUTOSAVE_RETRY_MS);
+}
+
+/// A deck was opened (or the page reloaded onto one).
+function resetAutosave(state) {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  autosaveHeld = null;
+  if (state.edited && !state.saved) scheduleAutosave();
+  else paintSaveState(null);
 }
 
 /// Save the presentation over its own file. True when it was saved.
 async function saveHere() {
   if (slideCount === 0 || saveHereBusy) return false;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
   saveHereBusy = true;
   try {
     if (typing || typingStop) await stopTyping();
@@ -4713,6 +4823,7 @@ async function saveHere() {
         return false;
       }
       result = await saveHereOnce(true);
+      if (result === "saved") autosaveHeld = null;
     }
     if (result === "choose") {
       setStatus("");
@@ -8446,6 +8557,7 @@ function stepTaken() {
   canUndo = true;
   canRedo = false;
   paintHistory();
+  scheduleAutosave();
 }
 
 function paintHistory(deck) {
@@ -10423,17 +10535,39 @@ async function writeSaved() {
   if (!target) return;
   $("saveWrite").disabled = true;
   try {
-    const res = await fetch("/api/save/to", { method: "POST", body: target });
-    const body = await res.text();
+    let res = await fetch("/api/save/to", { method: "POST", body: target });
+    let body = await res.text();
+    // A file is already there: replaced only if the person says so. The
+    // old one is kept in the backups folder, and this becomes the file
+    // the presentation saves to.
+    if (res.status === 409 && /"exists":true/.test(body)) {
+      const leaf = target.split(/[\\/]/).pop();
+      const answer = await askUser({
+        title: `Replace ${leaf}?`,
+        text: `There is already a file called ${leaf} there. Replace it with this presentation? The old one is kept in Xenon's backups, and this presentation is saved there from now on.`,
+        ok: "Replace it", okIcon: "save", danger: true,
+      });
+      if (answer !== "ok") {
+        $("saveMsg").className = "hint";
+        $("saveMsg").textContent = "Not saved \u2014 choose another name, or replace it";
+        return;
+      }
+      res = await fetch("/api/save/to?replace=1", { method: "POST", body: target });
+      body = await res.text();
+    }
     $("saveMsg").className = res.ok ? "hint" : "hint warn";
-    $("saveMsg").textContent = body;
+    $("saveMsg").textContent = res.ok ? "Saved to " + target : body;
     if (res.ok) {
       const state = await (await fetch("/api/deck")).json();
       markSaved(!!state.saved);
-      // A new presentation's first save gives it its file: the name shows
-      // it, and Ctrl+S saves there from now on.
-      if (openPath === UNSAVED_PATH && state.path && state.path !== UNSAVED_PATH) {
+      if (state.saved) { dirty = false; $("dirtyDot").hidden = true; }
+      // A new presentation's first save, or a file replaced: that is now
+      // the presentation's own file. The name shows it, and Ctrl+S and
+      // saving automatically write there from now on.
+      if (state.path && state.path !== UNSAVED_PATH && state.path !== openPath) {
         openPath = state.path;
+        autosaveHeld = null;
+        paintSaveState("saved", "All changes saved to " + state.path);
         const base = String(state.path).split(/[\\/]/).pop();
         $("deckName").textContent = base;
         $("deckName").title = state.path;
@@ -10984,6 +11118,7 @@ $("fbEdit").addEventListener("click", () => openMenu($("fbEdit"), [
 ]));
 $("fbArrange").addEventListener("click", openArrangeMenu);
 $("fbUndo").addEventListener("click", () => stepHistory(true));
+$("saveState").addEventListener("click", () => saveHere());
 $("insImage").addEventListener("click", () => {
   $("imgFile").value = "";
   $("imgFile").click();

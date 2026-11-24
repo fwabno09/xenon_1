@@ -89,8 +89,12 @@
 //!   together.
 //! - **`/api/save`, `/api/save/bytes`, `/api/save/to`** serialize once,
 //!   stage the result, and then either hand it to the browser as a download
-//!   or write it to a path. `save/to` **never overwrites** -- an existing
-//!   destination is a 409 with the path named, and no flag turns that off.
+//!   or write it to a path. `save/to` never overwrites unasked -- an
+//!   existing destination is a 409 with the path named, and only
+//!   `?replace=1`, which the page sends after asking, writes over it (the
+//!   old file kept in the backups folder). `/api/save/here` (Ctrl+S and
+//!   saving automatically) writes over the deck's own file, backed up the
+//!   first time.
 //!
 //! The one correctness rule tying the editing surface to the rest of this
 //! file: **a successful transaction invalidates every cached render**
@@ -434,6 +438,64 @@ struct Session {
     /// ([`serve_save_here`]) checks the file still holds this, so a change
     /// made to it by another program is asked about, not silently replaced.
     on_disk: Option<u64>,
+    /// Whether the file at `path` was copied to the backups folder before
+    /// this session first wrote over it ([`backup_before_overwrite`]).
+    backed_up: bool,
+}
+
+/// How many backups the backups folder keeps: the newest, by name (each
+/// name starts with the time it was taken).
+const MAX_BACKUPS: usize = 30;
+
+/// Keep a copy of the file at `path` in the data folder's `backups`
+/// before it is written over -- once per session per file, so saving
+/// automatically, every few seconds, can never cost the version that was
+/// there when the person started. Nothing to keep (no file there, or no
+/// data folder) is not a failure.
+///
+/// # Errors
+/// When there is a file and a data folder and the copy could not be made:
+/// the caller then does not overwrite.
+fn backup_before_overwrite(path: &std::path::Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let Some(dir) = recent::data_dir().map(|d| d.join("backups")) else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let name = path.file_name().map_or_else(|| "presentation.pptx".into(), |n| n.to_string_lossy().into_owned());
+    let dest = dir.join(format!("{} {name}", recent::now_unix()));
+    std::fs::copy(path, &dest).map_err(|e| format!("cannot keep a backup of {name}: {e}"))?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut names: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        names.sort();
+        let extra = names.len().saturating_sub(MAX_BACKUPS);
+        for old in names.into_iter().take(extra) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(Some(dest))
+}
+
+/// Write `bytes` over `path`: to a temporary file beside it first, then
+/// renamed over, so a failure part-way leaves the file as it was. The
+/// error is in words a person can act on.
+fn write_over(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path.file_name().map_or_else(|| "presentation".into(), |n| n.to_string_lossy().into_owned());
+    let temp = path.with_file_name(format!(".{name}.xenon-saving"));
+    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        // Windows: 5 access denied (read-only), 32 sharing violation and
+        // 33 lock violation (open in PowerPoint).
+        let held = e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+        if held {
+            format!("{name} could not be saved: it is open in another program (PowerPoint?) or read-only. Close it there and press Ctrl+S again.")
+        } else {
+            format!("{name} could not be saved: {e}")
+        }
+    })
 }
 
 /// A cheap identity for file contents, to tell "the file is as this session
@@ -654,7 +716,8 @@ full screen, run the engine's verify, and apply the engine's twenty-three
 mutation ops (text, style, bullets, links, transform, fill, outline,
 shadow, z-order, grouping, paragraph and run insert/delete, shape
 insert/duplicate/delete, titles, slide backgrounds, new slides, reset)
-before saving a copy. It never overwrites the deck it opened.
+before saving -- over its own file (Ctrl+S, and automatically after each
+change), backed up first, or as a copy.
 
 With no FILE it starts on the home page: open a presentation, create a
 new one, or pick up one opened before. That list of recent files (paths
@@ -1078,6 +1141,7 @@ fn adopt_session(path: String, engine: Engine, on_disk: Option<u64>) -> Result<u
         staged: false,
         saved: false,
         on_disk,
+        backed_up: false,
     });
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
@@ -2323,12 +2387,13 @@ fn rfc5987_encode(raw: &str) -> String {
 /// `POST /api/save/to` (body = an absolute path) -> writes the staged
 /// package there.
 ///
-/// **This refuses to overwrite, always.** An existing destination is a 409
-/// with the path named, and no flag turns that off. The viewer is a review
-/// tool with a mutation surface bolted on; silently replacing a deck a
-/// person spent a day on -- possibly the very deck still open in this
-/// session -- is not a risk worth a convenience, and "save a copy" covers
-/// every case the alternative would.
+/// **This never overwrites unasked.** An existing destination is a 409
+/// with the path named and `"exists":true`. Only `?replace=1` -- which the
+/// page sends after asking "Replace it?" -- writes over it: the old file
+/// is first kept in the backups folder ([`backup_before_overwrite`]), the
+/// new one goes in whole or not at all ([`write_over`]), and the replaced
+/// file becomes this deck's own, where Ctrl+S and saving automatically
+/// write from then on.
 fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
     let target = String::from_utf8_lossy(&request.body).trim().to_string();
     if target.is_empty() {
@@ -2361,15 +2426,45 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
     };
 
     let path = PathBuf::from(&target);
-    if path.exists() {
+    let replace = request.query.get("replace").is_some_and(|v| v == "1");
+    if path.exists() && !replace {
         let body = format!(
-            r#"{{"error":"{}"}}"#,
+            r#"{{"error":"{}","exists":true}}"#,
             http::json_escape(&format!(
-                "{target} already exists; this viewer never overwrites -- \
-                 choose a new filename"
+                "{target} already exists; choose a new filename, or replace it"
             ))
         );
         return http::respond(stream, 409, "application/json", body.as_bytes());
+    }
+    if path.exists() {
+        // Replacing a file the person named, after the page asked them:
+        // the old one is kept in the backups folder, the new one goes in
+        // whole or not at all, and from now on it is this deck's file.
+        if let Err(why) = backup_before_overwrite(&path).and_then(|_| write_over(&path, &bytes)) {
+            let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+            return http::respond(stream, 400, "application/json", body.as_bytes());
+        }
+        let slides = match SESSION.lock() {
+            Ok(mut guard) => guard.as_mut().map(|session| {
+                session.saved = session.staged;
+                if session.staged {
+                    session.path.clone_from(&target);
+                    session.on_disk = Some(fingerprint(&bytes));
+                    session.backed_up = true;
+                }
+                session.engine.slide_count()
+            }),
+            Err(_) => None,
+        };
+        if let Some(n) = slides {
+            remember(&target, n, true);
+        }
+        let body = format!(
+            r#"{{"written":"{}","bytes":{},"replaced":true}}"#,
+            http::json_escape(&target),
+            bytes.len()
+        );
+        return http::respond(stream, 200, "application/json", body.as_bytes());
     }
 
     match std::fs::write(&path, &bytes) {
@@ -2382,6 +2477,8 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
                     if session.path == UNSAVED_PATH && session.staged {
                         session.path.clone_from(&target);
                         session.on_disk = Some(fingerprint(&bytes));
+                        // Nothing was there before: nothing to keep.
+                        session.backed_up = true;
                     }
                 }
             }
@@ -2432,7 +2529,8 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
 ///
 /// **The one route that replaces a file, and only that file.** It takes no
 /// path: the destination is the session's own, so it cannot be pointed at
-/// anything else. [`serve_save_to`] still never overwrites.
+/// anything else. The first write over it in a session keeps a copy of the
+/// file as it was in the backups folder ([`backup_before_overwrite`]).
 ///
 /// **Three guards.** A deck with no file yet is a 409 with `"choose":true`
 /// (the page asks where). A file that no longer holds what this session
@@ -2477,20 +2575,14 @@ fn serve_save_here(stream: &mut TcpStream, request: &http::Request) -> std::io::
         Ok(done) => done,
         Err(e) => return http::respond(stream, 400, "application/json", e.record().as_bytes()),
     };
-    let name = path.file_name().map_or_else(|| "presentation".into(), |n| n.to_string_lossy().into_owned());
-    let temp = path.with_file_name(format!(".{name}.xenon-saving"));
-    let written = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &path));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        // Windows: 5 access denied (read-only), 32 sharing violation and
-        // 33 lock violation (open in PowerPoint).
-        let held = e.kind() == std::io::ErrorKind::PermissionDenied
-            || matches!(e.raw_os_error(), Some(5 | 32 | 33));
-        let why = if held {
-            format!("{name} could not be saved: it is open in another program (PowerPoint?) or read-only. Close it there and press Ctrl+S again.")
-        } else {
-            format!("{name} could not be saved: {e}")
-        };
+    if !session.backed_up {
+        if let Err(why) = backup_before_overwrite(&path) {
+            let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+            return http::respond(stream, 400, "application/json", body.as_bytes());
+        }
+        session.backed_up = true;
+    }
+    if let Err(why) = write_over(&path, &bytes) {
         let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
         return http::respond(stream, 400, "application/json", body.as_bytes());
     }
@@ -3457,7 +3549,7 @@ mod tests {
         http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
         assert_eq!(http_post(port, "/api/save/here", "").0, 200);
         assert_eq!(slides_in(&fresh), 2);
-        // Save a copy still never overwrites.
+        // Save a copy still never overwrites unasked.
         assert_eq!(http_post(port, "/api/save", "").0, 200);
         assert_eq!(http_post(port, "/api/save/to", &file.to_string_lossy()).0, 409);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3467,6 +3559,74 @@ mod tests {
         assert!(UI_HTML.contains(r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#));
         assert!(UI_HTML.contains(r#"title: "This file was changed somewhere else","#));
         assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
+    }
+
+    /// **Saved automatically, with the old file kept first.** The page
+    /// saves a moment after every change through the same route as Ctrl+S;
+    /// the first write over a file in a session copies the file as it was
+    /// into the backups folder. Save a copy onto an existing file replaces
+    /// it only when asked (`?replace=1`), keeps the old one, and makes it
+    /// the deck's own file.
+    #[test]
+    fn changes_are_saved_automatically_and_the_old_file_is_kept() {
+        let _guard = lock_globals();
+        let data = RecentDir::new("autosave");
+        let port = start_test_server();
+        let dir = std::env::temp_dir().join(format!("xenon-autosave-{}-{port}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("talk.pptx");
+        std::fs::copy(corpus("one-title.pptx"), &file).expect("copy");
+        let original = std::fs::read(&file).expect("read");
+        let backups = || -> Vec<PathBuf> {
+            std::fs::read_dir(data.0.join("backups"))
+                .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                .unwrap_or_default()
+        };
+        let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
+        open_deck(&file.to_string_lossy()).expect("open");
+
+        // Two saves in a session: one backup, of the file as it was.
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        let kept = backups();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), original, "the backup is the file as it was");
+        assert!(kept[0].to_string_lossy().ends_with(" talk.pptx"));
+
+        // Save a copy onto another existing file: asked first...
+        let other = dir.join("other.pptx");
+        std::fs::copy(corpus("one-title.pptx"), &other).expect("copy");
+        assert_eq!(http_post(port, "/api/save", "").0, 200);
+        let (code, body) = http_post(port, "/api/save/to", &other.to_string_lossy());
+        assert_eq!(code, 409);
+        assert!(String::from_utf8_lossy(&body).contains(r#""exists":true"#));
+        // ...then replaced, kept, and it is the deck's file from now on.
+        let (code, body) = http_post(port, "/api/save/to?replace=1", &other.to_string_lossy());
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(backups().len(), 2);
+        assert!(state().contains("other.pptx") && state().contains(r#""saved":true"#), "{}", state());
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        let n = |p: &std::path::Path| {
+            let b = std::fs::read(p).unwrap();
+            Engine::open(&[Blob { name: "document", bytes: &b }], "{}").unwrap().slide_count()
+        };
+        assert_eq!(n(&other), 4);
+        assert_eq!(n(&file), 3, "the first file keeps what it was last saved with");
+        assert_eq!(backups().len(), 2, "one backup per file per session");
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The page: every applied edit schedules a save; the note says so.
+        assert!(UI_HTML.contains("  paintHistory();\n  scheduleAutosave();\n}"));
+        assert!(UI_HTML.contains("const AUTOSAVE_AFTER_MS = 2000;"));
+        assert!(UI_HTML.contains(r#"<button id="saveState" type="button" hidden></button>"#));
+        assert!(UI_HTML.contains(r#"saved: ["Saved", "check", why || "All changes saved"],"#));
+        assert!(UI_HTML.contains(r#"res = await fetch("/api/save/to?replace=1", { method: "POST", body: target });"#));
+        assert!(UI_HTML.contains("if ((await saveHereGuarded(false, true)) === \"saved\") return true;"), "leaving saves first");
     }
 
     /// **A picture from this computer goes on the slide.** Insert > Image
