@@ -3561,6 +3561,50 @@ mod tests {
         assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
     }
 
+    /// **A slide is dragged to its place in the strip.** Pressing on a
+    /// slide and moving picks it up; letting go moves it there with one
+    /// `reorder_slide`, which Ctrl+Z undoes. The strip's pictures move with
+    /// their slides instead of all being drawn again.
+    #[test]
+    fn a_slide_is_dragged_to_its_place_in_the_strip() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("open");
+        // Each slide, by its id.
+        let title = |n: usize| {
+            let q = format!(r#"{{"kind":"slide","index":{n}}}"#);
+            let body = http_call(port, "GET", &format!("/api/model?q={}", percent_encode_for_test(&q))).1;
+            let v = String::from_utf8_lossy(&body).into_owned();
+            v.split(r#""object_id":"#).nth(1).and_then(|s| s.split(',').next()).unwrap_or("").to_owned()
+        };
+        let before: Vec<String> = (0..3).map(title).collect();
+        assert!(!before[0].is_empty(), "{:?}", before);
+        assert!(before[0] != before[1] && before[1] != before[2] && before[0] != before[2], "three different slides");
+        // What the page sends on a drop of slide 1 after slide 3.
+        let (code, body) = http_post(port, "/api/edit", r#"{"ops":[{"reorder_slide":{"slide":0,"to":2}}]}"#);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let after: Vec<String> = (0..3).map(title).collect();
+        assert_eq!(after, vec![before[1].clone(), before[2].clone(), before[0].clone()]);
+        assert_eq!(http_post(port, "/api/edit", r#"{"ops":[{"undo":{}}]}"#).0, 200);
+        assert_eq!((0..3).map(title).collect::<Vec<_>>(), before, "undo puts it back");
+
+        // The page: a press that moves picks the slide up; the drop is
+        // where the line was; a reorder moves the pictures.
+        for needle in [
+            r#"<div id="stripDrop" hidden></div>"#,
+            r#"$("strip").addEventListener("pointerdown", (e) => {"#,
+            "if (Math.hypot(d.x - d.x0, d.y - d.y0) < STRIP_DRAG_START_PX) return;",
+            "const to = stripTargetFor(stripGapAt(d.y), d.from);",
+            "return gap > from ? gap - 1 : gap;",
+            "if (moved) permuteThumbs(moved.from, moved.to);",
+            r#"const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide");"#,
+            "<td>Drag a slide</td>",
+        ] {
+            assert!(UI_HTML.contains(needle), "missing: {needle}");
+        }
+        assert!(!UI_HTML.contains(r#"draggable="true""#), "pointer events, not the browser's drag and drop");
+    }
+
     /// **Saved automatically, with the old file kept first.** The page
     /// saves a moment after every change through the same route as Ctrl+S;
     /// the first write over a file in a session copies the file as it was

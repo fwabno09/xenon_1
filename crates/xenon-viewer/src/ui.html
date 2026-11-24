@@ -264,6 +264,27 @@
     background: rgba(8, 7, 12, .82); color: var(--ink-dim); border: 1px solid var(--line-2);
   }
   .thumb { position: relative; }
+  /* Dragging a slide to a new place: the slide being moved stays where it
+     was, faded; a line shows where it will go; a small copy of it follows
+     the pointer. */
+  .thumb.dragging { opacity: .35; transform: none; box-shadow: none; }
+  body.stripDragging, body.stripDragging .thumb { cursor: grabbing; }
+  body.stripDragging .thumb:hover { transform: none; }
+  #stripDrop {
+    position: absolute; left: 8px; right: 8px; height: 4px; border-radius: 99px;
+    background: var(--accent); pointer-events: none; z-index: 2;
+    box-shadow: 0 0 0 3px rgba(167, 139, 250, .22);
+  }
+  #stripDrop[hidden] { display: none; }
+  #stripGhost {
+    position: fixed; z-index: 60; pointer-events: none; border-radius: var(--r);
+    border: 2px solid var(--accent); background: var(--panel-2); overflow: hidden;
+    box-shadow: var(--sh-2); opacity: .92; transform: rotate(-2deg);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: var(--ink-dim);
+  }
+  #stripGhost[hidden] { display: none; }
+  #stripGhost img { width: 100%; display: block; }
   .thumb .failed { font-size: 11px; color: var(--err); text-align: center; padding: 0 6px; }
   .thumb .pending { font-size: 11px; color: var(--ink-dim); }
 
@@ -1716,7 +1737,8 @@
 
 <main>
   <div id="stripCol">
-    <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
+    <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div><div id="stripDrop" hidden></div></div></nav>
+    <div id="stripGhost" hidden></div>
     <button id="stripAdd" type="button" hidden title="Add a new slide" aria-label="Add a new slide">New slide</button>
   </div>
 
@@ -2645,6 +2667,7 @@
         <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
         <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>Previous / next slide (with nothing selected)</td></tr>
         <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
+        <tr><td>Drag a slide</td><td>Move it: drag it up or down the strip on the left and let go where it belongs (<kbd>Esc</kbd> leaves it)</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save: over the file you opened (a new presentation asks where)</td></tr>
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
@@ -2666,7 +2689,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened, and changes are saved automatically a moment after they are made (the file as it was is kept in Xenon's backups first). Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides (drag them in the strip), hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened, and changes are saved automatically a moment after they are made (the file as it was is kept in Xenon's backups first). Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -3067,6 +3090,10 @@ const thumbQueue = [];
 let saveHereBusy = false;
 let autosaveTimer = null;
 let autosaveHeld = null;
+/// A slide being dragged in the strip (see "Dragging a slide in the strip"),
+/// and whether a slide is being moved there now.
+let stripDrag = null;
+let stripMoving = false;
 /// The crop being changed (see "Cropping"): the picture, the box it had,
 /// and in its own axes the whole image (`img`) and the part kept (`win`).
 let cropping = null;
@@ -3424,7 +3451,9 @@ function makeThumb(i, old) {
   }
   const flags = slideFlags[i];
   const cut = !!(clip && clip.cut && clip.kind === "slide" && flags && flags.id === clip.id);
-  btn.className = "thumb" + (flags && flags.hidden ? " hiddenSlide" : "") + (cut ? " cut" : "");
+  const dragged = !!(stripDrag && stripDrag.on && stripDrag.from === i);
+  btn.className = "thumb" + (flags && flags.hidden ? " hiddenSlide" : "") + (cut ? " cut" : "")
+    + (dragged ? " dragging" : "");
   btn.style.height = (thumbH - 10) + "px";
   btn.setAttribute("aria-current", i === current ? "true" : "false");
 
@@ -5047,7 +5076,11 @@ async function postEdit(txn, label, group) {
       reshaped = true;
     }
   } catch (e) { /* the strip keeps its old count; the next open fixes it */ }
-  if (touched && !reshaped) staleThumbs(touched);
+  // A slide moved: every picture is still a picture of its slide, so the
+  // pictures move with them rather than all being drawn again.
+  const moved = !reshaped ? reorderIn(txn) : null;
+  if (moved) permuteThumbs(moved.from, moved.to);
+  else if (touched && !reshaped) staleThumbs(touched);
   else dropThumbs();
   paintStrip();
   await showSlide(current);
@@ -9791,16 +9824,221 @@ async function duplicateSlide() {
 
 /// Move the slide being viewed to `to` (0-based).
 async function moveSlide(to) {
-  if (to === current) return;
+  await reorderSlide(current, to);
+}
+
+/// Move slide `from` to `to` (both 0-based), and go to it: a person who
+/// moved a slide wants to be looking at it, wherever it now is.
+async function reorderSlide(from, to) {
+  if (to === from) return;
   if (to < 0 || to >= slideCount) {
     logEdit(`There is no slide ${to + 1}; this presentation has ${slideCount}`, "bad");
     return;
   }
-  await postEdit({ ops: [{ reorder_slide: { slide: current, to } }] }, "reorder_slide");
-  // Follow the slide, not the position: a user who moved THIS slide wants
-  // to still be looking at it.
-  await refreshDeck(to);
+  if (typing || typingStop) await stopTyping();
+  const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide");
+  if (!done) return;
+  await showSlide(to);
+  setStatus(`Slide moved to position ${to + 1} \u2014 Ctrl+Z puts it back`);
 }
+
+/// The one slide a transaction moves, as `{from, to}`; null for anything
+/// else.
+function reorderIn(txn) {
+  const ops = (txn && txn.ops) || [];
+  const op = ops.length === 1 && ops[0] && ops[0].reorder_slide;
+  if (!op || !Number.isInteger(op.slide) || !Number.isInteger(op.to)) return null;
+  return { from: op.slide, to: op.to };
+}
+
+/// Where the slide at `k` is after the slide at `from` moved to `to`.
+function slideAfterMove(k, from, to) {
+  if (k === from) return to;
+  if (from < to && k > from && k <= to) return k - 1;
+  if (to < from && k >= to && k < from) return k + 1;
+  return k;
+}
+
+/// The slide at `from` moved to `to`: every picture, mark and the slide
+/// being looked at go with their slides. The strip's rows stay where they
+/// are and are handed the pictures now theirs, which they already hold --
+/// so the strip shows the move at once, with nothing drawn again.
+function permuteThumbs(from, to) {
+  const at = (k) => slideAfterMove(k, from, to);
+  const cache = [...thumbCache].map(([k, url]) => [at(k), url]);
+  const ver = [...thumbVer].map(([k, v]) => [at(k), v]);
+  const stale = [...thumbStale].map(at);
+  thumbCache.clear();
+  thumbVer.clear();
+  thumbStale.clear();
+  for (const [k, url] of cache) thumbCache.set(k, url);
+  for (const [k, v] of ver) thumbVer.set(k, v);
+  for (const k of stale) thumbStale.add(k);
+  // Pictures being drawn were asked for by position: a slide that has
+  // moved would have its picture land on another. They are let go.
+  thumbQueue.length = 0;
+  thumbInFlight.clear();
+  thumbGen++;
+  if (slideFlags.length === slideCount) {
+    const flags = slideFlags.slice();
+    const [mark] = flags.splice(from, 1);
+    flags.splice(to, 0, mark);
+    slideFlags = flags;
+  }
+  current = at(current);
+}
+
+// --- Dragging a slide in the strip ----------------------------------------
+//
+// Press on a slide in the strip and move: the slide is picked up, a line
+// shows where it would go, and letting go puts it there (one step, which
+// Ctrl+Z undoes). Near the top or bottom of the strip, the strip scrolls.
+// Escape, or letting go where it started, leaves it where it was. A press
+// that does not move is a click, which goes to the slide as before.
+
+const STRIP_DRAG_START_PX = 6;
+const STRIP_SCROLL_EDGE_PX = 40;
+
+/// The gap between slides nearest the pointer: 0 is before the first
+/// slide, `slideCount` after the last.
+function stripGapAt(clientY) {
+  const strip = $("strip");
+  const y = clientY - strip.getBoundingClientRect().top + strip.scrollTop;
+  return Math.max(0, Math.min(slideCount, Math.round(y / thumbH)));
+}
+
+/// Where the dragged slide lands for a gap: dropping it right before or
+/// right after itself leaves it where it is.
+function stripTargetFor(gap, from) {
+  return gap > from ? gap - 1 : gap;
+}
+
+function paintStripDrag() {
+  const d = stripDrag;
+  const line = $("stripDrop");
+  const ghost = $("stripGhost");
+  if (!d || !d.on) {
+    line.hidden = true;
+    ghost.hidden = true;
+    return;
+  }
+  d.gap = stripGapAt(d.y);
+  const to = stripTargetFor(d.gap, d.from);
+  line.hidden = to === d.from;
+  line.style.top = Math.max(0, d.gap * thumbH - 7) + "px";
+  ghost.hidden = false;
+  ghost.style.left = (d.x - d.grabX) + "px";
+  ghost.style.top = (d.y - d.grabY) + "px";
+}
+
+function startStripDrag() {
+  const d = stripDrag;
+  d.on = true;
+  document.body.classList.add("stripDragging");
+  const row = thumbButton(d.from);
+  const r = row ? row.getBoundingClientRect() : { left: d.x0 - 60, top: d.y0 - 35, width: 120, height: 70 };
+  const ghost = $("stripGhost");
+  ghost.style.width = r.width + "px";
+  ghost.style.height = Math.max(24, r.height - 18) + "px";
+  d.grabX = Math.min(r.width - 4, Math.max(4, d.x0 - r.left));
+  d.grabY = Math.min(r.height - 4, Math.max(4, d.y0 - r.top));
+  const url = thumbCache.get(d.from);
+  if (url) {
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "";
+    ghost.replaceChildren(img);
+  } else {
+    ghost.replaceChildren(document.createTextNode(`Slide ${d.from + 1}`));
+  }
+  paintStrip();
+  paintStripDrag();
+  stripAutoScroll();
+}
+
+/// While a slide is held near the top or bottom of the strip, the strip
+/// scrolls, faster the nearer the edge.
+function stripAutoScroll() {
+  const d = stripDrag;
+  if (!d || !d.on) return;
+  const strip = $("strip");
+  const r = strip.getBoundingClientRect();
+  let step = 0;
+  if (d.y < r.top + STRIP_SCROLL_EDGE_PX) step = -Math.ceil((r.top + STRIP_SCROLL_EDGE_PX - d.y) / 3);
+  else if (d.y > r.bottom - STRIP_SCROLL_EDGE_PX) step = Math.ceil((d.y - (r.bottom - STRIP_SCROLL_EDGE_PX)) / 3);
+  if (step) {
+    strip.scrollBy({ top: Math.max(-30, Math.min(30, step)), behavior: "instant" });
+    paintStrip();
+    paintStripDrag();
+  }
+  d.frame = setTimeout(stripAutoScroll, 16);
+}
+
+function endStripDrag(drop) {
+  const d = stripDrag;
+  stripDrag = null;
+  if (!d) return;
+  if (d.frame) clearTimeout(d.frame);
+  try { $("strip").releasePointerCapture(d.pointer); } catch (e) { /* already released */ }
+  if (!d.on) return;
+  document.body.classList.remove("stripDragging");
+  paintStripDrag();
+  paintStrip();
+  // The press and release make a click on the row as well, which would
+  // go to whichever slide is under the pointer: a drag is not a click.
+  const swallow = (e) => { e.stopPropagation(); e.preventDefault(); };
+  window.addEventListener("click", swallow, { capture: true, once: true });
+  setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
+  if (!drop) { setStatus("Slide left where it was"); return; }
+  const to = stripTargetFor(stripGapAt(d.y), d.from);
+  if (to === d.from || stripMoving) return;
+  stripMoving = true;
+  reorderSlide(d.from, to).finally(() => { stripMoving = false; });
+}
+
+$("strip").addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || e.pointerType === "touch" || stripMoving || stripDrag) return;
+  const row = e.target.closest && e.target.closest(".thumb");
+  if (!row || !$("stripWin").contains(row) || slideCount < 2) return;
+  stripDrag = {
+    from: Number(row.dataset.n), pointer: e.pointerId,
+    x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, on: false, frame: 0,
+  };
+});
+$("strip").addEventListener("pointermove", (e) => {
+  const d = stripDrag;
+  if (!d || e.pointerId !== d.pointer) return;
+  d.x = e.clientX;
+  d.y = e.clientY;
+  if (!d.on) {
+    if (Math.hypot(d.x - d.x0, d.y - d.y0) < STRIP_DRAG_START_PX) return;
+    // Held from here on, so the drag carries on above or below the strip.
+    try { $("strip").setPointerCapture(d.pointer); } catch (err) { /* carries on uncaptured */ }
+    startStripDrag();
+    return;
+  }
+  e.preventDefault();
+  paintStripDrag();
+});
+$("strip").addEventListener("pointerup", (e) => {
+  if (stripDrag && e.pointerId === stripDrag.pointer) endStripDrag(true);
+});
+$("strip").addEventListener("pointercancel", (e) => {
+  if (stripDrag && e.pointerId === stripDrag.pointer) endStripDrag(false);
+});
+$("strip").addEventListener("lostpointercapture", (e) => {
+  if (stripDrag && stripDrag.on && e.pointerId === stripDrag.pointer) endStripDrag(true);
+});
+// Escape puts the slide down where it was; ahead of every other key.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && stripDrag && stripDrag.on) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    endStripDrag(false);
+  }
+}, true);
+// A picture of a slide is not something to drag out of the page.
+$("strip").addEventListener("dragstart", (e) => e.preventDefault());
 
 /// Re-read the deck and, when a caller names one, land on `index`,
 /// clamped into range.
