@@ -1630,7 +1630,7 @@
          aria-label="Path to a .pptx file">
   <button id="openBtn" class="primary" hidden>Open</button>
   <span class="sp"></span>
-  <button id="saveTop" disabled title="Save a copy of this presentation">Save a copy</button>
+  <button id="saveTop" disabled title="Save a copy of this presentation (Ctrl+S saves over the file you opened)">Save a copy</button>
   <button id="verifyBtn" disabled title="Check the presentation (v)">Verify</button>
   <button id="presentBtn" class="primary" disabled title="Present full screen (f)">Present</button>
 </header>
@@ -2635,6 +2635,7 @@
         <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
         <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>Previous / next slide (with nothing selected)</td></tr>
         <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save: over the file you opened (a new presentation asks where)</td></tr>
         <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
         <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
         <tr><td><kbd>Enter</kbd></td><td>Type in the selected shape</td></tr>
@@ -2655,7 +2656,7 @@
       </table>
 
       <h3 class="aboutHead">What this version covers</h3>
-      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides, hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened. Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
 
       <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
     </div>
@@ -4644,14 +4645,84 @@ async function okToLeave() {
   if (slideCount === 0) return true;
   if (typing || typingStop) await stopTyping();
   if (!dirty || savedCopy) return true;
+  const hasFile = openPath && openPath !== UNSAVED_PATH;
   const answer = await askUser({
     title: "Save your changes?",
     text: "This presentation has changes that aren't saved. If you leave without saving, they will be lost.",
-    ok: "Save a copy", okIcon: "save",
+    ok: hasFile ? "Save" : "Save a copy", okIcon: "save",
     other: "Leave without saving", otherIcon: "exit",
   });
-  if (answer === "ok") await openSave();
+  if (answer === "ok") {
+    if (hasFile) return saveHere();
+    await openSave();
+  }
   return answer === "other";
+}
+
+// --- Ctrl+S ---------------------------------------------------------------
+//
+// Saves over the file that was opened, as every editor does
+// (`/api/save/here`). The server writes beside the file and then swaps it
+// in, so a failure leaves the old file whole; a file some other program
+// has saved since it was opened here is asked about, never replaced
+// unasked. A presentation with no file yet opens the save sheet instead.
+
+let saveHereBusy = false;
+
+/// One try: "saved", "changed", "choose" or "failed".
+async function saveHereOnce(replace) {
+  setStatus("Saving\u2026");
+  let res, body;
+  try {
+    res = await fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    setStatus("Could not save: " + e);
+    return "failed";
+  }
+  if (res.ok) {
+    dirty = false;
+    $("dirtyDot").hidden = true;
+    markSaved(true);
+    setStatus(`Saved \u2014 ${String(body.written || "").split(/[\\/]/).pop()}`);
+    return "saved";
+  }
+  if (body.choose) return "choose";
+  if (body.changed) return "changed";
+  setStatus(String(body.error || body.message || "Could not save").replace(/^E_[A-Z_]+:\s*/, ""));
+  return "failed";
+}
+
+/// Save the presentation over its own file. True when it was saved.
+async function saveHere() {
+  if (slideCount === 0 || saveHereBusy) return false;
+  saveHereBusy = true;
+  try {
+    if (typing || typingStop) await stopTyping();
+    if (cropping) await finishCrop(true);
+    let result = await saveHereOnce(false);
+    if (result === "changed") {
+      const name = String(openPath || "").split(/[\\/]/).pop();
+      const answer = await askUser({
+        title: "This file was changed somewhere else",
+        text: `Since you opened ${name} here, another program has saved over it. Replace that version with this one?`,
+        ok: "Replace it", okIcon: "save", danger: true,
+      });
+      if (answer !== "ok") {
+        setStatus("Not saved \u2014 Save a copy keeps both versions");
+        return false;
+      }
+      result = await saveHereOnce(true);
+    }
+    if (result === "choose") {
+      setStatus("");
+      await openSave();
+      return false;
+    }
+    return result === "saved";
+  } finally {
+    saveHereBusy = false;
+  }
 }
 
 function editOpen() {
@@ -10356,7 +10427,19 @@ async function writeSaved() {
     const body = await res.text();
     $("saveMsg").className = res.ok ? "hint" : "hint warn";
     $("saveMsg").textContent = body;
-    if (res.ok) markSaved(!!(await (await fetch("/api/deck")).json()).saved);
+    if (res.ok) {
+      const state = await (await fetch("/api/deck")).json();
+      markSaved(!!state.saved);
+      // A new presentation's first save gives it its file: the name shows
+      // it, and Ctrl+S saves there from now on.
+      if (openPath === UNSAVED_PATH && state.path && state.path !== UNSAVED_PATH) {
+        openPath = state.path;
+        const base = String(state.path).split(/[\\/]/).pop();
+        $("deckName").textContent = base;
+        $("deckName").title = state.path;
+        document.title = base + " \u2014 Xenon";
+      }
+    }
   } catch (e) {
     $("saveMsg").className = "hint warn";
     $("saveMsg").textContent = "Could not save: " + e;
@@ -11316,6 +11399,13 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  // Ctrl+S is Xenon's everywhere, typing included -- never the browser's
+  // "save this web page".
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    if (!askDone && !presenting && $("start").hidden && slideCount > 0) saveHere();
+    return;
+  }
   // A question has the keyboard to itself until it is answered.
   if (askDone) {
     if (e.key === "Escape") { answerAsk(null); e.preventDefault(); }

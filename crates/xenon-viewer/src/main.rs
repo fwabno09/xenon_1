@@ -429,6 +429,21 @@ struct Session {
     /// Whether the document as it is now has been written to a file: what
     /// decides if leaving it has to ask.
     saved: bool,
+    /// What this session last read from or wrote to `path` ([`fingerprint`]),
+    /// or `None` for a deck with no file. Saving over the file
+    /// ([`serve_save_here`]) checks the file still holds this, so a change
+    /// made to it by another program is asked about, not silently replaced.
+    on_disk: Option<u64>,
+}
+
+/// A cheap identity for file contents, to tell "the file is as this session
+/// left it" from "something else has written to it since". Not a security
+/// check: nobody is assumed to be forging collisions against themselves.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Process-wide open deck, if any. `Engine`'s render/verify methods take
@@ -867,6 +882,7 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/api/save") => serve_save(stream),
         ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
         ("POST", "/api/save/to") => serve_save_to(stream, &request),
+        ("POST", "/api/save/here") => serve_save_here(stream, &request),
         _ => http::respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
     }
 }
@@ -1033,7 +1049,7 @@ fn open_blank_deck() -> Result<u32, String> {
     let engine = Engine::open(&blobs, "{}").map_err(|e| {
         format!("the compiled-in blank template did not open ({e}); this is a build defect")
     })?;
-    adopt_session(UNSAVED_PATH.to_string(), engine)
+    adopt_session(UNSAVED_PATH.to_string(), engine, None)
 }
 
 /// Publish `engine` as the process-wide session, invalidating everything
@@ -1044,7 +1060,7 @@ fn open_blank_deck() -> Result<u32, String> {
 /// after, and two copies of that sequence is one copy too many for a rule
 /// whose whole purpose is that no request can observe a new deck through
 /// old state.
-fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
+fn adopt_session(path: String, engine: Engine, on_disk: Option<u64>) -> Result<u32, String> {
     let slide_count = engine.slide_count();
 
     // Bump the cache generation BEFORE publishing the new session, so no
@@ -1061,6 +1077,7 @@ fn adopt_session(path: String, engine: Engine) -> Result<u32, String> {
         edited: false,
         staged: false,
         saved: false,
+        on_disk,
     });
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
@@ -1099,7 +1116,7 @@ fn open_deck(path: &str) -> Result<u32, String> {
     // cache-generation bump and the stale-verify-job drop are required
     // identically by both, and a second copy here is a second place for
     // one of them to be forgotten.
-    let slide_count = adopt_session(path.to_string(), engine)?;
+    let slide_count = adopt_session(path.to_string(), engine, Some(fingerprint(&bytes)))?;
     remember(path, slide_count, true);
     Ok(slide_count)
 }
@@ -2360,6 +2377,12 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
             if let Ok(mut guard) = SESSION.lock() {
                 if let Some(session) = guard.as_mut() {
                     session.saved = session.staged;
+                    // A deck that had no file now has one: this is where
+                    // Ctrl+S saves it from here on ("Save as").
+                    if session.path == UNSAVED_PATH && session.staged {
+                        session.path.clone_from(&target);
+                        session.on_disk = Some(fingerprint(&bytes));
+                    }
                 }
             }
             // A file written here is a file this person made here: it
@@ -2401,6 +2424,88 @@ fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Re
             http::respond(stream, 400, "application/json", body.as_bytes())
         }
     }
+}
+
+/// `POST /api/save/here` -> the document as it is now, written over the
+/// file it was opened from: what Ctrl+S does. A body of `replace` writes
+/// even when the file has changed since.
+///
+/// **The one route that replaces a file, and only that file.** It takes no
+/// path: the destination is the session's own, so it cannot be pointed at
+/// anything else. [`serve_save_to`] still never overwrites.
+///
+/// **Three guards.** A deck with no file yet is a 409 with `"choose":true`
+/// (the page asks where). A file that no longer holds what this session
+/// last read or wrote -- PowerPoint saved over it, say -- is a 409 with
+/// `"changed":true` unless the body says `replace`, so nobody's work is
+/// replaced unasked. And the write is to a temporary file beside it, then
+/// a rename over the original, so a failure part-way (a full disk, a file
+/// held open by another program) leaves the original as it was.
+fn serve_save_here(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let replace = String::from_utf8_lossy(&request.body).trim() == "replace";
+    let mut guard = match SESSION.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return http::respond(stream, 500, "application/json", br#"{"error":"session lock poisoned"}"#)
+        }
+    };
+    let Some(session) = guard.as_mut() else {
+        return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+    };
+    if session.path == UNSAVED_PATH {
+        return http::respond(
+            stream,
+            409,
+            "application/json",
+            br#"{"error":"this presentation has no file yet","choose":true}"#,
+        );
+    }
+    let path = PathBuf::from(&session.path);
+    if !replace {
+        if let Ok(now) = std::fs::read(&path) {
+            if session.on_disk != Some(fingerprint(&now)) {
+                return http::respond(
+                    stream,
+                    409,
+                    "application/json",
+                    br#"{"error":"the file has been changed by another program since it was opened here","changed":true}"#,
+                );
+            }
+        }
+    }
+    let (bytes, _loss) = match session.engine.serialize() {
+        Ok(done) => done,
+        Err(e) => return http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    };
+    let name = path.file_name().map_or_else(|| "presentation".into(), |n| n.to_string_lossy().into_owned());
+    let temp = path.with_file_name(format!(".{name}.xenon-saving"));
+    let written = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        // Windows: 5 access denied (read-only), 32 sharing violation and
+        // 33 lock violation (open in PowerPoint).
+        let held = e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+        let why = if held {
+            format!("{name} could not be saved: it is open in another program (PowerPoint?) or read-only. Close it there and press Ctrl+S again.")
+        } else {
+            format!("{name} could not be saved: {e}")
+        };
+        let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+        return http::respond(stream, 400, "application/json", body.as_bytes());
+    }
+    session.on_disk = Some(fingerprint(&bytes));
+    session.saved = true;
+    let target = session.path.clone();
+    let slides = session.engine.slide_count();
+    drop(guard);
+    remember(&target, slides, true);
+    let body = format!(
+        r#"{{"written":"{}","bytes":{}}}"#,
+        http::json_escape(&target),
+        bytes.len()
+    );
+    http::respond(stream, 200, "application/json", body.as_bytes())
 }
 
 #[cfg(test)]
@@ -3291,6 +3396,77 @@ mod tests {
         // A double click on Xenon must not answer its own question: only
         // the dialog's buttons and Esc do.
         assert!(!UI_HTML.contains(r#"$("askSheet").addEventListener("click""#));
+    }
+
+    /// **Ctrl+S saves over the file being worked on.** Only that file (the
+    /// route takes no path), written beside it and swapped in; a file
+    /// another program changed since is asked about, not replaced; a deck
+    /// with no file yet is sent to the save sheet, and once that writes it,
+    /// the new file is where Ctrl+S saves.
+    #[test]
+    fn ctrl_s_saves_over_the_file_being_worked_on() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let dir = std::env::temp_dir().join(format!("xenon-ctrl-s-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("talk.pptx");
+        std::fs::copy(corpus("one-title.pptx"), &file).expect("copy the fixture");
+        let slides_in = |path: &std::path::Path| {
+            let bytes = std::fs::read(path).expect("read");
+            Engine::open(&[Blob { name: "document", bytes: &bytes }], "{}").expect("opens").slide_count()
+        };
+        let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
+        open_deck(&file.to_string_lossy()).expect("open the copy");
+
+        let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(code, 200);
+        assert!(state().contains(r#""saved":false"#));
+        let (code, body) = http_post(port, "/api/save/here", "");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(slides_in(&file), 2, "the file itself now has the new slide");
+        assert!(state().contains(r#""saved":true"#), "{}", state());
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 1, "no temporary file left beside it: {left:?}");
+
+        // Saved again with more work: fine, it is still what we wrote.
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        assert_eq!(slides_in(&file), 3);
+
+        // Another program saves over it: asked about, not replaced...
+        std::fs::copy(corpus("one-title.pptx"), &file).expect("someone else's save");
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        let (code, body) = http_post(port, "/api/save/here", "");
+        assert_eq!(code, 409);
+        assert!(String::from_utf8_lossy(&body).contains(r#""changed":true"#));
+        assert_eq!(slides_in(&file), 1, "the other program's version is still there");
+        // ...unless the person says to.
+        assert_eq!(http_post(port, "/api/save/here", "replace").0, 200);
+        assert_eq!(slides_in(&file), 4);
+
+        // A new presentation has no file: the page is told to ask where.
+        assert_eq!(http_post(port, "/api/new", "").0, 200);
+        let (code, body) = http_post(port, "/api/save/here", "");
+        assert_eq!(code, 409);
+        assert!(String::from_utf8_lossy(&body).contains(r#""choose":true"#));
+        // Saved as a copy, that copy becomes its file.
+        let fresh = dir.join("fresh.pptx");
+        assert_eq!(http_post(port, "/api/save", "").0, 200);
+        assert_eq!(http_post(port, "/api/save/to", &fresh.to_string_lossy()).0, 200);
+        assert!(state().contains("fresh.pptx"), "{}", state());
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        assert_eq!(slides_in(&fresh), 2);
+        // Save a copy still never overwrites.
+        assert_eq!(http_post(port, "/api/save", "").0, 200);
+        assert_eq!(http_post(port, "/api/save/to", &file.to_string_lossy()).0, 409);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The page: the key everywhere, typing included, and the question.
+        assert!(UI_HTML.contains(r#"if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {"#));
+        assert!(UI_HTML.contains(r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#));
+        assert!(UI_HTML.contains(r#"title: "This file was changed somewhere else","#));
+        assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
     }
 
     /// **A picture from this computer goes on the slide.** Insert > Image
