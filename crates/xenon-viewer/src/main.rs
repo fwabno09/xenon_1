@@ -441,6 +441,127 @@ struct Session {
     /// Whether the file at `path` was copied to the backups folder before
     /// this session first wrote over it ([`backup_before_overwrite`]).
     backed_up: bool,
+    /// The name given to a presentation that has no file yet, which its
+    /// first save is named after. A deck with a file is named by its file.
+    title: Option<String>,
+}
+
+/// The name a presentation goes by: its file's name without the
+/// extension, or the name given to one that has no file yet.
+fn deck_title(session: &Session) -> String {
+    if session.path == UNSAVED_PATH {
+        return session.title.clone().unwrap_or_default();
+    }
+    std::path::Path::new(&session.path)
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+}
+
+/// `raw` as a file name for a presentation, without its extension -- or,
+/// in words a person can act on, why it cannot be one.
+fn title_to_leaf(raw: &str) -> Result<String, String> {
+    let mut title = raw.trim().to_string();
+    if title.to_ascii_lowercase().ends_with(".pptx") {
+        title.truncate(title.len() - 5);
+    }
+    // Windows drops trailing dots and spaces from a name without saying so.
+    let title = title.trim_end_matches(['.', ' ']).trim().to_string();
+    if title.is_empty() {
+        return Err("A presentation needs a name".to_string());
+    }
+    if title.chars().count() > 150 {
+        return Err("That name is too long: keep it under 150 letters".to_string());
+    }
+    if let Some(c) = title.chars().find(|c| r#"\/:*?"<>|"#.contains(*c) || c.is_control()) {
+        let shown = if c.is_control() { "control characters".to_string() } else { c.to_string() };
+        return Err(format!("A file name cannot contain {shown}"));
+    }
+    let upper = title.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("{title} is a name Windows keeps for itself; choose another"));
+    }
+    Ok(title)
+}
+
+/// `POST /api/rename` with the new title as the body: renames the
+/// presentation, as Google Slides does from the name at the top. A deck
+/// with a file has the file renamed where it is (keeping its extension),
+/// and saves go to the new name from then on; a file of that name already
+/// there is never replaced. A deck with no file keeps the name for its
+/// first save. Replies `{"title":..,"path":..}`.
+fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let title = match title_to_leaf(&String::from_utf8_lossy(&request.body)) {
+        Ok(t) => t,
+        Err(why) => {
+            let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+            return http::respond(stream, 400, "application/json", body.as_bytes());
+        }
+    };
+    let mut guard = match SESSION.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return http::respond(stream, 500, "application/json", br#"{"error":"session lock poisoned"}"#)
+        }
+    };
+    let Some(session) = guard.as_mut() else {
+        return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+    };
+    let reply = |title: &str, path: &str| {
+        format!(r#"{{"title":"{}","path":"{}"}}"#, http::json_escape(title), http::json_escape(path))
+    };
+    if session.path == UNSAVED_PATH {
+        session.title = Some(title.clone());
+        let body = reply(&title, UNSAVED_PATH);
+        return http::respond(stream, 200, "application/json", body.as_bytes());
+    }
+    let old = PathBuf::from(&session.path);
+    let ext = old
+        .extension()
+        .map_or_else(|| "pptx".to_string(), |e| e.to_string_lossy().into_owned());
+    let new = old.with_file_name(format!("{title}.{ext}"));
+    let (old_s, new_s) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+    if new_s == old_s {
+        let body = reply(&title, &old_s);
+        return http::respond(stream, 200, "application/json", body.as_bytes());
+    }
+    // Only the case of a letter changing is the same file on Windows.
+    let same_file = cfg!(windows) && new_s.eq_ignore_ascii_case(&old_s);
+    if new.exists() && !same_file {
+        let why = format!(
+            "There is already a file called {} in that folder; choose another name",
+            new.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        );
+        let body = format!(r#"{{"error":"{}","exists":true}}"#, http::json_escape(&why));
+        return http::respond(stream, 409, "application/json", body.as_bytes());
+    }
+    if old.exists() {
+        if let Err(e) = std::fs::rename(&old, &new) {
+            let held = e.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+            let why = if held {
+                "It could not be renamed: the file is open in another program (PowerPoint?) or read-only. Close it there and try again.".to_string()
+            } else {
+                format!("It could not be renamed: {e}")
+            };
+            let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
+            return http::respond(stream, 400, "application/json", body.as_bytes());
+        }
+    }
+    session.path.clone_from(&new_s);
+    let slides = session.engine.slide_count();
+    drop(guard);
+    // The recent list follows the file to its new name.
+    if let Some(dir) = recent::data_dir() {
+        recent::remove(&dir, &recent::key_of(&recent::normalise(&old_s)));
+        recent::remove(&dir, &recent::key_of(&old_s));
+    }
+    remember(&new_s, slides, true);
+    let body = reply(&title, &new_s);
+    http::respond(stream, 200, "application/json", body.as_bytes())
 }
 
 /// How many backups the backups folder keeps: the newest, by name (each
@@ -946,6 +1067,7 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
         ("POST", "/api/save/to") => serve_save_to(stream, &request),
         ("POST", "/api/save/here") => serve_save_here(stream, &request),
+        ("POST", "/api/rename") => serve_rename(stream, &request),
         _ => http::respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
     }
 }
@@ -1142,6 +1264,7 @@ fn adopt_session(path: String, engine: Engine, on_disk: Option<u64>) -> Result<u
         saved: false,
         on_disk,
         backed_up: false,
+        title: None,
     });
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
@@ -1262,7 +1385,7 @@ fn deck_state_json() -> String {
                     .deck_theme()
                     .map_or_else(|| "null".to_string(), |t| format!(r#""{}""#, t.id));
                 format!(
-                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"saved":{},"theme":{theme},"original_look":{},"can_undo":{},"can_redo":{}}}"#,
+                    r#"{{"open":true,"path":"{}","slide_count":{},"slide_cx_emu":{},"slide_cy_emu":{},"edited":{},"saved":{},"theme":{theme},"original_look":{},"can_undo":{},"can_redo":{},"title":"{}"}}"#,
                     http::json_escape(&session.path),
                     session.engine.slide_count(),
                     cx,
@@ -1272,6 +1395,7 @@ fn deck_state_json() -> String {
                     session.engine.can_restore_look(),
                     session.engine.can_undo(),
                     session.engine.can_redo(),
+                    http::json_escape(&deck_title(session)),
                 )
             }
             None => r#"{"open":false,"path":"","slide_count":0}"#.to_string(),
@@ -3559,6 +3683,67 @@ mod tests {
         assert!(UI_HTML.contains(r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#));
         assert!(UI_HTML.contains(r#"title: "This file was changed somewhere else","#));
         assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
+    }
+
+    /// **The name at the top renames the presentation.** A deck with a
+    /// file has the file renamed where it is and is saved there from then
+    /// on; a name already taken, or one Windows cannot have, is refused and
+    /// nothing moves; a new deck keeps the name for its first save.
+    /// Downloads are named after the title.
+    #[test]
+    fn the_name_at_the_top_renames_the_presentation() {
+        let _guard = lock_globals();
+        let data = RecentDir::new("rename");
+        let port = start_test_server();
+        let dir = std::env::temp_dir().join(format!("xenon-rename-{}-{port}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("talk.pptx");
+        std::fs::copy(corpus("one-title.pptx"), &file).expect("copy");
+        let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
+        open_deck(&file.to_string_lossy()).expect("open");
+        assert!(state().contains(r#""title":"talk""#), "{}", state());
+
+        // Renamed: the file moves, the deck follows it, saves go there.
+        let (code, body) = http_post(port, "/api/rename", "  Solar tour.pptx ");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let renamed = dir.join("Solar tour.pptx");
+        assert!(renamed.is_file() && !file.exists());
+        assert!(state().contains(r#""title":"Solar tour""#), "{}", state());
+        http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+        assert_eq!(http_post(port, "/api/save/here", "").0, 200);
+        assert!(!file.exists(), "nothing is written under the old name");
+        let recents = String::from_utf8_lossy(&http_call(port, "GET", "/api/recent").1).into_owned();
+        assert!(recents.contains("Solar tour.pptx") && !recents.contains("talk.pptx"), "{recents}");
+
+        // A name already there, or one Windows cannot have: refused, unmoved.
+        std::fs::copy(corpus("one-title.pptx"), dir.join("taken.pptx")).expect("copy");
+        let (code, body) = http_post(port, "/api/rename", "taken");
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&body));
+        for bad in ["a/b", "what?", "", "   ", "CON", "x:y"] {
+            assert_eq!(http_post(port, "/api/rename", bad).0, 400, "{bad:?}");
+        }
+        assert!(renamed.is_file());
+        assert!(state().contains(r#""title":"Solar tour""#), "{}", state());
+
+        // A new deck keeps its name for the first save.
+        assert_eq!(http_post(port, "/api/new", "").0, 200);
+        assert_eq!(http_post(port, "/api/rename", "Fresh ideas").0, 200);
+        assert!(state().contains(r#""title":"Fresh ideas""#), "{}", state());
+
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The page: the name is a field; downloads and a first save take it.
+        for needle in [
+            r#"<input id="deckName" type="text""#,
+            r#"res = await fetch("/api/rename", { method: "POST", body: wanted });"#,
+            r#"const leaf = deckTitle ? deckTitle + ".pptx""#,
+            r#"return base + (deckTitle || "presentation") + ".pptx";"#,
+            r#"if (e.key === "Enter") { e.preventDefault(); el.blur(); }"#,
+        ] {
+            assert!(UI_HTML.contains(needle), "missing: {needle}");
+        }
     }
 
     /// **Shapes line up while they are dragged.** A moving shape's edges
