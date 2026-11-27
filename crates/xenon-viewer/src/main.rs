@@ -3561,6 +3561,35 @@ mod tests {
         assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
     }
 
+    /// **Shapes line up while they are dragged.** A moving shape's edges
+    /// and middle are held to the slide's edges and middle and to every
+    /// other shape's, within a few pixels; thin lines show what it lined up
+    /// with while it is held, and go when it is let go. Alt moves freely.
+    #[test]
+    fn shapes_line_up_while_they_are_dragged() {
+        for needle in [
+            r#"<div id="guides" aria-hidden="true"></div>"#,
+            "const GUIDE_SNAP_PX = 6;",
+            "  if (!d.mode) snapMove(d);
+  paintDrag();",
+            "  if (d.alt || slideCx <= 0 || slideCy <= 0) return;",
+            "const out = [{ at: 0, by: null }, { at: size / 2, by: null }, { at: size, by: null }];",
+            "d.dx += nearestLineUp(before, xs, \"x\", reachX);",
+            "  paintFrame();
+  paintGuides(d.guides);
+}",
+            "  if (!d) return;
+  paintGuides(null);
+  endTurning();",
+            "  drag = null;
+  paintGuides(null);
+  endTurning();",
+            "<td>Drag a shape</td>",
+        ] {
+            assert!(UI_HTML.contains(needle), "missing: {needle}");
+        }
+    }
+
     /// **A slide is dragged to its place in the strip.** Pressing on a
     /// slide and moving picks it up; letting go moves it there with one
     /// `reorder_slide`, which Ctrl+Z undoes. The strip's pictures move with

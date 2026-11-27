@@ -1045,6 +1045,13 @@
   #canvasWrap { position: relative; display: inline-block; max-width: 100%; max-height: 100%; line-height: 0; }
   #canvasWrap[hidden] { display: none; }
   #overlay { position: absolute; inset: 0; pointer-events: none; }
+  /* Line-up guides: thin lines that show, while a shape is dragged, what
+     it has lined up with -- the middle or edge of the slide, or an edge or
+     middle of another shape. */
+  #guides { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+  #guides .guide { position: absolute; background: #ff4fa3; }
+  #guides .guide.v { width: 1px; margin-left: -0.5px; }
+  #guides .guide.h { height: 1px; margin-top: -0.5px; }
   /* Nothing is drawn over a shape until the pointer is on it or it is
      selected: the overlay is always there now, and a slide being read
      should look like the slide. */
@@ -1751,6 +1758,7 @@
       <img id="slide" alt="" hidden draggable="false">
       <!-- Chrome, never picture: see #overlay in the stylesheet. -->
       <div id="overlay"></div>
+      <div id="guides" aria-hidden="true"></div>
       <div id="proofLayer" aria-hidden="true"></div>
       <div id="marquee"></div>
       <div id="drawLayer" hidden><div id="rubber"></div></div>
@@ -2678,6 +2686,7 @@
         <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate the selected shapes</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
         <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
+        <tr><td>Drag a shape</td><td>Lines show when it lines up with the middle or edge of the slide or another shape, and it snaps there (hold <kbd>Alt</kbd> to move freely)</td></tr>
         <tr><td><kbd>Del</kbd></td><td>Delete the selected shape</td></tr>
         <tr><td>Red or blue line</td><td>A spelling or grammar mistake: click the words for the fix. The lines never show when presenting.</td></tr>
         <tr><td><kbd>e</kbd></td><td>Open the options for what is selected</td></tr>
@@ -8039,6 +8048,7 @@ function endTurning() {
 /// Esc while dragging: everything back where it was.
 function cancelDrag() {
   drag = null;
+  paintGuides(null);
   endTurning();
   proofMoving = null;
   setTimeout(() => { hitPress = false; }, 0);
@@ -8338,7 +8348,126 @@ function dragMove(e) {
   d.moved = true;
   d.dx = dx / d.w * slideCx;
   d.dy = dy / d.h * slideCy;
+  // A shape being moved lines up with the slide and the shapes on it.
+  if (!d.mode) snapMove(d);
   paintDrag();
+}
+
+// --- Line-up guides -----------------------------------------------------------
+//
+// While shapes are dragged, an edge or the middle of what is being moved
+// that comes within a few pixels of the slide's edge or middle, or of an
+// edge or middle of another shape, jumps onto it, and a thin line shows
+// what it lined up with. Alt moves freely. The lines are only there while
+// the shape is held.
+
+/// How near, in pixels on the screen, an edge has to come to be held.
+const GUIDE_SNAP_PX = 6;
+
+/// The upright box a shape takes up on the slide, turned or not.
+function outerBox(it) {
+  const c = centreOf(it);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    const v = it.deg ? turned(sx * it.ext.cx / 2, sy * it.ext.cy / 2, it.deg) : { x: sx * it.ext.cx / 2, y: sy * it.ext.cy / 2 };
+    x0 = Math.min(x0, c.x + v.x); x1 = Math.max(x1, c.x + v.x);
+    y0 = Math.min(y0, c.y + v.y); y1 = Math.max(y1, c.y + v.y);
+  }
+  return { x0, y0, x1, y1 };
+}
+
+/// What a moving box can line up with, across (`x`) or down (`y`): the
+/// slide's two edges and middle, and every other shape's.
+function guideTargets(others, axis) {
+  const [lo, hi, size] = axis === "x" ? ["x0", "x1", slideCx] : ["y0", "y1", slideCy];
+  const out = [{ at: 0, by: null }, { at: size / 2, by: null }, { at: size, by: null }];
+  for (const b of others) {
+    out.push({ at: b[lo], by: b }, { at: (b[lo] + b[hi]) / 2, by: b }, { at: b[hi], by: b });
+  }
+  return out;
+}
+
+/// The nearest line-up within reach, as the distance to move by.
+function nearestLineUp(box, targets, axis, reach) {
+  const [lo, hi] = axis === "x" ? ["x0", "x1"] : ["y0", "y1"];
+  const mine = [box[lo], (box[lo] + box[hi]) / 2, box[hi]];
+  let best = null;
+  for (const t of targets) {
+    for (const m of mine) {
+      const by = t.at - m;
+      if (Math.abs(by) <= reach && (best === null || Math.abs(by) < Math.abs(best))) best = by;
+    }
+  }
+  return best || 0;
+}
+
+/// Move the drag onto the nearest line-ups and note the lines to show.
+function snapMove(d) {
+  d.guides = [];
+  if (d.alt || slideCx <= 0 || slideCy <= 0) return;
+  const ids = new Set(d.items.map((it) => it.id));
+  if (!d.others) {
+    // Fixed for the drag: the shapes that stay where they are.
+    d.others = slideShapes
+      .filter((s) => s.depth === 0 && !ids.has(s.id) && !(s.info && s.info.hidden))
+      .map((s) => boxOf(s.id)).filter(Boolean).map(outerBox)
+      .filter((b) => b.x1 - b.x0 > 0 || b.y1 - b.y0 > 0);
+  }
+  const union = () => {
+    const all = d.items.map((it) => outerBox(draggedBox(it, d)));
+    return {
+      x0: Math.min(...all.map((b) => b.x0)), y0: Math.min(...all.map((b) => b.y0)),
+      x1: Math.max(...all.map((b) => b.x1)), y1: Math.max(...all.map((b) => b.y1)),
+    };
+  };
+  const reachX = GUIDE_SNAP_PX / d.w * slideCx, reachY = GUIDE_SNAP_PX / d.h * slideCy;
+  const xs = guideTargets(d.others, "x"), ys = guideTargets(d.others, "y");
+  const before = union();
+  d.dx += nearestLineUp(before, xs, "x", reachX);
+  d.dy += nearestLineUp(before, ys, "y", reachY);
+  // Every line-up the box now sits on, merged into one line per place.
+  const box = union();
+  const lines = new Map();
+  const note = (axis, at, from, to) => {
+    const key = axis + Math.round(at);
+    const had = lines.get(key);
+    if (had) { had.from = Math.min(had.from, from); had.to = Math.max(had.to, to); }
+    else lines.set(key, { axis, at, from, to });
+  };
+  const near = (a, b, reach) => Math.abs(a - b) <= reach / 6;
+  for (const [axis, targets, reach, lo, hi, across0, across1, size] of [
+    ["x", xs, reachX, "x0", "x1", "y0", "y1", slideCy],
+    ["y", ys, reachY, "y0", "y1", "x0", "x1", slideCx],
+  ]) {
+    const mine = [box[lo], (box[lo] + box[hi]) / 2, box[hi]];
+    for (const t of targets) {
+      if (!mine.some((m) => near(m, t.at, reach))) continue;
+      if (t.by) note(axis, t.at, Math.min(box[across0], t.by[across0]), Math.max(box[across1], t.by[across1]));
+      else note(axis, t.at, 0, size);
+    }
+  }
+  d.guides = [...lines.values()];
+}
+
+/// Show the line-up guides a drag has, or none.
+function paintGuides(guides) {
+  const layer = $("guides");
+  if (!layer) return;
+  const kids = (guides || []).map((g) => {
+    const el = document.createElement("div");
+    el.className = "guide " + (g.axis === "x" ? "v" : "h");
+    if (g.axis === "x") {
+      el.style.left = (100 * g.at / slideCx) + "%";
+      el.style.top = (100 * g.from / slideCy) + "%";
+      el.style.height = (100 * (g.to - g.from) / slideCy) + "%";
+    } else {
+      el.style.top = (100 * g.at / slideCy) + "%";
+      el.style.left = (100 * g.from / slideCx) + "%";
+      el.style.width = (100 * (g.to - g.from) / slideCx) + "%";
+    }
+    return el;
+  });
+  layer.replaceChildren(...kids);
 }
 
 /// Show the dragged boxes where the drag has taken them so far.
@@ -8352,6 +8481,7 @@ function paintDrag() {
     placeBox(el, now, now.ext.cy < slideCy / 100, now.ext.cx < slideCx / 100);
   }
   paintFrame();
+  paintGuides(d.guides);
 }
 
 async function dragEnd() {
@@ -8364,6 +8494,7 @@ async function dragEnd() {
   const d = drag;
   drag = null;
   if (!d) return;
+  paintGuides(null);
   endTurning();
   setTimeout(() => { hitPress = false; }, 0);
   if (d.toggle) return;
