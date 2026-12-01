@@ -4,6 +4,12 @@
 
 use xenon_ui::PAGE;
 
+/// The text of one function of the page's script, by its opening line
+/// (`"function showSlide(n) {"`).
+fn body(start: &str) -> &'static str {
+    xenon_ui::function_body(start).unwrap_or_else(|| panic!("{start} is in the page"))
+}
+
 /// **Shapes line up while they are dragged.** A moving shape's edges
 /// and middle are held to the slide's edges and middle and to every
 /// other shape's, within a few pixels; thin lines show what it lined up
@@ -143,13 +149,6 @@ fn the_format_bar_offers_the_everyday_controls_through_engine_ops() {
 /// engine's.
 #[test]
 fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
-    fn body(start: &str) -> &'static str {
-        let rest = PAGE
-            .split(start)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{start} is in the page"));
-        rest.split("\n}\n").next().expect("a closed body")
-    }
     assert_eq!(
         PAGE.matches(r#"<div id="typeBox" contenteditable="true""#)
             .count(),
@@ -231,13 +230,6 @@ fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
 /// thumbnail fades in only where there was no picture before.
 #[test]
 fn an_edit_redraws_in_place_without_a_blink() {
-    fn body(start: &str) -> &'static str {
-        let rest = PAGE
-            .split(start)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{start} is in the page"));
-        rest.split("\n}\n").next().expect("a closed body")
-    }
     // The slide: turned to, it fades up; drawn again, it does not.
     let show = body("async function showSlide(n) {");
     assert!(show.contains("const refresh = !movedSlide && !img.hidden && !!img.dataset.url;"));
@@ -758,4 +750,196 @@ fn the_three_tabs_are_dropdowns_on_the_bar_and_there_is_no_side_panel() {
         r#"for (const b of document.querySelectorAll(".optBtn")) {
   b.addEventListener("click", () => openOptions(b.dataset.opt));"#
     ));
+}
+
+/// **What is typed keeps its look while it is typed, and typing never
+/// stalls.** Reported in so many words: "while I am ACTIVELY typing in
+/// a text box any sort of edits like color or bullet points get removed
+/// but once I stop typing it reverts back and does this weird freeze
+/// each time". Both had one cause. The field was a plain text box,
+/// which can show no formatting; to let the formatting be seen at all,
+/// every pause had the engine draw the slide again underneath it --
+/// the stall -- and the next keystroke covered it up again.
+///
+/// Now the field itself is dressed from the engine's report (size,
+/// weight, slant, underline, strikethrough, colour, font, alignment,
+/// bullets); what is typed and what is formatted go to the engine
+/// without a redraw; and the slide is drawn once, when the typing
+/// ends. A new line takes the bullet and the font of the line above.
+#[test]
+fn text_keeps_its_look_while_typed_and_the_slide_is_drawn_once_at_the_end() {
+    let dress = body("function dressText(el, props, unit, face, decorate) {");
+    for needed in [
+        "el.style.fontSize",
+        "el.style.fontWeight",
+        "el.style.fontStyle",
+        "el.style.color",
+        "el.style.fontFamily",
+        r#"lines.push("underline")"#,
+        r#"lines.push("line-through")"#,
+    ] {
+        assert!(dress.contains(needed), "the field shows {needed}");
+    }
+    let blocks = body("function typeBlocksFor(model) {");
+    assert!(blocks.contains("line.style.textAlign"), "alignment");
+    assert!(
+        blocks.contains("p.bullet") && blocks.contains("bulletMark(bullet.char)"),
+        "bullets"
+    );
+    assert!(
+        blocks.contains("r.typeface || face"),
+        "each run in its own font"
+    );
+
+    // Typing and formatting reach the engine without the slide being
+    // drawn again...
+    let commit = body("async function commitTyping(t, value) {");
+    assert!(commit.contains(r#"await sendTxn(ops, "set_run_text", t.group)"#));
+    let flush = body("function flushSession(t) {");
+    for quiet in [commit, flush] {
+        for redraw in ["postEdit(", "showSlide(", "refreshAfterEdits("] {
+            assert!(
+                !quiet.contains(redraw),
+                "a commit of typing must not {redraw}"
+            );
+        }
+    }
+    let edit = body("async function textEdit(ops, label) {");
+    assert!(
+        edit.contains("if (!t) return postEdit({ ops }, label);"),
+        "not typing: the usual redraw"
+    );
+    assert!(
+        edit.contains("await sendTxn(ops, label, t.group)"),
+        "typing: quietly"
+    );
+    // ...which `sendTxn` really does not do.
+    let send = body("async function sendTxn(ops, label, group) {");
+    assert!(!send.contains("showSlide(") && !send.contains("loadShapes("));
+    // ...and it is drawn once, at the end, before the field goes away.
+    let stop = body("async function stopTyping() {");
+    assert_eq!(stop.matches("await refreshAfterEdits();").count(), 1);
+    let drawn = stop
+        .find("await refreshAfterEdits();")
+        .expect("the one redraw");
+    let hidden = stop
+        .find(r#"$("typeLayer").hidden = true;"#)
+        .expect("the field is taken away");
+    assert!(
+        drawn < hidden,
+        "the picture is right before the field stops covering it"
+    );
+
+    // A commit and a change of formatting take turns on one session.
+    assert!(body("function inSession(t, fn) {").contains("t.queue.then(fn)"));
+    for job in [
+        "async function barRuns(",
+        "async function barParas(",
+        "async function barToggle(",
+        "async function barStrike(",
+    ] {
+        assert!(
+            body(job).contains("await textJob(async () => {"),
+            "{job} runs in the session's turn"
+        );
+    }
+
+    // A new line takes the bullet and the font of the line above it.
+    let ops = body("function typingOps(id, model, value, face) {");
+    assert!(ops.contains("set_paragraph_bullet: { target: `${id}:p${at}`, bullet }"));
+    assert!(ops.contains("set_run_font: { target: `${id}:p${at}:r0`, typeface: font }"));
+}
+
+/// **With only a caret, formatting is for what is typed next; with a
+/// selection, for the selection; never for the whole box.** Reported:
+/// "when I press bold, or any other one of those editing features they
+/// apply to all of the text in the textbox, it should only be applied
+/// to what's highlighted by the user or if the user presses one of the
+/// buttons, whatever they type next will have that feature applied".
+///
+/// The change waits in a pending piece at the caret, dressed as the
+/// next letters will look; when the typing is sent, each pending piece
+/// that was typed in gets its formatting as ops on exactly those
+/// characters. And the highlighter, also reported as not working, is
+/// shown: in the field from the engine's report, and on the slide by
+/// the engine's renderer.
+#[test]
+fn with_only_a_caret_formatting_is_for_what_is_typed_next() {
+    // Every character-formatting entry point asks the caret first, and
+    // only formats existing text when there is a selection to format.
+    for (entry, first) in [
+        (
+            "async function barRuns(op, fieldsFor) {",
+            "if (pendAtCaret(op, fieldsFor)) return;",
+        ),
+        (
+            "async function barToggle(field) {",
+            r#"if (pendAtCaret("set_run_style", (r) => ({ [field]: !isOn(r) }))) return;"#,
+        ),
+        (
+            "async function barStrike() {",
+            r#"if (pendAtCaret("set_run_strike","#,
+        ),
+    ] {
+        let f = body(entry);
+        let pend = f
+            .find(first)
+            .unwrap_or_else(|| panic!("{entry} asks the caret: {first}"));
+        let job = f
+            .find("await textJob(async () => {")
+            .expect("then formats the selection");
+        assert!(
+            pend < job,
+            "{entry}: the caret is asked before any text is touched"
+        );
+    }
+    let pend = body("function pendAtCaret(op, fieldsFor) {");
+    assert!(
+        pend.contains("if (from !== to) return false;"),
+        "a selection is not pending: it is formatted"
+    );
+    assert!(
+        !pend.contains("await "),
+        "in place before the keyboard goes back to the field"
+    );
+    // The whole-box fallback is gone from the character path.
+    let targets = body("async function barTargets() {");
+    assert!(targets.contains("if (to > from) return rangeTargets(t.id, model, from, to);"));
+
+    // What a typed-in pending piece is owed is paid as ops on exactly
+    // its characters, after the text itself is in, in the same turn.
+    let settle = body("async function settleTyping(t) {");
+    let commit = settle
+        .find("await commitTyping(t, value);")
+        .expect("the text first");
+    let pay = settle
+        .find("await applyPend(t, piece);")
+        .expect("then the formatting");
+    assert!(commit < pay);
+    assert!(settle.contains("const owed = pendRanges(t);"));
+    // Whatever is about to rebuild the field from the engine's text
+    // settles first, or a typed-in pending piece would lose its look.
+    assert!(body("function flushSession(t) {").contains("await settleTyping(t);"));
+    assert!(body("async function barTargets() {").contains("await settleTyping(t);"));
+    let apply = body("async function applyPend(t, piece) {");
+    assert!(apply.contains("rangeTargets(t.id, t.base, piece.from, piece.to)"));
+    assert!(
+        apply.contains("const ops = [...targets.pre];"),
+        "the splits ride in front"
+    );
+    assert!(
+        apply.contains("await sendTxn(ops,"),
+        "quietly, like the typing it belongs to"
+    );
+    // An unused pending piece reaches nothing.
+    assert!(PAGE
+        .contains("if (shownLength(span) === 0 && !span.contains(sel.anchorNode)) span.remove();"));
+
+    // Highlight is shown in the field...
+    assert!(body("function typeBlocksFor(model) {")
+        .contains(r##"if (r.highlight) piece.style.backgroundColor = "#" + r.highlight;"##));
+    assert!(
+        !PAGE.contains("letter spacing, highlight,"),
+        "and no longer listed as a thing the preview lacks"
+    );
 }

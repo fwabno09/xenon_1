@@ -245,128 +245,159 @@ impl Scan<'_> {
     }
 
     fn word_rules(&mut self, i: usize) {
-        let words = self.words;
-        let text = self.text;
-        let w = &words[i];
-        let key = w.key.as_str();
-        let before = self.before(i).to_string();
-        let before = before.as_str();
-        let joined = self.joined(i);
-
-        if key == "i" && w.text == "i" {
-            let next = if joined { self.key(i + 1) } else { "" };
-            let alone = text[..w.start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| is_blank(c) || c == '\u{201c}')
-                && text[w.end..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| is_blank(c) || ",!?".contains(c));
-            if alone && ((next.len() > 1 && !listed("and or", next)) || before == "and") {
-                self.mark(
-                    w.start,
-                    w.end,
-                    "The word \u{201c}I\u{201d} is always a capital",
-                    &["I"],
-                );
-            }
-        }
-
-        // Everything below is about this word and the one after it.
-        if !joined {
+        self.lone_i(i);
+        // Everything else is about this word and the one after it. The
+        // first rule that marks something ends the look at this pair.
+        if !self.joined(i) {
             return;
         }
-        let n = &words[i + 1];
-        let next = n.key.as_str();
+        let _marked = self.repeated_word(i)
+            || self.article(i)
+            || self.subject_and_verb(i)
+            || self.verb_form(i)
+            || self.double_comparison(i)
+            || self.confused_word(i);
+    }
 
-        if key == next && key.chars().count() > 1 {
-            let may_repeat = listed(
-                "that had bye very really so blah ha no knock hear yada",
-                key,
+    /// "i" standing alone is the pronoun, and wants its capital.
+    fn lone_i(&mut self, i: usize) {
+        let (words, text) = (self.words, self.text);
+        let w = &words[i];
+        if w.key != "i" || w.text != "i" {
+            return;
+        }
+        let before = self.before(i).to_string();
+        let next = if self.joined(i) { self.key(i + 1) } else { "" };
+        let alone = text[..w.start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| is_blank(c) || c == '\u{201c}')
+            && text[w.end..]
+                .chars()
+                .next()
+                .is_none_or(|c| is_blank(c) || ",!?".contains(c));
+        if alone && ((next.len() > 1 && !listed("and or", next)) || before == "and") {
+            self.mark(
+                w.start,
+                w.end,
+                "The word \u{201c}I\u{201d} is always a capital",
+                &["I"],
             );
-            let name =
-                w.text.starts_with(char::is_uppercase) && n.text.starts_with(char::is_uppercase);
-            if !may_repeat && !name {
-                self.mark(w.start, n.end, "Repeated word", &[w.text]);
-                return;
-            }
         }
+    }
 
-        if key == "a" || key == "an" {
-            // A capital "A" is the article only at the start of a sentence;
-            // elsewhere it is a label ("Plan A includes").
-            let article = w.text.starts_with('a') || self.clause_start(i);
-            let label = key == "a" && listed("is are was and or in on of at as if", next);
-            if article && !label {
-                if let Some(right) = article_for(n.text).filter(|right| *right != key) {
-                    let fix = format!("{right}{}", &text[w.end..n.end]);
-                    self.swap(i, i + 1, "Use \u{201c}a\u{201d} before a consonant sound and \u{201c}an\u{201d} before a vowel sound", &fix);
-                    return;
-                }
-            }
+    /// The same word twice ("the the"), unless it is one that repeats or a
+    /// name.
+    fn repeated_word(&mut self, i: usize) -> bool {
+        let words = self.words;
+        let (w, n) = (&words[i], &words[i + 1]);
+        let key = w.key.as_str();
+        if key != n.key.as_str() || key.chars().count() <= 1 {
+            return false;
         }
+        let may_repeat = listed(
+            "that had bye very really so blah ha no knock hear yada",
+            key,
+        );
+        let name = w.text.starts_with(char::is_uppercase) && n.text.starts_with(char::is_uppercase);
+        if may_repeat || name {
+            return false;
+        }
+        self.mark(w.start, n.end, "Repeated word", &[w.text]);
+        true
+    }
 
+    /// "a" before a vowel sound, "an" before a consonant sound.
+    fn article(&mut self, i: usize) -> bool {
+        let (words, text) = (self.words, self.text);
+        let (w, n) = (&words[i], &words[i + 1]);
+        let (key, next) = (w.key.as_str(), n.key.as_str());
+        if key != "a" && key != "an" {
+            return false;
+        }
+        // A capital "A" is the article only at the start of a sentence;
+        // elsewhere it is a label ("Plan A includes").
+        let article = w.text.starts_with('a') || self.clause_start(i);
+        let label = key == "a" && listed("is are was and or in on of at as if", next);
+        if !article || label {
+            return false;
+        }
+        let Some(right) = article_for(n.text).filter(|right| *right != key) else {
+            return false;
+        };
+        let fix = format!("{right}{}", &text[w.end..n.end]);
+        self.swap(
+            i,
+            i + 1,
+            "Use \u{201c}a\u{201d} before a consonant sound and \u{201c}an\u{201d} before a vowel sound",
+            &fix,
+        );
+        true
+    }
+
+    /// A subject that opens a clause, and the verb after it.
+    fn subject_and_verb(&mut self, i: usize) -> bool {
+        let words = self.words;
+        let (w, n) = (&words[i], &words[i + 1]);
+        let (key, next) = (w.key.as_str(), n.key.as_str());
         // "and it have": after "and", "it" opens a clause ("Tom and he
         // have" does not, so only "it").
-        let subject = self.clause_start(i) || (key == "it" && before == "and");
-        if subject {
-            let table = match key {
-                "everyone" | "everybody" | "nobody" | "someone" => Some(AFTER_SINGULAR),
-                _ if listed(ONE_PLANET, key) && w.text.starts_with(char::is_uppercase) => {
-                    Some(AFTER_SINGULAR)
-                }
-                "he" | "she" | "it" => Some(AFTER_HE),
-                "they" | "we" | "you" => Some(AFTER_THEY),
-                // "World War I is" has a name before it, so never gets here.
-                "i" if w.text == "I" => Some(AFTER_I),
-                _ => None,
-            };
-            if let Some(right) = table.and_then(|table| paired(table, next)) {
-                self.swap(
-                    i + 1,
-                    i + 1,
-                    "The verb doesn\u{2019}t agree with its subject",
-                    right,
-                );
-                return;
-            }
-            let pronoun = match (key, next) {
-                ("these" | "those", "is") => Some("are"),
-                ("these" | "those", "was") => Some("were"),
-                ("this", "are") => Some("is"),
-                _ => None,
-            };
-            if let Some(right) = pronoun {
-                self.swap(
-                    i + 1,
-                    i + 1,
-                    "The verb doesn\u{2019}t agree with its subject",
-                    right,
-                );
-                return;
-            }
-            let plural_after = i + 2 < words.len()
-                && self.joined(i + 1)
-                && listed(
-                    "many several two three four five six seven eight nine ten",
-                    self.key(i + 2),
-                );
-            if self.opening_rules(i) {
-                return;
-            }
-            if key == "there" && plural_after && (next == "is" || next == "was") {
-                let right = if next == "is" { "are" } else { "were" };
-                self.swap(
-                    i + 1,
-                    i + 1,
-                    "Use a plural verb with more than one thing",
-                    right,
-                );
-                return;
-            }
+        let subject = self.clause_start(i) || (key == "it" && self.before(i) == "and");
+        if !subject {
+            return false;
         }
+        let table = match key {
+            "everyone" | "everybody" | "nobody" | "someone" => Some(AFTER_SINGULAR),
+            _ if listed(ONE_PLANET, key) && w.text.starts_with(char::is_uppercase) => {
+                Some(AFTER_SINGULAR)
+            }
+            "he" | "she" | "it" => Some(AFTER_HE),
+            "they" | "we" | "you" => Some(AFTER_THEY),
+            // "World War I is" has a name before it, so never gets here.
+            "i" if w.text == "I" => Some(AFTER_I),
+            _ => None,
+        };
+        let pronoun = match (key, next) {
+            ("these" | "those", "is") => Some("are"),
+            ("these" | "those", "was") => Some("were"),
+            ("this", "are") => Some("is"),
+            _ => None,
+        };
+        if let Some(right) = table.and_then(|table| paired(table, next)).or(pronoun) {
+            self.swap(
+                i + 1,
+                i + 1,
+                "The verb doesn\u{2019}t agree with its subject",
+                right,
+            );
+            return true;
+        }
+        let plural_after = i + 2 < words.len()
+            && self.joined(i + 1)
+            && listed(
+                "many several two three four five six seven eight nine ten",
+                self.key(i + 2),
+            );
+        if self.opening_rules(i) {
+            return true;
+        }
+        if key == "there" && plural_after && (next == "is" || next == "was") {
+            let right = if next == "is" { "are" } else { "were" };
+            self.swap(
+                i + 1,
+                i + 1,
+                "Use a plural verb with more than one thing",
+                right,
+            );
+            return true;
+        }
+        false
+    }
 
+    /// The form of a verb after "could", "have" and "did".
+    fn verb_form(&mut self, i: usize) -> bool {
+        let words = self.words;
+        let (key, next) = (words[i].key.as_str(), words[i + 1].key.as_str());
         if listed("could should would must might", key) && next == "of" {
             let of_course = i + 2 < words.len() && self.key(i + 2) == "course";
             if !of_course {
@@ -376,7 +407,7 @@ impl Scan<'_> {
                     "\u{201c}Have\u{201d} is meant here, not \u{201c}of\u{201d}",
                     "have",
                 );
-                return;
+                return true;
             }
         }
         if listed("have has had having haven't hasn't hadn't", key) {
@@ -387,10 +418,10 @@ impl Scan<'_> {
                     "Wrong form of the verb after \u{201c}have\u{201d}",
                     right,
                 );
-                return;
+                return true;
             }
         }
-        if key == "didn't" || (key == "not" && before == "did") {
+        if key == "didn't" || (key == "not" && self.before(i) == "did") {
             if let Some(right) = paired(AFTER_DID, next) {
                 self.swap(
                     i + 1,
@@ -398,23 +429,40 @@ impl Scan<'_> {
                     "Use the basic form of the verb after \u{201c}did\u{201d}",
                     right,
                 );
-                return;
+                return true;
             }
         }
-        if (key == "more" && listed(DOUBLE_COMPARATIVE, next))
-            || (key == "most" && listed(DOUBLE_SUPERLATIVE, next))
-        {
-            // "many more smaller moons" counts them; it does not compare.
-            let counting = listed(
-                "many some several few any no two three four five six ten hundreds thousands",
-                before,
-            );
-            if !counting {
-                self.swap(i, i + 1, "This is already a comparison", next);
-                return;
-            }
-        }
+        false
+    }
 
+    /// "more better", "most fastest": the comparison is already made.
+    fn double_comparison(&mut self, i: usize) -> bool {
+        let words = self.words;
+        let (key, next) = (words[i].key.as_str(), words[i + 1].key.as_str());
+        let doubled = (key == "more" && listed(DOUBLE_COMPARATIVE, next))
+            || (key == "most" && listed(DOUBLE_SUPERLATIVE, next));
+        if !doubled {
+            return false;
+        }
+        // "many more smaller moons" counts them; it does not compare.
+        let counting = listed(
+            "many some several few any no two three four five six ten hundreds thousands",
+            self.before(i),
+        );
+        if counting {
+            return false;
+        }
+        self.swap(i, i + 1, "This is already a comparison", next);
+        true
+    }
+
+    /// Words that sound alike or are mixed up: your / you're, its / it's,
+    /// their / there / they're, to / too, then / than, much / many, less /
+    /// fewer.
+    fn confused_word(&mut self, i: usize) -> bool {
+        let words = self.words;
+        let (key, next) = (words[i].key.as_str(), words[i + 1].key.as_str());
+        let before = self.before(i);
         let confusion: Option<(usize, &'static str, &'static str)> = match (key, next) {
             ("your", "welcome" | "going" | "not" | "being" | "doing" | "a" | "an" | "the") => {
                 Some((
@@ -471,9 +519,11 @@ impl Scan<'_> {
             }
             _ => None,
         };
-        if let Some((at, right, message)) = confusion {
-            self.swap(at, at, message, right);
-        }
+        let Some((at, right, message)) = confusion else {
+            return false;
+        };
+        self.swap(at, at, message, right);
+        true
     }
 
     /// Rules for the first words of a clause, `i` being the first and

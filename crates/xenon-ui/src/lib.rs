@@ -135,3 +135,15 @@ pub const FAVICON_SVG: &str = concat!(
     r##"stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
     r##"</svg>"##
 );
+
+/// The text of one function of the page's script: from just after its
+/// opening line `start` (`"function showSlide(n) {"`) to the line that
+/// closes it. `None` when the page has no such line.
+///
+/// For the tests that pin how a feature is built -- this crate's own and
+/// the viewer's -- so that each does not carry its own copy of the search.
+#[must_use]
+pub fn function_body(start: &str) -> Option<&'static str> {
+    let rest = PAGE.split(start).nth(1)?;
+    rest.split("\n}\n").next()
+}

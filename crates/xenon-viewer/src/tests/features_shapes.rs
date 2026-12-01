@@ -501,13 +501,6 @@ fn a_picture_can_be_selected_moved_and_resized() {
 /// group. A piece of a group is typed in by double-clicking it.
 #[test]
 fn tables_and_charts_move_as_one() {
-    fn body(start: &str) -> &'static str {
-        let rest = UI_HTML
-            .split(start)
-            .nth(1)
-            .unwrap_or_else(|| panic!("{start} is in the page"));
-        rest.split("\n}\n").next().expect("a closed body")
-    }
     // One box per top-level object.
     assert!(body("function paintOverlay() {").contains("if (s.depth !== 0) continue;"));
     // Insert builds one group, and selects it.

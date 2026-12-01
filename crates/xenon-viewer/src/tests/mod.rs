@@ -60,6 +60,13 @@ fn exclusive() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The text of one function of the page's script, by its opening line
+/// (`"function showSlide(n) {"`): what the tests that pin how a feature is
+/// built read.
+fn body(start: &str) -> &'static str {
+    xenon_ui::function_body(start).unwrap_or_else(|| panic!("{start} is in the page"))
+}
+
 fn corpus(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")

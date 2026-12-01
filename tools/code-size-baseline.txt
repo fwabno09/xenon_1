@@ -134,9 +134,6 @@ fn 109 crates/xenon-raster/src/render.rs::paint_outer_shadow
 fn 410 crates/xenon-raster/src/render.rs::paint_scene
 fn 210 crates/xenon-raster/src/wmf.rs::decode_wmf
 fn 126 crates/xenon-ui/page/js/keyboard.js::document.addEventListener("keydown", (e) => {
-fn 214 crates/xenon-viewer/src/grammar.rs::word_rules
-fn 137 crates/xenon-viewer/src/tests/features_text.rs::text_keeps_its_look_while_typed_and_the_slide_is_drawn_once_at_the_end
-fn 121 crates/xenon-viewer/src/tests/features_text.rs::with_only_a_caret_formatting_is_for_what_is_typed_next
 fn 118 crates/xenon-xml/src/rawtree.rs::parse
 fn 128 tools/sbom-gen/src/lib.rs::parse_assets_lock
 fn 138 tools/sbom-gen/src/lib.rs::parse_dependency_manifest
