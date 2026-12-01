@@ -20,7 +20,6 @@ file 2530 crates/xenon-core/src/shape_kind.rs
 file 6854 crates/xenon-core/src/text.rs
 file 12073 crates/xenon-core/src/theme.rs
 file 1297 crates/xenon-core/src/theme_apply.rs
-file 6552 crates/xenon-core/src/transaction.rs
 file 2946 crates/xenon-core/src/verify.rs
 file 2375 crates/xenon-core/tests/edit_e2e.rs
 file 10187 crates/xenon-core/tests/render_e2e.rs
@@ -62,11 +61,11 @@ fn 109 crates/xenon-core/src/text.rs::resolve_shape_text_runs
 fn 115 crates/xenon-core/src/theme.rs::collect_strokes_with_chain
 fn 109 crates/xenon-core/src/theme_apply.rs::design_master
 fn 256 crates/xenon-core/src/theme_apply.rs::themed_parts
-fn 339 crates/xenon-core/src/transaction.rs::eq
-fn 115 crates/xenon-core/src/transaction.rs::parse_op
-fn 140 crates/xenon-core/src/transaction.rs::parse_set_body_attr
-fn 123 crates/xenon-core/src/transaction.rs::parse_set_line_attr
-fn 120 crates/xenon-core/src/transaction.rs::parse_set_run_attr
+fn 115 crates/xenon-core/src/transaction/parse.rs::parse_op
+fn 123 crates/xenon-core/src/transaction/parse_shape.rs::parse_set_line_attr
+fn 140 crates/xenon-core/src/transaction/parse_text.rs::parse_set_body_attr
+fn 120 crates/xenon-core/src/transaction/parse_text.rs::parse_set_run_attr
+fn 339 crates/xenon-core/src/transaction/txn_eq.rs::eq
 fn 261 crates/xenon-core/src/verify.rs::verify_package_cancellable
 fn 105 crates/xenon-core/tests/anim_e2e.rs::real_world_poi_keyframes_slide1_resolves_target_and_normalizes_triggers
 fn 143 crates/xenon-core/tests/edit_e2e.rs::real_file_add_shape_inserts_and_renders_a_new_rectangle_on_ascii_text_pptx
