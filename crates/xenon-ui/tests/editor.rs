@@ -320,20 +320,23 @@ fn down_is_the_next_slide_and_up_the_previous() {
     ));
     assert!(PAGE.contains(r#"case "ArrowLeft": case "ArrowUp": case "PageUp": case "Backspace":"#));
     // A selected shape takes the arrows first, and a field before that.
-    let keys = PAGE
-        .split(r#"document.addEventListener("keydown", (e) => {"#)
-        .last()
-        .expect("the key handler");
+    let keys = body("function keyEditor(e) {");
     let field = keys
-        .find("e.target.isContentEditable) return;")
+        .find("e.target.isContentEditable) return true;")
         .expect("fields keep their keys");
     let nudge = keys
         .find(r#"if (selectedId && e.key.startsWith("Arrow")) {"#)
         .expect("a selected shape is moved");
     let page = keys
-        .find(r#"case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1);"#)
-        .expect("then paging");
+        .find("if (keyShortcut(e, tag)) e.preventDefault();")
+        .expect("then the keys pressed on their own");
     assert!(field < nudge && nudge < page);
+    assert!(
+        body("function keyShortcut(e, tag) {").contains(
+            r#"case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1);"#
+        ),
+        "of which paging is one"
+    );
     // And the help says so.
     assert!(PAGE.contains("<td>Previous / next slide (with nothing selected)</td>"));
 }

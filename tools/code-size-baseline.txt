@@ -133,7 +133,6 @@ fn 122 crates/xenon-raster/src/render.rs::paint_glyph_run
 fn 109 crates/xenon-raster/src/render.rs::paint_outer_shadow
 fn 410 crates/xenon-raster/src/render.rs::paint_scene
 fn 210 crates/xenon-raster/src/wmf.rs::decode_wmf
-fn 126 crates/xenon-ui/page/js/keyboard.js::document.addEventListener("keydown", (e) => {
 fn 118 crates/xenon-xml/src/rawtree.rs::parse
 fn 128 tools/sbom-gen/src/lib.rs::parse_assets_lock
 fn 138 tools/sbom-gen/src/lib.rs::parse_dependency_manifest

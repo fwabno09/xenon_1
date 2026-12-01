@@ -231,8 +231,13 @@ fn ctrl_s_saves_over_the_file_being_worked_on() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 
-    // The page: the key everywhere, typing included, and the question.
-    assert!(UI_HTML.contains(r#"if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {"#));
+    // The page: the key everywhere, typing included -- it is the first to
+    // claim a key, ahead of fields and of everything else -- and the
+    // question.
+    assert!(UI_HTML.contains("const KEY_CLAIMS = [keySave,"));
+    assert!(super::body("function keySave(e) {").contains(
+        r#"(e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s""#
+    ));
     assert!(UI_HTML.contains(
         r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#
     ));
