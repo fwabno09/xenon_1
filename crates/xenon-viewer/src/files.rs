@@ -120,23 +120,24 @@ pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
 /// thing to click on while browsing, and the picker has to stay usable.
 pub(crate) fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
     let requested = request.query.get("path").map_or("", String::as_str).trim();
+    http::respond(stream, 200, "application/json", browse_json(requested).as_bytes())
+}
 
-    let mut out = String::from(r#"{"browse_version":"0.1","roots":["#);
-    for (i, (label, path)) in browse_roots().iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
+/// The body [`serve_browse`] answers with: the roots, and -- when a folder
+/// was `requested` -- that folder as it is shown and what it holds.
+fn browse_json(requested: &str) -> String {
+    let roots = json_array(&browse_roots(), |(label, path)| {
+        format!(
             r#"{{"label":"{}","path":"{}"}}"#,
             http::json_escape(label),
             http::json_escape(path)
-        ));
-    }
-    out.push(']');
+        )
+    });
+    let mut out = format!(r#"{{"browse_version":"0.1","roots":{roots}"#);
 
     if requested.is_empty() {
         out.push_str(r#","path":"","parent":null,"dirs":[],"decks":[],"others":[]}"#);
-        return http::respond(stream, 200, "application/json", out.as_bytes());
+        return out;
     }
 
     let dir = PathBuf::from(requested);
@@ -159,27 +160,37 @@ pub(crate) fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> s
         None => out.push_str(r#","parent":null"#),
     }
 
-    let entries = match std::fs::read_dir(&shown) {
-        Ok(entries) => entries,
-        Err(e) => {
-            out.push_str(&format!(
-                r#","dirs":[],"decks":[],"others":[],"error":"{}"}}"#,
-                http::json_escape(&format!("cannot list {shown:?}: {e}"))
-            ));
-            return http::respond(stream, 200, "application/json", out.as_bytes());
-        }
-    };
+    match std::fs::read_dir(&shown) {
+        Ok(entries) => out.push_str(&listing_json(&list_folder(entries))),
+        Err(e) => out.push_str(&format!(
+            r#","dirs":[],"decks":[],"others":[],"error":"{}"}}"#,
+            http::json_escape(&format!("cannot list {shown:?}: {e}"))
+        )),
+    }
+    out
+}
 
-    // Collected then sorted: `read_dir` order is filesystem order, which is
-    // neither stable nor alphabetical, and a picker whose rows move between
-    // visits is a picker nobody trusts. `Vec` + `sort`, not a hashed
-    // container -- this workspace's determinism lint bans those outright.
-    let mut dirs: Vec<(String, String)> = Vec::new();
-    let mut decks: Vec<(String, String, u64)> = Vec::new();
-    // Presentations in a format this engine does not read. Listed, greyed,
-    // with the reason -- because the alternative is a person staring at a
-    // folder they KNOW holds their slides and being shown nothing.
-    let mut others: Vec<(String, &'static str)> = Vec::new();
+/// What a folder holds, as the picker shows it: each list sorted by name.
+#[derive(Default)]
+struct Listing {
+    /// Folders: name and full path.
+    dirs: Vec<(String, String)>,
+    /// Presentations this engine opens: name, full path and size in bytes.
+    decks: Vec<(String, String, u64)>,
+    /// Presentations in a format this engine does not read. Listed, greyed,
+    /// with the reason -- because the alternative is a person staring at a
+    /// folder they KNOW holds their slides and being shown nothing.
+    others: Vec<(String, &'static str)>,
+}
+
+/// Sort a folder's entries into what the picker lists.
+///
+/// Collected then sorted: `read_dir` order is filesystem order, which is
+/// neither stable nor alphabetical, and a picker whose rows move between
+/// visits is a picker nobody trusts. `Vec` + `sort`, not a hashed
+/// container -- this workspace's determinism lint bans those outright.
+fn list_folder(entries: std::fs::ReadDir) -> Listing {
+    let mut listing = Listing::default();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         // Dotfiles and Windows-hidden system folders are noise in a deck
@@ -190,59 +201,57 @@ pub(crate) fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> s
         }
         let full = entry.path().to_string_lossy().to_string();
         match entry.file_type() {
-            Ok(t) if t.is_dir() => dirs.push((name, full)),
+            Ok(t) if t.is_dir() => listing.dirs.push((name, full)),
             Ok(t) if t.is_file() && is_deck_name(&name) => {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                decks.push((name, full, size));
+                listing.decks.push((name, full, size));
             }
             Ok(t) if t.is_file() => {
                 if let Some(why) = unsupported_reason(&name) {
-                    others.push((name, why));
+                    listing.others.push((name, why));
                 }
             }
             _ => {}
         }
     }
-    dirs.sort_by_key(|a| a.0.to_lowercase());
-    decks.sort_by_key(|a| a.0.to_lowercase());
-    others.sort_by_key(|a| a.0.to_lowercase());
+    listing.dirs.sort_by_key(|a| a.0.to_lowercase());
+    listing.decks.sort_by_key(|a| a.0.to_lowercase());
+    listing.others.sort_by_key(|a| a.0.to_lowercase());
+    listing
+}
 
-    out.push_str(r#","dirs":["#);
-    for (i, (name, path)) in dirs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
+/// The `dirs`, `decks` and `others` members of the browse reply, and the
+/// brace that closes it.
+fn listing_json(listing: &Listing) -> String {
+    let dirs = json_array(&listing.dirs, |(name, path)| {
+        format!(
             r#"{{"name":"{}","path":"{}"}}"#,
             http::json_escape(name),
             http::json_escape(path)
-        ));
-    }
-    out.push_str(r#"],"decks":["#);
-    for (i, (name, path, size)) in decks.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
+        )
+    });
+    let decks = json_array(&listing.decks, |(name, path, size)| {
+        format!(
             r#"{{"name":"{}","path":"{}","size":{}}}"#,
             http::json_escape(name),
             http::json_escape(path),
             size
-        ));
-    }
-    out.push_str(r#"],"others":["#);
-    for (i, (name, why)) in others.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
+        )
+    });
+    let others = json_array(&listing.others, |(name, why)| {
+        format!(
             r#"{{"name":"{}","why":"{}"}}"#,
             http::json_escape(name),
             http::json_escape(why)
-        ));
-    }
-    out.push_str("]}");
-    http::respond(stream, 200, "application/json", out.as_bytes())
+        )
+    });
+    format!(r#","dirs":{dirs},"decks":{decks},"others":{others}}}"#)
+}
+
+/// `items` as a JSON array, each written by `one`.
+fn json_array<T>(items: &[T], one: impl Fn(&T) -> String) -> String {
+    let parts: Vec<String> = items.iter().map(one).collect();
+    format!("[{}]", parts.join(","))
 }
 
 /// `GET /api/recent/thumb?key=<16 hex>` -> the picture kept for that
@@ -258,4 +267,29 @@ pub(crate) fn serve_recent_thumb(stream: &mut TcpStream, request: &http::Request
         Some(png) => http::respond(stream, 200, "image/png", &png),
         None => http::respond(stream, 404, "text/plain; charset=utf-8", b"no picture"),
     }
+}
+
+/// `GET /api/recent` -> the recent list, newest first.
+pub(crate) fn serve_recent_list(stream: &mut TcpStream) -> std::io::Result<()> {
+    let body = recent::list_json(recent::data_dir().as_deref());
+    http::respond(stream, 200, "application/json", body.as_bytes())
+}
+
+/// `POST /api/recent/remove` (body = an entry's key) -> the list without
+/// it. A body that is not a key removes nothing.
+pub(crate) fn serve_recent_remove(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let key = String::from_utf8_lossy(&request.body).trim().to_string();
+    if let Some(dir) = recent::data_dir().filter(|_| recent::is_key(&key)) {
+        recent::remove(&dir, &key);
+    }
+    serve_recent_list(stream)
+}
+
+/// `POST /api/recent/clear` -> the list, now empty. The presentations
+/// themselves are not touched.
+pub(crate) fn serve_recent_clear(stream: &mut TcpStream) -> std::io::Result<()> {
+    if let Some(dir) = recent::data_dir() {
+        recent::clear(&dir);
+    }
+    serve_recent_list(stream)
 }

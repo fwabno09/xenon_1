@@ -48,7 +48,7 @@ file 1176 crates/xenon-raster/src/wmf.rs
 file 1044 crates/xenon-verify/src/contrast.rs
 file 1577 crates/xenon-verify/src/coverage.rs
 file 1115 crates/xenon-verify/src/report.rs
-file 6424 crates/xenon-viewer/src/main.rs
+file 4170 crates/xenon-viewer/src/main.rs
 file 1339 crates/xenon-wasm/src/lib.rs
 file 1943 tools/sbom-gen/src/lib.rs
 fn 101 crates/xenon-cli/src/main.rs::parse_render_args
@@ -136,9 +136,6 @@ fn 410 crates/xenon-raster/src/render.rs::paint_scene
 fn 210 crates/xenon-raster/src/wmf.rs::decode_wmf
 fn 126 crates/xenon-ui/page/js/keyboard.js::document.addEventListener("keydown", (e) => {
 fn 145 crates/xenon-viewer/src/grammar.rs::word_rules
-fn 112 crates/xenon-viewer/src/main.rs::handle
-fn 103 crates/xenon-viewer/src/main.rs::serve_browse
-fn 112 crates/xenon-viewer/src/main.rs::serve_save_to
 fn 118 crates/xenon-xml/src/rawtree.rs::parse
 fn 128 tools/sbom-gen/src/lib.rs::parse_assets_lock
 fn 138 tools/sbom-gen/src/lib.rs::parse_dependency_manifest

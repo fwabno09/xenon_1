@@ -16,7 +16,9 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::document::{serve_edit, serve_model, serve_proof};
-use crate::files::{serve_browse, serve_recent_thumb};
+use crate::files::{
+    serve_browse, serve_recent_clear, serve_recent_list, serve_recent_remove, serve_recent_thumb,
+};
 use crate::rename::serve_rename;
 use crate::render::{serve_picture_whole, serve_slide};
 use crate::save::{serve_save, serve_save_bytes, serve_save_here, serve_save_to};
@@ -25,7 +27,7 @@ use crate::themes::{serve_theme_preview, themes_json};
 use crate::verify_job::{
     serve_verify, serve_verify_cancel, serve_verify_result, serve_verify_start, verify_status_json,
 };
-use crate::{http, proof, recent};
+use crate::{http, proof};
 
 /// The page, compiled in. It is the GUI crate's ([`xenon_ui`]): this
 /// binary serves it and knows nothing of how it is built. Compiling it in,
@@ -154,110 +156,34 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
     let Some(request) = http::read_request(stream)? else {
         return Ok(());
     };
+    let body_text = || String::from_utf8_lossy(&request.body);
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => http::respond(stream, 200, "text/html; charset=utf-8", UI_HTML.as_bytes()),
-        ("GET", "/api/about") => {
-            // Read from the build itself, so the page can never show a
-            // version other than the binary that is answering.
-            let body = format!(
-                r#"{{"name":"Xenon Viewer","version":"{}","license":"{}"}}"#,
-                env!("CARGO_PKG_VERSION"),
-                env!("CARGO_PKG_LICENSE")
-            );
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
-        ("GET", "/favicon.svg") => {
-            http::respond(stream, 200, "image/svg+xml", FAVICON_SVG.as_bytes())
-        }
-        ("GET", "/api/deck") => {
-            let body = deck_state_json();
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
-        ("POST", "/api/close") => {
-            match close_session() {
-                Ok(()) => {
-                    let body = deck_state_json();
-                    http::respond(stream, 200, "application/json", body.as_bytes())
-                }
-                Err(message) => {
-                    let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
-                    http::respond(stream, 500, "application/json", body.as_bytes())
-                }
-            }
-        }
-        ("POST", "/api/new") => {
-            match open_blank_deck() {
-                Ok(_) => {
-                    let body = deck_state_json();
-                    http::respond(stream, 200, "application/json", body.as_bytes())
-                }
-                Err(message) => {
-                    let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
-                    http::respond(stream, 500, "application/json", body.as_bytes())
-                }
-            }
-        }
-        ("POST", "/api/open") => {
-            let path = String::from_utf8_lossy(&request.body).trim().to_string();
-            match open_deck(&path) {
-                Ok(_) => {
-                    let body = deck_state_json();
-                    http::respond(stream, 200, "application/json", body.as_bytes())
-                }
-                Err(message) => {
-                    let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
-                    http::respond(stream, 400, "application/json", body.as_bytes())
-                }
-            }
-        }
+        ("GET", "/favicon.svg") => http::respond(stream, 200, "image/svg+xml", FAVICON_SVG.as_bytes()),
+        ("GET", "/api/about") => serve_about(stream),
+        ("GET", "/api/deck") => respond_json(stream, 200, &deck_state_json()),
+        ("POST", "/api/close") => serve_deck_change(stream, close_session(), 500),
+        ("POST", "/api/new") => serve_deck_change(stream, open_blank_deck().map(drop), 500),
+        ("POST", "/api/open") => serve_deck_change(stream, open_deck(body_text().trim()).map(drop), 400),
         ("GET", "/api/slide") => serve_slide(stream, &request),
         ("GET", "/api/verify") => serve_verify(stream),
         ("POST", "/api/verify/start") => serve_verify_start(stream),
-        ("GET", "/api/verify/status") => {
-            let body = verify_status_json();
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
+        ("GET", "/api/verify/status") => respond_json(stream, 200, &verify_status_json()),
         ("GET", "/api/verify/result") => serve_verify_result(stream, &request),
         ("POST", "/api/verify/cancel") => serve_verify_cancel(stream),
         ("GET", "/api/browse") => serve_browse(stream, &request),
-        ("GET", "/api/recent") => {
-            let body = recent::list_json(recent::data_dir().as_deref());
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
+        ("GET", "/api/recent") => serve_recent_list(stream),
         ("GET", "/api/recent/thumb") => serve_recent_thumb(stream, &request),
-        ("POST", "/api/recent/remove") => {
-            let key = String::from_utf8_lossy(&request.body).trim().to_string();
-            if let Some(dir) = recent::data_dir().filter(|_| recent::is_key(&key)) {
-                recent::remove(&dir, &key);
-            }
-            let body = recent::list_json(recent::data_dir().as_deref());
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
-        ("POST", "/api/recent/clear") => {
-            if let Some(dir) = recent::data_dir() {
-                recent::clear(&dir);
-            }
-            let body = recent::list_json(recent::data_dir().as_deref());
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
+        ("POST", "/api/recent/remove") => serve_recent_remove(stream, &request),
+        ("POST", "/api/recent/clear") => serve_recent_clear(stream),
         ("GET", "/api/model") => serve_model(stream, &request),
         ("GET", "/api/picture/whole") => serve_picture_whole(stream, &request),
-        ("GET", "/api/themes") => http::respond(stream, 200, "application/json", themes_json().as_bytes()),
+        ("GET", "/api/themes") => respond_json(stream, 200, &themes_json()),
         ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),
         ("GET", "/api/proof") => serve_proof(stream, &request),
-        ("POST", "/api/proof/text") => http::respond(
-            stream,
-            200,
-            "application/json",
-            proof::text_json(&String::from_utf8_lossy(&request.body)).as_bytes(),
-        ),
-        ("POST", "/api/proof/suggest") => http::respond(
-            stream,
-            200,
-            "application/json",
-            proof::suggest_json(&String::from_utf8_lossy(&request.body)).as_bytes(),
-        ),
+        ("POST", "/api/proof/text") => respond_json(stream, 200, &proof::text_json(&body_text())),
+        ("POST", "/api/proof/suggest") => respond_json(stream, 200, &proof::suggest_json(&body_text())),
         ("POST", "/api/edit") => serve_edit(stream, &request),
         ("POST", "/api/save") => serve_save(stream),
         ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
@@ -265,5 +191,35 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/api/save/here") => serve_save_here(stream, &request),
         ("POST", "/api/rename") => serve_rename(stream, &request),
         _ => http::respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
+    }
+}
+
+/// A JSON body with `status`.
+fn respond_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    http::respond(stream, status, "application/json", body.as_bytes())
+}
+
+/// `GET /api/about` -> this build's name, version and licence. Read from
+/// the build itself, so the page can never show a version other than the
+/// binary that is answering.
+fn serve_about(stream: &mut TcpStream) -> std::io::Result<()> {
+    let body = format!(
+        r#"{{"name":"Xenon Viewer","version":"{}","license":"{}"}}"#,
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_LICENSE")
+    );
+    respond_json(stream, 200, &body)
+}
+
+/// Answer a request that changed which deck is open (`/api/open`,
+/// `/api/new`, `/api/close`): the deck state as it now is, or the reason
+/// it could not be done, with `failed` as the status.
+fn serve_deck_change(stream: &mut TcpStream, changed: Result<(), String>, failed: u16) -> std::io::Result<()> {
+    match changed {
+        Ok(()) => respond_json(stream, 200, &deck_state_json()),
+        Err(message) => {
+            let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&message));
+            respond_json(stream, failed, &body)
+        }
     }
 }

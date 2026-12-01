@@ -287,90 +287,97 @@ pub(crate) fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> 
         );
         return http::respond(stream, 409, "application/json", body.as_bytes());
     }
-    if path.exists() {
-        // Replacing a file the person named, after the page asked them:
-        // the old one is kept in the backups folder, the new one goes in
-        // whole or not at all, and from now on it is this deck's file.
-        if let Err(why) = backup_before_overwrite(&path).and_then(|_| write_over(&path, &bytes)) {
+    let written = if path.exists() {
+        replace_file(&path, &target, &bytes)
+    } else {
+        write_new_file(&path, &target, &bytes)
+    };
+    match written {
+        Ok(body) => http::respond(stream, 200, "application/json", body.as_bytes()),
+        Err(why) => {
             let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
-            return http::respond(stream, 400, "application/json", body.as_bytes());
-        }
-        let slides = match SESSION.lock() {
-            Ok(mut guard) => guard.as_mut().map(|session| {
-                session.saved = session.staged;
-                if session.staged {
-                    session.path.clone_from(&target);
-                    session.on_disk = Some(fingerprint(&bytes));
-                    session.backed_up = true;
-                }
-                session.engine.slide_count()
-            }),
-            Err(_) => None,
-        };
-        if let Some(n) = slides {
-            remember(&target, n, true);
-        }
-        let body = format!(
-            r#"{{"written":"{}","bytes":{},"replaced":true}}"#,
-            http::json_escape(&target),
-            bytes.len()
-        );
-        return http::respond(stream, 200, "application/json", body.as_bytes());
-    }
-
-    match std::fs::write(&path, &bytes) {
-        Ok(()) => {
-            if let Ok(mut guard) = SESSION.lock() {
-                if let Some(session) = guard.as_mut() {
-                    session.saved = session.staged;
-                    // A deck that had no file now has one: this is where
-                    // Ctrl+S saves it from here on ("Save as").
-                    if session.path == UNSAVED_PATH && session.staged {
-                        session.path.clone_from(&target);
-                        session.on_disk = Some(fingerprint(&bytes));
-                        // Nothing was there before: nothing to keep.
-                        session.backed_up = true;
-                    }
-                }
-            }
-            // A file written here is a file this person made here: it
-            // belongs on the start page as much as one they opened. Its
-            // picture is the small first-slide render already in the cache,
-            // if there is one -- the cache is emptied by every edit, so
-            // whatever it holds shows the document that was just saved.
-            let slides = SESSION
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|s| s.engine.slide_count()));
-            if let Some(key) = slides.and_then(|n| remember(&target, n, false)) {
-                let cached = RENDER_CACHE.lock().ok().and_then(|cache| {
-                    cache.as_ref().and_then(|c| {
-                        c.entries
-                            .iter()
-                            .find(|((slide, bits), _)| {
-                                *slide == 0 && f64::from_bits(*bits) <= THUMB_MAX_SCALE
-                            })
-                            .map(|(_, png)| png.clone())
-                    })
-                });
-                if let (Some(png), Some(dir)) = (cached, recent::data_dir()) {
-                    recent::store_thumb(&dir, &key, &png);
-                }
-            }
-            let body = format!(
-                r#"{{"written":"{}","bytes":{}}}"#,
-                http::json_escape(&target),
-                bytes.len()
-            );
-            http::respond(stream, 200, "application/json", body.as_bytes())
-        }
-        Err(e) => {
-            let body = format!(
-                r#"{{"error":"{}"}}"#,
-                http::json_escape(&format!("cannot write {target:?}: {e}"))
-            );
             http::respond(stream, 400, "application/json", body.as_bytes())
         }
+    }
+}
+
+/// Replace a file the person named, after the page asked them: the old one
+/// is kept in the backups folder, the new one goes in whole or not at all,
+/// and from now on it is this deck's file. The reply body, or why not.
+fn replace_file(path: &std::path::Path, target: &str, bytes: &[u8]) -> Result<String, String> {
+    backup_before_overwrite(path).and_then(|_| write_over(path, bytes))?;
+    let slides = match SESSION.lock() {
+        Ok(mut guard) => guard.as_mut().map(|session| {
+            session.saved = session.staged;
+            if session.staged {
+                session.path = target.to_string();
+                session.on_disk = Some(fingerprint(bytes));
+                session.backed_up = true;
+            }
+            session.engine.slide_count()
+        }),
+        Err(_) => None,
+    };
+    if let Some(n) = slides {
+        remember(target, n, true);
+    }
+    Ok(format!(
+        r#"{{"written":"{}","bytes":{},"replaced":true}}"#,
+        http::json_escape(target),
+        bytes.len()
+    ))
+}
+
+/// Write the staged bytes where there was no file. The reply body, or why
+/// not.
+fn write_new_file(path: &std::path::Path, target: &str, bytes: &[u8]) -> Result<String, String> {
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {target:?}: {e}"))?;
+    if let Ok(mut guard) = SESSION.lock() {
+        if let Some(session) = guard.as_mut() {
+            session.saved = session.staged;
+            // A deck that had no file now has one: this is where
+            // Ctrl+S saves it from here on ("Save as").
+            if session.path == UNSAVED_PATH && session.staged {
+                session.path = target.to_string();
+                session.on_disk = Some(fingerprint(bytes));
+                // Nothing was there before: nothing to keep.
+                session.backed_up = true;
+            }
+        }
+    }
+    remember_saved_copy(target);
+    Ok(format!(
+        r#"{{"written":"{}","bytes":{}}}"#,
+        http::json_escape(target),
+        bytes.len()
+    ))
+}
+
+/// Put a copy just written on the recent list, with its picture.
+///
+/// A file written here is a file this person made here: it belongs on the
+/// start page as much as one they opened. Its picture is the small
+/// first-slide render already in the cache, if there is one -- the cache is
+/// emptied by every edit, so whatever it holds shows the document that was
+/// just saved.
+fn remember_saved_copy(target: &str) {
+    let slides = SESSION
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|s| s.engine.slide_count()));
+    let Some(key) = slides.and_then(|n| remember(target, n, false)) else {
+        return;
+    };
+    let cached = RENDER_CACHE.lock().ok().and_then(|cache| {
+        cache.as_ref().and_then(|c| {
+            c.entries
+                .iter()
+                .find(|((slide, bits), _)| *slide == 0 && f64::from_bits(*bits) <= THUMB_MAX_SCALE)
+                .map(|(_, png)| png.clone())
+        })
+    });
+    if let (Some(png), Some(dir)) = (cached, recent::data_dir()) {
+        recent::store_thumb(&dir, &key, &png);
     }
 }
 
