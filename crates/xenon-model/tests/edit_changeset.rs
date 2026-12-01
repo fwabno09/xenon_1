@@ -33,12 +33,11 @@ use xenon_model::edit::{
     delete_shape_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
     insert_paragraph_and_reserialize, insert_paragraph_and_reserialize_recording,
     insert_run_and_reserialize_recording, reorder_shape_z_order_and_reserialize_recording,
-    set_paragraph_alignment_and_reserialize_recording,
-    set_run_hyperlink_and_reserialize_recording, set_run_style_and_reserialize_recording,
-    set_run_text_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
-    set_shape_line_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
-    NewShapeKind, NewShapeSpec, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit,
-    ZOrderMove,
+    set_paragraph_alignment_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
+    set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
+    set_shape_fill_and_reserialize_recording, set_shape_line_and_reserialize_recording,
+    set_shape_transform_and_reserialize_recording, NewShapeKind, NewShapeSpec, RunStyleEdit,
+    ShapeFillEdit, ShapeLineEdit, ShapeTransformEdit, ZOrderMove,
 };
 use xenon_model::edit::{
     add_title_and_reserialize_recording, group_shapes_and_reserialize_recording,
@@ -46,8 +45,8 @@ use xenon_model::edit::{
     set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
     ParagraphBulletEdit, ShapeShadowEdit, SlideBackgroundEdit,
 };
-use xenon_model::tree::AlignKind;
 use xenon_model::object_id::ObjectId;
+use xenon_model::tree::AlignKind;
 use xenon_opc::changeset::{ChangeSet, StructureChange, Touch};
 
 /// `corpus/00_smoke/{name}` — same helper shape `edit_add_slide.rs`'s own
@@ -687,11 +686,26 @@ fn set_run_style_declares_one_touch_per_applied_field() {
     assert_eq!(
         touch_rows(&all_fields),
         vec![
-            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr/solidFill").as_str())),
-            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str())),
-            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@i").as_str())),
-            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@u").as_str())),
-            (SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@sz").as_str())),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr/solidFill").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@i").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@u").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@sz").as_str())
+            ),
         ]
     );
     assert!(all_fields.structure().is_empty());
@@ -710,7 +724,10 @@ fn set_run_style_declares_one_touch_per_applied_field() {
     .expect("a one-field style edit");
     assert_eq!(
         touch_rows(&bold_only),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str()))],
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/txBody/p[0]/r[0]/rPr@b").as_str())
+        )],
         "a field left None must produce no record at all"
     );
 }
@@ -766,13 +783,9 @@ fn set_shape_fill_declares_one_touch_for_either_variant() {
         },
         ShapeFillEdit::None,
     ] {
-        let (_, log) = set_shape_fill_and_reserialize_recording(
-            &original,
-            SLIDE1_PART,
-            shape_id,
-            fill,
-        )
-        .expect("a fill edit");
+        let (_, log) =
+            set_shape_fill_and_reserialize_recording(&original, SLIDE1_PART, shape_id, fill)
+                .expect("a fill edit");
         assert_eq!(
             touch_rows(&log),
             vec![(SLIDE1_PART, Some(expected.as_str()))]
@@ -875,7 +888,10 @@ fn paragraph_and_run_lifecycle_declare_the_index_they_acted_at() {
     .expect("inserting a paragraph");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[1]+").as_str()))]
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/txBody/p[1]+").as_str())
+        )]
     );
 
     let (_, log) =
@@ -883,22 +899,37 @@ fn paragraph_and_run_lifecycle_declare_the_index_they_acted_at() {
             .expect("deleting it again");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[1]-").as_str()))]
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/txBody/p[1]-").as_str())
+        )]
     );
 
-    let (after_run, log) =
-        insert_run_and_reserialize_recording(&original, SLIDE1_PART, shape_id, 0, 1, "x".to_string())
-            .expect("inserting a run");
+    let (after_run, log) = insert_run_and_reserialize_recording(
+        &original,
+        SLIDE1_PART,
+        shape_id,
+        0,
+        1,
+        "x".to_string(),
+    )
+    .expect("inserting a run");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[1]+").as_str()))]
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/txBody/p[0]/r[1]+").as_str())
+        )]
     );
 
     let (_, log) = delete_run_and_reserialize_recording(&after_run, SLIDE1_PART, shape_id, 0, 1)
         .expect("deleting it again");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/r[1]-").as_str()))]
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/txBody/p[0]/r[1]-").as_str())
+        )]
     );
 }
 
@@ -917,15 +948,21 @@ fn set_shape_line_declares_one_touch_per_applied_field() {
         ShapeLineEdit {
             rgb_hex: Some("0033CC".to_string()),
             width_emu: Some(38100),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("a two-field line edit");
     assert_eq!(
         touch_rows(&both),
         vec![
-            (SLIDE1_PART, Some(format!("shape({hex})/spPr/ln/solidFill").as_str())),
-            (SLIDE1_PART, Some(format!("shape({hex})/spPr/ln@w").as_str())),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/ln/solidFill").as_str())
+            ),
+            (
+                SLIDE1_PART,
+                Some(format!("shape({hex})/spPr/ln@w").as_str())
+            ),
         ]
     );
 
@@ -936,13 +973,16 @@ fn set_shape_line_declares_one_touch_per_applied_field() {
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(12700),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("a one-field line edit");
     assert_eq!(
         touch_rows(&width_only),
-        vec![(SLIDE1_PART, Some(format!("shape({hex})/spPr/ln@w").as_str()))],
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({hex})/spPr/ln@w").as_str())
+        )],
         "a field left None must produce no record"
     );
 }
@@ -1001,7 +1041,10 @@ fn the_hyperlink_op_declares_relationships_added_and_removed() {
     let rows = rel_rows(&replaced);
     assert_eq!(rows.len(), 2, "a replace is both, not one: {rows:?}");
     assert_eq!(rows[0].0, "removed");
-    assert_eq!(rows[0].1, added[0].1, "the rid removed is the one added before");
+    assert_eq!(
+        rows[0].1, added[0].1,
+        "the rid removed is the one added before"
+    );
     assert_eq!(rows[1].0, "added");
 
     // Clear: a removal and nothing else.
@@ -1048,7 +1091,10 @@ fn decoration_ops_declare_one_touch_for_every_variant() {
         .unwrap_or_else(|e| panic!("bullet {bullet:?}: {e}"));
         assert_eq!(
             touch_rows(&log),
-            vec![(SLIDE1_PART, Some(format!("shape({hex})/txBody/p[0]/pPr/bullet").as_str()))],
+            vec![(
+                SLIDE1_PART,
+                Some(format!("shape({hex})/txBody/p[0]/pPr/bullet").as_str())
+            )],
             "{bullet:?}"
         );
     }
@@ -1077,7 +1123,10 @@ fn decoration_ops_declare_one_touch_for_every_variant() {
         set_shape_shadow_and_reserialize_recording(&original, SLIDE1_PART, shape_id, Some(shadow))
             .expect("adding a shadow");
     let expected = format!("shape({hex})/spPr/effectLst/outerShdw");
-    assert_eq!(touch_rows(&log), vec![(SLIDE1_PART, Some(expected.as_str()))]);
+    assert_eq!(
+        touch_rows(&log),
+        vec![(SLIDE1_PART, Some(expected.as_str()))]
+    );
     let (_, log) =
         set_shape_shadow_and_reserialize_recording(&with_shadow, SLIDE1_PART, shape_id, None)
             .expect("removing it again");
@@ -1116,7 +1165,10 @@ fn group_and_ungroup_declare_the_group_and_not_its_members() {
         group_shapes_and_reserialize_recording(&two, SLIDE1_PART, &[a, b]).expect("grouping");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("spTree/shape({})+", group_id.to_hex()).as_str()))],
+        vec![(
+            SLIDE1_PART,
+            Some(format!("spTree/shape({})+", group_id.to_hex()).as_str())
+        )],
         "one touch, naming the new group and not its members"
     );
 
@@ -1124,7 +1176,10 @@ fn group_and_ungroup_declare_the_group_and_not_its_members() {
         .expect("a group this op built must be dissolvable");
     assert_eq!(
         touch_rows(&log),
-        vec![(SLIDE1_PART, Some(format!("shape({})-", group_id.to_hex()).as_str()))]
+        vec![(
+            SLIDE1_PART,
+            Some(format!("shape({})-", group_id.to_hex()).as_str())
+        )]
     );
 }
 
@@ -1133,8 +1188,8 @@ fn group_and_ungroup_declare_the_group_and_not_its_members() {
 #[test]
 fn add_title_declares_the_title_it_created() {
     // A blank slide, so there is no existing title to conflict with.
-    let (with_slide, new_part, _) = add_slide_and_reserialize_recording(&corpus_pptx("one-title.pptx"))
-        .expect("a fresh slide");
+    let (with_slide, new_part, _) =
+        add_slide_and_reserialize_recording(&corpus_pptx("one-title.pptx")).expect("a fresh slide");
     let (_, title_id, log) =
         add_title_and_reserialize_recording(&with_slide, &new_part, "Agenda".to_string())
             .expect("a title on the new slide");

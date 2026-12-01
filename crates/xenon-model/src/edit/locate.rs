@@ -1,11 +1,11 @@
 //! Finding the thing an edit is aimed at -- a shape, a run, a paragraph,
 //! a node -- in a lifted part.
 
+use super::error::EditError;
+use super::slide_add::local_name;
 use crate::object_id::ObjectId;
 use crate::tree::{Paragraph, Run, RunProps, Shape, ShapeNode, ShapeTree, SpPr, Xfrm};
 use xenon_xml::rawtree::{RawKind, RawTree};
-use super::error::EditError;
-use super::slide_add::local_name;
 
 /// Recursive shape lookup: `p:sp`/`p:cxnSp` at any nesting depth inside
 /// zero or more `p:grpSp` ancestors. An earlier slice restricted this to
@@ -91,7 +91,10 @@ pub(super) fn find_transform_container_mut(
 /// instead of a `p:spPr` ([`find_transform_container_mut`] covers the
 /// rest). A frame is a table, a chart or a diagram; without this it could
 /// be deleted or copied but never moved.
-pub(super) fn find_frame_xfrm_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut Option<Xfrm>> {
+pub(super) fn find_frame_xfrm_mut(
+    shapes: &mut [ShapeNode],
+    shape_id: ObjectId,
+) -> Option<&mut Option<Xfrm>> {
     for node in shapes.iter_mut() {
         match node {
             ShapeNode::GraphicFrame(gf) if gf.id == shape_id => return Some(&mut gf.xfrm),

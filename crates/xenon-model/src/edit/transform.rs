@@ -1,17 +1,17 @@
 //! The shape-transform edit path: where a shape is, how big, how turned.
 
-use crate::emit::{EditKind, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::Xfrm;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::{find_frame_xfrm_mut, find_transform_container_mut};
 use super::package::reassemble_with_edited_part;
 use super::recording::shape_xfrm_node_path;
+use crate::emit::{emit_edited_part, EditKind, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::Xfrm;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// Apply one [`ShapeTransformEdit`] to `xfrm`, returning the
 /// [`XfrmEdit`] the emitter needs to rewrite exactly what changed.
@@ -236,7 +236,8 @@ pub fn set_shape_transform_and_reserialize_recording(
             name: part_name.to_string(),
         })?;
 
-    let xfrm_edit = if let Some(frame_xfrm) = find_frame_xfrm_mut(&mut lifted.tree.shapes, shape_id) {
+    let xfrm_edit = if let Some(frame_xfrm) = find_frame_xfrm_mut(&mut lifted.tree.shapes, shape_id)
+    {
         // A `p:graphicFrame` -- a table, a chart, a diagram -- carries its
         // own `p:xfrm` directly, with no `p:spPr` round it. The schema
         // requires one; a frame without it has no position to change.

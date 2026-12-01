@@ -1,8 +1,8 @@
 //! What an edit declares it touched: the node paths its ChangeSet
 //! records carry (IO-REQ-22).
 
-use crate::object_id::ObjectId;
 use super::z_order::ZOrderMove;
+use crate::object_id::ObjectId;
 
 //
 // SPEC-03 IO-REQ-22 / SPEC-07 API-REQ-17. `xenon_opc::changeset::ChangeSet`
@@ -133,7 +133,11 @@ use super::z_order::ZOrderMove;
 /// matches coverage on the touch's `part` ONLY and never reads
 /// `node_path`, which is an audit/report locator here. Stated plainly so a
 /// future reader does not assume the two path vocabularies must agree.
-pub(super) fn run_text_node_path(shape_id: ObjectId, paragraph_index: u32, run_index: u32) -> String {
+pub(super) fn run_text_node_path(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    run_index: u32,
+) -> String {
     format!(
         "shape({})/txBody/p[{paragraph_index}]/r[{run_index}]/t",
         shape_id.to_hex()
@@ -174,7 +178,12 @@ fn shape_lifecycle_node_path(prefix: &str, shape_id: ObjectId, verb: &str) -> St
 /// whole-part touch could not tell those two apart in an audit trail.
 /// `crate::loss::EditOpKind` already splits the same fields for the
 /// identical reason.
-pub(super) fn run_style_node_path(shape_id: ObjectId, paragraph: u32, run: u32, leaf: &str) -> String {
+pub(super) fn run_style_node_path(
+    shape_id: ObjectId,
+    paragraph: u32,
+    run: u32,
+    leaf: &str,
+) -> String {
     format!(
         "shape({})/txBody/p[{paragraph}]/r[{run}]/rPr{leaf}",
         shape_id.to_hex()
@@ -224,7 +233,12 @@ pub(super) fn paragraph_lifecycle_node_path(shape_id: ObjectId, index: u32, verb
 }
 
 /// The `node_path` for a run-lifecycle touch inside one paragraph.
-pub(super) fn run_lifecycle_node_path(shape_id: ObjectId, paragraph: u32, run: u32, verb: &str) -> String {
+pub(super) fn run_lifecycle_node_path(
+    shape_id: ObjectId,
+    paragraph: u32,
+    run: u32,
+    verb: &str,
+) -> String {
     format!(
         "shape({})/txBody/p[{paragraph}]/r[{run}]{verb}",
         shape_id.to_hex()

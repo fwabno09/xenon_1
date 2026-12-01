@@ -619,7 +619,10 @@ mod tests {
     #[test]
     fn schema_versions_fields_are_each_wired_to_their_own_kinds_constant() {
         assert_eq!(SCHEMA_VERSIONS.report, REPORT_VERSION);
-        assert_eq!(SCHEMA_VERSIONS.modelview, crate::model_view::MODELVIEW_VERSION);
+        assert_eq!(
+            SCHEMA_VERSIONS.modelview,
+            crate::model_view::MODELVIEW_VERSION
+        );
         assert_eq!(SCHEMA_VERSIONS.ir, crate::timeline::IR_VERSION);
         assert_eq!(SCHEMA_VERSIONS.changeset, crate::engine::CHANGESET_VERSION);
     }

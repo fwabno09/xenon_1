@@ -1,19 +1,19 @@
 //! The hyperlink edit path: a run's link.
 
-use crate::rels;
-use crate::emit::{ChildEdit, ColorEdit, EditKind, HlinkEdit, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::locate_run_props_mut;
-use super::package::{EMPTY_RELS_XML, mint_fresh_relationship_id, reassemble_with_edited_parts};
+use super::package::{mint_fresh_relationship_id, reassemble_with_edited_parts, EMPTY_RELS_XML};
 use super::recording::run_style_node_path;
 use super::run_text::contains_illegal_xml_char;
 use super::title::rels_part_name;
+use crate::emit::{emit_edited_part, ChildEdit, ColorEdit, EditKind, HlinkEdit};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::rels;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// **Hyperlink WRITE primitive** -- sets, replaces, or removes a run's own
 /// `a:rPr/a:hlinkClick@r:id`, the last of SPEC-01 §16's `a:rPr` table rows

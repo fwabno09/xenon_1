@@ -124,8 +124,12 @@ fn part_xml(package: &[u8], part: &str) -> String {
         .iter()
         .find(|m| m.part_name().as_deref() == Some(part))
         .expect("part exists");
-    String::from_utf8(read_member_bytes(package, entry, &limits).expect("reads").bytes)
-        .expect("utf-8")
+    String::from_utf8(
+        read_member_bytes(package, entry, &limits)
+            .expect("reads")
+            .bytes,
+    )
+    .expect("utf-8")
 }
 
 fn explained(before: &[u8], after: &[u8], part: &str, op: EditOpKind) -> bool {
@@ -150,7 +154,10 @@ fn line_spec(ext: (i64, i64)) -> NewShapeSpec {
 /// appended last -- and the detector accounts for every part of it.
 #[test]
 fn a_new_line_is_a_connector_with_a_pen() {
-    let original = two_slides(&slide("", &[sp(2, "Box", ""), cxn(3)].concat()), &slide("", ""));
+    let original = two_slides(
+        &slide("", &[sp(2, "Box", ""), cxn(3)].concat()),
+        &slide("", ""),
+    );
     let (edited, id, changes) =
         add_shape_and_reserialize_recording(&original, SLIDE_1, line_spec((5000, 0)))
             .expect("a flat line is a real line");
@@ -163,16 +170,42 @@ fn a_new_line_is_a_connector_with_a_pen() {
         r#"<a:ln w="19050"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></p:spPr></p:cxnSp></p:spTree>"#,
     );
     assert!(xml.contains(expected), "{xml}");
-    assert!(!xml.contains("          "), "the synthesized markup carries no stray indentation: {xml}");
-    assert_eq!(id, ObjectId::derive_shape(SLIDE_1, 4), "the id a follow-up edit would target");
+    assert!(
+        !xml.contains("          "),
+        "the synthesized markup carries no stray indentation: {xml}"
+    );
+    assert_eq!(
+        id,
+        ObjectId::derive_shape(SLIDE_1, 4),
+        "the id a follow-up edit would target"
+    );
     assert!(changes.covers_part_content_change(SLIDE_1));
-    assert_eq!(part_xml(&edited, SLIDE_2), part_xml(&original, SLIDE_2), "nothing else moved");
+    assert_eq!(
+        part_xml(&edited, SLIDE_2),
+        part_xml(&original, SLIDE_2),
+        "nothing else moved"
+    );
 
     // One connector existed before, so the fresh one is `p:cxnSp#1`.
-    assert!(explained(&original, &edited, SLIDE_1, EditOpKind::ConnectorInserted { at_cxn_index: 1 }));
+    assert!(explained(
+        &original,
+        &edited,
+        SLIDE_1,
+        EditOpKind::ConnectorInserted { at_cxn_index: 1 }
+    ));
     // The wrong index, and the `p:sp` contract, explain none of it.
-    assert!(!explained(&original, &edited, SLIDE_1, EditOpKind::ConnectorInserted { at_cxn_index: 0 }));
-    assert!(!explained(&original, &edited, SLIDE_1, EditOpKind::ShapeInserted { at_sp_index: 1 }));
+    assert!(!explained(
+        &original,
+        &edited,
+        SLIDE_1,
+        EditOpKind::ConnectorInserted { at_cxn_index: 0 }
+    ));
+    assert!(!explained(
+        &original,
+        &edited,
+        SLIDE_1,
+        EditOpKind::ShapeInserted { at_sp_index: 1 }
+    ));
 }
 
 /// The new line can be found again by the id it was reported under: the
@@ -209,11 +242,19 @@ fn a_shape_is_copied_onto_another_slide_whole() {
     )
     .expect("a plain shape can be carried");
 
-    assert_eq!(part_xml(&edited, SLIDE_1), part_xml(&original, SLIDE_1), "the source is not touched");
+    assert_eq!(
+        part_xml(&edited, SLIDE_1),
+        part_xml(&original, SLIDE_1),
+        "the source is not touched"
+    );
     let dest = part_xml(&edited, SLIDE_2);
     let carried = sp(8, "Box", fill);
     assert!(dest.contains(&format!("{carried}</p:spTree>")), "{dest}");
-    assert_eq!(new_id, ObjectId::derive_shape(SLIDE_2, 8), "minted past the destination's own ids");
+    assert_eq!(
+        new_id,
+        ObjectId::derive_shape(SLIDE_2, 8),
+        "minted past the destination's own ids"
+    );
     assert!(changes.covers_part_content_change(SLIDE_2));
     assert!(!changes.covers_part_content_change(SLIDE_1));
 
@@ -221,26 +262,38 @@ fn a_shape_is_copied_onto_another_slide_whole() {
         &original,
         &edited,
         SLIDE_2,
-        EditOpKind::ShapeCopiedIn { connector: false, at_index: 1 }
+        EditOpKind::ShapeCopiedIn {
+            connector: false,
+            at_index: 1
+        }
     ));
     assert!(!explained(
         &original,
         &edited,
         SLIDE_2,
-        EditOpKind::ShapeCopiedIn { connector: true, at_index: 1 }
+        EditOpKind::ShapeCopiedIn {
+            connector: true,
+            at_index: 1
+        }
     ));
     assert!(!explained(
         &original,
         &edited,
         SLIDE_2,
-        EditOpKind::ShapeCopiedIn { connector: false, at_index: 0 }
+        EditOpKind::ShapeCopiedIn {
+            connector: false,
+            at_index: 0
+        }
     ));
 }
 
 /// A line travels the same way, flip and arrowhead included.
 #[test]
 fn a_line_is_copied_onto_another_slide_whole() {
-    let original = two_slides(&slide("", &[sp(2, "Box", ""), cxn(3)].concat()), &slide("", ""));
+    let original = two_slides(
+        &slide("", &[sp(2, "Box", ""), cxn(3)].concat()),
+        &slide("", ""),
+    );
     let (edited, new_id, _) = copy_shape_to_part_and_reserialize_recording(
         &original,
         SLIDE_1,
@@ -255,7 +308,10 @@ fn a_line_is_copied_onto_another_slide_whole() {
         &original,
         &edited,
         SLIDE_2,
-        EditOpKind::ShapeCopiedIn { connector: true, at_index: 0 }
+        EditOpKind::ShapeCopiedIn {
+            connector: true,
+            at_index: 0
+        }
     ));
 }
 
@@ -278,10 +334,14 @@ fn copying_to_the_same_slide_is_the_ordinary_duplicate() {
 /// link.
 #[test]
 fn what_leans_on_its_own_slide_is_refused_not_copied_broken() {
-    let pic_fill = r#"<a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#;
+    let pic_fill =
+        r#"<a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#;
     let linked = r#"<p:sp><p:nvSpPr><p:cNvPr id="5" name="Linked"><a:hlinkClick r:id="rId4"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#;
     let original = two_slides(
-        &slide("", &[sp(2, "Photo fill", pic_fill), pic(3), linked.to_string()].concat()),
+        &slide(
+            "",
+            &[sp(2, "Photo fill", pic_fill), pic(3), linked.to_string()].concat(),
+        ),
         &slide("", ""),
     );
     for (cnvpr, expect) in [(2, "relationship"), (3, "picture"), (5, "relationship")] {
@@ -340,7 +400,12 @@ fn copying_needs_a_real_shape_and_a_real_destination() {
         Err(EditError::ShapeNotFound { .. })
     ));
     assert!(matches!(
-        copy_shape_to_part_and_reserialize_recording(&original, SLIDE_1, id, "/ppt/slides/slide9.xml"),
+        copy_shape_to_part_and_reserialize_recording(
+            &original,
+            SLIDE_1,
+            id,
+            "/ppt/slides/slide9.xml"
+        ),
         Err(EditError::PartNotFound { .. })
     ));
 }
@@ -396,12 +461,24 @@ fn a_split_run_becomes_two_with_the_same_formatting() {
         )),
         "{xml}"
     );
-    assert!(xml.contains(r#"<a:r><a:rPr lang="en-US"/><a:t>Hello </a:t></a:r><a:r>"#), "{xml}");
-    assert!(xml.contains(r#"<a:t> end</a:t></a:r><a:endParaRPr lang="en-US"/></a:p>"#), "{xml}");
+    assert!(
+        xml.contains(r#"<a:r><a:rPr lang="en-US"/><a:t>Hello </a:t></a:r><a:r>"#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<a:t> end</a:t></a:r><a:endParaRPr lang="en-US"/></a:p>"#),
+        "{xml}"
+    );
     assert!(changes.covers_part_content_change(SLIDE_1));
 
-    assert!(split_explained(&original, &edited, 1), "the detector accounts for the whole split");
-    assert!(!split_explained(&original, &edited, 0), "but not as a split of some other run");
+    assert!(
+        split_explained(&original, &edited, 1),
+        "the detector accounts for the whole split"
+    );
+    assert!(
+        !split_explained(&original, &edited, 0),
+        "but not as a split of some other run"
+    );
 }
 
 /// A split that the detector is TOLD happened but that also changed
@@ -415,13 +492,18 @@ fn a_split_does_not_excuse_another_change_beside_it() {
     for (find, put) in [
         ("<a:t>Hello </a:t>", "<a:t>Jello </a:t>"),
         ("<a:t>big</a:t>", "<a:t>bog</a:t>"),
-        (r#"sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#,
-         r#"sz="1200"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#),
+        (
+            r#"sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#,
+            r#"sz="1200"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:latin typeface="Georgia"/></a:rPr><a:t> &amp;"#,
+        ),
     ] {
         let xml = part_xml(&edited, SLIDE_1);
         assert_eq!(xml.matches(find).count(), 1, "fixture drift: {find}");
         let tampered = two_slides(&xml.replacen(find, put, 1), &slide("", ""));
-        assert!(!split_explained(&original, &tampered, 1), "tampering with {find:?} must show");
+        assert!(
+            !split_explained(&original, &tampered, 1),
+            "tampering with {find:?} must show"
+        );
     }
 }
 
@@ -431,8 +513,10 @@ fn a_split_does_not_excuse_another_change_beside_it() {
 fn halves_can_be_split_again() {
     let original = text_slide();
     let id = ObjectId::derive_shape(SLIDE_1, 2);
-    let (once, _) = split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 0, 3).expect("first");
-    let (twice, _) = split_run_and_reserialize_recording(&once, SLIDE_1, id, 0, 0, 1).expect("second");
+    let (once, _) =
+        split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, 0, 3).expect("first");
+    let (twice, _) =
+        split_run_and_reserialize_recording(&once, SLIDE_1, id, 0, 0, 1).expect("second");
     let xml = part_xml(&twice, SLIDE_1);
     let plain = r#"<a:rPr lang="en-US"/>"#;
     assert!(
@@ -450,12 +534,21 @@ fn a_split_must_fall_inside_a_plain_run() {
     let original = text_slide();
     let id = ObjectId::derive_shape(SLIDE_1, 2);
     // "Hello " is six characters: 0 and 6 are its edges, 7 is past it.
-    for (run, at, why) in [(0, 0, "inside"), (0, 6, "inside"), (0, 7, "inside"), (2, 1, "line break"), (3, 1, "field")] {
+    for (run, at, why) in [
+        (0, 0, "inside"),
+        (0, 6, "inside"),
+        (0, 7, "inside"),
+        (2, 1, "line break"),
+        (3, 1, "field"),
+    ] {
         match split_run_and_reserialize_recording(&original, SLIDE_1, id, 0, run, at) {
             Err(EditError::RunNotSplittable { reason, .. }) => {
                 assert!(reason.contains(why), "run {run} at {at}: {reason}");
             }
-            other => panic!("run {run} at {at}: expected RunNotSplittable, got {:?}", other.map(|_| ())),
+            other => panic!(
+                "run {run} at {at}: expected RunNotSplittable, got {:?}",
+                other.map(|_| ())
+            ),
         }
     }
     assert!(matches!(

@@ -1,19 +1,23 @@
 //! The title-placeholder path: giving a slide a title.
 
-use crate::rels;
-use crate::emit::{emit_part_with_appended_shape, emit_part_with_replaced_top_level_shape, emit_shape_with_replaced_txbody, synthesize_new_title_placeholder_xml, synthesize_new_txbody_xml};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::ShapeNode;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, PartInventory, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::package::reassemble_with_edited_part;
 use super::recording::added_shape_node_path;
 use super::run_text::contains_illegal_xml_char;
 use super::shape_lifecycle::mint_next_cnvpr_id;
+use crate::emit::{
+    emit_part_with_appended_shape, emit_part_with_replaced_top_level_shape,
+    emit_shape_with_replaced_txbody, synthesize_new_title_placeholder_xml,
+    synthesize_new_txbody_xml,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::rels;
+use crate::tree::ShapeNode;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits, PartInventory};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// OPC convention (ECMA-376 Part 2 / ISO-29500-2, "Relationships Markup"):
 /// a part's own relationships live at `{part's own directory}/_rels/

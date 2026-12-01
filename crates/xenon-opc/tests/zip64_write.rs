@@ -78,11 +78,16 @@ fn member_count_at_classic_ceiling_emits_real_zip64_eocd() {
     );
     let rec = &bytes[loc_start - 56..loc_start];
     assert_eq!(&rec[0..4], &ZIP64_EOCD_SIG, "ZIP64 EOCD record signature");
-    assert_eq!(u64_at(rec, 32), 65_535, "ZIP64 EOCD entries-total (real count)");
+    assert_eq!(
+        u64_at(rec, 32),
+        65_535,
+        "ZIP64 EOCD entries-total (real count)"
+    );
 
     // --- round-trip through the crate's own reader ---
     let limits = OpcLimits::default();
-    let inventory = read_inventory(&bytes, &limits).expect("read_inventory on our own ZIP64 output");
+    let inventory =
+        read_inventory(&bytes, &limits).expect("read_inventory on our own ZIP64 output");
     assert_eq!(inventory.members.len(), 65_535);
     assert_eq!(inventory.members[0].name_raw, b"m0");
     assert_eq!(inventory.members[65_534].name_raw, b"m65534");
@@ -138,23 +143,47 @@ fn oversized_declared_uncompressed_size_emits_zip64_extra_field() {
 
     // --- direct byte-layout assertions on the local header ---
     assert_eq!(&bytes[0..4], &LOCAL_HEADER_SIG);
-    assert_eq!(u16_at(&bytes, 4), 45, "version-needed bumped to ZIP64 (4.5)");
-    assert_eq!(u32_at(&bytes, 18), 0xFFFF_FFFF, "LH compressed-size sentinel");
-    assert_eq!(u32_at(&bytes, 22), 0xFFFF_FFFF, "LH uncompressed-size sentinel");
+    assert_eq!(
+        u16_at(&bytes, 4),
+        45,
+        "version-needed bumped to ZIP64 (4.5)"
+    );
+    assert_eq!(
+        u32_at(&bytes, 18),
+        0xFFFF_FFFF,
+        "LH compressed-size sentinel"
+    );
+    assert_eq!(
+        u32_at(&bytes, 22),
+        0xFFFF_FFFF,
+        "LH uncompressed-size sentinel"
+    );
     let name_len = u16_at(&bytes, 26) as usize;
     assert_eq!(name_len, member.name.len());
     let extra_len = u16_at(&bytes, 28) as usize;
-    assert_eq!(extra_len, 20, "LH ZIP64 extra: 4-byte header + 16 bytes (both sizes)");
+    assert_eq!(
+        extra_len, 20,
+        "LH ZIP64 extra: 4-byte header + 16 bytes (both sizes)"
+    );
     let extra_start = 30 + name_len;
     let extra = &bytes[extra_start..extra_start + extra_len];
     assert_eq!(u16_at(extra, 0), 0x0001, "ZIP64 extra-field id");
     assert_eq!(u16_at(extra, 2), 16, "ZIP64 extra-field data size");
-    assert_eq!(u64_at(extra, 4), huge, "real original size in the extra field");
-    assert_eq!(u64_at(extra, 12), 4, "real compressed size in the extra field");
+    assert_eq!(
+        u64_at(extra, 4),
+        huge,
+        "real original size in the extra field"
+    );
+    assert_eq!(
+        u64_at(extra, 12),
+        4,
+        "real compressed size in the extra field"
+    );
 
     // --- round-trip through the crate's own reader ---
     let limits = OpcLimits::default();
-    let inventory = read_inventory(&bytes, &limits).expect("read_inventory on our own ZIP64 output");
+    let inventory =
+        read_inventory(&bytes, &limits).expect("read_inventory on our own ZIP64 output");
     assert_eq!(inventory.members.len(), 1);
     let entry = &inventory.members[0];
     assert_eq!(entry.name_raw, b"big.bin");
@@ -209,5 +238,9 @@ fn declared_uncompressed_size_just_under_sentinel_stays_classic() {
     };
     let bytes = write_zip(std::slice::from_ref(&member)).expect("write_zip");
     assert_eq!(u16_at(&bytes, 28), 0, "no LH extra field emitted");
-    assert_eq!(u16_at(&bytes, 4), 10, "version-needed stays the classic Stored value (10)");
+    assert_eq!(
+        u16_at(&bytes, 4),
+        10,
+        "version-needed stays the classic Stored value (10)"
+    );
 }

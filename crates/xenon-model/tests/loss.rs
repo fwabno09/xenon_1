@@ -462,10 +462,15 @@ fn run_highlight_removed_is_explained_and_leaves_no_highlight_behind() {
             .iter()
             .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
             .expect("the slide part");
-        let bytes = read_member_bytes(pkg, entry, &limits).expect("the slide member").bytes;
+        let bytes = read_member_bytes(pkg, entry, &limits)
+            .expect("the slide member")
+            .bytes;
         String::from_utf8(bytes).expect("utf-8 xml")
     };
-    assert!(slide(&lit).contains("<a:highlight>"), "sanity: the highlight arrived");
+    assert!(
+        slide(&lit).contains("<a:highlight>"),
+        "sanity: the highlight arrived"
+    );
 
     let cleared = set_run_style_and_reserialize(
         &lit,
@@ -479,10 +484,20 @@ fn run_highlight_removed_is_explained_and_leaves_no_highlight_behind() {
         },
     )
     .expect("removing the highlight must succeed");
-    assert!(!slide(&cleared).contains("a:highlight"), "{}", slide(&cleared));
+    assert!(
+        !slide(&cleared).contains("a:highlight"),
+        "{}",
+        slide(&cleared)
+    );
 
-    let summary = detect_losses(&lit, &cleared, SLIDE_PART, Some(target), &[EditOpKind::RunHighlightSet])
-        .expect("detect_losses must succeed");
+    let summary = detect_losses(
+        &lit,
+        &cleared,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunHighlightSet],
+    )
+    .expect("detect_losses must succeed");
     assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
     assert!(
         summary
@@ -539,7 +554,9 @@ fn a_picture_is_moved_and_resized_and_keeps_its_image() {
             .iter()
             .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
             .expect("the slide part");
-        let bytes = read_member_bytes(pkg, entry, &limits).expect("the slide member").bytes;
+        let bytes = read_member_bytes(pkg, entry, &limits)
+            .expect("the slide member")
+            .bytes;
         String::from_utf8(bytes).expect("utf-8 xml")
     };
     let xml = slide(&edited);
@@ -595,8 +612,12 @@ fn a_table_frame_is_moved_and_resized_and_keeps_its_table() {
         .iter()
         .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
         .expect("the slide part");
-    let xml = String::from_utf8(read_member_bytes(&edited, entry, &limits).expect("the slide").bytes)
-        .expect("utf-8 xml");
+    let xml = String::from_utf8(
+        read_member_bytes(&edited, entry, &limits)
+            .expect("the slide")
+            .bytes,
+    )
+    .expect("utf-8 xml");
     assert!(
         xml.contains(r#"<p:xfrm><a:off x="111" y="222"/><a:ext cx="5000000" cy="3000000"/></p:xfrm><a:graphic>"#),
         "{xml}"
@@ -605,7 +626,10 @@ fn a_table_frame_is_moved_and_resized_and_keeps_its_table() {
         xml.contains(r#"<a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid><a:gridCol w="3886200"/><a:gridCol w="3886200"/></a:tblGrid><a:tr h="1466667"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Col 1</a:t>"#),
         "the table itself is untouched: {xml}"
     );
-    assert!(xml.contains(r#"<a:off x="1" y="2"/><a:ext cx="3" cy="4"/>"#), "the bystander: {xml}");
+    assert!(
+        xml.contains(r#"<a:off x="1" y="2"/><a:ext cx="3" cy="4"/>"#),
+        "the bystander: {xml}"
+    );
 
     let summary = detect_losses(
         &original,
@@ -1579,7 +1603,7 @@ fn shape_line_color_set_fresh_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: Some("123456".to_string()),
             width_emu: None,
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1615,7 +1639,7 @@ fn shape_line_width_set_fresh_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(19_050),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1651,7 +1675,7 @@ fn shape_line_color_and_width_replacing_an_existing_ln_is_explained() {
         ShapeLineEdit {
             rgb_hex: Some("AABBCC".to_string()),
             width_emu: Some(25_400),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1936,7 +1960,7 @@ fn detects_an_unclaimed_line_color_bundled_into_the_same_fresh_ln_as_a_claimed_w
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -1983,7 +2007,7 @@ fn detects_an_unclaimed_line_width_bundled_into_the_same_fresh_ln_as_a_claimed_c
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
-                    ..Default::default()
+            ..Default::default()
         },
     )
     .expect("edit must succeed");
@@ -2076,8 +2100,11 @@ fn a_sibling_effect_survives_a_shadow_edit() {
     // And in ECMA's own order: CT_EffectList runs glow before outerShdw.
     let glow = sp.find("<a:glow").expect("a:glow");
     let shdw = sp.find("<a:outerShdw").expect("a:outerShdw");
-    assert!(glow < shdw, "a:glow must precede a:outerShdw:
-{sp}");
+    assert!(
+        glow < shdw,
+        "a:glow must precede a:outerShdw:
+{sp}"
+    );
 
     let summary = detect_losses(
         &original,
@@ -2641,8 +2668,9 @@ fn detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert
         .shape_id()
         .expect("test target always names a shape");
 
-    let step1 = insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
-        .expect("insert must succeed");
+    let step1 =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
+            .expect("insert must succeed");
     // "Two" is now paragraph index 2 (shifted by the insertion above) --
     // an UNCLAIMED second edit to that shifted same-tag sibling.
     let step2 = set_run_text_and_reserialize(&step1, SLIDE_PART, shape, 2, 0, "Two-edited")
@@ -2687,8 +2715,9 @@ fn detects_unexpected_content_on_a_middle_inserted_paragraph_as_unexplained() {
     let shape = shape_target(13)
         .shape_id()
         .expect("test target always names a shape");
-    let edited = insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
-        .expect("insert must succeed");
+    let edited =
+        insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
+            .expect("insert must succeed");
 
     let opc_limits = OpcLimits::default();
     let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
@@ -2908,8 +2937,9 @@ fn detects_an_unclaimed_shifted_sibling_run_edit_alongside_a_middle_run_insert_a
         .shape_id()
         .expect("test target always names a shape");
 
-    let step1 = insert_run_and_reserialize(&original, SLIDE_PART, shape, 0, 1, "Middle".to_string())
-        .expect("insert must succeed");
+    let step1 =
+        insert_run_and_reserialize(&original, SLIDE_PART, shape, 0, 1, "Middle".to_string())
+            .expect("insert must succeed");
     // "Second" is now run index 2 (shifted by the insertion above) -- an
     // UNCLAIMED second edit to that shifted same-tag sibling.
     let step2 = set_run_text_and_reserialize(&step1, SLIDE_PART, shape, 0, 2, "Second-edited")

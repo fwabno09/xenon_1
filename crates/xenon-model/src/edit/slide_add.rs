@@ -1,13 +1,15 @@
 //! The new-slide path: adding a slide to the presentation.
 
-use crate::{content_types, rels};
+use super::error::EditError;
 use crate::lift::{NS_PML, NS_REL};
+use crate::{content_types, rels};
 use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{MemberEntry, OpcLimits, PartInventory, read_inventory, read_member_bytes, read_member_raw_bytes};
-use xenon_opc::writer::{RawMember, compress_member, write_zip};
+use xenon_opc::container::{
+    read_inventory, read_member_bytes, read_member_raw_bytes, MemberEntry, OpcLimits, PartInventory,
+};
+use xenon_opc::writer::{compress_member, write_zip, RawMember};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
-use super::error::EditError;
 
 /// [`add_slide_and_reserialize`]'s own fixed bootstrap slide body -- the
 /// exact bytes of `corpus/00_smoke/minimal.pptx`'s own real
@@ -427,7 +429,10 @@ pub(super) fn mint_next_slide_number(inventory: &PartInventory) -> u32 {
 /// `slide1.xml.rels`) -- the same "factor out once >= 2 call sites need
 /// the identical lookup" precedent [`reassemble_with_edited_part`](super::package::reassemble_with_edited_part)'s own
 /// doc comment already states for itself.
-pub(super) fn find_part_entry<'a>(inventory: &'a PartInventory, name: &str) -> Option<&'a MemberEntry> {
+pub(super) fn find_part_entry<'a>(
+    inventory: &'a PartInventory,
+    name: &str,
+) -> Option<&'a MemberEntry> {
     inventory
         .members
         .iter()
@@ -449,7 +454,11 @@ pub(super) fn find_part_entry<'a>(inventory: &'a PartInventory, name: &str) -> O
 /// match is unambiguous in practice, and this function only ever needs to
 /// locate ONE specific, well-known element, not resolve arbitrary
 /// DrawingML content the way `xenon_model::lift` genuinely must.
-pub(super) fn find_child_by_local_name(tree: &RawTree, parent: usize, local: &[u8]) -> Option<usize> {
+pub(super) fn find_child_by_local_name(
+    tree: &RawTree,
+    parent: usize,
+    local: &[u8],
+) -> Option<usize> {
     let RawKind::Element { children, .. } = &tree.node(parent).kind else {
         return None;
     };

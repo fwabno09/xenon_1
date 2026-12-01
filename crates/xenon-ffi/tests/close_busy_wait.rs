@@ -240,7 +240,11 @@ fn release_on_a_busy_slot_that_clears_within_the_bound_waits_then_succeeds() {
         let elapsed = start.elapsed();
 
         let body_result = worker.join().expect("worker thread must not panic");
-        assert_eq!(body_result, Ok(()), "the synthetic busy body must report success");
+        assert_eq!(
+            body_result,
+            Ok(()),
+            "the synthetic busy body must report success"
+        );
 
         if result == Ok(()) && elapsed < Duration::from_millis(1) {
             // Setup race, symptom two (the residual micro-window): the
@@ -379,7 +383,11 @@ fn release_on_a_busy_slot_that_never_clears_in_time_times_out_with_e_busy() {
     // its own return -- the second, later close is what proves `release`'s
     // E_BUSY above really was "not yet", not "never".
     let body_result = worker.join().expect("worker thread must not panic");
-    assert_eq!(body_result, Ok(()), "the synthetic busy body must report success");
+    assert_eq!(
+        body_result,
+        Ok(()),
+        "the synthetic busy body must report success"
+    );
     assert_eq!(
         registry::release(handle),
         Ok(()),

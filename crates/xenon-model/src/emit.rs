@@ -1712,7 +1712,13 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
     // stays minimal; a `Some` entry whose attribute is absent is appended.
     // That is exactly the old behaviour, which is why this refactor is
     // pinned by the existing b/i/u/sz tests rather than new ones.
-    let bool_bytes = |v: bool| -> Vec<u8> { if v { b"1".to_vec() } else { b"0".to_vec() } };
+    let bool_bytes = |v: bool| -> Vec<u8> {
+        if v {
+            b"1".to_vec()
+        } else {
+            b"0".to_vec()
+        }
+    };
     let table: [(&[u8], Option<Vec<u8>>); 9] = [
         (b"sz", props.sz_centipt.map(|v| v.to_string().into_bytes())),
         (b"b", props.bold.map(bool_bytes)),
@@ -1731,7 +1737,10 @@ fn build_run_props_start_tag(tree: &RawTree, elem_node: usize, props: &RunProps)
             b"cap",
             props.caps.map(|v| caps_kind_str(v).as_bytes().to_vec()),
         ),
-        (b"spc", props.tracking_centipt.map(|v| v.to_string().into_bytes())),
+        (
+            b"spc",
+            props.tracking_centipt.map(|v| v.to_string().into_bytes()),
+        ),
         (
             b"baseline",
             props.baseline_pct1000.map(|v| v.to_string().into_bytes()),
@@ -1938,11 +1947,7 @@ fn emit_run_props(
     let highlight_untouched = matches!(highlight_edit, ChildEdit::Untouched);
     let latin_untouched = matches!(latin_edit, ChildEdit::Untouched);
 
-    let content = if color_untouched
-        && hlink_untouched
-        && highlight_untouched
-        && latin_untouched
-    {
+    let content = if color_untouched && hlink_untouched && highlight_untouched && latin_untouched {
         original_run_props_content(tree, elem_node)
     } else {
         let color_item: Option<RawTypedChild> = match color_edit {
@@ -3225,7 +3230,10 @@ fn emit_sp_pr_adjust(tree: &RawTree, sp_pr_node: usize, edit: &AdjustWrite) -> O
     // else the preset's default, and any other child the list held
     // follows them unchanged.
     let prst = elem_attr(tree, geom_node, b"prst").map(|v| String::from_utf8_lossy(v).into_owned());
-    if let Some(defaults) = prst.as_deref().and_then(crate::edit::preset_adjust_defaults) {
+    if let Some(defaults) = prst
+        .as_deref()
+        .and_then(crate::edit::preset_adjust_defaults)
+    {
         let mut existing: Vec<(Option<Vec<u8>>, Vec<u8>)> = Vec::new();
         if let Some(av_lst) = av_lst {
             for &child in sp_pr_children(tree, av_lst) {
@@ -3317,7 +3325,10 @@ fn build_cnvpr_identity_start_tag(
         (b"name", escaped(&edit.name)),
         (b"descr", escaped(&edit.descr)),
         (b"title", escaped(&edit.title)),
-        (b"hidden", (edit.hidden == Some(true)).then(|| b"1".to_vec())),
+        (
+            b"hidden",
+            (edit.hidden == Some(true)).then(|| b"1".to_vec()),
+        ),
     ];
     // The one attribute this builder ever DELETES: showing a shape again
     // removes `@hidden` (see `IdentityWrite::hidden`).
@@ -3370,7 +3381,11 @@ fn build_cnvpr_identity_start_tag(
 /// ECMA's default, and what PowerPoint writes. The prefix is the one the
 /// element already uses, else `a:blip`'s, else `a`. Every other byte of
 /// `p:blipFill`, its own start tag included, is copied as it was.
-pub(crate) fn blip_fill_with_crop(tree: &RawTree, blip_fill: usize, crop: crate::tree::SrcRect) -> Vec<u8> {
+pub(crate) fn blip_fill_with_crop(
+    tree: &RawTree,
+    blip_fill: usize,
+    crop: crate::tree::SrcRect,
+) -> Vec<u8> {
     let span = tree.node(blip_fill).span;
     let whole = tree.bytes(span).to_vec();
     let RawKind::Element {
@@ -3398,9 +3413,7 @@ pub(crate) fn blip_fill_with_crop(tree: &RawTree, blip_fill: usize, crop: crate:
     };
     let existing = named(b"srcRect");
     let blip = named(b"blip");
-    let prefix = existing
-        .or(blip)
-        .map_or_else(|| b"a:".to_vec(), prefix_of);
+    let prefix = existing.or(blip).map_or_else(|| b"a:".to_vec(), prefix_of);
 
     let sides = [
         ("l", crop.l_pct1000),
@@ -3457,7 +3470,11 @@ pub(crate) fn blip_fill_with_crop(tree: &RawTree, blip_fill: usize, crop: crate:
     out
 }
 
-pub(crate) fn cnvpr_with_identity(tree: &RawTree, cnvpr_node: usize, edit: &IdentityWrite) -> Vec<u8> {
+pub(crate) fn cnvpr_with_identity(
+    tree: &RawTree,
+    cnvpr_node: usize,
+    edit: &IdentityWrite,
+) -> Vec<u8> {
     let start_tag = build_cnvpr_identity_start_tag(tree, cnvpr_node, edit);
     let content = original_run_props_content(tree, cnvpr_node);
     wrap_run_props(tree, cnvpr_node, &start_tag, &content)
@@ -4222,11 +4239,8 @@ fn emit_shape(tree: &RawTree, node: &ShapeNode, edit_kind: &EditKind) -> Option<
             for para in &body.paragraphs {
                 items.push(raw_typed(tree, para.at));
             }
-            let body_bytes = wrap_element(
-                tree,
-                body.at.node,
-                &merged_content(&items, &body.unknown),
-            );
+            let body_bytes =
+                wrap_element(tree, body.at.node, &merged_content(&items, &body.unknown));
 
             let mut shape_items = Vec::with_capacity(2);
             if let Some(sp_pr) = &shape.sp_pr {
@@ -4842,10 +4856,12 @@ pub(crate) fn synthesize_new_picture_xml(
         b"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
           <p:blipFill><a:blip",
     );
-    push_attr(&mut out, embed_attr.as_bytes(), escape_attr_value(rid).as_bytes());
-    out.extend_from_slice(
-        b"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm",
+    push_attr(
+        &mut out,
+        embed_attr.as_bytes(),
+        escape_attr_value(rid).as_bytes(),
     );
+    out.extend_from_slice(b"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm");
     // PowerPoint's order and its habit: only what is not the default.
     let rot = frame.rot_60kdeg.rem_euclid(21_600_000);
     if rot != 0 {
@@ -7295,11 +7311,7 @@ fn align_kind_str(kind: AlignKind) -> &'static str {
 /// a remove state the others lack.
 type AttrWrite<'a> = (&'a [u8], bool, Option<Vec<u8>>);
 
-fn build_para_align_start_tag(
-    tree: &RawTree,
-    elem_node: usize,
-    edit: &ParaPropsEdit,
-) -> Vec<u8> {
+fn build_para_align_start_tag(tree: &RawTree, elem_node: usize, edit: &ParaPropsEdit) -> Vec<u8> {
     let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
         // Not an element -- unreachable on any node index this module is
         // ever handed (same defensive posture as build_run_props_start_tag's
@@ -7348,7 +7360,10 @@ fn build_para_align_start_tag(
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
-        match table.iter().position(|(n, _, _)| *n == attr.name.as_slice()) {
+        match table
+            .iter()
+            .position(|(n, _, _)| *n == attr.name.as_slice())
+        {
             // Touched: write the new value, or -- for a cleared `@algn` --
             // write nothing at all, which is how the attribute is removed.
             Some(idx) if table[idx].1 => {
@@ -7428,16 +7443,15 @@ fn emit_para_props_children(
     // A touched slot takes the ordinal of whatever was there, so a
     // REPLACED child keeps its position; a fresh one has none and the
     // push order below places it.
-    let slot = |existing: Option<&SpacingSpec>, new: Option<PctOrPts>, tag: &str| {
-        match (new, existing) {
+    let slot =
+        |existing: Option<&SpacingSpec>, new: Option<PctOrPts>, tag: &str| match (new, existing) {
             (Some(value), existing) => Some(RawTypedChild {
                 ordinal: existing.map(|e| e.at.ordinal),
                 bytes: render_spacing_xml(tag, value),
             }),
             (None, Some(existing)) => Some(raw_typed(tree, existing.at)),
             (None, None) => None,
-        }
-    };
+        };
 
     let mut out: Vec<RawTypedChild> = Vec::with_capacity(8);
     out.extend(slot(
@@ -7532,11 +7546,7 @@ fn emit_body_pr(tree: &RawTree, body_pr: &BodyPr, edit: &BodyPropsEdit) -> Vec<u
 /// "touched overwrites in place, untouched copies through, absent-but-
 /// touched appends" rules as [`build_run_props_start_tag`] — see that
 /// function's own comment.
-fn build_body_pr_start_tag(
-    tree: &RawTree,
-    elem_node: usize,
-    edit: &BodyPropsEdit,
-) -> Vec<u8> {
+fn build_body_pr_start_tag(tree: &RawTree, elem_node: usize, edit: &BodyPropsEdit) -> Vec<u8> {
     let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
         return Vec::new();
     };
@@ -7733,7 +7743,9 @@ fn synthesize_para_props_xml(edit: &ParaPropsEdit) -> Vec<u8> {
     }
     if let Some(face) = edit.bullet_font.as_deref() {
         out.extend_from_slice(
-            format!(r#"<a:buFont typeface="{}"/>"#, escape_attr_value(face)).into_bytes().as_slice(),
+            format!(r#"<a:buFont typeface="{}"/>"#, escape_attr_value(face))
+                .into_bytes()
+                .as_slice(),
         );
     }
     out.extend_from_slice(b"</a:pPr>");

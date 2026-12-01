@@ -51,9 +51,7 @@ fn white_png() -> Vec<u8> {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().expect("header");
-        writer
-            .write_image_data(&[0xFFu8; 4 * 4 * 4])
-            .expect("data");
+        writer.write_image_data(&[0xFFu8; 4 * 4 * 4]).expect("data");
     }
     out
 }

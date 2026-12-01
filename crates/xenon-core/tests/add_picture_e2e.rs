@@ -87,12 +87,18 @@ fn deck() -> Vec<u8> {
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         members.push(compress_member(rel.as_bytes().to_vec(), &bytes));
     }
-    members.push(compress_member(b"[Content_Types].xml".to_vec(), CONTENT_TYPES.as_bytes()));
+    members.push(compress_member(
+        b"[Content_Types].xml".to_vec(),
+        CONTENT_TYPES.as_bytes(),
+    ));
     members.push(compress_member(
         b"ppt/slides/_rels/slide1.xml.rels".to_vec(),
         SLIDE_RELS.as_bytes(),
     ));
-    members.push(compress_member(b"ppt/slides/slide1.xml".to_vec(), SLIDE.as_bytes()));
+    members.push(compress_member(
+        b"ppt/slides/slide1.xml".to_vec(),
+        SLIDE.as_bytes(),
+    ));
     write_zip(&members).expect("write_zip")
 }
 
@@ -102,7 +108,11 @@ fn halves_png() -> Vec<u8> {
     let mut px = Vec::new();
     for _ in 0..h {
         for x in 0..w {
-            px.extend_from_slice(if x < w / 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+            px.extend_from_slice(if x < w / 2 {
+                &[255, 0, 0, 255]
+            } else {
+                &[0, 0, 255, 255]
+            });
         }
     }
     let mut out = Vec::new();
@@ -119,7 +129,11 @@ fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i <= chunk.len() {
@@ -133,7 +147,14 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn open(bytes: &[u8]) -> Engine {
-    Engine::open(&[Blob { name: "document", bytes }], "{}").expect("open")
+    Engine::open(
+        &[Blob {
+            name: "document",
+            bytes,
+        }],
+        "{}",
+    )
+    .expect("open")
 }
 
 fn add_op(x: i64, y: i64, cx: i64, cy: i64, format: &str, image: &[u8]) -> String {
@@ -160,7 +181,12 @@ fn part_text(pptx: &[u8], part: &str) -> String {
         .iter()
         .find(|m| m.part_name().as_deref() == Some(part))
         .unwrap_or_else(|| panic!("{part} is in the package"));
-    String::from_utf8(read_member_bytes(pptx, entry, &limits).expect("bytes").bytes).expect("utf8")
+    String::from_utf8(
+        read_member_bytes(pptx, entry, &limits)
+            .expect("bytes")
+            .bytes,
+    )
+    .expect("utf8")
 }
 
 /// The colour at slide EMU (x, y) in a scale-1 render (96 DPI).
@@ -198,7 +224,10 @@ fn a_picture_is_stored_and_drawn_in_its_frame() {
         .apply_transaction(&add_op(X, Y, CX, CY, "png", &halves_png()))
         .expect("add_picture");
     let new_id = ObjectId::derive_shape(SLIDE_PART, 4);
-    assert!(result.contains(&format!(r#""created":"{}""#, new_id.to_hex())), "{result}");
+    assert!(
+        result.contains(&format!(r#""created":"{}""#, new_id.to_hex())),
+        "{result}"
+    );
 
     // Left quarter red, right quarter blue, outside the frame not.
     assert!(is_red(colour_at(&mut engine, X + CX / 4, Y + CY / 2)));
@@ -211,19 +240,33 @@ fn a_picture_is_stored_and_drawn_in_its_frame() {
     let rels = part_text(&bytes, "/ppt/slides/_rels/slide1.xml.rels");
     assert!(rels.contains(r#"Target="../media/image1.png""#), "{rels}");
     let types = part_text(&bytes, "/[Content_Types].xml");
-    assert!(types.contains(r#"Extension="png" ContentType="image/png""#), "{types}");
+    assert!(
+        types.contains(r#"Extension="png" ContentType="image/png""#),
+        "{types}"
+    );
     let slide = part_text(&bytes, SLIDE_PART);
     assert!(
-        slide.contains(r#"<p:cNvPr id="4" name="Picture 3"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/>"#),
+        slide.contains(
+            r#"<p:cNvPr id="4" name="Picture 3"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/>"#
+        ),
         "{slide}"
     );
-    assert!(slide.contains(r#"<a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch>"#), "{slide}");
+    assert!(
+        slide.contains(r#"<a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch>"#),
+        "{slide}"
+    );
 
     // The shape view reports a picture, uncropped.
     let view = engine
-        .model_view(&format!(r#"{{"kind":"shape","object_id":"{}"}}"#, new_id.to_hex()))
+        .model_view(&format!(
+            r#"{{"kind":"shape","object_id":"{}"}}"#,
+            new_id.to_hex()
+        ))
         .expect("shape view");
-    assert!(view.contains(r#""crop":{"l":0,"t":0,"r":0,"b":0}"#), "{view}");
+    assert!(
+        view.contains(r#""crop":{"l":0,"t":0,"r":0,"b":0}"#),
+        "{view}"
+    );
 
     // Saved, it passes the loss check, opens again and draws the same.
     let (saved, _loss) = engine.serialize().expect("serialize");
@@ -237,16 +280,23 @@ fn a_picture_is_stored_and_drawn_in_its_frame() {
 #[test]
 fn a_turned_frame_shows_the_picture_turned() {
     let mut engine = open(&deck());
-    let op = add_op(X, Y, CX, CY, "png", &halves_png())
-        .replace(r#""format":"png""#, r#""format":"png","rot_60kdeg":5400000,"flip_h":false"#);
+    let op = add_op(X, Y, CX, CY, "png", &halves_png()).replace(
+        r#""format":"png""#,
+        r#""format":"png","rot_60kdeg":5400000,"flip_h":false"#,
+    );
     engine.apply_transaction(&op).expect("add");
     let slide = part_text(engine.document_bytes(), SLIDE_PART);
-    assert!(slide.contains(r#"<a:xfrm rot="5400000"><a:off x="914400" y="914400"/>"#), "{slide}");
+    assert!(
+        slide.contains(r#"<a:xfrm rot="5400000"><a:off x="914400" y="914400"/>"#),
+        "{slide}"
+    );
     let (mid_x, mid_y) = (X + CX / 2, Y + CY / 2);
     assert!(is_red(colour_at(&mut engine, mid_x, mid_y - CX / 4)));
     assert!(is_blue(colour_at(&mut engine, mid_x, mid_y + CX / 4)));
-    let bad = add_op(X, Y, CX, CY, "png", &halves_png())
-        .replace(r#""format":"png""#, r#""format":"png","rot_60kdeg":21600000"#);
+    let bad = add_op(X, Y, CX, CY, "png", &halves_png()).replace(
+        r#""format":"png""#,
+        r#""format":"png","rot_60kdeg":21600000"#,
+    );
     assert_eq!(engine.apply_transaction(&bad).unwrap_err().code(), 8);
 }
 
@@ -254,23 +304,39 @@ fn a_turned_frame_shows_the_picture_turned() {
 fn a_second_picture_gets_its_own_part_and_relationship_and_undo_takes_one_away() {
     let original = deck();
     let mut engine = open(&original);
-    engine.apply_transaction(&add_op(X, Y, CX, CY, "png", &halves_png())).unwrap();
+    engine
+        .apply_transaction(&add_op(X, Y, CX, CY, "png", &halves_png()))
+        .unwrap();
     let one = engine.document_bytes().to_vec();
     engine
         .apply_transaction(&add_op(0, 0, 400_000, 200_000, "png", &halves_png()))
         .unwrap();
     let bytes = engine.document_bytes().to_vec();
     let names = member_names(&bytes);
-    assert!(names.contains(&"/ppt/media/image2.png".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"/ppt/media/image2.png".to_string()),
+        "{names:?}"
+    );
     let rels = part_text(&bytes, "/ppt/slides/_rels/slide1.xml.rels");
-    assert!(rels.contains(r#"Id="rId3""#) && rels.contains("../media/image2.png"), "{rels}");
+    assert!(
+        rels.contains(r#"Id="rId3""#) && rels.contains("../media/image2.png"),
+        "{rels}"
+    );
     let types = part_text(&bytes, "/[Content_Types].xml");
-    assert_eq!(types.matches(r#"Extension="png""#).count(), 1, "one Default per extension");
+    assert_eq!(
+        types.matches(r#"Extension="png""#).count(),
+        1,
+        "one Default per extension"
+    );
     assert!(part_text(&bytes, SLIDE_PART).contains(r#"name="Picture 4""#));
 
-    engine.apply_transaction(r#"{"ops":[{"undo":{}}]}"#).unwrap();
+    engine
+        .apply_transaction(r#"{"ops":[{"undo":{}}]}"#)
+        .unwrap();
     assert_eq!(engine.document_bytes(), one.as_slice());
-    engine.apply_transaction(r#"{"ops":[{"undo":{}}]}"#).unwrap();
+    engine
+        .apply_transaction(r#"{"ops":[{"undo":{}}]}"#)
+        .unwrap();
     assert!(engine.is_as_opened());
 }
 
@@ -285,7 +351,8 @@ fn a_jpeg_keeps_its_own_type_and_a_name_can_be_given() {
     engine.apply_transaction(&op).expect("add");
     let bytes = engine.document_bytes().to_vec();
     assert!(member_names(&bytes).contains(&"/ppt/media/image1.jpeg".to_string()));
-    assert!(part_text(&bytes, "/[Content_Types].xml").contains(r#"Extension="jpeg" ContentType="image/jpeg""#));
+    assert!(part_text(&bytes, "/[Content_Types].xml")
+        .contains(r#"Extension="jpeg" ContentType="image/jpeg""#));
     assert!(part_text(&bytes, SLIDE_PART).contains(r#"name="Saturn &amp; rings""#));
 }
 
@@ -337,15 +404,24 @@ fn the_loss_detector_explains_the_new_picture() {
     // (and `serialize`'s container check holds them to, above). What is
     // asked here is that the SLIDE's own change is explained.
     let explained = |op| {
-        detect_losses(&original, &edited, SLIDE_PART, Some(EditTarget::Part), &[op])
-            .expect("detect")
-            .unexplained
-            .iter()
-            .all(|row| row.part != SLIDE_PART)
+        detect_losses(
+            &original,
+            &edited,
+            SLIDE_PART,
+            Some(EditTarget::Part),
+            &[op],
+        )
+        .expect("detect")
+        .unexplained
+        .iter()
+        .all(|row| row.part != SLIDE_PART)
     };
     for part in ["/ppt/media/image1.png", "/ppt/slides/_rels/slide1.xml.rels"] {
         assert!(
-            changes.structure().iter().any(|c| format!("{c:?}").contains(part)),
+            changes
+                .structure()
+                .iter()
+                .any(|c| format!("{c:?}").contains(part)),
             "{part} is declared: {changes:?}"
         );
     }

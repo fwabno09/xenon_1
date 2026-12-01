@@ -1,17 +1,20 @@
 //! The group / ungroup edit path.
 
-use crate::emit::{XfrmAttrsEdit, XfrmChildEdit, XfrmEdit, emit_part_with_new_group, emit_part_with_ungrouped_group, shape_or_subtree_contains};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::{PointEmu, ShapeNode, SizeEmu, Xfrm};
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::package::reassemble_with_edited_part;
 use super::recording::{added_shape_node_path, deleted_shape_node_path};
 use super::shape_lifecycle::mint_next_cnvpr_id;
+use crate::emit::{
+    emit_part_with_new_group, emit_part_with_ungrouped_group, shape_or_subtree_contains,
+    XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::{PointEmu, ShapeNode, SizeEmu, Xfrm};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// Q16.16 fixed-point "1.0" — numerically identical to
 /// `xenon_layout::affine::FX_ONE` (`65536`), duplicated here rather than

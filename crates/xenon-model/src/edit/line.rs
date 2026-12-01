@@ -1,19 +1,21 @@
 //! The shape-line edit path: a shape's outline.
 
-use crate::emit::{DashKind, EditKind, LineCapKind, LineEndWrite, LineJoinKind, LnWrite, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::FillChoiceKind;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::background::parse_rgb_hex;
 use super::error::EditError;
 use super::fill::rgb_hex_bytes;
 use super::locate::find_shape;
 use super::package::reassemble_with_edited_part;
 use super::recording::shape_pr_node_path;
+use crate::emit::{
+    emit_edited_part, DashKind, EditKind, LineCapKind, LineEndWrite, LineJoinKind, LnWrite,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::FillChoiceKind;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// One shape's line (`a:ln`) edit request for
 /// [`set_shape_line_and_reserialize`] -- unlike [`ShapeFillEdit`](super::fill::ShapeFillEdit)/
@@ -265,7 +267,10 @@ pub fn set_shape_line_and_reserialize_recording(
 
     let mut changeset = ChangeSet::new();
     if line.rgb_hex.is_some() {
-        changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln/solidFill")))?;
+        changeset.record_touch(
+            part_name,
+            Some(shape_pr_node_path(shape_id, "/ln/solidFill")),
+        )?;
     }
     if line.width_emu.is_some() {
         changeset.record_touch(part_name, Some(shape_pr_node_path(shape_id, "/ln@w")))?;

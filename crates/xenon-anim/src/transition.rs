@@ -779,9 +779,8 @@ mod tests {
     /// its only child; it is not a visual effect.
     #[test]
     fn an_extlst_only_transition_is_kind_none_not_opaque() {
-        let (info, diags) = compile(
-            "<p:transition><p:extLst><p:ext uri=\"{X}\"/></p:extLst></p:transition>",
-        );
+        let (info, diags) =
+            compile("<p:transition><p:extLst><p:ext uri=\"{X}\"/></p:extLst></p:transition>");
         assert_eq!(
             info.expect("present").classification,
             TransitionClassification::Typed {
@@ -873,7 +872,10 @@ mod tests {
             }
         );
         assert_eq!(info.duration_ms, None);
-        assert!(diags.is_empty(), "the unread Choice must not report: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "the unread Choice must not report: {diags:?}"
+        );
     }
 
     /// The branches name the same effect but advance differently, so the
@@ -896,7 +898,8 @@ mod tests {
     /// Fallback.
     #[test]
     fn a_later_choice_that_matches_the_fallback_is_read() {
-        let p15 = "<mc:Choice xmlns:p15=\"http://schemas.microsoft.com/office/powerpoint/2012/main\" \
+        let p15 =
+            "<mc:Choice xmlns:p15=\"http://schemas.microsoft.com/office/powerpoint/2012/main\" \
                    Requires=\"p15\"><p:transition p14:dur=\"1500\">\
                    <p15:prstTrans prst=\"fallOver\"/></p:transition></mc:Choice>";
         let (info, diags) = compile(&wrapped(

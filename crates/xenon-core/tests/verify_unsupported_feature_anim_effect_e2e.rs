@@ -250,7 +250,10 @@ fn verify_document_reports_unsupported_feature_for_an_exotic_anim_effect_filter(
     // input -- only the two always-unimplemented classes are named.
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
+        vec![
+            "overflow:not_implemented",
+            "autofit-mismatch:not_implemented"
+        ],
         "{:?}",
         report.skipped_detectors
     );

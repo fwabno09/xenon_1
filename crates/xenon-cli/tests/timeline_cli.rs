@@ -275,10 +275,7 @@ fn timeline_json_non_opc_input_emits_an_error_0_1_record_on_stdout_exit_2() {
     let output = run_xenon(&["timeline", bogus.to_str().expect("utf8 path"), "--json"]);
     assert_eq!(exit_code(&output), 2);
     let stderr = stderr_str(&output);
-    assert!(
-        stderr.contains("E_NOT_OPC"),
-        "got: {stderr:?}"
-    );
+    assert!(stderr.contains("E_NOT_OPC"), "got: {stderr:?}");
 
     let stdout = stdout_str(&output);
     let lines: Vec<&str> = stdout.lines().collect();

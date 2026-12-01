@@ -125,7 +125,8 @@ const SLIDE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"
 /// reproduced here against the literal fixture above.
 fn real_text_shapes() -> Vec<TextShape> {
     let xml_limits = XmlLimits::default();
-    let tree = RawTree::parse(SLIDE_XML.as_bytes(), &xml_limits).expect("fixture XML is well-formed");
+    let tree =
+        RawTree::parse(SLIDE_XML.as_bytes(), &xml_limits).expect("fixture XML is well-formed");
     let mut diags = Vec::new();
     let lifted = lift_part(&tree, PART_NAME, &mut diags)
         .expect("lift is infallible for this fixture")
@@ -184,7 +185,10 @@ fn real_lifted_fixture_flags_only_the_shape_with_the_unsupported_run() {
         .expect("Mongolian shape present")
         .rect
         .id;
-    assert_ne!(latin_id, mongolian_id, "sanity: two distinct real shape ids");
+    assert_ne!(
+        latin_id, mongolian_id,
+        "sanity: two distinct real shape ids"
+    );
 
     let out = detect_unsupported_script(&shapes, 1);
     assert_eq!(

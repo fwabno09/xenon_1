@@ -1,16 +1,16 @@
 //! The z-order edit path: which shape is drawn over which.
 
+use super::error::EditError;
+use super::package::reassemble_with_edited_part;
+use super::recording::z_order_node_path;
 use crate::emit::emit_part_with_reordered_shape;
 use crate::lift::lift_part;
 use crate::object_id::ObjectId;
 use crate::tree::ShapeNode;
 use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
-use super::error::EditError;
-use super::package::reassemble_with_edited_part;
-use super::recording::z_order_node_path;
 
 /// Which of one shape's four relative z-order moves
 /// [`reorder_shape_z_order_and_reserialize`] performs. ECMA-376 gives

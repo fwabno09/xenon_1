@@ -273,18 +273,17 @@ const EXPECTED_GEOMETRY: GeometryEmu = GeometryEmu {
 
 #[test]
 fn verify_document_reports_unsupported_feature_for_an_emf_metafile_poster() {
-    let pptx = build_pptx_with_one_picture(
-        "image1.emf",
-        "emf",
-        "image/x-emf",
-        &build_minimal_emf(),
-    );
+    let pptx =
+        build_pptx_with_one_picture("image1.emf", "emf", "image/x-emf", &build_minimal_emf());
     let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
 
     assert_eq!(report.document.slide_count, 1);
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
+        vec![
+            "overflow:not_implemented",
+            "autofit-mismatch:not_implemented"
+        ],
         "{:?}",
         report.skipped_detectors
     );
@@ -338,12 +337,8 @@ fn verify_document_reports_unsupported_feature_for_an_emf_metafile_poster() {
 
 #[test]
 fn verify_document_reports_unsupported_feature_for_a_wmf_metafile_poster() {
-    let pptx = build_pptx_with_one_picture(
-        "image1.wmf",
-        "wmf",
-        "image/x-wmf",
-        &REAL_BARE_WMF_PREFIX,
-    );
+    let pptx =
+        build_pptx_with_one_picture("image1.wmf", "wmf", "image/x-wmf", &REAL_BARE_WMF_PREFIX);
     let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
 
     let found = of_class(&report, DiagnosticClass::UnsupportedFeature);
@@ -374,12 +369,7 @@ fn verify_document_reports_unsupported_feature_for_a_wmf_metafile_poster() {
 
 #[test]
 fn verify_document_stays_silent_for_a_real_decoded_png_picture() {
-    let pptx = build_pptx_with_one_picture(
-        "image1.png",
-        "png",
-        "image/png",
-        &build_minimal_png(),
-    );
+    let pptx = build_pptx_with_one_picture("image1.png", "png", "image/png", &build_minimal_png());
     let report = verify_document(&pptx).expect("verify");
     assert!(
         of_class(&report, DiagnosticClass::UnsupportedFeature).is_empty(),
@@ -461,12 +451,8 @@ fn verify_document_reports_unsupported_feature_for_an_unrecognized_raster_poster
 
 #[test]
 fn engine_verify_json_carries_the_media_poster_unsupported_feature_for_the_same_deck() {
-    let pptx = build_pptx_with_one_picture(
-        "image1.emf",
-        "emf",
-        "image/x-emf",
-        &build_minimal_emf(),
-    );
+    let pptx =
+        build_pptx_with_one_picture("image1.emf", "emf", "image/x-emf", &build_minimal_emf());
     let blobs = [Blob {
         name: "document",
         bytes: &pptx,

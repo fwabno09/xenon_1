@@ -736,8 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn widened_classes_wire_strings_match_appendix_e(
-    ) {
+    fn widened_classes_wire_strings_match_appendix_e() {
         // Appendix E's own worked examples (`appendix/appE.tex:299-325`)
         // and Detail-field dictionaries section spell all four plainly,
         // with no three-way disagreement like `contrast`'s -- pinned here

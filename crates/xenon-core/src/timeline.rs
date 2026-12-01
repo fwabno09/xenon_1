@@ -237,7 +237,11 @@ pub(crate) fn timeline_ir_json(
         push_diagnostic(d, &mut out);
     }
     out.push_str("],\"requires_media_runtime\":");
-    out.push_str(if requires_media_runtime { "true" } else { "false" });
+    out.push_str(if requires_media_runtime {
+        "true"
+    } else {
+        "false"
+    });
     out.push_str(",\"media_deps\":[");
     for (i, name) in media_deps.iter().enumerate() {
         if i > 0 {
@@ -663,7 +667,16 @@ mod tests {
     #[test]
     fn absent_timing_tree_serializes_to_an_empty_but_versioned_document() {
         assert_eq!(
-            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, None, &[], false, &[]),
+            timeline_ir_json(
+                4,
+                "/ppt/slides/slide5.xml",
+                None,
+                None,
+                None,
+                &[],
+                false,
+                &[]
+            ),
             r#"{"ir_version":"0.1","slide":4,"span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
         );
     }
@@ -701,7 +714,16 @@ mod tests {
             },
         ];
         assert_eq!(
-            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, None, &[], false, &diags),
+            timeline_ir_json(
+                0,
+                "/ppt/slides/slide1.xml",
+                None,
+                None,
+                None,
+                &[],
+                false,
+                &diags
+            ),
             concat!(
                 r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":["#,
                 r#"{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"},"#,
@@ -729,7 +751,16 @@ mod tests {
             "/ppt/media/media2.mp3".to_string(),
         ];
         assert_eq!(
-            timeline_ir_json(2, "/ppt/slides/slide3.xml", None, None, None, &media_deps, true, &[]),
+            timeline_ir_json(
+                2,
+                "/ppt/slides/slide3.xml",
+                None,
+                None,
+                None,
+                &media_deps,
+                true,
+                &[]
+            ),
             concat!(
                 r#"{"ir_version":"0.1","slide":2,"span_end_ms":null,"nodes":[],"diagnostics":[],"#,
                 r#""requires_media_runtime":true,"media_deps":["/ppt/media/media1.mp4","/ppt/media/media2.mp3"]}"#
@@ -833,7 +864,16 @@ mod tests {
             Some(ClockValue::Ms(4000)),
         );
         assert_eq!(
-            timeline_ir_json(1, "/ppt/slides/slide2.xml", Some(&t), None, None, &[], false, &[]),
+            timeline_ir_json(
+                1,
+                "/ppt/slides/slide2.xml",
+                Some(&t),
+                None,
+                None,
+                &[],
+                false,
+                &[]
+            ),
             concat!(
                 r#"{"ir_version":"0.1","slide":1,"#,
                 r#""transition":{"kind":"push","dir":"u","duration_ms":2000,"advance":{"on_click":true,"after_ms":4000}},"#,
@@ -905,7 +945,16 @@ mod tests {
                 detail: "first".to_string(),
             },
         ];
-        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, None, &[], false, &diags);
+        let json = timeline_ir_json(
+            0,
+            "/ppt/slides/slide1.xml",
+            None,
+            None,
+            None,
+            &[],
+            false,
+            &diags,
+        );
         let second = json.find("second").expect("both diagnostics present");
         let first = json.find("first").expect("both diagnostics present");
         assert!(

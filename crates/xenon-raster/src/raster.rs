@@ -256,7 +256,11 @@ pub fn source_image_png(raw_bytes: &[u8], grayscale: bool, max_edge: u32) -> Opt
             let a = px[3];
             let o = ((oy * ow + ox) * 4) as usize;
             for c in 0..3 {
-                out[o + c] = if a == 0 { 0 } else { ((px[c] * 255 + a / 2) / a).min(255) as u8 };
+                out[o + c] = if a == 0 {
+                    0
+                } else {
+                    ((px[c] * 255 + a / 2) / a).min(255) as u8
+                };
             }
             out[o + 3] = a as u8;
         }

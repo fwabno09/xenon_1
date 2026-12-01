@@ -500,33 +500,95 @@ pub use crate::emit::{GradientKindWrite, GradientStopWrite, GradientWrite};
 // (see `crate::tree::LnProps`), which is why they live in `crate::emit`
 // beside `LnWrite` and are only re-exported here, the same way the two
 // lines above re-export the gradient ones.
-pub use crate::emit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
+pub use crate::emit::{
+    DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind,
+};
 // The adjustment-guide and identity writes, same posture.
 pub use crate::emit::{AdjustWrite, IdentityWrite};
 // The effect slot's own two signals.
-pub use crate::emit::{ShadowEdit, SoftEdgeEdit};
-pub use self::background::{SlideBackgroundEdit, set_slide_background_and_reserialize, set_slide_background_and_reserialize_recording};
+pub use self::background::{
+    set_slide_background_and_reserialize, set_slide_background_and_reserialize_recording,
+    SlideBackgroundEdit,
+};
 pub use self::body::set_body_props_and_reserialize_recording;
-pub use self::bullet::{ParagraphBulletEdit, set_paragraph_bullet_and_reserialize, set_paragraph_bullet_and_reserialize_recording};
+pub use self::bullet::{
+    set_paragraph_bullet_and_reserialize, set_paragraph_bullet_and_reserialize_recording,
+    ParagraphBulletEdit,
+};
 pub use self::error::EditError;
-pub use self::fill::{AlphaTarget, MAX_GRADIENT_STOPS, ShapeFillEdit, ShapeGradientEdit, set_shape_alpha_and_reserialize_recording, set_shape_fill_and_reserialize, set_shape_fill_and_reserialize_recording, set_shape_gradient_and_reserialize_recording, set_shape_soft_edge_and_reserialize_recording};
-pub use self::geometry::{preset_adjust_defaults, preset_adjust_guides, set_shape_adjust_and_reserialize_recording, set_shape_geometry_and_reserialize_recording, set_shape_identity_and_reserialize_recording};
-pub use self::group::{group_shapes_and_reserialize, group_shapes_and_reserialize_recording, ungroup_shapes_and_reserialize, ungroup_shapes_and_reserialize_recording};
-pub use self::hyperlink::{set_run_hyperlink_and_reserialize, set_run_hyperlink_and_reserialize_recording};
-pub use self::line::{ShapeLineEdit, set_shape_line_and_reserialize, set_shape_line_and_reserialize_recording};
+pub use self::fill::{
+    set_shape_alpha_and_reserialize_recording, set_shape_fill_and_reserialize,
+    set_shape_fill_and_reserialize_recording, set_shape_gradient_and_reserialize_recording,
+    set_shape_soft_edge_and_reserialize_recording, AlphaTarget, ShapeFillEdit, ShapeGradientEdit,
+    MAX_GRADIENT_STOPS,
+};
+pub use self::geometry::{
+    preset_adjust_defaults, preset_adjust_guides, set_shape_adjust_and_reserialize_recording,
+    set_shape_geometry_and_reserialize_recording, set_shape_identity_and_reserialize_recording,
+};
+pub use self::group::{
+    group_shapes_and_reserialize, group_shapes_and_reserialize_recording,
+    ungroup_shapes_and_reserialize, ungroup_shapes_and_reserialize_recording,
+};
+pub use self::hyperlink::{
+    set_run_hyperlink_and_reserialize, set_run_hyperlink_and_reserialize_recording,
+};
+pub use self::line::{
+    set_shape_line_and_reserialize, set_shape_line_and_reserialize_recording, ShapeLineEdit,
+};
 pub use self::notes::{read_notes_text, set_slide_notes_and_reserialize_recording};
 pub use self::package::replace_parts_and_reserialize_recording;
-pub use self::paragraph::{delete_paragraph_and_reserialize, delete_paragraph_and_reserialize_recording, insert_paragraph_and_reserialize, insert_paragraph_and_reserialize_recording, set_paragraph_alignment_and_reserialize, set_paragraph_alignment_and_reserialize_recording, set_paragraph_props_and_reserialize_recording};
-pub use self::picture::{CROP_MIN_KEPT_PCT1000, CROP_MIN_PCT1000, ImageFormat, MAX_EMBEDDED_IMAGE_BYTES, NewPictureSpec, add_picture_and_reserialize_recording, set_picture_crop_and_reserialize_recording, set_shape_picture_fill_and_reserialize_recording};
-pub use self::run_style::{RunStyleEdit, set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_style_and_reserialize_recording};
-pub use self::run_text::{delete_run_and_reserialize, delete_run_and_reserialize_recording, insert_run_and_reserialize, insert_run_and_reserialize_recording, set_run_text_and_reserialize, set_run_text_and_reserialize_recording, split_run_and_reserialize_recording};
-pub use self::shadow::{ShapeShadowEdit, set_shape_shadow_and_reserialize, set_shape_shadow_and_reserialize_recording};
-pub use self::shape_copy::{copy_shape_to_part_and_reserialize_recording, duplicate_shape_and_reserialize, duplicate_shape_and_reserialize_recording};
-pub use self::shape_lifecycle::{NewShapeKind, NewShapeSpec, add_shape_and_reserialize, add_shape_and_reserialize_recording, delete_shape_and_reserialize, delete_shape_and_reserialize_recording};
+pub use self::paragraph::{
+    delete_paragraph_and_reserialize, delete_paragraph_and_reserialize_recording,
+    insert_paragraph_and_reserialize, insert_paragraph_and_reserialize_recording,
+    set_paragraph_alignment_and_reserialize, set_paragraph_alignment_and_reserialize_recording,
+    set_paragraph_props_and_reserialize_recording,
+};
+pub use self::picture::{
+    add_picture_and_reserialize_recording, set_picture_crop_and_reserialize_recording,
+    set_shape_picture_fill_and_reserialize_recording, ImageFormat, NewPictureSpec,
+    CROP_MIN_KEPT_PCT1000, CROP_MIN_PCT1000, MAX_EMBEDDED_IMAGE_BYTES,
+};
+pub use self::run_style::{
+    set_run_color_and_reserialize, set_run_style_and_reserialize,
+    set_run_style_and_reserialize_recording, RunStyleEdit,
+};
+pub use self::run_text::{
+    delete_run_and_reserialize, delete_run_and_reserialize_recording, insert_run_and_reserialize,
+    insert_run_and_reserialize_recording, set_run_text_and_reserialize,
+    set_run_text_and_reserialize_recording, split_run_and_reserialize_recording,
+};
+pub use self::shadow::{
+    set_shape_shadow_and_reserialize, set_shape_shadow_and_reserialize_recording, ShapeShadowEdit,
+};
+pub use self::shape_copy::{
+    copy_shape_to_part_and_reserialize_recording, duplicate_shape_and_reserialize,
+    duplicate_shape_and_reserialize_recording,
+};
+pub use self::shape_lifecycle::{
+    add_shape_and_reserialize, add_shape_and_reserialize_recording, delete_shape_and_reserialize,
+    delete_shape_and_reserialize_recording, NewShapeKind, NewShapeSpec,
+};
 pub use self::slide_add::{add_slide_and_reserialize, add_slide_and_reserialize_recording};
-pub use self::slide_lifecycle::{delete_slide_and_reserialize_recording, duplicate_slide_and_reserialize_recording, reorder_slide_and_reserialize_recording};
-pub use self::slide_props::{SLIDE_SIZE_PRESETS, set_slide_name_and_reserialize_recording, set_slide_show_and_reserialize_recording, set_slide_size_and_reserialize_recording};
+pub use self::slide_lifecycle::{
+    delete_slide_and_reserialize_recording, duplicate_slide_and_reserialize_recording,
+    reorder_slide_and_reserialize_recording,
+};
+pub use self::slide_props::{
+    set_slide_name_and_reserialize_recording, set_slide_show_and_reserialize_recording,
+    set_slide_size_and_reserialize_recording, SLIDE_SIZE_PRESETS,
+};
 pub use self::title::{add_title_and_reserialize, add_title_and_reserialize_recording};
-pub use self::transform::{ShapeTransformEdit, set_shape_transform_and_reserialize, set_shape_transform_and_reserialize_recording};
-pub use self::transition::{SlideTransitionView, TransitionEffect, TransitionSide, TransitionSpeed, TransitionWrite, read_slide_transition, set_slide_transition_and_reserialize_recording};
-pub use self::z_order::{ZOrderMove, reorder_shape_z_order_and_reserialize, reorder_shape_z_order_and_reserialize_recording};
+pub use self::transform::{
+    set_shape_transform_and_reserialize, set_shape_transform_and_reserialize_recording,
+    ShapeTransformEdit,
+};
+pub use self::transition::{
+    read_slide_transition, set_slide_transition_and_reserialize_recording, SlideTransitionView,
+    TransitionEffect, TransitionSide, TransitionSpeed, TransitionWrite,
+};
+pub use self::z_order::{
+    reorder_shape_z_order_and_reserialize, reorder_shape_z_order_and_reserialize_recording,
+    ZOrderMove,
+};
+pub use crate::emit::{ShadowEdit, SoftEdgeEdit};

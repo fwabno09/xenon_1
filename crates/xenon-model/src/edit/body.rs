@@ -1,16 +1,16 @@
 //! The body-properties edit path: how a text body sits in its shape.
 
-use crate::emit::{BodyPropsEdit, EditKind, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::find_shape;
 use super::package::reassemble_with_edited_part;
 use super::recording::body_props_node_path;
+use crate::emit::{emit_edited_part, BodyPropsEdit, EditKind};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// Write any subset of one shape's `a:bodyPr` scalar attributes —
 /// `@anchor`, `@wrap`, and the four text insets.

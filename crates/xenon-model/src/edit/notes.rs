@@ -1,19 +1,24 @@
 //! The speaker-notes edit path.
 
-use crate::{content_types, rels};
-use crate::lift::{NS_PML, NS_REL};
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, PartInventory, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawKind, RawTree};
 use super::error::EditError;
 use super::locate::{splice_at, splice_node};
 use super::package::reassemble_with_edited_part;
 use super::run_text::contains_illegal_xml_char;
-use super::slide_add::{append_last_child, find_child_by_local_name, find_part_entry, local_name, max_numeric_rid, root_ns_prefix};
-use super::slide_lifecycle::{insert_after_element, read_presentation_parts, reassemble_parts, slide_entries};
+use super::slide_add::{
+    append_last_child, find_child_by_local_name, find_part_entry, local_name, max_numeric_rid,
+    root_ns_prefix,
+};
+use super::slide_lifecycle::{
+    insert_after_element, read_presentation_parts, reassemble_parts, slide_entries,
+};
 use super::title::rels_part_name;
 use super::transition::attr_by_local;
+use crate::lift::{NS_PML, NS_REL};
+use crate::{content_types, rels};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits, PartInventory};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 const NOTES_SLIDE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
@@ -50,7 +55,9 @@ pub(super) fn read_part_opt(
     part_name: &str,
 ) -> Result<Option<Vec<u8>>, EditError> {
     match find_part_entry(inventory, part_name) {
-        Some(entry) => Ok(Some(read_member_bytes(pptx_bytes, entry, opc_limits)?.bytes)),
+        Some(entry) => Ok(Some(
+            read_member_bytes(pptx_bytes, entry, opc_limits)?.bytes,
+        )),
         None => Ok(None),
     }
 }
@@ -62,7 +69,12 @@ pub(super) fn rels_rows_of(
     opc_limits: &OpcLimits,
     part_name: &str,
 ) -> Result<Vec<rels::RawRel>, EditError> {
-    let Some(bytes) = read_part_opt(pptx_bytes, inventory, opc_limits, &rels_part_name(part_name))?
+    let Some(bytes) = read_part_opt(
+        pptx_bytes,
+        inventory,
+        opc_limits,
+        &rels_part_name(part_name),
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -73,7 +85,11 @@ pub(super) fn rels_rows_of(
 
 /// The first internal relationship whose type ends with `type_suffix`, as
 /// `(rId, resolved part name)`.
-pub(super) fn rel_of_type(rows: &[rels::RawRel], source: &str, type_suffix: &str) -> Option<(String, String)> {
+pub(super) fn rel_of_type(
+    rows: &[rels::RawRel],
+    source: &str,
+    type_suffix: &str,
+) -> Option<(String, String)> {
     rows.iter()
         .filter(|r| matches!(r.mode, rels::RelMode::Internal) && r.type_uri.ends_with(type_suffix))
         .find_map(|r| rels::resolve_target(source, &r.target_raw).map(|p| (r.id.clone(), p)))
@@ -106,11 +122,7 @@ pub(super) fn relative_target(from_part: &str, to_part: &str) -> String {
         .rsplit_once('/')
         .map_or_else(Vec::new, |(d, _)| d.split('/').collect());
     let to: Vec<&str> = to_part.trim_start_matches('/').split('/').collect();
-    let common = from_dir
-        .iter()
-        .zip(&to)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let common = from_dir.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let mut out: Vec<&str> = vec![".."; from_dir.len() - common];
     out.extend(&to[common..]);
     out.join("/")
@@ -133,7 +145,11 @@ pub(super) fn new_rels_xml(rows: &[(&str, &str, &str)]) -> Vec<u8> {
 
 /// `rels_xml` with one relationship's `Target` replaced, every other byte
 /// kept -- how a copied part is re-pointed at its own copy.
-pub(super) fn retarget_relationship(rels_xml: &[u8], rid: &str, target: &str) -> Result<Vec<u8>, EditError> {
+pub(super) fn retarget_relationship(
+    rels_xml: &[u8],
+    rid: &str,
+    target: &str,
+) -> Result<Vec<u8>, EditError> {
     let tree = RawTree::parse(rels_xml, &XmlLimits::default())?;
     let RawKind::Element { children, .. } = &tree.root().kind else {
         return Ok(rels_xml.to_vec());
@@ -217,7 +233,8 @@ pub fn read_notes_text(tree: &RawTree) -> Option<String> {
     };
     let mut lines = Vec::new();
     for &p in children {
-        if !matches!(&tree.node(p).kind, RawKind::Element { name, .. } if local_name(name) == b"p") {
+        if !matches!(&tree.node(p).kind, RawKind::Element { name, .. } if local_name(name) == b"p")
+        {
             continue;
         }
         let mut line = String::new();
@@ -243,7 +260,9 @@ fn collect_paragraph_text(tree: &RawTree, node: usize, out: &mut String) {
                             let raw = tree.bytes(tree.node(text).span);
                             match &tree.node(text).kind {
                                 RawKind::Text | RawKind::Ref => {
-                                    out.push_str(&xenon_xml::text::attr_value(raw).unwrap_or_default());
+                                    out.push_str(
+                                        &xenon_xml::text::attr_value(raw).unwrap_or_default(),
+                                    );
                                 }
                                 RawKind::CData => {
                                     let s = String::from_utf8_lossy(raw);
@@ -283,7 +302,13 @@ fn notes_with_text(tree: &RawTree, text: &str) -> Vec<u8> {
             };
             let body_pr = keep(b"bodyPr").unwrap_or_else(|| format!("<{a}bodyPr/>"));
             let lst_style = keep(b"lstStyle").unwrap_or_default();
-            let RawKind::Element { name, start_tag, empty_form, .. } = &tree.node(tx_body).kind else {
+            let RawKind::Element {
+                name,
+                start_tag,
+                empty_form,
+                ..
+            } = &tree.node(tx_body).kind
+            else {
                 return tree.src().to_vec();
             };
             let tag = tree.bytes(*start_tag);
@@ -332,7 +357,8 @@ fn max_cnvpr_id_in(tree: &RawTree, node: usize) -> u32 {
     while let Some(n) = stack.pop() {
         if let RawKind::Element { name, children, .. } = &tree.node(n).kind {
             if local_name(name) == b"cNvPr" {
-                if let Some(id) = attr_by_local(tree, n, b"id").and_then(|v| v.parse::<u32>().ok()) {
+                if let Some(id) = attr_by_local(tree, n, b"id").and_then(|v| v.parse::<u32>().ok())
+                {
                     max = max.max(id);
                 }
             }
@@ -480,8 +506,8 @@ pub fn set_slide_notes_and_reserialize_recording(
     let pres_rels_tree = RawTree::parse(&parts.pres_rels_bytes, &xml_limits)?;
     let sldidlst_node = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldIdLst")
         .ok_or_else(|| EditError::PresentationHasNoSldIdLst {
-            part_name: PRES_PART.to_string(),
-        })?;
+        part_name: PRES_PART.to_string(),
+    })?;
     let entries = slide_entries(&pres_tree, sldidlst_node, &pres_rels_tree)?;
     let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     let slide = entries
@@ -495,9 +521,11 @@ pub fn set_slide_notes_and_reserialize_recording(
     // ---- A notes page already: replace its text and stop.
     let slide_rows = rels_rows_of(pptx_bytes, &inventory, &opc_limits, &slide_part)?;
     if let Some((_, notes_part)) = rel_of_type(&slide_rows, &slide_part, "/notesSlide") {
-        let bytes = read_part_opt(pptx_bytes, &inventory, &opc_limits, &notes_part)?
-            .ok_or_else(|| EditError::PartNotFound {
-                name: notes_part.clone(),
+        let bytes =
+            read_part_opt(pptx_bytes, &inventory, &opc_limits, &notes_part)?.ok_or_else(|| {
+                EditError::PartNotFound {
+                    name: notes_part.clone(),
+                }
             })?;
         let tree = RawTree::parse(&bytes, &xml_limits)?;
         let new_notes = notes_with_text(&tree, text);
@@ -539,12 +567,22 @@ pub fn set_slide_notes_and_reserialize_recording(
             let master = format!("/ppt/notesMasters/notesMaster{master_num}.xml");
             let theme = format!("/ppt/theme/theme{theme_num}.xml");
 
-            let (slide_cx, slide_cy) = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldSz")
-                .map_or((12_192_000, 6_858_000), |n| {
-                    let get = |k: &[u8]| attr_by_local(&pres_tree, n, k).and_then(|v| v.parse().ok());
-                    (get(b"cx").unwrap_or(12_192_000), get(b"cy").unwrap_or(6_858_000))
-                });
-            appended.push((master.trim_start_matches('/').to_string(), new_notes_master_xml(slide_cx, slide_cy)));
+            let (slide_cx, slide_cy) = find_child_by_local_name(
+                &pres_tree,
+                pres_tree.root_index(),
+                b"sldSz",
+            )
+            .map_or((12_192_000, 6_858_000), |n| {
+                let get = |k: &[u8]| attr_by_local(&pres_tree, n, k).and_then(|v| v.parse().ok());
+                (
+                    get(b"cx").unwrap_or(12_192_000),
+                    get(b"cy").unwrap_or(6_858_000),
+                )
+            });
+            appended.push((
+                master.trim_start_matches('/').to_string(),
+                new_notes_master_xml(slide_cx, slide_cy),
+            ));
             appended.push((
                 rels_part_name(&master).trim_start_matches('/').to_string(),
                 new_rels_xml(&[("rId1", THEME_REL_TYPE, &relative_target(&master, &theme))]),
@@ -552,7 +590,10 @@ pub fn set_slide_notes_and_reserialize_recording(
             appended.push((theme.trim_start_matches('/').to_string(), theme_bytes));
 
             // presentation.xml.rels gains the master, presentation.xml lists it.
-            let rid = format!("rId{}", max_numeric_rid(&pres_rows).map_or(1, |m| m.saturating_add(1)));
+            let rid = format!(
+                "rId{}",
+                max_numeric_rid(&pres_rows).map_or(1, |m| m.saturating_add(1))
+            );
             pres_rels_xml = rels::append_relationship(
                 &pres_rels_tree,
                 &rid,
@@ -569,9 +610,12 @@ pub fn set_slide_notes_and_reserialize_recording(
                     part_name: PRES_PART.to_string(),
                 }
             })?);
-            let list = format!("<{p}notesMasterIdLst><{p}notesMasterId {r}id=\"{rid}\"/></{p}notesMasterIdLst>");
+            let list = format!(
+                "<{p}notesMasterIdLst><{p}notesMasterId {r}id=\"{rid}\"/></{p}notesMasterIdLst>"
+            );
             // CT_Presentation: sldMasterIdLst, notesMasterIdLst?, ...
-            let anchor = find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldMasterIdLst");
+            let anchor =
+                find_child_by_local_name(&pres_tree, pres_tree.root_index(), b"sldMasterIdLst");
             pres_xml = match anchor {
                 Some(node) => insert_after_element(&pres_tree, node, list.as_bytes()),
                 None => {
@@ -583,7 +627,9 @@ pub fn set_slide_notes_and_reserialize_recording(
             // PowerPoint's own default portrait page.
             let reparsed = RawTree::parse(&pres_xml, &xml_limits)?;
             if find_child_by_local_name(&reparsed, reparsed.root_index(), b"notesSz").is_none() {
-                if let Some(sld_sz) = find_child_by_local_name(&reparsed, reparsed.root_index(), b"sldSz") {
+                if let Some(sld_sz) =
+                    find_child_by_local_name(&reparsed, reparsed.root_index(), b"sldSz")
+                {
                     let notes_sz = format!("<{p}notesSz cx=\"6858000\" cy=\"9144000\"/>");
                     pres_xml = insert_after_element(&reparsed, sld_sz, notes_sz.as_bytes());
                 }
@@ -609,12 +655,25 @@ pub fn set_slide_notes_and_reserialize_recording(
     // The notes slide, related to its slide and to the master.
     let notes_num = mint_next_part_number(&inventory, "/ppt/notesSlides/notesSlide");
     let notes_part = format!("/ppt/notesSlides/notesSlide{notes_num}.xml");
-    appended.push((notes_part.trim_start_matches('/').to_string(), new_notes_slide_xml(text)));
     appended.push((
-        rels_part_name(&notes_part).trim_start_matches('/').to_string(),
+        notes_part.trim_start_matches('/').to_string(),
+        new_notes_slide_xml(text),
+    ));
+    appended.push((
+        rels_part_name(&notes_part)
+            .trim_start_matches('/')
+            .to_string(),
         new_rels_xml(&[
-            ("rId1", NOTES_MASTER_REL_TYPE, &relative_target(&notes_part, &master_part)),
-            ("rId2", rels::SLIDE_RELATIONSHIP_TYPE, &relative_target(&notes_part, &slide_part)),
+            (
+                "rId1",
+                NOTES_MASTER_REL_TYPE,
+                &relative_target(&notes_part, &master_part),
+            ),
+            (
+                "rId2",
+                rels::SLIDE_RELATIONSHIP_TYPE,
+                &relative_target(&notes_part, &slide_part),
+            ),
         ]),
     ));
     let ct_tree = RawTree::parse(&ct_xml, &xml_limits)?;
@@ -623,7 +682,10 @@ pub fn set_slide_notes_and_reserialize_recording(
     // And the slide relates its notes page.
     let slide_rels = rels_part_name(&slide_part);
     let notes_target = relative_target(&slide_part, &notes_part);
-    let slide_rid = format!("rId{}", max_numeric_rid(&slide_rows).map_or(1, |m| m.saturating_add(1)));
+    let slide_rid = format!(
+        "rId{}",
+        max_numeric_rid(&slide_rows).map_or(1, |m| m.saturating_add(1))
+    );
     let mut replaced: Vec<(String, Vec<u8>)> = Vec::new();
     match read_part_opt(pptx_bytes, &inventory, &opc_limits, &slide_rels)? {
         Some(bytes) => {
@@ -637,7 +699,11 @@ pub fn set_slide_notes_and_reserialize_recording(
         None => {
             appended.push((
                 slide_rels.trim_start_matches('/').to_string(),
-                new_rels_xml(&[(slide_rid.as_str(), NOTES_SLIDE_REL_TYPE, notes_target.as_str())]),
+                new_rels_xml(&[(
+                    slide_rid.as_str(),
+                    NOTES_SLIDE_REL_TYPE,
+                    notes_target.as_str(),
+                )]),
             ));
             changeset.record_part_added(slide_rels.clone())?;
         }
@@ -650,12 +716,19 @@ pub fn set_slide_notes_and_reserialize_recording(
     replaced.push(("/[Content_Types].xml".to_string(), ct_xml));
     if pres_changed {
         replaced.push((PRES_PART.to_string(), pres_xml));
-        replaced.push(("/ppt/_rels/presentation.xml.rels".to_string(), pres_rels_xml));
+        replaced.push((
+            "/ppt/_rels/presentation.xml.rels".to_string(),
+            pres_rels_xml,
+        ));
     }
-    let replaced_refs: Vec<(&str, &[u8])> =
-        replaced.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-    let appended_refs: Vec<(&str, &[u8])> =
-        appended.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let replaced_refs: Vec<(&str, &[u8])> = replaced
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let appended_refs: Vec<(&str, &[u8])> = appended
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
     let final_bytes = reassemble_parts(
         pptx_bytes,
         &inventory,

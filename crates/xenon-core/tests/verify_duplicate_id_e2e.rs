@@ -219,7 +219,10 @@ fn verify_document_finds_a_real_duplicate_cnvpr_id_on_the_correct_slide() {
          assigned the duplicate shape, not a fabricated or unrelated id"
     );
 
-    let detail = d.detail.as_ref().expect("duplicate-id always carries detail");
+    let detail = d
+        .detail
+        .as_ref()
+        .expect("duplicate-id always carries detail");
     assert_eq!(detail_int(detail, "cnvpr_id"), 5);
     assert_eq!(detail_int(detail, "ordinal"), 1);
     assert_eq!(detail_str(detail, "suffix"), ":dup1");
@@ -297,5 +300,8 @@ fn verify_document_reports_no_duplicate_id_on_a_real_clean_fixture() {
         .iter()
         .filter(|d| d.class == DiagnosticClass::DuplicateId)
         .count();
-    assert_eq!(dup_count, 0, "a clean fixture must report no duplicate-id findings");
+    assert_eq!(
+        dup_count, 0,
+        "a clean fixture must report no duplicate-id findings"
+    );
 }

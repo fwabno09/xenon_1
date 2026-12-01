@@ -1,17 +1,20 @@
 //! The run-text edit path: a run's text, splitting a run, and the run
 //! list of a paragraph.
 
-use crate::emit::{EditKind, RunOp, TextEdit, clone_run_with_text, emit_edited_part, emit_part_with_run_op, synthesize_new_run_xml};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::{find_paragraph_mut, find_run_mut};
 use super::package::reassemble_with_edited_part;
 use super::recording::{run_lifecycle_node_path, run_text_node_path};
+use crate::emit::{
+    clone_run_with_text, emit_edited_part, emit_part_with_run_op, synthesize_new_run_xml, EditKind,
+    RunOp, TextEdit,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// XML 1.0's own `Char` production (<https://www.w3.org/TR/xml/#charsets>)
 /// excludes most C0 control characters from text content entirely — only
@@ -260,7 +263,9 @@ pub fn split_run_and_reserialize_recording(
         reason,
     };
     if !matches!(run.kind, crate::tree::RunKind::Text) {
-        return Err(refuse("only a plain text run can be split, not a line break or a field"));
+        return Err(refuse(
+            "only a plain text run can be split, not a line break or a field",
+        ));
     }
     let byte_at = run
         .text

@@ -35,8 +35,10 @@ fn corpus_fixture(name: &str) -> PathBuf {
 /// `scratch_dir` uses (no `tempfile` crate; see that function's doc
 /// comment for why).
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("xenon-cli-thumb-edge-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-cli-thumb-edge-{name}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create scratch dir");
     dir
@@ -221,7 +223,11 @@ fn thumb_edge_drives_all_slides_in_batch_mode() {
     );
     for n in 1..=3 {
         let png_path = out_dir.join(format!("slide{n:03}.png"));
-        assert!(png_path.exists(), "expected {} to exist", png_path.display());
+        assert!(
+            png_path.exists(),
+            "expected {} to exist",
+            png_path.display()
+        );
         assert_eq!(
             decode_png_size(&png_path),
             (640, 360),

@@ -59,14 +59,19 @@ fn undo_and_redo_step_through_every_version() {
 
     engine.apply_transaction(&add_box(100)).unwrap();
     let one = engine.document_bytes().to_vec();
-    engine.apply_transaction(r#"{"ops":[{"add_slide":{}}]}"#).unwrap();
+    engine
+        .apply_transaction(r#"{"ops":[{"add_slide":{}}]}"#)
+        .unwrap();
     let two = engine.document_bytes().to_vec();
     assert_eq!(engine.slide_count(), 4);
     assert!(engine.can_undo() && !engine.can_redo());
 
     let result = engine.apply_transaction(UNDO).unwrap();
     assert!(result.contains(r#""op":"undo""#), "{result}");
-    assert!(result.contains("/ppt/slides/slide1.xml"), "every slide is dirty: {result}");
+    assert!(
+        result.contains("/ppt/slides/slide1.xml"),
+        "every slide is dirty: {result}"
+    );
     assert_eq!(engine.document_bytes(), one.as_slice());
     assert_eq!(engine.slide_count(), 3);
     assert_eq!(shape_count(&mut engine), base + 1);
@@ -106,21 +111,33 @@ fn transactions_sharing_a_group_are_one_step() {
     let (mut engine, opened) = open_three_slides();
     let base = shape_count(&mut engine);
     for x in [100, 200, 300] {
-        engine.apply_transaction(&grouped(&add_box(x), "typing-1")).unwrap();
+        engine
+            .apply_transaction(&grouped(&add_box(x), "typing-1"))
+            .unwrap();
     }
     // A different group starts a step of its own.
-    engine.apply_transaction(&grouped(&add_box(400), "typing-2")).unwrap();
+    engine
+        .apply_transaction(&grouped(&add_box(400), "typing-2"))
+        .unwrap();
     assert_eq!(shape_count(&mut engine), base + 4);
 
     engine.apply_transaction(UNDO).unwrap();
     assert_eq!(shape_count(&mut engine), base + 3);
     engine.apply_transaction(UNDO).unwrap();
-    assert_eq!(engine.document_bytes(), opened.as_slice(), "the whole group in one step");
+    assert_eq!(
+        engine.document_bytes(),
+        opened.as_slice(),
+        "the whole group in one step"
+    );
 
     // After an undo, the same group name no longer joins anything: the
     // step it belonged to is gone.
-    engine.apply_transaction(&grouped(&add_box(100), "typing-2")).unwrap();
-    engine.apply_transaction(&grouped(&add_box(200), "typing-2")).unwrap();
+    engine
+        .apply_transaction(&grouped(&add_box(100), "typing-2"))
+        .unwrap();
+    engine
+        .apply_transaction(&grouped(&add_box(200), "typing-2"))
+        .unwrap();
     engine.apply_transaction(UNDO).unwrap();
     assert_eq!(engine.document_bytes(), opened.as_slice());
 }
@@ -136,9 +153,15 @@ fn a_refused_transaction_is_not_a_step() {
     assert!(refused.is_err());
     assert_eq!(engine.document_bytes(), after.as_slice());
     engine.apply_transaction(UNDO).unwrap();
-    assert!(engine.is_as_opened(), "one undo takes back the one real step");
+    assert!(
+        engine.is_as_opened(),
+        "one undo takes back the one real step"
+    );
     // A bad group is refused before anything is applied.
-    let bad = engine.apply_transaction(&format!(r#"{},"undo_group":5}}"#, &add_box(1)[..add_box(1).len() - 1]));
+    let bad = engine.apply_transaction(&format!(
+        r#"{},"undo_group":5}}"#,
+        &add_box(1)[..add_box(1).len() - 1]
+    ));
     assert_eq!(bad.unwrap_err().code(), 1);
     assert!(engine.is_as_opened());
     assert!(!engine.can_undo());
@@ -176,7 +199,9 @@ fn themes_discard_all_and_the_original_look_are_steps_too() {
     assert!(engine.can_restore_look());
 
     // Discard all changes is one step back as well.
-    engine.apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#).unwrap();
+    engine
+        .apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#)
+        .unwrap();
     assert_eq!(engine.document_bytes(), opened.as_slice());
     engine.apply_transaction(UNDO).unwrap();
     assert_eq!(engine.document_bytes(), themed.as_slice());

@@ -680,10 +680,7 @@ fn map_invalid_value(
     let mut detail = vec![
         ("attr".to_string(), JsonValue::str(attr)),
         ("raw".to_string(), JsonValue::str(cap_raw_256(raw))),
-        (
-            "handling".to_string(),
-            JsonValue::str(handling.as_str()),
-        ),
+        ("handling".to_string(), JsonValue::str(handling.as_str())),
     ];
     if let Some(clamped_to) = clamped_to {
         detail.push(("clamped_to".to_string(), JsonValue::str(clamped_to)));
@@ -2429,7 +2426,12 @@ pub fn verify_package_cancellable(
             collect_graphic_frame_diagnostics(&lifted.tree, &rects, slide_number, &mut diagnostics);
             // The sibling "recognized but malformed" table case --
             // see `collect_malformed_table_diagnostics`'s own doc comment.
-            collect_malformed_table_diagnostics(&lifted.tree, &rects, slide_number, &mut diagnostics);
+            collect_malformed_table_diagnostics(
+                &lifted.tree,
+                &rects,
+                slide_number,
+                &mut diagnostics,
+            );
         }
 
         // DX-A3's contrast/min-size detector: resolve this slide's own
@@ -2670,7 +2672,10 @@ mod tests {
         );
         assert_eq!(
             report.skipped_detectors,
-            vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"]
+            vec![
+                "overflow:not_implemented",
+                "autofit-mismatch:not_implemented"
+            ]
         );
     }
 
@@ -2737,7 +2742,10 @@ mod tests {
         assert!(report.diagnostics.is_empty());
         assert_eq!(
             report.skipped_detectors,
-            vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"]
+            vec![
+                "overflow:not_implemented",
+                "autofit-mismatch:not_implemented"
+            ]
         );
     }
 
@@ -2916,7 +2924,11 @@ mod tests {
         let long: String = std::iter::repeat('\u{20AC}').take(90).collect();
         assert_eq!(long.len(), 270, "90 * 3-byte scalars");
         let capped = cap_raw_256(&long);
-        assert!(capped.len() <= 256, "must never exceed the cap: {}", capped.len());
+        assert!(
+            capped.len() <= 256,
+            "must never exceed the cap: {}",
+            capped.len()
+        );
         assert!(
             long.is_char_boundary(capped.len()),
             "must land on a real char boundary, not mid-scalar"

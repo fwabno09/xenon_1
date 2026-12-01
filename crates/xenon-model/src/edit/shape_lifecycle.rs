@@ -1,17 +1,20 @@
 //! Adding a shape to a slide and taking one away.
 
-use crate::emit::{emit_part_with_appended_shape, emit_part_with_deleted_shape, shape_or_subtree_contains, synthesize_new_connector_xml, synthesize_new_shape_xml};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::ShapeNode;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::package::reassemble_with_edited_part;
 use super::recording::{added_shape_node_path, deleted_shape_node_path};
 use super::run_text::contains_illegal_xml_char;
+use crate::emit::{
+    emit_part_with_appended_shape, emit_part_with_deleted_shape, shape_or_subtree_contains,
+    synthesize_new_connector_xml, synthesize_new_shape_xml,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::ShapeNode;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// Which insertable shape kind [`add_shape_and_reserialize`] should
 /// synthesize.

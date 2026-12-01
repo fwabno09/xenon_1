@@ -487,7 +487,11 @@ fn inspect_paginate_on_an_unrecognized_kind_is_a_usage_error_not_the_engines_e_q
 #[test]
 fn inspect_paginate_without_kind_or_query_is_a_usage_error_exit_3() {
     let fixture = corpus_fixture("minimal.pptx");
-    let output = run_xenon(&["inspect", fixture.to_str().expect("utf8 path"), "--paginate"]);
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--paginate",
+    ]);
     assert_eq!(exit_code(&output), 3, "stderr: {}", stderr_str(&output));
     let stderr = stderr_str(&output);
     assert!(
@@ -583,7 +587,8 @@ fn inspect_paginate_splits_a_multi_item_document_result_across_page_frames() {
          into exactly two pages (10 then 1): {lines:?}"
     );
 
-    let expected_page0 = engine_model_view(&fixture, r#"{"kind":"document","offset":0,"limit":10}"#);
+    let expected_page0 =
+        engine_model_view(&fixture, r#"{"kind":"document","offset":0,"limit":10}"#);
     let expected_page1 =
         engine_model_view(&fixture, r#"{"kind":"document","offset":10,"limit":10}"#);
     assert_eq!(
@@ -628,7 +633,12 @@ fn inspect_paginate_via_query_matches_paginate_via_kind_byte_for_byte() {
         "--paginate",
     ]);
     assert_eq!(exit_code(&via_kind), 0, "stderr: {}", stderr_str(&via_kind));
-    assert_eq!(exit_code(&via_query), 0, "stderr: {}", stderr_str(&via_query));
+    assert_eq!(
+        exit_code(&via_query),
+        0,
+        "stderr: {}",
+        stderr_str(&via_query)
+    );
     assert_eq!(stdout_str(&via_kind), stdout_str(&via_query));
 }
 
@@ -658,7 +668,11 @@ fn inspect_paginate_diagnostics_kind_is_always_a_single_empty_page_via_inspect()
         .copied()
         .collect();
     assert_eq!(page_lines.len(), 1, "{lines:?}");
-    assert!(page_lines[0].contains(r#""total":0"#), "{:?}", page_lines[0]);
+    assert!(
+        page_lines[0].contains(r#""total":0"#),
+        "{:?}",
+        page_lines[0]
+    );
     let last = *lines.last().expect("non-empty stdout");
     assert!(
         last.starts_with(r#"{"event":"done","pages":1,"exit":0}"#),

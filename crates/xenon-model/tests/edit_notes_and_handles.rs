@@ -24,8 +24,8 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
 fn three_slides() -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../corpus/00_smoke/three-slides.pptx");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/00_smoke/three-slides.pptx");
     fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
@@ -36,7 +36,14 @@ fn part(package: &[u8], name: &str) -> Option<String> {
         .members
         .iter()
         .find(|m| m.part_name().as_deref() == Some(name))?;
-    Some(String::from_utf8(read_member_bytes(package, entry, &limits).expect("reads").bytes).expect("utf-8"))
+    Some(
+        String::from_utf8(
+            read_member_bytes(package, entry, &limits)
+                .expect("reads")
+                .bytes,
+        )
+        .expect("utf-8"),
+    )
 }
 
 fn part_names(package: &[u8]) -> Vec<String> {
@@ -71,7 +78,10 @@ fn the_first_note_creates_the_notes_master_and_page() {
         "/ppt/notesSlides/_rels/notesSlide1.xml.rels",
         "/ppt/theme/theme2.xml",
     ] {
-        assert!(names.iter().any(|n| n == expected), "missing {expected}: {names:?}");
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected}: {names:?}"
+        );
         assert!(changes.covers_part_added(expected), "{expected} undeclared");
     }
     // The theme is the deck's own, byte for byte.
@@ -99,10 +109,19 @@ fn the_first_note_creates_the_notes_master_and_page() {
         );
     }
     let slide_rels = part(&edited, "/ppt/slides/_rels/slide2.xml.rels").unwrap();
-    assert!(slide_rels.contains("Target=\"../notesSlides/notesSlide1.xml\""), "{slide_rels}");
+    assert!(
+        slide_rels.contains("Target=\"../notesSlides/notesSlide1.xml\""),
+        "{slide_rels}"
+    );
     let notes_rels = part(&edited, "/ppt/notesSlides/_rels/notesSlide1.xml.rels").unwrap();
-    assert!(notes_rels.contains("Target=\"../slides/slide2.xml\""), "{notes_rels}");
-    assert!(notes_rels.contains("Target=\"../notesMasters/notesMaster1.xml\""), "{notes_rels}");
+    assert!(
+        notes_rels.contains("Target=\"../slides/slide2.xml\""),
+        "{notes_rels}"
+    );
+    assert!(
+        notes_rels.contains("Target=\"../notesMasters/notesMaster1.xml\""),
+        "{notes_rels}"
+    );
 
     assert_eq!(
         notes_of(&edited, "/ppt/notesSlides/notesSlide1.xml").as_deref(),
@@ -114,11 +133,17 @@ fn the_first_note_creates_the_notes_master_and_page() {
         set_slide_notes_and_reserialize_recording(&edited, 0, "Opening").expect("slide 1");
     let names = part_names(&again);
     assert_eq!(
-        names.iter().filter(|n| n.starts_with("/ppt/notesMasters/notesMaster")).count(),
+        names
+            .iter()
+            .filter(|n| n.starts_with("/ppt/notesMasters/notesMaster"))
+            .count(),
         1,
         "one notes master, shared: {names:?}"
     );
-    assert_eq!(notes_of(&again, "/ppt/notesSlides/notesSlide2.xml").as_deref(), Some("Opening"));
+    assert_eq!(
+        notes_of(&again, "/ppt/notesSlides/notesSlide2.xml").as_deref(),
+        Some("Opening")
+    );
 }
 
 /// Editing notes in place replaces the body text and nothing else, and
@@ -130,7 +155,11 @@ fn editing_existing_notes_replaces_only_the_body_text() {
     let (edited, changes) =
         set_slide_notes_and_reserialize_recording(&with_notes, 0, "Second\nThird").expect("edit");
     assert!(changes.covers_part_content_change("/ppt/notesSlides/notesSlide1.xml"));
-    assert_eq!(part_names(&edited), part_names(&with_notes), "no part added or removed");
+    assert_eq!(
+        part_names(&edited),
+        part_names(&with_notes),
+        "no part added or removed"
+    );
     assert_eq!(
         notes_of(&edited, "/ppt/notesSlides/notesSlide1.xml").as_deref(),
         Some("Second\nThird")
@@ -153,9 +182,11 @@ fn editing_existing_notes_replaces_only_the_body_text() {
     assert!(summary.is_clean(), "{:?}", summary.unexplained);
 
     // Clearing keeps the page, with one empty paragraph.
-    let (cleared, _) =
-        set_slide_notes_and_reserialize_recording(&edited, 0, "").expect("clear");
-    assert_eq!(notes_of(&cleared, "/ppt/notesSlides/notesSlide1.xml").as_deref(), Some(""));
+    let (cleared, _) = set_slide_notes_and_reserialize_recording(&edited, 0, "").expect("clear");
+    assert_eq!(
+        notes_of(&cleared, "/ppt/notesSlides/notesSlide1.xml").as_deref(),
+        Some("")
+    );
 }
 
 /// Nothing to clear is nothing to do: empty notes on a slide with no notes
@@ -167,9 +198,16 @@ fn empty_notes_on_a_slide_without_notes_change_nothing() {
     assert_eq!(edited, original);
     let err = set_slide_notes_and_reserialize_recording(&original, 0, "bad \u{1} char")
         .expect_err("XML cannot carry U+0001");
-    assert!(matches!(err, EditError::InvalidNotesText { slide_index: 0 }), "{err:?}");
-    let err = set_slide_notes_and_reserialize_recording(&original, 3, "x").expect_err("past the end");
-    assert!(matches!(err, EditError::SlideIndexOutOfRange { .. }), "{err:?}");
+    assert!(
+        matches!(err, EditError::InvalidNotesText { slide_index: 0 }),
+        "{err:?}"
+    );
+    let err =
+        set_slide_notes_and_reserialize_recording(&original, 3, "x").expect_err("past the end");
+    assert!(
+        matches!(err, EditError::SlideIndexOutOfRange { .. }),
+        "{err:?}"
+    );
 }
 
 /// A duplicate gets its OWN notes page, pointed back at the copy -- two
@@ -177,17 +215,27 @@ fn empty_notes_on_a_slide_without_notes_change_nothing() {
 #[test]
 fn a_duplicated_slide_gets_its_own_copy_of_the_notes() {
     let (with_notes, _) =
-        set_slide_notes_and_reserialize_recording(&three_slides(), 0, "Original notes").expect("notes");
+        set_slide_notes_and_reserialize_recording(&three_slides(), 0, "Original notes")
+            .expect("notes");
     let (dup, new_slide, changes) =
         duplicate_slide_and_reserialize_recording(&with_notes, 0).expect("duplicate");
     assert!(changes.covers_part_added("/ppt/notesSlides/notesSlide2.xml"));
     let file = new_slide.rsplit('/').next().unwrap();
     let copy_rels = part(&dup, &format!("/ppt/slides/_rels/{file}.rels")).unwrap();
-    assert!(copy_rels.contains("Target=\"../notesSlides/notesSlide2.xml\""), "{copy_rels}");
+    assert!(
+        copy_rels.contains("Target=\"../notesSlides/notesSlide2.xml\""),
+        "{copy_rels}"
+    );
     let original_rels = part(&dup, "/ppt/slides/_rels/slide1.xml.rels").unwrap();
-    assert!(original_rels.contains("Target=\"../notesSlides/notesSlide1.xml\""), "{original_rels}");
+    assert!(
+        original_rels.contains("Target=\"../notesSlides/notesSlide1.xml\""),
+        "{original_rels}"
+    );
     let notes_rels = part(&dup, "/ppt/notesSlides/_rels/notesSlide2.xml.rels").unwrap();
-    assert!(notes_rels.contains(&format!("Target=\"../slides/{file}\"")), "{notes_rels}");
+    assert!(
+        notes_rels.contains(&format!("Target=\"../slides/{file}\"")),
+        "{notes_rels}"
+    );
     assert_eq!(
         notes_of(&dup, "/ppt/notesSlides/notesSlide2.xml").as_deref(),
         Some("Original notes")
@@ -200,14 +248,20 @@ fn a_duplicated_slide_gets_its_own_copy_of_the_notes() {
 fn deleting_a_slide_removes_its_notes_page() {
     let (with_notes, _) =
         set_slide_notes_and_reserialize_recording(&three_slides(), 1, "Doomed").expect("notes");
-    let (deleted, changes) = delete_slide_and_reserialize_recording(&with_notes, 1).expect("delete");
+    let (deleted, changes) =
+        delete_slide_and_reserialize_recording(&with_notes, 1).expect("delete");
     let names = part_names(&deleted);
-    assert!(!names.iter().any(|n| n.starts_with("/ppt/notesSlides/")), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("/ppt/notesSlides/")),
+        "{names:?}"
+    );
     assert!(changes.covers_part_removed("/ppt/notesSlides/notesSlide1.xml"));
     let ct = part(&deleted, "/[Content_Types].xml").unwrap();
     assert!(!ct.contains("notesSlide1.xml"), "{ct}");
     // The master stays: other slides may gain notes later.
-    assert!(names.iter().any(|n| n == "/ppt/notesMasters/notesMaster1.xml"));
+    assert!(names
+        .iter()
+        .any(|n| n == "/ppt/notesMasters/notesMaster1.xml"));
 }
 
 // ----------------------------------------------------------------- handles
@@ -217,7 +271,8 @@ fn snip_shape_deck() -> (Vec<u8>, ObjectId) {
     // known id through the geometry op's own target -- the title from
     // `edit.rs`'s fixtures is not available here, so add via the real
     // `one-title.pptx` instead.
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/00_smoke/one-title.pptx");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/00_smoke/one-title.pptx");
     let bytes = fs::read(path).expect("one-title");
     let slide = "/ppt/slides/slide1.xml";
     let xml = part(&bytes, slide).unwrap();
@@ -240,17 +295,26 @@ fn a_multi_handle_preset_is_written_with_its_whole_guide_list() {
     for (preset, edit, expected) in [
         (
             "snip2SameRect",
-            AdjustWrite { adj1: Some(40_000), ..AdjustWrite::default() },
+            AdjustWrite {
+                adj1: Some(40_000),
+                ..AdjustWrite::default()
+            },
             r#"<a:avLst><a:gd name="adj1" fmla="val 40000"/><a:gd name="adj2" fmla="val 0"/></a:avLst>"#,
         ),
         (
             "leftArrow",
-            AdjustWrite { adj2: Some(30_000), ..AdjustWrite::default() },
+            AdjustWrite {
+                adj2: Some(30_000),
+                ..AdjustWrite::default()
+            },
             r#"<a:avLst><a:gd name="adj1" fmla="val 50000"/><a:gd name="adj2" fmla="val 30000"/></a:avLst>"#,
         ),
         (
             "roundRect",
-            AdjustWrite { adj: Some(25_000), ..AdjustWrite::default() },
+            AdjustWrite {
+                adj: Some(25_000),
+                ..AdjustWrite::default()
+            },
             r#"<a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst>"#,
         ),
     ] {
@@ -268,12 +332,17 @@ fn a_multi_handle_preset_is_written_with_its_whole_guide_list() {
                 &adjusted,
                 slide,
                 id,
-                AdjustWrite { adj2: Some(5_000), ..AdjustWrite::default() },
+                AdjustWrite {
+                    adj2: Some(5_000),
+                    ..AdjustWrite::default()
+                },
             )
             .expect("adjust again");
             let xml = part(&again, slide).unwrap();
             assert!(
-                xml.contains(r#"<a:gd name="adj1" fmla="val 40000"/><a:gd name="adj2" fmla="val 5000"/>"#),
+                xml.contains(
+                    r#"<a:gd name="adj1" fmla="val 40000"/><a:gd name="adj2" fmla="val 5000"/>"#
+                ),
                 "{xml}"
             );
         }

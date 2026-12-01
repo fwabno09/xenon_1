@@ -261,7 +261,10 @@ fn an_effect_outside_the_six_kinds_crosses_as_a_marked_cut_beside_the_timing() {
 fn a_transition_written_by_the_ops_crosses_and_a_cleared_one_disappears() {
     let mut engine = open_corpus("three-slides.pptx");
     assert!(
-        !engine.compile_timeline(1).expect("compiles").contains("transition"),
+        !engine
+            .compile_timeline(1)
+            .expect("compiles")
+            .contains("transition"),
         "the fixture authors no transition"
     );
 
@@ -281,7 +284,10 @@ fn a_transition_written_by_the_ops_crosses_and_a_cleared_one_disappears() {
         "{json}"
     );
     assert!(
-        !engine.compile_timeline(0).expect("compiles").contains("transition"),
+        !engine
+            .compile_timeline(0)
+            .expect("compiles")
+            .contains("transition"),
         "the other slides are untouched"
     );
 

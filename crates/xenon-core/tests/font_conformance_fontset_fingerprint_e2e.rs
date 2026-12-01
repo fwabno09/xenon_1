@@ -55,7 +55,8 @@ fn verify_document_report_carries_the_real_engine_only_fontset_fingerprint() {
         "a SHA-256 hex fingerprint is exactly 64 lowercase hex characters: {fp:?}"
     );
     assert!(
-        fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        fp.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
         "fingerprint must be lowercase hex only: {fp:?}"
     );
 

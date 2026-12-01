@@ -524,11 +524,9 @@ pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
             XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {e}"))
         }
         EditError::Write(_) => XnError::new(XnCode::Serialize, stage, format!("E_SERIALIZE: {e}")),
-        EditError::ChangeSet(inner) => XnError::new(
-            XnCode::InvalidArg,
-            stage,
-            format!("E_INVALID_ARG: {inner}"),
-        ),
+        EditError::ChangeSet(inner) => {
+            XnError::new(XnCode::InvalidArg, stage, format!("E_INVALID_ARG: {inner}"))
+        }
         // Reachable through `Engine` today: ShapeHasNoTextBody,
         // ShapeHasNoSpPr, InvalidExtent, NoTransformChangeRequested,
         // InvalidRunText, PresentationHasNoSldIdLst,

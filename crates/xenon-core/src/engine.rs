@@ -131,44 +131,38 @@ use xenon_layout::math::{emu_to_px, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_O
 use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
 use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
-    add_picture_and_reserialize_recording, add_shape_and_reserialize_recording, add_slide_and_reserialize_recording,
-    add_title_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
+    add_picture_and_reserialize_recording, add_shape_and_reserialize_recording,
+    add_slide_and_reserialize_recording, add_title_and_reserialize_recording,
+    copy_shape_to_part_and_reserialize_recording, delete_paragraph_and_reserialize_recording,
     delete_run_and_reserialize_recording, delete_shape_and_reserialize_recording,
-    split_run_and_reserialize_recording,
-    copy_shape_to_part_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
-    group_shapes_and_reserialize_recording,
+    delete_slide_and_reserialize_recording, duplicate_shape_and_reserialize_recording,
+    duplicate_slide_and_reserialize_recording, group_shapes_and_reserialize_recording,
     insert_paragraph_and_reserialize_recording, insert_run_and_reserialize_recording,
-    reorder_shape_z_order_and_reserialize_recording,
+    read_notes_text, read_slide_transition, reorder_shape_z_order_and_reserialize_recording,
+    reorder_slide_and_reserialize_recording, set_body_props_and_reserialize_recording,
     set_paragraph_alignment_and_reserialize_recording,
-    set_body_props_and_reserialize_recording, set_paragraph_props_and_reserialize_recording,
-    BodyPropsEdit, ParaPropsEdit,
-    delete_slide_and_reserialize_recording, duplicate_slide_and_reserialize_recording,
-    reorder_slide_and_reserialize_recording,
-    set_shape_gradient_and_reserialize_recording, ShapeGradientEdit,
-    set_shape_picture_fill_and_reserialize_recording, ImageFormat,
-    set_paragraph_bullet_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
+    set_paragraph_bullet_and_reserialize_recording, set_paragraph_props_and_reserialize_recording,
+    set_picture_crop_and_reserialize_recording, set_run_hyperlink_and_reserialize_recording,
     set_run_style_and_reserialize_recording, set_run_text_and_reserialize_recording,
-    set_shape_adjust_and_reserialize_recording, set_shape_fill_and_reserialize_recording,
-    set_shape_soft_edge_and_reserialize_recording,
-    set_picture_crop_and_reserialize_recording,
-    set_slide_name_and_reserialize_recording, set_slide_show_and_reserialize_recording,
-    set_slide_size_and_reserialize_recording,
-    set_shape_geometry_and_reserialize_recording,
-    set_shape_identity_and_reserialize_recording, set_shape_line_and_reserialize_recording,
-    AdjustWrite, IdentityWrite,
-    read_slide_transition, set_shape_alpha_and_reserialize_recording,
-    read_notes_text, set_slide_notes_and_reserialize_recording,
-    set_slide_transition_and_reserialize_recording, AlphaTarget, TransitionWrite,
-    set_shape_shadow_and_reserialize_recording, set_shape_transform_and_reserialize_recording,
-    set_slide_background_and_reserialize_recording, ungroup_shapes_and_reserialize_recording,
-    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
-    ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
+    set_shape_adjust_and_reserialize_recording, set_shape_alpha_and_reserialize_recording,
+    set_shape_fill_and_reserialize_recording, set_shape_geometry_and_reserialize_recording,
+    set_shape_gradient_and_reserialize_recording, set_shape_identity_and_reserialize_recording,
+    set_shape_line_and_reserialize_recording, set_shape_picture_fill_and_reserialize_recording,
+    set_shape_shadow_and_reserialize_recording, set_shape_soft_edge_and_reserialize_recording,
+    set_shape_transform_and_reserialize_recording, set_slide_background_and_reserialize_recording,
+    set_slide_name_and_reserialize_recording, set_slide_notes_and_reserialize_recording,
+    set_slide_show_and_reserialize_recording, set_slide_size_and_reserialize_recording,
+    set_slide_transition_and_reserialize_recording, split_run_and_reserialize_recording,
+    ungroup_shapes_and_reserialize_recording, AdjustWrite, AlphaTarget, BodyPropsEdit,
+    IdentityWrite, ImageFormat, NewShapeSpec, ParaPropsEdit, ParagraphBulletEdit, RunStyleEdit,
+    ShapeFillEdit, ShapeGradientEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit,
+    SlideBackgroundEdit, TransitionWrite, ZOrderMove,
 };
-use xenon_model::tree::AlignKind;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::rels::RelEdge;
+use xenon_model::tree::AlignKind;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_opc::changeset::{ChangeSet, StructureChange};
 use xenon_opc::container::{read_inventory, OpcLimits};
@@ -938,10 +932,7 @@ fn transaction_result_json(
                     json_string(op.name()),
                     json_string(target)
                 ),
-                None => format!(
-                    "{{\"op\":{}{targets}{created}}}",
-                    json_string(op.name())
-                ),
+                None => format!("{{\"op\":{}{targets}{created}}}", json_string(op.name())),
             }
         })
         .collect();
@@ -2252,9 +2243,9 @@ impl Engine {
             let master_tree = master_name
                 .as_deref()
                 .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
-            let theme_name = master_name.as_deref().and_then(|m| {
-                shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX)
-            });
+            let theme_name = master_name
+                .as_deref()
+                .and_then(|m| shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX));
             let theme_raw = theme_name
                 .as_deref()
                 .and_then(|n| self.package.part(n))
@@ -2297,7 +2288,11 @@ impl Engine {
             let bounds = {
                 let mut acc: Option<(i64, i64, i64, i64)> = None;
                 for rs in scene.shapes.iter().filter(|rs| {
-                    if shape.is_group { shape.members.contains(&rs.id) } else { rs.id == shape.id }
+                    if shape.is_group {
+                        shape.members.contains(&rs.id)
+                    } else {
+                        rs.id == shape.id
+                    }
                 }) {
                     for (x, y) in rs.device_corners() {
                         acc = Some(match acc {
@@ -2330,9 +2325,9 @@ impl Engine {
             } else {
                 None
             };
-            let xfrm_data = group_xfrm.or_else(|| resolved_entry.map(|(_, rs)| {
-                let provenance: &'static str =
-                    if shape.own_xfrm.is_some() {
+            let xfrm_data = group_xfrm.or_else(|| {
+                resolved_entry.map(|(_, rs)| {
+                    let provenance: &'static str = if shape.own_xfrm.is_some() {
                         "slide"
                     } else {
                         match shape.ph.as_ref().and_then(|ph| {
@@ -2352,15 +2347,16 @@ impl Engine {
                             None => "layout",
                         }
                     };
-                ShapeXfrmView {
-                    off: rs.local_off,
-                    ext: rs.local_ext,
-                    rot_60kdeg: rs.rot_60kdeg,
-                    flip_h: rs.flip_h,
-                    flip_v: rs.flip_v,
-                    provenance,
-                }
-            }));
+                    ShapeXfrmView {
+                        off: rs.local_off,
+                        ext: rs.local_ext,
+                        rot_60kdeg: rs.rot_60kdeg,
+                        flip_h: rs.flip_h,
+                        flip_v: rs.flip_v,
+                        provenance,
+                    }
+                })
+            });
 
             // geometry: a direct, un-inherited read of this shape's own
             // `p:spPr` bag (App L C.6.2's field list; see `crate::model_
@@ -2420,13 +2416,14 @@ impl Engine {
             // model_view_diagnostics`'s own doc comment) -- never a fresh
             // `verify()` call from inside `model_view` (App L C.6.2:
             // "Responses are assembled from the model + sidecars only").
-            let diagnostic_ids: Vec<String> = self.last_report.as_ref().map_or_else(Vec::new, |r| {
-                r.diagnostics
-                    .iter()
-                    .filter(|d| d.object_id == shape.id)
-                    .map(|d| hex16(d.diagnostic_id))
-                    .collect()
-            });
+            let diagnostic_ids: Vec<String> =
+                self.last_report.as_ref().map_or_else(Vec::new, |r| {
+                    r.diagnostics
+                        .iter()
+                        .filter(|d| d.object_id == shape.id)
+                        .map(|d| hex16(d.diagnostic_id))
+                        .collect()
+                });
 
             return Ok(crate::model_view::shape_response_json(
                 &shape.id.to_hex(),
@@ -2574,9 +2571,9 @@ impl Engine {
             let master_tree = master_name
                 .as_deref()
                 .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
-            let theme_name = master_name.as_deref().and_then(|m| {
-                shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX)
-            });
+            let theme_name = master_name
+                .as_deref()
+                .and_then(|m| shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX));
             let theme_raw = theme_name
                 .as_deref()
                 .and_then(|n| self.package.part(n))
@@ -2597,9 +2594,7 @@ impl Engine {
                 .and_then(|m| shape_read_clr_map_for(&self.package, m, &self.xml_limits))
                 .unwrap_or_default();
             let clr_map = effective_clr_map(Some(slide_raw), &master_map);
-            let scheme = theme_raw
-                .and_then(read_color_scheme)
-                .unwrap_or_default();
+            let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
             let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
 
             let aligns = resolve_slide_paragraph_aligns_with_provenance(
@@ -2656,7 +2651,9 @@ impl Engine {
                 .collect();
 
             for run in text_runs.iter().filter(|r| r.shape_id == shape.id) {
-                let Some(para_view) = paragraphs.iter_mut().find(|p| p.index == run.paragraph_index)
+                let Some(para_view) = paragraphs
+                    .iter_mut()
+                    .find(|p| p.index == run.paragraph_index)
                 else {
                     // Unreachable in practice: `aligns` carries one entry
                     // per real paragraph on this shape (including runless
@@ -2671,7 +2668,12 @@ impl Engine {
                         && s.run_index == run.run_index
                 });
                 para_view.runs.push(crate::model_view::TextRunView {
-                    key: format!("{}:p{}:r{}", shape.id.to_hex(), run.paragraph_index, run.run_index),
+                    key: format!(
+                        "{}:p{}:r{}",
+                        shape.id.to_hex(),
+                        run.paragraph_index,
+                        run.run_index
+                    ),
                     text: run.text.clone(),
                     sz_centipt: run.sz_centipt,
                     bold: style.is_some_and(|s| s.bold),
@@ -2922,21 +2924,21 @@ impl Engine {
             // after the closure sets `cancel_error`) but degrades to a
             // generic-but-correctly-coded record rather than panicking if
             // that invariant is ever violated.
-            WriteError::Cancelled => cancel_error.take().unwrap_or_else(|| {
-                XnError::new(XnCode::Cancelled, "serialize.zip", "E_CANCELLED")
-            }),
+            WriteError::Cancelled => cancel_error
+                .take()
+                .unwrap_or_else(|| XnError::new(XnCode::Cancelled, "serialize.zip", "E_CANCELLED")),
             other => map_write_error("serialize.zip", &other),
         })?;
         // Which summary is a fact about the document, not about this
         // method: an empty ChangeSet means nothing was mutated since
         // `open`/`reset_mutations`, so the verbatim claim holds; a
         // non-empty one means it does not. See [`EDITED_LOSS_SUMMARY`].
-        let summary = if self.changeset.touches().is_empty() && self.changeset.structure().is_empty()
-        {
-            UNEDITED_LOSS_SUMMARY
-        } else {
-            EDITED_LOSS_SUMMARY
-        };
+        let summary =
+            if self.changeset.touches().is_empty() && self.changeset.structure().is_empty() {
+                UNEDITED_LOSS_SUMMARY
+            } else {
+                EDITED_LOSS_SUMMARY
+            };
         Ok((bytes, String::from(summary)))
     }
 
@@ -3027,7 +3029,7 @@ impl Engine {
     ) -> Result<ObjectId, XnError> {
         let (bytes, new_id, unit) =
             add_picture_and_reserialize_recording(&self.current, part_name, spec, image, format)
-        .map_err(|e| map_edit_error("add_picture", &e))?;
+                .map_err(|e| map_edit_error("add_picture", &e))?;
         self.adopt_mutation("add_picture", bytes, unit)?;
         Ok(new_id)
     }
@@ -3507,13 +3509,18 @@ impl Engine {
         }
         let mut items = Vec::with_capacity(ids.len());
         for &id in ids {
-            let node = lifted.tree.shapes.iter().find(|n| n.id() == id).ok_or_else(|| {
-                refuse(format!(
-                    "shape {} is inside a group; only shapes at the top level of a slide \
+            let node = lifted
+                .tree
+                .shapes
+                .iter()
+                .find(|n| n.id() == id)
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "shape {} is inside a group; only shapes at the top level of a slide \
                      can be aligned or distributed",
-                    id.to_hex()
-                ))
-            })?;
+                        id.to_hex()
+                    ))
+                })?;
             let own = match node {
                 ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
                     s.sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some()
@@ -3550,17 +3557,26 @@ impl Engine {
 
         // How far each target moves.
         let mut moves: Vec<(i64, i64)> = vec![(0, 0); items.len()];
-        let span = |vertical: bool, b: &(i64, i64, i64, i64)| if vertical { (b.1, b.3) } else { (b.0, b.2) };
+        let span = |vertical: bool, b: &(i64, i64, i64, i64)| {
+            if vertical {
+                (b.1, b.3)
+            } else {
+                (b.0, b.2)
+            }
+        };
         match op {
             ArrangeOp::Align(edge) => {
-                let vertical = matches!(edge, AlignEdge::Top | AlignEdge::Middle | AlignEdge::Bottom);
+                let vertical =
+                    matches!(edge, AlignEdge::Top | AlignEdge::Middle | AlignEdge::Bottom);
                 let (lo, hi) = if to_slide {
                     (0, if vertical { slide_h } else { slide_w })
                 } else {
-                    items.iter().map(|it| span(vertical, &it.bbox)).fold(
-                        (i64::MAX, i64::MIN),
-                        |(lo, hi), (a, b)| (lo.min(a), hi.max(b)),
-                    )
+                    items
+                        .iter()
+                        .map(|it| span(vertical, &it.bbox))
+                        .fold((i64::MAX, i64::MIN), |(lo, hi), (a, b)| {
+                            (lo.min(a), hi.max(b))
+                        })
                 };
                 for (it, mv) in items.iter().zip(moves.iter_mut()) {
                     let (a, b) = span(vertical, &it.bbox);
@@ -3571,7 +3587,9 @@ impl Engine {
                         // floor division: truncation toward zero would put
                         // shapes either side of the line half an EMU
                         // apart, depending on the sign of their move.
-                        AlignEdge::Center | AlignEdge::Middle => ((lo + hi) - (a + b)).div_euclid(2),
+                        AlignEdge::Center | AlignEdge::Middle => {
+                            ((lo + hi) - (a + b)).div_euclid(2)
+                        }
                     };
                     *mv = if vertical { (0, d) } else { (d, 0) };
                 }
@@ -3614,7 +3632,11 @@ impl Engine {
                 for (k, &i) in order.iter().enumerate() {
                     let target = pos.round() as i64;
                     let (a, _) = span(vertical, &items[i].own_box);
-                    moves[i] = if vertical { (0, target - a) } else { (target - a, 0) };
+                    moves[i] = if vertical {
+                        (0, target - a)
+                    } else {
+                        (target - a, 0)
+                    };
                     pos += sizes[k] as f64 + gap;
                 }
             }
@@ -3637,9 +3659,8 @@ impl Engine {
                 set_shape_transform_and_reserialize_recording(&bytes, part_name, it.id, edit)
                     .map_err(|e| map_edit_error(stage, &e))?;
             bytes = next;
-            unit.append(step).map_err(|e| {
-                map_edit_error(stage, &xenon_model::edit::EditError::ChangeSet(e))
-            })?;
+            unit.append(step)
+                .map_err(|e| map_edit_error(stage, &xenon_model::edit::EditError::ChangeSet(e)))?;
             changed = true;
         }
         if !changed {
@@ -3746,7 +3767,8 @@ impl Engine {
             else {
                 continue;
             };
-            let images = crate::image::resolve_slide_images(&lifted.tree, &self.package, &part_name);
+            let images =
+                crate::image::resolve_slide_images(&lifted.tree, &self.package, &part_name);
             return Ok(images
                 .into_iter()
                 .find(|(id, _, _)| *id == pic.id)
@@ -3805,9 +3827,13 @@ impl Engine {
         shape_id: ObjectId,
         preset: String,
     ) -> Result<(), XnError> {
-        let (bytes, unit) =
-            set_shape_geometry_and_reserialize_recording(&self.current, part_name, shape_id, preset)
-                .map_err(|e| map_edit_error("set_shape_geometry", &e))?;
+        let (bytes, unit) = set_shape_geometry_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            preset,
+        )
+        .map_err(|e| map_edit_error("set_shape_geometry", &e))?;
         self.adopt_mutation("set_shape_geometry", bytes, unit)
     }
 
@@ -3965,9 +3991,14 @@ impl Engine {
         paragraph: u32,
         run: u32,
     ) -> Result<(), XnError> {
-        let (bytes, unit) =
-            delete_run_and_reserialize_recording(&self.current, part_name, shape_id, paragraph, run)
-                .map_err(|e| map_edit_error("delete_run", &e))?;
+        let (bytes, unit) = delete_run_and_reserialize_recording(
+            &self.current,
+            part_name,
+            shape_id,
+            paragraph,
+            run,
+        )
+        .map_err(|e| map_edit_error("delete_run", &e))?;
         self.adopt_mutation("delete_run", bytes, unit)
     }
 
@@ -4409,9 +4440,8 @@ impl Engine {
         let group = crate::transaction::parse_undo_group(txn_json)?;
         // A transaction in the same group as the one before it joins that
         // step: the version to go back to is the one from before the group.
-        let joins = group.is_some()
-            && group == self.history.open_group
-            && !self.history.back.is_empty();
+        let joins =
+            group.is_some() && group == self.history.open_group && !self.history.back.is_empty();
         let before = (!joins).then(|| self.snapshot());
         let result = self.apply_parsed(ops)?;
         if let Some(step) = before {
@@ -4457,7 +4487,11 @@ impl Engine {
         ops: &[crate::transaction::TxnOp],
     ) -> Result<String, XnError> {
         let name = if back { "undo" } else { "redo" };
-        let taken = if back { self.history.pop_back() } else { self.history.forward.pop() };
+        let taken = if back {
+            self.history.pop_back()
+        } else {
+            self.history.forward.pop()
+        };
         let Some(step) = taken else {
             return Err(crate::transaction::rejected(
                 0,
@@ -4490,7 +4524,12 @@ impl Engine {
             .position(|op| matches!(op, TxnOp::SetTheme { id } if id == ORIGINAL_LOOK));
         if let Some(index) = back {
             if ops.len() != 1 {
-                return Err(rejected(index, "set_theme", None, "going back to the original look is sent alone"));
+                return Err(rejected(
+                    index,
+                    "set_theme",
+                    None,
+                    "going back to the original look is sent alone",
+                ));
             }
             self.restore_look()?;
             // Every picture of the document is out of date.
@@ -4536,7 +4575,8 @@ impl Engine {
             return Err(XnError::new(
                 XnCode::InvalidArg,
                 "set_theme",
-                "set_theme: this document has had no theme put on it since it was opened".to_string(),
+                "set_theme: this document has had no theme put on it since it was opened"
+                    .to_string(),
             ));
         };
         let (bytes, log) = (self.current.clone(), self.changeset.clone());
@@ -4553,7 +4593,6 @@ impl Engine {
 
     /// One parsed transaction, all of it or none.
     fn apply_ops(&mut self, ops: &[crate::transaction::TxnOp]) -> Result<String, XnError> {
-
         // DM-REQ-17's "targets resolve" pre-validation, before any op runs:
         // one lookup per op, answered from the document as it is *now*.
         //
@@ -4900,7 +4939,10 @@ impl Engine {
                 Ok(None)
             }
             TxnOp::InsertRun {
-                paragraph, at, text, ..
+                paragraph,
+                at,
+                text,
+                ..
             } => {
                 let (part, shape_id) = one(target, "insert_run")?;
                 self.insert_run(part, shape_id, *paragraph, *at, text.clone())?;
@@ -4919,7 +4961,10 @@ impl Engine {
                 Ok(None)
             }
             TxnOp::SetRunHyperlink {
-                paragraph, run, url, ..
+                paragraph,
+                run,
+                url,
+                ..
             } => {
                 let (part, shape_id) = one(target, "set_run_hyperlink")?;
                 self.set_run_hyperlink(part, shape_id, *paragraph, *run, url.clone())?;
@@ -5151,8 +5196,11 @@ impl Engine {
     /// # Errors
     /// An id that is no theme, or a document with no master to carry one.
     pub fn set_theme(&mut self, id: &str) -> Result<(), XnError> {
-        let refuse = |why: String| XnError::new(XnCode::InvalidArg, "set_theme", format!("set_theme: {why}"));
-        let theme = crate::themes::deck_theme(id).ok_or_else(|| refuse(format!("{id:?} is not a theme")))?;
+        let refuse = |why: String| {
+            XnError::new(XnCode::InvalidArg, "set_theme", format!("set_theme: {why}"))
+        };
+        let theme = crate::themes::deck_theme(id)
+            .ok_or_else(|| refuse(format!("{id:?} is not a theme")))?;
         let slides = self.ordered_slide_part_names();
         let edits = crate::theme_apply::themed_parts(
             &self.package,
@@ -5169,8 +5217,9 @@ impl Engine {
             .iter()
             .map(|e| (e.part.as_str(), e.bytes.as_slice(), e.path.as_str()))
             .collect();
-        let (bytes, unit) = xenon_model::edit::replace_parts_and_reserialize_recording(&self.current, &parts)
-            .map_err(|e| map_edit_error("set_theme", &e))?;
+        let (bytes, unit) =
+            xenon_model::edit::replace_parts_and_reserialize_recording(&self.current, &parts)
+                .map_err(|e| map_edit_error("set_theme", &e))?;
         self.adopt_mutation("set_theme", bytes, unit)
     }
 
@@ -5548,7 +5597,9 @@ mod tests {
                "image_base64":"{}"}}}}]}}"#,
             tiny_png_base64()
         );
-        engine.apply_transaction(&txn).expect("the picture must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("the picture must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let limits = OpcLimits::default();
@@ -5571,7 +5622,10 @@ mod tests {
 
         let slide = part_text(&bytes, "/ppt/slides/slide1.xml");
         assert!(slide.contains("<a:blipFill>"), "{slide}");
-        assert!(slide.contains("<a:stretch><a:fillRect/></a:stretch>"), "{slide}");
+        assert!(
+            slide.contains("<a:stretch><a:fillRect/></a:stretch>"),
+            "{slide}"
+        );
 
         // Follow the reference rather than trusting that it looks right.
         let key = "embed=\"";
@@ -5582,7 +5636,10 @@ mod tests {
             .split("<Relationship")
             .find(|r| r.contains(&format!("Id=\"{rid}\"")))
             .unwrap_or_else(|| panic!("{rid} must be in the slide's rels:\n{rels}"));
-        assert!(row.contains("/image"), "it must be an image relationship: {row}");
+        assert!(
+            row.contains("/image"),
+            "it must be an image relationship: {row}"
+        );
         assert!(
             row.contains("../media/image1.png"),
             "and point at the part that exists: {row}"
@@ -5590,7 +5647,11 @@ mod tests {
 
         // The stored bytes are the ones handed in.
         let stored = member_bytes(&bytes, "/ppt/media/image1.png");
-        assert_eq!(stored, tiny_png(), "the image must round-trip byte for byte");
+        assert_eq!(
+            stored,
+            tiny_png(),
+            "the image must round-trip byte for byte"
+        );
     }
 
     /// **A picture fill this engine wrote is not permanent either.**
@@ -5614,11 +5675,16 @@ mod tests {
 
         engine.apply_transaction(&picture).expect("picture");
         engine.apply_transaction(&solid).expect("picture -> solid");
-        engine.apply_transaction(&picture).expect("solid -> picture again");
+        engine
+            .apply_transaction(&picture)
+            .expect("solid -> picture again");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let slide = part_text(&bytes, "/ppt/slides/slide1.xml");
-        assert!(slide.contains("<a:blipFill>"), "ends on the picture:\n{slide}");
+        assert!(
+            slide.contains("<a:blipFill>"),
+            "ends on the picture:\n{slide}"
+        );
 
         // **The documented waste**: the first image is still in the
         // package, unreferenced. Asserted rather than left implicit,
@@ -5739,23 +5805,37 @@ mod tests {
                 {{"set_paragraph_space_before":{{"target":"{shape}:p0","points":12}}}}
             ]}}"#
         );
-        engine.apply_transaction(&txn).expect("all three must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("all three must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
 
         // Whole percent and whole points become the document's own
         // Pct1000 and centipoints.
-        assert!(xml.contains(r#"<a:lnSpc><a:spcPct val="150000"/></a:lnSpc>"#), "{xml}");
-        assert!(xml.contains(r#"<a:spcBef><a:spcPts val="1200"/></a:spcBef>"#), "{xml}");
-        assert!(xml.contains(r#"<a:spcAft><a:spcPts val="600"/></a:spcAft>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:lnSpc><a:spcPct val="150000"/></a:lnSpc>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:spcBef><a:spcPts val="1200"/></a:spcBef>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:spcAft><a:spcPts val="600"/></a:spcAft>"#),
+            "{xml}"
+        );
 
         // Applied in the reverse of schema order above, so this fails
         // unless the emitter imposes the order itself.
         let ln = xml.find("<a:lnSpc>").expect("a:lnSpc");
         let bef = xml.find("<a:spcBef>").expect("a:spcBef");
         let aft = xml.find("<a:spcAft>").expect("a:spcAft");
-        assert!(ln < bef && bef < aft, "a:lnSpc < a:spcBef < a:spcAft:\n{xml}");
+        assert!(
+            ln < bef && bef < aft,
+            "a:lnSpc < a:spcBef < a:spcAft:\n{xml}"
+        );
     }
 
     /// **Every one of the five later ops declares what it touched.**
@@ -5772,23 +5852,33 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, what) in [
             (
-                format!(r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0","percent":150}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0","percent":150}}}}]}}"#
+                ),
                 "line spacing",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_space_before":{{"target":"{shape}:p0","points":12}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_space_before":{{"target":"{shape}:p0","points":12}}}}]}}"#
+                ),
                 "space before",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_space_after":{{"target":"{shape}:p0","points":6}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_space_after":{{"target":"{shape}:p0","points":6}}}}]}}"#
+                ),
                 "space after",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_vertical":{{"target":"{shape}","vert":"rotate270"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_vertical":{{"target":"{shape}","vert":"rotate270"}}}}]}}"#
+                ),
                 "text direction",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_autofit":{{"target":"{shape}","autofit":"shrink"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_autofit":{{"target":"{shape}","autofit":"shrink"}}}}]}}"#
+                ),
                 "autofit",
             ),
         ] {
@@ -5845,23 +5935,33 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, why) in [
             (
-                format!(r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0","percent":150,"points":12}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0","percent":150,"points":12}}}}]}}"#
+                ),
                 "both percent and points",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_line_spacing":{{"target":"{shape}:p0"}}}}]}}"#
+                ),
                 "neither",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_space_before":{{"target":"{shape}:p0","points":99999}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_space_before":{{"target":"{shape}:p0","points":99999}}}}]}}"#
+                ),
                 "a points value past the ceiling",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_autofit":{{"target":"{shape}","autofit":"maybe"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_autofit":{{"target":"{shape}","autofit":"maybe"}}}}]}}"#
+                ),
                 "an autofit mode that does not exist",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_vertical":{{"target":"{shape}","vert":"sideways"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_vertical":{{"target":"{shape}","vert":"sideways"}}}}]}}"#
+                ),
                 "a direction that does not exist",
             ),
         ] {
@@ -5915,7 +6015,10 @@ mod tests {
             bullet_before, bullet_after,
             "an attribute edit must not rewrite the bullet child"
         );
-        assert!(xml.contains(r#"lvl="2""#), "and the attribute landed:\n{xml}");
+        assert!(
+            xml.contains(r#"lvl="2""#),
+            "and the attribute landed:\n{xml}"
+        );
     }
 
     /// **Every one of the six parity ops declares what it dirtied.**
@@ -5931,27 +6034,39 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, what) in [
             (
-                format!(r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"double"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"double"}}}}]}}"#
+                ),
                 "underline style",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}}]}}"#
+                ),
                 "bullet size",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}]}}"#
+                ),
                 "bullet colour",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}]}}"#
+                ),
                 "bullet font",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":2,"gap_emu":228600}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":2,"gap_emu":228600}}}}]}}"#
+                ),
                 "text columns",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_anchor_center":{{"target":"{shape}","center":true}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_anchor_center":{{"target":"{shape}","center":true}}}}]}}"#
+                ),
                 "block centring",
             ),
         ] {
@@ -5994,7 +6109,10 @@ mod tests {
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
 
-        assert!(xml.contains(r#"<a:buClr><a:srgbClr val="FF3B30"/></a:buClr>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:buClr><a:srgbClr val="FF3B30"/></a:buClr>"#),
+            "{xml}"
+        );
         assert!(xml.contains(r#"<a:buSzPct val="80000"/>"#), "{xml}");
         assert!(xml.contains(r#"<a:buFont typeface="Wingdings"/>"#), "{xml}");
 
@@ -6027,15 +6145,41 @@ mod tests {
         let bg = r#"{"set_slide_background":{"slide":0,"fill":{"solid":"0F1A2E"}}}"#;
         let add = r#"{"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":100,"y":100},"ext_emu":{"cx":500000,"cy":500000}}}"#;
         for (op, path) in [
-            (format!(r#"{{"set_run_text":{{"target":"{shape}:p0:r0","text":"x"}}}}"#), "shape edit"),
-            (format!(r#"{{"set_shape_fill":{{"target":"{shape}","fill":{{"solid":"FF0000"}}}}}}"#), "shape fill"),
-            (format!(r#"{{"set_shape_geometry":{{"target":"{shape}","preset":"ellipse"}}}}"#), "geometry"),
+            (
+                format!(r#"{{"set_run_text":{{"target":"{shape}:p0:r0","text":"x"}}}}"#),
+                "shape edit",
+            ),
+            (
+                format!(
+                    r#"{{"set_shape_fill":{{"target":"{shape}","fill":{{"solid":"FF0000"}}}}}}"#
+                ),
+                "shape fill",
+            ),
+            (
+                format!(r#"{{"set_shape_geometry":{{"target":"{shape}","preset":"ellipse"}}}}"#),
+                "geometry",
+            ),
             (add.to_string(), "append a shape"),
-            (format!(r#"{{"delete_shape":{{"target":"{shape}"}}}}"#), "delete a shape"),
-            (format!(r#"{{"duplicate_shape":{{"target":"{shape}"}}}}"#), "duplicate"),
-            (format!(r#"{{"reorder_shape_z":{{"target":"{shape}","direction":"back"}}}}"#), "z-order"),
-            (format!(r#"{{"insert_paragraph":{{"target":"{shape}","at":1,"text":"y"}}}}"#), "paragraph insert"),
-            (format!(r#"{{"insert_run":{{"target":"{shape}:p0","at":1,"text":"z"}}}}"#), "run insert"),
+            (
+                format!(r#"{{"delete_shape":{{"target":"{shape}"}}}}"#),
+                "delete a shape",
+            ),
+            (
+                format!(r#"{{"duplicate_shape":{{"target":"{shape}"}}}}"#),
+                "duplicate",
+            ),
+            (
+                format!(r#"{{"reorder_shape_z":{{"target":"{shape}","direction":"back"}}}}"#),
+                "z-order",
+            ),
+            (
+                format!(r#"{{"insert_paragraph":{{"target":"{shape}","at":1,"text":"y"}}}}"#),
+                "paragraph insert",
+            ),
+            (
+                format!(r#"{{"insert_run":{{"target":"{shape}:p0","at":1,"text":"z"}}}}"#),
+                "run insert",
+            ),
         ] {
             let mut engine = open_real_fixture("one-title.pptx");
             engine
@@ -6050,7 +6194,10 @@ mod tests {
             // And still first in p:cSld, where CT_CommonSlideData puts it.
             let bg_at = xml.find("<p:bg>").expect("p:bg");
             let tree_at = xml.find("<p:spTree").expect("p:spTree");
-            assert!(bg_at < tree_at, "{path}: p:bg must precede p:spTree:\n{xml}");
+            assert!(
+                bg_at < tree_at,
+                "{path}: p:bg must precede p:spTree:\n{xml}"
+            );
         }
 
         // Grouping and ungrouping rebuild p:cSld too, and need two shapes
@@ -6085,7 +6232,9 @@ mod tests {
             .expect("the group's id")
             .to_string();
         engine
-            .apply_transaction(&format!(r#"{{"ops":[{{"ungroup_shapes":{{"target":"{group}"}}}}]}}"#))
+            .apply_transaction(&format!(
+                r#"{{"ops":[{{"ungroup_shapes":{{"target":"{group}"}}}}]}}"#
+            ))
             .expect("ungroup applies");
         let (bytes, _loss) = engine.serialize().expect("serialize");
         assert!(
@@ -6116,7 +6265,11 @@ mod tests {
             pres.contains(r#"<p:sldSz cx="9906000" cy="6858000" type="A4"/>"#),
             "A4 is PowerPoint's own 9906000 x 6858000, typed:\n{pres}"
         );
-        assert_eq!(engine.slide_size_emu(), (9_906_000, 6_858_000), "the engine reads it back");
+        assert_eq!(
+            engine.slide_size_emu(),
+            (9_906_000, 6_858_000),
+            "the engine reads it back"
+        );
 
         engine
             .apply_transaction(r#"{"ops":[{"set_slide_size":{"preset":"widescreen"}}]}"#)
@@ -6130,7 +6283,10 @@ mod tests {
             pres.contains(r#"<p:sldSz cx="12192000" cy="6858000"/>"#),
             "widescreen writes no type, and the element stays self-closing:\n{pres}"
         );
-        assert!(!pres.contains("type=\"A4\""), "the stale type must not survive:\n{pres}");
+        assert!(
+            !pres.contains("type=\"A4\""),
+            "the stale type must not survive:\n{pres}"
+        );
     }
 
     /// The explicit form, and every way it can be asked wrongly.
@@ -6170,7 +6326,10 @@ mod tests {
             ),
         ] {
             let mut engine = open_real_fixture("one-title.pptx");
-            assert!(engine.apply_transaction(txn).is_err(), "{why} must be refused");
+            assert!(
+                engine.apply_transaction(txn).is_err(),
+                "{why} must be refused"
+            );
         }
     }
 
@@ -6211,7 +6370,9 @@ mod tests {
     fn a_slide_name_is_written_on_csld_and_an_empty_one_clears_it() {
         let mut engine = open_real_fixture("three-slides.pptx");
         engine
-            .apply_transaction(r#"{"ops":[{"set_slide_name":{"slide":0,"name":"Opening & agenda"}}]}"#)
+            .apply_transaction(
+                r#"{"ops":[{"set_slide_name":{"slide":0,"name":"Opening & agenda"}}]}"#,
+            )
             .expect("naming applies");
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
@@ -6273,7 +6434,10 @@ mod tests {
             r#"{"ops":[{"set_slide_name":{"slide":9,"name":"x"}}]}"#,
         ] {
             let mut engine = open_real_fixture("three-slides.pptx");
-            assert!(engine.apply_transaction(txn).is_err(), "{txn} must be refused");
+            assert!(
+                engine.apply_transaction(txn).is_err(),
+                "{txn} must be refused"
+            );
         }
     }
 
@@ -6282,7 +6446,10 @@ mod tests {
     #[test]
     fn the_slide_level_ops_declare_the_part_they_dirty() {
         for (txn, part) in [
-            (r#"{"ops":[{"set_slide_size":{"preset":"A4"}}]}"#, "/ppt/presentation.xml"),
+            (
+                r#"{"ops":[{"set_slide_size":{"preset":"A4"}}]}"#,
+                "/ppt/presentation.xml",
+            ),
             (
                 r#"{"ops":[{"set_slide_hidden":{"slide":0,"hidden":true}}]}"#,
                 "/ppt/slides/slide1.xml",
@@ -6353,7 +6520,11 @@ mod tests {
             )
         };
         let result = engine
-            .apply_transaction(&format!(r#"{{"ops":[{},{}]}}"#, add(1_000_000), add(4_000_000)))
+            .apply_transaction(&format!(
+                r#"{{"ops":[{},{}]}}"#,
+                add(1_000_000),
+                add(4_000_000)
+            ))
             .expect("two shapes");
         let ids: Vec<String> = result
             .split("\"created\":\"")
@@ -6414,13 +6585,22 @@ mod tests {
             .expect("both apply");
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
-        assert!(xml.contains(r#"<a:srgbClr val="2F6FED"><a:alpha val="40000"/></a:srgbClr>"#), "{xml}");
-        assert!(xml.contains(r#"<a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:srgbClr val="2F6FED"><a:alpha val="40000"/></a:srgbClr>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr>"#),
+            "{xml}"
+        );
         assert_ne!(engine.render_png(0, "{}").expect("render"), opaque);
         let view = engine
             .model_view(&format!(r#"{{"kind":"shape","object_id":"{shape}"}}"#))
             .expect("shape view");
-        assert!(view.contains(r#""alpha":102"#), "40% opacity of 255 is 102: {view}");
+        assert!(
+            view.contains(r#""alpha":102"#),
+            "40% opacity of 255 is 102: {view}"
+        );
 
         // A shape with no fill of its own, and a value past opaque.
         let mut engine = open_real_fixture("one-title.pptx");
@@ -6462,7 +6642,9 @@ mod tests {
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide2.xml");
         assert!(
-            xml.contains(r#"<p:transition spd="slow" advTm="4000"><p:push dir="u"/></p:transition>"#),
+            xml.contains(
+                r#"<p:transition spd="slow" advTm="4000"><p:push dir="u"/></p:transition>"#
+            ),
             "{xml}"
         );
         let view = engine
@@ -6498,16 +6680,43 @@ mod tests {
     #[test]
     fn the_transition_ops_refuse_what_does_not_apply() {
         for (txn, code) in [
-            (r#"{"set_slide_transition":{"slide":0,"effect":"fade","direction":"up"}}"#, "E_MUTATION_REJECTED"),
-            (r#"{"set_slide_transition":{"slide":0,"effect":"push","through_black":true}}"#, "E_MUTATION_REJECTED"),
-            (r#"{"set_slide_transition":{"slide":0,"effect":"split","direction":"up"}}"#, "E_INVALID_ARG"),
-            (r#"{"set_slide_transition":{"slide":0,"effect":"vortex"}}"#, "E_INVALID_ARG"),
-            (r#"{"set_slide_transition":{"slide":0,"effect":"fade","speed":"brisk"}}"#, "E_INVALID_ARG"),
-            (r#"{"set_slide_advance":{"slide":0}}"#, "E_MUTATION_REJECTED"),
-            (r#"{"set_slide_advance":{"slide":0,"after_ms":-5}}"#, "E_RANGE"),
+            (
+                r#"{"set_slide_transition":{"slide":0,"effect":"fade","direction":"up"}}"#,
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                r#"{"set_slide_transition":{"slide":0,"effect":"push","through_black":true}}"#,
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                r#"{"set_slide_transition":{"slide":0,"effect":"split","direction":"up"}}"#,
+                "E_INVALID_ARG",
+            ),
+            (
+                r#"{"set_slide_transition":{"slide":0,"effect":"vortex"}}"#,
+                "E_INVALID_ARG",
+            ),
+            (
+                r#"{"set_slide_transition":{"slide":0,"effect":"fade","speed":"brisk"}}"#,
+                "E_INVALID_ARG",
+            ),
+            (
+                r#"{"set_slide_advance":{"slide":0}}"#,
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                r#"{"set_slide_advance":{"slide":0,"after_ms":-5}}"#,
+                "E_RANGE",
+            ),
             // The up-front slide check, shared with every slide op.
-            (r#"{"set_slide_transition":{"slide":9,"effect":"fade"}}"#, "E_MUTATION_REJECTED"),
-            (r#"{"set_slide_advance":{"slide":9,"on_click":false}}"#, "E_MUTATION_REJECTED"),
+            (
+                r#"{"set_slide_transition":{"slide":9,"effect":"fade"}}"#,
+                "E_MUTATION_REJECTED",
+            ),
+            (
+                r#"{"set_slide_advance":{"slide":9,"on_click":false}}"#,
+                "E_MUTATION_REJECTED",
+            ),
         ] {
             let mut engine = open_real_fixture("three-slides.pptx");
             let err = engine
@@ -6548,24 +6757,43 @@ mod tests {
     #[test]
     fn speaker_notes_round_trip_through_the_slide_view() {
         let mut engine = open_real_fixture("three-slides.pptx");
-        let before = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
+        let before = engine
+            .model_view(r#"{"kind":"slide","index":1}"#)
+            .expect("view");
         assert!(before.contains(r#""notes":null"#), "{before}");
 
         let result = engine
-            .apply_transaction(r#"{"ops":[{"set_slide_notes":{"slide":1,"text":"Say hello\nThen \"quote\""}}]}"#)
+            .apply_transaction(
+                r#"{"ops":[{"set_slide_notes":{"slide":1,"text":"Say hello\nThen \"quote\""}}]}"#,
+            )
             .expect("notes apply");
-        assert!(result.contains("/ppt/notesSlides/notesSlide1.xml"), "{result}");
-        assert!(result.contains("/ppt/notesMasters/notesMaster1.xml"), "{result}");
-        let view = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
-        assert!(view.contains(r#""notes":"Say hello\nThen \"quote\"""#), "{view}");
+        assert!(
+            result.contains("/ppt/notesSlides/notesSlide1.xml"),
+            "{result}"
+        );
+        assert!(
+            result.contains("/ppt/notesMasters/notesMaster1.xml"),
+            "{result}"
+        );
+        let view = engine
+            .model_view(r#"{"kind":"slide","index":1}"#)
+            .expect("view");
+        assert!(
+            view.contains(r#""notes":"Say hello\nThen \"quote\"""#),
+            "{view}"
+        );
 
         engine
             .apply_transaction(r#"{"ops":[{"set_slide_notes":{"slide":1,"text":"Shorter"}}]}"#)
             .expect("replace");
-        let view = engine.model_view(r#"{"kind":"slide","index":1}"#).expect("view");
+        let view = engine
+            .model_view(r#"{"kind":"slide","index":1}"#)
+            .expect("view");
         assert!(view.contains(r#""notes":"Shorter""#), "{view}");
         // Other slides have none.
-        let other = engine.model_view(r#"{"kind":"slide","index":0}"#).expect("view");
+        let other = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("view");
         assert!(other.contains(r#""notes":null"#), "{other}");
     }
 
@@ -6635,8 +6863,15 @@ mod tests {
         assert_eq!(a.0, 500_000, "the leftmost stays");
         assert_eq!(b.0, 500_000);
         // half-diagonal minus half-side: 707,107 - 500,000.
-        assert!((c.0 - 707_107).abs() <= 2, "rotated square's own left: {c:?}");
-        assert_eq!((a.1, b.1), (2_000_000, 2_600_000), "align left moves nothing vertically");
+        assert!(
+            (c.0 - 707_107).abs() <= 2,
+            "rotated square's own left: {c:?}"
+        );
+        assert_eq!(
+            (a.1, b.1),
+            (2_000_000, 2_600_000),
+            "align left moves nothing vertically"
+        );
 
         // One target aligns to the slide by default.
         engine
@@ -6676,19 +6911,31 @@ mod tests {
         let (mut engine, ids) = three_arrangeable_shapes();
         for (txn, code) in [
             (
-                format!(r#"{{"align_shapes":{{"targets":["{}"],"align":"left","relative_to":"shapes"}}}}"#, ids[0]),
+                format!(
+                    r#"{{"align_shapes":{{"targets":["{}"],"align":"left","relative_to":"shapes"}}}}"#,
+                    ids[0]
+                ),
                 "E_MUTATION_REJECTED",
             ),
             (
-                format!(r#"{{"distribute_shapes":{{"targets":["{}","{}"],"direction":"vertical","relative_to":"shapes"}}}}"#, ids[0], ids[1]),
+                format!(
+                    r#"{{"distribute_shapes":{{"targets":["{}","{}"],"direction":"vertical","relative_to":"shapes"}}}}"#,
+                    ids[0], ids[1]
+                ),
                 "E_MUTATION_REJECTED",
             ),
             (
-                format!(r#"{{"align_shapes":{{"targets":["{}","{}"],"align":"diagonal"}}}}"#, ids[0], ids[1]),
+                format!(
+                    r#"{{"align_shapes":{{"targets":["{}","{}"],"align":"diagonal"}}}}"#,
+                    ids[0], ids[1]
+                ),
                 "E_INVALID_ARG",
             ),
             (
-                format!(r#"{{"distribute_shapes":{{"targets":["{}","{}","{}"],"direction":"sideways"}}}}"#, ids[0], ids[1], ids[2]),
+                format!(
+                    r#"{{"distribute_shapes":{{"targets":["{}","{}","{}"],"direction":"sideways"}}}}"#,
+                    ids[0], ids[1], ids[2]
+                ),
                 "E_INVALID_ARG",
             ),
         ] {
@@ -6883,17 +7130,28 @@ mod tests {
                 {{"set_shape_adjust":{{"target":"{shape}","adj2":12345}}}}
             ]}}"#
         );
-        engine.apply_transaction(&txn).expect("all three must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("all three must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
         // The second adjust did not erase the first: separate ops, one
         // `a:avLst`, and only the named guide is rewritten.
-        assert!(xml.contains(r#"<a:gd name="adj1" fmla="val 40000"/>"#), "{xml}");
-        assert!(xml.contains(r#"<a:gd name="adj2" fmla="val 12345"/>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:gd name="adj1" fmla="val 40000"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:gd name="adj2" fmla="val 12345"/>"#),
+            "{xml}"
+        );
         assert_eq!(xml.matches("<a:avLst").count(), 1, "one guide list:\n{xml}");
         // And the geometry itself is untouched by an adjust.
-        assert!(xml.contains(r#"<a:prstGeom prst="snip2SameRect">"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:prstGeom prst="snip2SameRect">"#),
+            "{xml}"
+        );
     }
 
     /// A guide the shape's own preset does not define is refused.
@@ -7092,7 +7350,9 @@ mod tests {
                 {{"set_shape_geometry":{{"target":"{shape}","preset":"ellipse"}}}}
             ]}}"#
         );
-        engine.apply_transaction(&txn).expect("all three must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("all three must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
@@ -7103,10 +7363,21 @@ mod tests {
         );
         // The old preset is gone, not left beside the new one: ECMA has
         // exactly one geometry slot.
-        assert!(!xml.contains(r#"prst="rect""#), "the old geometry survived:\n{xml}");
-        assert_eq!(xml.matches("<a:prstGeom").count(), 1, "exactly one geometry:\n{xml}");
+        assert!(
+            !xml.contains(r#"prst="rect""#),
+            "the old geometry survived:\n{xml}"
+        );
+        assert_eq!(
+            xml.matches("<a:prstGeom").count(),
+            1,
+            "exactly one geometry:\n{xml}"
+        );
         // And the slot's neighbours are untouched.
-        for fragment in [r#"<a:srgbClr val="FF3B30"/>"#, r#"<a:srgbClr val="0033CC"/>"#, r#"w="38100""#] {
+        for fragment in [
+            r#"<a:srgbClr val="FF3B30"/>"#,
+            r#"<a:srgbClr val="0033CC"/>"#,
+            r#"w="38100""#,
+        ] {
             assert!(xml.contains(fragment), "{fragment} did not survive:\n{xml}");
         }
 
@@ -7148,23 +7419,33 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, what) in [
             (
-                format!(r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dash"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dash"}}}}]}}"#
+                ),
                 "dash",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"round"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"round"}}}}]}}"#
+                ),
                 "cap",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"bevel"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"bevel"}}}}]}}"#
+                ),
                 "join",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle"}}}}]}}"#
+                ),
                 "arrows",
             ),
             (
-                format!(r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":"de-DE"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":"de-DE"}}}}]}}"#
+                ),
                 "language",
             ),
         ] {
@@ -7213,7 +7494,9 @@ mod tests {
         );
         assert!(xml.contains(r#"cap="rnd""#), "{xml}");
 
-        let fill = xml.find("<a:solidFill><a:srgbClr val=\"0033CC\"").expect("the line fill");
+        let fill = xml
+            .find("<a:solidFill><a:srgbClr val=\"0033CC\"")
+            .expect("the line fill");
         let dash = xml.find("<a:prstDash").expect("a:prstDash");
         let join = xml.find("<a:bevel/>").expect("a:bevel");
         let head = xml.find("<a:headEnd").expect("a:headEnd");
@@ -7239,7 +7522,9 @@ mod tests {
         let mut engine = open_real_fixture("one-title.pptx");
         let shape = "5329802510274a490de252469825e827";
         for op in [
-            format!(r#"{{"set_shape_line":{{"target":"{shape}","color_rgb":"0033CC","width_emu":38100}}}}"#),
+            format!(
+                r#"{{"set_shape_line":{{"target":"{shape}","color_rgb":"0033CC","width_emu":38100}}}}"#
+            ),
             format!(r#"{{"set_shape_line_dash":{{"target":"{shape}","dash":"dot"}}}}"#),
             format!(r#"{{"set_shape_line_cap":{{"target":"{shape}","cap":"square"}}}}"#),
             format!(r#"{{"set_shape_line_join":{{"target":"{shape}","join":"round"}}}}"#),
@@ -7272,15 +7557,21 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, why) in [
             (
-                format!(r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dotty"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_dash":{{"target":"{shape}","dash":"dotty"}}}}]}}"#
+                ),
                 "a dash pattern that does not exist",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"pointy"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_cap":{{"target":"{shape}","cap":"pointy"}}}}]}}"#
+                ),
                 "a cap that does not exist",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"sharp"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_join":{{"target":"{shape}","join":"sharp"}}}}]}}"#
+                ),
                 "a join that does not exist",
             ),
             (
@@ -7288,15 +7579,21 @@ mod tests {
                 "neither head nor tail",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail_size":"large"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail_size":"large"}}}}]}}"#
+                ),
                 "a size for a marker the call does not create",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle","tail_size":"huge"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_line_arrows":{{"target":"{shape}","tail":"triangle","tail_size":"huge"}}}}]}}"#
+                ),
                 "a marker size that does not exist",
             ),
             (
-                format!(r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":""}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_run_language":{{"target":"{shape}:p0:r0","lang":""}}}}]}}"#
+                ),
                 "a language with no tag",
             ),
         ] {
@@ -7346,10 +7643,16 @@ mod tests {
         let mut engine = open_real_fixture("one-title.pptx");
         let shape = "5329802510274a490de252469825e827";
         for op in [
-            format!(r#"{{"set_paragraph_bullet":{{"target":"{shape}:p0","bullet":{{"char":"-"}}}}}}"#),
-            format!(r#"{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}"#),
+            format!(
+                r#"{{"set_paragraph_bullet":{{"target":"{shape}:p0","bullet":{{"char":"-"}}}}}}"#
+            ),
+            format!(
+                r#"{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":"Wingdings"}}}}"#
+            ),
             format!(r#"{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80}}}}"#),
-            format!(r#"{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}"#),
+            format!(
+                r#"{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"FF3B30"}}}}"#
+            ),
         ] {
             engine
                 .apply_transaction(&format!(r#"{{"ops":[{op}]}}"#))
@@ -7426,13 +7729,20 @@ mod tests {
                 {{"set_shape_text_inset":{{"target":"{shape}","left_emu":91440}}}}
             ]}}"#
         );
-        engine.apply_transaction(&txn).expect("all three must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("all three must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
         // Each op rebuilds the whole start tag, so this is the guard
         // against the erase-the-previous-op bug the inset table had.
-        for attr in [r#"numCol="2""#, r#"spcCol="228600""#, r#"anchorCtr="1""#, r#"lIns="91440""#] {
+        for attr in [
+            r#"numCol="2""#,
+            r#"spcCol="228600""#,
+            r#"anchorCtr="1""#,
+            r#"lIns="91440""#,
+        ] {
             assert!(xml.contains(attr), "{attr} missing:\n{xml}");
         }
     }
@@ -7448,23 +7758,33 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
         for (txn, why) in [
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":0}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":0}}}}]}}"#
+                ),
                 "a bullet of no size (that is set_paragraph_bullet none)",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":500}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":500}}}}]}}"#
+                ),
                 "a bullet past 400%",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80,"points":12}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_size":{{"target":"{shape}:p0","percent":80,"points":12}}}}]}}"#
+                ),
                 "both units at once",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":0}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":0}}}}]}}"#
+                ),
                 "no columns at all",
             ),
             (
-                format!(r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":99}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_shape_text_columns":{{"target":"{shape}","count":99}}}}]}}"#
+                ),
                 "more columns than ECMA allows",
             ),
             (
@@ -7472,11 +7792,15 @@ mod tests {
                 "neither count nor gap",
             ),
             (
-                format!(r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"squiggly"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_run_underline":{{"target":"{shape}:p0:r0","underline":"squiggly"}}}}]}}"#
+                ),
                 "an underline style that does not exist",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":""}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_bullet_font":{{"target":"{shape}:p0","typeface":""}}}}]}}"#
+                ),
                 "a bullet font with no name",
             ),
             (
@@ -7484,7 +7808,9 @@ mod tests {
                 // quote-hash sequence that closes a single-hash raw
                 // string, which is exactly the mistake this case is
                 // here to catch a caller making.
-                format!(r##"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"#FF0000"}}}}]}}"##),
+                format!(
+                    r##"{{"ops":[{{"set_paragraph_bullet_color":{{"target":"{shape}:p0","color_rgb":"#FF0000"}}}}]}}"##
+                ),
                 "a colour with a leading hash",
             ),
         ] {
@@ -7513,13 +7839,21 @@ mod tests {
                         {{"pos_pct1000":100000,"color_rgb":"0A84FF"}}],
                "angle_60kdeg":5400000}}}}]}}"#
         );
-        engine.apply_transaction(&txn).expect("the gradient must apply");
+        engine
+            .apply_transaction(&txn)
+            .expect("the gradient must apply");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
         assert!(xml.contains(r#"<a:gradFill rotWithShape="1">"#), "{xml}");
-        assert!(xml.contains(r#"<a:gs pos="0"><a:srgbClr val="FF3B30"/></a:gs>"#), "{xml}");
-        assert!(xml.contains(r#"<a:lin ang="5400000" scaled="0"/>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<a:gs pos="0"><a:srgbClr val="FF3B30"/></a:gs>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<a:lin ang="5400000" scaled="0"/>"#),
+            "{xml}"
+        );
 
         let stops_at = xml.find("<a:gsLst>").expect("a stop list");
         let shape_at = xml.find("<a:lin ").expect("a linear shape");
@@ -7541,7 +7875,10 @@ mod tests {
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
         assert!(xml.contains(r#"<a:path path="circle">"#), "{xml}");
-        assert!(!xml.contains("<a:lin "), "radial must not also write a:lin:\n{xml}");
+        assert!(
+            !xml.contains("<a:lin "),
+            "radial must not also write a:lin:\n{xml}"
+        );
     }
 
     /// **A gradient this engine wrote is not permanent.**
@@ -7567,17 +7904,27 @@ mod tests {
                         {{"pos_pct1000":50000,"color_rgb":"34C759"}},
                         {{"pos_pct1000":100000,"color_rgb":"000000"}}]}}}}]}}"#
         );
-        let solid =
-            format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{shape}","fill":{{"solid":"112233"}}}}}}]}}"#);
+        let solid = format!(
+            r#"{{"ops":[{{"set_shape_fill":{{"target":"{shape}","fill":{{"solid":"112233"}}}}}}]}}"#
+        );
 
-        engine.apply_transaction(&linear).expect("solid-ish -> gradient");
-        engine.apply_transaction(&radial).expect("gradient -> gradient");
+        engine
+            .apply_transaction(&linear)
+            .expect("solid-ish -> gradient");
+        engine
+            .apply_transaction(&radial)
+            .expect("gradient -> gradient");
         engine.apply_transaction(&solid).expect("gradient -> solid");
-        engine.apply_transaction(&linear).expect("solid -> gradient again");
+        engine
+            .apply_transaction(&linear)
+            .expect("solid -> gradient again");
 
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
-        assert!(xml.contains("<a:gradFill"), "ends on the last gradient:\n{xml}");
+        assert!(
+            xml.contains("<a:gradFill"),
+            "ends on the last gradient:\n{xml}"
+        );
         assert!(
             !xml.contains("<a:solidFill><a:srgbClr val=\"112233\"/>"),
             "the solid it replaced must be gone:\n{xml}"
@@ -7630,7 +7977,10 @@ mod tests {
         // And the authored gradient is still there, untouched.
         let (bytes, _loss) = engine.serialize().expect("serialize");
         let xml = part_text(&bytes, "/ppt/slides/slide1.xml");
-        assert!(xml.contains("a:schemeClr"), "theme colours survived:\n{xml}");
+        assert!(
+            xml.contains("a:schemeClr"),
+            "theme colours survived:\n{xml}"
+        );
         assert!(xml.contains("a:tileRect"), "the tile rect survived:\n{xml}");
     }
 
@@ -7640,7 +7990,10 @@ mod tests {
     fn a_malformed_gradient_is_refused() {
         let shape = "5329802510274a490de252469825e827";
         for (stops, why) in [
-            (r#"[{"pos_pct1000":0,"color_rgb":"FF0000"}]"#, "one stop is not a gradient"),
+            (
+                r#"[{"pos_pct1000":0,"color_rgb":"FF0000"}]"#,
+                "one stop is not a gradient",
+            ),
             (
                 r#"[{"pos_pct1000":0,"color_rgb":"FF0000"},{"pos_pct1000":200000,"color_rgb":"00FF00"}]"#,
                 "a position past 100000",
@@ -7687,7 +8040,10 @@ mod tests {
         // the only position `CT_ShapeProperties`'s sequence allows when
         // there is nothing else in there to sit after.
         let patched = xml.replacen("<p:spPr/>", &format!("<p:spPr>{fill_xml}</p:spPr>"), 1);
-        assert_ne!(patched, xml, "the fixture should have a bare p:spPr to fill");
+        assert_ne!(
+            patched, xml,
+            "the fixture should have a bare p:spPr to fill"
+        );
 
         let bytes = rebuild_package_with_slide(&original, &inventory, &limits, &patched);
         let blobs = [Blob {
@@ -7801,7 +8157,11 @@ mod tests {
             ],
             "the third slide must now be first, with the others shifted down"
         );
-        assert_eq!(engine.slide_count(), 3, "reordering adds and removes nothing");
+        assert_eq!(
+            engine.slide_count(),
+            3,
+            "reordering adds and removes nothing"
+        );
     }
 
     /// **Deleting removes all four things that made the slide exist.**
@@ -7966,8 +8326,12 @@ mod tests {
         let mut engine = marked_three_slides();
         for err in [
             engine.delete_slide(9).expect_err("delete past the end"),
-            engine.duplicate_slide(9).expect_err("duplicate past the end"),
-            engine.reorder_slide(0, 9).expect_err("reorder past the end"),
+            engine
+                .duplicate_slide(9)
+                .expect_err("duplicate past the end"),
+            engine
+                .reorder_slide(0, 9)
+                .expect_err("reorder past the end"),
         ] {
             assert_eq!(
                 err.name(),
@@ -8032,7 +8396,9 @@ mod tests {
                 {{"set_shape_text_inset":{{"target":"{shape}","left_emu":228600,"bottom_emu":45720}}}}
             ]}}"#
         );
-        let result = engine.apply_transaction(&txn).expect("all twelve must apply");
+        let result = engine
+            .apply_transaction(&txn)
+            .expect("all twelve must apply");
         for op in [
             "set_run_font",
             "set_run_highlight",
@@ -8047,13 +8413,19 @@ mod tests {
             "set_shape_text_wrap",
             "set_shape_text_inset",
         ] {
-            assert!(result.contains(op), "{op} missing from the result: {result}");
+            assert!(
+                result.contains(op),
+                "{op} missing from the result: {result}"
+            );
         }
 
         let xml = slide_one_xml(&mut engine);
         for (what, want) in [
             ("font", r#"<a:latin typeface="Georgia"/>"#),
-            ("highlight", r#"<a:highlight><a:srgbClr val="FFFF00"/></a:highlight>"#),
+            (
+                "highlight",
+                r#"<a:highlight><a:srgbClr val="FFFF00"/></a:highlight>"#,
+            ),
             ("strike", r#"strike="dblStrike""#),
             ("caps", r#"cap="all""#),
             ("spacing", r#"spc="150""#),
@@ -8067,7 +8439,10 @@ mod tests {
             ("left inset", r#"lIns="228600""#),
             ("bottom inset", r#"bIns="45720""#),
         ] {
-            assert!(xml.contains(want), "{what} ({want}) is not in the document:\n{xml}");
+            assert!(
+                xml.contains(want),
+                "{what} ({want}) is not in the document:\n{xml}"
+            );
         }
 
         // ECMA's `CT_TextCharacterProperties` sequence: the fill comes
@@ -8105,18 +8480,31 @@ mod tests {
         let shape = "5329802510274a490de252469825e827";
 
         for txn in [
-            format!(r#"{{"ops":[{{"set_shape_text_anchor":{{"target":"{shape}","anchor":"bottom"}}}}]}}"#),
+            format!(
+                r#"{{"ops":[{{"set_shape_text_anchor":{{"target":"{shape}","anchor":"bottom"}}}}]}}"#
+            ),
             format!(r#"{{"ops":[{{"set_shape_text_wrap":{{"target":"{shape}","wrap":false}}}}]}}"#),
-            format!(r#"{{"ops":[{{"set_shape_text_inset":{{"target":"{shape}","left_emu":228600}}}}]}}"#),
+            format!(
+                r#"{{"ops":[{{"set_shape_text_inset":{{"target":"{shape}","left_emu":228600}}}}]}}"#
+            ),
         ] {
             engine.apply_transaction(&txn).expect("each op applies");
         }
 
         let xml = slide_one_xml(&mut engine);
         // All three, not just the last.
-        assert!(xml.contains(r#"anchor="b""#), "the FIRST op's attribute survived:\n{xml}");
-        assert!(xml.contains(r#"wrap="none""#), "the SECOND op's attribute survived:\n{xml}");
-        assert!(xml.contains(r#"lIns="228600""#), "the THIRD op's attribute survived:\n{xml}");
+        assert!(
+            xml.contains(r#"anchor="b""#),
+            "the FIRST op's attribute survived:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"wrap="none""#),
+            "the SECOND op's attribute survived:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"lIns="228600""#),
+            "the THIRD op's attribute survived:\n{xml}"
+        );
     }
 
     /// The same erasure question one element over, for `a:pPr`.
@@ -8132,16 +8520,29 @@ mod tests {
 
         for txn in [
             format!(r#"{{"ops":[{{"set_paragraph_level":{{"target":"{shape}:p0","level":3}}}}]}}"#),
-            format!(r#"{{"ops":[{{"set_paragraph_direction":{{"target":"{shape}:p0","rtl":true}}}}]}}"#),
-            format!(r#"{{"ops":[{{"set_paragraph_indent":{{"target":"{shape}:p0","margin_l_emu":457200}}}}]}}"#),
+            format!(
+                r#"{{"ops":[{{"set_paragraph_direction":{{"target":"{shape}:p0","rtl":true}}}}]}}"#
+            ),
+            format!(
+                r#"{{"ops":[{{"set_paragraph_indent":{{"target":"{shape}:p0","margin_l_emu":457200}}}}]}}"#
+            ),
         ] {
             engine.apply_transaction(&txn).expect("each op applies");
         }
 
         let xml = slide_one_xml(&mut engine);
-        assert!(xml.contains(r#"lvl="3""#), "the FIRST op's attribute survived:\n{xml}");
-        assert!(xml.contains(r#"rtl="1""#), "the SECOND op's attribute survived:\n{xml}");
-        assert!(xml.contains(r#"marL="457200""#), "the THIRD op's attribute survived:\n{xml}");
+        assert!(
+            xml.contains(r#"lvl="3""#),
+            "the FIRST op's attribute survived:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"rtl="1""#),
+            "the SECOND op's attribute survived:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"marL="457200""#),
+            "the THIRD op's attribute survived:\n{xml}"
+        );
     }
 
     /// Each new op refuses a request that names no value, rather than
@@ -8161,11 +8562,15 @@ mod tests {
                 "no margin or indent named",
             ),
             (
-                format!(r#"{{"ops":[{{"set_run_font":{{"target":"{shape}:p0:r0","typeface":""}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_run_font":{{"target":"{shape}:p0:r0","typeface":""}}}}]}}"#
+                ),
                 "an empty typeface",
             ),
             (
-                format!(r#"{{"ops":[{{"set_paragraph_level":{{"target":"{shape}:p0","level":12}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_level":{{"target":"{shape}:p0","level":12}}}}]}}"#
+                ),
                 "an out-of-range outline level",
             ),
         ] {
@@ -8334,8 +8739,7 @@ mod tests {
         let parts_raw = crate::model_view::extract_top_level_raw(&json, "parts")
             .expect("parts must parse")
             .expect("parts must be present");
-        let elements =
-            crate::json::array_elements(&parts_raw).expect("parts must be a JSON array");
+        let elements = crate::json::array_elements(&parts_raw).expect("parts must be a JSON array");
 
         assert!(part_count > 0, "a real .pptx always has at least one part");
         assert_eq!(elements.len() as i64, part_count);
@@ -8542,11 +8946,7 @@ mod tests {
     #[test]
     fn model_view_slide_matches_real_two_slide_fixture_content_across_indices() {
         let mut engine = open_real_fixture("anim-timing.pptx");
-        assert_eq!(
-            engine.slide_count(),
-            2,
-            "fixture assumption for this test"
-        );
+        assert_eq!(engine.slide_count(), 2, "fixture assumption for this test");
         let (cx, cy) = engine.slide_size_emu();
 
         let slide1_part = "/ppt/slides/slide1.xml";
@@ -8725,10 +9125,7 @@ mod tests {
         assert!(json.contains(r#""shapes":[]}"#), "{json}");
         // Still a real, resolved layout reference — an empty shape tree is
         // not the same fact as a missing layout.
-        assert!(
-            json.contains(r#""layout_ref":{"object_id":""#),
-            "{json}"
-        );
+        assert!(json.contains(r#""layout_ref":{"object_id":""#), "{json}");
     }
 
     /// A hand-built [`xenon_verify::report::Report`] carrying one
@@ -8759,7 +9156,9 @@ mod tests {
     /// produce.
     fn engine_with_synthetic_diagnostics_of_every_severity() -> Engine {
         use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, ObjectId, Severity};
-        use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
+        use xenon_verify::report::{
+            DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report,
+        };
 
         let mut engine = open_real_fixture("three-slides.pptx");
         let mut report = Report::new(
@@ -8829,7 +9228,10 @@ mod tests {
             error_floor.contains(r#""total":1,"offset":0,"limit":1}"#),
             "only the Error record is at least as severe as the error floor: {error_floor}"
         );
-        assert!(error_floor.contains(r#""severity":"error""#), "{error_floor}");
+        assert!(
+            error_floor.contains(r#""severity":"error""#),
+            "{error_floor}"
+        );
 
         let warning_floor = engine
             .model_view(r#"{"kind":"diagnostics","min_severity":"warning"}"#)
@@ -8838,7 +9240,10 @@ mod tests {
             warning_floor.contains(r#""total":2,"offset":0,"limit":2}"#),
             "Error and Warning both qualify at the warning floor, Info does not: {warning_floor}"
         );
-        assert!(!warning_floor.contains(r#""severity":"info""#), "{warning_floor}");
+        assert!(
+            !warning_floor.contains(r#""severity":"info""#),
+            "{warning_floor}"
+        );
 
         let info_floor = engine
             .model_view(r#"{"kind":"diagnostics","min_severity":"info"}"#)
@@ -8860,8 +9265,14 @@ mod tests {
         let response = engine
             .model_view(r#"{"kind":"diagnostics","slide":0}"#)
             .expect("slide:0 must be accepted");
-        assert!(response.contains(r#""total":1,"offset":0,"limit":1}"#), "{response}");
-        assert!(response.contains(r#""class":"font-substitution""#), "{response}");
+        assert!(
+            response.contains(r#""total":1,"offset":0,"limit":1}"#),
+            "{response}"
+        );
+        assert!(
+            response.contains(r#""class":"font-substitution""#),
+            "{response}"
+        );
         assert!(response.contains(r#""slide":0,"#), "{response}");
     }
 
@@ -8886,7 +9297,10 @@ mod tests {
         let response = engine
             .model_view(r#"{"kind":"diagnostics","class":"overflow","min_severity":"warning"}"#)
             .expect("combined filters must be accepted");
-        assert!(response.contains(r#""total":1,"offset":0,"limit":1}"#), "{response}");
+        assert!(
+            response.contains(r#""total":1,"offset":0,"limit":1}"#),
+            "{response}"
+        );
         assert!(response.contains(r#""class":"overflow""#), "{response}");
     }
 
@@ -9175,7 +9589,11 @@ mod tests {
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(&fixture_bytes);
-            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
         };
 
         let mut engine = open_real_fixture("ascii-text.pptx");
@@ -10033,7 +10451,11 @@ mod tests {
                 r#"{{"ops":[{{"delete_shape":{{"target":"{hex}"}}}}]}}"#
             ))
             .expect_err("deleting it twice must be refused");
-        assert!(err.record().contains("E_MUTATION_REJECTED"), "{}", err.record());
+        assert!(
+            err.record().contains("E_MUTATION_REJECTED"),
+            "{}",
+            err.record()
+        );
     }
 
     /// `add_shape`'s `slide` and `model_view`'s `{"kind":"slide","index":N}`
@@ -10198,11 +10620,16 @@ mod tests {
         let view = |engine: &mut Engine, id: &str| {
             engine
                 .model_view(&format!(r#"{{"kind":"shape","object_id":"{id}"}}"#))
-                .unwrap_or_else(|e| panic!("the shape view must answer for a picture: {}", e.record()))
+                .unwrap_or_else(|e| {
+                    panic!("the shape view must answer for a picture: {}", e.record())
+                })
         };
 
         let before = view(&mut engine, &pics[0]);
-        assert!(before.contains(r#""xfrm":{"off":{"x":"#), "a picture has a box: {before}");
+        assert!(
+            before.contains(r#""xfrm":{"off":{"x":"#),
+            "a picture has a box: {before}"
+        );
         assert!(before.contains(r#""has_text":false"#), "{before}");
         let other_before = view(&mut engine, &pics[1]);
 
@@ -10213,17 +10640,31 @@ mod tests {
             ))
             .expect("a picture takes a transform");
         let after = view(&mut engine, &pics[0]);
-        assert!(after.contains(r#""off":{"x":111111,"y":222222}"#), "{after}");
-        assert!(after.contains(r#""ext":{"cx":3333333,"cy":1111111}"#), "{after}");
+        assert!(
+            after.contains(r#""off":{"x":111111,"y":222222}"#),
+            "{after}"
+        );
+        assert!(
+            after.contains(r#""ext":{"cx":3333333,"cy":1111111}"#),
+            "{after}"
+        );
         assert!(after.contains(r#""rot_60kdeg":5400000"#), "{after}");
-        assert_eq!(view(&mut engine, &pics[1]), other_before, "the other picture did not move");
+        assert_eq!(
+            view(&mut engine, &pics[1]),
+            other_before,
+            "the other picture did not move"
+        );
 
         // It is still a picture, still drawn: the slide renders, and the
         // text view still says a picture holds no text.
         let err = engine
             .model_view(&format!(r#"{{"kind":"text","object_id":"{}"}}"#, pics[0]))
             .expect_err("a picture has no text view");
-        assert!(err.record().to_string().contains("names a picture"), "{}", err.record());
+        assert!(
+            err.record().to_string().contains("names a picture"),
+            "{}",
+            err.record()
+        );
         let still = engine
             .model_view(r#"{"kind":"slide","index":0}"#)
             .expect("a slide model view");
@@ -10257,12 +10698,23 @@ mod tests {
 
         let f = view(&mut engine, &frame);
         assert!(f.contains(r#""frame":"table""#), "{f}");
-        assert!(f.contains(r#""bounds":{"x":685800,"y":900000,"cx":7772400,"cy":1000000}"#), "{f}");
+        assert!(
+            f.contains(r#""bounds":{"x":685800,"y":900000,"cx":7772400,"cy":1000000}"#),
+            "{f}"
+        );
         assert!(f.contains(r#""has_text":false"#), "{f}");
 
         let g = view(&mut engine, &group);
-        assert!(g.contains(r#""xfrm":{"off":{"x":1000000,"y":3000000},"ext":{"cx":2000000,"cy":1000000}"#), "{g}");
-        assert!(g.contains(r#""bounds":{"x":1000000,"y":3000000,"cx":2000000,"cy":1000000}"#), "{g}");
+        assert!(
+            g.contains(
+                r#""xfrm":{"off":{"x":1000000,"y":3000000},"ext":{"cx":2000000,"cy":1000000}"#
+            ),
+            "{g}"
+        );
+        assert!(
+            g.contains(r#""bounds":{"x":1000000,"y":3000000,"cx":2000000,"cy":1000000}"#),
+            "{g}"
+        );
         assert!(g.contains(r#""frame":null"#), "{g}");
 
         // The frame moves.
@@ -10281,9 +10733,20 @@ mod tests {
             ))
             .expect("a group takes a transform");
         let m = view(&mut engine, &member);
-        assert!(m.contains(r#""off":{"x":2000000,"y":3000000}"#), "own coordinates unchanged: {m}");
-        assert!(m.contains(r#""bounds":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000}"#), "{m}");
-        assert!(m.contains(r#""placed":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000,"rot_60kdeg":0}"#), "{m}");
+        assert!(
+            m.contains(r#""off":{"x":2000000,"y":3000000}"#),
+            "own coordinates unchanged: {m}"
+        );
+        assert!(
+            m.contains(r#""bounds":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000}"#),
+            "{m}"
+        );
+        assert!(
+            m.contains(
+                r#""placed":{"x":5000000,"y":500000,"cx":1000000,"cy":1000000,"rot_60kdeg":0}"#
+            ),
+            "{m}"
+        );
 
         // Turned with its group, the member says how it really lies: its
         // own box of 1000000 square, not the bigger box round that.
@@ -10293,12 +10756,26 @@ mod tests {
             ))
             .expect("a group turns");
         let m = view(&mut engine, &member);
-        let placed = m.split(r#""placed":"#).nth(1).and_then(|p| p.split('}').next()).expect("placed");
+        let placed = m
+            .split(r#""placed":"#)
+            .nth(1)
+            .and_then(|p| p.split('}').next())
+            .expect("placed");
         let number = |key: &str| -> i64 {
-            let rest = placed.split(&format!(r#""{key}":"#)).nth(1).expect("the field");
-            rest.split(',').next().expect("its value").parse().expect("a number")
+            let rest = placed
+                .split(&format!(r#""{key}":"#))
+                .nth(1)
+                .expect("the field");
+            rest.split(',')
+                .next()
+                .expect("its value")
+                .parse()
+                .expect("a number")
         };
-        assert!((number("cx") - 1_000_000).abs() < 2_000 && (number("cy") - 1_000_000).abs() < 2_000, "{placed}");
+        assert!(
+            (number("cx") - 1_000_000).abs() < 2_000 && (number("cy") - 1_000_000).abs() < 2_000,
+            "{placed}"
+        );
         assert!((number("rot_60kdeg") - 2_700_000).abs() < 6_000, "{placed}");
     }
 
@@ -10319,15 +10796,24 @@ mod tests {
                 let joined: String = layout
                     .pieces
                     .iter()
-                    .filter(|p| p.object == run.object && p.paragraph == run.paragraph && p.run == run.run)
+                    .filter(|p| {
+                        p.object == run.object && p.paragraph == run.paragraph && p.run == run.run
+                    })
                     .map(|p| &run.text[p.start..p.end])
                     .collect();
-                assert_eq!(joined.replace(' ', ""), run.text.replace(' ', ""), "every word is placed");
+                assert_eq!(
+                    joined.replace(' ', ""),
+                    run.text.replace(' ', ""),
+                    "every word is placed"
+                );
             }
             let mut tops: Vec<i64> = Vec::new();
             for p in layout.pieces.iter().filter(|p| p.object == hex) {
                 assert!(p.w >= 0.0 && p.h > 0.0, "{p:?}");
-                assert!(p.x >= 0.0 && p.x < cx && p.y > -p.h && p.y < cy, "on the page: {p:?}");
+                assert!(
+                    p.x >= 0.0 && p.x < cx && p.y > -p.h && p.y < cy,
+                    "on the page: {p:?}"
+                );
                 #[allow(clippy::cast_possible_truncation)]
                 tops.push(p.y as i64);
             }
@@ -10355,7 +10841,8 @@ mod tests {
                 .apply_transaction(&format!(r#"{{"ops":[{{"set_theme":{{"id":"{id}"}}}}]}}"#))
                 .unwrap_or_else(|e| panic!("{id}: {e}"));
         };
-        let picture = |engine: &mut Engine| engine.render_png(0, r#"{"scale":0.5}"#).expect("a render");
+        let picture =
+            |engine: &mut Engine| engine.render_png(0, r#"{"scale":0.5}"#).expect("a render");
         let plain = picture(&mut open_real_fixture("one-title.pptx"));
         let mut walked = open_real_fixture("one-title.pptx");
         let mut seen = vec![plain];
@@ -10365,7 +10852,11 @@ mod tests {
             themed(&mut walked, theme.id);
             assert_eq!(walked.deck_theme().map(|t| t.id), Some(theme.id));
             let drawn = picture(&mut direct);
-            assert!(drawn == picture(&mut walked), "{}: switching differs", theme.id);
+            assert!(
+                drawn == picture(&mut walked),
+                "{}: switching differs",
+                theme.id
+            );
             assert!(!seen.contains(&drawn), "{} looks like another", theme.id);
             seen.push(drawn);
         }
@@ -10379,13 +10870,17 @@ mod tests {
     #[test]
     fn set_theme_original_restores_the_look_and_keeps_later_edits() {
         let hex = one_title_shape().to_hex();
-        let edit = format!(r#"{{"ops":[{{"set_run_text":{{"target":"{hex}:p0:r0","text":"Edited"}}}}]}}"#);
+        let edit =
+            format!(r#"{{"ops":[{{"set_run_text":{{"target":"{hex}:p0:r0","text":"Edited"}}}}]}}"#);
         let mut plain = open_real_fixture("one-title.pptx");
         plain.apply_transaction(&edit).expect("the edit");
 
         let mut engine = open_real_fixture("one-title.pptx");
         let back = r#"{"ops":[{"set_theme":{"id":"original"}}]}"#;
-        assert!(engine.apply_transaction(back).is_err(), "nothing to go back to");
+        assert!(
+            engine.apply_transaction(back).is_err(),
+            "nothing to go back to"
+        );
         engine
             .apply_transaction(r#"{"ops":[{"set_theme":{"id":"harbour"}}]}"#)
             .expect("a theme");
@@ -10396,13 +10891,21 @@ mod tests {
         assert!(engine.can_restore_look());
         engine.apply_transaction(back).expect("back");
         assert!(engine.deck_theme().is_none() && !engine.can_restore_look());
-        assert_eq!(engine.current, plain.current, "the same bytes as never having had a theme");
+        assert_eq!(
+            engine.current, plain.current,
+            "the same bytes as never having had a theme"
+        );
 
         engine
             .apply_transaction(r#"{"ops":[{"set_theme":{"id":"slate"}}]}"#)
             .expect("again");
-        engine.apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#).expect("discard");
-        assert!(!engine.can_restore_look(), "discarding everything leaves nothing to go back to");
+        engine
+            .apply_transaction(r#"{"ops":[{"reset_all":{}}]}"#)
+            .expect("discard");
+        assert!(
+            !engine.can_restore_look(),
+            "discarding everything leaves nothing to go back to"
+        );
     }
 
     /// The slide view says what the slide is painted on, and follows the
@@ -10426,10 +10929,15 @@ mod tests {
         );
 
         engine
-            .apply_transaction(r#"{"ops":[{"set_slide_background":{"slide":0,"fill":{"solid":"1F2937"}}}]}"#)
+            .apply_transaction(
+                r#"{"ops":[{"set_slide_background":{"slide":0,"fill":{"solid":"1F2937"}}}]}"#,
+            )
             .expect("a solid background");
         let dark = view(&mut engine);
-        assert!(dark.contains(r#""background":{"kind":"solid","srgb":"1F2937"}"#), "{dark}");
+        assert!(
+            dark.contains(r#""background":{"kind":"solid","srgb":"1F2937"}"#),
+            "{dark}"
+        );
 
         engine
             .apply_transaction(r#"{"ops":[{"set_slide_background":{"slide":0,"fill":"none"}}]}"#)
@@ -10459,14 +10967,21 @@ mod tests {
                 .expect("a text model view")
         };
 
-        for bullet in [r#"{"char":"-"}"#, r#"{"auto_num":"arabicPeriod"}"#, r#""none""#] {
+        for bullet in [
+            r#"{"char":"-"}"#,
+            r#"{"auto_num":"arabicPeriod"}"#,
+            r#""none""#,
+        ] {
             engine
                 .apply_transaction(&format!(
                     r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{hex}:p0","bullet":{bullet}}}}}]}}"#
                 ))
                 .expect("setting a bullet");
             let text = view(&mut engine);
-            assert!(text.contains(&format!(r#""bullet":{bullet}"#)), "{bullet}: {text}");
+            assert!(
+                text.contains(&format!(r#""bullet":{bullet}"#)),
+                "{bullet}: {text}"
+            );
         }
 
         let before = view(&mut engine);
@@ -10507,7 +11022,11 @@ mod tests {
                 r#"{{"ops":[{{"set_run_highlight":{{"target":"{hex}:p0:r0"}}}}]}}"#
             ))
             .expect_err("no color_rgb at all");
-        assert!(err.record().to_string().contains("color_rgb"), "{}", err.record());
+        assert!(
+            err.record().to_string().contains("color_rgb"),
+            "{}",
+            err.record()
+        );
     }
 
     /// `duplicate_shape` reports an id that resolves, and the copy is a
@@ -10640,7 +11159,9 @@ mod tests {
         let mut engine = open_real_fixture("one-title.pptx");
         for (txn, label) in [
             (
-                format!(r#"{{"ops":[{{"set_paragraph_align":{{"target":"{hex}:p0","align":"left"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"set_paragraph_align":{{"target":"{hex}:p0","align":"left"}}}}]}}"#
+                ),
                 "set_paragraph_align",
             ),
             (
@@ -10648,7 +11169,9 @@ mod tests {
                 "set_shape_fill",
             ),
             (
-                format!(r#"{{"ops":[{{"reorder_shape_z":{{"target":"{hex}","direction":"back"}}}}]}}"#),
+                format!(
+                    r#"{{"ops":[{{"reorder_shape_z":{{"target":"{hex}","direction":"back"}}}}]}}"#
+                ),
                 "reorder_shape_z",
             ),
         ] {
@@ -10687,7 +11210,12 @@ mod tests {
                 .skip(1)
                 .filter_map(|chunk| {
                     let key = chunk.split('"').next()?.to_string();
-                    let text = chunk.split(r#""text":""#).nth(1)?.split('"').next()?.to_string();
+                    let text = chunk
+                        .split(r#""text":""#)
+                        .nth(1)?
+                        .split('"')
+                        .next()?
+                        .to_string();
                     Some((key, text))
                 })
                 .collect()
@@ -10707,13 +11235,21 @@ mod tests {
             .expect("insert_run");
 
         let grown = text_of(&mut engine);
-        assert_eq!(grown.len(), 3, "one more paragraph and one more run: {grown:?}");
+        assert_eq!(
+            grown.len(),
+            3,
+            "one more paragraph and one more run: {grown:?}"
+        );
         assert!(
-            grown.iter().any(|(k, t)| k.ends_with(":p0:r1") && t == " and more"),
+            grown
+                .iter()
+                .any(|(k, t)| k.ends_with(":p0:r1") && t == " and more"),
             "the run landed at the index it was inserted at: {grown:?}"
         );
         assert!(
-            grown.iter().any(|(k, t)| k.ends_with(":p1:r0") && t == "second line"),
+            grown
+                .iter()
+                .any(|(k, t)| k.ends_with(":p1:r0") && t == "second line"),
             "the paragraph landed at the index it was inserted at: {grown:?}"
         );
 
@@ -10795,7 +11331,10 @@ mod tests {
             "the first addition plus a removal and an addition: {after_replace:?}"
         );
         assert_eq!(after_replace[1].0, "removed");
-        assert_eq!(after_replace[1].1, first_rid, "the OLD rid is the one removed");
+        assert_eq!(
+            after_replace[1].1, first_rid,
+            "the OLD rid is the one removed"
+        );
         assert_eq!(after_replace[2].0, "added");
 
         // 3. Clear it: a removal, no addition.
@@ -10814,7 +11353,11 @@ mod tests {
                 r#"{{"ops":[{{"set_run_hyperlink":{{"target":"{hex}:p0:r0","url":null}}}}]}}"#
             ))
             .expect_err("clearing a link that is not there must be refused");
-        assert!(err.record().contains("E_MUTATION_REJECTED"), "{}", err.record());
+        assert!(
+            err.record().contains("E_MUTATION_REJECTED"),
+            "{}",
+            err.record()
+        );
     }
 
     /// A hyperlink edit dirties **two** parts, and `dirty_parts` says so.

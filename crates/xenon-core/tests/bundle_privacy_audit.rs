@@ -39,7 +39,9 @@
 
 use std::path::PathBuf;
 
-use xenon_core::bundle::{build_render_debug_bundle, build_verify_debug_bundle, RenderBundleOptions};
+use xenon_core::bundle::{
+    build_render_debug_bundle, build_verify_debug_bundle, RenderBundleOptions,
+};
 use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
 
 /// The red fixture's own three deliberate sentinel substrings (see
@@ -193,8 +195,7 @@ fn render_bundle_with_default_flags_leaks_no_sentinel_anywhere() {
 #[test]
 fn verify_bundle_with_default_flags_leaks_no_sentinel_anywhere() {
     let deck = read_red_fixture();
-    let zip =
-        build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
+    let zip = build_verify_debug_bundle(&deck, "0.1.0", false).expect("bundle assembles");
     let members = decompressed_members(&zip);
 
     assert!(

@@ -1,19 +1,24 @@
 //! Duplicating a shape, on its own slide or onto another.
 
-use crate::rels;
-use crate::emit::{clone_graphic_frame_with_new_id, clone_picture_with_new_id, clone_shape_with_new_id, emit_part_with_appended_shape, emit_part_with_duplicated_shape};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::{GraphicFrame, Picture, Shape, ShapeNode};
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
-use super::package::{mint_fresh_relationship_id, reassemble_with_edited_part, reassemble_with_edited_parts};
+use super::package::{
+    mint_fresh_relationship_id, reassemble_with_edited_part, reassemble_with_edited_parts,
+};
 use super::recording::added_shape_node_path;
 use super::shape_lifecycle::mint_next_cnvpr_id;
 use super::title::rels_part_name;
+use crate::emit::{
+    clone_graphic_frame_with_new_id, clone_picture_with_new_id, clone_shape_with_new_id,
+    emit_part_with_appended_shape, emit_part_with_duplicated_shape,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::rels;
+use crate::tree::{GraphicFrame, Picture, Shape, ShapeNode};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// **Shape-lifecycle primitive**, paired with
 /// [`delete_shape_and_reserialize`](super::shape_lifecycle::delete_shape_and_reserialize) — see this module's own doc comment.
@@ -251,9 +256,7 @@ pub fn duplicate_shape_and_reserialize_recording(
                 Some(DupTarget::SpOrCxn(s))
             }
             ShapeNode::Picture(p) if p.id == shape_id => Some(DupTarget::Pic(p)),
-            ShapeNode::GraphicFrame(gf) if gf.id == shape_id => {
-                Some(DupTarget::GraphicFrame(gf))
-            }
+            ShapeNode::GraphicFrame(gf) if gf.id == shape_id => Some(DupTarget::GraphicFrame(gf)),
             _ => None,
         })
         .ok_or(EditError::ShapeNotFound { shape_id })?;
@@ -355,9 +358,12 @@ pub fn duplicate_shape_and_reserialize_recording(
     };
 
     let mut changeset = ChangeSet::new();
-    changeset.record_touch(part_name, Some(added_shape_node_path(
-        ObjectId::derive_shape(part_name, minted_id),
-    )))?;
+    changeset.record_touch(
+        part_name,
+        Some(added_shape_node_path(ObjectId::derive_shape(
+            part_name, minted_id,
+        ))),
+    )?;
     // The rels half, recorded only when a relationship was really minted --
     // `fresh_rid` is `Some` exactly when `new_rels_bytes` was written, so
     // the two cannot disagree about whether the `.rels` part changed.
@@ -578,7 +584,11 @@ fn used_namespace_prefixes(fragment: &str) -> Vec<String> {
             i += 1;
         }
         let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         note(&fragment[name_start..i]);
@@ -597,7 +607,11 @@ fn used_namespace_prefixes(fragment: &str) -> Vec<String> {
                 continue;
             }
             let attr_start = i;
-            while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'>' && !bytes[i].is_ascii_whitespace() {
+            while i < bytes.len()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && !bytes[i].is_ascii_whitespace()
+            {
                 i += 1;
             }
             note(&fragment[attr_start..i]);

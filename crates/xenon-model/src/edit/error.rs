@@ -185,7 +185,9 @@ pub enum EditError {
     /// as [`EditError::ParagraphHasUnparseableProperties`]: silently
     /// authoring an element over something that failed to parse would
     /// discard whatever was actually there.
-    ShapeHasNoBodyProps { shape_id: ObjectId },
+    ShapeHasNoBodyProps {
+        shape_id: ObjectId,
+    },
     /// [`RunStyleEdit`](super::run_style::RunStyleEdit) passed to [`set_run_style_and_reserialize`](super::run_style::set_run_style_and_reserialize) had
     /// every field `None` — no actual change requested. REL-REQ-5's
     /// "degrade gracefully" posture is read here as "report a real, named
@@ -276,7 +278,9 @@ pub enum EditError {
     /// `set_picture_crop` named an object that is not a picture
     /// (`p:pic`). A shape filled with a picture keeps its crop in a
     /// different place, and this op does not reach it.
-    NotAPicture { shape_id: ObjectId },
+    NotAPicture {
+        shape_id: ObjectId,
+    },
     /// `set_picture_crop` was given a crop that leaves nothing of the
     /// picture (the two sides of one axis meet), or reaches more than
     /// ten times the picture's own size past an edge.
@@ -290,7 +294,9 @@ pub enum EditError {
     /// `set_picture_crop` on a TILED picture (`a:tile`). There a source
     /// rectangle does not cut the picture's edges the way a crop is
     /// understood to, so it is refused rather than written.
-    PictureIsTiled { shape_id: ObjectId },
+    PictureIsTiled {
+        shape_id: ObjectId,
+    },
     /// `set_shape_adjust` named a guide the shape's own preset does not
     /// define. Written, it would be a `<a:gd>` no consumer reads; this
     /// engine says so instead of reporting a success nothing acts on.

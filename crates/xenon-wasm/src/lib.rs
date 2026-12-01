@@ -689,7 +689,8 @@ mod tests {
             bytes: &bytes,
         }];
         let mut engine = open(&blobs, "{}").expect("open must succeed");
-        let json = model_view(&mut engine, r#"{"kind":"document"}"#).expect("document query must succeed");
+        let json =
+            model_view(&mut engine, r#"{"kind":"document"}"#).expect("document query must succeed");
         assert_eq!(
             json,
             r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}],"total":11,"offset":0,"limit":11}"#
@@ -715,8 +716,8 @@ mod tests {
             bytes: &bytes,
         }];
         let mut engine = open(&blobs, "{}").expect("open must succeed");
-        let json =
-            model_view(&mut engine, r#"{"kind":"diagnostics"}"#).expect("diagnostics query must succeed");
+        let json = model_view(&mut engine, r#"{"kind":"diagnostics"}"#)
+            .expect("diagnostics query must succeed");
         assert_eq!(
             json,
             r#"{"modelview_version":"0.1","kind":"diagnostics","items":[],"total":0,"offset":0,"limit":0}"#
@@ -756,9 +757,10 @@ mod tests {
             name: "document",
             bytes: &bytes,
         }];
-        let mut wasm_engine = open(&wasm_blobs, "{}").expect("open must succeed through this crate's own seam");
-        let actual =
-            model_view(&mut wasm_engine, query).expect("slide query must succeed through this crate's own seam");
+        let mut wasm_engine =
+            open(&wasm_blobs, "{}").expect("open must succeed through this crate's own seam");
+        let actual = model_view(&mut wasm_engine, query)
+            .expect("slide query must succeed through this crate's own seam");
 
         assert_eq!(
             actual, expected,
@@ -827,7 +829,8 @@ mod tests {
             .model_view(&query)
             .expect("xenon-core's own Engine::model_view must answer the real \"shape\" kind");
 
-        let actual = model_view(&mut engine, &query).expect("shape query must succeed through this crate's own seam");
+        let actual = model_view(&mut engine, &query)
+            .expect("shape query must succeed through this crate's own seam");
 
         assert_eq!(
             actual, expected,
@@ -868,7 +871,8 @@ mod tests {
             .model_view(&query)
             .expect("xenon-core's own Engine::model_view must answer the real \"text\" kind");
 
-        let actual = model_view(&mut engine, &query).expect("text query must succeed through this crate's own seam");
+        let actual = model_view(&mut engine, &query)
+            .expect("text query must succeed through this crate's own seam");
 
         assert_eq!(
             actual, expected,
@@ -919,8 +923,8 @@ mod tests {
             .render_png(0, "{}")
             .expect("xenon-core's own Engine::render_png must succeed on a real fixture");
 
-        let actual =
-            render_png(&mut engine, 0, "{}").expect("render_png must succeed through this crate's own seam");
+        let actual = render_png(&mut engine, 0, "{}")
+            .expect("render_png must succeed through this crate's own seam");
 
         assert_eq!(
             actual, expected,
@@ -959,7 +963,8 @@ mod tests {
             .verify("{}")
             .expect("xenon-core's own Engine::verify must succeed on a real fixture");
 
-        let actual = verify(&mut engine, "{}").expect("verify must succeed through this crate's own seam");
+        let actual =
+            verify(&mut engine, "{}").expect("verify must succeed through this crate's own seam");
 
         assert_eq!(
             actual, expected,
@@ -1015,7 +1020,8 @@ mod tests {
             bytes: &bytes,
         }];
         let mut engine = open(&blobs, "{}").expect("open must succeed");
-        let err = compile_timeline(&mut engine, 3).expect_err("slide index 3 is out of range on a 3-slide deck");
+        let err = compile_timeline(&mut engine, 3)
+            .expect_err("slide index 3 is out of range on a 3-slide deck");
         assert_eq!(err.name(), "E_RANGE");
     }
 
@@ -1068,7 +1074,10 @@ mod tests {
         );
         // Sanity: a real, non-trivial edit, not two no-op transactions.
         assert!(actual.contains(r#""op":"set_run_text""#), "{actual}");
-        assert!(engine.document_bytes() != bytes, "the document must actually have changed");
+        assert!(
+            engine.document_bytes() != bytes,
+            "the document must actually have changed"
+        );
     }
 
     /// Real end-to-end proof of [`serialize`] through this crate's own seam:
@@ -1106,7 +1115,10 @@ mod tests {
             "this crate's serialize seam must reach byte-identical loss-summary JSON to xenon-core's own Engine::serialize"
         );
         // Sanity: a real, non-empty pptx, and the documented not-run loss payload.
-        assert!(actual_pptx.len() > 100, "a real serialized pptx is not this small");
+        assert!(
+            actual_pptx.len() > 100,
+            "a real serialized pptx is not this small"
+        );
         assert_eq!(
             actual_loss,
             r#"{"explained":[],"unexplained":[],"detector":"not-run","mode":"unedited-verbatim"}"#
@@ -1144,7 +1156,8 @@ mod tests {
         let mut core_engine = xenon_core::engine::Engine::open(&core_blobs, "{}")
             .expect("xenon-core's own Engine::open must succeed on a real fixture");
 
-        apply_transaction(&mut engine, &txn).expect("apply_transaction must succeed through this crate's own seam");
+        apply_transaction(&mut engine, &txn)
+            .expect("apply_transaction must succeed through this crate's own seam");
         core_engine
             .apply_transaction(&txn)
             .expect("xenon-core's own Engine::apply_transaction must accept the real op");
@@ -1158,7 +1171,10 @@ mod tests {
         );
         // Sanity: a real, non-empty log, not two empty ones that happened to match.
         assert!(actual.contains(r#""touches":["#), "{actual}");
-        assert!(!actual.contains(r#""touches":[]"#), "a real mutation must leave a non-empty touches log: {actual}");
+        assert!(
+            !actual.contains(r#""touches":[]"#),
+            "a real mutation must leave a non-empty touches log: {actual}"
+        );
     }
 
     /// Real end-to-end proof of [`last_changeset`]'s "nothing recorded yet"
@@ -1219,7 +1235,8 @@ mod tests {
         let mut core_engine = xenon_core::engine::Engine::open(&core_blobs, "{}")
             .expect("xenon-core's own Engine::open must succeed on a real fixture");
 
-        apply_transaction(&mut engine, &txn).expect("apply_transaction must succeed through this crate's own seam");
+        apply_transaction(&mut engine, &txn)
+            .expect("apply_transaction must succeed through this crate's own seam");
         core_engine
             .apply_transaction(&txn)
             .expect("xenon-core's own Engine::apply_transaction must accept the real op");
@@ -1275,7 +1292,11 @@ mod tests {
         let core_engine = xenon_core::engine::Engine::open(&core_blobs, "{}")
             .expect("xenon-core's own Engine::open must succeed on a real fixture");
 
-        assert_eq!(engine.cancel_handle().epoch(), 0, "a fresh engine must start uncancelled");
+        assert_eq!(
+            engine.cancel_handle().epoch(),
+            0,
+            "a fresh engine must start uncancelled"
+        );
         assert_eq!(core_engine.cancel_handle().epoch(), 0);
 
         // A token snapshotted from a second, independent clone of `engine`'s

@@ -314,17 +314,15 @@ pub fn append_override(tree: &RawTree, part_name: &str, content_type: &str) -> V
 ///
 /// The extension is matched ASCII-case-insensitively, the same rule
 /// [`ContentTypeMap`]'s own resolution uses.
-pub fn append_default_if_absent(
-    tree: &RawTree,
-    extension: &str,
-    content_type: &str,
-) -> Vec<u8> {
+pub fn append_default_if_absent(tree: &RawTree, extension: &str, content_type: &str) -> Vec<u8> {
     let (map, _diags) = ContentTypeMap::from_tree(tree);
     if map.has_default_for(extension) {
         return tree.src().to_vec();
     }
-    let elem = format!(r#"
-  <Default Extension="{extension}" ContentType="{content_type}"/>"#);
+    let elem = format!(
+        r#"
+  <Default Extension="{extension}" ContentType="{content_type}"/>"#
+    );
     append_last_child(tree, tree.root_index(), elem.as_bytes())
 }
 
@@ -348,9 +346,9 @@ pub fn remove_override(tree: &RawTree, part_name: &str) -> Vec<u8> {
             return false;
         };
         local_name(name) == b"Override"
-            && attrs.iter().any(|a| {
-                local_name(&a.name) == b"PartName" && a.value_raw == part_name.as_bytes()
-            })
+            && attrs
+                .iter()
+                .any(|a| local_name(&a.name) == b"PartName" && a.value_raw == part_name.as_bytes())
     });
     let Some(node) = target else {
         return src.to_vec();

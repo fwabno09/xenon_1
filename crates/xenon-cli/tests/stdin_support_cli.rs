@@ -55,8 +55,10 @@ fn corpus_fixture(name: &str) -> PathBuf {
 /// this directory already uses (no `tempfile` crate; a new dependency
 /// needs its own ARCH-REQ-9/18 intake note first).
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("xenon-cli-stdin-test-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "xenon-cli-stdin-test-{name}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create scratch dir");
     dir
@@ -228,7 +230,10 @@ fn render_stdin_output_matches_render_file_output_byte_for_byte() {
         "rendering the same slide bytes via stdin must produce the identical PNG a \
          file-path render produces"
     );
-    assert!(!file_png.is_empty(), "sanity: a real PNG was actually written");
+    assert!(
+        !file_png.is_empty(),
+        "sanity: a real PNG was actually written"
+    );
 }
 
 #[test]
@@ -275,7 +280,10 @@ fn thumbnails_stdin_output_matches_thumbnails_file_output_byte_for_byte() {
         "thumbnailing the same slide bytes via stdin must produce the identical PNG a \
          file-path thumbnail produces"
     );
-    assert!(!file_png.is_empty(), "sanity: a real PNG was actually written");
+    assert!(
+        !file_png.is_empty(),
+        "sanity: a real PNG was actually written"
+    );
 }
 
 #[test]
@@ -504,10 +512,6 @@ fn a_bare_dash_file_argument_is_not_rejected_as_an_unrecognized_flag() {
             "{cmd} -: a bare \"-\" FILE argument must be read as stdin, not rejected as an \
              unrecognized flag -- stderr: {stderr:?}"
         );
-        assert_eq!(
-            exit_code(&output),
-            0,
-            "{cmd} -: stderr: {stderr}"
-        );
+        assert_eq!(exit_code(&output), 0, "{cmd} -: stderr: {stderr}");
     }
 }

@@ -53,8 +53,8 @@ pub struct DeckTheme {
 
 /// The slot names of [`DeckTheme::colors`], in order.
 pub(crate) const SLOTS: [&str; 12] = [
-    "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink",
-    "folHlink",
+    "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+    "hlink", "folHlink",
 ];
 
 const CALIBRI: &str = "Calibri";
@@ -67,8 +67,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "daybreak",
         label: "Daybreak",
         colors: [
-            "3A2733", "FFF8F0", "6B5561", "FBE6D8", "B23A2E", "8A4B08", "7A3E65", "2F6672", "9C3D5C", "4F6228",
-            "8F3A2E", "7A3E65",
+            "3A2733", "FFF8F0", "6B5561", "FBE6D8", "B23A2E", "8A4B08", "7A3E65", "2F6672",
+            "9C3D5C", "4F6228", "8F3A2E", "7A3E65",
         ],
         heading: CAMBRIA,
         body: CALIBRI,
@@ -79,8 +79,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "harbour",
         label: "Harbour",
         colors: [
-            "EEF6FA", "0F2A3D", "A9C3D3", "1B3C53", "5FD0D8", "F2C66D", "8FB8F0", "9BD8A5", "F2A08C", "C6B4EA",
-            "7FD8E0", "C6B4EA",
+            "EEF6FA", "0F2A3D", "A9C3D3", "1B3C53", "5FD0D8", "F2C66D", "8FB8F0", "9BD8A5",
+            "F2A08C", "C6B4EA", "7FD8E0", "C6B4EA",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -91,8 +91,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "meadow",
         label: "Meadow",
         colors: [
-            "1E3326", "F4F9F0", "4D6354", "DFECD6", "286B3A", "6C5A0C", "1D6262", "8C4020", "5E4B8B", "8A3458",
-            "1D6262", "5E4B8B",
+            "1E3326", "F4F9F0", "4D6354", "DFECD6", "286B3A", "6C5A0C", "1D6262", "8C4020",
+            "5E4B8B", "8A3458", "1D6262", "5E4B8B",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -103,8 +103,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "ink-paper",
         label: "Ink & Paper",
         colors: [
-            "161616", "FFFFFF", "575757", "EFEEEA", "B01E23", "303030", "7A5A1E", "27506E", "4C5A2A", "6E3C6A",
-            "B01E23", "6E3C6A",
+            "161616", "FFFFFF", "575757", "EFEEEA", "B01E23", "303030", "7A5A1E", "27506E",
+            "4C5A2A", "6E3C6A", "B01E23", "6E3C6A",
         ],
         heading: TIMES,
         body: CALIBRI,
@@ -115,8 +115,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "nightfall",
         label: "Nightfall",
         colors: [
-            "F3EEFF", "17122B", "B9AED6", "2C2352", "C3A6FF", "FFD27A", "7FD4F5", "F59AC3", "9BE3B8", "FFB08A",
-            "9CCBFF", "D7B3F2",
+            "F3EEFF", "17122B", "B9AED6", "2C2352", "C3A6FF", "FFD27A", "7FD4F5", "F59AC3",
+            "9BE3B8", "FFB08A", "9CCBFF", "D7B3F2",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -127,8 +127,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "citrus",
         label: "Citrus",
         colors: [
-            "33291A", "FFFCE8", "66593F", "FBEDB4", "A8410A", "4A6512", "8A5300", "1F5F6B", "9A2F46", "5A4A86",
-            "1F5F6B", "5A4A86",
+            "33291A", "FFFCE8", "66593F", "FBEDB4", "A8410A", "4A6512", "8A5300", "1F5F6B",
+            "9A2F46", "5A4A86", "1F5F6B", "5A4A86",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -139,8 +139,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "slate",
         label: "Slate",
         colors: [
-            "202A35", "F1F3F6", "535F6C", "DDE3EA", "245C94", "3D4D5E", "7A4A12", "28674F", "8A3535", "5B4A8C",
-            "245C94", "5B4A8C",
+            "202A35", "F1F3F6", "535F6C", "DDE3EA", "245C94", "3D4D5E", "7A4A12", "28674F",
+            "8A3535", "5B4A8C", "245C94", "5B4A8C",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -151,8 +151,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "blossom",
         label: "Blossom",
         colors: [
-            "43243A", "FFF3F8", "70506A", "FADCE9", "A8286A", "6E3A94", "2E6658", "9A4418", "3A558E", "8C2F3D",
-            "6E3A94", "8C2F3D",
+            "43243A", "FFF3F8", "70506A", "FADCE9", "A8286A", "6E3A94", "2E6658", "9A4418",
+            "3A558E", "8C2F3D", "6E3A94", "8C2F3D",
         ],
         heading: CAMBRIA,
         body: CALIBRI,
@@ -163,8 +163,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "espresso",
         label: "Espresso",
         colors: [
-            "F8EEDF", "2B1D16", "CDB6A0", "432F25", "E9B96E", "E5937A", "A9C98B", "8FC6C8", "D8A6D0", "F2D98D",
-            "E9B96E", "D8A6D0",
+            "F8EEDF", "2B1D16", "CDB6A0", "432F25", "E9B96E", "E5937A", "A9C98B", "8FC6C8",
+            "D8A6D0", "F2D98D", "E9B96E", "D8A6D0",
         ],
         heading: CAMBRIA,
         body: CALIBRI,
@@ -175,8 +175,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "glacier",
         label: "Glacier",
         colors: [
-            "0E2C45", "F6FBFF", "40596F", "D5E8F6", "0B5C8E", "14615E", "4B4793", "8A3B62", "855012", "3E5A2A",
-            "0B5C8E", "4B4793",
+            "0E2C45", "F6FBFF", "40596F", "D5E8F6", "0B5C8E", "14615E", "4B4793", "8A3B62",
+            "855012", "3E5A2A", "0B5C8E", "4B4793",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -187,8 +187,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "voltage",
         label: "Voltage",
         colors: [
-            "FFFFFF", "111111", "B8B8B8", "262626", "C6F432", "39D5FF", "FF7BC2", "FFB020", "A99BFF", "5BE7A9",
-            "39D5FF", "A99BFF",
+            "FFFFFF", "111111", "B8B8B8", "262626", "C6F432", "39D5FF", "FF7BC2", "FFB020",
+            "A99BFF", "5BE7A9", "39D5FF", "A99BFF",
         ],
         heading: CALIBRI,
         body: CALIBRI,
@@ -199,8 +199,8 @@ pub static DECK_THEMES: [DeckTheme; 12] = [
         id: "terracotta",
         label: "Terracotta",
         colors: [
-            "3B241B", "F8EFE4", "694F42", "EBDAC6", "9A3C1C", "2D5C58", "765016", "6B3556", "4C5A22", "8A2C2C",
-            "2D5C58", "6B3556",
+            "3B241B", "F8EFE4", "694F42", "EBDAC6", "9A3C1C", "2D5C58", "765016", "6B3556",
+            "4C5A22", "8A2C2C", "2D5C58", "6B3556",
         ],
         heading: TIMES,
         body: CALIBRI,
@@ -253,7 +253,9 @@ pub(crate) fn motif_pieces(motif: Motif, w: i64, h: i64) -> Vec<Piece> {
         w,
         h,
     };
-    let dot = |slot, x: i64, y: i64, size: i64| fill("ellipse", slot, x - size / 2, y - size / 2, size, size);
+    let dot = |slot, x: i64, y: i64, size: i64| {
+        fill("ellipse", slot, x - size / 2, y - size / 2, size, size)
+    };
     match motif {
         Motif::Stripe => vec![
             fill("rect", "accent1", 0, 0, w, 22 * u),

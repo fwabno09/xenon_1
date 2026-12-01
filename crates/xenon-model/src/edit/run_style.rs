@@ -1,17 +1,17 @@
 //! The run-style edit path: one run's own direct character properties.
 
-use crate::emit::{ChildEdit, ColorEdit, EditKind, HlinkEdit, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::{CapsKind, StrikeKind, UnderlineKind};
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::locate_run_props_mut;
 use super::package::reassemble_with_edited_part;
 use super::recording::run_style_node_path;
+use crate::emit::{emit_edited_part, ChildEdit, ColorEdit, EditKind, HlinkEdit};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::{CapsKind, StrikeKind, UnderlineKind};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// One run's stylistic edit request: any subset of these fields, all
 /// combinable in a single [`set_run_style_and_reserialize`] call/one

@@ -1,12 +1,12 @@
 //! The slide-transition edit path.
 
-use xenon_opc::changeset::ChangeSet;
-use xenon_xml::rawtree::{RawKind, RawTree};
 use super::error::EditError;
 use super::locate::{splice_at, splice_node};
 use super::notes::open_part_tree;
 use super::package::reassemble_with_edited_part;
 use super::slide_add::{find_child_by_local_name, local_name};
+use xenon_opc::changeset::ChangeSet;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 /// How long a transition takes, in ECMA's three qualitative steps
 /// (`p:transition@spd`). ECMA's default is `fast`, and PowerPoint writes
@@ -126,18 +126,22 @@ impl TransitionEffect {
         let flag = |on: bool, attr: &'static str, value: &'static str| on.then_some((attr, value));
         let (local, attrs): (&str, Vec<(&str, &str)>) = match self {
             TransitionEffect::None => return Vec::new(),
-            TransitionEffect::Cut { through_black } => {
-                ("cut", flag(through_black, "thruBlk", "1").into_iter().collect())
-            }
-            TransitionEffect::Fade { through_black } => {
-                ("fade", flag(through_black, "thruBlk", "1").into_iter().collect())
-            }
-            TransitionEffect::Push { toward } => {
-                ("push", toward.dir().map(|d| ("dir", d)).into_iter().collect())
-            }
-            TransitionEffect::Wipe { toward } => {
-                ("wipe", toward.dir().map(|d| ("dir", d)).into_iter().collect())
-            }
+            TransitionEffect::Cut { through_black } => (
+                "cut",
+                flag(through_black, "thruBlk", "1").into_iter().collect(),
+            ),
+            TransitionEffect::Fade { through_black } => (
+                "fade",
+                flag(through_black, "thruBlk", "1").into_iter().collect(),
+            ),
+            TransitionEffect::Push { toward } => (
+                "push",
+                toward.dir().map(|d| ("dir", d)).into_iter().collect(),
+            ),
+            TransitionEffect::Wipe { toward } => (
+                "wipe",
+                toward.dir().map(|d| ("dir", d)).into_iter().collect(),
+            ),
             TransitionEffect::Split { vertical, inward } => (
                 "split",
                 [flag(vertical, "orient", "vert"), flag(inward, "dir", "in")]
@@ -292,7 +296,8 @@ pub fn read_slide_transition(tree: &RawTree) -> Option<SlideTransitionView> {
                 }
                 _ => None,
             };
-            let through_black = matches!(local.as_str(), "cut" | "fade") && truthy(attr(b"thruBlk"));
+            let through_black =
+                matches!(local.as_str(), "cut" | "fade") && truthy(attr(b"thruBlk"));
             (local, direction, through_black)
         }
     };
@@ -422,7 +427,11 @@ pub fn set_slide_transition_and_reserialize_recording(
         set_attr(&mut attrs, b"advClick", (!on_click).then(|| b"0".to_vec()));
     }
     if let Some(after) = edit.advance_after_ms {
-        set_attr(&mut attrs, b"advTm", after.map(|ms| ms.to_string().into_bytes()));
+        set_attr(
+            &mut attrs,
+            b"advTm",
+            after.map(|ms| ms.to_string().into_bytes()),
+        );
     }
     // ECMA attribute order, which is also PowerPoint's: spd, advClick,
     // advTm, then anything else as it was.

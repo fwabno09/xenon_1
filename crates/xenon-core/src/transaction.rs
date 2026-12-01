@@ -99,16 +99,16 @@ use xenon_model::tree::{CapsKind, StrikeKind};
 use xenon_model::edit::{BodyPropsEdit, ImageFormat, ParaPropsEdit, ShapeGradientEdit};
 // `a:ln`'s own style vocabularies -- write-only, so they come from the
 // edit surface rather than from `tree` (see `crate::tree::LnProps`).
-use xenon_model::edit::{DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind};
+use xenon_model::edit::SLIDE_SIZE_PRESETS;
 use xenon_model::edit::{AdjustWrite, IdentityWrite};
 use xenon_model::edit::{
     AlphaTarget, TransitionEffect, TransitionSide, TransitionSpeed, TransitionWrite,
 };
-use xenon_model::edit::SLIDE_SIZE_PRESETS;
-// The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
-use xenon_model::tree::{
-    AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind,
+use xenon_model::edit::{
+    DashKind, LineCapKind, LineEndKind, LineEndSize, LineEndWrite, LineJoinKind,
 };
+// The two `a:bodyPr` vocabularies `BodyAttrOp`'s own parse step maps onto.
+use xenon_model::tree::{AnchorKind, AutofitKind, PctOrPts, UnderlineKind, VertKind, WrapKind};
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{array_elements, decode_base64, object_fields, parse_string};
@@ -890,16 +890,10 @@ pub(crate) enum TxnOp {
     /// have been the other candidate and was rejected: nothing else in this
     /// grammar takes one, and a caller that has just read a slide's
     /// model view has its index in hand already.
-    AddShape {
-        slide: u32,
-        spec: NewShapeSpec,
-    },
+    AddShape { slide: u32, spec: NewShapeSpec },
     /// `delete_shape{target}` — a plain shape `ObjectId`, resolved exactly
     /// the way `set_shape_transform`'s is.
-    DeleteShape {
-        target: String,
-        shape_hex: String,
-    },
+    DeleteShape { target: String, shape_hex: String },
     /// `set_run_style{target:"<hex>:p<N>:r<M>", bold?, italic?, underline?,
     /// size_centipt?, color_rgb?}` — the same composite run target
     /// `set_run_text` takes.
@@ -1005,9 +999,7 @@ pub(crate) enum TxnOp {
     },
     /// `set_theme`: one built-in theme for the whole deck. Not a slide
     /// target: it reaches every master, layout and slide at once.
-    SetTheme {
-        id: String,
-    },
+    SetTheme { id: String },
     /// `set_slide_hidden{slide, hidden}` — skip this slide when the
     /// deck is presented.
     SetSlideHidden { slide: u32, hidden: bool },
@@ -1344,7 +1336,9 @@ impl PartialEq for TxnOp {
                     shape_hex: b_hex,
                     fill: b_fill,
                 },
-            ) => (a_target, a_hex) == (b_target, b_hex) && fill_fields(a_fill) == fill_fields(b_fill),
+            ) => {
+                (a_target, a_hex) == (b_target, b_hex) && fill_fields(a_fill) == fill_fields(b_fill)
+            }
             (
                 TxnOp::ReorderShapeZ {
                     target: a_target,
@@ -2178,7 +2172,9 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
             // follows, and for the same reason: `{"add_slide":true}` is a
             // typo, not a request.
             object_fields(body).map_err(|e| {
-                invalid_arg(&format!("ops[{index}].add_slide must be a JSON object: {e}"))
+                invalid_arg(&format!(
+                    "ops[{index}].add_slide must be a JSON object: {e}"
+                ))
             })?;
             Ok(TxnOp::AddSlide)
         }
@@ -2199,7 +2195,11 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
             object_fields(body).map_err(|e| {
                 invalid_arg(&format!("ops[{index}].{name} must be a JSON object: {e}"))
             })?;
-            Ok(if name == "undo" { TxnOp::Undo } else { TxnOp::Redo })
+            Ok(if name == "undo" {
+                TxnOp::Undo
+            } else {
+                TxnOp::Redo
+            })
         }
         other => Err(invalid_arg(&format!(
             "ops[{index}] names unknown op {other:?}"
@@ -2414,7 +2414,9 @@ fn parse_add_picture(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let slide = integer_field(index, OP, &fields, "slide")?
         .ok_or_else(|| invalid_arg(&format!("ops[{index}].{OP} has no \"slide\" field")))?;
     let slide = u32::try_from(slide).map_err(|_| {
-        invalid_arg(&format!("ops[{index}].{OP}.slide {slide} is not a 0-based slide index"))
+        invalid_arg(&format!(
+            "ops[{index}].{OP}.slide {slide} is not a 0-based slide index"
+        ))
     })?;
     let off = required_pair(index, OP, &fields, "off_emu", "x", "y")?;
     let ext = required_pair(index, OP, &fields, "ext_emu", "cx", "cy")?;
@@ -2424,7 +2426,9 @@ fn parse_add_picture(index: usize, body: &str) -> Result<TxnOp, XnError> {
                 index,
                 OP,
                 None,
-                &format!("ext_emu.{label} = {value} is outside DM-REQ-17's 0 < c <= {MAX_EXTENT_EMU}"),
+                &format!(
+                    "ext_emu.{label} = {value} is outside DM-REQ-17's 0 < c <= {MAX_EXTENT_EMU}"
+                ),
             ));
         }
     }
@@ -2448,7 +2452,9 @@ fn parse_add_picture(index: usize, body: &str) -> Result<TxnOp, XnError> {
     };
     let encoded = required_string(index, OP, &fields, "image_base64")?;
     let image = decode_base64(&encoded).map_err(|e| {
-        invalid_arg(&format!("ops[{index}].{OP}.image_base64 is not valid base64: {e}"))
+        invalid_arg(&format!(
+            "ops[{index}].{OP}.image_base64 is not valid base64: {e}"
+        ))
     })?;
     let name = optional_string(index, OP, &fields, "name")?;
     let rot = integer_field(index, OP, &fields, "rot_60kdeg")?.unwrap_or(0);
@@ -2628,9 +2634,7 @@ fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, 
                         index,
                         name,
                         Some(&target),
-                        &format!(
-                            "strike {other:?} is not one of \"none\", \"single\", \"double\""
-                        ),
+                        &format!("strike {other:?} is not one of \"none\", \"single\", \"double\""),
                     ))
                 }
             });
@@ -2686,8 +2690,7 @@ fn parse_set_run_attr(index: usize, body: &str, op: RunAttrOp) -> Result<TxnOp, 
                 .find(|(spelling, _)| *spelling == word)
                 .map(|(_, kind)| *kind)
                 .ok_or_else(|| {
-                    let names: Vec<&str> =
-                        SUPPORTED_UNDERLINES.iter().map(|(n, _)| *n).collect();
+                    let names: Vec<&str> = SUPPORTED_UNDERLINES.iter().map(|(n, _)| *n).collect();
                     XnError::with_details(
                         XnCode::InvalidArg,
                         STAGE,
@@ -2941,8 +2944,8 @@ fn parse_set_shape_gradient(index: usize, body: &str) -> Result<TxnOp, XnError> 
                 "ops[{index}].set_shape_gradient.stops[{slot}] must be a JSON object: {e}"
             ))
         })?;
-        let pos = integer_field(index, "set_shape_gradient", &stop, "pos_pct1000")?
-            .ok_or_else(|| {
+        let pos =
+            integer_field(index, "set_shape_gradient", &stop, "pos_pct1000")?.ok_or_else(|| {
                 rejected(
                     index,
                     "set_shape_gradient",
@@ -2958,8 +2961,8 @@ fn parse_set_shape_gradient(index: usize, body: &str) -> Result<TxnOp, XnError> 
                 &format!("stops[{slot}].pos_pct1000 {pos} is outside i32"),
             )
         })?;
-        let color = optional_string(index, "set_shape_gradient", &stop, "color_rgb")?
-            .ok_or_else(|| {
+        let color =
+            optional_string(index, "set_shape_gradient", &stop, "color_rgb")?.ok_or_else(|| {
                 rejected(
                     index,
                     "set_shape_gradient",
@@ -3173,9 +3176,7 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
                     return Err(XnError::new(
                         XnCode::Range,
                         name,
-                        format!(
-                            "E_RANGE: {name} target {target}: count {count} is outside 1..=16"
-                        ),
+                        format!("E_RANGE: {name} target {target}: count {count} is outside 1..=16"),
                     ));
                 }
                 // In 1..=16 by the check above, so the cast cannot truncate.
@@ -3193,16 +3194,15 @@ fn parse_set_body_attr(index: usize, body: &str, op: BodyAttrOp) -> Result<TxnOp
             }
         }
         BodyAttrOp::AnchorCenter => {
-            edit.anchor_ctr = Some(bool_field(index, name, &fields, "center")?.ok_or_else(
-                || {
+            edit.anchor_ctr =
+                Some(bool_field(index, name, &fields, "center")?.ok_or_else(|| {
                     rejected(
                         index,
                         name,
                         Some(&target),
                         "names no center to set (center is required)",
                     )
-                },
-            )?);
+                })?);
         }
         BodyAttrOp::Inset => {
             edit.inset_l = integer_field(index, name, &fields, "left_emu")?;
@@ -3333,9 +3333,7 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
                         index,
                         name,
                         Some(&target),
-                        &format!(
-                            "cap {other:?} is not one of \"flat\", \"round\", \"square\""
-                        ),
+                        &format!("cap {other:?} is not one of \"flat\", \"round\", \"square\""),
                     ))
                 }
             });
@@ -3351,9 +3349,7 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
                         index,
                         name,
                         Some(&target),
-                        &format!(
-                            "join {other:?} is not one of \"round\", \"bevel\", \"miter\""
-                        ),
+                        &format!("join {other:?} is not one of \"round\", \"bevel\", \"miter\""),
                     ))
                 }
             });
@@ -3383,38 +3379,37 @@ fn parse_set_line_attr(index: usize, body: &str, op: LineAttrOp) -> Result<TxnOp
             let head_size = size("head_size")?;
             let tail_size = size("tail_size")?;
 
-            let end = |field: &str,
-                           size: Option<LineEndSize>|
-             -> Result<Option<LineEndWrite>, XnError> {
-                match optional_string(index, name, &fields, field)? {
-                    None => {
-                        if size.is_some() {
-                            return Err(rejected(
+            let end =
+                |field: &str, size: Option<LineEndSize>| -> Result<Option<LineEndWrite>, XnError> {
+                    match optional_string(index, name, &fields, field)? {
+                        None => {
+                            if size.is_some() {
+                                return Err(rejected(
+                                    index,
+                                    name,
+                                    Some(&target),
+                                    &format!(
+                                        "{field}_size names a size for a marker this call \
+                                     does not create; name {field} too, or drop the size"
+                                    ),
+                                ));
+                            }
+                            Ok(None)
+                        }
+                        Some(word) => Ok(Some(LineEndWrite {
+                            kind: lookup_or_reject(
                                 index,
                                 name,
-                                Some(&target),
-                                &format!(
-                                    "{field}_size names a size for a marker this call \
-                                     does not create; name {field} too, or drop the size"
-                                ),
-                            ));
-                        }
-                        Ok(None)
+                                &word,
+                                SUPPORTED_ARROWS,
+                                field,
+                                "supported_arrows",
+                            )?,
+                            width: size,
+                            length: size,
+                        })),
                     }
-                    Some(word) => Ok(Some(LineEndWrite {
-                        kind: lookup_or_reject(
-                            index,
-                            name,
-                            &word,
-                            SUPPORTED_ARROWS,
-                            field,
-                            "supported_arrows",
-                        )?,
-                        width: size,
-                        length: size,
-                    })),
-                }
-            };
+                };
             line.head_end = end("head", head_size)?;
             line.tail_end = end("tail", tail_size)?;
             if line.head_end.is_none() && line.tail_end.is_none() {
@@ -3731,7 +3726,12 @@ fn parse_set_shape_identity(index: usize, body: &str, op: IdentityOp) -> Result<
         }
         IdentityOp::Hidden => {
             edit.hidden = Some(bool_field(index, name, &fields, "hidden")?.ok_or_else(|| {
-                rejected(index, name, Some(&target), "names no hidden to set (hidden is required)")
+                rejected(
+                    index,
+                    name,
+                    Some(&target),
+                    "names no hidden to set (hidden is required)",
+                )
             })?);
         }
     }
@@ -3978,11 +3978,18 @@ fn parse_target_list(
     for (slot, element) in elements.iter().enumerate() {
         let chars: Vec<char> = element.chars().collect();
         let (hex, _) = parse_string(&chars, 0).map_err(|_| {
-            invalid_arg(&format!("ops[{index}].{op}.targets[{slot}] must be a JSON string"))
+            invalid_arg(&format!(
+                "ops[{index}].{op}.targets[{slot}] must be a JSON string"
+            ))
         })?;
         let hex = parse_shape_target(&hex)?;
         if targets.contains(&hex) {
-            return Err(rejected(index, op, Some(&hex), "names the same shape twice"));
+            return Err(rejected(
+                index,
+                op,
+                Some(&hex),
+                "names the same shape twice",
+            ));
         }
         targets.push(hex);
     }
@@ -3999,7 +4006,11 @@ fn parse_target_list(
 
 /// `relative_to`: `"shapes"` or `"slide"`, or absent for the op's own
 /// default.
-fn parse_relative_to(index: usize, op: &str, fields: &[(String, String)]) -> Result<Option<bool>, XnError> {
+fn parse_relative_to(
+    index: usize,
+    op: &str,
+    fields: &[(String, String)],
+) -> Result<Option<bool>, XnError> {
     match optional_string(index, op, fields, "relative_to")?.as_deref() {
         None => Ok(None),
         Some("slide") => Ok(Some(true)),
@@ -4023,7 +4034,14 @@ fn parse_align_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, OP, body)?;
     let targets = parse_target_list(index, OP, &fields, 1, "aligning needs at least one")?;
     let word = required_string(index, OP, &fields, "align")?;
-    let edge = lookup_or_reject(index, OP, &word, SUPPORTED_ALIGN_EDGES, "align", "supported_align")?;
+    let edge = lookup_or_reject(
+        index,
+        OP,
+        &word,
+        SUPPORTED_ALIGN_EDGES,
+        "align",
+        "supported_align",
+    )?;
     let to_slide = parse_relative_to(index, OP, &fields)?.unwrap_or(targets.len() == 1);
     if !to_slide && targets.len() < 2 {
         return Err(rejected(
@@ -4212,8 +4230,8 @@ fn parse_set_paragraph_align(index: usize, body: &str) -> Result<TxnOp, XnError>
     let align = if raw == "null" {
         None
     } else {
-        let name = optional_string(index, "set_paragraph_align", &fields, "align")?
-            .ok_or_else(|| {
+        let name =
+            optional_string(index, "set_paragraph_align", &fields, "align")?.ok_or_else(|| {
                 invalid_arg(&format!(
                     "ops[{index}].set_paragraph_align.align must be a JSON string or null"
                 ))
@@ -4231,8 +4249,8 @@ fn parse_set_paragraph_align(index: usize, body: &str) -> Result<TxnOp, XnError>
                     XnCode::InvalidArg,
                     STAGE,
                     format!(
-                        "ops[{index}].set_paragraph_align.align {other:?} is not a supported alignment"
-                    ),
+                    "ops[{index}].set_paragraph_align.align {other:?} is not a supported alignment"
+                ),
                     &named_list_detail("supported_alignments", SUPPORTED_ALIGNMENTS),
                 ))
             }
@@ -4262,7 +4280,9 @@ fn parse_set_shape_fill(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let shape_hex = parse_shape_target(&target)?;
 
     let raw = last_field(&fields, "fill").ok_or_else(|| {
-        invalid_arg(&format!("ops[{index}].set_shape_fill has no \"fill\" field"))
+        invalid_arg(&format!(
+            "ops[{index}].set_shape_fill has no \"fill\" field"
+        ))
     })?;
 
     // Two shapes: the string "none", or an object naming one colour.
@@ -4516,13 +4536,12 @@ fn parse_set_run_hyperlink(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let url = if raw == "null" {
         None
     } else {
-        let value = optional_string(index, "set_run_hyperlink", &fields, "url")?.ok_or_else(
-            || {
+        let value =
+            optional_string(index, "set_run_hyperlink", &fields, "url")?.ok_or_else(|| {
                 invalid_arg(&format!(
                     "ops[{index}].set_run_hyperlink.url must be a JSON string or null"
                 ))
-            },
-        )?;
+            })?;
         if value.is_empty() {
             return Err(rejected(
                 index,
@@ -4562,7 +4581,9 @@ fn parse_set_paragraph_bullet(index: usize, body: &str) -> Result<TxnOp, XnError
     let target = required_string(index, "set_paragraph_bullet", &fields, "target")?;
     let (shape_hex, paragraph) = parse_paragraph_target(&target)?;
     let raw = last_field(&fields, "bullet").ok_or_else(|| {
-        invalid_arg(&format!("ops[{index}].set_paragraph_bullet has no \"bullet\" field"))
+        invalid_arg(&format!(
+            "ops[{index}].set_paragraph_bullet has no \"bullet\" field"
+        ))
     })?;
 
     let bullet = if raw.trim_start().starts_with('"') {
@@ -4590,9 +4611,7 @@ fn parse_set_paragraph_bullet(index: usize, body: &str) -> Result<TxnOp, XnError
                         index,
                         "set_paragraph_bullet",
                         Some(&target),
-                        &format!(
-                            "bullet char {glyph:?} is not exactly one Unicode scalar value"
-                        ),
+                        &format!("bullet char {glyph:?} is not exactly one Unicode scalar value"),
                     ))
                 }
             }
@@ -4645,7 +4664,9 @@ fn parse_set_shape_shadow(index: usize, body: &str) -> Result<TxnOp, XnError> {
         parse_rgb_triplet(index, "set_shape_shadow", &target, &rgb_hex)?;
         let need = |key: &str| -> Result<i64, XnError> {
             integer_field(index, "set_shape_shadow", &inner, key)?.ok_or_else(|| {
-                invalid_arg(&format!("ops[{index}].set_shape_shadow.shadow has no {key:?}"))
+                invalid_arg(&format!(
+                    "ops[{index}].set_shape_shadow.shadow has no {key:?}"
+                ))
             })
         };
         let to_u32 = |key: &str, v: i64| -> Result<u32, XnError> {
@@ -4685,10 +4706,14 @@ fn parse_set_shape_shadow(index: usize, body: &str) -> Result<TxnOp, XnError> {
 fn parse_group_shapes(index: usize, body: &str) -> Result<TxnOp, XnError> {
     let fields = op_body_fields(index, "group_shapes", body)?;
     let raw = last_field(&fields, "targets").ok_or_else(|| {
-        invalid_arg(&format!("ops[{index}].group_shapes has no \"targets\" field"))
+        invalid_arg(&format!(
+            "ops[{index}].group_shapes has no \"targets\" field"
+        ))
     })?;
     let elements = array_elements(raw).map_err(|e| {
-        invalid_arg(&format!("ops[{index}].group_shapes.targets must be an array: {e}"))
+        invalid_arg(&format!(
+            "ops[{index}].group_shapes.targets must be an array: {e}"
+        ))
     })?;
 
     let mut targets: Vec<String> = Vec::with_capacity(elements.len());
@@ -4739,7 +4764,9 @@ fn parse_set_slide_background(index: usize, body: &str) -> Result<TxnOp, XnError
     let fields = op_body_fields(index, "set_slide_background", body)?;
     let slide = required_slide(index, "set_slide_background", &fields)?;
     let raw = last_field(&fields, "fill").ok_or_else(|| {
-        invalid_arg(&format!("ops[{index}].set_slide_background has no \"fill\" field"))
+        invalid_arg(&format!(
+            "ops[{index}].set_slide_background has no \"fill\" field"
+        ))
     })?;
     let fill = if raw.trim_start().starts_with('"') {
         let word =
@@ -4806,12 +4833,7 @@ fn required_ordinal(
 
 /// DM-REQ-17's 100k-char text ceiling, applied to every op that writes
 /// text. Shared rather than repeated so the four cannot drift apart.
-fn check_text_ceiling(
-    index: usize,
-    op: &str,
-    target: &str,
-    text: &str,
-) -> Result<(), XnError> {
+fn check_text_ceiling(index: usize, op: &str, target: &str, text: &str) -> Result<(), XnError> {
     if text.chars().count() > MAX_RUN_TEXT_CHARS {
         return Err(rejected(
             index,
@@ -5098,8 +5120,11 @@ fn pair_field(
     let Some(raw) = last_field(fields, key) else {
         return Ok(None);
     };
-    let inner = object_fields(raw)
-        .map_err(|e| invalid_arg(&format!("ops[{index}].{op}.{key} must be a JSON object: {e}")))?;
+    let inner = object_fields(raw).map_err(|e| {
+        invalid_arg(&format!(
+            "ops[{index}].{op}.{key} must be a JSON object: {e}"
+        ))
+    })?;
     let mut values = [0i64; 2];
     for (slot, member) in values.iter_mut().zip([first, second]) {
         // Looked up and reported here rather than through `integer_field`,
@@ -5110,9 +5135,7 @@ fn pair_field(
         // integer" -- leaving a caller to guess which of `off_emu`/`ext_emu`
         // it came from, when both have members that sound alike.
         let raw = last_field(&inner, member).ok_or_else(|| {
-            invalid_arg(&format!(
-                "ops[{index}].{op}.{key} has no {member:?} member"
-            ))
+            invalid_arg(&format!("ops[{index}].{op}.{key} has no {member:?} member"))
         })?;
         *slot = raw.parse::<i64>().map_err(|_| {
             invalid_arg(&format!(
@@ -5248,9 +5271,8 @@ mod tests {
             }
             candidate
         };
-        let err =
-            parse_transaction(&format!(r#"{{"ops":[{{"{absent}":{{"target":"x"}}}}]}}"#))
-                .unwrap_err();
+        let err = parse_transaction(&format!(r#"{{"ops":[{{"{absent}":{{"target":"x"}}}}]}}"#))
+            .unwrap_err();
         assert_eq!(err.code(), 1);
         assert_eq!(err.name(), "E_INVALID_ARG");
         assert!(err.message().contains("unknown op"));
@@ -5387,8 +5409,14 @@ mod tests {
     /// and the envelope's `undo_group` is a short string or nothing.
     #[test]
     fn undo_and_redo_are_sole_ops_and_the_group_is_a_short_string() {
-        assert_eq!(parse_transaction(r#"{"ops":[{"undo":{}}]}"#).unwrap(), vec![TxnOp::Undo]);
-        assert_eq!(parse_transaction(r#"{"ops":[{"redo":{}}]}"#).unwrap(), vec![TxnOp::Redo]);
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"undo":{}}]}"#).unwrap(),
+            vec![TxnOp::Undo]
+        );
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"redo":{}}]}"#).unwrap(),
+            vec![TxnOp::Redo]
+        );
         assert_eq!(TxnOp::Undo.target(), None);
         assert_eq!(TxnOp::Redo.shape_hex(), None);
         let mixed = format!(
@@ -5396,13 +5424,23 @@ mod tests {
         );
         assert_eq!(parse_transaction(&mixed).unwrap_err().code(), 8);
         assert_eq!(
-            parse_transaction(r#"{"ops":[{"redo":{}},{"undo":{}}]}"#).unwrap_err().code(),
+            parse_transaction(r#"{"ops":[{"redo":{}},{"undo":{}}]}"#)
+                .unwrap_err()
+                .code(),
             8
         );
-        assert_eq!(parse_transaction(r#"{"ops":[{"undo":true}]}"#).unwrap_err().code(), 1);
+        assert_eq!(
+            parse_transaction(r#"{"ops":[{"undo":true}]}"#)
+                .unwrap_err()
+                .code(),
+            1
+        );
 
         assert_eq!(parse_undo_group(r#"{"ops":[]}"#).unwrap(), None);
-        assert_eq!(parse_undo_group(r#"{"ops":[],"undo_group":null}"#).unwrap(), None);
+        assert_eq!(
+            parse_undo_group(r#"{"ops":[],"undo_group":null}"#).unwrap(),
+            None
+        );
         assert_eq!(
             parse_undo_group(r#"{"ops":[],"undo_group":"typing-7"}"#).unwrap(),
             Some("typing-7".to_string())
@@ -5592,14 +5630,17 @@ mod tests {
             }]
         );
 
-        let ops = parse_transaction(r#"{"ops":[{"reset_all":{}}]}"#)
-            .expect("reset_all must still parse");
+        let ops =
+            parse_transaction(r#"{"ops":[{"reset_all":{}}]}"#).expect("reset_all must still parse");
         assert_eq!(ops, vec![TxnOp::ResetAll]);
 
         // And the op-set version says growth happened, so a reader of the
         // constant and a reader of this test cannot disagree.
         assert_eq!(OP_SET_VERSION, "0.26");
-        assert_eq!(&SUPPORTED_OPS[..3], &["set_run_text", "set_shape_transform", "reset_all"]);
+        assert_eq!(
+            &SUPPORTED_OPS[..3],
+            &["set_run_text", "set_shape_transform", "reset_all"]
+        );
     }
 
     /// The five ops of the 0.18 growth parse to exactly the values the
@@ -5616,7 +5657,9 @@ mod tests {
         };
 
         assert_eq!(
-            one(&format!(r#"{{"set_shape_hidden":{{"target":"{HEX}","hidden":true}}}}"#)),
+            one(&format!(
+                r#"{{"set_shape_hidden":{{"target":"{HEX}","hidden":true}}}}"#
+            )),
             TxnOp::SetShapeIdentity {
                 op: IdentityOp::Hidden,
                 target: HEX.to_string(),
@@ -5653,7 +5696,9 @@ mod tests {
             "a push with no direction travels left, ECMA's default"
         );
         assert_eq!(
-            one(r#"{"set_slide_transition":{"slide":0,"effect":"split","direction":"vertical_in","speed":"medium"}}"#),
+            one(
+                r#"{"set_slide_transition":{"slide":0,"effect":"split","direction":"vertical_in","speed":"medium"}}"#
+            ),
             TxnOp::SetSlideTransition {
                 op: TransitionOp::Effect,
                 slide: 0,
@@ -5693,11 +5738,16 @@ mod tests {
         };
         assert_eq!(
             one(r#"{"set_slide_notes":{"slide":2,"text":""}}"#),
-            TxnOp::SetSlideNotes { slide: 2, text: String::new() }
+            TxnOp::SetSlideNotes {
+                slide: 2,
+                text: String::new()
+            }
         );
         let other = "f".repeat(32);
         assert_eq!(
-            one(&format!(r#"{{"align_shapes":{{"targets":["{HEX}"],"align":"middle"}}}}"#)),
+            one(&format!(
+                r#"{{"align_shapes":{{"targets":["{HEX}"],"align":"middle"}}}}"#
+            )),
             TxnOp::ArrangeShapes {
                 op: ArrangeOp::Align(AlignEdge::Middle),
                 targets: vec![HEX.to_string()],
@@ -5705,7 +5755,9 @@ mod tests {
             }
         );
         assert_eq!(
-            one(&format!(r#"{{"align_shapes":{{"targets":["{HEX}","{other}"],"align":"left"}}}}"#)),
+            one(&format!(
+                r#"{{"align_shapes":{{"targets":["{HEX}","{other}"],"align":"left"}}}}"#
+            )),
             TxnOp::ArrangeShapes {
                 op: ArrangeOp::Align(AlignEdge::Left),
                 targets: vec![HEX.to_string(), other.clone()],
@@ -5713,17 +5765,22 @@ mod tests {
             }
         );
         assert_eq!(
-            one(&format!(r#"{{"distribute_shapes":{{"targets":["{HEX}","{other}"],"direction":"vertical"}}}}"#)),
+            one(&format!(
+                r#"{{"distribute_shapes":{{"targets":["{HEX}","{other}"],"direction":"vertical"}}}}"#
+            )),
             TxnOp::ArrangeShapes {
                 op: ArrangeOp::Distribute { vertical: true },
                 targets: vec![HEX.to_string(), other],
                 to_slide: true,
             }
         );
-        assert!(parse_transaction(&format!(
-            r#"{{"ops":[{{"align_shapes":{{"targets":["{HEX}","{HEX}"],"align":"left"}}}}]}}"#
-        ))
-        .is_err(), "a shape named twice");
+        assert!(
+            parse_transaction(&format!(
+                r#"{{"ops":[{{"align_shapes":{{"targets":["{HEX}","{HEX}"],"align":"left"}}}}]}}"#
+            ))
+            .is_err(),
+            "a shape named twice"
+        );
     }
 
     /// `add_shape` parses every field, including the two optional ones, and
@@ -5863,7 +5920,12 @@ mod tests {
             r#"{"ops":[{"delete_shape":{}}]}"#.to_string(),
         ] {
             let err = parse_transaction(&bad).expect_err("must be refused");
-            assert_eq!(err.code(), XnCode::InvalidArg.as_i32(), "{bad}: {}", err.record());
+            assert_eq!(
+                err.code(),
+                XnCode::InvalidArg.as_i32(),
+                "{bad}: {}",
+                err.record()
+            );
         }
     }
 
@@ -6052,7 +6114,10 @@ mod tests {
         let TxnOp::SetParagraphAlign { align, .. } = &ops[0] else {
             panic!("expected SetParagraphAlign");
         };
-        assert_eq!(*align, None, "null means clear, and reaches the engine as None");
+        assert_eq!(
+            *align, None,
+            "null means clear, and reaches the engine as None"
+        );
 
         let err = parse_transaction(&format!(
             r#"{{"ops":[{{"set_paragraph_align":{{"target":"{HEX}:p0"}}}}]}}"#
@@ -6075,7 +6140,9 @@ mod tests {
         assert!(matches!(fill, ShapeFillEdit::None));
 
         for bad in [
-            format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":"transparent"}}}}]}}"#),
+            format!(
+                r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":"transparent"}}}}]}}"#
+            ),
             format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}"}}}}]}}"#),
             format!(r#"{{"ops":[{{"set_shape_fill":{{"target":"{HEX}","fill":{{}}}}}}]}}"#),
         ] {
@@ -6345,7 +6412,9 @@ mod tests {
     #[test]
     fn a_negative_insert_index_is_refused_as_an_index() {
         for txn in [
-            format!(r#"{{"ops":[{{"insert_paragraph":{{"target":"{HEX}","at":-1,"text":"x"}}}}]}}"#),
+            format!(
+                r#"{{"ops":[{{"insert_paragraph":{{"target":"{HEX}","at":-1,"text":"x"}}}}]}}"#
+            ),
             format!(r#"{{"ops":[{{"insert_run":{{"target":"{HEX}:p0","at":-1,"text":"x"}}}}]}}"#),
         ] {
             let err = parse_transaction(&txn).expect_err("must be refused");
@@ -6432,15 +6501,28 @@ mod tests {
     fn group_shapes_refuses_fewer_than_two_and_repeated_targets() {
         let one = format!(r#"{{"ops":[{{"group_shapes":{{"targets":["{HEX}"]}}}}]}}"#);
         let err = parse_transaction(&one).expect_err("one member is not a group");
-        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+        assert_eq!(
+            err.code(),
+            XnCode::MutationRejected.as_i32(),
+            "{}",
+            err.record()
+        );
 
         let twice = format!(r#"{{"ops":[{{"group_shapes":{{"targets":["{HEX}","{HEX}"]}}}}]}}"#);
         let err = parse_transaction(&twice).expect_err("the same shape twice");
-        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+        assert_eq!(
+            err.code(),
+            XnCode::MutationRejected.as_i32(),
+            "{}",
+            err.record()
+        );
         assert!(err.message().contains("twice"), "{}", err.message());
 
         let empty = r#"{"ops":[{"group_shapes":{"targets":[]}}]}"#;
-        assert!(parse_transaction(empty).is_err(), "an empty list is not a group");
+        assert!(
+            parse_transaction(empty).is_err(),
+            "an empty list is not a group"
+        );
     }
 
     /// A bullet glyph is exactly one Unicode scalar value. A combining
@@ -6452,7 +6534,12 @@ mod tests {
             r#"{{"ops":[{{"set_paragraph_bullet":{{"target":"{HEX}:p0","bullet":{{"char":"e\u0301"}}}}}}]}}"#
         );
         let err = parse_transaction(&txn).expect_err("two scalars must be refused");
-        assert_eq!(err.code(), XnCode::MutationRejected.as_i32(), "{}", err.record());
+        assert_eq!(
+            err.code(),
+            XnCode::MutationRejected.as_i32(),
+            "{}",
+            err.record()
+        );
     }
 
     /// `add_slide` takes no fields but must still be an object — the same

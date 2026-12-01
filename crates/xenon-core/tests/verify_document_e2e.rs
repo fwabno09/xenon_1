@@ -141,7 +141,10 @@ fn verify_document_finds_a_real_off_slide_shape_on_the_correct_slide_of_a_real_m
     // ran -- only the two always-unimplemented classes are named.
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
+        vec![
+            "overflow:not_implemented",
+            "autofit-mismatch:not_implemented"
+        ],
         "{:?}",
         report.skipped_detectors
     );

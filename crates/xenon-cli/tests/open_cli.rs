@@ -202,10 +202,7 @@ fn open_json_corrupt_package_emits_an_error_0_1_record_on_stdout_exit_2() {
         "the record's own name field must name the real catalog code this \
          failure produced, got: {doc:?}"
     );
-    assert!(
-        doc.contains(r#""stage":"open""#),
-        "got: {doc:?}"
-    );
+    assert!(doc.contains(r#""stage":"open""#), "got: {doc:?}");
     assert!(doc.ends_with(r#""details":{}}"#), "got: {doc:?}");
 }
 

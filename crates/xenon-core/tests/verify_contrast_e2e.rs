@@ -187,7 +187,10 @@ fn verify_document_reports_a_real_low_contrast_text_run_as_a_contrast_warning() 
     // input -- only the two always-unimplemented classes are named.
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
+        vec![
+            "overflow:not_implemented",
+            "autofit-mismatch:not_implemented"
+        ],
         "{:?}",
         report.skipped_detectors
     );
@@ -217,7 +220,10 @@ fn verify_document_reports_a_real_low_contrast_text_run_as_a_contrast_warning() 
     // `minimal` fixture's own real theme minor-latin slot (`Calibri`) and
     // genuinely substitutes to Carlito -- a second, real, separate
     // finding `detect_font_substitution` now reports alongside contrast.
-    assert_eq!(of_class(&report, DiagnosticClass::FontSubstitution).len(), 1);
+    assert_eq!(
+        of_class(&report, DiagnosticClass::FontSubstitution).len(),
+        1
+    );
     assert_eq!(report.summary.errors, 0);
     assert_eq!(report.summary.warnings, 1);
     assert_eq!(report.summary.infos, 1);
@@ -247,7 +253,10 @@ fn verify_document_stays_silent_for_a_real_compliant_contrast_run() {
     // carries, asserted directly rather than papered over by a blanket
     // empty-diagnostics check (same posture `engine_verify_e2e.rs`'s own
     // analogous `ascii-text.pptx` test already takes).
-    assert_eq!(of_class(&report, DiagnosticClass::FontSubstitution).len(), 1);
+    assert_eq!(
+        of_class(&report, DiagnosticClass::FontSubstitution).len(),
+        1
+    );
     assert_eq!(report.summary.errors, 0);
     assert_eq!(report.summary.warnings, 0);
     assert_eq!(report.summary.infos, 1);

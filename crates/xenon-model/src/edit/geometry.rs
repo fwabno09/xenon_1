@@ -1,18 +1,18 @@
 //! A shape's geometry: its adjustment handles, its identity (name, alt
 //! text, hidden) and its preset shape.
 
-use crate::emit::{AdjustWrite, EditKind, IdentityWrite, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawKind, RawTree};
 use super::error::EditError;
 use super::locate::{find_any_node, find_shape, first_child_element, splice_node};
 use super::package::reassemble_with_edited_part;
 use super::recording::shape_pr_node_path;
 use super::slide_add::local_name;
+use crate::emit::{emit_edited_part, AdjustWrite, EditKind, IdentityWrite};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 /// Which `a:avLst` guides a preset defines -- **asked of PowerPoint,
 /// not recalled.**
@@ -87,12 +87,28 @@ fn preset_adjust_guides_table(prst: &str) -> Option<&'static [&'static str]> {
         "curvedConnector5" => &["adj1", "adj2", "adj3"],
         // Checked and handle-less. `curvedConnector2` is here on
         // `shape_kind`'s own authority: it "alone has no avLst at all".
-        "rect" | "ellipse" | "rtTriangle" | "diamond" | "dodecagon" | "curvedConnector2"
-        | "flowChartProcess" | "flowChartDecision" | "flowChartInputOutput"
-        | "flowChartConnector" | "flowChartOr" | "flowChartSummingJunction"
-        | "flowChartExtract" | "flowChartSort" | "flowChartCollate" | "flowChartMerge"
-        | "flowChartOfflineStorage" | "flowChartOffpageConnector" | "flowChartManualInput"
-        | "flowChartManualOperation" | "flowChartPreparation" | "flowChartPunchedCard"
+        "rect"
+        | "ellipse"
+        | "rtTriangle"
+        | "diamond"
+        | "dodecagon"
+        | "curvedConnector2"
+        | "flowChartProcess"
+        | "flowChartDecision"
+        | "flowChartInputOutput"
+        | "flowChartConnector"
+        | "flowChartOr"
+        | "flowChartSummingJunction"
+        | "flowChartExtract"
+        | "flowChartSort"
+        | "flowChartCollate"
+        | "flowChartMerge"
+        | "flowChartOfflineStorage"
+        | "flowChartOffpageConnector"
+        | "flowChartManualInput"
+        | "flowChartManualOperation"
+        | "flowChartPreparation"
+        | "flowChartPunchedCard"
         | "flowChartMagneticDisk" => &[],
         _ => return None,
     })

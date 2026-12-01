@@ -2773,7 +2773,9 @@ pub fn detect_losses(
             );
             let conforms = fresh_deltas.iter().all(|d| {
                 contract_covers(
-                    EditOpKind::ParagraphInserted { at_index: *at_index },
+                    EditOpKind::ParagraphInserted {
+                        at_index: *at_index,
+                    },
                     &before_shape_path,
                     d,
                 )
@@ -3312,7 +3314,10 @@ fn run_is_half_of(before: &RawTree, original: usize, after: &RawTree, half: usiz
             let (b_tag, a_tag) = (tag_name(before, b), tag_name(after, a));
             b_tag == a_tag
                 && (b_tag == Some(b"a:t".as_slice())
-                    || eq_bytes(element_outer_content(before, b), element_outer_content(after, a)))
+                    || eq_bytes(
+                        element_outer_content(before, b),
+                        element_outer_content(after, a),
+                    ))
         })
 }
 
@@ -3539,8 +3544,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         }
         EditOpKind::ShapeSoftEdgeSet => {
             let soft_edge = format!("{effect_lst}/a:softEdge#0");
-            (delta.path == sp_pr
-                && (inserted_tag("a:effectLst") || removed_tag("a:effectLst")))
+            (delta.path == sp_pr && (inserted_tag("a:effectLst") || removed_tag("a:effectLst")))
                 || (delta.path == effect_lst
                     && (inserted_tag("a:softEdge") || removed_tag("a:softEdge")))
                 || (delta.path == soft_edge && attr_touch("rad"))
@@ -3548,8 +3552,7 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::PictureCropSet => {
             let blip_fill = format!("{target_path}/p:blipFill#0");
             let src_rect = format!("{blip_fill}/a:srcRect#0");
-            (delta.path == blip_fill
-                && (inserted_tag("a:srcRect") || removed_tag("a:srcRect")))
+            (delta.path == blip_fill && (inserted_tag("a:srcRect") || removed_tag("a:srcRect")))
                 || (delta.path == src_rect
                     && (attr_touch("l") || attr_touch("t") || attr_touch("r") || attr_touch("b")))
         }
@@ -3729,11 +3732,11 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == new_r && (inserted_tag("a:rPr") || inserted_tag("a:t")))
                 || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
-        EditOpKind::SlideShowSet => {
-            delta.path == parent_path(target_path) && attr_touch("show")
-        }
+        EditOpKind::SlideShowSet => delta.path == parent_path(target_path) && attr_touch("show"),
         EditOpKind::SlideNameSet => delta.path == target_path && attr_touch("name"),
-        EditOpKind::ShapeHiddenSet => is_own_cnvpr(target_path, &delta.path) && attr_touch("hidden"),
+        EditOpKind::ShapeHiddenSet => {
+            is_own_cnvpr(target_path, &delta.path) && attr_touch("hidden")
+        }
         EditOpKind::ShapeFillAlphaSet => alpha_covers(&fill_solid),
         EditOpKind::ShapeLineAlphaSet => alpha_covers(&ln_solid),
         EditOpKind::SlideNotesSet => {
@@ -3741,7 +3744,8 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
             let in_shape = delta.path.strip_prefix(&format!("{sp_tree}/p:sp#"));
             (delta.path == sp_tree && inserted_tag("p:sp"))
                 || in_shape.is_some_and(|rest| {
-                    rest.contains("/p:txBody#0") || (!rest.contains('/') && inserted_tag("p:txBody"))
+                    rest.contains("/p:txBody#0")
+                        || (!rest.contains('/') && inserted_tag("p:txBody"))
                 })
         }
         EditOpKind::SlideTransitionSet => {

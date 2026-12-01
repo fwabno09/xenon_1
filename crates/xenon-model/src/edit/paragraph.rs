@@ -1,19 +1,22 @@
 //! The paragraph edit paths: inserting and deleting paragraphs, their
 //! alignment and their other properties.
 
-use crate::emit::{AlignEdit, EditKind, ParaPropsEdit, ParagraphOp, emit_edited_part, emit_part_with_paragraph_op, synthesize_new_paragraph_xml};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use crate::tree::AlignKind;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::find_shape;
 use super::package::reassemble_with_edited_part;
 use super::recording::{paragraph_lifecycle_node_path, paragraph_props_node_path};
 use super::run_text::contains_illegal_xml_char;
+use crate::emit::{
+    emit_edited_part, emit_part_with_paragraph_op, synthesize_new_paragraph_xml, AlignEdit,
+    EditKind, ParaPropsEdit, ParagraphOp,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use crate::tree::AlignKind;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// **Paragraph-lifecycle CREATE primitive** — see this module's own doc
 /// comment for the full "straddles both families" scope/limits statement.
@@ -282,7 +285,11 @@ pub fn delete_paragraph_and_reserialize_recording(
     let mut changeset = ChangeSet::new();
     changeset.record_touch(
         part_name,
-        Some(paragraph_lifecycle_node_path(shape_id, paragraph_index, "-")),
+        Some(paragraph_lifecycle_node_path(
+            shape_id,
+            paragraph_index,
+            "-",
+        )),
     )?;
     Ok((final_bytes, changeset))
 }

@@ -126,7 +126,8 @@ fn three_slide_deck_with_off_slide_shapes_on_slides_one_and_two() -> Vec<u8> {
         let xml_bytes = read_member_bytes(&derived, entry, &limits)
             .unwrap_or_else(|e| panic!("decode the real {slide_part}: {e}"))
             .bytes;
-        let xml = String::from_utf8(xml_bytes).unwrap_or_else(|e| panic!("{slide_part} is UTF-8: {e}"));
+        let xml =
+            String::from_utf8(xml_bytes).unwrap_or_else(|e| panic!("{slide_part} is UTF-8: {e}"));
         let mutated = inject_off_slide_shape(&xml);
         assert_ne!(mutated, xml, "the injection must actually change the bytes");
         derived = with_replaced_member(&derived, slide_part, mutated.into_bytes());
@@ -268,14 +269,20 @@ fn model_view_diagnostics_slide_filter_narrows_to_the_matching_slide_only() {
     // (same object_id, same slide) is a second real diagnostic alongside
     // off-slide -- see `model_view_diagnostics_with_no_filter_matches_the_
     // real_verify_report_exactly`'s own comment for the full account.
-    assert!(slide1.contains(r#""total":2,"offset":0,"limit":2}"#), "{slide1}");
+    assert!(
+        slide1.contains(r#""total":2,"offset":0,"limit":2}"#),
+        "{slide1}"
+    );
     assert!(slide1.contains(r#""slide":1,"#), "{slide1}");
     assert!(!slide1.contains(r#""slide":2,"#), "{slide1}");
 
     let slide2 = engine
         .model_view(r#"{"kind":"diagnostics","slide":2}"#)
         .expect("query diagnostics filtered to slide 2");
-    assert!(slide2.contains(r#""total":2,"offset":0,"limit":2}"#), "{slide2}");
+    assert!(
+        slide2.contains(r#""total":2,"offset":0,"limit":2}"#),
+        "{slide2}"
+    );
     assert!(slide2.contains(r#""slide":2,"#), "{slide2}");
     assert!(!slide2.contains(r#""slide":1,"#), "{slide2}");
 
@@ -306,7 +313,10 @@ fn model_view_diagnostics_class_filter_narrows_by_real_class_name() {
     let matching = engine
         .model_view(r#"{"kind":"diagnostics","class":"off-slide"}"#)
         .expect("filter by the class every real diagnostic here actually has");
-    assert!(matching.contains(r#""total":2,"offset":0,"limit":2}"#), "{matching}");
+    assert!(
+        matching.contains(r#""total":2,"offset":0,"limit":2}"#),
+        "{matching}"
+    );
 
     let non_matching = engine
         .model_view(r#"{"kind":"diagnostics","class":"overflow"}"#)
@@ -342,7 +352,9 @@ fn model_view_diagnostics_min_severity_passes_real_error_diagnostics_at_every_fl
 
     for floor in ["error", "warning"] {
         let response = engine
-            .model_view(&format!(r#"{{"kind":"diagnostics","min_severity":"{floor}"}}"#))
+            .model_view(&format!(
+                r#"{{"kind":"diagnostics","min_severity":"{floor}"}}"#
+            ))
             .unwrap_or_else(|e| panic!("min_severity={floor:?} must be accepted: {e:?}"));
         assert!(
             response.contains(r#""total":2,"offset":0,"limit":2}"#),
@@ -385,22 +397,39 @@ fn model_view_diagnostics_pagination_slices_the_real_result_set() {
     let page1 = engine
         .model_view(r#"{"kind":"diagnostics","offset":0,"limit":1}"#)
         .expect("first page of 1");
-    assert!(page1.contains(r#""total":4,"offset":0,"limit":1}"#), "{page1}");
-    assert_eq!(page1.matches(r#""class":"off-slide""#).count(), 1, "{page1}");
+    assert!(
+        page1.contains(r#""total":4,"offset":0,"limit":1}"#),
+        "{page1}"
+    );
+    assert_eq!(
+        page1.matches(r#""class":"off-slide""#).count(),
+        1,
+        "{page1}"
+    );
     assert!(page1.contains(r#""slide":1,"#), "{page1}");
 
     let page2 = engine
         .model_view(r#"{"kind":"diagnostics","offset":1,"limit":1}"#)
         .expect("second page of 1");
-    assert!(page2.contains(r#""total":4,"offset":1,"limit":1}"#), "{page2}");
-    assert_eq!(page2.matches(r#""class":"font-substitution""#).count(), 1, "{page2}");
+    assert!(
+        page2.contains(r#""total":4,"offset":1,"limit":1}"#),
+        "{page2}"
+    );
+    assert_eq!(
+        page2.matches(r#""class":"font-substitution""#).count(),
+        1,
+        "{page2}"
+    );
     assert!(page2.contains(r#""slide":1,"#), "{page2}");
 
     // The two pages together must cover two different real diagnostics
     // (pagination completeness, App L C.6.2's own test note) -- not
     // necessarily two different slides any more, since this slide's own
     // pair now sorts adjacently.
-    assert_ne!(page1, page2, "adjacent pages must yield two different records");
+    assert_ne!(
+        page1, page2,
+        "adjacent pages must yield two different records"
+    );
 
     // Past the real end: an empty, still well-shaped page, `total`
     // unchanged, `offset` clamped to `total`, and `limit` still echoed

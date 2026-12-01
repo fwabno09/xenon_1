@@ -30,7 +30,10 @@ impl El {
     pub fn new(name: &str, attrs: &[(&str, &str)]) -> El {
         El {
             name: name.to_string(),
-            attrs: attrs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
             start: None,
             empty_form: true,
             end: None,
@@ -49,7 +52,10 @@ impl El {
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn set(&mut self, name: &str, value: &str) {
@@ -90,7 +96,9 @@ impl El {
     }
 
     pub fn path_mut(&mut self, locals: &[&str]) -> Option<&mut El> {
-        locals.iter().try_fold(self, |at, local| at.child_mut(local))
+        locals
+            .iter()
+            .try_fold(self, |at, local| at.child_mut(local))
     }
 
     pub fn remove(&mut self, locals: &[&str]) {
@@ -141,7 +149,11 @@ impl El {
                     let value = value.replace('"', "&quot;");
                     out.extend_from_slice(format!(" {key}=\"{value}\"").as_bytes());
                 }
-                out.extend_from_slice(if self.empty_form && closed { b"/>".as_slice() } else { b">".as_slice() });
+                out.extend_from_slice(if self.empty_form && closed {
+                    b"/>".as_slice()
+                } else {
+                    b">".as_slice()
+                });
             }
         }
         for child in &self.children {
@@ -230,7 +242,12 @@ fn read_el(tree: &RawTree, index: usize) -> Option<El> {
         name: String::from_utf8(name.clone()).ok()?,
         attrs: attrs
             .iter()
-            .map(|a| Some((String::from_utf8(a.name.clone()).ok()?, String::from_utf8(a.value_raw.clone()).ok()?)))
+            .map(|a| {
+                Some((
+                    String::from_utf8(a.name.clone()).ok()?,
+                    String::from_utf8(a.value_raw.clone()).ok()?,
+                ))
+            })
             .collect::<Option<Vec<_>>>()?,
         start: Some(tree.bytes(*start_tag).to_vec()),
         empty_form: *empty_form,
@@ -246,7 +263,8 @@ mod tests {
     use xenon_xml::rawtree::RawTree;
 
     fn doc(src: &str) -> Doc {
-        Doc::read(&RawTree::parse(src.as_bytes(), &XmlLimits::default()).expect("parses")).expect("reads")
+        Doc::read(&RawTree::parse(src.as_bytes(), &XmlLimits::default()).expect("parses"))
+            .expect("reads")
     }
 
     #[test]
@@ -255,7 +273,8 @@ mod tests {
         let mut d = doc(src);
         assert_eq!(String::from_utf8(d.write()).expect("utf8"), src);
         if let Some(e) = d.root.child_mut("e") {
-            e.children.push(super::Node::El(El::new("a:new", &[("v", "2")])));
+            e.children
+                .push(super::Node::El(El::new("a:new", &[("v", "2")])));
         }
         if let Some(g) = d.root.child_mut("g") {
             g.set("k", "3");

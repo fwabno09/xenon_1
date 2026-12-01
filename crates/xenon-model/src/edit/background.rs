@@ -1,14 +1,14 @@
 //! The slide-background edit path.
 
-use crate::emit::{emit_part_with_bg, synthesize_bg_pr_xml};
-use crate::lift::lift_part;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::package::reassemble_with_edited_part;
 use super::recording::slide_node_path;
+use crate::emit::{emit_part_with_bg, synthesize_bg_pr_xml};
+use crate::lift::lift_part;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// ECMA `ST_HexColorRGB`'s own lexical space -- exactly six ASCII hex
 /// digits (`[0-9A-Fa-f]{6}`), no `#` prefix (unlike CSS) -- the same

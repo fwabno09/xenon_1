@@ -101,7 +101,11 @@ fn halves_png() -> Vec<u8> {
     let mut px = Vec::new();
     for _ in 0..h {
         for x in 0..w {
-            px.extend_from_slice(if x < w / 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+            px.extend_from_slice(if x < w / 2 {
+                &[255, 0, 0, 255]
+            } else {
+                &[0, 0, 255, 255]
+            });
         }
     }
     let mut out = Vec::new();
@@ -126,7 +130,10 @@ fn deck(blip_fill: &str) -> Vec<u8> {
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         members.push(compress_member(rel.as_bytes().to_vec(), &bytes));
     }
-    members.push(compress_member(b"[Content_Types].xml".to_vec(), CONTENT_TYPES.as_bytes()));
+    members.push(compress_member(
+        b"[Content_Types].xml".to_vec(),
+        CONTENT_TYPES.as_bytes(),
+    ));
     members.push(compress_member(
         b"ppt/slides/_rels/slide1.xml.rels".to_vec(),
         SLIDE_RELS.as_bytes(),
@@ -135,7 +142,10 @@ fn deck(blip_fill: &str) -> Vec<u8> {
         b"ppt/slides/slide1.xml".to_vec(),
         slide(blip_fill).as_bytes(),
     ));
-    members.push(compress_member(b"ppt/media/image1.png".to_vec(), &halves_png()));
+    members.push(compress_member(
+        b"ppt/media/image1.png".to_vec(),
+        &halves_png(),
+    ));
     write_zip(&members).expect("write_zip")
 }
 
@@ -163,7 +173,12 @@ fn slide_xml(pptx: &[u8]) -> String {
         .iter()
         .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
         .expect("slide part");
-    String::from_utf8(read_member_bytes(pptx, entry, &limits).expect("bytes").bytes).expect("utf8")
+    String::from_utf8(
+        read_member_bytes(pptx, entry, &limits)
+            .expect("bytes")
+            .bytes,
+    )
+    .expect("utf8")
 }
 
 fn crop_op(target: ObjectId, l: i32, t: i32, r: i32, b: i32) -> String {
@@ -183,7 +198,9 @@ fn decode(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let rgba = if channels == 4 {
         buf
     } else {
-        buf.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect()
+        buf.chunks(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect()
     };
     (info.width, info.height, rgba)
 }
@@ -213,8 +230,16 @@ fn is_blue(c: [u8; 3]) -> bool {
 fn cropping_the_left_half_shows_the_right_half_across_the_frame() {
     let mut engine = open(deck(PLAIN_BLIP_FILL));
     // Before: red on the left of the frame, blue on the right.
-    assert!(is_red(colour_at(&mut engine, 914400 + 400000, 914400 + 900000)));
-    assert!(is_blue(colour_at(&mut engine, 914400 + 3257600, 914400 + 900000)));
+    assert!(is_red(colour_at(
+        &mut engine,
+        914400 + 400000,
+        914400 + 900000
+    )));
+    assert!(is_blue(colour_at(
+        &mut engine,
+        914400 + 3257600,
+        914400 + 900000
+    )));
 
     engine
         .apply_transaction(&crop_op(picture(), 50000, 0, 0, 0))
@@ -229,8 +254,16 @@ fn cropping_the_left_half_shows_the_right_half_across_the_frame() {
     );
 
     // After: blue on both sides of the same frame.
-    assert!(is_blue(colour_at(&mut engine, 914400 + 400000, 914400 + 900000)));
-    assert!(is_blue(colour_at(&mut engine, 914400 + 3257600, 914400 + 900000)));
+    assert!(is_blue(colour_at(
+        &mut engine,
+        914400 + 400000,
+        914400 + 900000
+    )));
+    assert!(is_blue(colour_at(
+        &mut engine,
+        914400 + 3257600,
+        914400 + 900000
+    )));
 }
 
 /// Changing a crop rewrites the element in place, and taking it off
@@ -283,8 +316,11 @@ fn an_authored_crop_is_replaced_where_it_stands() {
 fn the_shape_view_reports_the_crop() {
     let mut engine = open(deck(PLAIN_BLIP_FILL));
     let view = |e: &mut Engine, id: ObjectId| {
-        e.model_view(&format!(r#"{{"kind":"shape","object_id":"{}"}}"#, id.to_hex()))
-            .expect("view")
+        e.model_view(&format!(
+            r#"{{"kind":"shape","object_id":"{}"}}"#,
+            id.to_hex()
+        ))
+        .expect("view")
     };
     assert!(view(&mut engine, picture()).contains(r#""crop":{"l":0,"t":0,"r":0,"b":0}"#));
     assert!(view(&mut engine, box_shape()).contains(r#""crop":null"#));
@@ -292,7 +328,10 @@ fn the_shape_view_reports_the_crop() {
         .apply_transaction(&crop_op(picture(), 12500, 0, 0, 25000))
         .expect("crop");
     let v = view(&mut engine, picture());
-    assert!(v.contains(r#""crop":{"l":12500,"t":0,"r":0,"b":25000}"#), "{v}");
+    assert!(
+        v.contains(r#""crop":{"l":12500,"t":0,"r":0,"b":25000}"#),
+        "{v}"
+    );
 }
 
 /// What is refused, and that a refusal changes nothing.
@@ -302,7 +341,10 @@ fn a_crop_that_leaves_nothing_or_names_a_shape_is_refused() {
     for (op, why) in [
         (crop_op(picture(), 60000, 0, 40000, 0), "the two sides meet"),
         (crop_op(picture(), 0, 99950, 0, 0), "less than 0.1% left"),
-        (crop_op(picture(), -1_000_001, 0, 0, 0), "past ten times the size"),
+        (
+            crop_op(picture(), -1_000_001, 0, 0, 0),
+            "past ten times the size",
+        ),
         (crop_op(box_shape(), 10000, 0, 0, 0), "not a picture"),
         (
             format!(
@@ -316,7 +358,10 @@ fn a_crop_that_leaves_nothing_or_names_a_shape_is_refused() {
         let _ = err;
     }
     let (bytes, _) = engine.serialize().expect("serialize");
-    assert!(!slide_xml(&bytes).contains("srcRect"), "nothing was written");
+    assert!(
+        !slide_xml(&bytes).contains("srcRect"),
+        "nothing was written"
+    );
 
     let tiled = r#"<p:blipFill><a:blip r:embed="rId2"/><a:tile/></p:blipFill>"#;
     let mut engine = open(deck(tiled));
@@ -340,10 +385,18 @@ fn the_crop_view_gets_the_whole_image() {
         .expect("decoded");
     let (w, h, px) = decode(&whole);
     assert_eq!((w, h), (40, 20));
-    assert!(is_red([px[0], px[1], px[2]]), "the cropped-away half is there");
-    let small = engine.picture_source_png(&hex, 10).expect("found").expect("decoded");
+    assert!(
+        is_red([px[0], px[1], px[2]]),
+        "the cropped-away half is there"
+    );
+    let small = engine
+        .picture_source_png(&hex, 10)
+        .expect("found")
+        .expect("decoded");
     assert_eq!((decode(&small).0, decode(&small).1), (10, 5));
-    assert!(engine.picture_source_png(&box_shape().to_hex(), 100).is_err());
+    assert!(engine
+        .picture_source_png(&box_shape().to_hex(), 100)
+        .is_err());
 }
 
 /// The loss contract explains the engine's own edit, and does not
@@ -360,7 +413,9 @@ fn the_loss_contract_covers_a_crop() {
     let (cropped, _) =
         set_picture_crop_and_reserialize_recording(&original, SLIDE_PART, picture(), crop)
             .expect("crop");
-    let target = Some(EditTarget::Shape { shape_id: picture() });
+    let target = Some(EditTarget::Shape {
+        shape_id: picture(),
+    });
     let clean = |before: &[u8], after: &[u8], op| {
         detect_losses(before, after, SLIDE_PART, target, &[op])
             .expect("detect")

@@ -1,13 +1,6 @@
 //! The shape-fill edit paths: solid and gradient fills, transparency and
 //! soft edges.
 
-use crate::emit::{EditKind, FillWrite, GradientKindWrite, GradientStopWrite, GradientWrite, ShadowEdit, SoftEdgeEdit, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::{RawKind, RawTree};
 use super::background::parse_rgb_hex;
 use super::error::EditError;
 use super::locate::{find_shape, first_child_element, splice_node};
@@ -15,6 +8,16 @@ use super::notes::open_part_tree;
 use super::package::reassemble_with_edited_part;
 use super::recording::shape_pr_node_path;
 use super::slide_add::{find_child_by_local_name, local_name};
+use crate::emit::{
+    emit_edited_part, EditKind, FillWrite, GradientKindWrite, GradientStopWrite, GradientWrite,
+    ShadowEdit, SoftEdgeEdit,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 /// Convert an already-[`parse_rgb_hex`]-validated (and normalized to
 /// uppercase) string to its fixed, `Copy`-friendly ASCII byte form --
@@ -448,7 +451,9 @@ pub fn set_shape_soft_edge_and_reserialize_recording(
         },
     )
     .ok_or_else(|| EditError::Internal {
-        detail: format!("{part_name}: shape identity resolved during lookup but not during re-emit"),
+        detail: format!(
+            "{part_name}: shape identity resolved during lookup but not during re-emit"
+        ),
     })?;
 
     let final_bytes = reassemble_with_edited_part(

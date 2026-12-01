@@ -123,8 +123,8 @@ fn render_hash(pptx_bytes: &[u8], inject_fresh_process_variance: bool) -> (usize
 /// truncated-vs-padded pair of otherwise-identical-prefix strings cannot
 /// collide.
 fn report_hash(pptx_bytes: &[u8]) -> String {
-    let report = verify_document(pptx_bytes)
-        .expect("verify_document should open and verify this fixture");
+    let report =
+        verify_document(pptx_bytes).expect("verify_document should open and verify this fixture");
     let json = report.to_json_string();
     let mut hasher = Sha256::new();
     hasher.update((json.len() as u64).to_le_bytes());

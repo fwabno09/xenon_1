@@ -320,8 +320,11 @@ const PRESENTATION_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalon
 /// hardcoded `Left` default (nothing authored anywhere).
 fn text_chain_fixture() -> Vec<u8> {
     let original = corpus_pptx("one-title.pptx");
-    let with_slide =
-        with_replaced_member(&original, "ppt/slides/slide1.xml", SLIDE1_XML.as_bytes().to_vec());
+    let with_slide = with_replaced_member(
+        &original,
+        "ppt/slides/slide1.xml",
+        SLIDE1_XML.as_bytes().to_vec(),
+    );
     let with_layout = with_replaced_member(
         &with_slide,
         "ppt/slideLayouts/slideLayout1.xml",
@@ -377,7 +380,10 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str) -> IndependentReso
         let part = package.part(n)?;
         let tree = part.xml(&xml_limits).ok()?;
         let mut diags = Vec::new();
-        lift_part(tree, n, &mut diags).ok().flatten().map(|l| l.tree)
+        lift_part(tree, n, &mut diags)
+            .ok()
+            .flatten()
+            .map(|l| l.tree)
     });
     let master_name = layout_name.as_deref().and_then(|ln| {
         package
@@ -392,7 +398,10 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str) -> IndependentReso
         let part = package.part(n)?;
         let tree = part.xml(&xml_limits).ok()?;
         let mut diags = Vec::new();
-        lift_part(tree, n, &mut diags).ok().flatten().map(|l| l.tree)
+        lift_part(tree, n, &mut diags)
+            .ok()
+            .flatten()
+            .map(|l| l.tree)
     });
     let master_raw = master_name
         .as_deref()
@@ -475,13 +484,14 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
         response.contains(&format!(r#""object_id":"{object_id}""#)),
         "{response}"
     );
-    assert!(!response.contains("\"font\""), "font substitution is out of scope: {response}");
+    assert!(
+        !response.contains("\"font\""),
+        "font substitution is out of scope: {response}"
+    );
 
     // Paragraph 0: own direct `a:pPr@algn="ctr"`.
     assert!(
-        response.contains(
-            r#"{"index":0,"props":{"align":"ctr","provenance":{"align":"own"}}"#
-        ),
+        response.contains(r#"{"index":0,"props":{"align":"ctr","provenance":{"align":"own"}}"#),
         "{response}"
     );
     // Paragraph 0's own run: every direct property authored. Its typeface
@@ -489,7 +499,11 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
     // inherits the theme's major font, and the view reports that name.
     // A paragraph's bullet is reported after its runs. None is authored in
     // this fixture, and all seven paragraphs say so.
-    assert_eq!(response.matches(r#""bullet":"none""#).count(), 7, "{response}");
+    assert_eq!(
+        response.matches(r#""bullet":"none""#).count(),
+        7,
+        "{response}"
+    );
     let run0_key = format!("{object_id}:p0:r0");
     assert!(
         response.contains(&format!(
@@ -505,16 +519,12 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
     );
     // Paragraph 2 (lvl=1): the LAYOUT placeholder's own lstStyle lvl2pPr.
     assert!(
-        response.contains(
-            r#"{"index":2,"props":{"align":"just","provenance":{"align":"layout"}}"#
-        ),
+        response.contains(r#"{"index":2,"props":{"align":"just","provenance":{"align":"layout"}}"#),
         "{response}"
     );
     // Paragraph 3 (lvl=2): the MASTER placeholder's own lstStyle lvl3pPr.
     assert!(
-        response.contains(
-            r#"{"index":3,"props":{"align":"dist","provenance":{"align":"master"}}"#
-        ),
+        response.contains(r#"{"index":3,"props":{"align":"dist","provenance":{"align":"master"}}"#),
         "{response}"
     );
     // Paragraph 4 (lvl=3): the master p:txStyles/titleStyle lvl4pPr tier --
@@ -534,9 +544,7 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
     );
     // Paragraph 6 (lvl=5): nothing anywhere -- the hardcoded Left default.
     assert!(
-        response.contains(
-            r#"{"index":6,"props":{"align":"l","provenance":{"align":"default"}}"#
-        ),
+        response.contains(r#"{"index":6,"props":{"align":"l","provenance":{"align":"default"}}"#),
         "{response}"
     );
 
@@ -574,15 +582,27 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
         ("lstStyle", xenon_model::tree::AlignKind::Right),
         ("layout", xenon_model::tree::AlignKind::Justify),
         ("master", xenon_model::tree::AlignKind::Distribute),
-        ("master.titleStyle.lvl4", xenon_model::tree::AlignKind::Center),
-        ("presentation.defaultTextStyle", xenon_model::tree::AlignKind::Right),
+        (
+            "master.titleStyle.lvl4",
+            xenon_model::tree::AlignKind::Center,
+        ),
+        (
+            "presentation.defaultTextStyle",
+            xenon_model::tree::AlignKind::Right,
+        ),
         ("default", xenon_model::tree::AlignKind::Left),
     ];
     for (entry, (expected_provenance, expected_align)) in
         shape_aligns.iter().zip(expected_tiers.iter())
     {
-        assert_eq!(entry.provenance, *expected_provenance, "independent resolution: {entry:?}");
-        assert_eq!(entry.align, *expected_align, "independent resolution: {entry:?}");
+        assert_eq!(
+            entry.provenance, *expected_provenance,
+            "independent resolution: {entry:?}"
+        );
+        assert_eq!(
+            entry.align, *expected_align,
+            "independent resolution: {entry:?}"
+        );
     }
 
     let run0 = independent
@@ -592,7 +612,10 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
         .expect("paragraph 0's own run resolves independently too");
     assert_eq!(run0.text, "Own Aligned Title");
     assert_eq!(run0.sz_centipt, 4400);
-    assert_eq!((run0.color.r, run0.color.g, run0.color.b, run0.color.a), (255, 0, 0, 255));
+    assert_eq!(
+        (run0.color.r, run0.color.g, run0.color.b, run0.color.a),
+        (255, 0, 0, 255)
+    );
     let style0 = independent
         .run_styles
         .iter()
@@ -600,7 +623,10 @@ fn model_view_text_resolves_every_real_align_tier_and_run_style_on_the_derived_f
         .expect("paragraph 0's own run style resolves independently too");
     assert!(style0.bold);
     assert!(style0.italic);
-    assert_eq!(style0.underline, xenon_raster::backend::TextDecoration::Single);
+    assert_eq!(
+        style0.underline,
+        xenon_raster::backend::TextDecoration::Single
+    );
     assert_eq!(style0.strike, xenon_raster::backend::TextDecoration::Single);
 }
 

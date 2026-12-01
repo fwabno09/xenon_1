@@ -100,8 +100,12 @@ fn slide_xml(package: &[u8]) -> String {
         .iter()
         .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
         .expect("slide part");
-    String::from_utf8(read_member_bytes(package, entry, &limits).expect("reads").bytes)
-        .expect("utf-8")
+    String::from_utf8(
+        read_member_bytes(package, entry, &limits)
+            .expect("reads")
+            .bytes,
+    )
+    .expect("utf-8")
 }
 
 fn shape(cnvpr_id: u32) -> ObjectId {
@@ -259,7 +263,11 @@ fn transparency_refuses_a_shape_with_no_solid_colour_of_its_own() {
         (2, AlphaTarget::Line),
     ] {
         let err = set_shape_alpha_and_reserialize_recording(
-            &original, SLIDE_PART, shape(id), which, 50_000,
+            &original,
+            SLIDE_PART,
+            shape(id),
+            which,
+            50_000,
         )
         .expect_err("nothing to make transparent");
         assert!(
@@ -275,7 +283,16 @@ fn transparency_refuses_a_shape_with_no_solid_colour_of_its_own() {
         100_001,
     )
     .expect_err("past opaque");
-    assert!(matches!(err, EditError::InvalidAlpha { alpha_pct1000: 100_001, .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            EditError::InvalidAlpha {
+                alpha_pct1000: 100_001,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// The contract covers coverage and nothing else: a colour CHANGE
@@ -320,9 +337,19 @@ fn hiding_writes_hidden_1_and_showing_removes_the_attribute() {
         "{xml}"
     );
     let target = EditTarget::Shape { shape_id: shape(2) };
-    assert!(explained(&original, &hidden, target, EditOpKind::ShapeHiddenSet));
+    assert!(explained(
+        &original,
+        &hidden,
+        target,
+        EditOpKind::ShapeHiddenSet
+    ));
     // The name/alt-text contract does not cover it, and vice versa.
-    assert!(!explained(&original, &hidden, target, EditOpKind::ShapeIdentitySet));
+    assert!(!explained(
+        &original,
+        &hidden,
+        target,
+        EditOpKind::ShapeIdentitySet
+    ));
 
     let show = IdentityWrite {
         hidden: Some(false),
@@ -343,7 +370,12 @@ fn hiding_writes_hidden_1_and_showing_removes_the_attribute() {
     let (both, _) =
         set_shape_identity_and_reserialize_recording(&original, SLIDE_PART, shape(2), both)
             .expect("both");
-    assert!(!explained(&original, &both, target, EditOpKind::ShapeHiddenSet));
+    assert!(!explained(
+        &original,
+        &both,
+        target,
+        EditOpKind::ShapeHiddenSet
+    ));
 }
 
 // -------------------------------------------------------------- transitions
@@ -392,7 +424,12 @@ fn a_new_transition_goes_where_ecma_puts_it() {
         "{xml}"
     );
     assert!(changes.covers_part_content_change(SLIDE_PART));
-    assert!(explained(&original, &edited, EditTarget::Part, EditOpKind::SlideTransitionSet));
+    assert!(explained(
+        &original,
+        &edited,
+        EditTarget::Part,
+        EditOpKind::SlideTransitionSet
+    ));
 }
 
 /// PowerPoint's own markup for each option, attribute order included.
@@ -400,9 +437,24 @@ fn a_new_transition_goes_where_ecma_puts_it() {
 fn each_effect_writes_what_powerpoint_writes() {
     let original = slide_with_tail("");
     let cases = [
-        (TransitionEffect::Fade { through_black: false }, "<p:fade/>"),
-        (TransitionEffect::Fade { through_black: true }, r#"<p:fade thruBlk="1"/>"#),
-        (TransitionEffect::Cut { through_black: true }, r#"<p:cut thruBlk="1"/>"#),
+        (
+            TransitionEffect::Fade {
+                through_black: false,
+            },
+            "<p:fade/>",
+        ),
+        (
+            TransitionEffect::Fade {
+                through_black: true,
+            },
+            r#"<p:fade thruBlk="1"/>"#,
+        ),
+        (
+            TransitionEffect::Cut {
+                through_black: true,
+            },
+            r#"<p:cut thruBlk="1"/>"#,
+        ),
         (
             TransitionEffect::Push {
                 toward: TransitionSide::Left,
@@ -476,7 +528,9 @@ fn the_effect_and_the_advance_do_not_clobber_each_other() {
     .expect("effect keeps the advance");
     assert_eq!(
         transition_markup(&b).as_deref(),
-        Some(r#"<p:transition spd="med" advClick="0" advTm="3000"><p:wipe dir="r"/></p:transition>"#)
+        Some(
+            r#"<p:transition spd="med" advClick="0" advTm="3000"><p:wipe dir="r"/></p:transition>"#
+        )
     );
 }
 
@@ -489,7 +543,9 @@ fn no_effect_and_default_advancing_removes_the_element() {
     let (faded, _) = set_slide_transition_and_reserialize_recording(
         &original,
         SLIDE_PART,
-        effect(TransitionEffect::Fade { through_black: false }),
+        effect(TransitionEffect::Fade {
+            through_black: false,
+        }),
     )
     .expect("fade");
     let (none, _) = set_slide_transition_and_reserialize_recording(
@@ -499,7 +555,12 @@ fn no_effect_and_default_advancing_removes_the_element() {
     )
     .expect("none");
     assert_eq!(slide_xml(&none), slide_xml(&original));
-    assert!(explained(&faded, &none, EditTarget::Part, EditOpKind::SlideTransitionSet));
+    assert!(explained(
+        &faded,
+        &none,
+        EditTarget::Part,
+        EditOpKind::SlideTransitionSet
+    ));
 }
 
 /// PowerPoint's wrapped form, verbatim from what it saved for a slow
@@ -515,7 +576,10 @@ fn powerpoints_wrapped_form_is_read_from_its_fallback_and_replaced_whole() {
     let xml = slide_xml(&original);
     let tree = RawTree::parse(xml.as_bytes(), &limits).expect("parses");
     let view = read_slide_transition(&tree).expect("the wrapped form is a transition");
-    assert_eq!(view.effect, "fade", "the Fallback's effect, not the Choice's vortex");
+    assert_eq!(
+        view.effect, "fade",
+        "the Fallback's effect, not the Choice's vortex"
+    );
     assert_eq!(view.speed, TransitionSpeed::Slow);
     assert_eq!(view.advance_after_ms, Some(4000));
 
@@ -537,7 +601,12 @@ fn powerpoints_wrapped_form_is_read_from_its_fallback_and_replaced_whole() {
             r#"<p:transition spd="med" advTm="4000"><p:fade/><p:sndAc><p:stSnd><p:snd r:embed="rId9" name="chime.wav" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></p:stSnd></p:sndAc></p:transition>"#
         )
     );
-    assert!(explained(&original, &edited, EditTarget::Part, EditOpKind::SlideTransitionSet));
+    assert!(explained(
+        &original,
+        &edited,
+        EditTarget::Part,
+        EditOpKind::SlideTransitionSet
+    ));
 }
 
 /// The reader's vocabulary is the writer's: what is written reads back

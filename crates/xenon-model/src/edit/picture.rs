@@ -1,23 +1,26 @@
 //! Pictures: an image embedded as a shape's fill or as a picture of its
 //! own, and cropping one.
 
-use crate::{content_types, rels};
-use crate::emit::{EditKind, FillWrite, emit_edited_part, emit_part_with_appended_shape, synthesize_new_picture_xml};
-use crate::lift::{NS_REL, lift_part};
-use crate::object_id::ObjectId;
-use crate::tree::{ShapeNode, SrcRect};
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, PartInventory, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::{child_element_named, find_any_node, find_shape, splice_node};
-use super::package::{EMPTY_RELS_XML, reassemble_with_edited_part};
+use super::package::{reassemble_with_edited_part, EMPTY_RELS_XML};
 use super::recording::{added_shape_node_path, shape_pr_node_path};
 use super::run_text::contains_illegal_xml_char;
 use super::shape_lifecycle::mint_next_cnvpr_id;
 use super::slide_add::{find_part_entry, max_numeric_rid, root_ns_prefix};
 use super::slide_lifecycle::reassemble_parts;
+use crate::emit::{
+    emit_edited_part, emit_part_with_appended_shape, synthesize_new_picture_xml, EditKind,
+    FillWrite,
+};
+use crate::lift::{lift_part, NS_REL};
+use crate::object_id::ObjectId;
+use crate::tree::{ShapeNode, SrcRect};
+use crate::{content_types, rels};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits, PartInventory};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// The image formats a picture fill may carry.
 ///
@@ -163,7 +166,14 @@ pub fn set_shape_picture_fill_and_reserialize_recording(
     }
 
     // ---- 1-3. The new media part, its relationship, its content type.
-    let embedded = embed_image(pptx_bytes, &inventory, part_name, &tree, format, &mut changeset)?;
+    let embedded = embed_image(
+        pptx_bytes,
+        &inventory,
+        part_name,
+        &tree,
+        format,
+        &mut changeset,
+    )?;
     let (embed_attr, new_rid) = (embedded.embed_attr.clone(), embedded.rid.clone());
 
     // ---- 4. The fill itself.
@@ -252,11 +262,10 @@ fn embed_image(
     // convention, but a document is free to choose another, and writing
     // a prefix the part never declared produces XML no reader can
     // resolve.
-    let r_prefix = root_ns_prefix(tree, NS_REL).ok_or_else(|| {
-        EditError::PartMissingNamespaceDeclaration {
+    let r_prefix =
+        root_ns_prefix(tree, NS_REL).ok_or_else(|| EditError::PartMissingNamespaceDeclaration {
             part_name: part_name.to_string(),
-        }
-    })?;
+        })?;
     let embed_attr = if r_prefix.is_empty() {
         "embed".to_string()
     } else {
@@ -318,7 +327,10 @@ fn reassemble_with_image(
     ];
     let mut appended: Vec<(&str, &[u8])> = vec![(embedded.media_member.as_str(), image)];
     if embedded.had_rels {
-        replaced.push((embedded.rels_part.as_str(), embedded.new_rels_xml.as_slice()));
+        replaced.push((
+            embedded.rels_part.as_str(),
+            embedded.new_rels_xml.as_slice(),
+        ));
     } else {
         appended.push((rels_member.as_str(), embedded.new_rels_xml.as_slice()));
     }
@@ -375,7 +387,10 @@ pub fn add_picture_and_reserialize_recording(
 ) -> Result<(Vec<u8>, ObjectId, ChangeSet), EditError> {
     let ext = spec.ext;
     if ext.0 <= 0 || ext.1 <= 0 {
-        return Err(EditError::InvalidShapeExtent { cx: ext.0, cy: ext.1 });
+        return Err(EditError::InvalidShapeExtent {
+            cx: ext.0,
+            cy: ext.1,
+        });
     }
     let name = spec.name.as_deref();
     if name.is_some_and(contains_illegal_xml_char) {
@@ -385,11 +400,10 @@ pub fn add_picture_and_reserialize_recording(
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
     let inventory = read_inventory(pptx_bytes, &opc_limits)?;
-    let target_entry = find_part_entry(&inventory, part_name).ok_or_else(|| {
-        EditError::PartNotFound {
+    let target_entry =
+        find_part_entry(&inventory, part_name).ok_or_else(|| EditError::PartNotFound {
             name: part_name.to_string(),
-        }
-    })?;
+        })?;
     let member = read_member_bytes(pptx_bytes, target_entry, &opc_limits)?;
     let tree = RawTree::parse(&member.bytes, &xml_limits)?;
     let mut diags = Vec::new();
@@ -417,14 +431,22 @@ pub fn add_picture_and_reserialize_recording(
     }
 
     let mut changeset = ChangeSet::new();
-    let embedded = embed_image(pptx_bytes, &inventory, part_name, &tree, format, &mut changeset)?;
+    let embedded = embed_image(
+        pptx_bytes,
+        &inventory,
+        part_name,
+        &tree,
+        format,
+        &mut changeset,
+    )?;
     // PowerPoint numbers its pictures from the id, one below it (the
     // group root holds id 1).
     let name = name.map_or_else(
         || format!("Picture {}", minted_id.saturating_sub(1)),
         str::to_string,
     );
-    let pic = synthesize_new_picture_xml(minted_id, &name, &embedded.embed_attr, &embedded.rid, spec);
+    let pic =
+        synthesize_new_picture_xml(minted_id, &name, &embedded.embed_attr, &embedded.rid, spec);
     let new_part_bytes = emit_part_with_appended_shape(&tree, &lifted, pic);
     changeset.record_touch(part_name, Some(added_shape_node_path(new_id)))?;
 
@@ -561,7 +583,10 @@ pub fn set_picture_crop_and_reserialize_recording(
     };
     let blip_fill = child_element_named(&tree, picture.at.node, b"blipFill").ok_or_else(|| {
         EditError::Internal {
-            detail: format!("{part_name}: picture {} has no p:blipFill", shape_id.to_hex()),
+            detail: format!(
+                "{part_name}: picture {} has no p:blipFill",
+                shape_id.to_hex()
+            ),
         }
     })?;
     if child_element_named(&tree, blip_fill, b"tile").is_some() {

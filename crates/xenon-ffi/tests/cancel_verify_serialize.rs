@@ -250,7 +250,10 @@ fn build_many_slides_pptx() -> Vec<u8> {
     );
     for k in 1..=SLIDE_COUNT {
         let rid = k + 1; // rId2.. (rId1 is the slideMaster relationship above)
-        sld_id_lst.push_str(&format!("<p:sldId id=\"{}\" r:id=\"rId{rid}\"/>\n", 255 + k));
+        sld_id_lst.push_str(&format!(
+            "<p:sldId id=\"{}\" r:id=\"rId{rid}\"/>\n",
+            255 + k
+        ));
         pres_rels.push_str(&format!(
             "<Relationship Id=\"rId{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{k}.xml\"/>\n"
         ));
@@ -287,7 +290,10 @@ fn build_many_slides_pptx() -> Vec<u8> {
     ));
     entries.push(entry("ppt/theme/theme1.xml", theme_xml));
     for k in 1..=SLIDE_COUNT {
-        entries.push(entry(&format!("ppt/slides/slide{k}.xml"), slide_xml.clone()));
+        entries.push(entry(
+            &format!("ppt/slides/slide{k}.xml"),
+            slide_xml.clone(),
+        ));
         entries.push(entry(
             &format!("ppt/slides/_rels/slide{k}.xml.rels"),
             slide_rels.clone(),
@@ -349,7 +355,11 @@ fn race_xn_verify_once(bytes: &[u8]) -> i32 {
     // progress on a contended machine.
     let mut cancel_calls: u64 = 0;
     while !worker.is_finished() {
-        assert_eq!(xn_cancel(h), XN_OK, "xn_cancel must always be XN_OK against a live handle");
+        assert_eq!(
+            xn_cancel(h),
+            XN_OK,
+            "xn_cancel must always be XN_OK against a live handle"
+        );
         cancel_calls += 1;
         std::thread::sleep(std::time::Duration::from_micros(20));
     }
@@ -432,7 +442,11 @@ fn race_xn_serialize_once(bytes: &[u8]) -> i32 {
     // rather than spins.
     let mut cancel_calls: u64 = 0;
     while !worker.is_finished() {
-        assert_eq!(xn_cancel(h), XN_OK, "xn_cancel must always be XN_OK against a live handle");
+        assert_eq!(
+            xn_cancel(h),
+            XN_OK,
+            "xn_cancel must always be XN_OK against a live handle"
+        );
         cancel_calls += 1;
         std::thread::sleep(std::time::Duration::from_micros(20));
     }
@@ -495,7 +509,10 @@ fn xn_verify_succeeds_normally_on_the_large_fixture_with_no_cancel() {
     let opts = CString::new("{}").unwrap();
     let mut out = poisoned_out_buf();
     let rc = unsafe { xn_verify(h, opts.as_ptr(), &mut out) };
-    assert_eq!(rc, XN_OK, "xn_verify without a concurrent cancel must succeed");
+    assert_eq!(
+        rc, XN_OK,
+        "xn_verify without a concurrent cancel must succeed"
+    );
     let bytes_out = unsafe { core::slice::from_raw_parts(out.ptr, out.len) };
     let json = core::str::from_utf8(bytes_out)
         .expect("verify report is UTF-8 JSON")
@@ -517,7 +534,10 @@ fn xn_serialize_succeeds_normally_on_the_large_fixture_with_no_cancel() {
     let mut out_pptx = poisoned_out_buf();
     let mut out_loss = poisoned_out_buf();
     let rc = unsafe { xn_serialize(h, &mut out_pptx, &mut out_loss) };
-    assert_eq!(rc, XN_OK, "xn_serialize without a concurrent cancel must succeed");
+    assert_eq!(
+        rc, XN_OK,
+        "xn_serialize without a concurrent cancel must succeed"
+    );
     assert!(out_pptx.len > 0, "serialized bytes must be non-empty");
     assert!(out_loss.len > 0, "loss-summary JSON must be non-empty");
     unsafe {

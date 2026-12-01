@@ -421,7 +421,10 @@ fn invalid_utf8_rejections_record_invalid_arg_with_the_validate_stage() {
         unsafe { xn_model_view(live, bad_ptr, &mut out) },
         XN_E_INVALID_ARG
     );
-    assert!(out.ptr.is_null(), "the failed call must zero its out-buffer");
+    assert!(
+        out.ptr.is_null(),
+        "the failed call must zero its out-buffer"
+    );
     unsafe { xn_free_buf(out) };
     let record = drain_record(live);
     assert!(

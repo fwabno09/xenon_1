@@ -1,14 +1,14 @@
 //! Putting an edited part (or several) back into the package, and the
 //! small relationship helpers that go with it.
 
-use crate::rels;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, PartInventory, read_inventory, read_member_raw_bytes};
-use xenon_opc::writer::{RawMember, compress_member, write_zip};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::slide_add::find_part_entry;
+use crate::rels;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_raw_bytes, OpcLimits, PartInventory};
+use xenon_opc::writer::{compress_member, write_zip, RawMember};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// Reassemble a whole `.pptx` ZIP with exactly one part's bytes replaced —
 /// the shared reassembly tail both [`set_run_style_and_reserialize`](super::run_style::set_run_style_and_reserialize) and
@@ -56,7 +56,8 @@ pub(super) fn reassemble_with_edited_part(
 /// `<Default Extension="rels" .../>` covering every `.rels`-suffixed
 /// member regardless of which part it belongs to (confirmed by reading a
 /// real fixture directly before writing this primitive, not assumed).
-pub(super) const EMPTY_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+pub(super) const EMPTY_RELS_XML: &[u8] =
+    br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
 
 /// Mints a fresh, collision-free relationship id for a `.rels` part whose

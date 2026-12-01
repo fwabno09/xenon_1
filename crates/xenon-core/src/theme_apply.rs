@@ -30,10 +30,12 @@ use xenon_model::package::Package;
 use xenon_xml::guard::XmlLimits;
 
 use crate::theme::{
-    color_ref_in, effective_clr_map, read_clr_map, read_color_scheme, resolve_scheme_color_name, ClrMap,
-    ColorScheme, FillColorRef,
+    color_ref_in, effective_clr_map, read_clr_map, read_color_scheme, resolve_scheme_color_name,
+    ClrMap, ColorScheme, FillColorRef,
 };
-use crate::themes::{contrast, motif_pieces, rgb, theme_by_part_name, theme_part_name_of, DeckTheme, SLOTS};
+use crate::themes::{
+    contrast, motif_pieces, rgb, theme_by_part_name, theme_part_name_of, DeckTheme, SLOTS,
+};
 use crate::xml_edit::{Doc, El, Node};
 
 const PRESENTATION: &str = "/ppt/presentation.xml";
@@ -41,14 +43,23 @@ const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const DECOR: &str = "Xenon theme decor";
 const COLOURS: [&str; 4] = ["srgbClr", "schemeClr", "sysClr", "prstClr"];
-const FILLS: [&str; 6] = ["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"];
+const FILLS: [&str; 6] = [
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+];
 /// The built-in table styles that paint no cell: a table in one of them
 /// is read on the page, and is given no fills.
 const UNPAINTED_TABLES: [&str; 2] = [
     "{2D5ABB26-0587-4C30-8999-92F81FD0307C}",
     "{5940675A-B579-460E-94D1-54222C63F5DA}",
 ];
-const ACCENTS: [&str; 6] = ["accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
+const ACCENTS: [&str; 6] = [
+    "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+];
 
 type Rgb = (u8, u8, u8);
 
@@ -195,7 +206,10 @@ enum Pass<'a> {
     /// The first theme.
     Restyle(&'a Ranking),
     /// A theme after a theme.
-    Follow { from: &'static DeckTheme, to: &'static DeckTheme },
+    Follow {
+        from: &'static DeckTheme,
+        to: &'static DeckTheme,
+    },
 }
 
 struct Painter<'a, 'b> {
@@ -269,9 +283,17 @@ fn keeps_its_face(face: &str) -> bool {
     let face = face.to_ascii_lowercase();
     face.is_empty()
         || face.starts_with('+')
-        || ["wingdings", "webdings", "symbol", "courier", "consolas", "mono", "dings"]
-            .iter()
-            .any(|word| face.contains(word))
+        || [
+            "wingdings",
+            "webdings",
+            "symbol",
+            "courier",
+            "consolas",
+            "mono",
+            "dings",
+        ]
+        .iter()
+        .any(|word| face.contains(word))
 }
 
 impl Painter<'_, '_> {
@@ -282,11 +304,13 @@ impl Painter<'_, '_> {
             // Page-coloured text on the page was drawn for something this
             // cannot see. On a slide that was a background picture, which
             // has gone; in a chart or diagram it is a bar or a node.
-            Use::Text if against_page < 1.3 && !stands_out(colour) => match (self.drawing, at.title) {
-                (true, _) => "lt1",
-                (false, true) => "accent1",
-                (false, false) => "dk1",
-            },
+            Use::Text if against_page < 1.3 && !stands_out(colour) => {
+                match (self.drawing, at.title) {
+                    (true, _) => "lt1",
+                    (false, true) => "accent1",
+                    (false, false) => "dk1",
+                }
+            }
             Use::Text if stands_out(colour) => ranking.accent(colour),
             Use::Text if against_page >= 7.0 => "dk1",
             Use::Text => "dk2",
@@ -319,7 +343,9 @@ impl Painter<'_, '_> {
             }
             Pass::Restyle(ranking) => {
                 let ranking = *ranking;
-                let Some(colour) = self.old.colour(el) else { return };
+                let Some(colour) = self.old.colour(el) else {
+                    return;
+                };
                 if at.behind == Behind::Picture && as_what == Use::Text {
                     // What it resolved to, so that the theme cannot move it.
                     if el.local() == "schemeClr" {
@@ -349,7 +375,9 @@ impl Painter<'_, '_> {
                 if el.local() != "srgbClr" || el.elements().next().is_some() {
                     return;
                 }
-                let Some(colour) = el.attr("val").and_then(rgb) else { return };
+                let Some(colour) = el.attr("val").and_then(rgb) else {
+                    return;
+                };
                 if let Some(i) = from.colors.iter().position(|c| rgb(c) == Some(colour)) {
                     *el = scheme_colour(SLOTS[i]);
                 } else if as_what == Use::Text
@@ -396,7 +424,10 @@ impl Painter<'_, '_> {
                 }
                 "latin" if self.restyling() => {
                     if !keeps_its_face(child.attr("typeface").unwrap_or("")) {
-                        child.set("typeface", if at.title || big { "+mj-lt" } else { "+mn-lt" });
+                        child.set(
+                            "typeface",
+                            if at.title || big { "+mj-lt" } else { "+mn-lt" },
+                        );
                     }
                 }
                 _ => {}
@@ -408,12 +439,19 @@ impl Painter<'_, '_> {
     /// what the text it inherits from expects.
     fn give_colour(body: &mut El, slot: &str) {
         for para in body.elements_mut().filter(|e| e.local() == "p") {
-            for run in para.elements_mut().filter(|e| matches!(e.local(), "r" | "fld")) {
+            for run in para
+                .elements_mut()
+                .filter(|e| matches!(e.local(), "r" | "fld"))
+            {
                 if run.child("rPr").is_none() {
                     run.insert_after(&[], El::new("a:rPr", &[]));
                 }
-                let Some(props) = run.child_mut("rPr") else { continue };
-                if props.child("highlight").is_none() && !props.elements().any(|e| FILLS.contains(&e.local())) {
+                let Some(props) = run.child_mut("rPr") else {
+                    continue;
+                };
+                if props.child("highlight").is_none()
+                    && !props.elements().any(|e| FILLS.contains(&e.local()))
+                {
                     props.insert_after(&["ln"], solid(slot));
                 }
             }
@@ -442,7 +480,9 @@ impl Painter<'_, '_> {
                 "noFill" => return None,
                 "blipFill" => return Some(Behind::Picture),
                 "solidFill" => fill.elements().next(),
-                "gradFill" => fill.path(&["gsLst", "gs"]).and_then(|gs| gs.elements().next()),
+                "gradFill" => fill
+                    .path(&["gsLst", "gs"])
+                    .and_then(|gs| gs.elements().next()),
                 "pattFill" => fill.child("fgClr").and_then(|fg| fg.elements().next()),
                 _ => None,
             }?;
@@ -472,17 +512,35 @@ impl Painter<'_, '_> {
             return Some(space.place(rect));
         }
         let (kind, idx) = placeholder(shape)?;
-        let family = |k: &str| if k == "ctrTitle" { "title".to_string() } else { k.to_string() };
+        let family = |k: &str| {
+            if k == "ctrTitle" {
+                "title".to_string()
+            } else {
+                k.to_string()
+            }
+        };
         self.holders
             .iter()
-            .find(|(k, i, _)| !idx.is_empty() && *i == idx && (family(k) == family(&kind) || kind == "body"))
-            .or_else(|| self.holders.iter().find(|(k, _, _)| family(k) == family(&kind)))
+            .find(|(k, i, _)| {
+                !idx.is_empty() && *i == idx && (family(k) == family(&kind) || kind == "body")
+            })
+            .or_else(|| {
+                self.holders
+                    .iter()
+                    .find(|(k, _, _)| family(k) == family(&kind))
+            })
             .map(|(_, _, rect)| *rect)
     }
 
     /// A shape tree or group, back to front. `painted` is what has been
     /// drawn so far that something could lie on.
-    fn tree(&mut self, tree: &mut El, space: Space, base: Behind, painted: &mut Vec<(Rect, Behind)>) {
+    fn tree(
+        &mut self,
+        tree: &mut El,
+        space: Space,
+        base: Behind,
+        painted: &mut Vec<(Rect, Behind)>,
+    ) {
         for shape in tree.elements_mut() {
             match shape.local() {
                 "AlternateContent" => {
@@ -493,8 +551,11 @@ impl Painter<'_, '_> {
                 "grpSp" => {
                     let mut inner = space;
                     if let Some(x) = shape.path(&["grpSpPr", "xfrm"]) {
-                        if let (Some(out), Some(from)) = (rect_of(x, "off", "ext"), rect_of(x, "chOff", "chExt")) {
-                            let scale = |to: f64, of: f64| if of.abs() < 1.0 { 1.0 } else { to / of };
+                        if let (Some(out), Some(from)) =
+                            (rect_of(x, "off", "ext"), rect_of(x, "chOff", "chExt"))
+                        {
+                            let scale =
+                                |to: f64, of: f64| if of.abs() < 1.0 { 1.0 } else { to / of };
                             let (sx, sy) = (scale(out.w, from.w), scale(out.h, from.h));
                             inner = Space {
                                 sx: space.sx * sx,
@@ -509,7 +570,9 @@ impl Painter<'_, '_> {
                 "sp" | "cxnSp" | "pic" | "graphicFrame" if !is_decor(shape) => {
                     let rect = self.rect(shape, space);
                     let whole_page = shape.local() == "sp"
-                        && rect.is_some_and(|r| r.w >= self.page.0 * 0.97 && r.h >= self.page.1 * 0.97);
+                        && rect.is_some_and(|r| {
+                            r.w >= self.page.0 * 0.97 && r.h >= self.page.1 * 0.97
+                        });
                     let own = if shape.local() == "pic" {
                         Some(Behind::Picture)
                     } else {
@@ -518,7 +581,11 @@ impl Painter<'_, '_> {
                     let under = rect
                         .and_then(|r| {
                             let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-                            painted.iter().rev().find(|(p, _)| p.holds(x, y)).map(|(_, b)| *b)
+                            painted
+                                .iter()
+                                .rev()
+                                .find(|(p, _)| p.holds(x, y))
+                                .map(|(_, b)| *b)
                         })
                         .unwrap_or(base);
                     let at = At {
@@ -556,7 +623,8 @@ impl Painter<'_, '_> {
             }
             "solidFill" | "gradFill" | "pattFill" => self.colours_in(el, Use::Fill, at),
             "tbl" => self.table(el, at),
-            "blipFill" | "effectLst" | "effectDag" | "effectRef" | "highlight" | "extLst" | "sp3d" | "scene3d" => {}
+            "blipFill" | "effectLst" | "effectDag" | "effectRef" | "highlight" | "extLst"
+            | "sp3d" | "scene3d" => {}
             _ => {
                 for child in el.elements_mut() {
                     self.inside(child, at);
@@ -567,17 +635,23 @@ impl Painter<'_, '_> {
 
     fn table(&mut self, table: &mut El, at: At) {
         let props = table.child("tblPr");
-        let styled = props.and_then(|p| p.child("tableStyleId")).is_some_and(|style| {
-            let mut id = Vec::new();
-            style.write(&mut id);
-            let id = String::from_utf8_lossy(&id);
-            !UNPAINTED_TABLES.iter().any(|plain| id.contains(plain))
-        });
+        let styled = props
+            .and_then(|p| p.child("tableStyleId"))
+            .is_some_and(|style| {
+                let mut id = Vec::new();
+                style.write(&mut id);
+                let id = String::from_utf8_lossy(&id);
+                !UNPAINTED_TABLES.iter().any(|plain| id.contains(plain))
+            });
         let headed = props
             .and_then(|p| p.attr("firstRow"))
             .is_some_and(|v| v == "1" || v == "true");
         let first = self.restyling();
-        for (index, row) in table.elements_mut().filter(|e| e.local() == "tr").enumerate() {
+        for (index, row) in table
+            .elements_mut()
+            .filter(|e| e.local() == "tr")
+            .enumerate()
+        {
             for cell in row.elements_mut().filter(|e| e.local() == "tc") {
                 let filled = cell
                     .child("tcPr")
@@ -591,7 +665,11 @@ impl Painter<'_, '_> {
                     behind = if head { Behind::Strong } else { Behind::Page };
                     given = Some(if head { "accent1" } else { "lt2" });
                 }
-                let at = At { behind, whole_page: false, ..at };
+                let at = At {
+                    behind,
+                    whole_page: false,
+                    ..at
+                };
                 for child in cell.elements_mut() {
                     self.inside(child, at);
                 }
@@ -608,7 +686,14 @@ impl Painter<'_, '_> {
                 }
                 if behind != Behind::Picture {
                     if let Some(body) = cell.child_mut("txBody") {
-                        Self::give_colour(body, if behind == Behind::Strong { "lt1" } else { "dk1" });
+                        Self::give_colour(
+                            body,
+                            if behind == Behind::Strong {
+                                "lt1"
+                            } else {
+                                "dk1"
+                            },
+                        );
                     }
                 }
             }
@@ -655,7 +740,9 @@ struct Family {
 
 /// The built-in theme this document has, if it has one.
 pub(crate) fn current_theme(package: &Package, limits: &XmlLimits) -> Option<&'static DeckTheme> {
-    let master = related(package, PRESENTATION, "/slideMaster").into_iter().next()?;
+    let master = related(package, PRESENTATION, "/slideMaster")
+        .into_iter()
+        .next()?;
     let theme = related(package, &master, "/theme").into_iter().next()?;
     let doc = Doc::read(package.part(&theme)?.xml(limits).ok()?)?;
     theme_by_part_name(doc.root.attr("name")?)
@@ -671,10 +758,14 @@ fn own_page(root: &El, old: &Old<'_>) -> Option<(Behind, Rgb)> {
         if let Some(c) = old.solid(props) {
             return Some((Behind::Page, c));
         }
-        let stop = props.path(&["gradFill", "gsLst", "gs"])?.elements().next()?;
+        let stop = props
+            .path(&["gradFill", "gsLst", "gs"])?
+            .elements()
+            .next()?;
         return old.colour(stop).map(|c| (Behind::Page, c));
     }
-    old.colour(bg.child("bgRef")?.elements().next()?).map(|c| (Behind::Page, c))
+    old.colour(bg.child("bgRef")?.elements().next()?)
+        .map(|c| (Behind::Page, c))
 }
 
 fn holders_of(root: &El) -> Vec<(String, String, Rect)> {
@@ -692,7 +783,9 @@ fn holders_of(root: &El) -> Vec<(String, String, Rect)> {
 
 /// A background that is not a slide's own picture.
 fn clear_page(root: &mut El, keep_picture: bool) {
-    let Some(c_sld) = root.child_mut("cSld") else { return };
+    let Some(c_sld) = root.child_mut("cSld") else {
+        return;
+    };
     if keep_picture && c_sld.path(&["bg", "bgPr", "blipFill"]).is_some() {
         return;
     }
@@ -717,14 +810,24 @@ fn set_levels(list: &mut El, slot: &str, face: Option<&str>) {
         if level.child("defRPr").is_none() {
             level.insert_before(&["extLst"], El::new("a:defRPr", &[]));
         }
-        let Some(props) = level.child_mut("defRPr") else { continue };
+        let Some(props) = level.child_mut("defRPr") else {
+            continue;
+        };
         props.remove(&FILLS);
         props.insert_after(&["ln"], solid(slot));
         if let Some(face) = face {
             match props.child_mut("latin") {
                 Some(latin) => latin.set("typeface", face),
                 None => props.insert_before(
-                    &["ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "rtl", "extLst"],
+                    &[
+                        "ea",
+                        "cs",
+                        "sym",
+                        "hlinkClick",
+                        "hlinkMouseOver",
+                        "rtl",
+                        "extLst",
+                    ],
                     El::new("a:latin", &[("typeface", face)]),
                 ),
             }
@@ -737,23 +840,32 @@ fn design_master(root: &mut El, theme: &DeckTheme, page: (i64, i64)) {
         let fill = if theme.shaded {
             let stop = |pos, slot| El::new("a:gs", &[("pos", pos)]).with(scheme_colour(slot));
             El::new("a:gradFill", &[("rotWithShape", "1")])
-                .with(El::new("a:gsLst", &[]).with(stop("0", "lt1")).with(stop("100000", "lt2")))
+                .with(
+                    El::new("a:gsLst", &[])
+                        .with(stop("0", "lt1"))
+                        .with(stop("100000", "lt2")),
+                )
                 .with(El::new("a:lin", &[("ang", "5400000"), ("scaled", "0")]))
         } else {
             solid("lt1")
         };
         c_sld.remove(&["bg"]);
-        let props = El::new("p:bgPr", &[]).with(fill).with(El::new("a:effectLst", &[]));
+        let props = El::new("p:bgPr", &[])
+            .with(fill)
+            .with(El::new("a:effectLst", &[]));
         c_sld.insert_before(&["spTree"], El::new("p:bg", &[]).with(props));
 
         let mut top_id = 1u32;
         highest_id(c_sld, &mut top_id);
         if let Some(tree) = c_sld.child_mut("spTree") {
-            tree.children.retain(|n| !matches!(n, Node::El(e) if is_decor(e)));
+            tree.children
+                .retain(|n| !matches!(n, Node::El(e) if is_decor(e)));
             let mut at = tree
                 .children
                 .iter()
-                .rposition(|n| matches!(n, Node::El(e) if matches!(e.local(), "nvGrpSpPr" | "grpSpPr")))
+                .rposition(
+                    |n| matches!(n, Node::El(e) if matches!(e.local(), "nvGrpSpPr" | "grpSpPr")),
+                )
                 .map_or(0, |i| i + 1);
             for (number, piece) in (1u32..).zip(motif_pieces(theme.motif, page.0, page.1)) {
                 let id = top_id.saturating_add(number).to_string();
@@ -770,7 +882,10 @@ fn design_master(root: &mut El, theme: &DeckTheme, page: (i64, i64)) {
                             .with(El::new("a:off", &[("x", &x), ("y", &y)]))
                             .with(El::new("a:ext", &[("cx", &w), ("cy", &h)])),
                     )
-                    .with(El::new("a:prstGeom", &[("prst", piece.geom)]).with(El::new("a:avLst", &[])));
+                    .with(
+                        El::new("a:prstGeom", &[("prst", piece.geom)])
+                            .with(El::new("a:avLst", &[])),
+                    );
                 look = match piece.line {
                     Some(width) => look.with(El::new("a:noFill", &[])).with(
                         El::new("a:ln", &[("w", &width.to_string())]).with(solid(piece.slot)),
@@ -793,7 +908,12 @@ fn design_master(root: &mut El, theme: &DeckTheme, page: (i64, i64)) {
         }
     }
     if let Some(map) = root.child_mut("clrMap") {
-        for (name, slot) in [("bg1", "lt1"), ("tx1", "dk1"), ("bg2", "lt2"), ("tx2", "dk2")] {
+        for (name, slot) in [
+            ("bg1", "lt1"),
+            ("tx1", "dk1"),
+            ("bg2", "lt2"),
+            ("tx2", "dk2"),
+        ] {
             map.set(name, slot);
         }
         for slot in &SLOTS[4..] {
@@ -920,8 +1040,10 @@ pub(crate) fn themed_parts(
                 .and_then(|p| p.xml(limits).ok())
                 .ok_or_else(|| format!("{name} cannot be read as XML"))
         };
-        let scheme = read_color_scheme(tree(&theme_part)?).ok_or_else(|| format!("{theme_part} has no colours"))?;
-        let map = read_clr_map(tree(&master)?).ok_or_else(|| format!("{master} has no colour map"))?;
+        let scheme = read_color_scheme(tree(&theme_part)?)
+            .ok_or_else(|| format!("{theme_part} has no colours"))?;
+        let map =
+            read_clr_map(tree(&master)?).ok_or_else(|| format!("{master} has no colour map"))?;
         themes.insert(theme_part);
         let family = families.len();
         families.push(Family {
@@ -990,7 +1112,9 @@ pub(crate) fn themed_parts(
         let master_at = seen.get(&family.master).copied();
         let chain = [Some(job.part), job.layout, master_at];
         let map_of = |at: usize| {
-            let tree = package.part(&parts[at].name).and_then(|p| p.xml(limits).ok());
+            let tree = package
+                .part(&parts[at].name)
+                .and_then(|p| p.xml(limits).ok());
             effective_clr_map(tree, &family.map)
         };
         let map = match job.kind {
@@ -1000,13 +1124,25 @@ pub(crate) fn themed_parts(
         let found = chain.into_iter().flatten().find_map(|at| {
             let old = Old {
                 scheme: &family.scheme,
-                map: if at == job.part { map.clone() } else { map_of(at) },
+                map: if at == job.part {
+                    map.clone()
+                } else {
+                    map_of(at)
+                },
                 paper: (255, 255, 255),
             };
             let (behind, colour) = own_page(&parts[at].before.root, &old)?;
             // Only a slide's own picture is content; a design's is replaced.
-            let own_picture = behind == Behind::Picture && at == job.part && job.kind == Kind::Slide;
-            Some((if own_picture { Behind::Picture } else { Behind::Page }, colour))
+            let own_picture =
+                behind == Behind::Picture && at == job.part && job.kind == Kind::Slide;
+            Some((
+                if own_picture {
+                    Behind::Picture
+                } else {
+                    Behind::Page
+                },
+                colour,
+            ))
         });
         pages.push(found.unwrap_or((Behind::Page, (255, 255, 255))));
         maps.push(map);
@@ -1017,7 +1153,9 @@ pub(crate) fn themed_parts(
     let holders: Vec<Vec<(String, String, Rect)>> = jobs
         .iter()
         .map(|job| {
-            let mut all = job.layout.map_or_else(Vec::new, |at| holders_of(&parts[at].before.root));
+            let mut all = job
+                .layout
+                .map_or_else(Vec::new, |at| holders_of(&parts[at].before.root));
             if let Some(&at) = seen.get(&families[job.family].master) {
                 all.extend(holders_of(&parts[at].before.root));
             }
@@ -1092,7 +1230,11 @@ pub(crate) fn themed_parts(
                     .and_then(|at| drawn.get(at))
                     .cloned()
                     .unwrap_or_default(),
-                _ => job.layout.and_then(|at| drawn.get(&at)).cloned().unwrap_or_default(),
+                _ => job
+                    .layout
+                    .and_then(|at| drawn.get(&at))
+                    .cloned()
+                    .unwrap_or_default(),
             };
             let started = painted.len();
             if let Some(tree) = root.path_mut(&["cSld", "spTree"]) {

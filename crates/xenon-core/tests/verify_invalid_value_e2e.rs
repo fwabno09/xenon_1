@@ -247,7 +247,10 @@ fn verify_document_finds_a_real_invalid_xfrm_rot_on_the_correct_slide() {
         d.message
     );
 
-    let detail = d.detail.as_ref().expect("invalid-value always carries detail");
+    let detail = d
+        .detail
+        .as_ref()
+        .expect("invalid-value always carries detail");
     assert_eq!(detail_str(detail, "attr"), "a:xfrm");
     assert_eq!(
         detail_str(detail, "raw"),

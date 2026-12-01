@@ -1,12 +1,5 @@
 //! The shape-shadow edit path.
 
-use crate::emit::{EditKind, ShadowEdit, ShadowWrite, SoftEdgeEdit, emit_edited_part};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::background::parse_rgb_hex;
 use super::error::EditError;
 use super::fill::rgb_hex_bytes;
@@ -14,6 +7,13 @@ use super::group::FULL_CIRCLE_60K_LOCAL;
 use super::locate::find_shape;
 use super::package::reassemble_with_edited_part;
 use super::recording::shape_pr_node_path;
+use crate::emit::{emit_edited_part, EditKind, ShadowEdit, ShadowWrite, SoftEdgeEdit};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// One shape's outer-shadow edit request for
 /// [`set_shape_shadow_and_reserialize`] -- unlike [`ShapeFillEdit`](super::fill::ShapeFillEdit)'s own
@@ -258,30 +258,27 @@ pub fn set_shape_shadow_and_reserialize_recording(
         }
     };
 
-    let new_part_bytes =
-        emit_edited_part(
-            &tree,
-            &lifted,
-            shape_id,
-            &EditKind::ShapeEffects {
-                shadow: match write {
-                    Some(w) => ShadowEdit::Set(w),
-                    None => ShadowEdit::Clear,
-                },
-                // This op speaks only to the shadow. It used to rebuild
-                // `a:effectLst` from scratch, which silently dropped any
-                // other effect the shape carried; `Untouched` is what
-                // stops that.
-                soft_edge: SoftEdgeEdit::Untouched,
+    let new_part_bytes = emit_edited_part(
+        &tree,
+        &lifted,
+        shape_id,
+        &EditKind::ShapeEffects {
+            shadow: match write {
+                Some(w) => ShadowEdit::Set(w),
+                None => ShadowEdit::Clear,
             },
-        )
-        .ok_or_else(
-            || EditError::Internal {
-                detail: format!(
-                    "{part_name}: shape identity resolved during lookup but not during re-emit"
-                ),
-            },
-        )?;
+            // This op speaks only to the shadow. It used to rebuild
+            // `a:effectLst` from scratch, which silently dropped any
+            // other effect the shape carried; `Untouched` is what
+            // stops that.
+            soft_edge: SoftEdgeEdit::Untouched,
+        },
+    )
+    .ok_or_else(|| EditError::Internal {
+        detail: format!(
+            "{part_name}: shape identity resolved during lookup but not during re-emit"
+        ),
+    })?;
 
     let final_bytes = reassemble_with_edited_part(
         pptx_bytes,

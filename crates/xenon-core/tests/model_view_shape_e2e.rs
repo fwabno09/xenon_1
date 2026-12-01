@@ -103,12 +103,21 @@ struct IndependentResolution {
     fill: Option<(u8, u8, u8, u8)>,
 }
 
-fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectId) -> IndependentResolution {
+fn independently_resolve(
+    pptx_bytes: &[u8],
+    slide_part: &str,
+    object_id: ObjectId,
+) -> IndependentResolution {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
-    let package = Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("open the real package");
+    let package =
+        Package::open(pptx_bytes, &opc_limits, &xml_limits).expect("open the real package");
 
-    let slide_tree = package.part(slide_part).expect("real slide part exists").xml(&xml_limits).expect("real slide XML parses");
+    let slide_tree = package
+        .part(slide_part)
+        .expect("real slide part exists")
+        .xml(&xml_limits)
+        .expect("real slide XML parses");
     let mut diags = Vec::new();
     let lifted = lift_part(slide_tree, slide_part, &mut diags)
         .expect("lift succeeds")
@@ -125,7 +134,10 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectI
         let part = package.part(n)?;
         let tree = part.xml(&xml_limits).ok()?;
         let mut diags = Vec::new();
-        lift_part(tree, n, &mut diags).ok().flatten().map(|l| l.tree)
+        lift_part(tree, n, &mut diags)
+            .ok()
+            .flatten()
+            .map(|l| l.tree)
     });
     let master_name = layout_name.as_deref().and_then(|ln| {
         package
@@ -140,7 +152,10 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectI
         let part = package.part(n)?;
         let tree = part.xml(&xml_limits).ok()?;
         let mut diags = Vec::new();
-        lift_part(tree, n, &mut diags).ok().flatten().map(|l| l.tree)
+        lift_part(tree, n, &mut diags)
+            .ok()
+            .flatten()
+            .map(|l| l.tree)
     });
     let theme_name = master_name.as_deref().and_then(|m| {
         package
@@ -170,8 +185,8 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectI
         .and_then(read_color_scheme)
         .unwrap_or_default();
 
-    let (slide_w, slide_h) =
-        xenon_core::presentation::slide_size_emu(&package, &xml_limits).unwrap_or((
+    let (slide_w, slide_h) = xenon_core::presentation::slide_size_emu(&package, &xml_limits)
+        .unwrap_or((
             xenon_core::presentation::DEFAULT_SLIDE_W_EMU,
             xenon_core::presentation::DEFAULT_SLIDE_H_EMU,
         ));
@@ -187,15 +202,29 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectI
         .iter()
         .enumerate()
         .find(|(_, rs)| rs.id == object_id)
-        .map(|(i, rs)| (i, rs.local_off, rs.local_ext, rs.rot_60kdeg, rs.flip_h, rs.flip_v));
+        .map(|(i, rs)| {
+            (
+                i,
+                rs.local_off,
+                rs.local_ext,
+                rs.rot_60kdeg,
+                rs.flip_h,
+                rs.flip_v,
+            )
+        });
 
     // Find the same shape's own `p:spPr` bag to independently call
     // `resolve_shape_fill_full` -- a small, local recursive search over
     // the just-lifted tree (top-level only is enough for every real
     // fixture this file uses).
-    fn find<'a>(nodes: &'a [xenon_model::tree::ShapeNode], id: ObjectId) -> Option<&'a xenon_model::tree::Shape> {
+    fn find<'a>(
+        nodes: &'a [xenon_model::tree::ShapeNode],
+        id: ObjectId,
+    ) -> Option<&'a xenon_model::tree::Shape> {
         for n in nodes {
-            if let xenon_model::tree::ShapeNode::Shape(s) | xenon_model::tree::ShapeNode::Connector(s) = n {
+            if let xenon_model::tree::ShapeNode::Shape(s)
+            | xenon_model::tree::ShapeNode::Connector(s) = n
+            {
                 if s.id == id {
                     return Some(s);
                 }
@@ -206,8 +235,15 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str, object_id: ObjectI
     let empty_bag = UnknownBag::default();
     let fill = find(&lifted.tree.shapes, object_id).and_then(|shape| {
         let sp_pr_bag = shape.sp_pr.as_ref().map_or(&empty_bag, |sp| &sp.unknown);
-        resolve_shape_fill_full(&shape.unknown, sp_pr_bag, theme_raw, &clr_map, &scheme, None)
-            .map(|c| (c.r, c.g, c.b, c.a))
+        resolve_shape_fill_full(
+            &shape.unknown,
+            sp_pr_bag,
+            theme_raw,
+            &clr_map,
+            &scheme,
+            None,
+        )
+        .map(|c| (c.r, c.g, c.b, c.a))
     });
 
     IndependentResolution {
@@ -234,8 +270,14 @@ fn model_view_shape_matches_real_document_content_for_ascii_text_textbox() {
         .model_view(&format!(r#"{{"kind":"shape","object_id":"{object_id}"}}"#))
         .expect("query a real shape's object_id");
 
-    assert!(response.contains(r#""modelview_version":"0.1","kind":"shape""#), "{response}");
-    assert!(response.contains(&format!(r#""object_id":"{object_id}""#)), "{response}");
+    assert!(
+        response.contains(r#""modelview_version":"0.1","kind":"shape""#),
+        "{response}"
+    );
+    assert!(
+        response.contains(&format!(r#""object_id":"{object_id}""#)),
+        "{response}"
+    );
     assert!(response.contains(r#""cnvpr_id":2"#), "{response}");
     assert!(response.contains(r#""name":"TextBox 1""#), "{response}");
     assert!(response.contains(r#""placeholder":null"#), "{response}");
@@ -254,7 +296,10 @@ fn model_view_shape_matches_real_document_content_for_ascii_text_textbox() {
         "an explicit <a:noFill/> resolves to nothing at this scope: {response}"
     );
     assert!(response.contains(r#""has_text":true"#), "{response}");
-    assert!(response.contains(r#""z_index":0"#), "the only shape on the slide: {response}");
+    assert!(
+        response.contains(r#""z_index":0"#),
+        "the only shape on the slide: {response}"
+    );
     assert!(response.contains(r#""diagnostic_ids":[]"#), "{response}");
     assert!(
         response.contains(r#""source":{"part":"/ppt/slides/slide1.xml"}"#),
@@ -290,7 +335,8 @@ fn model_view_shape_matches_real_document_content_for_ascii_text_textbox() {
 /// `z_index` reflects the resolved scene's own position, not raw document
 /// order (document order would have called it z_index 1).
 #[test]
-fn model_view_shape_reports_null_xfrm_for_an_orphaned_placeholder_and_correct_z_index_for_its_sibling() {
+fn model_view_shape_reports_null_xfrm_for_an_orphaned_placeholder_and_correct_z_index_for_its_sibling(
+) {
     let bytes = corpus_pptx("anim-timing.pptx");
     let slide_part = "/ppt/slides/slide1.xml";
 
@@ -300,7 +346,10 @@ fn model_view_shape_reports_null_xfrm_for_an_orphaned_placeholder_and_correct_z_
     let title_response = engine
         .model_view(&format!(r#"{{"kind":"shape","object_id":"{title_id}"}}"#))
         .expect("query the orphaned title placeholder");
-    assert!(title_response.contains(r#""name":"Title 1""#), "{title_response}");
+    assert!(
+        title_response.contains(r#""name":"Title 1""#),
+        "{title_response}"
+    );
     assert!(
         title_response.contains(r#""placeholder":{"type":"title","idx":null}"#),
         "{title_response}"
@@ -313,14 +362,23 @@ fn model_view_shape_reports_null_xfrm_for_an_orphaned_placeholder_and_correct_z_
         title_response.contains(r#""z_index":null"#),
         "xfrm and z_index must be null together: {title_response}"
     );
-    assert!(title_response.contains(r#""has_text":true"#), "{title_response}");
+    assert!(
+        title_response.contains(r#""has_text":true"#),
+        "{title_response}"
+    );
 
     let rect_id = expected_shape_id(slide_part, 3);
     let rect_response = engine
         .model_view(&format!(r#"{{"kind":"shape","object_id":"{rect_id}"}}"#))
         .expect("query the real Rectangle 2 shape");
-    assert!(rect_response.contains(r#""name":"Rectangle 2""#), "{rect_response}");
-    assert!(rect_response.contains(r#""placeholder":null"#), "{rect_response}");
+    assert!(
+        rect_response.contains(r#""name":"Rectangle 2""#),
+        "{rect_response}"
+    );
+    assert!(
+        rect_response.contains(r#""placeholder":null"#),
+        "{rect_response}"
+    );
     assert!(
         rect_response.contains(
             r#""xfrm":{"off":{"x":1000000,"y":3000000},"ext":{"cx":2000000,"cy":1000000},"rot_60kdeg":0,"flip_h":false,"flip_v":false,"provenance":"slide"}"#
@@ -349,7 +407,14 @@ fn model_view_shape_reports_null_xfrm_for_an_orphaned_placeholder_and_correct_z_
         independently_resolve(&bytes, slide_part, ObjectId::derive_shape(slide_part, 3));
     assert_eq!(
         independent_rect.resolved_shape,
-        Some((0, (1_000_000, 3_000_000), (2_000_000, 1_000_000), 0, false, false))
+        Some((
+            0,
+            (1_000_000, 3_000_000),
+            (2_000_000, 1_000_000),
+            0,
+            false,
+            false
+        ))
     );
 }
 
@@ -378,7 +443,8 @@ fn model_view_shape_inherits_xfrm_from_the_real_matching_layout_placeholder() {
     );
     assert!(response.contains(r#""z_index":0"#), "{response}");
 
-    let independent = independently_resolve(&bytes, slide_part, ObjectId::derive_shape(slide_part, 2));
+    let independent =
+        independently_resolve(&bytes, slide_part, ObjectId::derive_shape(slide_part, 2));
     assert_eq!(
         independent.resolved_shape,
         Some((0, (914400, 457200), (10363200, 1143000), 0, false, false))
@@ -411,7 +477,11 @@ fn model_view_shape_diagnostic_ids_matches_a_real_off_slide_finding_on_this_shap
     // applied here to the *real, already-authored* shape instead of a
     // freshly-inserted one, so its ObjectId is the same one `model_view`
     // computes for the un-mutated fixture.
-    let mutated = xml.replacen(r#"<a:off x="914400" y="914400"/>"#, r#"<a:off x="-9144000" y="914400"/>"#, 1);
+    let mutated = xml.replacen(
+        r#"<a:off x="914400" y="914400"/>"#,
+        r#"<a:off x="-9144000" y="914400"/>"#,
+        1,
+    );
     assert_ne!(mutated, xml, "the injection must actually change the bytes");
     let derived = with_replaced_member(&original, slide_part_raw, mutated.into_bytes());
 
@@ -451,8 +521,14 @@ fn model_view_shape_diagnostic_ids_matches_a_real_off_slide_finding_on_this_shap
     // silently treat a two-element array as one comma-glued id; splitting
     // on `,` at this flat (no nested braces/brackets) array level avoids
     // that.
-    let ids_start = response.find(r#""diagnostic_ids":["#).expect("diagnostic_ids array") + r#""diagnostic_ids":["#.len();
-    let ids_end = response[ids_start..].find(']').expect("diagnostic_ids array close") + ids_start;
+    let ids_start = response
+        .find(r#""diagnostic_ids":["#)
+        .expect("diagnostic_ids array")
+        + r#""diagnostic_ids":["#.len();
+    let ids_end = response[ids_start..]
+        .find(']')
+        .expect("diagnostic_ids array close")
+        + ids_start;
     let ids_json = &response[ids_start..ids_end];
     assert!(!ids_json.is_empty(), "{response}");
     let ids: Vec<&str> = ids_json.split(',').map(|s| s.trim_matches('"')).collect();

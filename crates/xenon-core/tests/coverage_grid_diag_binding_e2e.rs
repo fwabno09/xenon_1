@@ -57,8 +57,7 @@ fn open_fixture(bytes: &[u8]) -> Engine {
 
 fn load_grid() -> Grid {
     let path = workspace_root().join("tools").join("coverage-grid.json");
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     parse_grid(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
@@ -79,9 +78,7 @@ fn diagnostic_classes_from_ir_json(ir_json: &str) -> Vec<String> {
         .map(|d| {
             d.get("class")
                 .and_then(JsonValue::as_str)
-                .unwrap_or_else(|| {
-                    panic!("diagnostic entry missing string \"class\": {ir_json}")
-                })
+                .unwrap_or_else(|| panic!("diagnostic entry missing string \"class\": {ir_json}"))
                 .to_string()
         })
         .collect()

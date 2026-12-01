@@ -477,9 +477,13 @@ fn abstain_diagnostic(run: &ContrastRun, slide: u32, reason: AbstainReason) -> D
         ("reason".to_string(), JsonValue::str(reason.as_str())),
     ];
     let message = match reason {
-        AbstainReason::GradientBackground => "contrast not scored: effective background is a gradient",
+        AbstainReason::GradientBackground => {
+            "contrast not scored: effective background is a gradient"
+        }
         AbstainReason::ImageBackground => "contrast not scored: effective background is an image",
-        AbstainReason::PatternBackground => "contrast not scored: effective background is a pattern",
+        AbstainReason::PatternBackground => {
+            "contrast not scored: effective background is a pattern"
+        }
         AbstainReason::TransparentStack => {
             "contrast not scored: no opaque fill resolves beneath this text"
         }
@@ -507,7 +511,11 @@ fn scored_diagnostic(run: &ContrastRun, slide: u32, bg: ResolvedColor) -> Option
         return None;
     }
 
-    let wcag_label = if large { "AA-large-text" } else { "AA-normal-text" };
+    let wcag_label = if large {
+        "AA-large-text"
+    } else {
+        "AA-normal-text"
+    };
     let mut detail = vec![
         ("fg".to_string(), JsonValue::str(hex_color(run.color))),
         ("bg".to_string(), JsonValue::str(hex_color(bg))),
@@ -527,10 +535,7 @@ fn scored_diagnostic(run: &ContrastRun, slide: u32, bg: ResolvedColor) -> Option
     // own top-of-file doc comment).
     if below_min_size {
         detail.push(("below_min_size".to_string(), JsonValue::Bool(true)));
-        detail.push((
-            "size_centipt".to_string(),
-            JsonValue::Int(run.size_centipt),
-        ));
+        detail.push(("size_centipt".to_string(), JsonValue::Int(run.size_centipt)));
         detail.push((
             "min_size_floor_centipt".to_string(),
             JsonValue::Int(MIN_LEGIBLE_SIZE_CENTIPT),
@@ -654,7 +659,10 @@ mod tests {
 
     #[test]
     fn wcag_ratio_of_a_color_against_itself_is_exactly_one_to_one() {
-        assert_eq!(wcag_ratio_x100(rgb(0x44, 0x72, 0xC4), rgb(0x44, 0x72, 0xC4)), 100);
+        assert_eq!(
+            wcag_ratio_x100(rgb(0x44, 0x72, 0xC4), rgb(0x44, 0x72, 0xC4)),
+            100
+        );
     }
 
     #[test]
@@ -681,7 +689,10 @@ mod tests {
         // exactly. See this module's own top-of-file doc comment
         // (contradiction 3) for the full accounting; this test pins the
         // independently-verified value, not the spec table's.
-        assert_eq!(wcag_ratio_x100(rgb(0xB9, 0xB9, 0xB9), rgb(0xFF, 0xFF, 0xFF)), 196);
+        assert_eq!(
+            wcag_ratio_x100(rgb(0xB9, 0xB9, 0xB9), rgb(0xFF, 0xFF, 0xFF)),
+            196
+        );
     }
 
     // --------------------------------------------------- gradient_mean_color
@@ -689,14 +700,24 @@ mod tests {
     #[test]
     fn gradient_mean_of_two_stops_is_the_plain_unweighted_average() {
         let stops = vec![
-            ResolvedGradientStop { pos: 0, color: rgb(0, 0, 0) },
-            ResolvedGradientStop { pos: 100_000, color: rgb(100, 200, 250) },
+            ResolvedGradientStop {
+                pos: 0,
+                color: rgb(0, 0, 0),
+            },
+            ResolvedGradientStop {
+                pos: 100_000,
+                color: rgb(100, 200, 250),
+            },
         ];
         // Span midpoint 50000 is equidistant from both stops -- either
         // order of "the two nearest" is this exact same pair (there are
         // only two stops total), so the mean is unambiguous.
         let mean = gradient_mean_color(&stops, (0, 100_000)).expect("2 stops resolve");
-        assert_eq!(mean, rgb(50, 100, 125), "plain mean, not a position-weighted lerp");
+        assert_eq!(
+            mean,
+            rgb(50, 100, 125),
+            "plain mean, not a position-weighted lerp"
+        );
     }
 
     #[test]
@@ -704,17 +725,33 @@ mod tests {
         // Three stops; span midpoint sits at 20, closest to stops at 10
         // and 30 -- the far stop at 90 must be excluded from the mean.
         let stops = vec![
-            ResolvedGradientStop { pos: 10, color: rgb(200, 0, 0) },
-            ResolvedGradientStop { pos: 30, color: rgb(0, 200, 0) },
-            ResolvedGradientStop { pos: 90, color: rgb(0, 0, 200) },
+            ResolvedGradientStop {
+                pos: 10,
+                color: rgb(200, 0, 0),
+            },
+            ResolvedGradientStop {
+                pos: 30,
+                color: rgb(0, 200, 0),
+            },
+            ResolvedGradientStop {
+                pos: 90,
+                color: rgb(0, 0, 200),
+            },
         ];
         let mean = gradient_mean_color(&stops, (20, 20)).expect("3 stops resolve");
-        assert_eq!(mean, rgb(100, 100, 0), "the far stop must not influence the mean");
+        assert_eq!(
+            mean,
+            rgb(100, 100, 0),
+            "the far stop must not influence the mean"
+        );
     }
 
     #[test]
     fn gradient_mean_of_fewer_than_two_stops_is_none() {
-        let stops = vec![ResolvedGradientStop { pos: 0, color: rgb(1, 2, 3) }];
+        let stops = vec![ResolvedGradientStop {
+            pos: 0,
+            color: rgb(1, 2, 3),
+        }];
         assert_eq!(gradient_mean_color(&stops, (0, 100_000)), None);
     }
 
@@ -738,8 +775,8 @@ mod tests {
         // opaque) -> group fill (not opaque either) -> slide bg (opaque,
         // wins).
         let layers = vec![
-            BackgroundFill::None, // shape: a:noFill
-            BackgroundFill::Solid(rgba(1, 2, 3, 0)), // group: fully transparent solid
+            BackgroundFill::None,                      // shape: a:noFill
+            BackgroundFill::Solid(rgba(1, 2, 3, 0)),   // group: fully transparent solid
             BackgroundFill::Solid(rgb(255, 255, 255)), // slide bg
         ];
         assert_eq!(
@@ -750,7 +787,10 @@ mod tests {
 
     #[test]
     fn walk_abstains_on_a_fully_transparent_stack() {
-        let layers = vec![BackgroundFill::None, BackgroundFill::Solid(rgba(9, 9, 9, 0))];
+        let layers = vec![
+            BackgroundFill::None,
+            BackgroundFill::Solid(rgba(9, 9, 9, 0)),
+        ];
         assert_eq!(
             effective_background(&layers, (0, 100_000)),
             EffectiveBackground::Abstain(AbstainReason::TransparentStack)
@@ -759,7 +799,10 @@ mod tests {
 
     #[test]
     fn walk_abstains_unconditionally_on_an_image_fill() {
-        let layers = vec![BackgroundFill::Image, BackgroundFill::Solid(rgb(255, 255, 255))];
+        let layers = vec![
+            BackgroundFill::Image,
+            BackgroundFill::Solid(rgb(255, 255, 255)),
+        ];
         assert_eq!(
             effective_background(&layers, (0, 100_000)),
             EffectiveBackground::Abstain(AbstainReason::ImageBackground)
@@ -781,8 +824,14 @@ mod tests {
         // DX-REQ-15 reduces a resolvable gradient to a color rather than
         // abstaining.
         let layers = vec![BackgroundFill::Gradient(vec![
-            ResolvedGradientStop { pos: 0, color: rgb(0, 0, 0) },
-            ResolvedGradientStop { pos: 100_000, color: rgb(255, 255, 255) },
+            ResolvedGradientStop {
+                pos: 0,
+                color: rgb(0, 0, 0),
+            },
+            ResolvedGradientStop {
+                pos: 100_000,
+                color: rgb(255, 255, 255),
+            },
         ])];
         assert_eq!(
             effective_background(&layers, (0, 100_000)),
@@ -806,14 +855,23 @@ mod tests {
 
     #[test]
     fn eighteen_point_regular_text_gets_the_large_text_threshold() {
-        assert_eq!(contrast_threshold_x100(1800, false), AA_LARGE_THRESHOLD_X100);
-        assert_eq!(contrast_threshold_x100(1799, false), AA_NORMAL_THRESHOLD_X100);
+        assert_eq!(
+            contrast_threshold_x100(1800, false),
+            AA_LARGE_THRESHOLD_X100
+        );
+        assert_eq!(
+            contrast_threshold_x100(1799, false),
+            AA_NORMAL_THRESHOLD_X100
+        );
     }
 
     #[test]
     fn fourteen_point_bold_text_gets_the_large_text_threshold_but_regular_does_not() {
         assert_eq!(contrast_threshold_x100(1400, true), AA_LARGE_THRESHOLD_X100);
-        assert_eq!(contrast_threshold_x100(1400, false), AA_NORMAL_THRESHOLD_X100);
+        assert_eq!(
+            contrast_threshold_x100(1400, false),
+            AA_NORMAL_THRESHOLD_X100
+        );
     }
 
     // ------------------------------------------------------- detect_contrast
@@ -828,7 +886,10 @@ mod tests {
             vec![BackgroundFill::Solid(rgb(255, 255, 255))],
         )];
         let out = detect_contrast(&runs, 1);
-        assert!(out.is_empty(), "21:1 black-on-white must never be flagged: {out:?}");
+        assert!(
+            out.is_empty(),
+            "21:1 black-on-white must never be flagged: {out:?}"
+        );
     }
 
     #[test]
@@ -897,7 +958,10 @@ mod tests {
             false,
             vec![BackgroundFill::Solid(rgb(255, 255, 255))],
         )];
-        assert!(detect_contrast(&runs, 1).is_empty(), "9pt exactly meets the floor (strict <)");
+        assert!(
+            detect_contrast(&runs, 1).is_empty(),
+            "9pt exactly meets the floor (strict <)"
+        );
     }
 
     #[test]
@@ -916,7 +980,13 @@ mod tests {
             (AA_LARGE_THRESHOLD_X100..AA_NORMAL_THRESHOLD_X100).contains(&ratio),
             "fixture sanity: ratio {ratio} must sit strictly between the two thresholds"
         );
-        let runs = [run("large", fg, 2400, true, vec![BackgroundFill::Solid(bg)])];
+        let runs = [run(
+            "large",
+            fg,
+            2400,
+            true,
+            vec![BackgroundFill::Solid(bg)],
+        )];
         assert!(
             detect_contrast(&runs, 1).is_empty(),
             "large text at {ratio}:1 must pass the relaxed 3:1 bar"
@@ -931,10 +1001,23 @@ mod tests {
         // not just the reported number.
         let fg = rgb(0x80, 0x80, 0x80);
         let bg = rgb(0xFF, 0xFF, 0xFF);
-        let runs = [run("normal", fg, 1200, false, vec![BackgroundFill::Solid(bg)])];
+        let runs = [run(
+            "normal",
+            fg,
+            1200,
+            false,
+            vec![BackgroundFill::Solid(bg)],
+        )];
         let out = detect_contrast(&runs, 1);
-        assert_eq!(out.len(), 1, "the identical colors must now fail at normal size: {out:?}");
-        assert_eq!(detail_of(&out[0], "wcag"), &JsonValue::str("AA-normal-text"));
+        assert_eq!(
+            out.len(),
+            1,
+            "the identical colors must now fail at normal size: {out:?}"
+        );
+        assert_eq!(
+            detail_of(&out[0], "wcag"),
+            &JsonValue::str("AA-normal-text")
+        );
     }
 
     #[test]
@@ -1007,8 +1090,14 @@ mod tests {
             1200,
             false,
             vec![BackgroundFill::Gradient(vec![
-                ResolvedGradientStop { pos: 0, color: rgb(0, 0, 0) },
-                ResolvedGradientStop { pos: 100_000, color: rgb(255, 255, 255) },
+                ResolvedGradientStop {
+                    pos: 0,
+                    color: rgb(0, 0, 0),
+                },
+                ResolvedGradientStop {
+                    pos: 100_000,
+                    color: rgb(255, 255, 255),
+                },
             ])],
         )];
         let out = detect_contrast(&runs, 1);
@@ -1028,7 +1117,13 @@ mod tests {
     #[test]
     fn multiple_runs_each_get_their_own_independent_verdict() {
         let runs = [
-            run("ok", rgb(0, 0, 0), 1200, false, vec![BackgroundFill::Solid(rgb(255, 255, 255))]),
+            run(
+                "ok",
+                rgb(0, 0, 0),
+                1200,
+                false,
+                vec![BackgroundFill::Solid(rgb(255, 255, 255))],
+            ),
             run(
                 "bad",
                 rgb(0xB9, 0xB9, 0xB9),
@@ -1038,7 +1133,11 @@ mod tests {
             ),
         ];
         let out = detect_contrast(&runs, 1);
-        assert_eq!(out.len(), 1, "only the low-contrast run should be flagged: {out:?}");
+        assert_eq!(
+            out.len(),
+            1,
+            "only the low-contrast run should be flagged: {out:?}"
+        );
         assert_eq!(out[0].object_id, ObjectId::from_key("bad"));
     }
 }

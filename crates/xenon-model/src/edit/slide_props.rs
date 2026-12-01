@@ -1,14 +1,14 @@
 //! Slide-level edit paths: the slide size, whether a slide is shown, and
 //! its name.
 
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::notes::open_part_tree;
 use super::package::reassemble_with_edited_part;
 use super::slide_add::{find_child_by_local_name, find_part_entry};
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// The slide sizes PowerPoint itself writes, and the `p:sldSz@type` it
 /// writes with each — **asked of the application, not recalled.**
@@ -105,7 +105,10 @@ pub fn set_slide_size_and_reserialize_recording(
             b"cx" as &[u8],
             crate::emit::AttrEdit::Set(cx_emu.to_string().into_bytes()),
         ),
-        (b"cy", crate::emit::AttrEdit::Set(cy_emu.to_string().into_bytes())),
+        (
+            b"cy",
+            crate::emit::AttrEdit::Set(cy_emu.to_string().into_bytes()),
+        ),
         (
             b"type",
             match size_type {

@@ -358,7 +358,10 @@ fn an_op_outside_the_op_set_is_a_usage_error_naming_the_unknown_op() {
         out.to_str().expect("utf8 path"),
         "--json",
     ]);
-    assert!(!out.exists(), "a refused --json run must not write output either");
+    assert!(
+        !out.exists(),
+        "a refused --json run must not write output either"
+    );
     let record = String::from_utf8_lossy(&json_run.stdout);
     let listed = record
         .split_once(r#""supported_ops":["#)
@@ -637,10 +640,7 @@ fn json_mode_rejected_transaction_emits_an_error_0_1_record_on_stdout_exit_2() {
     assert_eq!(exit_code(&output), 2);
     assert!(!out.exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("E_MUTATION_REJECTED"),
-        "got: {stderr:?}"
-    );
+    assert!(stderr.contains("E_MUTATION_REJECTED"), "got: {stderr:?}");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -655,7 +655,10 @@ fn json_mode_rejected_transaction_emits_an_error_0_1_record_on_stdout_exit_2() {
         doc.starts_with(r#"{"error_version":"0.1","code":"#),
         "must be the real error-0.1 envelope, got: {doc:?}"
     );
-    assert!(doc.contains(r#""name":"E_MUTATION_REJECTED""#), "got: {doc:?}");
+    assert!(
+        doc.contains(r#""name":"E_MUTATION_REJECTED""#),
+        "got: {doc:?}"
+    );
 }
 
 /// v1.9 exit-code matrix, slot 4: `FILE` itself could not be read, so the

@@ -232,17 +232,20 @@ pub(crate) fn parse_list_pagination(query_json: &str) -> Result<ListPagination, 
         match extract_top_level_integer(query_json, "offset").map_err(|r| query_error(&r))? {
             None => 0,
             Some(n) => usize::try_from(n).map_err(|_| {
-                query_error(&format!("\"offset\" must be a non-negative integer, got {n}"))
+                query_error(&format!(
+                    "\"offset\" must be a non-negative integer, got {n}"
+                ))
             })?,
         };
 
-    let limit =
-        match extract_top_level_integer(query_json, "limit").map_err(|r| query_error(&r))? {
-            None => None,
-            Some(n) => Some(usize::try_from(n).map_err(|_| {
-                query_error(&format!("\"limit\" must be a non-negative integer, got {n}"))
-            })?),
-        };
+    let limit = match extract_top_level_integer(query_json, "limit").map_err(|r| query_error(&r))? {
+        None => None,
+        Some(n) => Some(usize::try_from(n).map_err(|_| {
+            query_error(&format!(
+                "\"limit\" must be a non-negative integer, got {n}"
+            ))
+        })?),
+    };
 
     Ok(ListPagination { offset, limit })
 }
@@ -666,9 +669,10 @@ impl SlideBackgroundView {
     };
 
     fn json(self) -> String {
-        let srgb = self
-            .srgb
-            .map_or_else(|| "null".to_string(), |(r, g, b)| format!("\"{r:02X}{g:02X}{b:02X}\""));
+        let srgb = self.srgb.map_or_else(
+            || "null".to_string(),
+            |(r, g, b)| format!("\"{r:02X}{g:02X}{b:02X}\""),
+        );
         format!("{{\"kind\":{},\"srgb\":{srgb}}}", json_string(self.kind))
     }
 }
@@ -775,7 +779,9 @@ pub(crate) fn slide_response_json(
         }
         shapes_json.push_str(&shape_node_summary_json(node));
     }
-    let name_json = identity.name.map_or_else(|| "null".to_string(), json_string);
+    let name_json = identity
+        .name
+        .map_or_else(|| "null".to_string(), json_string);
     let transition_json = transition.map_or_else(|| "null".to_string(), transition_json);
     let notes_json = notes.map_or_else(|| "null".to_string(), json_string);
     let background_json = background.json();
@@ -911,8 +917,7 @@ fn severity_from_str(s: &str) -> Option<Severity> {
 /// reuses [`query_error`] exactly as a malformed envelope or an
 /// unrecognized `"kind"` string already does.
 pub(crate) fn parse_diagnostics_filter(query_json: &str) -> Result<DiagnosticsFilter, XnError> {
-    let slide = match extract_top_level_integer(query_json, "slide").map_err(|r| query_error(&r))?
-    {
+    let slide = match extract_top_level_integer(query_json, "slide").map_err(|r| query_error(&r))? {
         None => None,
         Some(n) => Some(u32::try_from(n).map_err(|_| {
             query_error(&format!(
@@ -921,8 +926,7 @@ pub(crate) fn parse_diagnostics_filter(query_json: &str) -> Result<DiagnosticsFi
         })?),
     };
 
-    let class = match extract_top_level_string(query_json, "class").map_err(|r| query_error(&r))?
-    {
+    let class = match extract_top_level_string(query_json, "class").map_err(|r| query_error(&r))? {
         None => None,
         Some(s) => Some(
             DiagnosticClass::ALL
@@ -936,16 +940,15 @@ pub(crate) fn parse_diagnostics_filter(query_json: &str) -> Result<DiagnosticsFi
         ),
     };
 
-    let min_severity = match extract_top_level_string(query_json, "min_severity")
-        .map_err(|r| query_error(&r))?
-    {
-        None => None,
-        Some(s) => Some(severity_from_str(&s).ok_or_else(|| {
-            query_error(&format!(
-                "\"min_severity\" {s:?} is not a recognized severity"
-            ))
-        })?),
-    };
+    let min_severity =
+        match extract_top_level_string(query_json, "min_severity").map_err(|r| query_error(&r))? {
+            None => None,
+            Some(s) => Some(severity_from_str(&s).ok_or_else(|| {
+                query_error(&format!(
+                    "\"min_severity\" {s:?} is not a recognized severity"
+                ))
+            })?),
+        };
 
     // The shared list-kind pagination pair, now parsed by the one parser
     // every list kind uses ([`parse_list_pagination`]'s own doc comment)
@@ -1397,7 +1400,9 @@ pub(crate) fn shape_response_json(
     // "bounds" is the upright box round that.
     let placed_json = placed.map_or_else(
         || "null".to_string(),
-        |(x, y, cx, cy, rot)| format!("{{\"x\":{x},\"y\":{y},\"cx\":{cx},\"cy\":{cy},\"rot_60kdeg\":{rot}}}"),
+        |(x, y, cx, cy, rot)| {
+            format!("{{\"x\":{x},\"y\":{y},\"cx\":{cx},\"cy\":{cy},\"rot_60kdeg\":{rot}}}")
+        },
     );
     // "crop": a picture's `a:srcRect`, each side in thousandths of a
     // percent of the image, inward from that edge; null for anything
@@ -2087,10 +2092,7 @@ mod tests {
     fn find_shape_by_id_recurses_into_nested_groups() {
         let target = bare_shape("slide#inner", 7, "Inner");
         let target_hex = target.id.to_hex();
-        let inner_group = bare_group(
-            "slide#g2",
-            vec![ShapeNode::Shape(target)],
-        );
+        let inner_group = bare_group("slide#g2", vec![ShapeNode::Shape(target)]);
         let outer_group = bare_group("slide#g1", vec![ShapeNode::Group(inner_group)]);
         let nodes = vec![ShapeNode::Group(outer_group)];
         match find_shape_by_id(&nodes, &target_hex) {
@@ -2197,10 +2199,7 @@ mod tests {
         let geom = shape_geometry_from_sp_pr_bag(&bag);
         assert_eq!(
             geom.adjust,
-            vec![
-                ("adj1".to_string(), 100),
-                ("adj2".to_string(), 200)
-            ]
+            vec![("adj1".to_string(), 100), ("adj2".to_string(), 200)]
         );
     }
 
@@ -2230,10 +2229,7 @@ mod tests {
     #[test]
     fn geometry_skips_unrelated_bag_entries() {
         let mut bag = UnknownBag::default();
-        bag.push(
-            xenon_xml::emit::Anchor::AtStart,
-            br#"<a:noFill/>"#.to_vec(),
-        );
+        bag.push(xenon_xml::emit::Anchor::AtStart, br#"<a:noFill/>"#.to_vec());
         bag.push(
             xenon_xml::emit::Anchor::AtEnd,
             br#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#.to_vec(),
@@ -2278,7 +2274,21 @@ mod tests {
             provenance: "none".to_string(),
         };
         let json = shape_response_json(
-            "abc123", 2, "Orphan", false, None, None, None, None, None, None, &geom, &fill, false, None, &[],
+            "abc123",
+            2,
+            "Orphan",
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &geom,
+            &fill,
+            false,
+            None,
+            &[],
             "/ppt/slides/slide1.xml",
         );
         assert!(json.contains("\"xfrm\":null"));
@@ -2441,7 +2451,10 @@ mod tests {
         );
         assert!(json.contains("\"runs\":[]"), "{json}");
         // The bullet is reported in the words `set_paragraph_bullet` takes.
-        assert!(json.contains("\"runs\":[],\"bullet\":{\"char\":\"\u{2022}\"}}"), "{json}");
+        assert!(
+            json.contains("\"runs\":[],\"bullet\":{\"char\":\"\u{2022}\"}}"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -2465,9 +2478,15 @@ mod tests {
                 },
             ],
         );
-        assert!(json.contains("\"bullet\":{\"auto_num\":\"arabicPeriod\"}"), "{json}");
+        assert!(
+            json.contains("\"bullet\":{\"auto_num\":\"arabicPeriod\"}"),
+            "{json}"
+        );
         let first = json.find("\"index\":0").expect("first paragraph present");
         let second = json.find("\"index\":1").expect("second paragraph present");
-        assert!(first < second, "paragraphs must stay in document order: {json}");
+        assert!(
+            first < second,
+            "paragraphs must stay in document order: {json}"
+        );
     }
 }

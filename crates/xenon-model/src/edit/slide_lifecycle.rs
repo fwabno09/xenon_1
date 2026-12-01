@@ -1,16 +1,24 @@
 //! The slide-lifecycle path: deleting, reordering and duplicating slides.
 
-use crate::{content_types, rels};
+use super::error::EditError;
+use super::notes::{
+    mint_next_part_number, new_rels_xml, owned_notes_page, read_part_opt, rel_of_type,
+    relative_target, rels_rows_of, retarget_relationship, NOTES_SLIDE_CONTENT_TYPE,
+};
+use super::slide_add::{
+    find_child_by_local_name, find_part_entry, local_name, max_numeric_rid, max_sldid,
+    mint_next_slide_number, root_ns_prefix, SLIDE_CONTENT_TYPE,
+};
+use super::title::rels_part_name;
 use crate::lift::{NS_PML, NS_REL};
+use crate::{content_types, rels};
 use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, PartInventory, read_inventory, read_member_bytes, read_member_raw_bytes};
-use xenon_opc::writer::{RawMember, compress_member, write_zip};
+use xenon_opc::container::{
+    read_inventory, read_member_bytes, read_member_raw_bytes, OpcLimits, PartInventory,
+};
+use xenon_opc::writer::{compress_member, write_zip, RawMember};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
-use super::error::EditError;
-use super::notes::{NOTES_SLIDE_CONTENT_TYPE, mint_next_part_number, new_rels_xml, owned_notes_page, read_part_opt, rel_of_type, relative_target, rels_rows_of, retarget_relationship};
-use super::slide_add::{SLIDE_CONTENT_TYPE, find_child_by_local_name, find_part_entry, local_name, max_numeric_rid, max_sldid, mint_next_slide_number, root_ns_prefix};
-use super::title::rels_part_name;
 
 /// One `p:sldId` entry, resolved.
 ///
@@ -523,7 +531,9 @@ pub fn duplicate_slide_and_reserialize_recording(
     let mut copy_rels_xml = source_rels_xml.clone();
     let mut notes_copy: Option<(String, Vec<u8>, String, Vec<u8>)> = None;
     let source_rows = rels_rows_of(pptx_bytes, &inventory, &opc_limits, &source.part_name)?;
-    if let Some((notes_rid, notes_part)) = rel_of_type(&source_rows, &source.part_name, "/notesSlide") {
+    if let Some((notes_rid, notes_part)) =
+        rel_of_type(&source_rows, &source.part_name, "/notesSlide")
+    {
         if let Some(notes_xml) = read_part_opt(pptx_bytes, &inventory, &opc_limits, &notes_part)? {
             let num = mint_next_part_number(&inventory, "/ppt/notesSlides/notesSlide");
             let copy = format!("/ppt/notesSlides/notesSlide{num}.xml");

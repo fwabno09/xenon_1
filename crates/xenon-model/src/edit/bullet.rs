@@ -1,17 +1,19 @@
 //! The paragraph-bullet edit path.
 
-use crate::emit::{BulletWrite, ParagraphBulletOp, emit_part_with_paragraph_bullet_op, render_bullet_xml};
-use crate::lift::lift_part;
-use crate::object_id::ObjectId;
-use xenon_opc::changeset::ChangeSet;
-use xenon_opc::container::{OpcLimits, read_inventory, read_member_bytes};
-use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
 use super::error::EditError;
 use super::locate::find_shape;
 use super::package::reassemble_with_edited_part;
 use super::recording::paragraph_props_node_path;
 use super::run_text::contains_illegal_xml_char;
+use crate::emit::{
+    emit_part_with_paragraph_bullet_op, render_bullet_xml, BulletWrite, ParagraphBulletOp,
+};
+use crate::lift::lift_part;
+use crate::object_id::ObjectId;
+use xenon_opc::changeset::ChangeSet;
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 /// ECMA-376 `ST_TextAutonumberScheme`'s complete, closed enumeration -- 41
 /// named values, `a:buAutoNum@type`'s own lexical space (ECMA-376 Part 1
@@ -368,7 +370,11 @@ pub fn set_paragraph_bullet_and_reserialize_recording(
     let mut changeset = ChangeSet::new();
     changeset.record_touch(
         part_name,
-        Some(paragraph_props_node_path(shape_id, paragraph_index, "/bullet")),
+        Some(paragraph_props_node_path(
+            shape_id,
+            paragraph_index,
+            "/bullet",
+        )),
     )?;
     Ok((final_bytes, changeset))
 }
