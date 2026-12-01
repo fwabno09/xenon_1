@@ -140,7 +140,7 @@ pub fn now_unix() -> u64 {
 /// A path that cannot be resolved (already deleted, say) is kept as given.
 pub fn normalise(path: &str) -> String {
     match std::fs::canonicalize(path) {
-        Ok(canonical) => crate::strip_verbatim_prefix(&canonical.to_string_lossy()),
+        Ok(canonical) => crate::files::strip_verbatim_prefix(&canonical.to_string_lossy()),
         Err(_) => path.to_string(),
     }
 }
