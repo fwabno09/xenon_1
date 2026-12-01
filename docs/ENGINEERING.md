@@ -78,13 +78,14 @@ changes 301 files.** A file that line also changed is not touched here --
 not split, not reformatted, not one byte -- because a moved or
 reformatted file can no longer be merged with the changes made to it
 over there. Those files (the renderer, text layout, themes, fonts: 19 of
-the files over 1,000 lines, 11 of the functions over 100, and the 15
-files `cargo fmt --check` still lists) are done after the two lines are
-integrated.
+the files over 1,000 lines, 34 of the functions over 100, the 15 files
+`cargo fmt --check` still lists and all 44 remaining clippy findings)
+are done after the two lines are integrated. The list is
+`tools/refactor/protected-files.txt`.
 
 Everything else is being worked down, largest first: the remaining large
 modules of `xenon-core` and `xenon-model`, the long functions (most of
 them one large `match` or one long recording primitive), the large test
 files, and two enums whose variants carry so much documentation that the
 file holding each is over the limit by itself (`edit/error.rs`,
-`loss.rs`'s `EditOpKind`).
+`loss/op_kind.rs`).
