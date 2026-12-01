@@ -418,7 +418,7 @@
 //! deliberately NOT "index among all children regardless of tag": this
 //! makes a path segment's own `k` directly comparable to
 //! `paragraph_index`/`run_index`'s own "index among same-kind siblings"
-//! meaning [`crate::edit::find_run_mut`] already uses, so
+//! meaning `crate::edit::find_run_mut` already uses, so
 //! [`resolve_target_path`] (which walks the identical scheme from
 //! `(shape_id, paragraph_index, run_index)`/`shape_id` alone) and
 //! [`diff_element`]'s own independent walk (which discovers paths purely
@@ -2009,7 +2009,7 @@ pub enum EditOpKind {
 pub enum EditTarget {
     /// A run-level edit ([`EditOpKind::RunColorSet`] through
     /// [`EditOpKind::RunTextSet`]), identified the same way
-    /// [`crate::edit::find_run_mut`] locates it.
+    /// `crate::edit::find_run_mut` locates it.
     Run {
         /// The owning shape's identity.
         shape_id: ObjectId,
@@ -2043,7 +2043,7 @@ pub enum EditTarget {
     /// A shape-level edit ([`EditOpKind::ShapeOffsetSet`] through
     /// [`EditOpKind::ShapeShadowSet`], excluding
     /// [`EditOpKind::ParagraphAlignSet`]), identified the same way
-    /// [`crate::edit::find_shape_mut`] locates it.
+    /// `crate::edit::find_shape_mut` locates it.
     Shape {
         /// The target shape's identity.
         shape_id: ObjectId,
@@ -4110,7 +4110,7 @@ fn is_replaceable_shape_fill_tag(tag: &str) -> bool {
 
 // ---------------------------------------------------- target-path resolution
 
-/// Recursive walk mirroring [`crate::edit::find_shape_mut`]'s own traversal
+/// Recursive walk mirroring `crate::edit::find_shape_mut`'s own traversal
 /// (`p:sp`/`p:cxnSp` at any depth inside zero or more `p:grpSp`), but over
 /// a raw, not-yet-lifted [`RawTree`] — this module never lifts either
 /// side (only [`RawTree::parse`]), keeping its own trust surface to
@@ -4124,7 +4124,7 @@ fn is_replaceable_shape_fill_tag(tag: &str) -> bool {
 /// **Stated limitation**: does not replicate `lift.rs`'s own `:dup`
 /// suffixing for duplicate `cNvPr` ids (SPEC-01 §5/B.4/B.23) — the first
 /// document-order match wins unconditionally, same as
-/// [`crate::edit::find_shape_mut`]'s own walk for the FIRST occurrence, but
+/// `crate::edit::find_shape_mut`'s own walk for the FIRST occurrence, but
 /// this function has no equivalent of B.23's `:dup1` addressing for a
 /// SECOND one. Every fixture this module's own tests use has unique ids,
 /// so this is a narrow, honestly-stated gap, not a silently-assumed one.
@@ -4159,7 +4159,7 @@ fn find_by_tag_suffix(
 
 /// Search `node`'s own children for a `p:sp`/`p:cxnSp` matching `shape_id`,
 /// recursing into `p:grpSp` children (any depth) exactly like
-/// [`crate::edit::find_shape_mut`]'s own walk over the lifted tree.
+/// `crate::edit::find_shape_mut`'s own walk over the lifted tree.
 fn find_shape_in(
     tree: &RawTree,
     node: usize,
@@ -4402,7 +4402,7 @@ fn find_paragraph_in_shape(
 /// From an already-located shape, walk to the `paragraph_index`-th `a:p`
 /// ([`find_paragraph_in_shape`]) then the `run_index`-th run-like child
 /// (`a:r`/`a:br`/`a:fld` together, document order) -- exactly the identity
-/// [`crate::edit::find_run_mut`] resolves over the lifted model, walked
+/// `crate::edit::find_run_mut` resolves over the lifted model, walked
 /// here over the raw tree instead.
 fn find_run_in_shape(
     tree: &RawTree,

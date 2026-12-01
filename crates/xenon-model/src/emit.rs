@@ -109,7 +109,7 @@
 //! own doc comment above states the target shape must be TOP-LEVEL on
 //! `p:spTree` — "a target nested inside a `p:grpSp` is out of scope". This
 //! slice closes that for all three edit kinds at once, by making the
-//! LOCATE step ([`crate::edit::find_shape_mut`]) and this module's own
+//! LOCATE step (`crate::edit::find_shape_mut`) and this module's own
 //! EMIT/splice step both recurse into [`ShapeNode::Group`]. The splice
 //! side adds exactly one new descent function, [`emit_group`], mirroring
 //! [`emit_sp_tree`]'s own exact structure one level down for one group's
@@ -196,7 +196,7 @@
 //!
 //! `lifted.tree.shapes` (or the target's own immediate parent group's
 //! `children`) is assumed **already reordered in place** by
-//! [`crate::edit::reorder_shape_in_place`] before this module is ever
+//! `crate::edit::reorder_shape_in_place` before this module is ever
 //! called -- the identical "mutate the model first, then re-derive bytes
 //! from the already-mutated model" split
 //! [`crate::edit::set_shape_transform_and_reserialize`]/[`emit_xfrm`]
@@ -295,7 +295,7 @@
 //! possible double-move on a later iteration, even though `!found` makes
 //! that unreachable at runtime). [`ParagraphOp::Insert`]'s own fresh
 //! paragraph bytes are a genuinely new `Vec<u8>` with no source span (the
-//! same shape [`add_shape_and_reserialize`]'s own new element already has,
+//! same shape [`add_shape_and_reserialize`](crate::edit::add_shape_and_reserialize)'s own new element already has,
 //! one level up) -- embedding an OWNED `Vec<u8>` directly in [`EditKind`]
 //! would strip `Copy` from the whole enum and break those two existing,
 //! actively-shared functions' own already-working code. [`ParagraphOp`]
@@ -713,7 +713,7 @@ pub struct XfrmEdit {
 /// recursive descent already depends on `edit_kind: EditKind` being `Copy`
 /// (each is called with `edit_kind` passed by value, potentially more than
 /// once per loop, across sibling shapes) — see
-/// [`crate::edit::rgb_hex_bytes`]'s own doc comment for the upstream
+/// `crate::edit::rgb_hex_bytes`'s own doc comment for the upstream
 /// validation guaranteeing every `Solid` payload is exactly six uppercase
 /// ASCII hex digits by construction, so this conversion is lossless.
 // NOT `Copy`: a gradient carries its stops. It was `Copy` while every
@@ -1078,7 +1078,7 @@ pub enum LnFillEdit {
 /// "fixed-width fields only, never a `String`" reason [`FillWrite`]'s own
 /// doc comment already gives, so [`EditKind`] itself keeps its own
 /// established `Copy` derive. `rgb_hex` is a validated `[u8; 6]`, never a
-/// `String` — see [`crate::edit::rgb_hex_bytes`]'s own doc comment for the
+/// `String` — see `crate::edit::rgb_hex_bytes`'s own doc comment for the
 /// upstream guarantee making this conversion lossless.
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowWrite {
@@ -1423,7 +1423,7 @@ pub struct ParaPropsEdit {
     pub bullet_size: Option<PctOrPts>,
     /// `a:buClr` — the bullet's own colour.
     ///
-    /// The `(r, g, b)` triplet [`RunStyleEdit::highlight_rgb`] already
+    /// The `(r, g, b)` triplet [`RunStyleEdit::highlight_rgb`](crate::edit::RunStyleEdit::highlight_rgb) already
     /// takes, not the pre-encoded `[u8; 6]` the shape-fill path carries:
     /// that encoding exists so [`FillWrite`] could stay `Copy`, a trade
     /// this struct already gave up, and a caller one crate over should
@@ -2731,7 +2731,7 @@ fn render_gradient_fill_bytes(spec: &GradientWrite) -> Vec<u8> {
 /// RGB color, never any other `EG_ColorChoice` base
 /// ([`crate::tree::ColorValue`]'s own six-way choice). `hex` is written
 /// byte-for-byte, never through a `str` conversion — see
-/// [`crate::edit::rgb_hex_bytes`]'s own doc comment for why it is always
+/// `crate::edit::rgb_hex_bytes`'s own doc comment for why it is always
 /// exactly six uppercase ASCII hex digits by the time it reaches here.
 /// `a:prstDash@val`'s own ECMA spellings, the [`DashKind`] counterpart of
 /// [`underline_kind_str`] one element over.
@@ -4729,7 +4729,7 @@ pub(crate) fn escape_attr_value(s: &str) -> String {
 /// caller-supplied `String`). Neither `name` nor `text` is checked here
 /// for XML-illegal control characters -- [`crate::edit::add_shape_and_reserialize`]'s
 /// own pre-flight validation (mirroring
-/// [`crate::edit::contains_illegal_xml_char`]) already rejects those
+/// `crate::edit::contains_illegal_xml_char`) already rejects those
 /// before this function is ever reached, the same "reject before writing
 /// anything" division of labor [`crate::edit::set_run_text_and_reserialize`]
 /// already establishes between its own up-front check and [`emit_run`]'s
@@ -5295,7 +5295,7 @@ pub(crate) fn synthesize_new_paragraph_xml(text: &str) -> Vec<u8> {
 /// own top-of-file doc comment (the "first REORDER path" paragraph):
 /// output order is array order, never `ordinal`, so simply mapping
 /// `children` in its own (already reordered, by the time this module is
-/// ever called -- [`crate::edit::reorder_shape_in_place`]) order
+/// ever called -- `crate::edit::reorder_shape_in_place`) order
 /// reproduces that reorder exactly. Deliberately the ONE place in this
 /// module that builds a `Vec<RawTypedChild>` and does **not** sort it by
 /// ordinal afterward -- see this module's own doc comment for why
@@ -5310,7 +5310,7 @@ fn raw_typed_list(tree: &RawTree, children: &[ShapeNode]) -> Vec<RawTypedChild> 
 /// `p:spTree`, reorder path (mirrors [`emit_sp_tree`]'s own descent shape
 /// -- see this module's own top-of-file doc comment for how the leaf
 /// differs). `shape_id` directly among the top-level shapes means THIS
-/// level is the one [`crate::edit::reorder_shape_in_place`] already
+/// level is the one `crate::edit::reorder_shape_in_place` already
 /// reordered: every top-level child, [`raw_typed_list`]'s verbatim
 /// treatment, in the model's current order -- full stop, no recursion.
 /// Otherwise, exactly one top-level [`ShapeNode::Group`] contains
@@ -5446,7 +5446,7 @@ fn emit_group_reordered(tree: &RawTree, group: &GroupShape, shape_id: ObjectId) 
 ///
 /// `lifted` must be the [`LiftedPart`] `lift_part` produced from `tree`
 /// itself, its own `tree.shapes` (or some nested group's own `children`)
-/// already reordered in place by [`crate::edit::reorder_shape_in_place`]
+/// already reordered in place by `crate::edit::reorder_shape_in_place`
 /// -- same caller contract [`emit_edited_part`]/
 /// [`emit_part_with_appended_shape`] already state for their own
 /// `lifted` parameter, extended here to also require the reorder
@@ -6231,7 +6231,7 @@ pub fn emit_part_with_duplicated_shape(
 /// -- the identical `a:solidFill`/`a:srgbClr` byte shape [`emit_run_props`]
 /// already writes for a run's own color, one tree level up (`hex` is
 /// assumed already validated/normalized to six uppercase hex digits by
-/// the caller, [`crate::edit::parse_rgb_hex`]'s own contract, so this
+/// the caller, `crate::edit::parse_rgb_hex`'s own contract, so this
 /// function does no validation of its own); `rgb_hex: None` writes a bare
 /// `<a:noFill/>` (ECMA `CT_NoFillProperties`, itself empty). Never
 /// `a:gradFill`/`a:blipFill`/`a:pattFill`, and never `p:bgPr`'s own
@@ -6858,7 +6858,7 @@ pub fn emit_part_with_run_op(
 ///
 /// Not checked here for XML-illegal control characters --
 /// [`crate::edit::insert_run_and_reserialize`]'s own pre-flight
-/// validation ([`crate::edit::contains_illegal_xml_char`]) already
+/// validation (`crate::edit::contains_illegal_xml_char`) already
 /// rejects those before this function is ever reached, the same "reject
 /// before writing anything" division of labor
 /// [`synthesize_new_shape_xml`]'s own doc comment already establishes for
@@ -7098,7 +7098,7 @@ pub fn emit_part_with_new_group(
 ///   layer up).
 ///
 /// `None` when the matched variant has no `a:xfrm` to rewrite at all (the
-/// SAME cases [`crate::edit::node_xfrm`]'s own doc comment enumerates) --
+/// SAME cases `crate::edit::node_xfrm`'s own doc comment enumerates) --
 /// [`crate::edit::ungroup_shapes_and_reserialize`]'s own read-only
 /// validation pass already rejects every one of these with
 /// [`crate::edit::EditError::UngroupChildHasNoXfrm`] before this function
@@ -7903,7 +7903,7 @@ pub(crate) fn synthesize_new_txbody_xml(text: &str) -> Vec<u8> {
 /// takes no `NewShapeSpec`-style name override (see that function's own
 /// "Scope, precisely" section).
 /// `ph_type` is the LAYOUT's own title spelling (`"title"` or
-/// `"ctrTitle"` -- [`crate::edit::TITLE_PH_TYPES`]), mirrored onto the
+/// `"ctrTitle"` -- `crate::edit::TITLE_PH_TYPES`), mirrored onto the
 /// slide's new placeholder.
 ///
 /// **Mirrored rather than hardcoded, because inheritance binds by
@@ -7912,7 +7912,7 @@ pub(crate) fn synthesize_new_txbody_xml(text: &str) -> Vec<u8> {
 /// slide whose layout offers only `ctrTitle` produces a placeholder
 /// bound to nothing, which renders unpositioned rather than erroring.
 /// Two thirds of the real decks measured for
-/// [`crate::edit::TITLE_PH_TYPES`] have exactly that layout.
+/// `crate::edit::TITLE_PH_TYPES` have exactly that layout.
 pub(crate) fn synthesize_new_title_placeholder_xml(
     cnvpr_id: u32,
     ph_type: &str,
