@@ -1,0 +1,60 @@
+# Xenon
+
+A deterministic, headless, embeddable **.pptx** engine -- layout,
+verification, rendering and editing -- written in Rust (Apache-2.0), with
+a command-line tool and a local application built on it.
+
+The specifications (`specs/`, `appendix/`, `plan/`; the rendered suite is
+`Xenon-Specifications-and-Plan-v1.9.pdf`) are the contract: the code
+follows them, not the other way round.
+
+## What is in the box
+
+| | |
+| --- | --- |
+| `xenon` (`crates/xenon-cli`) | the command-line tool: `open`, `inspect`, `verify`, `render`, `thumbnails`, `serialize`, `edit`, `timeline`, `schema`, `debug-bundle`, `repro` |
+| `xenon-viewer` (`crates/xenon-viewer`, `crates/xenon-ui`) | the application: a loopback-only server over the engine and the page it serves -- open, edit, present and verify a presentation in a browser, on this machine only |
+| the engine (`crates/xenon-core` and the crates under it) | open a package, read its model, lay out and render slides, verify, apply transactions, write it back |
+| `crates/xenon-ffi`, `crates/xenon-wasm` | the C ABI and the WASM facade |
+
+`docs/ENGINEERING.md` has the layout of the crates and the rules a change
+has to keep.
+
+## Build, test, run
+
+The toolchain is pinned in `rust-toolchain.toml`.
+
+```
+cargo build --release
+cargo test --workspace --no-fail-fast
+```
+
+```
+target/release/xenon --help
+target/release/xenon-viewer [FILE.pptx] [--port N] [--open]
+```
+
+`xenon-viewer` binds 127.0.0.1 only and loads nothing off this machine.
+
+## The checks a change has to pass
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --no-fail-fast
+python tools/check_code_size.py
+```
+
+Two of these are not yet green on every file, and `docs/ENGINEERING.md`
+says exactly which files and why. The others in CI
+(`.github/workflows/ci.yml`) are described there, job by job.
+
+## Where to read next
+
+- `CLAUDE.md` -- the working rules for this repository (scope, the frozen
+  surfaces, how goldens and fixtures are handled).
+- `docs/ENGINEERING.md` -- how the source is organised, the size limits
+  and how they are enforced, and what is still to do.
+- `docs/decisions/` -- one record per decision: dependencies, fonts,
+  media formats, architecture.
+- `SECURITY.md`, `NOTICE`.

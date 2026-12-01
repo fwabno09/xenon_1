@@ -5,3 +5,6 @@
 # does not reach into it.
 tools/xenon-corpus/target
 __pycache__/
+
+# Originals saved by tools/refactor while a split is being worked out.
+tools/refactor/.orig/

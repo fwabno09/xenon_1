@@ -96,6 +96,10 @@ The specs are the contract; the code follows them, never the other way around.
 
 - `cargo build` · `cargo test` · `cargo fmt --check` ·
   `cargo clippy -- -D warnings` (lint set hardens in W1 per SPEC-02/21).
+- `python tools/check_code_size.py` -- no file over 1,000 lines, no
+  function over 100 lines of code. `docs/ENGINEERING.md` has the rules,
+  the layout of the crates, and which files must not be touched until
+  the fidelity line is integrated.
 
 ## W1–W4 ticket digest (from plan/plan.tex; PROGRESS.md tracks status)
 
