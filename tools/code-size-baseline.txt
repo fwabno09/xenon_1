@@ -48,7 +48,6 @@ file 1176 crates/xenon-raster/src/wmf.rs
 file 1044 crates/xenon-verify/src/contrast.rs
 file 1577 crates/xenon-verify/src/coverage.rs
 file 1115 crates/xenon-verify/src/report.rs
-file 4170 crates/xenon-viewer/src/main.rs
 file 1339 crates/xenon-wasm/src/lib.rs
 file 1943 tools/sbom-gen/src/lib.rs
 fn 101 crates/xenon-cli/src/main.rs::parse_render_args

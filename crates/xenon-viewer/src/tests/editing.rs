@@ -1,0 +1,205 @@
+//! Reading and changing the document: `/api/model`, `/api/edit`, and what
+//! an edit does to the render cache and the deck state.
+
+use super::*;
+
+/// `/api/model` is a passthrough: the body is `Engine::model_view`'s own
+/// string, byte for byte.
+#[test]
+fn served_model_view_is_the_engines_own_answer_verbatim() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    open_deck(&corpus("three-slides.pptx").to_string_lossy())
+        .expect("the smoke fixture must open");
+
+    let query = r#"{"kind":"slide","index":0}"#;
+    let (code, served) = http_call(
+        port,
+        "GET",
+        &format!("/api/model?q={}", percent_encode_for_test(query)),
+    );
+    assert_eq!(code, 200);
+
+    let direct = {
+        let mut guard = SESSION.lock().expect("session lock");
+        let session = guard.as_mut().expect("an open session");
+        session.engine.model_view(query).expect("a slide model view")
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&served),
+        direct,
+        "the endpoint must not reshape the engine's own JSON"
+    );
+}
+
+/// A query the engine refuses comes back as the engine's own `error-0.1`
+/// record, not a viewer paraphrase.
+#[test]
+fn a_refused_model_query_forwards_the_engines_own_error_record() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    open_deck(&corpus("three-slides.pptx").to_string_lossy())
+        .expect("the smoke fixture must open");
+
+    let (code, body) = http_call(
+        port,
+        "GET",
+        &format!(
+            "/api/model?q={}",
+            percent_encode_for_test(r#"{"kind":"not-a-real-kind"}"#)
+        ),
+    );
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains(r#""error_version""#), "{text}");
+    assert!(text.contains("E_"), "the real E_* code survives: {text}");
+}
+
+/// The load-bearing correctness property of the editing surface: a
+/// successful transaction must invalidate every cached render.
+///
+/// Without it the page would keep being served a PNG of the document as
+/// it was before the edit -- the exact staleness the cache's generation
+/// counter exists to prevent, and one that would look like "the edit did
+/// nothing" rather than like a caching bug.
+#[test]
+fn an_applied_transaction_invalidates_every_cached_render() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    // `one-title`, not `three-slides`: the latter's first slide has an
+    // empty shape tree, so there would be nothing to aim a transaction
+    // at and the test would prove nothing about mutation.
+    open_deck(&corpus("one-title.pptx").to_string_lossy())
+        .expect("the smoke fixture must open");
+
+    // Warm the cache, and keep the bytes to compare against.
+    let (code, before) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+    assert_eq!(code, 200);
+    let generation_before = RENDER_CACHE
+        .lock()
+        .expect("cache lock")
+        .as_ref()
+        .map(|c| c.generation)
+        .expect("a cache after a render");
+    assert!(
+        RENDER_CACHE
+            .lock()
+            .expect("cache lock")
+            .as_ref()
+            .is_some_and(|c| !c.entries.is_empty()),
+        "the render must have been cached for this test to mean anything"
+    );
+
+    // A real edit through the real grammar, aimed at a real shape.
+    let (_, slide) = http_call(
+        port,
+        "GET",
+        &format!(
+            "/api/model?q={}",
+            percent_encode_for_test(r#"{"kind":"slide","index":0}"#)
+        ),
+    );
+    let shape = first_shape_id(&String::from_utf8_lossy(&slide));
+    let txn = format!(
+        r#"{{"ops":[{{"set_shape_transform":{{"target":"{shape}","off_emu":{{"x":123456,"y":234567}}}}}}]}}"#
+    );
+    let (code, result) = http_post(port, "/api/edit", &txn);
+    let result = String::from_utf8_lossy(&result).into_owned();
+    assert_eq!(code, 200, "{result}");
+    assert!(result.contains(r#""applied""#), "{result}");
+
+    // Scoped so the guard is really released before the next request:
+    // shadowing it with `cache.as_ref()` and then calling `drop` on the
+    // *reference* leaves the mutex held, and the `/api/slide` call below
+    // deadlocks against it. (The compiler's `dropping_references` lint
+    // caught exactly that here; the block is the fix, not a `let _`.)
+    {
+        let guard = RENDER_CACHE.lock().expect("cache lock");
+        let cache = guard.as_ref().expect("a cache after an edit");
+        assert_ne!(
+            cache.generation, generation_before,
+            "the edit must bump the generation"
+        );
+        assert!(
+            cache.entries.is_empty(),
+            "every pre-edit render must have been dropped"
+        );
+    }
+
+    // And the served picture must actually differ afterwards.
+    let (code, after) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+    assert_eq!(code, 200);
+    assert_ne!(
+        before, after,
+        "moving a shape must change the rendered slide"
+    );
+}
+
+/// A refused transaction changes nothing -- neither the document nor the
+/// cache. DM-REQ-18's rollback is the engine's; keeping the cache is
+/// this crate's half of it, and throwing away still-correct renders on a
+/// no-op would be a (harmless but real) lie about what happened.
+#[test]
+fn a_refused_transaction_leaves_the_render_cache_alone() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    open_deck(&corpus("three-slides.pptx").to_string_lossy())
+        .expect("the smoke fixture must open");
+    let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+    assert_eq!(code, 200);
+    let generation_before = RENDER_CACHE
+        .lock()
+        .expect("cache lock")
+        .as_ref()
+        .map(|c| c.generation)
+        .expect("a cache after a render");
+
+    // A target that parses but resolves to nothing: E_MUTATION_REJECTED.
+    let txn = r#"{"ops":[{"set_shape_transform":{"target":"00000000000000000000000000000000","flip_h":true}}]}"#;
+    let (code, body) = http_post(port, "/api/edit", txn);
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(code, 400, "{text}");
+    assert!(text.contains(r#""error_version""#), "{text}");
+
+    {
+        let guard = RENDER_CACHE.lock().expect("cache lock");
+        let cache = guard.as_ref().expect("a cache");
+        assert_eq!(
+            cache.generation, generation_before,
+            "a refusal must not bump the generation"
+        );
+        assert!(
+            !cache.entries.is_empty(),
+            "a refusal must not throw away correct renders"
+        );
+    }
+}
+
+/// **The regression test for a stale cache that no op could expose
+/// until `add_slide` existed.** `/api/deck` must report the slide count
+/// the engine holds NOW, not the one it held when the deck was opened.
+#[test]
+fn deck_state_tracks_the_slide_count_after_a_structural_edit() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    open_deck(&corpus("one-title.pptx").to_string_lossy())
+        .expect("the smoke fixture must open");
+
+    let (_, before) = http_call(port, "GET", "/api/deck");
+    assert!(
+        String::from_utf8_lossy(&before).contains(r#""slide_count":1"#),
+        "the fixture opens with one slide"
+    );
+
+    let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
+    let result = String::from_utf8_lossy(&result).into_owned();
+    assert_eq!(code, 200, "{result}");
+    assert!(result.contains(r#""slide":1"#), "the new slide's index: {result}");
+
+    let (_, after) = http_call(port, "GET", "/api/deck");
+    let after = String::from_utf8_lossy(&after).into_owned();
+    assert!(
+        after.contains(r#""slide_count":2"#),
+        "the page must be told the deck grew, not a count cached at open: {after}"
+    );
+}
