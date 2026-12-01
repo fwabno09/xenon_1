@@ -318,11 +318,11 @@ pub fn delete_paragraph_and_reserialize_recording(
 /// EXISTING model field either. `align` -- the new target `@algn` value,
 /// `None` meaning "remove the attribute entirely, reverting to inherited/
 /// default alignment" -- is threaded straight through to
-/// [`emit_edited_part`] as [`crate::emit::EditKind::ParagraphAlign`]'s own
-/// payload, unchanged; [`crate::emit::emit_paragraph_align`] (that
+/// [`emit_edited_part`] as [`crate::emit::EditKind::ParagraphAlign`](crate::emit::EditKind::ParagraphAlign)'s own
+/// payload, unchanged; `crate::emit::emit_paragraph_align` (that
 /// variant's own handler) re-derives "existing `a:pPr` to rebuild" vs.
 /// "none at all" by reading [`crate::tree::Paragraph::props`] itself at
-/// emit time -- see [`crate::emit::EditKind::ParagraphAlign`]'s own doc
+/// emit time -- see [`crate::emit::EditKind::ParagraphAlign`](crate::emit::EditKind::ParagraphAlign)'s own doc
 /// comment for why no model mutation is needed here the way
 /// [`set_run_style_and_reserialize`](super::run_style::set_run_style_and_reserialize)'s own `sz`/`b`/`i`/`u` rebuild needs
 /// one.
@@ -353,7 +353,7 @@ pub fn delete_paragraph_and_reserialize_recording(
 /// `@marL`/`@marR`/`@indent`/`@rtl`/`@defTabSz`) and its spacing/bullet/
 /// tab-stop children are untouched, passed through 100% verbatim
 /// regardless of which branch this call takes (existing-`a:pPr` rebuild:
-/// [`crate::emit::build_para_align_start_tag`]'s own attribute-by-
+/// `crate::emit::build_para_align_start_tag`'s own attribute-by-
 /// attribute passthrough; fresh insert: nothing else to author onto a
 /// brand-new element in the first place).
 ///

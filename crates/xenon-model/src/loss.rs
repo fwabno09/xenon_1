@@ -295,7 +295,7 @@
 //! above shows genuinely does not apply, but via a structurally different
 //! one: **positional splice-congruence**.
 //! [`crate::edit::ungroup_shapes_and_reserialize`]'s own writer behavior
-//! ([`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own doc comment) is
+//! (`crate::emit::emit_sp_tree_with_ungrouped_group`'s own doc comment) is
 //! deterministic and stated plainly — every non-group sibling keeps its own
 //! exact position, and the dissolved group's own children are promoted, in
 //! their own original relative order, into exactly the group's former slot,
@@ -845,7 +845,7 @@ pub enum EditOpKind {
     /// named per preset, so carrying `roundRect`'s corner radius onto a
     /// `smileyFace`'s mouth curve would be meaningless. The op drops
     /// them deliberately; see
-    /// [`crate::emit::emit_sp_pr_geometry`]'s own doc comment.
+    /// `crate::emit::emit_sp_pr_geometry`'s own doc comment.
     ShapeGeometrySet,
     /// [`crate::edit::set_shape_adjust_and_reserialize_recording`] --
     /// the yellow handle. Contract: within the target shape's own
@@ -1656,9 +1656,9 @@ pub enum EditOpKind {
     /// [`crate::edit::group_shapes_and_reserialize`]'s own doc comment
     /// guarantees every targeted shape's own element span is relocated
     /// with ZERO modification (`raw_bytes(tree, node.at().node)` in
-    /// [`crate::emit::emit_sp_tree_with_group`], spliced verbatim into a
+    /// `crate::emit::emit_sp_tree_with_group`, spliced verbatim into a
     /// freshly-synthesized `<p:grpSp>` by
-    /// [`crate::emit::synthesize_new_group_xml`]) -- but unlike a reorder,
+    /// `crate::emit::synthesize_new_group_xml`) -- but unlike a reorder,
     /// `p:spTree`'s own DIRECT CHILD LIST genuinely changes shape: it loses
     /// `shape_ids.len()` same-tagged children and gains ONE
     /// differently-tagged one (`p:grpSp`) at the earliest target's own
@@ -1680,7 +1680,7 @@ pub enum EditOpKind {
     /// against a VIRTUAL AFTER multiset built by substituting, in place of
     /// the new `p:grpSp`'s own single span, its own direct children's
     /// spans MINUS its two always-synthesized wrapper children
-    /// (`p:nvGrpSpPr`/`p:grpSpPr` -- [`crate::emit::synthesize_new_group_xml`]'s
+    /// (`p:nvGrpSpPr`/`p:grpSpPr` -- `crate::emit::synthesize_new_group_xml`'s
     /// own doc comment: hand-synthesized from scratch, never sliced from
     /// any source span, so they carry no pre-existing content a
     /// byte-identity check could even be applied to -- this is the "accept
@@ -1809,7 +1809,7 @@ pub enum EditOpKind {
     /// **The real soundness argument: positional splice-congruence, derived
     /// from the writer's own documented behavior, then independently
     /// VERIFIED rather than trusted.**
-    /// [`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own doc comment
+    /// `crate::emit::emit_sp_tree_with_ungrouped_group`'s own doc comment
     /// states plainly: every `p:spTree` sibling other than the dissolved
     /// group keeps its own exact position, unmodified; the group's own
     /// children are promoted, in their own ORIGINAL RELATIVE ORDER, into
@@ -1838,7 +1838,7 @@ pub enum EditOpKind {
     /// every resulting [`Delta`] must match
     /// [`ungroup_child_delta_conforms`]'s own narrow, per-child `a:xfrm`-only
     /// contract, branched by the promoted child's own tag exactly the way
-    /// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own match is
+    /// `crate::emit::emit_group_child_with_rewritten_xfrm`'s own match is
     /// branched (`p:spPr`'s own `a:xfrm` for `p:sp`/`p:cxnSp`/`p:pic`, a
     /// direct `p:xfrm` for `p:graphicFrame`, `p:grpSpPr`'s own `a:xfrm` for a
     /// nested `p:grpSp` child). This works cleanly BECAUSE `diff_element`'s
@@ -1848,7 +1848,7 @@ pub enum EditOpKind {
     /// `a:chExt`) each occur at most once, so [`align_children`]'s own
     /// same-tag-sibling ambiguity never arises there, and a nested group's
     /// own further children -- untouched, byte-identical, by
-    /// [`emit_group_child_with_rewritten_xfrm`]'s own `Group` arm -- diff to
+    /// `emit_group_child_with_rewritten_xfrm`'s own `Group` arm -- diff to
     /// nothing regardless of how [`align_children`] happens to pair
     /// identical content. Only when EVERY delta from EVERY pair conforms
     /// does this add `p:spTree`'s own BEFORE-tree node index to the SAME
@@ -3242,8 +3242,8 @@ fn display_part_name(m: &MemberEntry) -> String {
 /// stronger question "does removing exactly one candidate reproduce the
 /// other side exactly", which [`align_children`]'s own same-tag-run
 /// ambiguity cannot corrupt because no LCS/backtracking is involved.
-/// [`crate::emit::emit_txbody_with_paragraph_op`]/
-/// [`crate::emit::emit_paragraph_run_op`]'s own doc comments confirm the
+/// `crate::emit::emit_txbody_with_paragraph_op`/
+/// `crate::emit::emit_paragraph_run_op`'s own doc comments confirm the
 /// real writer behavior this leans on: every pre-existing paragraph/run on
 /// EITHER side of the splice point is pushed verbatim, by array position
 /// alone, with the fresh element's own bytes carrying no source span at
@@ -5008,7 +5008,7 @@ fn container_children_multiset_equal_with_group_unwrapped(
 /// children — every call site locates it via [`find_direct_group_child`],
 /// which only ever returns a direct child) had already been dissolved and
 /// its own real children promoted, in original relative order, into its
-/// exact former slot — [`crate::emit::emit_sp_tree_with_ungrouped_group`]'s
+/// exact former slot — `crate::emit::emit_sp_tree_with_ungrouped_group`'s
 /// own documented behavior, verified rather than assumed by the caller's
 /// own subsequent tag-sequence congruence check ([`same_tag_sequence`])
 /// against the REAL after-tree.
@@ -5053,7 +5053,7 @@ fn splice_group_children_into_sp_tree(
 /// deliberately NOT a multiset ([`container_children_multiset_equal`]'s own
 /// sort-and-compare shape) — this variant's own positional-pairing
 /// argument depends on ORDER being preserved exactly
-/// ([`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own documented
+/// (`crate::emit::emit_sp_tree_with_ungrouped_group`'s own documented
 /// behavior), so a permutation that happened to preserve the same MULTISET
 /// of tags would still be a real, WRONG pairing here, unlike
 /// [`EditOpKind::ShapesReordered`]/[`EditOpKind::ShapesGrouped`]'s own
@@ -5078,7 +5078,7 @@ fn same_tag_sequence(before: &RawTree, b_ids: &[usize], after: &RawTree, a_ids: 
 /// has no per-child `EditTarget` to resolve against, and does not need one:
 /// `child_path` alone, resolved directly against the AFTER tree by the
 /// caller, already anchors it correctly), tracking
-/// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own four-way
+/// `crate::emit::emit_group_child_with_rewritten_xfrm`'s own four-way
 /// match exactly: `p:spPr`'s own `a:xfrm` for `p:sp`/`p:cxnSp`/`p:pic`
 /// ([`crate::tree::ShapeNode::Shape`]/[`crate::tree::ShapeNode::Connector`]/
 /// [`crate::tree::ShapeNode::Picture`]), a DIRECT `p:xfrm` for
@@ -5087,7 +5087,7 @@ fn same_tag_sequence(before: &RawTree, b_ids: &[usize], after: &RawTree, a_ids: 
 /// comment), `p:grpSpPr`'s own `a:xfrm` for a nested `p:grpSp` child
 /// ([`crate::tree::ShapeNode::Group`] — its own further children are
 /// copied verbatim, untouched, by
-/// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own `Group` arm,
+/// `crate::emit::emit_group_child_with_rewritten_xfrm`'s own `Group` arm,
 /// so this function needs no recursive case at all, only the nested
 /// group's own ONE rewritten `a:xfrm`).
 ///

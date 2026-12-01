@@ -31,7 +31,6 @@ file 1484 crates/xenon-layout/src/color.rs
 file 1665 crates/xenon-layout/src/fill.rs
 file 1085 crates/xenon-layout/src/scene.rs
 file 1632 crates/xenon-model/src/edit/error.rs
-file 8517 crates/xenon-model/src/emit.rs
 file 3823 crates/xenon-model/src/lift.rs
 file 5191 crates/xenon-model/src/loss.rs
 file 2251 crates/xenon-model/src/tree.rs
@@ -113,9 +112,9 @@ fn 129 crates/xenon-model/src/edit/shape_copy.rs::duplicate_shape_and_reserializ
 fn 135 crates/xenon-model/src/edit/slide_add.rs::add_slide_and_reserialize_recording
 fn 163 crates/xenon-model/src/edit/slide_lifecycle.rs::duplicate_slide_and_reserialize_recording
 fn 140 crates/xenon-model/src/edit/transition.rs::set_slide_transition_and_reserialize_recording
-fn 124 crates/xenon-model/src/emit.rs::emit_run_props
-fn 193 crates/xenon-model/src/emit.rs::emit_shape
-fn 101 crates/xenon-model/src/emit.rs::emit_sp_pr_adjust
+fn 101 crates/xenon-model/src/emit/adjust.rs::emit_sp_pr_adjust
+fn 193 crates/xenon-model/src/emit/part.rs::emit_shape
+fn 124 crates/xenon-model/src/emit/text.rs::emit_run_props
 fn 116 crates/xenon-model/src/lift.rs::build_para_props
 fn 106 crates/xenon-model/src/lift.rs::build_run_props
 fn 473 crates/xenon-model/src/loss.rs::contract_covers

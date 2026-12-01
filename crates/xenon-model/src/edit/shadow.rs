@@ -121,8 +121,8 @@ pub struct ShapeShadowEdit {
 /// check above (see [`set_shape_fill_and_reserialize`](super::fill::set_shape_fill_and_reserialize)'s own doc comment for
 /// why this is a throwaway, on-demand scan, never a permanent model field);
 /// re-emits via [`emit_edited_part`] with
-/// [`crate::emit::EditKind::ShapeShadow`] -- see
-/// [`crate::emit::emit_sp_pr_effect`]'s own doc comment for the exact
+/// [`crate::emit::EditKind::ShapeShadow`](crate::emit::EditKind::ShapeShadow) -- see
+/// `crate::emit::emit_sp_pr_effect`'s own doc comment for the exact
 /// fresh-vs-replace-vs-remove splice mechanics (re-running the identical
 /// scan against the same immutable `tree`, safe and deterministic, the same
 /// "call it twice" posture every fill/line entry point in this module

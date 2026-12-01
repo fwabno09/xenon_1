@@ -120,7 +120,7 @@ fn preset_adjust_guides_table(prst: &str) -> Option<&'static [&'static str]> {
 /// Targets `p:spPr/a:prstGeom/a:avLst` (ECMA-376 §20.1.9.5
 /// `CT_GeomGuideList`). Guides this call does not name keep whatever
 /// the document had, verbatim — see
-/// [`crate::emit::emit_sp_pr_adjust`] for why they are carried as whole
+/// `crate::emit::emit_sp_pr_adjust` for why they are carried as whole
 /// elements rather than re-rendered.
 ///
 /// # Errors
@@ -315,7 +315,7 @@ pub fn set_shape_identity_and_reserialize_recording(
 ///
 /// Targets `p:spPr`'s own `EG_Geometry` slot (ECMA-376 §20.1.9.18
 /// `CT_PresetGeometry2D`), the slot between `a:xfrm` and the fill —
-/// [`crate::emit::emit_sp_pr_geometry`] has the placement rules and the
+/// `crate::emit::emit_sp_pr_geometry` has the placement rules and the
 /// reason the new geometry carries an empty `a:avLst`.
 ///
 /// **`preset` is written as given and is NOT validated here.** The

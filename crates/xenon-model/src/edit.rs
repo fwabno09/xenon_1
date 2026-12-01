@@ -51,7 +51,7 @@
 //! own `rot`/`flipH`/`flipV` *attributes* — the original slice that added
 //! this function left those three deliberately out of scope (a
 //! `build_run_props_start_tag`-style attribute rewrite was needed for
-//! them, which [`crate::emit::build_xfrm_start_tag`] now is); the target
+//! them, which `crate::emit::build_xfrm_start_tag` now is); the target
 //! shape must be a `p:sp`/`p:cxnSp` on
 //! the named part's own `p:spTree`, at any nesting depth inside zero or
 //! more `p:grpSp` ancestors, same scope as
@@ -320,7 +320,7 @@
 //! already does) spliced at a caller-chosen position among an EXISTING
 //! paragraph's own runs, `0..=runs.len()` splice semantics (append past
 //! the last run is legal and, unlike every interior position, needs its
-//! own emit-side care -- see [`crate::emit::emit_paragraph_with_appended_run`]'s
+//! own emit-side care -- see `crate::emit::emit_paragraph_with_appended_run`'s
 //! own doc comment). The new run never carries `a:rPr` -- a caller
 //! wanting a styled run calls [`set_run_style_and_reserialize`] against
 //! `(shape_id, paragraph_index, at_run_index)` afterward, the same

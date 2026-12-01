@@ -23,8 +23,8 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 /// uppercase) string to its fixed, `Copy`-friendly ASCII byte form --
 /// [`crate::emit::FillWrite`]/[`crate::emit::LnWrite`] carry `[u8; 6]`
 /// rather than `String` specifically so [`crate::emit::EditKind`] can keep
-/// its own established `Copy` derive, which [`crate::emit::emit_sp_tree`]/
-/// [`crate::emit::emit_group`]'s own loop-based recursive descent already
+/// its own established `Copy` derive, which `crate::emit::emit_sp_tree`/
+/// `crate::emit::emit_group`'s own loop-based recursive descent already
 /// depends on (`edit_kind: EditKind` is passed by value, potentially more
 /// than once per loop, across sibling shapes).
 ///
@@ -196,7 +196,7 @@ pub fn set_shape_gradient_and_reserialize_recording(
 /// discovered by this crate's own real-file render verification, not a
 /// compiler error. `write` (the new value) then re-emits via
 /// [`crate::emit::emit_edited_part`] with [`crate::emit::EditKind::ShapeFill`]
-/// -- see [`crate::emit::emit_sp_pr_fill`]'s own doc comment for the exact
+/// -- see `crate::emit::emit_sp_pr_fill`'s own doc comment for the exact
 /// splice mechanics (which independently re-runs the identical scan to
 /// decide placement -- safe, since both calls see the same immutable
 /// `tree`), including its own honestly-stated "unmodeled content
@@ -205,14 +205,14 @@ pub fn set_shape_gradient_and_reserialize_recording(
 /// **Deliberate difference from [`set_run_style_and_reserialize`](super::run_style::set_run_style_and_reserialize)'s own
 /// "mutate the model, then let emit read the mutated value back" posture**
 /// ([`crate::tree::RunProps::set_solid_fill_rgb`], read back by
-/// [`crate::emit::emit_run_props`] via `props.color`): this function never
+/// `crate::emit::emit_run_props` via `props.color`): this function never
 /// mutates the lifted model at all -- there is no model-level fill setter
 /// to call in the first place, precisely because the fill choice is never
 /// lifted as a permanent, mutable field (this function's own paragraph
 /// above). `write` is threaded straight from this function's own
 /// already-validated `fill` parameter, through
 /// [`crate::emit::EditKind::ShapeFill`], down to
-/// [`crate::emit::emit_sp_pr_fill`].
+/// `crate::emit::emit_sp_pr_fill`.
 ///
 /// # Errors
 ///
@@ -380,7 +380,7 @@ fn write_shape_fill(
 /// `radius_emu: None` REMOVES the soft edge, the same shape
 /// [`set_shape_shadow_and_reserialize_recording`](super::shadow::set_shape_shadow_and_reserialize_recording) takes for its own
 /// `None`. Every other effect on the shape is carried across untouched
-/// — see [`crate::emit::render_effect_lst_bytes`] for why that is worth
+/// — see `crate::emit::render_effect_lst_bytes` for why that is worth
 /// saying out loud.
 ///
 /// # Errors

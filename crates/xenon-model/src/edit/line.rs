@@ -87,7 +87,7 @@ impl ShapeLineEdit {
 /// primitive's own defining shape) -- whether `a:ln` itself is pre-
 /// existing or freshly inserted, and, independently, whether ITS OWN
 /// nested fill child is -- is instead resolved entirely inside
-/// [`crate::emit::emit_sp_pr_ln`]/[`crate::emit::emit_ln`]
+/// `crate::emit::emit_sp_pr_ln`/`crate::emit::emit_ln`
 /// ([`crate::emit::LnFillEdit`]'s own doc comment), which re-run the
 /// identical scan against the same immutable `tree` to decide it (safe,
 /// deterministic); re-emits via [`crate::emit::emit_edited_part`] with
