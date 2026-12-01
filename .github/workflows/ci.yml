@@ -45,6 +45,11 @@
 #                                     cannot see it — see that job's own
 #                                     comment below for why `members` is
 #                                     not the fix.
+#   code size                       — tools/check_code_size.py: no file over
+#                                     1,000 lines, no function over 100
+#                                     lines of code; the legacy offenders
+#                                     are a shrinking baseline list (see
+#                                     that job's own comment below)
 #   DCO sign-off (DEV-REQ-9)        — tools/check_dco.py, added SPEC-21 slice;
 #                                     see that job's own comment below
 #   PR requirement-id (DEV-REQ-2)   — tools/check_pr_requirement_id.py,
@@ -255,6 +260,27 @@ jobs:
       # ever run the validator against real data, so nobody knew.
       - name: every fixture in corpus/ has a valid manifest (CO-REQ-8)
         run: cargo run --manifest-path tools/xenon-corpus/Cargo.toml --locked --bin xenon-corpus-check -- corpus
+
+  code-size:
+    name: code-size gate (files <= 1000 lines, functions <= 100 code lines)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # No source file over 1,000 lines and no function over 100 lines of
+      # code, measured the way clippy::too_many_lines counts (its numbers
+      # and this script's agreed on every function when the gate was
+      # introduced). What was already over a limit then is listed in
+      # tools/code-size-baseline.txt, which only ever shrinks: a listed
+      # item may not grow, must be removed once it is back within the
+      # limit, and nothing new may be added. See the script's own module
+      # doc for the rules and tools/test_check_code_size.py for its suite.
+      - name: the gate's own tests
+        run: python3 tools/test_check_code_size.py
+      - name: nothing over a limit beyond the shrinking baseline
+        run: python3 tools/check_code_size.py
 
   dco-check:
     name: DCO sign-off enforced (DEV-REQ-9)

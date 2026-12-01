@@ -40,6 +40,9 @@ All the files under `page/js/` share one `<script>` element, so:
 - one name, one function: `no_function_name_is_declared_twice_in_the_page`
   fails otherwise.
 
+Keep files and functions small: `tools/check_code_size.py` fails for a file
+over 1,000 lines or a function over 100 lines of code.
+
 ## What the page must never do
 
 Stated at the top of `page/head.html` and pinned by tests:
