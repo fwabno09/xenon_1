@@ -90,6 +90,10 @@ fn expected_shape_id(part_name: &str, cnvpr_id: u32) -> String {
     ObjectId::derive_shape(part_name, cnvpr_id).to_hex()
 }
 
+/// What the resolver says of one shape: its paint index, offset, extent,
+/// rotation and the two flips.
+type ResolvedShapeFacts = (usize, (i64, i64), (i64, i64), i64, bool, bool);
+
 /// The real, independent resolution this file cross-checks
 /// `model_view`'s own `"shape"` response against: open `pptx_bytes` fresh
 /// (a second, separate `Package::open`, not anything `Engine` retains),
@@ -99,7 +103,7 @@ fn expected_shape_id(part_name: &str, cnvpr_id: u32) -> String {
 /// shape's `p:spPr` bag — the two real resolvers App L C.6.2's own field
 /// list traces back to.
 struct IndependentResolution {
-    resolved_shape: Option<(usize, (i64, i64), (i64, i64), i64, bool, bool)>,
+    resolved_shape: Option<ResolvedShapeFacts>,
     fill: Option<(u8, u8, u8, u8)>,
 }
 
@@ -217,10 +221,10 @@ fn independently_resolve(
     // `resolve_shape_fill_full` -- a small, local recursive search over
     // the just-lifted tree (top-level only is enough for every real
     // fixture this file uses).
-    fn find<'a>(
-        nodes: &'a [xenon_model::tree::ShapeNode],
+    fn find(
+        nodes: &[xenon_model::tree::ShapeNode],
         id: ObjectId,
-    ) -> Option<&'a xenon_model::tree::Shape> {
+    ) -> Option<&xenon_model::tree::Shape> {
         for n in nodes {
             if let xenon_model::tree::ShapeNode::Shape(s)
             | xenon_model::tree::ShapeNode::Connector(s) = n

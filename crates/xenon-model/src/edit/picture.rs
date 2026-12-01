@@ -334,14 +334,14 @@ fn reassemble_with_image(
     } else {
         appended.push((rels_member.as_str(), embedded.new_rels_xml.as_slice()));
     }
-    Ok(reassemble_parts(
+    reassemble_parts(
         pptx_bytes,
         inventory,
         &OpcLimits::default(),
         &replaced,
         &appended,
         &[],
-    )?)
+    )
 }
 
 /// Where a new picture goes ([`add_picture_and_reserialize_recording`]):

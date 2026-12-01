@@ -151,10 +151,7 @@ fn bytes_contain_sentinel(bytes: &[u8], sentinel: &str) -> bool {
 
 /// Every sentinel-bearing occurrence found across a bundle's decompressed
 /// members, as `"member_name: sentinel"` strings -- empty means clean.
-fn find_sentinel_leaks<'a>(
-    members: &'a [(String, Vec<u8>)],
-    skip_member: Option<&str>,
-) -> Vec<String> {
+fn find_sentinel_leaks(members: &[(String, Vec<u8>)], skip_member: Option<&str>) -> Vec<String> {
     let mut hits = Vec::new();
     for (name, bytes) in members {
         if Some(name.as_str()) == skip_member {

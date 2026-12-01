@@ -257,6 +257,7 @@ fn read_el(tree: &RawTree, index: usize) -> Option<El> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{Doc, El};
     use xenon_xml::guard::XmlLimits;

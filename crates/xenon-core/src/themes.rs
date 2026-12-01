@@ -359,6 +359,7 @@ pub(crate) fn rgb(hex: &str) -> Option<(u8, u8, u8)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{contrast, motif_pieces, rgb, theme_by_part_name, theme_part_name_of, DECK_THEMES};
 

@@ -151,8 +151,7 @@ fn model_view_document_part_inventory_is_internally_consistent() {
             crate::json::object_fields(element).expect("each part entry must be an object");
         let bytes_raw = fields
             .iter()
-            .filter(|(k, _)| k == "bytes")
-            .next_back()
+            .rfind(|(k, _)| k == "bytes")
             .map(|(_, v)| v.clone())
             .expect("each part entry must carry a \"bytes\" field");
         summed_bytes += bytes_raw

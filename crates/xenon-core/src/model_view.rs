@@ -751,6 +751,8 @@ pub(crate) struct SlideIdentity<'a> {
 /// Field order and shape are pinned exactly by this module's and
 /// `crate::engine`'s own tests, the same posture every other
 /// `model_view` response in this module already documents.
+// One argument per field of the response, in the response's own order.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn slide_response_json(
     index: u32,
     object_id_hex: &str,

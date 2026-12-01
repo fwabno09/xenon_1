@@ -422,13 +422,14 @@ impl Painter<'_, '_> {
                         self.colours_in(fill, Use::Text, at);
                     }
                 }
-                "latin" if self.restyling() => {
-                    if !keeps_its_face(child.attr("typeface").unwrap_or("")) {
-                        child.set(
-                            "typeface",
-                            if at.title || big { "+mj-lt" } else { "+mn-lt" },
-                        );
-                    }
+                "latin"
+                    if self.restyling()
+                        && !keeps_its_face(child.attr("typeface").unwrap_or("")) =>
+                {
+                    child.set(
+                        "typeface",
+                        if at.title || big { "+mj-lt" } else { "+mn-lt" },
+                    );
                 }
                 _ => {}
             }
@@ -860,14 +861,15 @@ fn design_master(root: &mut El, theme: &DeckTheme, page: (i64, i64)) {
         if let Some(tree) = c_sld.child_mut("spTree") {
             tree.children
                 .retain(|n| !matches!(n, Node::El(e) if is_decor(e)));
-            let mut at = tree
+            let first = tree
                 .children
                 .iter()
                 .rposition(
                     |n| matches!(n, Node::El(e) if matches!(e.local(), "nvGrpSpPr" | "grpSpPr")),
                 )
                 .map_or(0, |i| i + 1);
-            for (number, piece) in (1u32..).zip(motif_pieces(theme.motif, page.0, page.1)) {
+            let pieces = motif_pieces(theme.motif, page.0, page.1);
+            for (at, (number, piece)) in (first..).zip((1u32..).zip(pieces)) {
                 let id = top_id.saturating_add(number).to_string();
                 let name = format!("{DECOR} {number}");
                 let (x, y, w, h) = (
@@ -903,7 +905,6 @@ fn design_master(root: &mut El, theme: &DeckTheme, page: (i64, i64)) {
                     )
                     .with(look);
                 tree.children.insert(at, Node::El(shape));
-                at += 1;
             }
         }
     }
@@ -1192,7 +1193,6 @@ pub(crate) fn themed_parts(
                     painter.tree(tree, Space::PAGE, pages[index].0, &mut Vec::new());
                 }
             }
-            drop(pass);
             ranking = Ranking::from_counts(&counts);
             passes.push(Pass::Restyle(&ranking));
         }

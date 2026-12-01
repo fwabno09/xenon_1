@@ -409,7 +409,7 @@ impl Engine {
             // scope.
             let own_fill = resolve_shape_fill(sp_pr_bag, &clr_map, &scheme);
             let full_fill = resolve_shape_fill_full(
-                &shape.unknown,
+                shape.unknown,
                 sp_pr_bag,
                 theme_raw,
                 &clr_map,
@@ -422,7 +422,7 @@ impl Engine {
                     provenance: "own".to_string(),
                 }
             } else if let Some(c) = full_fill {
-                let provenance = match shape_style_fill_ref(&shape.unknown) {
+                let provenance = match shape_style_fill_ref(shape.unknown) {
                     Some(r) => format!("theme.fillStyleLst[{}]", r.idx),
                     None => "theme.fillStyleLst".to_string(),
                 };

@@ -347,14 +347,13 @@ mod tests {
     /// [`Diagnostic::BrokenMediaReference`] -- never a silent drop.
     #[test]
     fn media_deps_lists_both_a_resolvable_and_a_broken_reference_sorted() {
-        let timing = format!(
-            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\"><p:childTnLst>\
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\"><p:childTnLst>\
              <p:video><p:cMediaNode><p:cTn id=\"2\" dur=\"1000\"/>\
              <p:tgtEl><p:spTgt spid=\"10\"/></p:tgtEl></p:cMediaNode></p:video>\
              <p:audio><p:cMediaNode><p:cTn id=\"3\" dur=\"1000\"/>\
              <p:tgtEl><p:spTgt spid=\"11\"/></p:tgtEl></p:cMediaNode></p:audio>\
              </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
-        );
+            .to_string();
         let sp_tree = format!(
             "{}{}",
             video_pic(10, "rIdVideo"),

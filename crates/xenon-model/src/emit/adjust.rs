@@ -125,7 +125,7 @@ fn elem_attr<'a>(tree: &'a RawTree, node: usize, want: &[u8]) -> Option<&'a [u8]
 
 /// One element's local name, read off the tree (the node counterpart of
 /// [`element_local_name`](super::fill::element_local_name), which reads serialized bytes).
-pub(super) fn node_local_name<'a>(tree: &'a RawTree, node: usize) -> Option<&'a [u8]> {
+pub(super) fn node_local_name(tree: &RawTree, node: usize) -> Option<&[u8]> {
     match &tree.node(node).kind {
         RawKind::Element { name, .. } => Some(match name.iter().position(|b| *b == b':') {
             Some(colon) => &name[colon + 1..],
@@ -208,7 +208,7 @@ pub(super) fn emit_sp_pr_adjust(
     }
     // Whatever this edit named and the document did not already carry.
     for (name, value) in edit.named() {
-        if !replaced.iter().any(|seen| *seen == name.as_bytes()) {
+        if !replaced.contains(&name.as_bytes()) {
             gds.push(render_gd_xml(name, value));
         }
     }

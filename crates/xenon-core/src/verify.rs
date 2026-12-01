@@ -1961,7 +1961,7 @@ const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 2] =
 /// name is a *recognized* class, not that this slice has a detector for
 /// it yet), it is simply also pointless.
 fn wants(checks: Option<&[DiagnosticClass]>, class: DiagnosticClass) -> bool {
-    checks.map_or(true, |list| list.contains(&class))
+    checks.is_none_or(|list| list.contains(&class))
 }
 
 /// Parse and validate App L C.6.4's `checks?:[class filter]` `opts_json`
@@ -2155,7 +2155,7 @@ pub fn verify_package_cancellable(
     let (slide_cx, slide_cy) =
         slide_size_emu(package, xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
 
-    let names = slide_order(&package, &xml_limits).unwrap_or_else(|| slide_part_names(&package));
+    let names = slide_order(package, xml_limits).unwrap_or_else(|| slide_part_names(package));
     let slide_of_part: BTreeMap<&str, u32> = names
         .iter()
         .enumerate()
@@ -2172,7 +2172,7 @@ pub fn verify_package_cancellable(
         for d in package.diagnostics() {
             if let ModelDiagnostic::BrokenReference { source, id, target } = d {
                 diagnostics.push(map_broken_reference(
-                    &package,
+                    package,
                     source,
                     id,
                     target,
@@ -2921,7 +2921,7 @@ mod tests {
     /// in the slice or emit a truncated/invalid UTF-8 tail.
     #[test]
     fn cap_raw_256_backs_off_to_a_char_boundary_never_splitting_a_multibyte_scalar() {
-        let long: String = std::iter::repeat('\u{20AC}').take(90).collect();
+        let long: String = std::iter::repeat_n('\u{20AC}', 90).collect();
         assert_eq!(long.len(), 270, "90 * 3-byte scalars");
         let capped = cap_raw_256(&long);
         assert!(

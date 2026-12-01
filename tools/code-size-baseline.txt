@@ -12,7 +12,7 @@ file 2450 crates/xenon-core/src/bundle.rs
 file 1276 crates/xenon-core/src/error.rs
 file 2311 crates/xenon-core/src/fonts.rs
 file 1030 crates/xenon-core/src/image.rs
-file 2492 crates/xenon-core/src/model_view.rs
+file 2494 crates/xenon-core/src/model_view.rs
 file 1786 crates/xenon-core/src/presentation.rs
 file 8326 crates/xenon-core/src/render.rs
 file 2530 crates/xenon-core/src/shape_kind.rs
@@ -59,7 +59,7 @@ fn 113 crates/xenon-core/src/render.rs::table_cell_paint_additions
 fn 109 crates/xenon-core/src/text.rs::resolve_shape_text_runs
 fn 115 crates/xenon-core/src/theme.rs::collect_strokes_with_chain
 fn 109 crates/xenon-core/src/theme_apply.rs::design_master
-fn 256 crates/xenon-core/src/theme_apply.rs::themed_parts
+fn 255 crates/xenon-core/src/theme_apply.rs::themed_parts
 fn 115 crates/xenon-core/src/transaction/parse.rs::parse_op
 fn 123 crates/xenon-core/src/transaction/parse_shape.rs::parse_set_line_attr
 fn 140 crates/xenon-core/src/transaction/parse_text.rs::parse_set_body_attr

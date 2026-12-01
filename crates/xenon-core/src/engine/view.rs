@@ -425,9 +425,9 @@ impl Engine {
             .map_or(&[], |report| report.diagnostics.as_slice());
         let matched: Vec<&xenon_verify::diagnostic::Diagnostic> = all
             .iter()
-            .filter(|d| filter.slide.map_or(true, |slide| d.slide == slide))
-            .filter(|d| filter.class.map_or(true, |class| d.class == class))
-            .filter(|d| filter.min_severity.map_or(true, |min| d.severity <= min))
+            .filter(|d| filter.slide.is_none_or(|slide| d.slide == slide))
+            .filter(|d| filter.class.is_none_or(|class| d.class == class))
+            .filter(|d| filter.min_severity.is_none_or(|min| d.severity <= min))
             .collect();
         let total = matched.len();
         let offset = filter.offset.min(total);

@@ -76,7 +76,7 @@ fn the_page_uses_no_markup_sink_and_names_no_off_machine_origin() {
     ] {
         assert!(
             !PAGE.contains(sink),
-            "ui.html must never route engine-derived text through {sink}"
+            "the page must never route engine-derived text through {sink}"
         );
     }
     // **Deliberately blunt: no off-machine origin may appear anywhere in

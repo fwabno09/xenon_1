@@ -14,7 +14,7 @@ use super::*;
 fn the_page_and_the_server_agree_on_the_unsaved_sentinel() {
     assert!(
         UI_HTML.contains(&format!(r#"const UNSAVED_PATH = "{UNSAVED_PATH}";"#)),
-        "ui.html must declare the same sentinel as main.rs ({UNSAVED_PATH:?})"
+        "the page must declare the same sentinel as the server ({UNSAVED_PATH:?})"
     );
 }
 

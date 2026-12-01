@@ -251,7 +251,9 @@ mod tests {
         let original = build_zip(&[("ppt/slides/slide1.xml", b"<sld><t>hello</t></sld>")]);
         let edited = build_zip(&[("ppt/slides/slide1.xml", b"<sld><t>bye</t></sld>")]);
         let mut changeset = ChangeSet::new();
-        changeset.record_touch("/ppt/slides/slide1.xml", Some("sld/t".into()));
+        changeset
+            .record_touch("/ppt/slides/slide1.xml", Some("sld/t".into()))
+            .expect("within the record limit");
         assert!(verify_no_silent_loss(&original, &edited, &changeset).is_ok());
     }
 
@@ -263,7 +265,9 @@ mod tests {
         let original = build_zip(&[("ppt/slides/slide1.xml", b"<sld><t>hello</t></sld>")]);
         let edited = build_zip(&[("ppt/slides/slide1.xml", b"<sld><t>bye</t></sld>")]);
         let mut changeset = ChangeSet::new();
-        changeset.record_touch("/ppt/presentation.xml", None);
+        changeset
+            .record_touch("/ppt/presentation.xml", None)
+            .expect("within the record limit");
         let err = verify_no_silent_loss(&original, &edited, &changeset)
             .expect_err("an unrelated touch must not cover the real change");
         assert_eq!(err.name(), "E_SERIALIZE");
@@ -312,7 +316,9 @@ mod tests {
         assert!(uncovered.is_err());
 
         let mut covered_changeset = ChangeSet::new();
-        covered_changeset.record_touch("/ppt/slides/slide1.xml", None);
+        covered_changeset
+            .record_touch("/ppt/slides/slide1.xml", None)
+            .expect("within the record limit");
         let covered = verify_no_silent_loss(&original, &edited, &covered_changeset);
         assert!(
             covered.is_ok(),

@@ -63,7 +63,7 @@ impl Engine {
     /// rather than panicking.
     ///
     /// **`key`** is the identical `"<hex>:p<N>:r<N>"` grammar
-    /// [`crate::transaction::parse_run_target`] parses back — App L
+    /// `crate::transaction::parse_run_target` parses back — App L
     /// C.6.2's own "the read surface and the mutation surface share the
     /// same addressing by construction" — built directly from the same
     /// `paragraph_index`/`run_index` pair every joined field above already

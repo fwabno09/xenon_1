@@ -66,7 +66,9 @@ fn real_fixture_real_edit_with_covering_touch_is_zero_silent_loss() {
     );
 
     let mut changeset = ChangeSet::new();
-    changeset.record_touch(SLIDE1_PART, Some("p:sld/.../a:r/a:t".to_string()));
+    changeset
+        .record_touch(SLIDE1_PART, Some("p:sld/.../a:r/a:t".to_string()))
+        .expect("within the record limit");
 
     verify_no_silent_loss(&original, &edited, &changeset)
         .expect("a real, declared edit must be zero-silent-loss");
@@ -120,7 +122,9 @@ fn real_fixture_touch_on_a_different_real_part_does_not_cover_the_edit() {
             .expect("set_run_text_and_reserialize against a real fixture's real run must succeed");
 
     let mut changeset = ChangeSet::new();
-    changeset.record_touch("/ppt/presentation.xml", None);
+    changeset
+        .record_touch("/ppt/presentation.xml", None)
+        .expect("within the record limit");
 
     let err = verify_no_silent_loss(&original, &edited, &changeset).expect_err(
         "a touch on an unrelated real part must not cover the real change on slide1.xml",
@@ -154,7 +158,9 @@ fn real_fixture_real_transform_edit_with_covering_touch_is_zero_silent_loss() {
     );
 
     let mut changeset = ChangeSet::new();
-    changeset.record_touch(SLIDE1_PART, Some("p:sld/.../a:xfrm/a:off".to_string()));
+    changeset
+        .record_touch(SLIDE1_PART, Some("p:sld/.../a:xfrm/a:off".to_string()))
+        .expect("within the record limit");
     verify_no_silent_loss(&original, &edited, &changeset)
         .expect("a real, declared transform edit must be zero-silent-loss");
 

@@ -649,7 +649,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(format!(
             "base64 length {} is not a multiple of 4",
             bytes.len()
@@ -664,7 +664,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         .take_while(|&&b| b == b'=')
         .count();
     let body = &bytes[..bytes.len() - pad];
-    if body.iter().any(|&b| b == b'=') {
+    if body.contains(&b'=') {
         return Err("base64 has '=' before the end of the input".to_string());
     }
 
@@ -693,6 +693,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod base64_tests {
     use super::decode_base64;
 

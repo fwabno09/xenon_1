@@ -779,8 +779,8 @@ pub(super) fn owned_notes_page(
 /// Open one named part and parse it — the three-line preamble every
 /// primitive in this module starts with, factored out for the two
 /// slide-level ones that need nothing else from it.
-pub(super) fn open_part_tree<'a>(
-    pptx_bytes: &'a [u8],
+pub(super) fn open_part_tree(
+    pptx_bytes: &[u8],
     part_name: &str,
 ) -> Result<(RawTree, PartInventory, OpcLimits), EditError> {
     let opc_limits = OpcLimits::default();

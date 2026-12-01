@@ -96,9 +96,7 @@ pub(super) fn locate_spliced_child_by_position(
         if i == new_pos {
             continue;
         }
-        let Some(&b_node) = before_iter.next() else {
-            return None;
-        };
+        let &b_node = before_iter.next()?;
         if !eq_bytes(
             element_outer_content(before, b_node),
             element_outer_content(after, *a_node),

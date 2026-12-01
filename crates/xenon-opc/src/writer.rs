@@ -53,16 +53,16 @@
 //!     central-directory-only concern);
 //!   - member count >= 0xFFFF, or the central directory's own size/offset
 //!     >= 0xFFFF_FFFF: a ZIP64 end-of-central-directory record + locator
-//!     are emitted ahead of the classic EOCD, whose own sentinel fields
-//!     (`0xFFFF`/`0xFFFF_FFFF`) then point a ZIP64-aware reader at them —
-//!     precisely the trigger `container.rs::validate_eocd` already scans
-//!     for on read. Every other field (count/size/offset that DOES fit)
-//!     keeps its real classic value even when the ZIP64 EOCD is present,
-//!     matching APPNOTE 4.4.24's "if one of the fields... is too small"
-//!     per-field phrasing rather than an all-or-nothing switch.
-//! None of this touches a package that stays under every classic limit:
-//! every conditional above is false, so the bytes emitted are pixel-for-
-//! pixel what the pre-ZIP64 writer produced (`unedited_roundtrip_is_byte_
+//!     > are emitted ahead of the classic EOCD, whose own sentinel fields
+//!     > (`0xFFFF`/`0xFFFF_FFFF`) then point a ZIP64-aware reader at them —
+//!     > precisely the trigger `container.rs::validate_eocd` already scans
+//!     > for on read. Every other field (count/size/offset that DOES fit)
+//!     > keeps its real classic value even when the ZIP64 EOCD is present,
+//!     > matching APPNOTE 4.4.24's "if one of the fields... is too small"
+//!     > per-field phrasing rather than an all-or-nothing switch.
+//!     > None of this touches a package that stays under every classic limit:
+//!     > every conditional above is false, so the bytes emitted are pixel-for-
+//!     > pixel what the pre-ZIP64 writer produced (`unedited_roundtrip_is_byte_
 //! identical` pins that for the checked-in 00_smoke corpus).
 
 use crate::container::{read_member_raw_bytes, ContainerError, MemberEntry, OpcLimits};
