@@ -1,0 +1,70 @@
+<div id="fmtBar" hidden role="toolbar" aria-label="Insert and format">
+  <div class="fGroup" id="fgHistory">
+    <button id="fbUndo" class="fb" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
+    <button id="fbRedo" class="fb" type="button" disabled title="Redo (Ctrl+Y)">Redo</button>
+  </div>
+  <div class="fGroup" id="fgInsert">
+    <button id="fbInsert" class="fb" type="button" title="Pictures, shapes, lines, tables, charts and diagrams">Insert</button>
+    <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
+            title="Text box: drag on the slide to draw it (T)">Text box</button>
+    <button id="fbEdit" class="fb" type="button" title="Cut, copy, paste, duplicate, select all">Edit</button>
+  </div>
+
+  <!-- The three sets of options that used to be tabs of a panel on the
+       right. Each is a dropdown under its own name: it opens over the
+       slide, lists everything that tab held, and takes no room from the
+       slide when it is shut. -->
+  <div class="fGroup" id="fgTabs">
+    <button id="fbThemes" class="fb" type="button" aria-haspopup="dialog" title="A ready-made design for the whole presentation">Themes</button>
+    <button id="optSlide" class="fb optBtn" type="button" data-opt="slide" aria-haspopup="true" aria-expanded="false" title="This slide: background, notes, transition, page size, order">Slide<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="optShape" class="fb optBtn" type="button" data-opt="shape" aria-haspopup="true" aria-expanded="false" title="The selected shape: position, fill, outline, effects, order">Shape<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="optText" class="fb optBtn" type="button" data-opt="text" aria-haspopup="true" aria-expanded="false" title="The selected shape's text: every text setting">Text<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+  </div>
+
+  <!-- Nothing selected: the slide itself. -->
+  <div class="fGroup" id="fgSlide">
+    <button id="fbBg" class="fb clr wide" type="button" title="Slide background colour">Background<span class="cbar" id="fbBgBar"></span></button>
+  </div>
+
+  <div class="fGroup" id="fgShape" hidden>
+    <button id="fbFill" class="fb clr" type="button" title="Fill colour" aria-label="Fill colour"><span class="cbar" id="fbFillBar"></span></button>
+    <button id="fbLine" class="fb clr" type="button" title="Outline colour" aria-label="Outline colour"><span class="cbar" id="fbLineBar"></span></button>
+    <button id="fbLineW" class="fb" type="button" title="Outline thickness" aria-label="Outline thickness"></button>
+  </div>
+
+  <div class="fGroup" id="fgText" hidden>
+    <select id="fbFont" title="Font" aria-label="Font">
+      <option value="">Font</option>
+      <option>Arial</option><option>Calibri</option><option>Cambria</option>
+      <option>Century Gothic</option><option>Comic Sans MS</option><option>Courier New</option>
+      <option>Georgia</option><option>Impact</option><option>Lucida Sans</option>
+      <option>Palatino Linotype</option><option>Segoe UI</option><option>Tahoma</option>
+      <option>Times New Roman</option><option>Trebuchet MS</option><option>Verdana</option>
+    </select>
+    <button id="fbSzDn" class="fb" type="button" title="Smaller text" aria-label="Smaller text"></button>
+    <input id="fbSz" type="text" inputmode="decimal" title="Text size, in points" aria-label="Text size in points">
+    <button id="fbSzUp" class="fb" type="button" title="Larger text" aria-label="Larger text"></button>
+    <button id="fbB" class="fb" type="button" aria-pressed="false" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+    <button id="fbI" class="fb" type="button" aria-pressed="false" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+    <button id="fbU" class="fb" type="button" aria-pressed="false" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
+    <button id="fbStrike" class="fb" type="button" aria-pressed="false" title="Strikethrough" aria-label="Strikethrough"></button>
+    <button id="fbColor" class="fb clr" type="button" title="Text colour" aria-label="Text colour"><span class="ch">A</span><span class="cbar" id="fbColorBar"></span></button>
+    <button id="fbHl" class="fb clr" type="button" title="Highlight colour" aria-label="Highlight colour"><span class="cbar" id="fbHlBar"></span></button>
+    <button id="fbAlign" class="fb alignBtn" type="button" data-al="left" aria-haspopup="menu" title="Align text: left, centre, right or justify" aria-label="Align text"><svg class="alIcon al-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h10M4 15h16M4 19.500h10"/></svg><svg class="alIcon al-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 10.500h10M4 15h16M7 19.500h10"/></svg><svg class="alIcon al-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M10 10.500h10M4 15h16M10 19.500h10"/></svg><svg class="alIcon al-justify" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 10.500h16M4 15h16M4 19.500h16"/></svg><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbList" class="fb" type="button" title="Bullets and numbering" aria-label="Bullets and numbering"></button>
+    <button id="fbSpacing" class="fb" type="button" aria-haspopup="menu" title="Line, paragraph and letter spacing" aria-label="Spacing"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbCase" class="fb" type="button" aria-haspopup="menu" title="Superscript, subscript, strikethrough, underline, capitals" aria-label="More text styles"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbBox" class="fb" type="button" aria-haspopup="menu" title="Where the text sits in its box, fitting, columns, direction" aria-label="Text box"><svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbLink" class="fb" type="button" title="Link" aria-label="Link"></button>
+  </div>
+
+  <div class="fGroup" id="fgArrange" hidden>
+    <button id="fbArrange" class="fb" type="button" aria-haspopup="menu" title="Order, rotate, flip, group">Arrange<svg class="alCaret" viewBox="0 0 10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l4 4 4-4"/></svg></button>
+    <button id="fbCrop" class="fb" type="button" aria-pressed="false" hidden title="Crop: cut the picture down by its sides (or double-click it)">Crop</button>
+    <button id="fbCropReset" class="fb" type="button" hidden title="Show the whole picture again">Uncrop</button>
+    <button id="fbDup" class="fb" type="button" title="Duplicate" aria-label="Duplicate"></button>
+    <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"></button>
+  </div>
+
+</div>
+

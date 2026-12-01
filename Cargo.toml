@@ -13,6 +13,7 @@ members = [
     "crates/xenon-wasm",
     "crates/xenon-cli",
     "crates/xenon-viewer",
+    "crates/xenon-ui",
     "tools/changelog-lint",
     "tools/sbom-gen",
 ]

@@ -35,6 +35,7 @@ const CRATES: &[&str] = &[
     "xenon-model",
     "xenon-opc",
     "xenon-raster",
+    "xenon-ui",
     "xenon-verify",
     "xenon-viewer",
     "xenon-wasm",
@@ -79,7 +80,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // (viewer sees only the API crate); only the transport differs, and
     // `xenon-viewer`'s own module doc comment states this in full rather
     // than letting the deviation sit silently in a table.
-    ("xenon-viewer", &["xenon-core"]),
+    //
+    // `viewer -> ui`: the page the viewer serves lives in a crate of its
+    // own so that the GUI is decoupled from everything else by
+    // construction (docs/decisions/arch-001-ui-crate.md). `xenon-ui` is a
+    // leaf with NO edges -- it holds only the page's files -- so the GUI
+    // cannot reach engine code, and it reaches the engine at runtime only
+    // through the viewer's HTTP API. Both halves are checked here: the
+    // empty edge list below, and this being the only edge into it.
+    ("xenon-viewer", &["xenon-core", "xenon-ui"]),
+    ("xenon-ui", &[]),
 ];
 
 fn edge_allowed(from: &str, to: &str) -> bool {

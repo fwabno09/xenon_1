@@ -22,6 +22,10 @@ path = "src/main.rs"
 # therefore hand-rolled over `std::net::TcpListener` -- see `src/http.rs`
 # for exactly which slice of HTTP/1.1 it implements and which it does not.
 xenon-core = { path = "../xenon-core" }
+# The GUI: the page this binary serves, kept in a crate of its own that
+# depends on nothing (docs/decisions/arch-001-ui-crate.md). This edge is
+# the only one into it (layer_check.rs).
+xenon-ui = { path = "../xenon-ui" }
 
 [lints]
 workspace = true

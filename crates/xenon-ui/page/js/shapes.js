@@ -1,0 +1,397 @@
+/// Flatten the shape tree /api/model returns for a slide. Group children are
+/// nested in the engine's answer and are individually addressable, so they
+/// are listed individually here (indented by depth) rather than hidden
+/// inside their parent.
+function flattenShapes(list, depth, out) {
+  for (const node of list || []) {
+    out.push({ id: node.object_id, kind: node.node_kind, depth });
+    if (node.children) flattenShapes(node.children, depth + 1, out);
+  }
+  return out;
+}
+
+async function loadShapes() {
+  // Read whenever a deck is open, not only with the panel up: picking a
+  // shape on the slide is how the format bar knows what to offer.
+  if (slideCount === 0) return;
+  const seq = ++shapeSeq;
+  $("shapeList").replaceChildren(textNode("div", "hint", "reading the model…"));
+  $("shapeNote").textContent = "";
+
+  let flat;
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: current })));
+    const body = await res.text();
+    if (seq !== shapeSeq) return;
+    if (!res.ok) {
+      $("shapeList").replaceChildren(textNode("div", "hint warn", body));
+      return;
+    }
+    flat = flattenShapes(JSON.parse(body).shapes, 0, []);
+  } catch (e) {
+    if (seq !== shapeSeq) return;
+    $("shapeList").replaceChildren(textNode("div", "hint warn", "model query failed: " + e));
+    return;
+  }
+
+  // Ask the engine about each shape. Capped like the thumbnail fan-out and
+  // for the same reason: the engine is one `&mut self`, so an unbounded
+  // fan-out only queues -- and these queries queue behind whatever renders
+  // are already in flight, which on a first open is the main slide plus four
+  // thumbnails. On a real deck that is several seconds before the last
+  // answer arrives.
+  //
+  // So the list is painted after **every batch**, not once at the end. A
+  // static "reading the model…" for six seconds is indistinguishable from a
+  // hang; rows appearing four at a time, with a count of how many are still
+  // outstanding, is the same wait made legible. It is the same reasoning the
+  // verify panel already applies to its own long call.
+  slideShapes = flat;
+  shapesAsked = true;
+  let resolved = 0;
+  for (let i = 0; i < flat.length; i += 4) {
+    const batch = flat.slice(i, i + 4);
+    await Promise.all(batch.map(async (s) => {
+      try {
+        const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "shape", object_id: s.id })));
+        const body = await res.text();
+        if (res.ok) { s.info = JSON.parse(body); s.readable = true; }
+        else { s.readable = false; s.why = body; }
+      } catch (e) { s.readable = false; s.why = String(e); }
+    }));
+    if (seq !== shapeSeq) return;
+    resolved += batch.length;
+    paintShapeList(resolved < flat.length ? flat.length - resolved : 0);
+    paintOverlay();
+  }
+  if (seq !== shapeSeq) return;
+
+  paintShapeList();
+  paintOverlay();
+  await loadProof();
+  // Awaited, so `postEdit` really has settled when it returns. Firing this
+  // and returning left a window in which the transaction had been applied,
+  // the dirty flag cleared, and the run boxes still showing the pre-edit
+  // text -- a transient, but one that reads as "the edit did not take".
+  for (const id of [...picked]) {
+    if (!flat.some((s) => s.id === id)) picked.delete(id);
+  }
+  if (selectedId && !flat.some((s) => s.id === selectedId)) {
+    // The one the bar described is gone; another picked shape takes over.
+    const next = [...picked].pop();
+    if (next) await selectShape(next, true);
+    else clearSelection();
+  } else if (selectedId) await selectShape(selectedId, true);
+}
+
+/// The engine reports a node's XML element name; the panel shows the
+/// word a person would use for it.
+const KIND_LABELS = {
+  sp: "Shape", pic: "Picture", cxnSp: "Connector", grpSp: "Group",
+  graphicFrame: "Frame", contentPart: "Ink",
+};
+function kindLabel(kind) { return KIND_LABELS[kind] || kind; }
+
+function shapeLabel(s) {
+  if (s.info && s.info.name) return s.info.name;
+  return `${kindLabel(s.kind)} ${s.id.slice(0, 6)}`;
+}
+
+/// `pending` is how many shapes the engine has not answered for yet; the
+/// note says so rather than leaving the list looking complete when it is not.
+function paintShapeList(pending) {
+  const list = $("shapeList");
+  if (slideShapes.length === 0) {
+    list.replaceChildren(textNode("div", "hint", shapesAsked
+      ? "This slide has no shapes."
+      : "Loading\u2026"));
+    $("shapeNote").textContent = "";
+    return;
+  }
+  const rows = slideShapes.map((s) => {
+    const b = document.createElement("button");
+    // Three states, not two: answered, refused, and not-asked-yet. Treating
+    // the third as "refused" (which `!s.readable` alone does, since it is
+    // `undefined` before the query returns) would flash a false "read-only
+    // here" on every shape during the incremental paint.
+    const asked = s.readable !== undefined;
+    b.className = "shapeRow" + (!asked || s.readable ? "" : " locked");
+    b.setAttribute("aria-pressed", String(s.id === selectedId));
+    b.style.marginLeft = (s.depth * 12) + "px";
+    const hidden = !!(s.info && s.info.hidden);
+    if (hidden) b.classList.add("isHidden");
+    const kind = kindLabel(s.kind) + (!asked ? " · loading…" : s.readable ? "" : " · view only")
+      + (hidden ? " · hidden" : "");
+    b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
+    b.dataset.id = s.id;
+    b.addEventListener("click", (e) => {
+      // Ctrl/Cmd-click collects the shape for grouping; a plain click
+      // selects it as before. Two gestures for two different sets, so a
+      // user cannot add to one while believing they are changing the other.
+      if (e.ctrlKey || e.metaKey) toggleGroupMember(s.id);
+      else selectShape(s.id);
+    });
+    return b;
+  });
+  list.replaceChildren(...rows);
+  // A shape that is no longer on this slide cannot stay collected.
+  for (const id of [...groupSet]) {
+    if (!slideShapes.some((s) => s.id === id)) groupSet.delete(id);
+  }
+  paintGroupSet();
+
+  if (pending) {
+    $("shapeNote").className = "hint";
+    $("shapeNote").textContent =
+      `${slideShapes.length} item${slideShapes.length === 1 ? "" : "s"} on this slide; `
+      + `loading ${pending}\u2026`;
+    return;
+  }
+  const locked = slideShapes.filter((s) => !s.readable).length;
+  $("shapeNote").className = locked ? "hint warn" : "hint";
+  const n = slideShapes.length;
+  $("shapeNote").textContent = locked === 0
+    ? `${n} item${n === 1 ? "" : "s"} on this slide.`
+    : `${n} item${n === 1 ? "" : "s"} on this slide; ${locked} can be viewed but not edited `
+      + `here (usually pictures, tables and charts). Select one for details.`;
+}
+
+/// Selection outlines, positioned from the engine's own reported xfrm.
+///
+/// Percentages of the deck's own p:sldSz, so the boxes stay registered with
+/// the engine PNG whatever size it is displayed at. A shape whose xfrm the
+/// engine did not report gets no box -- an invented one would be a guess
+/// drawn on top of a real render, which is exactly the kind of fabrication
+/// this viewer is built not to do.
+/// Where `s` is ON THE SLIDE, as `{x, y, cx, cy}` in slide EMUs: the
+/// engine's `bounds` (every group round it applied), or for an engine that
+/// does not report one, its own transform.
+function slideBox(s) {
+  const b = s && s.info && s.info.bounds;
+  if (b) return { x: b.x, y: b.y, cx: b.cx, cy: b.cy };
+  const x = s && s.info && s.info.xfrm;
+  return x && x.off && x.ext ? { x: x.off.x, y: x.off.y, cx: x.ext.cx, cy: x.ext.cy } : null;
+}
+
+/// Everything inside group `g`, at any depth: in the flattened shape list
+/// it is the run of entries right after `g` that sit deeper than it.
+function membersOf(g) {
+  const out = [];
+  for (let j = slideShapes.indexOf(g) + 1; j < slideShapes.length && slideShapes[j].depth > g.depth; j++) {
+    out.push(slideShapes[j]);
+  }
+  return out;
+}
+
+/// A GROUP is one object on the slide: one box, selected, moved, resized
+/// and ordered as a whole (a table or chart made from the Insert menu is
+/// one). What is inside it is reached by double-clicking -- or clicking the
+/// selected group again -- on the piece to type in: the topmost piece with
+/// text under the pointer.
+function memberAt(id, clientX, clientY) {
+  const g = slideShapes.find((x) => x.id === id);
+  if (!g || g.kind !== "grpSp") return null;
+  const r = $("overlay").getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  const px = (clientX - r.left) / r.width * slideCx;
+  const py = (clientY - r.top) / r.height * slideCy;
+  const hits = membersOf(g).filter((m) => {
+    const b = m.kind === "sp" ? (m.info && m.info.placed) || slideBox(m) : null;
+    if (!b) return false;
+    // The point in the piece's own axes: it may be turned with its group.
+    const at = turned(px - (b.x + b.cx / 2), py - (b.y + b.cy / 2), -(b.rot_60kdeg || 0) / 60000);
+    return Math.abs(at.x) <= b.cx / 2 && Math.abs(at.y) <= b.cy / 2;
+  });
+  return hits.length ? hits[hits.length - 1].id : null;
+}
+
+/// Type in what is at the pointer: the shape itself, or for a group, the
+/// piece of it there.
+function typeAt(id, clientX, clientY) {
+  proofMenuSeq++;
+  closeMenu();
+  startTyping(memberAt(id, clientX, clientY) || id, { say: true });
+}
+
+function paintOverlay() {
+  const ov = $("overlay");
+  if (!ov) return;
+  // A shape's box is the SAME element from one repaint to the next. A press
+  // on it selects the shape, which repaints; were the box replaced then,
+  // the release would land on a different element and the browser would
+  // send the click to their common parent instead of to the shape.
+  const had = new Map();
+  for (const el of ov.children) had.set(el.dataset.id, el);
+  const boxes = [];
+  for (const s of slideShapes) {
+    // One box per object ON the slide: what is inside a group is reached
+    // through the group (`memberAt`), not boxed separately.
+    if (s.depth !== 0) continue;
+    const x = s.info && s.info.xfrm;
+    if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;
+    let d = had.get(s.id);
+    if (!d) {
+      d = document.createElement("div");
+      d.dataset.id = s.id;
+      const id = s.id;
+      d.addEventListener("pointerdown", (e) => hitDown(e, id));
+      d.addEventListener("click", (e) => e.stopPropagation());
+      // A double-click types in a shape, and crops a picture.
+      d.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        const now = slideShapes.find((x) => x.id === id);
+        if (now && now.kind === "pic") startCrop(id);
+        else typeAt(id, e.clientX, e.clientY);
+      });
+      // Marked words answer a click, so the pointer says so over them.
+      d.addEventListener("pointermove", (e) => {
+        d.style.cursor = proofAt(id, e.clientX, e.clientY) ? "pointer" : "";
+      });
+    }
+    // A level line has no height to press on, and an upright one no width.
+    const thinH = x.ext.cy < slideCy / 100, thinV = x.ext.cx < slideCx / 100;
+    const cutOut = !!clip && clip.cut && clip.kind === "shapes" && clip.ids.includes(s.id);
+    d.className = "hit" + (picked.has(s.id) ? " sel" : "")
+      + (picked.size > 1 && picked.has(s.id) ? " multi" : "")
+      + (cutOut ? " cut" : "") + (thinH ? " thinH" : "") + (thinV ? " thinV" : "")
+      + (picked.has(s.id) && isStraightLine({ preset: s.info.geometry && s.info.geometry.preset }) ? " line" : "")
+      + (s.info && s.info.hidden ? " ghost" : "");
+    // A mirrored box is the same box, so only its turning is drawn.
+    placeBox(d, { off: x.off, ext: x.ext, deg: (x.rot_60kdeg || 0) / 60000 }, thinH, thinV);
+    d.title = shapeLabel(s);
+    boxes.push(d);
+  }
+  // The handles last, so they are over every box -- and the crop view
+  // over those.
+  boxes.push(frameLayer(), cropLayer());
+  setChildren(ov, boxes);
+  paintFrame();
+  paintCrop();
+  // A box being dragged stays where the pointer has it: a repaint that
+  // happens to land mid-drag must not snap it back to where it started.
+  paintDrag();
+}
+
+function clearSelection() {
+  if (cropping) finishCrop(true);
+  disarmDelete();
+  // Clicking away from a shape is how typing in it ends.
+  if (typing) stopTyping();
+  picked.clear();
+  selectedId = null;
+  selectedShape = null;
+  selectedText = null;
+  $("sel").hidden = true;
+  paintShapeList();
+  paintOverlay();
+  syncBar();
+}
+
+/// Select a shape, then bring the format bar and the typing field into
+/// step with whatever the engine reported about it.
+async function selectShape(id, quiet) {
+  if (cropping && cropping.id !== id) finishCrop(true);
+  // A quiet re-select of something already picked (after an edit, or as
+  // one of several) leaves the rest of the selection alone; anything else
+  // is "this one, and only this one".
+  if (!(quiet && picked.has(id))) {
+    picked.clear();
+    picked.add(id);
+  }
+  try {
+    await pickShape(id, quiet);
+  } finally {
+    syncBar();
+    layoutTypeBox();
+  }
+}
+
+async function pickShape(id, quiet) {
+  // Another shape's text must not be offered for this one while its own is
+  // still being read.
+  if (selectedId !== id) selectedText = null;
+  selectedId = id;
+  const s = slideShapes.find((x) => x.id === id);
+  selectedShape = s && s.info ? s.info : null;
+  paintShapeList();
+  paintOverlay();
+  $("sel").hidden = false;
+
+  const head = $("selHead");
+  head.className = "hint";
+  if (!s) { head.textContent = "This shape is no longer on the slide"; return; }
+
+  if (!s.readable) {
+    // The engine's own refusal, verbatim -- not a viewer paraphrase of it.
+    head.className = "hint warn";
+    head.textContent = s.why || "the engine declined to answer a shape query for this node";
+    setXfrmFields(null);
+    setRunEditors(null, "");
+    $("textWrap").hidden = true;
+    // grpSp is refused by the shape query but IS reachable by
+    // set_shape_transform, so its fields stay live and absolute.
+    const groupish = s.kind === "grpSp";
+    for (const f of ["fx", "fy", "fw", "fh", "frot"]) $(f).disabled = !groupish;
+    $("applyXfrm").disabled = !groupish;
+    if (groupish) {
+      head.textContent += "  —  but set_shape_transform does reach a group's own p:grpSpPr, "
+        + "so the fields below still apply. They start empty because the engine did not report "
+        + "current values; anything you leave blank is left unchanged.";
+    }
+    return;
+  }
+
+  for (const f of ["fx", "fy", "fw", "fh", "frot"]) $(f).disabled = false;
+  $("applyXfrm").disabled = false;
+  const x = selectedShape.xfrm;
+  // Layer is 1-based for people; the engine's z_index is 0-based.
+  head.textContent = `${selectedShape.name || kindLabel(s.kind)} \u00b7 ${kindLabel(s.kind)}`
+    + ` \u00b7 layer ${(selectedShape.z_index ?? 0) + 1}`
+    + (selectedShape.placeholder ? ` \u00b7 ${selectedShape.placeholder.type} placeholder` : "")
+    + (x ? (x.provenance === "slide" ? "" : ` \u00b7 position from the ${x.provenance}`)
+         : " \u00b7 position inherited");
+  setXfrmFields(x);
+
+  $("spName").value = selectedShape.name || "";
+  // The alt-text boxes are NOT prefilled, because the engine's model
+  // view does not report `p:cNvPr@descr`/`@title` yet -- a blank box
+  // here means "unknown", not "the document says empty", and filling
+  // it with "" would be the page asserting something it has not been
+  // told. The `touched` flag below is what keeps an untouched box from
+  // being sent at all.
+  $("spDescr").value = "";
+  $("spTitle").value = "";
+  delete $("spDescr").dataset.touched;
+  delete $("spTitle").dataset.touched;
+  paintAdjust();
+  // `has_text` is false for a shape whose text body is there but empty --
+  // which is exactly the shape someone is about to type in -- so a plain
+  // shape is asked for its text either way, and a "no" is taken quietly.
+  if (!selectedShape.has_text && s.kind !== "sp") {
+    $("textWrap").hidden = true;
+    selectedText = null;
+    // Still seed: fill and z-order apply to a shape with no text at all.
+    seedStyleFields();
+    return;
+  }
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "text", object_id: id })));
+    const body = await res.text();
+    if (selectedId !== id) return;
+    if (!res.ok) {
+      selectedText = null;
+      $("textWrap").hidden = !selectedShape.has_text;
+      if (selectedShape.has_text) setRunEditors(null, body);
+      seedStyleFields();
+      return;
+    }
+    selectedText = JSON.parse(body);
+    $("textWrap").hidden = false;
+    setRunEditors(selectedText, "");
+    seedStyleFields();
+  } catch (e) {
+    if (selectedId === id) { $("textWrap").hidden = false; setRunEditors(null, String(e)); }
+  }
+  if (!quiet) setStatus(`Selected: ${shapeLabel(s)}`);
+}
+

@@ -1,0 +1,68 @@
+  /* --- Typing on the slide ----------------------------------------------
+     The box you type in is a FIELD laid over the selected shape, not a
+     drawing of the slide: its letters are the browser's, shown only while
+     you type, on a veil that hides the engine's picture behind it. They
+     are dressed as the engine reports the text -- size, weight, colour,
+     bullets -- so the text keeps its look while it is typed. What you type
+     is sent to the engine when you pause, and the slide you see once you
+     click away is the engine's render and nothing else (VV-INV-1). Sizes
+     are in container units of the slide's own width, so the field tracks
+     the picture at any display size. */
+  #typeLayer { position: absolute; inset: 0; z-index: 3; pointer-events: none; container-type: size; }
+  #typeLayer[hidden] { display: none; }
+  #typeBox {
+    position: absolute; pointer-events: auto; box-sizing: border-box; margin: 0;
+    display: flex; flex-direction: column; justify-content: flex-start;
+    overflow: visible; border: 0; border-radius: 1px; cursor: text;
+    outline: 2px solid var(--accent);
+    background: var(--tb-bg, rgba(255, 255, 255, .93)); color: var(--tb-ink, #000);
+    caret-color: var(--tb-ink, #000);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif; line-height: 1.2;
+    white-space: pre-wrap; overflow-wrap: break-word; transform-origin: center center;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 10px 28px -10px rgba(0, 0, 0, .65);
+  }
+  #typeBox.middle { justify-content: center; }
+  /* A line of the field is a paragraph; a bulleted one carries its mark
+     where the engine draws it -- one em to the left of where the text
+     starts, the text itself not moved -- so nothing shifts when the
+     typing ends and the engine's picture takes over. The veil reaches
+     out that far while any line has a mark, which also covers the marks
+     the engine drew before this typing began. */
+  #typeBox .tp { min-height: 1.2em; }
+  #typeBox .tp.bul { position: relative; }
+  #typeBox .tp.bul::before { content: attr(data-mark); position: absolute; left: -1em; white-space: nowrap; }
+  /* A number of two digits or more starts further left, as the engine's does. */
+  #typeBox .tp.bul[data-lead="1.5"]::before { left: -1.5em; }
+  #typeBox .tp.bul[data-lead="2"]::before { left: -2em; }
+  #typeBox .tp.bul[data-lead="2.5"]::before { left: -2.5em; }
+  #typeBox .tp.bul[data-lead="3"]::before { left: -3em; }
+  #typeBox.hasBul::before {
+    content: ""; position: absolute; top: 0; bottom: 0; right: 100%;
+    width: var(--tb-gutter, 2cqw); background: var(--tb-bg, rgba(255, 255, 255, .93));
+  }
+
+  /* Spelling and grammar lines: editor chrome over the slide's picture,
+     never in it, and never in the slide show. */
+  #proofLayer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; container-type: size; }
+  #proofLayer[hidden], #canvasWrap.previewing #proofLayer { display: none; }
+  .proofBox { position: absolute; transform-origin: 0 0; min-width: 5px; }
+  .proofBox::after {
+    /* Sized to the words: on a small slide, or under small text, a wave of
+       a fixed size was as tall as the letters and struck them out. */
+    --wh: clamp(1.5px, var(--wave-size, 4px), 4px);
+    content: ""; position: absolute; left: 0; right: 0; top: 100%; height: var(--wh);
+    background:
+      linear-gradient(45deg, transparent 34%, var(--wave) 34% 66%, transparent 66%) 0 0 / calc(2 * var(--wh)) var(--wh),
+      linear-gradient(135deg, transparent 34%, var(--wave) 34% 66%, transparent 66%) var(--wh) 0 / calc(2 * var(--wh)) var(--wh);
+    background-repeat: repeat-x;
+  }
+  .proofBox.spelling { --wave: #e5231b; }
+  .proofBox.grammar { --wave: #1668e3; }
+  ::highlight(xSpelling) { text-decoration: underline wavy #e5231b 1.5px; }
+  ::highlight(xGrammar) { text-decoration: underline wavy #1668e3 1.5px; }
+  #menu .mNote { font-size: 12.5px; color: var(--ink-dim); padding: 6px 10px 4px; max-width: 260px; line-height: 1.35; }
+  #menu .mNote.spelling, #menu .mNote.grammar { border-left: 3px solid #e5231b; margin: 2px 0 4px; }
+  #menu .mNote.grammar { border-left-color: #1668e3; }
+  #menu button.mMinor { font-weight: 400; }
+  #menu :not(.mMinor) + button.mMinor { border-top: 1px solid var(--line-2); border-radius: 0 0 6px 6px; }

@@ -1,0 +1,54 @@
+  /* --- Presentation mode -------------------------------------------------- */
+  /* Deliberately the same <img>-of-engine-bytes path as the main stage: a
+     presentation view that re-drew slides would be the second renderer
+     VV-INV-1 forbids, so this only changes what surrounds the image. */
+  #present {
+    position: fixed; inset: 0; z-index: 60; background: #000;
+    display: flex; align-items: center; justify-content: center; cursor: none;
+    overflow: hidden;
+  }
+  #present[hidden] { display: none; }
+  /* Two stacked engine images: the slide on screen and, during a
+     transition, the one it replaces. Each is the engine's PNG fitted by
+     the browser -- the transition moves and reveals them, it never draws. */
+  #present .pimg {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; display: block;
+  }
+  #present .pimg[hidden] { display: none; }
+  #present.showUi { cursor: default; }
+  #presentBar {
+    position: fixed; left: 50%; bottom: 24px;
+    display: flex; gap: 10px; align-items: center; padding: 9px 13px;
+    background: rgba(16, 14, 23, .9); border: 1px solid var(--line-2); border-radius: 999px;
+    -webkit-backdrop-filter: blur(14px) saturate(140%); backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: var(--sh-3);
+    opacity: 0; transform: translateX(-50%) translateY(10px);
+    transition: opacity var(--med) var(--ease), transform var(--med) var(--ease);
+    pointer-events: none;
+  }
+  #present.showUi #presentBar {
+    opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto;
+  }
+  #presentCount { font: 12px ui-monospace, Consolas, monospace; color: var(--ink-dim); min-width: 72px; text-align: center; }
+  #presentMsg {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--ink-dim); font: 13px ui-monospace, Consolas, monospace; text-align: center;
+    padding: 40px; pointer-events: none;
+  }
+  #presentMsg[hidden] { display: none; }
+  /* Speaker notes over the bottom of the slide show, for the presenter. */
+  #presentNotes {
+    position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%);
+    width: min(860px, calc(100% - 48px)); max-height: 34vh; overflow: auto;
+    padding: 14px 18px; border-radius: 12px; white-space: pre-wrap;
+    background: rgba(13, 11, 20, .92); border: 1px solid var(--line-2);
+    color: var(--ink); font-size: 15px; line-height: 1.5; box-shadow: var(--sh-3);
+  }
+  #presentNotes[hidden] { display: none; }
+  /* Prose, not a value: the panel's monospace field font would make
+     notes read like code. Two ids, to outrank `#edit textarea`. */
+  #edit #notesText {
+    min-height: 84px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 13px; line-height: 1.45;
+  }

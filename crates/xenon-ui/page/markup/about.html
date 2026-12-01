@@ -1,0 +1,59 @@
+<div id="aboutSheet" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+  <div class="sheet aboutSheet">
+    <header><h2 id="aboutTitle">About Xenon</h2><span class="sp"></span><button id="aboutClose">Close</button></header>
+    <div class="sheetBody">
+      <div class="aboutBrand">
+        <div class="aboutMark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 18 29 32 17 46M47 18 35 32 47 46"/></svg></div>
+        <div>
+          <div class="aboutName">Xenon <span id="aboutVer"></span></div>
+          <div class="aboutLine">A viewer and editor for PowerPoint presentations, built on the Xenon engine.</div>
+        </div>
+      </div>
+      <p class="aboutText">Every slide is drawn by the engine itself, and every change is made through
+      its editing interface, so what you see here is what the engine will save. Saving always writes
+      a new file; the presentation you opened is never modified.</p>
+      <p class="aboutText">Xenon runs entirely on this computer. It listens on 127.0.0.1 only
+      and makes no requests beyond it. Opening from a Google Slides link is the one thing that
+      involves the internet, and it is your browser that goes there, not Xenon: the browser
+      downloads a copy in a new tab under your own Google account, and Xenon opens the file
+      once it is on this computer.</p>
+      <p class="aboutText">The home page lists the presentations you opened or saved recently. That
+      list &mdash; where each file is, and a small picture of its first slide &mdash; is kept in a
+      folder on this computer and nowhere else. <em>Clear list</em> on the home page removes it; the
+      presentations themselves are never touched.</p>
+
+      <h3 class="aboutHead">Keyboard shortcuts</h3>
+      <table class="keys">
+        <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next slide</td></tr>
+        <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>Previous / next slide (with nothing selected)</td></tr>
+        <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>First / last slide</td></tr>
+        <tr><td>Drag a slide</td><td>Move it: drag it up or down the strip on the left and let go where it belongs (<kbd>Esc</kbd> leaves it)</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save: over the file you opened (a new presentation asks where)</td></tr>
+        <tr><td><kbd>f</kbd></td><td>Present full screen</td></tr>
+        <tr><td><kbd>t</kbd></td><td>Draw a text box: then drag on the slide</td></tr>
+        <tr><td><kbd>Enter</kbd></td><td>Type in the selected shape</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo the last change (again for the one before)</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Redo what was undone (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>)</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd> <kbd>X</kbd> <kbd>V</kbd></td><td>Copy, cut and paste the selected shapes &mdash; or, with nothing selected, the slide</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate the selected shapes</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select everything on the slide (Shift-click adds or removes one shape)</td></tr>
+        <tr><td><kbd>&larr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> <kbd>&darr;</kbd></td><td>Move the selected shape (hold Shift for bigger steps)</td></tr>
+        <tr><td>Drag a shape</td><td>Lines show when it lines up with the middle or edge of the slide or another shape, and it snaps there (hold <kbd>Alt</kbd> to move freely)</td></tr>
+        <tr><td><kbd>Del</kbd></td><td>Delete the selected shape</td></tr>
+        <tr><td>Red or blue line</td><td>A spelling or grammar mistake: click the words for the fix. The lines never show when presenting.</td></tr>
+        <tr><td><kbd>e</kbd></td><td>Open the options for what is selected</td></tr>
+        <tr><td><kbd>v</kbd></td><td>Verify the presentation</td></tr>
+        <tr><td><kbd>o</kbd></td><td>Open a presentation</td></tr>
+        <tr><td><kbd>?</kbd></td><td>This window</td></tr>
+        <tr><td><kbd>n</kbd></td><td>Speaker notes, during a slide show</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>Cancel, close or leave the slide show</td></tr>
+      </table>
+
+      <h3 class="aboutHead">What this version covers</h3>
+      <p class="aboutText aboutScope"><span id="scope">Open, present and verify presentations: browse for a file on this computer or create a deck from scratch. Slides are drawn by the engine, and the slide strip and the verification report virtualize, so large presentations stay responsive.<br><br>Editing covers text and its formatting; paragraphs, bullets, spacing and indents; shapes &mdash; add, delete, duplicate, group, reorder, align, distribute, change shape and move handles; fills, gradients, pictures, cropping and transparency; outlines, dashes, arrowheads, shadows and soft edges; names, alt text and hiding; and the slides themselves &mdash; add, delete, duplicate and reorder slides (drag them in the strip), hide and name them, set their backgrounds, size and transitions, time them to move on by themselves, and write their speaker notes. Pictures can be added from this computer. Ctrl+S saves over the file that was opened, and changes are saved automatically a moment after they are made (the file as it was is kept in Xenon's backups first). Every change can be undone and redone. Seventy-eight editing operations in all, and a copy can be saved at any time.<br><br>Not yet available: no report export and no before/after compare.</span></p>
+
+      <p class="aboutLegal">Licensed under the Apache License, Version 2.0.</p>
+    </div>
+  </div>
+</div>
+

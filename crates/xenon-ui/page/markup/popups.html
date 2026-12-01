@@ -1,0 +1,124 @@
+<!-- The colour palette. One of these for every colour control in the
+     page: the format bar's and the panel's. The grid is built by the
+     script from one list; the row under it is the exact-value entry the
+     panel has always had, plus the browser's own colour chooser. -->
+<!-- Insert: everything that can be put on a slide. Shapes and lines are
+     drawn by dragging; a table, a chart and a diagram are built for you
+     out of ordinary shapes, so each cell, bar and box can then be moved,
+     recoloured and typed in like anything else. -->
+<!-- A link for the text: the address is typed here, written into the
+     document by the engine, and never opened by this page. -->
+<div id="linkPop" class="pop" hidden role="dialog" aria-label="Link">
+  <input id="fbLinkUrl" type="text" spellcheck="false" autocomplete="off" placeholder="www.example.com" aria-label="Web address">
+  <div class="linkBtns">
+    <button id="fbLinkApply" class="primary" type="button">Add link</button>
+    <button id="fbLinkRemove" type="button">Remove link</button>
+  </div>
+</div>
+
+<div id="themePop" class="pop" hidden role="dialog" aria-label="Themes">
+  <button id="themeBack" type="button" hidden>Back to the original look</button>
+  <div id="themeGrid" class="themeGrid"></div>
+</div>
+
+<div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
+  <div class="insHead">Image <span>or drag a picture onto the slide</span></div>
+  <div class="insBtns">
+    <button id="insImage" type="button" title="A picture from this computer">Choose a picture&hellip;</button>
+  </div>
+  <input id="imgFile" type="file" hidden accept="image/*">
+  <div class="insHead">Shapes <span>choose one, then drag on the slide</span></div>
+  <div class="insGrid">
+    <button id="toolRect" class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-name="rectangle" title="Rectangle" aria-label="Rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="roundRect" data-name="rounded rectangle" title="Rounded rectangle" aria-label="Rounded rectangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="4"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="snip1Rect" data-name="snipped corner" title="Snipped corner" aria-label="Snipped corner"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12l4 4v8H4z"/></svg></button>
+    <button id="toolEllipse" class="tool" type="button" data-draw="ellipse" aria-pressed="false" data-name="ellipse" title="Ellipse" aria-label="Ellipse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="triangle" data-name="triangle" title="Triangle" aria-label="Triangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5l8 14H4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="rtTriangle" data-name="right-angle triangle" title="Right-angle triangle" aria-label="Right-angle triangle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14h14z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="diamond" data-name="diamond" title="Diamond" aria-label="Diamond"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l8 8-8 8-8-8z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartPreparation" data-name="hexagon" title="Hexagon" aria-label="Hexagon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6h10l4 6-4 6H7l-4-6z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="dodecagon" data-name="twelve sides" title="Twelve sides" aria-label="Twelve sides"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l4 2.5 2 4v3l-2 4-4 2.5H9l-4-2.5-2-4v-3l2-4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartInputOutput" data-name="parallelogram" title="Parallelogram" aria-label="Parallelogram"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13l-5 12H3z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartManualOperation" data-name="trapezoid" title="Trapezoid" aria-label="Trapezoid"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18l-4 12H7z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartOffpageConnector" data-name="pointer" title="Pointer" aria-label="Pointer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v9l-7 5-7-5z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="rightArrow" data-name="right arrow" title="Right arrow" aria-label="Right arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h9V6l7 6-7 6v-4H4z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="leftArrow" data-name="left arrow" title="Left arrow" aria-label="Left arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10h-9V6l-7 6 7 6v-4h9z"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="flowChartMagneticDisk" data-name="cylinder" title="Cylinder" aria-label="Cylinder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7v10c0 1.700 3.100 3 7 3s7-1.300 7-3V7"/><ellipse cx="12" cy="7" rx="7" ry="3"/></svg></button>
+    <button class="tool" type="button" data-draw="rectangle" aria-pressed="false" data-preset="smileyFace" data-name="smiley" title="Smiley" aria-label="Smiley"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M9 14.500c1.600 1.600 4.400 1.600 6 0"/><circle cx="9.500" cy="10" r=".7" fill="currentColor"/><circle cx="14.500" cy="10" r=".7" fill="currentColor"/></svg></button>
+  </div>
+  <div class="insHead">Lines</div>
+  <div class="insGrid">
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-name="line" title="Line" aria-label="Line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5"/></svg></button>
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-arrow="end" data-name="arrow" title="Arrow" aria-label="Arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M19 5h-6M19 5v6"/></svg></button>
+    <button class="tool" type="button" data-draw="line" aria-pressed="false" data-arrow="both" data-name="arrow at both ends" title="Arrow at both ends" aria-label="Arrow at both ends"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M19 5h-6M19 5v6M5 19h6M5 19v-6"/></svg></button>
+  </div>
+  <div class="insHead">Table <span id="tblSize">move over the grid, then click</span></div>
+  <div id="tblGrid" role="grid" aria-label="Table size"></div>
+  <div class="insHead">Chart</div>
+  <div class="insBtns">
+    <button type="button" data-chart="column">Column</button>
+    <button type="button" data-chart="bar">Bar</button>
+    <button type="button" data-chart="line">Line</button>
+  </div>
+  <div class="insHead">Diagram</div>
+  <div class="insBtns">
+    <button type="button" data-diagram="process">Process</button>
+    <button type="button" data-diagram="cycle">Cycle</button>
+    <button type="button" data-diagram="hierarchy">Hierarchy</button>
+    <button type="button" data-diagram="timeline">Timeline</button>
+  </div>
+</div>
+
+<div id="chartSheet" class="modal" hidden role="dialog" aria-modal="true" aria-label="Insert a chart">
+  <div class="sheet">
+    <header><h2>Insert a chart</h2><span class="sp"></span><button id="chartClose" type="button">Close</button></header>
+    <div class="sheetBody">
+      <div class="chartForm">
+        <label for="chartType">Kind</label>
+        <select id="chartType"><option value="column">Column</option><option value="bar">Bar</option><option value="line">Line</option></select>
+        <label for="chartName">Title</label>
+        <input id="chartName" type="text" placeholder="optional">
+        <label for="chartLabels">Labels</label>
+        <input id="chartLabels" type="text" placeholder="Q1, Q2, Q3, Q4">
+        <label for="chartValues">Values</label>
+        <input id="chartValues" type="text" placeholder="12, 30, 21, 44">
+      </div>
+      <div class="hint">Separate labels and values with commas. The chart is drawn from ordinary shapes, so every bar and label can be moved, recoloured and retyped afterwards. It is a drawing of your numbers, not a chart linked to a spreadsheet.</div>
+      <div id="chartMsg" class="hint warn" hidden></div>
+    </div>
+    <div class="sheetFoot"><span class="sp"></span><button id="chartInsert" class="primary" type="button">Insert chart</button></div>
+  </div>
+</div>
+
+<div id="askSheet" class="modal" hidden role="alertdialog" aria-modal="true" aria-labelledby="askTitle" aria-describedby="askText">
+  <div class="sheet">
+    <header><h2 id="askTitle"></h2></header>
+    <div class="sheetBody"><p id="askText"></p></div>
+    <div class="sheetFoot">
+      <button id="askCancel" type="button">Cancel</button>
+      <button id="askOther" class="danger" type="button" hidden></button>
+      <button id="askOk" class="primary" type="button"></button>
+    </div>
+  </div>
+</div>
+
+<div id="palette" class="pop" hidden role="dialog" aria-label="Choose a colour">
+  <button id="palNone" type="button" hidden>No colour</button>
+  <div id="palGrid"></div>
+  <div class="palCustom">
+    <label for="palHex">Custom</label>
+    <input id="palNative" type="color" value="#7c3aed" title="Pick any colour" aria-label="Pick any colour">
+    <input id="palHex" type="text" maxlength="7" spellcheck="false" placeholder="RRGGBB" aria-label="Colour, as six hex digits">
+    <button id="palApply" type="button">Use</button>
+  </div>
+</div>
+<div id="menu" class="pop" hidden role="menu"></div>
+<div id="angleTip" hidden aria-hidden="true"></div>
+
+<footer>
+  <span id="status" role="status" aria-live="polite">Ready</span>
+  <span class="sp"></span>
+  <span id="footVer"></span>
+  <button id="aboutBtn" type="button" title="Shortcuts, version and licence (?)">Help &amp; about</button>
+</footer>
+

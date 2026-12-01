@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xenon</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<!--
+  VV-INV-2: this page loads NOTHING off-machine. No CDN, no webfont, no
+  analytics, no external stylesheet. Every byte is served by the local
+  loopback listener that rendered it. The only network calls are same-origin
+  fetches to /api/*.
+
+  VV-INV-1: every slide image below is an <img> whose src is a blob of
+  /api/slide bytes, i.e. Engine::render_png output. This page contains no
+  drawing code -- no rasterization, no SVG slide reconstruction, nothing that
+  could become a second rendering implementation.
+
+  VV-INV-3: the report arrives whole and verbatim. `reportText` below holds
+  the exact response body; `report` is JSON.parse of it and is NEVER mutated.
+  Filtering, grouping and virtualization are all computed as *indices into*
+  report.diagnostics, so no display decision can remove a diagnostic from the
+  data. `window.__xenonReportSelfCheck()` proves that at runtime by counting
+  which indices the display model reaches.
+
+  Engine-derived strings (file paths, diagnostic messages, class names, E_*
+  text) are written with textContent or set as attribute values, never as
+  markup, so a hostile deck cannot inject anything through a shape name or a
+  diagnostic payload.
+-->

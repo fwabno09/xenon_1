@@ -1,0 +1,34 @@
+  /* --- About ----------------------------------------------------------- */
+  .aboutSheet { width: min(620px, 100%); }
+  .aboutBrand { display: flex; gap: 14px; align-items: center; margin: 4px 0 14px; }
+  .aboutMark {
+    width: 46px; height: 46px; flex: none; border-radius: 12px;
+    display: grid; place-items: center; color: #fff;
+    background: linear-gradient(135deg, var(--accent-deep), #a855f7);
+    box-shadow: 0 6px 18px -6px rgba(167, 139, 250, .6);
+  }
+  .aboutMark svg { width: 62%; height: 62%; display: block; }
+  .aboutName { font-size: 17px; font-weight: 650; }
+  .aboutName span { font: 12px ui-monospace, Consolas, monospace; color: var(--ink-dim); margin-left: 6px; }
+  .aboutLine { color: var(--ink-dim); font-size: 13px; margin-top: 2px; }
+  .aboutText { color: var(--ink-dim); font-size: 13px; line-height: 1.6; margin: 0 0 10px; }
+  .aboutScope { font-size: 12px; }
+  .aboutHead {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .9px; font-weight: 700;
+    color: var(--ink-dim-2); margin: 18px 0 8px;
+  }
+  .keys { border-collapse: collapse; font-size: 13px; }
+  .keys td { padding: 4px 14px 4px 0; vertical-align: top; color: var(--ink-dim); }
+  .keys td:first-child { white-space: nowrap; }
+  .aboutLegal {
+    margin: 18px 0 2px; padding-top: 12px; border-top: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-dim-2);
+  }
+  #aboutSheet[hidden] { display: none; }
+  kbd {
+    background: linear-gradient(180deg, var(--panel-3), var(--panel-2));
+    border: 1px solid var(--line-2); border-bottom-width: 2px;
+    border-radius: 5px; padding: 1px 6px; color: var(--ink-dim);
+    font: 11px ui-monospace, Consolas, monospace;
+  }
+

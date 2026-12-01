@@ -1,0 +1,817 @@
+<main>
+  <div id="stripCol">
+    <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div><div id="stripDrop" hidden></div></div></nav>
+    <div id="stripGhost" hidden></div>
+    <button id="stripAdd" type="button" hidden title="Add a new slide" aria-label="Add a new slide">New slide</button>
+  </div>
+
+  <section id="stage">
+    <div id="empty" hidden>
+      No deck open. Type a path above and press <kbd>Enter</kbd>.
+      <code>xenon-viewer path/to/deck.pptx</code>
+    </div>
+    <div id="canvasWrap" hidden>
+      <img id="slide" alt="" hidden draggable="false">
+      <!-- Chrome, never picture: see #overlay in the stylesheet. -->
+      <div id="overlay"></div>
+      <div id="guides" aria-hidden="true"></div>
+      <div id="proofLayer" aria-hidden="true"></div>
+      <div id="marquee"></div>
+      <div id="drawLayer" hidden><div id="rubber"></div></div>
+      <!-- A field to type in, laid over the selected shape. See #typeLayer
+           in the stylesheet for why this is not a second renderer. -->
+      <div id="typeLayer" hidden><div id="typeBox" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Text of the selected shape"></div></div>
+    </div>
+    <div id="slideErr" role="alert"></div>
+
+    <!-- Explicit prev/next, so slide navigation never depends on the page
+         happening to have keyboard focus. The arrow keys do the same thing;
+         these exist because a control you can see is discoverable and a
+         keybinding is not. -->
+    <div id="nav" hidden>
+      <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)"></button>
+      <span id="counter" aria-live="polite">-</span>
+      <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)"></button>
+    </div>
+  </section>
+
+  <aside id="report" hidden>
+    <header><h1>Report</h1></header>
+
+    <div id="verifyBox" hidden>
+      <div id="verifyBar" aria-hidden="true"><div></div></div>
+      <div id="verifyLine" role="status" aria-live="polite"></div>
+      <div id="verifyNote"></div>
+      <button id="cancelBtn" class="danger">Cancel verify</button>
+    </div>
+
+    <div id="checkBanner" role="alert" hidden></div>
+
+    <div id="filters" hidden>
+      <button data-sev="all" aria-pressed="true">All</button>
+      <button data-sev="error" aria-pressed="false">Errors</button>
+      <button data-sev="warning" aria-pressed="false">Warnings</button>
+      <button data-sev="info" aria-pressed="false">Info</button>
+    </div>
+
+    <div id="diagsView" hidden>
+      <div id="diagsSpacer">
+        <ul id="diags" role="listbox" aria-label="Diagnostics"></ul>
+      </div>
+    </div>
+
+    <div id="reportNote"></div>
+  </aside>
+
+<aside id="edit" hidden>
+  <header><h1>Options<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
+  <div id="editBody" class="on-slide">
+
+    <!-- The list a shape used to be picked from. Shapes are picked on the
+         slide now, so the list is not shown (see the stylesheet); it is
+         in a wrapper because the script rewrites the note's own class. -->
+    <div id="listWrap">
+      <div id="shapeList"></div>
+      <div id="shapeNote" class="hint"></div>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="What to edit">
+      <button class="tab" id="tabSlide" data-tab="slide" role="tab" aria-selected="true">Slide</button>
+      <button class="tab" id="tabShape" data-tab="shape" role="tab" aria-selected="false">Shape</button>
+      <button class="tab" id="tabText"  data-tab="text"  role="tab" aria-selected="false">Text</button>
+    </div>
+
+    <div id="foldBar">
+      <button id="foldAll" type="button">Fold all</button>
+      <button id="unfoldAll" type="button">Unfold all</button>
+      <span class="sp"></span>
+      <span id="foldCount"></span>
+    </div>
+
+    <!-- ===================================================== SLIDE ==== -->
+    <!-- Outside #sel: none of it needs a shape selected. -->
+    <section class="tabPanel" data-panel="slide" role="tabpanel" aria-labelledby="tabSlide">
+
+      <h2>This slide</h2>
+      <div class="fieldGrid">
+        <label for="bgHex">Background</label><input id="bgHex" type="text" placeholder="RRGGBB">
+        <label for="titleText">Title</label><input id="titleText" type="text" value="Title">
+        <label for="slideName">Slide name</label><input id="slideName" type="text" placeholder="unnamed">
+      </div>
+      <div class="btnRow">
+        <button id="applyBg">Apply background</button>
+        <button id="clearBg">No background fill</button>
+        <button id="addTitleBtn">Add title</button>
+        <button id="applySlideName">Name slide</button>
+        <button id="toggleHidden">Hide slide</button>
+      </div>
+      <details class="why"><summary>About the slide</summary>
+        <p>A title takes its position from the slide&rsquo;s layout. Layouts without a title placeholder cannot receive one.</p>
+        <p>A hidden slide stays in the presentation and keeps its number, but is skipped in slide show. The slide name labels the slide itself and is separate from its title.</p>
+      </details>
+
+      <h2>Speaker notes</h2>
+      <textarea id="notesText" rows="4" placeholder="What to say on this slide"></textarea>
+      <div class="btnRow">
+        <button id="applyNotes" class="primary">Save notes</button>
+      </div>
+      <details class="why"><summary>About speaker notes</summary>
+        <p>Notes are for the presenter and never appear on the slide. Each line becomes a paragraph. In slide show, press <kbd>N</kbd> to show or hide them.</p>
+        <p>A presentation that has never had notes is given a notes page layout the first time, as PowerPoint does. Clearing the box empties the notes but keeps the page.</p>
+      </details>
+
+      <h2>Transition</h2>
+      <div class="fieldGrid">
+        <label for="trEffect">Effect</label>
+        <select id="trEffect">
+          <option value="none">None</option>
+          <option value="fade">Fade</option>
+          <option value="push">Push</option>
+          <option value="wipe">Wipe</option>
+          <option value="split">Split</option>
+          <option value="cut">Cut</option>
+        </select>
+        <label for="trDir">Direction</label><select id="trDir"></select>
+        <label for="trSpeed">Speed</label>
+        <select id="trSpeed">
+          <option value="fast">Fast</option>
+          <option value="medium">Medium</option>
+          <option value="slow">Slow</option>
+        </select>
+        <label for="trBlack">Through black</label><input id="trBlack" type="checkbox">
+        <label for="advClick">On click</label><input id="advClick" type="checkbox" checked>
+        <label for="advAfter">After (s)</label><input id="advAfter" type="number" min="0" step="0.5" placeholder="never">
+      </div>
+      <div class="hint" id="trNow"></div>
+      <div class="btnRow">
+        <button id="applyTransition" class="primary">Play it again</button>
+      </div>
+      <details class="why"><summary>About transitions</summary>
+        <p>A transition plays as this slide appears in slide show. Push and wipe come in from the side you choose; split opens out from the centre or closes in from the edges. <em>Through black</em> applies to fade and cut.</p>
+        <p><em>On click</em> lets a mouse click move to the next slide; the keyboard always can. <em>After</em> moves on by itself after that many seconds; leave it empty to wait for you.</p>
+        <p>Preview: slide show plays these transitions, at approximate speeds. Newer PowerPoint transitions, such as Vortex, play as the simpler effect saved alongside them.</p>
+      </details>
+
+      <h2>Page setup</h2>
+      <div class="fieldGrid">
+        <label for="pageSize">Slide size</label>
+        <select id="pageSize">
+          <option value="widescreen" data-cx="12192000" data-cy="6858000">Widescreen 16:9 &mdash; 13.33 &times; 7.5 in</option>
+          <option value="standard" data-cx="9144000" data-cy="6858000">Standard 4:3 &mdash; 10 &times; 7.5 in</option>
+          <option value="screen16x9" data-cx="9144000" data-cy="5143500">On-screen show 16:9 &mdash; 10 &times; 5.62 in</option>
+          <option value="screen16x10" data-cx="9144000" data-cy="5715000">On-screen show 16:10 &mdash; 10 &times; 6.25 in</option>
+          <option value="letter" data-cx="9144000" data-cy="6858000">Letter paper &mdash; 10 &times; 7.5 in</option>
+          <option value="A3" data-cx="12801600" data-cy="9601200">A3 paper &mdash; 14 &times; 10.5 in</option>
+          <option value="A4" data-cx="9906000" data-cy="6858000">A4 paper &mdash; 10.83 &times; 7.5 in</option>
+          <option value="B4ISO" data-cx="10826750" data-cy="8120063">B4 (ISO) paper &mdash; 11.84 &times; 8.88 in</option>
+          <option value="B5ISO" data-cx="7169150" data-cy="5376863">B5 (ISO) paper &mdash; 7.84 &times; 5.88 in</option>
+          <option value="B4JIS" data-cx="10972800" data-cy="8229600">B4 (JIS) paper &mdash; 12 &times; 9 in</option>
+          <option value="B5JIS" data-cx="7315200" data-cy="5486400">B5 (JIS) paper &mdash; 8 &times; 6 in</option>
+          <option value="ledger" data-cx="12179300" data-cy="9134475">Ledger paper &mdash; 13.32 &times; 9.99 in</option>
+          <option value="35mm" data-cx="10287000" data-cy="6858000">35 mm slides &mdash; 11.25 &times; 7.5 in</option>
+          <option value="overhead" data-cx="9144000" data-cy="6858000">Overhead &mdash; 10 &times; 7.5 in</option>
+          <option value="banner" data-cx="7315200" data-cy="914400">Banner &mdash; 8 &times; 1 in</option>
+          <option value="hagakiCard" data-cx="4572000" data-cy="2971800">Hagaki card &mdash; 5 &times; 3.25 in</option>
+        </select>
+      </div>
+      <div class="hint" id="pageNow"></div>
+      <div class="btnRow">
+        <button id="applyPageSize">Apply slide size</button>
+      </div>
+      <details class="why"><summary>About slide size</summary>
+        <p>Applies to every slide in the presentation. Content is not rescaled: shapes keep their positions and sizes.</p>
+        <p>Standard, Letter and Overhead share the same 10&nbsp;&times;&nbsp;7.5&nbsp;in page; the size you choose is saved by name.</p>
+      </details>
+
+      <h2>Slides</h2>
+      <div class="btnRow">
+        <button id="addSlideBtn" class="primary">New slide</button>
+        <button id="dupSlideBtn">Duplicate</button>
+        <button id="delSlideBtn" class="danger">Delete</button>
+      </div>
+      <div class="fieldGrid">
+        <label for="moveTo">Move to</label><input id="moveTo" type="number" min="1" step="1">
+      </div>
+      <div class="btnRow">
+        <button id="slideLeft">Earlier</button>
+        <button id="slideRight">Later</button>
+        <button id="moveSlideBtn">Move</button>
+      </div>
+      <details class="why"><summary>About slides</summary>
+        <p>New slides are added at the end and use the first slide&rsquo;s layout. A duplicate is placed directly after the current slide; editing either leaves the other unchanged.</p>
+        <p>The last remaining slide cannot be deleted. <em>Move to</em> takes a slide number, counting from 1.</p>
+      </details>
+
+      <div id="oldAddShape">
+      <h2>Add a shape</h2>
+      <div class="fieldGrid">
+        <label for="nkind">Kind</label>
+        <select id="nkind">
+          <option value="textbox">Text box</option>
+          <option value="rectangle">Rectangle</option>
+          <option value="ellipse">Ellipse</option>
+        </select>
+        <label for="ntext">Text</label><input id="ntext" type="text" value="New shape">
+        <label for="nx">X</label><input id="nx" type="number" step="1">
+        <label for="ny">Y</label><input id="ny" type="number" step="1">
+        <label for="nw">W</label><input id="nw" type="number" step="1">
+        <label for="nh">H</label><input id="nh" type="number" step="1">
+      </div>
+      <div class="btnRow">
+        <button id="addShapeBtn" class="primary">Add to this slide</button>
+      </div>
+      <div class="hint">Quicker: pick <em>Text box</em>, <em>Rectangle</em> or <em>Ellipse</em>
+        under the slide, then drag on the slide to draw it where you want it.</div>
+      <div class="hint warn" id="addNote">The engine synthesizes no fill and no outline
+        (<code>add_shape</code>&rsquo;s own documented scope), so a shape added with empty text
+        renders as nothing at all. The selection outline will show you where it is.</div>
+      </div>
+    </section>
+
+    <!-- Everything below needs a selected shape. #sel is toggled by the
+         same code that always toggled it; #noSel appears in its place
+         through a CSS sibling rule, so no extra bookkeeping. -->
+    <div id="sel" hidden>
+
+      <!-- =================================================== SHAPE ==== -->
+      <section class="tabPanel" data-panel="shape" role="tabpanel" aria-labelledby="tabShape">
+        <div id="selHead" class="hint"></div>
+
+        <h2>Position &amp; size</h2>
+        <div class="fieldGrid">
+          <label for="fx">X</label><input id="fx" type="number" step="1">
+          <label for="fy">Y</label><input id="fy" type="number" step="1">
+          <label for="fw">W</label><input id="fw" type="number" step="1">
+          <label for="fh">H</label><input id="fh" type="number" step="1">
+          <label for="frot">Rot&deg;</label><input id="frot" type="number" step="0.5">
+          <label for="fstep">Step</label><input id="fstep" type="number" step="1" value="91440">
+        </div>
+        <div class="nudge">
+          <button id="nLeft" title="Move left one step" aria-label="Move left"></button>
+          <button id="nUp" title="Move up one step" aria-label="Move up"></button>
+          <button id="nDown" title="Move down one step" aria-label="Move down"></button>
+          <button id="nRight" title="Move right one step" aria-label="Move right"></button>
+        </div>
+        <div class="btnRow">
+          <button id="flipH">Flip H</button>
+          <button id="flipV">Flip V</button>
+          <button id="rotCcw">15&deg;</button>
+          <button id="rotCw">15&deg;</button>
+          <button id="applyXfrm" class="primary">Apply</button>
+        </div>
+        <details class="why"><summary>About units</summary>
+          <p>Positions and sizes are in EMU: 914&nbsp;400 to the inch, 12&nbsp;700 to the point. The nudge step defaults to 0.1&nbsp;in.</p>
+        </details>
+
+        <h2>Fill</h2>
+        <div class="fieldGrid">
+          <label for="fillHex">Colour</label><input id="fillHex" type="text" placeholder="RRGGBB">
+          <label for="gradTo">Gradient to</label><input id="gradTo" type="text" placeholder="RRGGBB">
+          <label for="gradAngle">Gradient</label>
+          <select id="gradAngle">
+            <option value="5400000">Top to bottom</option>
+            <option value="0">Left to right</option>
+            <option value="2700000">Diagonal</option>
+            <option value="16200000">Bottom to top</option>
+            <option value="">Radial</option>
+          </select>
+          <label for="fillAlpha">Transparency</label><input id="fillAlpha" type="number" min="0" max="100" step="5" placeholder="%">
+        </div>
+        <div class="btnRow">
+          <button id="applyFill" class="primary">Apply fill</button>
+          <button id="applyGrad">Gradient</button>
+          <button id="applyPic">Picture&hellip;</button>
+          <button id="clearFill">No fill</button>
+          <button id="applyFillAlpha">Transparency</button>
+          <input id="picFile" type="file" hidden
+                 accept="image/png,image/jpeg,image/gif,image/bmp,image/tiff">
+        </div>
+        <details class="why"><summary>About fills</summary>
+          <p>A gradient runs from <em>Colour</em> to <em>Gradient to</em>; choose <em>Radial</em> for a burst from the centre. Pictures are embedded in the file.</p>
+          <p>Gradients and pictures that use theme colours, cropping or effects are left as they are rather than flattened, and you are told when that happens.</p>
+          <p><em>No fill</em> makes the shape transparent; it does not restore the layout&rsquo;s fill. <em>Transparency</em> lets what is behind show through a solid colour: 0 is solid, 100 invisible. It needs a colour of the shape&rsquo;s own, so apply one first if the shape takes its fill from the theme.</p>
+        </details>
+
+        <h2>Outline, shadow &amp; edges</h2>
+        <div class="fieldGrid">
+          <label for="lnHex">Colour</label><input id="lnHex" type="text" placeholder="RRGGBB">
+          <label for="lnW">Width</label><input id="lnW" type="number" step="1" min="0">
+          <label for="softEdge">Soft edge</label><input id="softEdge" type="number" min="0" step="12700" placeholder="EMU">
+          <label for="lnAlpha">Transparency</label><input id="lnAlpha" type="number" min="0" max="100" step="5" placeholder="%">
+        </div>
+        <div class="btnRow">
+          <button id="applyLine">Apply outline</button>
+          <button id="shadowOn">Drop shadow</button>
+          <button id="shadowOff">Remove shadow</button>
+          <button id="applySoftEdge">Soft edge</button>
+          <button id="clearSoftEdge">No soft edge</button>
+          <button id="applyLnAlpha">Outline transparency</button>
+        </div>
+        <details class="why"><summary>About outline and effects</summary>
+          <p>Width is in EMU (12&nbsp;700 = 1&nbsp;pt). Dashes, corners and arrowheads are under <em>Line style</em>. Transparency is a percentage: 0 is solid, 100 invisible.</p>
+          <p><em>Drop shadow</em> adds a soft black shadow; <em>Soft edge</em> feathers the shape into its background over the given radius. Both can be used together.</p>
+          <p>Preview: shadows and soft edges are shown on shapes that have a fill.</p>
+        </details>
+
+        <h2>Shape</h2>
+        <div class="fieldGrid">
+          <label for="geoPreset">Change to</label>
+          <select id="geoPreset">
+            <option value="rect">Rectangle</option>
+            <option value="roundRect">Rounded rectangle</option>
+            <option value="snip1Rect">Snipped corner</option>
+            <option value="snip2SameRect">Snipped corners</option>
+            <option value="ellipse">Ellipse</option>
+            <option value="triangle">Triangle</option>
+            <option value="rtTriangle">Right triangle</option>
+            <option value="diamond">Diamond</option>
+            <option value="dodecagon">Dodecagon</option>
+            <option value="smileyFace">Smiley face</option>
+            <option value="leftArrow">Left arrow</option>
+            <option value="rightArrow">Right arrow</option>
+            <option value="flowChartProcess">Flowchart &mdash; process</option>
+            <option value="flowChartDecision">Flowchart &mdash; decision</option>
+            <option value="flowChartInputOutput">Flowchart &mdash; input/output</option>
+            <option value="flowChartConnector">Flowchart &mdash; connector</option>
+            <option value="flowChartOr">Flowchart &mdash; or</option>
+            <option value="flowChartSummingJunction">Flowchart &mdash; summing junction</option>
+            <option value="flowChartExtract">Flowchart &mdash; extract</option>
+            <option value="flowChartSort">Flowchart &mdash; sort</option>
+            <option value="flowChartCollate">Flowchart &mdash; collate</option>
+            <option value="flowChartMerge">Flowchart &mdash; merge</option>
+            <option value="flowChartOfflineStorage">Flowchart &mdash; offline storage</option>
+            <option value="flowChartOffpageConnector">Flowchart &mdash; off-page connector</option>
+            <option value="flowChartManualInput">Flowchart &mdash; manual input</option>
+            <option value="flowChartManualOperation">Flowchart &mdash; manual operation</option>
+            <option value="flowChartPreparation">Flowchart &mdash; preparation</option>
+            <option value="flowChartPunchedCard">Flowchart &mdash; punched card</option>
+            <option value="flowChartMagneticDisk">Flowchart &mdash; magnetic disk</option>
+            <option value="curvedConnector2">Curved connector 2</option>
+            <option value="curvedConnector3">Curved connector 3</option>
+            <option value="curvedConnector4">Curved connector 4</option>
+            <option value="curvedConnector5">Curved connector 5</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyGeometry">Change shape</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="adjA">Handle</label><input id="adjA" type="number" step="1000" placeholder="adj">
+          <label for="adj1">Handle 1</label><input id="adj1" type="number" step="1000" placeholder="adj1">
+          <label for="adj2">Handle 2</label><input id="adj2" type="number" step="1000" placeholder="adj2">
+          <label for="adj3">Handle 3</label><input id="adj3" type="number" step="1000" placeholder="adj3">
+        </div>
+        <div class="hint" id="adjNote"></div>
+        <div class="btnRow">
+          <button id="applyAdjust">Move handles</button>
+        </div>
+        <details class="why"><summary>About shape and handles</summary>
+          <p>Changing the shape keeps its position, size, fill, outline and text. The list contains every shape the preview can draw.</p>
+          <p>Handles are a shape&rsquo;s adjustable points, such as a rounded rectangle&rsquo;s corner radius. Only the handles the selected shape has are enabled. Values are in thousandths of a percent, and some shapes accept negative values. Changing the shape resets its handles.</p>
+          <p>Preview: handles are shown for rounded and snipped rectangles, the smiley face and curved connectors. Other shapes&rsquo; handles are saved and shown by PowerPoint.</p>
+        </details>
+
+        <h2>Line style</h2>
+        <div class="fieldGrid">
+          <label for="lnDash">Dash</label>
+          <select id="lnDash">
+            <option value="solid">Solid</option>
+            <option value="dot">Dotted</option>
+            <option value="dash">Dashed</option>
+            <option value="long_dash">Long dashes</option>
+            <option value="dash_dot">Dash dot</option>
+            <option value="long_dash_dot">Long dash dot</option>
+            <option value="long_dash_dot_dot">Long dash dot dot</option>
+            <option value="sysDash">System dash</option>
+            <option value="sysDot">System dot</option>
+            <option value="sysDashDot">System dash dot</option>
+            <option value="sysDashDotDot">System dash dot dot</option>
+          </select>
+          <label for="lnJoin">Corners</label>
+          <select id="lnJoin">
+            <option value="miter">Mitred</option>
+            <option value="round">Rounded</option>
+            <option value="bevel">Bevelled</option>
+          </select>
+          <label for="lnCap">Ends</label>
+          <select id="lnCap">
+            <option value="flat">Flat</option>
+            <option value="round">Round</option>
+            <option value="square">Square</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyDash">Dash</button>
+          <button id="applyJoin">Corners</button>
+          <button id="applyCap">Ends</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="lnHead">Start arrow</label>
+          <select id="lnHead">
+            <option value="">(leave alone)</option>
+            <option value="none">None</option>
+            <option value="triangle">Triangle</option>
+            <option value="arrow">Arrow</option>
+            <option value="stealth">Stealth</option>
+            <option value="diamond">Diamond</option>
+            <option value="oval">Oval</option>
+          </select>
+          <label for="lnTail">End arrow</label>
+          <select id="lnTail">
+            <option value="">(leave alone)</option>
+            <option value="none">None</option>
+            <option value="triangle">Triangle</option>
+            <option value="arrow">Arrow</option>
+            <option value="stealth">Stealth</option>
+            <option value="diamond">Diamond</option>
+            <option value="oval">Oval</option>
+          </select>
+          <label for="lnArrowSize">Arrow size</label>
+          <select id="lnArrowSize">
+            <option value="">(default)</option>
+            <option value="small">Small</option>
+            <option value="medium">Medium</option>
+            <option value="large">Large</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyArrows">Arrows</button>
+        </div>
+        <details class="why"><summary>About line style</summary>
+          <p>These settings apply to the shape&rsquo;s outline; a shape without one is given one.</p>
+          <p>Preview: dashes and corners are shown, as are triangle and arrow ends on connectors. Line caps, other arrowhead styles and arrowhead size are saved but not shown.</p>
+        </details>
+
+        <h2>Name, alt text &amp; visibility</h2>
+        <div class="fieldGrid">
+          <label for="spName">Name</label><input id="spName" type="text" placeholder="e.g. Headline">
+          <label for="spDescr">Alt text</label><input id="spDescr" type="text" placeholder="what it says or shows">
+          <label for="spTitle">Alt title</label><input id="spTitle" type="text" placeholder="a short label">
+        </div>
+        <div class="btnRow">
+          <button id="applyName">Name</button>
+          <button id="applyAltText">Alt text</button>
+          <button id="hideShape">Hide</button>
+          <button id="showShape">Show</button>
+        </div>
+        <details class="why"><summary>About names and alt text</summary>
+          <p>The name identifies the shape in selection lists. Alt text is read aloud by screen readers; leave it empty for purely decorative shapes. Both work on pictures and groups as well as shapes.</p>
+          <p>A hidden shape stays in the file but is not shown, in the editor or in slide show. It is listed in italics, and its outline on the slide is dashed so it can be selected and shown again.</p>
+          <p>The alt text fields start empty and send only what you type, so existing alt text is never overwritten by accident.</p>
+        </details>
+
+        <h2>Arrange</h2>
+        <div class="btnRow">
+          <button id="zBack">Send to back</button>
+          <button id="zBackward">Backward</button>
+          <button id="zForward">Forward</button>
+          <button id="zFront">Bring to front</button>
+        </div>
+        <div class="btnRow">
+          <button id="dupBtn">Duplicate</button>
+          <button id="groupBtn" disabled>Group 0 shapes</button>
+          <button id="ungroupBtn">Ungroup</button>
+          <button id="clearGroupSet">Clear</button>
+          <button id="deleteShapeBtn" class="danger">Delete shape</button>
+        </div>
+        <div class="btnRow alignRow">
+          <button data-align="left" title="Align left edges">Left</button>
+          <button data-align="center" title="Align centres horizontally">Centre</button>
+          <button data-align="right" title="Align right edges">Right</button>
+          <button data-align="top" title="Align top edges">Top</button>
+          <button data-align="middle" title="Align centres vertically">Middle</button>
+          <button data-align="bottom" title="Align bottom edges">Bottom</button>
+        </div>
+        <div class="btnRow">
+          <button id="distH" title="Equal gaps from left to right">Distribute across</button>
+          <button id="distV" title="Equal gaps from top to bottom">Distribute down</button>
+          <label class="inlineCheck"><input id="arrangeToSlide" type="checkbox"> Relative to slide</label>
+        </div>
+        <div class="hint" id="arrangeNote"></div>
+        <details class="why"><summary>About ordering, grouping and aligning</summary>
+          <p>Order is within the shape&rsquo;s own parent: a shape inside a group moves among
+          that group&rsquo;s children, not to the front of the slide.</p>
+          <p id="groupNote">Ctrl-click (&#8984;-click) shapes in the list above to collect
+          them, then group. Members must be top-level shapes on this slide, and each must have a
+          position of its own &mdash; a placeholder that inherits its position from the layout (a
+          title, say) is refused until you move it once, which gives it one.</p>
+          <p>Align and distribute act on the collected shapes, or on the selected shape alone against the slide. Aligning measures what is drawn, so a rotated shape lines up by its visible corners; distributing evens out the gaps, keeping the outermost two in place unless <em>Relative to slide</em> is ticked. Both match PowerPoint&rsquo;s own Align and Distribute. Pictures, tables and charts, and shapes inside a group, cannot be moved this way yet.</p>
+        </details>
+      </section>
+
+      <!-- ==================================================== TEXT ==== -->
+      <section class="tabPanel" data-panel="text" role="tabpanel" aria-labelledby="tabText">
+
+        <!-- The target comes first: everything below acts on the run and
+             paragraph named here, so choosing them is step one, not a
+             detail buried under the styling. -->
+        <h2>Which text</h2>
+        <div class="fieldGrid">
+          <label for="pIdx">Paragraph</label><input id="pIdx" type="number" step="1" min="0" value="0">
+          <label for="rIdx">Run</label><input id="rIdx" type="number" step="1" min="0" value="0">
+        </div>
+        <div class="hint">Everything in this tab acts on the paragraph and run named here.</div>
+
+        <h2>Run style</h2>
+        <div class="fieldGrid">
+          <label for="szPt">Size&nbsp;pt</label><input id="szPt" type="number" step="1" min="1">
+          <label for="txHex">Colour</label><input id="txHex" type="text" placeholder="RRGGBB">
+          <label for="tFont">Font</label><input id="tFont" type="text" placeholder="e.g. Georgia">
+          <label for="tHl">Highlight</label><input id="tHl" type="text" placeholder="RRGGBB">
+          <label for="tStrike">Strike</label>
+          <select id="tStrike">
+            <option value="none">None</option>
+            <option value="single">Single</option>
+            <option value="double">Double</option>
+          </select>
+          <label for="tCaps">Caps</label>
+          <select id="tCaps">
+            <option value="none">None</option>
+            <option value="small">Small caps</option>
+            <option value="all">All caps</option>
+          </select>
+          <label for="tSpc">Spacing</label><input id="tSpc" type="number" step="10" placeholder="centipt">
+          <label for="tBase">Baseline</label><input id="tBase" type="number" step="5000" placeholder="pct1000">
+          <label for="tULine">Underline</label>
+          <select id="tULine">
+            <option value="none">None</option>
+            <option value="single">Single</option>
+            <option value="double">Double</option>
+            <option value="heavy">Heavy</option>
+            <option value="words">Words only</option>
+            <option value="dotted">Dotted</option>
+            <option value="dotted_heavy">Dotted heavy</option>
+            <option value="dash">Dashed</option>
+            <option value="dash_heavy">Dashed heavy</option>
+            <option value="dash_long">Long dash</option>
+            <option value="dash_long_heavy">Long dash heavy</option>
+            <option value="dot_dash">Dot dash</option>
+            <option value="dot_dash_heavy">Dot dash heavy</option>
+            <option value="dot_dot_dash">Dot dot dash</option>
+            <option value="dot_dot_dash_heavy">Dot dot dash heavy</option>
+            <option value="wavy">Wavy</option>
+            <option value="wavy_heavy">Wavy heavy</option>
+            <option value="wavy_double">Wavy double</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="styB"><b>B</b></button>
+          <button id="styI"><i>I</i></button>
+          <button id="styU"><u>U</u></button>
+          <button id="applyStyle" class="primary">Apply size &amp; colour</button>
+        </div>
+        <div class="btnRow">
+          <button id="applyFont">Font</button>
+          <button id="applyHl">Highlight</button>
+          <button id="applyStrike">Strike</button>
+          <button id="applyCaps">Caps</button>
+          <button id="applySpc">Spacing</button>
+          <button id="applyBase">Baseline</button>
+          <button id="applyULine">Underline style</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="tLang">Language</label><input id="tLang" type="text" placeholder="e.g. en-GB">
+        </div>
+        <div class="btnRow">
+          <button id="applyLang">Language</button>
+        </div>
+        <details class="why"><summary>About text style</summary>
+          <p><b>B</b>, <i>I</i> and <u>U</u> toggle the run&rsquo;s current style. <em>Underline</em> offers double, dotted, wavy and other styles.</p>
+          <p>Spacing is letter spacing in hundredths of a point; negative values tighten. Baseline shifts text in thousandths of a percent: 30&nbsp;000 for superscript, &minus;25&nbsp;000 for subscript, 0 to reset.</p>
+          <p><em>Language</em> sets the proofing language, such as <code>en-GB</code> or <code>de-DE</code>.</p>
+          <p>Preview: underline styles other than single and double are shown as single.</p>
+        </details>
+
+        <h2>Paragraph</h2>
+        <div class="fieldGrid">
+          <label for="align">Align</label>
+          <select id="align">
+            <option value="">(inherit)</option>
+            <option value="left">Left</option>
+            <option value="center">Center</option>
+            <option value="right">Right</option>
+            <option value="justify">Justify</option>
+          </select>
+          <label for="pLvl">Level</label><input id="pLvl" type="number" min="0" max="8" step="1">
+          <label for="pMarL">Left margin</label><input id="pMarL" type="number" step="91440" placeholder="EMU">
+          <label for="pInd">Indent</label><input id="pInd" type="number" step="91440" placeholder="EMU">
+          <label for="pRtl">Direction</label>
+          <select id="pRtl">
+            <option value="false">Left to right</option>
+            <option value="true">Right to left</option>
+          </select>
+        </div>
+        <div class="btnRow">
+          <button id="applyAlign">Align</button>
+          <button id="applyLvl">Level</button>
+          <button id="applyIndent">Indent</button>
+          <button id="applyRtl">Direction</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="pLine">Line spacing</label>
+          <select id="pLine">
+            <option value="100">Single</option>
+            <option value="115">1.15</option>
+            <option value="150">1&frac12;</option>
+            <option value="200">Double</option>
+            <option value="250">2&frac12;</option>
+            <option value="300">Triple</option>
+          </select>
+          <label for="pBefore">Space before</label><input id="pBefore" type="number" min="0" step="3" placeholder="pt">
+          <label for="pAfter">Space after</label><input id="pAfter" type="number" min="0" step="3" placeholder="pt">
+        </div>
+        <div class="btnRow">
+          <button id="applyLine2">Line spacing</button>
+          <button id="applyBefore">Space before</button>
+          <button id="applyAfter">Space after</button>
+        </div>
+        <div class="btnRow">
+          <button id="bulNone">No bullet</button>
+          <button id="bulDot">Bullet</button>
+          <button id="bulNum">Numbered</button>
+        </div>
+        <div class="fieldGrid">
+          <label for="pBulSz">Bullet size</label><input id="pBulSz" type="number" min="25" max="400" step="5" placeholder="% of text">
+          <label for="pBulClr">Bullet colour</label><input id="pBulClr" type="text" placeholder="RRGGBB">
+          <label for="pBulFont">Bullet font</label><input id="pBulFont" type="text" placeholder="e.g. Wingdings">
+        </div>
+        <div class="btnRow">
+          <button id="applyBulSz">Bullet size</button>
+          <button id="applyBulClr">Bullet colour</button>
+          <button id="applyBulFont">Bullet font</button>
+        </div>
+        <details class="why"><summary>About paragraphs</summary>
+          <p>Line spacing is a multiple of the line height; space before and after are in points. Each applies to the selected paragraph.</p>
+          <p>A negative indent creates a hanging indent. <em>Level</em> sets the outline depth, 0&ndash;8. Align <em>(inherit)</em> restores the layout&rsquo;s alignment.</p>
+          <p>Bullet size is a percentage of the text, 25&ndash;400. Bullet colour and font are set independently of the text&rsquo;s.</p>
+        </details>
+
+        <h2>Text box</h2>
+        <div class="fieldGrid">
+          <label for="bAnchor">Anchor</label>
+          <select id="bAnchor">
+            <option value="top">Top</option>
+            <option value="middle">Middle</option>
+            <option value="bottom">Bottom</option>
+            <option value="justify">Justify</option>
+            <option value="distribute">Distribute</option>
+          </select>
+          <label for="bWrap">Wrap</label>
+          <select id="bWrap">
+            <option value="true">Wrap at the edge</option>
+            <option value="false">No wrapping</option>
+          </select>
+          <label for="bVert">Direction</label>
+          <select id="bVert">
+            <option value="horizontal">Horizontal</option>
+            <option value="rotate90">Rotated 90&deg;</option>
+            <option value="rotate270">Rotated 270&deg;</option>
+            <option value="stacked">Stacked</option>
+          </select>
+          <label for="bAutofit">If it overflows</label>
+          <select id="bAutofit">
+            <option value="none">Let it overflow</option>
+            <option value="shrink">Shrink the text</option>
+            <option value="resize">Grow the shape</option>
+          </select>
+          <label for="bCols">Columns</label><input id="bCols" type="number" min="1" max="16" step="1" placeholder="1&ndash;16">
+          <label for="bColGap">Column gap</label><input id="bColGap" type="number" min="0" step="45720" placeholder="EMU">
+          <label for="bCtr">Centre block</label>
+          <select id="bCtr">
+            <option value="false">Against the inset</option>
+            <option value="true">Centred in the box</option>
+          </select>
+          <label for="bL">Inset L</label><input id="bL" type="number" step="45720" placeholder="EMU">
+          <label for="bT">Inset T</label><input id="bT" type="number" step="45720" placeholder="EMU">
+          <label for="bR">Inset R</label><input id="bR" type="number" step="45720" placeholder="EMU">
+          <label for="bB">Inset B</label><input id="bB" type="number" step="45720" placeholder="EMU">
+        </div>
+        <div class="btnRow">
+          <button id="applyAnchor">Anchor</button>
+          <button id="applyWrap">Wrap</button>
+          <button id="applyInset">Insets</button>
+          <button id="applyVert">Direction</button>
+          <button id="applyAutofit">Overflow</button>
+          <button id="applyCols">Columns</button>
+          <button id="applyCtr">Centre block</button>
+        </div>
+        <details class="why"><summary>About columns and centring</summary>
+          <p>Columns flow text from one column into the next. The gap is in EMU (914&nbsp;400 to the inch) and can be changed on its own.</p>
+          <p><em>Align center</em> centres each line, <em>Anchor middle</em> centres the text vertically, and <em>Centre block</em> centres the whole block horizontally.</p>
+        </details>
+        <div class="hint warn" id="previewGap"><b>Preview limitations.</b> Every setting here is saved to the file and shown by PowerPoint. This preview does not yet show small or all caps, letter spacing, outline level, indents, right-to-left text, wrapping, vertical text, shrink to fit, bullet colour and font, text columns, block centring, or underline styles other than single and double.</div>
+
+        <h2>Add &amp; remove</h2>
+        <div class="fieldGrid">
+          <label for="newText">Text</label><input id="newText" type="text" value="new text">
+          <label for="linkUrl">Link</label><input id="linkUrl" type="text" placeholder="a URL to link to">
+        </div>
+        <div class="btnRow">
+          <button id="insPara">Add paragraph</button>
+          <button id="delPara" class="danger">Remove paragraph</button>
+          <button id="insRun">Add run</button>
+          <button id="delRun" class="danger">Remove run</button>
+        </div>
+        <div class="btnRow">
+          <button id="setLink">Set link</button>
+          <button id="clearLink">Remove link</button>
+        </div>
+        <details class="why"><summary>About inserting and links</summary>
+          <p>New paragraphs and runs are inserted at the position given; use the current count to add at the end.</p>
+          <p>Inserted text can be styled and linked like any other text.</p>
+        </details>
+
+        <div id="textWrap" hidden>
+          <h2>The text itself</h2>
+          <div id="runs"></div>
+          <details class="why"><summary>About editing text</summary>
+            <p>Each box is one run of text. Editing a box changes only its text; its formatting and the neighbouring runs are unchanged.</p>
+          </details>
+        </div>
+      </section>
+    </div>
+
+    <div id="noSel" class="hint">Nothing is selected. Click a shape on the slide, then open this again &mdash; its options will be here.</div>
+
+    <!-- ==================================================== ALWAYS ==== -->
+    <div class="editFoot">
+      <div class="btnRow">
+        <button id="saveBtn" class="primary">Save a copy&hellip;</button>
+        <button id="resetBtn" class="danger">Reset all edits</button>
+      </div>
+      <details class="why"><summary>About saving</summary>
+        <p><em>Save a copy</em> writes a new file; the presentation you opened is never modified. <em>Reset all edits</em> discards every change made in this session.</p>
+      </details>
+
+      <details class="why" id="logBox"><summary>Edit history</summary>
+        <div id="editLog">No edits yet.</div>
+        <p>Select an entry to see the engine&rsquo;s exact reply.</p>
+      </details>
+    </div>
+  </div>
+</aside>
+
+<div id="picker" class="modal" hidden role="dialog" aria-modal="true" aria-label="Open a presentation">
+  <div class="sheet">
+    <header>
+      <h2>Open a presentation</h2>
+      <span class="sp"></span>
+      <button id="pickUp" title="Parent folder">Up</button>
+      <button id="pickClose">Close</button>
+    </header>
+    <div class="sheetBody">
+      <div id="rootRow"></div>
+      <div id="crumbs"></div>
+      <div id="pickErr" hidden></div>
+      <ul id="fsDirs" class="fsList"></ul>
+      <ul id="fsDecks" class="fsList"></ul>
+      <div id="fsEmpty" class="empty2" hidden></div>
+    </div>
+    <div class="sheetFoot">
+      <input id="pickPath" type="text" spellcheck="false"
+             placeholder="…or type a full path" aria-label="Path to open"
+             style="flex:1;min-width:0;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
+      <button id="pickGo" class="primary">Open</button>
+    </div>
+  </div>
+</div>
+
+<div id="saveSheet" class="modal" hidden role="dialog" aria-modal="true" aria-label="Save a copy">
+  <div class="sheet">
+    <header><h2>Save a copy</h2><span class="sp"></span><button id="saveClose">Close</button></header>
+    <div class="sheetBody">
+      <div class="hint" style="margin-top:0">The engine serialized the document it is holding.
+        Its own loss summary, verbatim:</div>
+      <div id="lossBox">—</div>
+      <div class="hint" id="saveMode"></div>
+      <h2 style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--ink-dim);margin:16px 0 7px">Write to a file on this machine</h2>
+      <input id="savePath" type="text" spellcheck="false" aria-label="Destination path"
+             style="width:100%;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
+      <div class="hint">If a file is already there, Xenon asks before replacing it, and keeps the
+        old one in its backups. A replaced file becomes this presentation&rsquo;s own: changes are
+        saved there from then on.</div>
+      <div id="saveMsg" class="hint"></div>
+    </div>
+    <div class="sheetFoot">
+      <button id="saveDownload">Download</button>
+      <span class="sp"></span>
+      <button id="saveWrite" class="primary">Write file</button>
+    </div>
+  </div>
+</div>
+
+<div id="present" hidden>
+  <img id="presentOld" class="pimg" alt="" hidden>
+  <img id="presentImg" class="pimg" alt="">
+  <div id="presentMsg" hidden></div>
+  <div id="presentNotes" hidden></div>
+  <div id="presentBar">
+    <button id="pPrev" aria-label="Previous slide"></button>
+    <span id="presentCount">-</span>
+    <button id="pNext" aria-label="Next slide"></button>
+    <button id="pNotes" title="Speaker notes (N)">Notes</button>
+    <button id="pExit">Exit</button>
+  </div>
+</div>
+</main>
+

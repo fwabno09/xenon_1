@@ -1,0 +1,267 @@
+  /* --- Edit panel -------------------------------------------------------- */
+  /* The options are a DROPDOWN now, under whichever of Slide / Shape /
+     Text was pressed: fixed over the page, so opening them takes no room
+     from the slide. The script places and sizes it (`openOptions`). */
+  #edit {
+    position: fixed; z-index: 50; width: 372px; max-width: calc(100vw - 16px);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 12px;
+    box-shadow: var(--sh-3); animation: rise var(--fast) var(--ease) both;
+  }
+  #edit[hidden] { display: none; }
+  #edit header { background: none; border: none; border-bottom: 1px solid var(--line); }
+  #editBody { flex: 1; overflow-y: auto; min-height: 0; padding: 10px 12px 16px; }
+  /* The section headings of a dropdown are its MENU: each one is a row
+     to press, as bright as a row of any other menu here, and pressing it
+     opens that section's controls under it (and shuts the one that was
+     open). They used to be small grey capitals on a hairline -- right
+     for the headings of a long panel, but in a dropdown that showed
+     nothing else they read as a list of disabled items, and were
+     reported as exactly that: "grey and not working". */
+  #edit h2 {
+    font-size: 13px; color: var(--ink); margin: 2px 0; font-weight: 600;
+    display: flex; align-items: center; gap: 8px;
+    cursor: pointer; user-select: none; scroll-margin-top: 6px;
+    padding: 9px 10px; border-radius: var(--r-sm);
+    transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+  }
+  #edit h2:hover { background: rgba(167, 139, 250, .16); color: #fff; }
+  #edit h2:not(.folded) { background: rgba(167, 139, 250, .26); color: #fff; margin-bottom: 10px; }
+  #edit h2:focus-visible { outline: none; box-shadow: var(--ring); }
+  /* The caret sits at the end of the row and turns when the row opens. */
+  #edit h2::after {
+    content: "\203A"; margin-left: auto; font-size: 17px; line-height: .8; font-weight: 400;
+    color: var(--ink-dim);
+    transition: transform var(--med) var(--ease);
+  }
+  #edit h2:not(.folded)::after { transform: rotate(90deg); color: #fff; }
+
+  /* Fold-all / unfold-all, and the count of what is hidden. One row,
+     right under the tabs, so the control that tidies the panel is the
+     first thing in it. */
+  #foldBar {
+    display: flex; align-items: center; gap: 6px;
+    margin: -6px 0 12px; font-size: 11px; color: var(--ink-dim-2);
+  }
+  #foldBar button {
+    padding: 2px 9px; font-size: 11px; border-radius: 99px;
+    background: none; border-color: var(--line); box-shadow: none; color: var(--ink-dim);
+  }
+  #foldBar button:hover:not(:disabled) {
+    background: var(--panel-2); border-color: var(--line-2);
+    color: var(--ink); transform: none; box-shadow: none;
+  }
+  #foldBar .sp { flex: 1; }
+
+  /* The apply buttons were the panel's loudest element and its least
+     important: forty-odd identical pills competing with the fields
+     they belong to. Quieted to an outline that fills in on hover, so
+     the eye lands on the values first. `.primary` and `.danger` keep
+     their own weight -- those two really are different. */
+  #edit .btnRow button:not(.primary):not(.danger) {
+    background: none; border-color: var(--line);
+    color: var(--ink-dim); box-shadow: none;
+  }
+  #edit .btnRow button:not(.primary):not(.danger):hover:not(:disabled) {
+    background: var(--panel-2); border-color: var(--line-2); color: var(--ink);
+    box-shadow: var(--sh-1);
+  }
+
+  /* --- Panel organisation ---------------------------------------------
+     The panel reached forty operations in seventeen flat sections, with a
+     paragraph of explanation between most of them -- so the prose
+     outweighed the controls and related things sat far apart (geometry in
+     two sections, text in six). Three tabs group them by WHAT IS BEING
+     EDITED, which is the question a user actually has: the slide, the
+     selected shape, or its text. */
+  .tabs {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px;
+    margin: 14px 0 16px; padding: 3px;
+    background: rgba(0, 0, 0, .28); border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+  }
+  .tab {
+    padding: 8px 4px; border: 0; border-radius: 11px; cursor: pointer;
+    background: none; color: var(--ink-dim); box-shadow: none;
+    font: inherit; font-size: 12.5px; font-weight: 620;
+    transition: background var(--med) var(--ease), color var(--med) var(--ease),
+                box-shadow var(--med) var(--ease);
+  }
+  .tab:hover { color: var(--ink); background: rgba(255, 255, 255, .035); transform: none; }
+  .tab[aria-selected="true"] {
+    background: linear-gradient(180deg, var(--panel-3) 0%, var(--panel-2) 100%);
+    color: var(--ink); box-shadow: var(--sh-1), inset 0 1px 0 rgba(255, 255, 255, .05);
+  }
+  .tab:focus-visible { outline: none; box-shadow: var(--ring); }
+
+  /* A bar button taken out with `hidden` is out: the rule that lays the
+     buttons out would otherwise outrank the attribute and show it anyway. */
+  #fmtBar button[hidden] { display: none; }
+  /* A bar button that opens a dropdown: a small caret after its picture. */
+  #fmtBar button.fb[aria-haspopup] { gap: 4px; }
+  #fmtBar button.fb svg.alCaret { width: 9px; height: 9px; opacity: .7; }
+  #fmtBar .optBtn[aria-expanded="true"] { background: rgba(167, 139, 250, .3); color: #fff; }
+  /* The one Align button shows the alignment in force: all four pictures
+     are in it, and only the current one shows. */
+  #fmtBar .alignBtn svg.alIcon { display: none; }
+  #fmtBar .alignBtn[data-al="left"] svg.al-left,
+  #fmtBar .alignBtn[data-al="center"] svg.al-center,
+  #fmtBar .alignBtn[data-al="right"] svg.al-right,
+  #fmtBar .alignBtn[data-al="justify"] svg.al-justify { display: block; }
+  /* While typing, the bar is the text's and only the text's -- and has all
+     of the text's controls. With a shape merely selected it shows the few
+     most used, so the shape's own controls still fit beside them. */
+  #fmtBar.textMode #fgText { border-left: 0; padding-left: 0; }
+  #fmtBar:not(.textMode) #fbStrike, #fmtBar:not(.textMode) #fbHl, #fmtBar:not(.textMode) #fbList,
+  #fmtBar:not(.textMode) #fbSpacing, #fmtBar:not(.textMode) #fbCase, #fmtBar:not(.textMode) #fbBox,
+  #fmtBar:not(.textMode) #fbLink { display: none; }
+  #fbStrike s { text-decoration-thickness: 1.5px; }
+  #menu { max-height: 76vh; overflow-y: auto; }
+  #menu .mHead {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--ink-dim-2);
+    padding: 9px 10px 3px;
+  }
+  #menu .mHead:first-child { padding-top: 3px; }
+  #linkPop { width: 280px; }
+  #fbLinkUrl {
+    width: 100%; padding: 8px 10px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line-2); border-radius: var(--r-sm); font: inherit; font-size: 13px;
+  }
+  #fbLinkUrl:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  .linkBtns { display: flex; gap: 6px; margin-top: 8px; }
+  .linkBtns button { padding: 6px 11px; font-size: 12.5px; }
+  /* Not shown inside an options dropdown: the panel's own title and tab
+     strip (the bar's three buttons are both), the list that used to be
+     how a shape was picked (it is picked on the slide), the fold-all bar,
+     the footer (Save is in the header, Discard under Edit) and the numeric
+     add-a-shape form (Insert draws one). They stay in the document because
+     the script still fills them in. */
+  #edit > header, #edit .tabs, #listWrap, #foldBar, .editFoot, #oldAddShape { display: none !important; }
+
+  /* Which panel shows is a class on the body, so the tab state survives
+     the selection changing underneath it. */
+  .tabPanel { display: none; }
+  #editBody.on-slide [data-panel="slide"],
+  #editBody.on-shape [data-panel="shape"],
+  #editBody.on-text  [data-panel="text"] { display: block; animation: rise .18s var(--ease) both; }
+
+  /* The two selection-dependent tabs say so when nothing is selected.
+     `#sel` is hidden by exactly the code that always hid it; this rule
+     reads that state rather than duplicating the bookkeeping in JS. */
+  #noSel { display: none; margin-top: 4px; }
+  #sel[hidden] ~ #noSel { display: block; }
+  #editBody.on-slide #noSel { display: none; }
+
+  /* Explanations, folded away. Every word the panel used to show is still
+     here -- none of it was redundant, it was just all on screen at once. */
+  details.why { margin-top: 8px; }
+  details.why > summary {
+    cursor: pointer; list-style: none;
+    font-size: 11.5px; color: var(--ink-dim);
+    padding: 3px 0; user-select: none;
+  }
+  details.why > summary::-webkit-details-marker { display: none; }
+  details.why > summary::before { content: "\25B8  "; display: inline-block; width: 11px; }
+  details.why[open] > summary::before { content: "\25BE  "; }
+  details.why > summary:hover { color: var(--ink); }
+  details.why > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  details.why > p {
+    margin: 6px 0 0; font-size: 12px; line-height: 1.55; color: var(--ink-dim);
+  }
+  details.why > p:first-of-type { margin-top: 4px; }
+
+  .editFoot { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #logBox > #editLog { margin-top: 6px; }
+  .shapeRow {
+    display: block; width: 100%; text-align: left; margin-bottom: 5px;
+    padding: 7px 10px; font-size: 12.5px; line-height: 1.35;
+    background: var(--panel-2); border-color: var(--line); box-shadow: none;
+  }
+  .shapeRow:hover:not(:disabled) { transform: translateX(3px); box-shadow: var(--sh-1); }
+  .shapeRow[aria-pressed="true"] {
+    border-color: rgba(167, 139, 250, .55);
+    background: linear-gradient(135deg, #251c40 0%, #1b1530 100%);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .shapeRow .k {
+    font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
+    text-transform: uppercase; letter-spacing: .4px;
+  }
+  .shapeRow.locked { opacity: .62; }
+  .shapeRow.isHidden .nm { opacity: .55; font-style: italic; }
+  .shapeRow.inGroupSet { outline: 2px dashed var(--warn); outline-offset: -2px; }
+  .shapeRow.locked .k { color: var(--warn); }
+  .fieldGrid {
+    display: grid; grid-template-columns: auto 1fr auto 1fr;
+    gap: 7px 9px; align-items: center; margin-bottom: 2px;
+  }
+  .fieldGrid label { font-size: 11.5px; color: var(--ink-dim); }
+  #edit select,
+  #edit input[type="number"], #edit input[type="text"], #edit textarea {
+    width: 100%; min-width: 0; padding: 6px 8px;
+    background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
+    font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease),
+                background var(--fast) var(--ease);
+  }
+  #edit select:hover, #edit input:hover, #edit textarea:hover { border-color: var(--line-2); }
+  #edit textarea { resize: vertical; min-height: 48px; line-height: 1.5; }
+  #edit select:focus, #edit input:focus, #edit textarea:focus {
+    outline: none; border-color: var(--accent); box-shadow: var(--ring); background: rgba(0, 0, 0, .44);
+  }
+  /* The placeholder was as bright as a real value, so an empty box read
+     as a filled one at a glance -- which matters here, where blank means
+     "not naming this field" and a number means "write this". */
+  #edit ::placeholder { color: var(--ink-dim-2); opacity: 1; }
+  .runBlock { margin-bottom: 9px; }
+  /* The engine's own address for each run. Kept in the document (the
+     boxes are keyed by it) and out of sight: it is not something a person
+     editing a slide needs to read. */
+  .runBlock .rk { display: none; }
+  .btnRow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+  .btnRow button { padding: 6px 11px; font-size: 12px; }
+  .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 9px; }
+  .nudge button { padding: 6px 0; font-size: 12px; }
+  .hint { font-size: 11.5px; color: var(--ink-dim); margin-top: 6px; line-height: 1.45; }
+  .hint.warn { color: var(--warn); }
+  #editLog {
+    margin-top: 8px; font: 11px/1.6 ui-monospace, Consolas, monospace;
+    color: var(--ink-dim); max-height: 168px; overflow-y: auto;
+    background: rgba(0, 0, 0, .34); border: 1px solid var(--line);
+    border-radius: var(--r-sm); padding: 8px 10px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #editLog .bad { color: var(--err); }
+  .logEntry { padding: 3px 0; border-bottom: 1px solid rgba(255, 255, 255, .04); }
+  .logEntry:last-child { border-bottom: 0; }
+  .logEntry.hasRaw { cursor: pointer; }
+  .logEntry.hasRaw:hover .logLine { color: var(--ink); }
+  .logEntry.good .logLine::before { content: "\2713  "; color: var(--info); }
+  .logEntry.bad .logLine::before { content: "\2715  "; }
+  .logRaw {
+    margin: 4px 0 2px; padding: 6px 8px; border-radius: 6px; white-space: pre-wrap;
+    word-break: break-all; background: rgba(0, 0, 0, .35); color: var(--ink-dim);
+    font: 10.5px/1.5 ui-monospace, Consolas, monospace;
+  }
+  #editLog .good { color: var(--info); }
+  #dirtyDot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warn); margin-left: 7px; vertical-align: middle;
+    box-shadow: 0 0 0 0 rgba(255, 180, 84, .55);
+    animation: dirtyPulse 2.4s var(--ease) infinite;
+  }
+  /* Slow, and it stops expanding well before it would draw the eye away
+     from the slide. It reports one fact -- this session has edits -- and
+     a steady dot was easy to miss in a dark panel. */
+  @keyframes dirtyPulse {
+    0%, 70%, 100% { box-shadow: 0 0 0 0 rgba(255, 180, 84, .5); }
+    35% { box-shadow: 0 0 0 5px rgba(255, 180, 84, 0); }
+  }
+  /* Same trap the report panel hit: an explicit `display` outranks the
+     `hidden` attribute's UA rule, so the dot showed on a document with no
+     edits -- a false claim, and exactly the sort this viewer must not make.
+     Every element this page toggles with `hidden` needs its own restore. */
+  #dirtyDot[hidden], #sel[hidden], #textWrap[hidden], #edit[hidden],
+  #pickErr[hidden], #fsEmpty[hidden], #saveMsg[hidden] { display: none; }
+

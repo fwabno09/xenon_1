@@ -346,31 +346,17 @@ use std::time::Instant;
 use xenon_core::cancel::CancelHandle;
 use xenon_core::engine::{Blob, Engine};
 
-/// The page, compiled in. Serving it from disk would make the binary
-/// depend on its own source layout at runtime; `include_str!` keeps
-/// `xenon-viewer` a single self-contained artifact, which is also what
-/// VV-INV-2's "loads no external resource" posture wants.
-const UI_HTML: &str = include_str!("ui.html");
+/// The page, compiled in. It is the GUI crate's ([`xenon_ui`]): this
+/// binary serves it and knows nothing of how it is built. Compiling it in,
+/// rather than serving it from disk, keeps `xenon-viewer` a single
+/// self-contained artifact, which is also what VV-INV-2's "loads no
+/// external resource" posture wants.
+const UI_HTML: &str = xenon_ui::PAGE;
 
-/// The tab icon: the same violet tile and two-chevron mark the home page,
-/// the editor's bar and the About sheet show.
-///
-/// Served from this loopback listener rather than inlined into the page
-/// as a `data:` URI, because an SVG has to name its own XML namespace
-/// and that namespace is spelled as a URL. It is an identifier, never
-/// fetched -- but keeping it out of the page means the page's own
-/// "names no off-machine origin" check stays a plain substring test
-/// with no exception to explain.
-const FAVICON_SVG: &str = concat!(
-    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">"##,
-    r##"<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">"##,
-    r##"<stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#c084fc"/>"##,
-    r##"</linearGradient></defs>"##,
-    r##"<rect width="64" height="64" rx="15" fill="url(#g)"/>"##,
-    r##"<path d="M17 18 L29 32 L17 46 M47 18 L35 32 L47 46" stroke="#fff" "##,
-    r##"stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"##,
-    r##"</svg>"##
-);
+/// The tab icon, the GUI crate's as well. Served from this loopback
+/// listener rather than inlined into the page (see
+/// [`xenon_ui::FAVICON_SVG`] for why).
+const FAVICON_SVG: &str = xenon_ui::FAVICON_SVG;
 
 /// A blank deck, compiled in, for "start a new presentation".
 ///

@@ -1,0 +1,104 @@
+  /* --- Format bar ------------------------------------------------------
+     One row of the everyday controls, and only the ones that apply to what
+     is selected: the slide, a shape, or a shape that holds text. Everything
+     rarer is in the three dropdowns beside them -- Slide, Shape, Text --
+     which hold what used to be a panel on the right. Each control posts
+     ops the engine already has; the bar is a shorter way to say them, not
+     a second editor. WHILE TEXT IS BEING TYPED the bar is the text's
+     alone: everything that can be done to text, and nothing else. */
+  /* The presentation's name, which is also where it is renamed, as in
+     Google Slides: plain text until the pointer is on it (a faint box) or
+     it is clicked (a field). */
+  #deckName {
+    font: inherit; font-size: 13.5px; font-weight: 560; color: var(--ink); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 3px 7px; margin-left: -4px; outline: none; field-sizing: content;
+    min-width: 4ch;
+  }
+  #deckName[hidden] { display: none; }
+  #deckName:hover { border-color: var(--line-2); }
+  #deckName:focus { border-color: var(--accent); background: var(--bg); cursor: text; }
+  #deckName.bad { border-color: var(--warn); }
+  header .sp { flex: 1; }
+  /* Saving / Saved / Not saved, beside the name, as Google Slides does. */
+  #saveState {
+    font-size: 12.5px; font-weight: 500; color: var(--ink); background: none; border: 0;
+    box-shadow: none; padding: 3px 7px; gap: 5px; white-space: nowrap; opacity: .85;
+  }
+  #saveState[hidden] { display: none; }
+  #saveState svg.i { width: 15px; height: 15px; }
+  #saveState.bad { color: var(--warn); opacity: 1; }
+  #saveTop.dirty::after {
+    content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warn); margin-left: 8px; vertical-align: middle;
+  }
+  /* ONE ROW, ONE HEIGHT, ALWAYS. The bar shows different controls for
+     the slide, a shape, and text being typed, and it used to wrap onto a
+     second row when they did not fit -- which took the height of that row
+     away from the slide, so the slide shrank when a text box was selected
+     and grew back when typing began. Reported, and fixed here: the bar
+     never wraps and its height is fixed, so the slide's size depends on
+     the window and nothing else. What does not fit scrolls sideways (the
+     mouse wheel scrolls it), with a fade at the edge where more is. */
+  #fmtBar {
+    display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: nowrap;
+    padding: 0 12px; height: 58px; box-sizing: border-box;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  #fmtBar::-webkit-scrollbar { display: none; }
+  #fmtBar.moreRight { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent);
+                      mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); }
+  #fmtBar.moreLeft { -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px);
+                     mask-image: linear-gradient(90deg, transparent, #000 40px); }
+  #fmtBar.moreLeft.moreRight {
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+  }
+  #fmtBar[hidden] { display: none; }
+  #fmtBar .sp { flex: 1; }
+  #fmtBar > * { flex: none; }
+  .fGroup {
+    display: flex; align-items: center; gap: 1px; padding: 0 6px; min-height: 28px;
+    border-left: 1px solid var(--line-2);
+  }
+  .fGroup:first-child { border-left: 0; padding-left: 0; }
+  .fGroup[hidden] { display: none; }
+  #fmtBar button.fb, #fmtBar button.tool {
+    height: 32px; min-width: 32px; padding: 0 7px; border-radius: 8px; white-space: nowrap;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: transparent; border-color: transparent; box-shadow: none;
+    color: var(--ink); font-size: 13px; line-height: 1;
+  }
+  #fmtBar button.fb:hover:not(:disabled), #fmtBar button.tool:hover:not(:disabled) {
+    background: rgba(167, 139, 250, .15); border-color: transparent; transform: none; box-shadow: none;
+  }
+  #fmtBar button.fb:focus-visible, #fmtBar button.tool:focus-visible {
+    border-color: var(--accent); box-shadow: var(--ring);
+  }
+  #fmtBar button.fb[aria-pressed="true"], #fmtBar button.tool[aria-pressed="true"] {
+    background: rgba(167, 139, 250, .3); color: #fff;
+  }
+  #fmtBar button svg { width: 18px; height: 18px; flex: none; display: block; }
+  /* A colour control: what it colours on top, the current colour beneath. */
+  #fmtBar button.clr { flex-direction: column; gap: 2px; padding: 0 7px; }
+  #fmtBar button.clr svg { width: 16px; height: 16px; }
+  #fmtBar button.clr .ch { font-weight: 700; font-size: 14px; line-height: 15px; }
+  #fmtBar button.clr.wide { flex-direction: row; gap: 8px; padding: 0 10px; }
+  .cbar {
+    display: block; width: 18px; height: 4px; border-radius: 2px; flex: none;
+    background: var(--c, #8a8a8a); box-shadow: 0 0 0 1px rgba(255, 255, 255, .24);
+  }
+  .cbar.none { background: repeating-linear-gradient(45deg, #fff 0 3px, #e25555 3px 5px); }
+  #fmtBar button.clr.wide .cbar { width: 16px; height: 16px; border-radius: 4px; }
+  #fbFont, #fbSz {
+    height: 30px; background: rgba(0, 0, 0, .3); color: var(--ink);
+    border: 1px solid var(--line-2); border-radius: 8px; font: inherit; font-size: 13px;
+  }
+  #fbFont { width: 118px; padding: 0 4px; margin-right: 2px; }
+  #fbFont option { background: var(--panel-2); color: var(--ink); }
+  #fbSz { width: 42px; text-align: center; padding: 0 2px; }
+  #fbFont:focus, #fbSz:focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+  #fmtBar button.fb.armed { background: rgba(255, 107, 107, .22); color: var(--err); }
+

@@ -1,0 +1,61 @@
+  /* --- Icons --------------------------------------------------------------
+     One line weight, one colour each, as an office ribbon does it: the main
+     commands are a picture over their name, the small ones a picture alone,
+     and a menu has a picture in front of every choice. */
+  svg.i {
+    --k: currentColor;
+    display: inline-block; width: 16px; height: 16px; flex: none; pointer-events: none;
+    vertical-align: -3px; margin-right: 6px;
+    fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .i .b { --k: #6cb6ff; } .i .g { --k: #5fd39a; } .i .o { --k: #ffad5c; }
+  .i .p { --k: #c09bff; } .i .r { --k: #ff7d87; } .i .y { --k: #ffd666; }
+  .i .s { stroke: var(--k); }
+  .i .t { stroke: var(--k); fill: var(--k); fill-opacity: .24; }
+  .i .f { stroke: none; fill: var(--k); }
+  .i .n { stroke: none; fill: currentColor; }
+  .i .w { stroke: #15121f; stroke-width: 2; }
+  /* On the purple buttons the picture is white, like the words. */
+  button.primary .i [class] { --k: currentColor; }
+  button.primary .i .w { stroke: var(--accent-deep-2); }
+  .icOnly > svg.i, #menu svg.i, #edit h2 > svg.i, #fmtBar svg.i, .pop button.tool svg.i { margin-right: 0; }
+  #edit h2 > svg.i { width: 18px; height: 18px; }
+  h1 > svg.i, h2 > svg.i, h3 > svg.i { width: 18px; height: 18px; vertical-align: -4px; }
+  .insHead > svg.i { margin-right: 6px; align-self: center; }
+  .insHead > svg.i + .insWord { margin-right: auto; }
+  #nav button svg.i, .nudge button svg.i { width: 17px; height: 17px; }
+  #nav button svg.i, #presentBar button svg.i { stroke-width: 2.2; }
+  .fsList .ic svg.i { margin: 0; }
+  .fsList .ic { width: 18px; }
+  #stripAdd { font-size: 12.5px; }
+  #stripAdd svg.i { width: 19px; height: 19px; }
+  .hiddenTag svg.i { width: 11px; height: 11px; margin-right: 3px; vertical-align: -1px; }
+  #start .recentX svg.i { width: 13px; height: 13px; }
+  /* A picture and its words stay on one line. */
+  button.hasIc { white-space: nowrap; }
+  #presentBar { width: max-content; max-width: calc(100vw - 16px); }
+
+  /* A main command: its picture over its name. */
+  #fmtBar button[data-tile].fb:not([hidden]), #fmtBar button[data-tile].tool:not([hidden]) {
+    display: grid; grid-template-columns: auto auto; grid-template-rows: 22px 13px;
+    align-content: center; justify-content: center; align-items: center; justify-items: center;
+    column-gap: 3px; row-gap: 3px; height: 50px; min-width: 48px; padding: 0 5px; font-size: 11.5px;
+  }
+  #fmtBar button[data-tile] > svg.i { grid-column: 1 / 3; grid-row: 1; width: 22px; height: 22px; }
+  #fmtBar button[data-tile] > .tName { grid-column: 1 / 3; grid-row: 2; }
+  #fmtBar button[data-tile].withTail > .tName { grid-column: 1; }
+  #fmtBar button[data-tile] > svg.alCaret, #fmtBar button[data-tile] > .cbar { grid-column: 2; grid-row: 2; }
+  #fmtBar button[data-tile] > .cbar { width: 10px; height: 10px; border-radius: 3px; }
+
+  /* Insert: charts and diagrams are tiles as well, and shapes are in colour. */
+  .insBtns button[data-chart], .insBtns button[data-diagram] {
+    display: flex; flex-direction: column; align-items: center; gap: 5px; width: 69px; padding: 8px 2px 6px;
+  }
+  .insBtns button svg.i { width: 26px; height: 26px; margin: 0; }
+  .pop button.tool[data-draw="rectangle"] svg, .pop button.tool[data-draw="ellipse"] svg {
+    stroke: #6cb6ff; fill: rgba(108, 182, 255, .2);
+  }
+  .pop button.tool[data-draw="line"] svg { stroke: #6cb6ff; }
+
+  .alignRow button { min-width: 0; }
+  .inlineCheck { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-dim); }

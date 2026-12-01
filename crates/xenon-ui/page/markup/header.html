@@ -1,0 +1,23 @@
+<header>
+  <button id="homeBtn" title="Close this deck and return to the start screen">
+    <span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 18 29 32 17 46M47 18 35 32 47 46"/></svg></span>
+    <h1>Xenon</h1>
+  </button>
+  <input id="deckName" type="text" spellcheck="false" autocomplete="off" hidden
+         aria-label="Presentation name" title="Rename this presentation">
+  <button id="saveState" type="button" hidden></button>
+  <!-- Opening another presentation happens on the home page (the mark on
+       the left) or in the picker ("o"). The path box and its two buttons
+       are still what `openDeck` reads, so they stay in the document; they
+       are just no longer in the bar. -->
+  <button id="browseBtn" hidden title="Browse this machine for a presentation (o)">Browse…</button>
+  <input id="path" type="text" spellcheck="false" hidden
+         placeholder="path to a .pptx  —  or press Browse"
+         aria-label="Path to a .pptx file">
+  <button id="openBtn" class="primary" hidden>Open</button>
+  <span class="sp"></span>
+  <button id="saveTop" disabled title="Save a copy of this presentation (Ctrl+S saves over the file you opened)">Save a copy</button>
+  <button id="verifyBtn" disabled title="Check the presentation (v)">Verify</button>
+  <button id="presentBtn" class="primary" disabled title="Present full screen (f)">Present</button>
+</header>
+

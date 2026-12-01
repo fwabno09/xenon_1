@@ -1,0 +1,21 @@
+  #stage {
+    flex: 1; min-width: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; padding: 18px;
+    /* The slide is fitted to this, so nothing needs scrolling. Were it to
+       scroll, a handle past the slide's edge would bring a scrollbar with
+       it, and the scrollbar would shrink the slide. */
+    overflow: clip;
+    container-type: size;
+  }
+  #slide {
+    /* Whole, in any window: the stage's height less the arrows under it
+       (38px and their 14px margin). */
+    max-width: 100%; max-height: max(80px, calc(100cqh - 52px)); border-radius: 4px;
+    box-shadow: var(--sh-3), 0 0 0 1px rgba(255, 255, 255, .05);
+  }
+  /* Each slide fades up as it lands, so paging reads as movement
+     instead of as the picture being swapped out from under you. On the
+     CLASS, not on #slide itself: the element is reused across slides,
+     and showSlide retriggers this by removing and re-adding it. */
+  #slide.in { animation: slideIn .2s var(--ease) both; }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(4px) scale(.995); } to { opacity: 1; transform: none; } }

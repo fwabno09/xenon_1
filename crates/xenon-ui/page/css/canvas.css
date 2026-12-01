@@ -1,0 +1,157 @@
+  /* --- Slide canvas + selection overlay ---------------------------------- */
+  /* The overlay is chrome, not picture: it draws selection and hit boxes,
+     never slide content. VV-INV-1 forbids a second *rendering* path, and
+     nothing here paints a shape's fill, stroke, text or effect -- the boxes
+     are positioned from the engine's own reported `xfrm` in EMU, expressed
+     as percentages of the deck's own p:sldSz so they stay registered with
+     the engine PNG at any display size. */
+  #canvasWrap { position: relative; display: inline-block; max-width: 100%; max-height: 100%; line-height: 0; }
+  #canvasWrap[hidden] { display: none; }
+  #overlay { position: absolute; inset: 0; pointer-events: none; }
+  /* Line-up guides: thin lines that show, while a shape is dragged, what
+     it has lined up with -- the middle or edge of the slide, or an edge or
+     middle of another shape. */
+  #guides { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+  #guides .guide { position: absolute; background: #ff4fa3; }
+  #guides .guide.v { width: 1px; margin-left: -0.5px; }
+  #guides .guide.h { height: 1px; margin-top: -0.5px; }
+  /* Nothing is drawn over a shape until the pointer is on it or it is
+     selected: the overlay is always there now, and a slide being read
+     should look like the slide. */
+  #overlay .hit {
+    position: absolute; border: 1px solid transparent; border-radius: 1px;
+    pointer-events: auto; cursor: default; transform-origin: center center; touch-action: none;
+  }
+  #overlay .hit:hover { border-color: rgba(167,139,250,.85); }
+  #overlay .hit.sel {
+    border: 2px solid var(--accent); cursor: move;
+    box-shadow: 0 0 0 1px rgba(0,0,0,.55);
+  }
+  /* One of several selected; cut and waiting to be pasted; a line too
+     thin to press on without a little more room. */
+  #overlay .hit.cut { border: 2px dashed var(--warn); opacity: .6; }
+  #overlay .hit.thinH { min-height: 14px; margin-top: -7px; }
+  #overlay .hit.thinV { min-width: 14px; margin-left: -7px; }
+  #marquee {
+    position: absolute; display: none; z-index: 2; pointer-events: none;
+    border: 1px solid var(--accent); background: rgba(167, 139, 250, .14);
+  }
+  /* A transition being shown in the editor: the picture moves inside its
+     own frame, over black, as it would on a screen. */
+  #canvasWrap.previewing { overflow: hidden; background: #000; }
+  #canvasWrap.previewing #overlay { visibility: hidden; }
+  .thumb.cut { opacity: .45; }
+  /* The selection's handles: eight to resize, and the circle on its stem
+     to turn. They are a layer of their own over every box, so they can
+     always be taken hold of, and whatever lies on the selected shape can
+     still be picked. */
+  #overlay .frame {
+    position: absolute; pointer-events: none; transform-origin: center center; box-sizing: border-box;
+  }
+  #overlay .frame[hidden] { display: none; }
+  #overlay .frame.thinH { min-height: 14px; margin-top: -7px; }
+  #overlay .frame.thinV { min-width: 14px; margin-left: -7px; }
+  #overlay .handle {
+    position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px;
+    pointer-events: auto; touch-action: none;
+  }
+  #overlay .handle::after {
+    content: ""; position: absolute; left: 4px; top: 4px; width: 10px; height: 10px; box-sizing: border-box;
+    background: #fff; border: 1.5px solid var(--accent-deep); border-radius: 2px;
+  }
+  #overlay .handle.round::after { border-radius: 50%; }
+  #overlay .handle.round { cursor: crosshair; }
+  #overlay .handle[hidden] { display: none; }
+  #overlay .knob {
+    position: absolute; left: 50%; top: -25px; width: 24px; height: 24px; margin: -12px 0 0 -12px;
+    pointer-events: auto; touch-action: none; cursor: grab;
+  }
+  #overlay .knob::before {
+    content: ""; position: absolute; left: 11px; top: 17px; width: 2px; height: 20px;
+    background: var(--accent); pointer-events: none;
+  }
+  #overlay .knob::after {
+    content: ""; position: absolute; left: 5px; top: 5px; width: 14px; height: 14px; box-sizing: border-box;
+    background: var(--accent); border: 2px solid #fff; border-radius: 50%;
+  }
+  /* Where there is no room over the shape the circle hangs under it, and
+     where there is none there either it sits inside the top edge. */
+  #overlay .knob.below { top: calc(100% + 25px); }
+  #overlay .knob.below::before { top: -13px; }
+  #overlay .knob.inside { top: 25px; }
+  #overlay .knob.inside::before { top: -13px; }
+  #overlay .knob[hidden] { display: none; }
+  body.turning, body.turning * { cursor: grabbing !important; }
+  /* Cropping: the whole picture, faint, over a dark ground that hides the
+     slide's own drawing of it; the part kept, at full strength, in a
+     window with black marks on its corners and sides to pull. */
+  #overlay .cropStage {
+    position: absolute; transform-origin: center center; box-sizing: border-box; pointer-events: none;
+  }
+  #overlay .cropStage[hidden] { display: none; }
+  #overlay .cropWhole, #overlay .cropWin, #overlay .cropMarks { position: absolute; box-sizing: border-box; }
+  #overlay .cropWhole {
+    background: rgba(14, 11, 20, .9); outline: 1px dashed rgba(255, 255, 255, .55);
+    pointer-events: auto; cursor: move; touch-action: none;
+  }
+  #overlay .cropWhole img { opacity: .4; }
+  #overlay .cropWin { overflow: hidden; pointer-events: auto; cursor: move; touch-action: none; }
+  #overlay .cropWin img, #overlay .cropWhole img {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block;
+    pointer-events: none; user-select: none;
+  }
+  #overlay .cropStage img[hidden] { display: none; }
+  #overlay .cropMarks { pointer-events: none; outline: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .55); }
+  #overlay .cropMark {
+    position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px;
+    pointer-events: auto; touch-action: none;
+  }
+  #overlay .cropMark[hidden] { display: none; }
+  /* A corner is an L of two black bars, a side one bar along its edge,
+     each edged in white so it shows on any picture. */
+  #overlay .cropMark::before, #overlay .cropMark::after {
+    content: ""; position: absolute; background: #111; border: 1.5px solid #fff; box-sizing: border-box;
+  }
+  #overlay .cropMark.corner::before { width: 18px; height: 6px; }
+  #overlay .cropMark.corner::after { width: 6px; height: 18px; }
+  #overlay .cropMark.corner.l::before, #overlay .cropMark.corner.l::after { left: 8px; }
+  #overlay .cropMark.corner.r::before { left: -4px; }
+  #overlay .cropMark.corner.r::after { left: 8px; }
+  #overlay .cropMark.corner.t::before, #overlay .cropMark.corner.t::after { top: 8px; }
+  #overlay .cropMark.corner.b::before { top: 8px; }
+  #overlay .cropMark.corner.b::after { top: -4px; }
+  #overlay .cropMark.side.h::before { width: 20px; height: 6px; left: 1px; top: 8px; }
+  #overlay .cropMark.side.v::before { width: 6px; height: 20px; left: 8px; top: 1px; }
+  #overlay .cropMark.side::after { display: none; }
+  body.cropping #overlay .hit.sel { outline: none; }
+  #angleTip {
+    position: fixed; z-index: 55; pointer-events: none; padding: 3px 8px; border-radius: 6px;
+    background: rgba(12, 10, 18, .92); border: 1px solid var(--line-2); color: var(--ink);
+    font: 12px ui-monospace, Consolas, monospace;
+  }
+  #angleTip.snapped { background: var(--accent-deep); border-color: var(--accent); color: #fff; }
+  #angleTip[hidden] { display: none; }
+  /* A hidden shape is not drawn, but stays findable: a dashed ghost of
+     its box, so it can be selected and shown again. */
+  #overlay .hit.ghost { border: 1px dashed rgba(230, 180, 80, .55); }
+  /* A straight line is marked by its two ends, not by a box round it. */
+  #overlay .hit.line, #overlay .hit.line:hover { border-color: transparent; box-shadow: none; }
+  #overlay .hit.sel.multi.line { border-color: var(--accent); }
+  /* One thing selected wears handles; several, a second outline each. */
+  #overlay .hit.sel.multi::after {
+    content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(167,139,250,.55);
+    border-radius: 3px; pointer-events: none;
+  }
+  /* Drawing a new shape. While a tool is armed this layer sits over the
+     slide and takes the pointer, so a drag draws instead of selecting.
+     The dashed box is a DOM element following the pointer -- chrome over
+     the picture, like the selection outline, never part of it: the shape
+     itself appears only when the engine has added it and re-rendered. */
+  #drawLayer { position: absolute; inset: 0; z-index: 2; cursor: crosshair; touch-action: none; }
+  #drawLayer[hidden] { display: none; }
+  #rubber {
+    position: absolute; display: none; pointer-events: none;
+    border: 1.5px dashed var(--accent); background: rgba(167, 139, 250, .14);
+    border-radius: 2px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .45);
+  }
+

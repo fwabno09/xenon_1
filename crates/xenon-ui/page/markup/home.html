@@ -1,0 +1,87 @@
+<!-- The home page. Shown whenever no presentation is open. Both buttons
+     lead to the same editor, because the editing surface is a property of
+     the open document, not of how it was opened.
+
+     The small pictures drawn inline here are interface icons -- the logo,
+     a folder, a plus, an arrow. They are not slides and draw no slide:
+     every slide on this page, the recent list's included, is an <img> of
+     engine bytes (VV-INV-1). -->
+<div id="start">
+  <div class="startTop">
+    <div class="logo">
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 18 29 32 17 46M47 18 35 32 47 46"/></svg></span>
+      <span class="word">Xenon</span>
+    </div>
+    <span class="sp"></span>
+    <span class="ver" id="startVer"></span>
+    <button id="startAbout" class="ghost" type="button">Help &amp; about</button>
+  </div>
+
+  <div class="startInner">
+    <h1 class="hello" id="startHello">Welcome to <em>Xenon</em></h1>
+    <p class="tagline">Open a presentation to view, edit and present it &mdash; or start a new one.</p>
+
+    <div class="choices">
+      <button class="choice lead" id="startOpen" type="button">
+        <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.3a1.5 1.5 0 0 1 1.1.5l1.3 1.4a1.5 1.5 0 0 0 1.1.5h7.2A1.5 1.5 0 0 1 21 9.9v7.6a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg></span>
+        <span class="key" aria-hidden="true">O</span>
+        <span class="ttl">Open a presentation</span>
+        <span class="sub">A PowerPoint file on this computer. For Google Slides, paste its link just below.</span>
+        <span class="go" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </button>
+      <button class="choice" id="startNew" type="button">
+        <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.2"/><path d="M12 9v6M9 12h6"/></svg></span>
+        <span class="key" aria-hidden="true">N</span>
+        <span class="ttl">Create a presentation</span>
+        <span class="sub">Start with a blank slide and build your slideshow in Xenon.</span>
+        <span class="go" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span>
+      </button>
+    </div>
+    <div id="startErr" hidden role="alert"></div>
+
+    <!-- A Google Slides presentation is not a file on this computer, so
+         opening one starts from its link. The page hands that link to the
+         BROWSER, which downloads a copy from Google in a new tab under the
+         person's own sign-in; Xenon then opens the copy when it arrives in
+         the Downloads folder. This page fetches nothing from Google, and
+         Xenon's own listener still talks to this computer only. -->
+    <div class="gRow">
+      <span class="gIc" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="3" width="15" height="18" rx="2.2"/><rect x="8" y="8.5" width="8" height="5.5" rx="1"/></svg></span>
+      <label class="gLabel" for="gLink">From Google Slides</label>
+      <input id="gLink" type="text" spellcheck="false" autocomplete="off"
+             placeholder="Paste the link to your Google Slides presentation">
+      <button id="gOpen" type="button">Open</button>
+    </div>
+    <div id="gStatus" class="gStatus" hidden role="status" aria-live="polite">
+      <span class="gDot" aria-hidden="true"></span>
+      <span id="gStatusText"></span>
+      <button id="gCancel" class="ghost" type="button">Cancel</button>
+    </div>
+    <details class="gHelp">
+      <summary>How opening from Google Slides works</summary>
+      <div class="gBody">
+        <ol>
+          <li>Open your presentation in Google Slides and copy its link from the address bar (or choose <b>Share</b>, then <b>Copy link</b>).</li>
+          <li>Paste the link above and choose <b>Open</b>.</li>
+          <li>Your browser downloads a copy in a new tab &mdash; sign in to Google there if it asks &mdash; and Xenon opens the copy as soon as it arrives.</li>
+        </ol>
+        <p>You work on the copy, on this computer; the original in Google Slides is not changed. Xenon itself never connects to the internet: the download is your browser&rsquo;s, under your own Google account.</p>
+        <p>If nothing opens, download the copy yourself: in Google Slides choose <b>File</b>, then <b>Download</b>, then the option ending in <b>(.pptx)</b>, and pick the downloaded file with <b>Open a presentation</b>. Google names that option after another program; you do not need that program, only the file.</p>
+      </div>
+    </details>
+
+    <div class="recentHead">
+      <h2>Recent presentations</h2>
+      <span class="sp"></span>
+      <button id="recentClear" class="ghost" type="button" hidden>Clear list</button>
+    </div>
+    <div id="recentGrid" class="recentGrid"></div>
+    <div id="recentEmpty" class="recentEmpty">Presentations you open or save will appear here.</div>
+
+    <div class="startFoot">
+      Xenon runs entirely on this computer. Your files never leave it, and the file you open is
+      never changed &mdash; saving always writes a copy.
+    </div>
+  </div>
+</div>
+

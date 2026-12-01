@@ -1,0 +1,18 @@
+[package]
+name = "xenon-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The GUI: the page `xenon-viewer` serves, and nothing else.
+#
+# **No dependencies, by rule.** The page reaches the engine only over the
+# viewer's HTTP API (`/api/*`), so this crate must not be able to see an
+# engine crate, the viewer, or anything third-party. The layer check
+# (`crates/xenon-core/tests/layer_check.rs`) fails if a workspace edge
+# appears here; `docs/decisions/arch-001-ui-crate.md` records why.
+[dependencies]
+
+[lints]
+workspace = true

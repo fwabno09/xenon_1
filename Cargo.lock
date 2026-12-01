@@ -534,6 +534,10 @@ name = "xenon-sbom-gen"
 version = "0.1.0"
 
 [[package]]
+name = "xenon-ui"
+version = "0.1.0"
+
+[[package]]
 name = "xenon-verify"
 version = "0.1.0"
 dependencies = [
@@ -547,6 +551,7 @@ name = "xenon-viewer"
 version = "0.1.0"
 dependencies = [
  "xenon-core",
+ "xenon-ui",
 ]
 
 [[package]]

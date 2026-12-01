@@ -1,0 +1,96 @@
+  /* --- Slide strip (virtualized, VV-REQ-10) ------------------------------ */
+  /* The strip and the button under it share one column. The button is
+     pinned to the column's foot rather than scrolling with the slides, so
+     "add a slide" is always one click away however long the deck is. */
+  #stripCol {
+    width: 178px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--bg-2) 100%);
+    border-right: 1px solid var(--line);
+  }
+  #stripAdd {
+    flex: none; margin: 8px 10px 10px; height: 38px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; line-height: 1; font-weight: 400; color: var(--accent);
+    background: rgba(167, 139, 250, .08); border: 1px dashed rgba(167, 139, 250, .45);
+    border-radius: var(--r); box-shadow: none;
+  }
+  #stripAdd:hover:not(:disabled) {
+    background: rgba(167, 139, 250, .18); border-color: var(--accent); border-style: solid;
+    color: #fff; transform: none; box-shadow: none;
+  }
+  #stripAdd[hidden] { display: none; }
+  #strip {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 0;
+    /* Paging with the arrow keys scrolls the strip to keep the current
+       thumbnail in view. `showSlide` sets `scrollTop` and repaints
+       immediately, which with a smooth scroll paints the window the
+       strip is leaving -- harmless, because the scroll events fired
+       during the animation repaint it again all the way across. The
+       reduced-motion block above turns this back to `auto`. */
+    scroll-behavior: smooth;
+    position: relative;
+  }
+  #stripSpacer { position: relative; }
+  #stripWin { position: absolute; top: 0; left: 0; right: 0; }
+  .thumb {
+    width: calc(100% - 20px); margin: 0 10px 10px; cursor: pointer;
+    border: 2px solid transparent; border-radius: var(--r);
+    background: var(--panel-2); padding: 0; display: block; overflow: hidden;
+    box-shadow: var(--sh-1);
+    transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease),
+                box-shadow var(--fast) var(--ease);
+  }
+  .thumb:hover { transform: translateY(-2px); box-shadow: var(--sh-2); border-color: var(--line-2); }
+  .thumb:active { transform: translateY(0); }
+  .thumb:focus-visible { outline: none; box-shadow: var(--ring); }
+  .thumb[aria-current="true"] {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(167, 139, 250, .25), 0 8px 20px -8px rgba(167, 139, 250, .45);
+  }
+  .thumb .box { display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  /* Thumbnails arrive one render at a time, out of order, into a strip
+     the user is already looking at. Fading each in as it lands reads as
+     the strip filling; popping in reads as flicker. That is for a
+     picture arriving where there was NONE (`.fresh`). A picture taking
+     the place of an older one after an edit must not fade: the old one
+     going and the new one fading up is a blink. */
+  .thumb img { width: 100%; display: block; border-radius: 4px; }
+  .thumb img.fresh { animation: fadeIn .22s var(--ease) both; }
+  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center;
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-inline: 6px; }
+  /* A hidden slide is dimmed and struck through in the strip, the way
+     every editor marks one: still there, still numbered, skipped when
+     presented. */
+  .thumb.hiddenSlide img { opacity: .34; filter: grayscale(.6); }
+  .thumb.hiddenSlide .n { color: var(--ink-dim-2); text-decoration: line-through; }
+  .thumb .hiddenTag {
+    position: absolute; top: 6px; right: 6px; z-index: 1;
+    font-size: 9.5px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 99px;
+    background: rgba(8, 7, 12, .82); color: var(--ink-dim); border: 1px solid var(--line-2);
+  }
+  .thumb { position: relative; }
+  /* Dragging a slide to a new place: the slide being moved stays where it
+     was, faded; a line shows where it will go; a small copy of it follows
+     the pointer. */
+  .thumb.dragging { opacity: .35; transform: none; box-shadow: none; }
+  body.stripDragging, body.stripDragging .thumb { cursor: grabbing; }
+  body.stripDragging .thumb:hover { transform: none; }
+  #stripDrop {
+    position: absolute; left: 8px; right: 8px; height: 4px; border-radius: 99px;
+    background: var(--accent); pointer-events: none; z-index: 2;
+    box-shadow: 0 0 0 3px rgba(167, 139, 250, .22);
+  }
+  #stripDrop[hidden] { display: none; }
+  #stripGhost {
+    position: fixed; z-index: 60; pointer-events: none; border-radius: var(--r);
+    border: 2px solid var(--accent); background: var(--panel-2); overflow: hidden;
+    box-shadow: var(--sh-2); opacity: .92; transform: rotate(-2deg);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: var(--ink-dim);
+  }
+  #stripGhost[hidden] { display: none; }
+  #stripGhost img { width: 100%; display: block; }
+  .thumb .failed { font-size: 11px; color: var(--err); text-align: center; padding: 0 6px; }
+  .thumb .pending { font-size: 11px; color: var(--ink-dim); }
+
