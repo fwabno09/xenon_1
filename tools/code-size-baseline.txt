@@ -10,7 +10,6 @@
 file 2072 crates/xenon-anim/src/node.rs
 file 3507 crates/xenon-cli/src/main.rs
 file 2450 crates/xenon-core/src/bundle.rs
-file 11923 crates/xenon-core/src/engine.rs
 file 1276 crates/xenon-core/src/error.rs
 file 2311 crates/xenon-core/src/fonts.rs
 file 1030 crates/xenon-core/src/image.rs
@@ -51,10 +50,10 @@ file 1360 crates/xenon-wasm/src/lib.rs
 file 1943 tools/sbom-gen/src/lib.rs
 fn 101 crates/xenon-cli/src/main.rs::parse_render_args
 fn 133 crates/xenon-cli/src/main.rs::run_inspect
-fn 360 crates/xenon-core/src/engine.rs::apply_one_op
-fn 191 crates/xenon-core/src/engine.rs::arrange_shapes
-fn 285 crates/xenon-core/src/engine.rs::model_view_shape
-fn 151 crates/xenon-core/src/engine.rs::model_view_text
+fn 360 crates/xenon-core/src/engine/apply.rs::apply_one_op
+fn 191 crates/xenon-core/src/engine/arrange.rs::arrange_shapes
+fn 285 crates/xenon-core/src/engine/view_shape.rs::model_view_shape
+fn 151 crates/xenon-core/src/engine/view_text.rs::model_view_text
 fn 449 crates/xenon-core/src/render.rs::build_glyph_runs
 fn 138 crates/xenon-core/src/render.rs::resolve_slide_render_inputs
 fn 291 crates/xenon-core/src/render.rs::resolve_slide_scene_with_theme
