@@ -156,4 +156,5 @@ pub(crate) use self::supported::SUPPORTED_UNDERLINES;
 pub(crate) use self::txn_op::TxnOp;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

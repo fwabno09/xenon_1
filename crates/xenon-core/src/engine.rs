@@ -313,4 +313,5 @@ fn find_shape_by_hex(nodes: &[ShapeNode], hex: &str) -> Option<ObjectId> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
