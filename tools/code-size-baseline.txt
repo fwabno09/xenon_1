@@ -30,7 +30,7 @@ file 1665 crates/xenon-layout/src/fill.rs
 file 1085 crates/xenon-layout/src/scene.rs
 file 1632 crates/xenon-model/src/edit/error.rs
 file 3823 crates/xenon-model/src/lift.rs
-file 5191 crates/xenon-model/src/loss.rs
+file 1418 crates/xenon-model/src/loss/op_kind.rs
 file 2251 crates/xenon-model/src/tree.rs
 file 9275 crates/xenon-model/tests/edit.rs
 file 1203 crates/xenon-model/tests/edit_changeset.rs
@@ -115,8 +115,8 @@ fn 193 crates/xenon-model/src/emit/part.rs::emit_shape
 fn 124 crates/xenon-model/src/emit/text.rs::emit_run_props
 fn 116 crates/xenon-model/src/lift.rs::build_para_props
 fn 106 crates/xenon-model/src/lift.rs::build_run_props
-fn 473 crates/xenon-model/src/loss.rs::contract_covers
-fn 622 crates/xenon-model/src/loss.rs::detect_losses
+fn 473 crates/xenon-model/src/loss/contracts.rs::contract_covers
+fn 622 crates/xenon-model/src/loss/detect.rs::detect_losses
 fn 158 crates/xenon-model/src/package.rs::open
 fn 105 crates/xenon-model/tests/graphicframe_table_bag_preservation.rs::real_world_table_lifts_with_uri_and_grid_cell_text_typed_and_full_tbl_still_preserved_verbatim
 fn 140 crates/xenon-model/tests/lift_p0.rs::shape_checkpoints
