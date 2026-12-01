@@ -249,7 +249,12 @@ pub(crate) fn close_session() -> Result<(), String> {
 /// Does nothing, quietly, when this machine has nowhere to keep a list.
 pub(crate) fn remember(path: &str, slide_count: u32, wants_picture: bool) -> Option<String> {
     let dir = recent::data_dir()?;
-    let key = recent::record(&dir, &recent::normalise(path), slide_count, recent::now_unix())?;
+    let key = recent::record(
+        &dir,
+        &recent::normalise(path),
+        slide_count,
+        recent::now_unix(),
+    )?;
     if wants_picture {
         if let Ok(mut wanted) = THUMB_WANTED.lock() {
             *wanted = Some(key.clone());

@@ -39,7 +39,10 @@ fn theme_card(theme: &'static xenon_core::themes::DeckTheme) -> Result<Vec<u8>, 
     }];
     let mut engine = Engine::open(&blobs, "{}").map_err(fail)?;
     engine
-        .apply_transaction(&format!(r#"{{"ops":[{{"set_theme":{{"id":"{}"}}}}]}}"#, theme.id))
+        .apply_transaction(&format!(
+            r#"{{"ops":[{{"set_theme":{{"id":"{}"}}}}]}}"#,
+            theme.id
+        ))
         .map_err(fail)?;
     let (w, h) = engine.slide_size_emu();
     let at = |x: i64, y: i64, cx: i64, cy: i64| {
@@ -76,7 +79,9 @@ fn theme_card(theme: &'static xenon_core::themes::DeckTheme) -> Result<Vec<u8>, 
                 r#"{{"set_run_style":{{"target":"{id}:p0:r0","size_centipt":{size},"color_rgb":"{colour}"}}}},{{"set_run_font":{{"target":"{id}:p0:r0","typeface":"{face}"}}}}"#
             )
         };
-        let fill = |colour: &str| format!(r#"{{"set_shape_fill":{{"target":"{id}","fill":{{"solid":"{colour}"}}}}}}"#);
+        let fill = |colour: &str| {
+            format!(r#"{{"set_shape_fill":{{"target":"{id}","fill":{{"solid":"{colour}"}}}}}}"#)
+        };
         let ops = match index {
             0 => fill(theme.colors[3]),
             1 => style(theme.colors[4], 9600, theme.heading),
@@ -91,15 +96,26 @@ fn theme_card(theme: &'static xenon_core::themes::DeckTheme) -> Result<Vec<u8>, 
 }
 
 /// `GET /api/theme/preview?id=` -- one card of the picker.
-pub(crate) fn serve_theme_preview(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_theme_preview(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let Some(theme) = request
         .query
         .get("id")
         .and_then(|id| xenon_core::themes::deck_theme(id.as_str()))
     else {
-        return http::respond(stream, 404, "application/json", br#"{"error":"no such theme"}"#);
+        return http::respond(
+            stream,
+            404,
+            "application/json",
+            br#"{"error":"no such theme"}"#,
+        );
     };
-    let kept = THEME_CARDS.lock().ok().and_then(|cards| cards.get(theme.id).cloned());
+    let kept = THEME_CARDS
+        .lock()
+        .ok()
+        .and_then(|cards| cards.get(theme.id).cloned());
     let png = match kept {
         Some(png) => png,
         None => match theme_card(theme) {

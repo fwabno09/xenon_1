@@ -120,7 +120,12 @@ pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
 /// thing to click on while browsing, and the picker has to stay usable.
 pub(crate) fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
     let requested = request.query.get("path").map_or("", String::as_str).trim();
-    http::respond(stream, 200, "application/json", browse_json(requested).as_bytes())
+    http::respond(
+        stream,
+        200,
+        "application/json",
+        browse_json(requested).as_bytes(),
+    )
 }
 
 /// The body [`serve_browse`] answers with: the roots, and -- when a folder
@@ -260,7 +265,10 @@ fn json_array<T>(items: &[T], one: impl Fn(&T) -> String) -> String {
 ///
 /// Addressed by [`recent::key_of`], not by path, so the request names
 /// nothing but a 16-digit hex file inside the viewer's own data folder.
-pub(crate) fn serve_recent_thumb(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_recent_thumb(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let key = request.query.get("key").map_or("", String::as_str);
     let png = recent::data_dir().and_then(|dir| recent::thumb(&dir, key));
     match png {
@@ -277,7 +285,10 @@ pub(crate) fn serve_recent_list(stream: &mut TcpStream) -> std::io::Result<()> {
 
 /// `POST /api/recent/remove` (body = an entry's key) -> the list without
 /// it. A body that is not a key removes nothing.
-pub(crate) fn serve_recent_remove(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_recent_remove(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let key = String::from_utf8_lossy(&request.body).trim().to_string();
     if let Some(dir) = recent::data_dir().filter(|_| recent::is_key(&key)) {
         recent::remove(&dir, &key);

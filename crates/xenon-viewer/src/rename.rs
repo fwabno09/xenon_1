@@ -21,17 +21,31 @@ fn title_to_leaf(raw: &str) -> Result<String, String> {
     if title.chars().count() > 150 {
         return Err("That name is too long: keep it under 150 letters".to_string());
     }
-    if let Some(c) = title.chars().find(|c| r#"\/:*?"<>|"#.contains(*c) || c.is_control()) {
-        let shown = if c.is_control() { "control characters".to_string() } else { c.to_string() };
+    if let Some(c) = title
+        .chars()
+        .find(|c| r#"\/:*?"<>|"#.contains(*c) || c.is_control())
+    {
+        let shown = if c.is_control() {
+            "control characters".to_string()
+        } else {
+            c.to_string()
+        };
         return Err(format!("A file name cannot contain {shown}"));
     }
-    let upper = title.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let upper = title
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((upper.starts_with("COM") || upper.starts_with("LPT"))
             && upper.len() == 4
             && upper.as_bytes()[3].is_ascii_digit());
     if reserved {
-        return Err(format!("{title} is a name Windows keeps for itself; choose another"));
+        return Err(format!(
+            "{title} is a name Windows keeps for itself; choose another"
+        ));
     }
     Ok(title)
 }
@@ -53,14 +67,28 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
     let mut guard = match SESSION.lock() {
         Ok(g) => g,
         Err(_) => {
-            return http::respond(stream, 500, "application/json", br#"{"error":"session lock poisoned"}"#)
+            return http::respond(
+                stream,
+                500,
+                "application/json",
+                br#"{"error":"session lock poisoned"}"#,
+            )
         }
     };
     let Some(session) = guard.as_mut() else {
-        return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"no deck open"}"#,
+        );
     };
     let reply = |title: &str, path: &str| {
-        format!(r#"{{"title":"{}","path":"{}"}}"#, http::json_escape(title), http::json_escape(path))
+        format!(
+            r#"{{"title":"{}","path":"{}"}}"#,
+            http::json_escape(title),
+            http::json_escape(path)
+        )
     };
     if session.path == UNSAVED_PATH {
         session.title = Some(title.clone());
@@ -72,7 +100,10 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
         .extension()
         .map_or_else(|| "pptx".to_string(), |e| e.to_string_lossy().into_owned());
     let new = old.with_file_name(format!("{title}.{ext}"));
-    let (old_s, new_s) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+    let (old_s, new_s) = (
+        old.to_string_lossy().into_owned(),
+        new.to_string_lossy().into_owned(),
+    );
     if new_s == old_s {
         let body = reply(&title, &old_s);
         return http::respond(stream, 200, "application/json", body.as_bytes());
@@ -82,7 +113,8 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
     if new.exists() && !same_file {
         let why = format!(
             "There is already a file called {} in that folder; choose another name",
-            new.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            new.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
         );
         let body = format!(r#"{{"error":"{}","exists":true}}"#, http::json_escape(&why));
         return http::respond(stream, 409, "application/json", body.as_bytes());

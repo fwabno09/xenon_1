@@ -189,8 +189,7 @@ fn first_shape_id(body: &str) -> String {
 fn http_call_head(port: u16, target: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         .expect("connect to the test server");
-    let request =
-        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).expect("write request");
     stream.flush().expect("flush request");
     let mut buf = Vec::new();
@@ -232,10 +231,8 @@ struct RecentDir(PathBuf);
 
 impl RecentDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "xenon-viewer-recent-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xenon-viewer-recent-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch data folder");
         recent::set_dir(Some(dir.clone()));

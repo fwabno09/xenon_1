@@ -160,12 +160,16 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
 
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/") => http::respond(stream, 200, "text/html; charset=utf-8", UI_HTML.as_bytes()),
-        ("GET", "/favicon.svg") => http::respond(stream, 200, "image/svg+xml", FAVICON_SVG.as_bytes()),
+        ("GET", "/favicon.svg") => {
+            http::respond(stream, 200, "image/svg+xml", FAVICON_SVG.as_bytes())
+        }
         ("GET", "/api/about") => serve_about(stream),
         ("GET", "/api/deck") => respond_json(stream, 200, &deck_state_json()),
         ("POST", "/api/close") => serve_deck_change(stream, close_session(), 500),
         ("POST", "/api/new") => serve_deck_change(stream, open_blank_deck().map(drop), 500),
-        ("POST", "/api/open") => serve_deck_change(stream, open_deck(body_text().trim()).map(drop), 400),
+        ("POST", "/api/open") => {
+            serve_deck_change(stream, open_deck(body_text().trim()).map(drop), 400)
+        }
         ("GET", "/api/slide") => serve_slide(stream, &request),
         ("GET", "/api/verify") => serve_verify(stream),
         ("POST", "/api/verify/start") => serve_verify_start(stream),
@@ -183,7 +187,9 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),
         ("GET", "/api/proof") => serve_proof(stream, &request),
         ("POST", "/api/proof/text") => respond_json(stream, 200, &proof::text_json(&body_text())),
-        ("POST", "/api/proof/suggest") => respond_json(stream, 200, &proof::suggest_json(&body_text())),
+        ("POST", "/api/proof/suggest") => {
+            respond_json(stream, 200, &proof::suggest_json(&body_text()))
+        }
         ("POST", "/api/edit") => serve_edit(stream, &request),
         ("POST", "/api/save") => serve_save(stream),
         ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
@@ -214,7 +220,11 @@ fn serve_about(stream: &mut TcpStream) -> std::io::Result<()> {
 /// Answer a request that changed which deck is open (`/api/open`,
 /// `/api/new`, `/api/close`): the deck state as it now is, or the reason
 /// it could not be done, with `failed` as the status.
-fn serve_deck_change(stream: &mut TcpStream, changed: Result<(), String>, failed: u16) -> std::io::Result<()> {
+fn serve_deck_change(
+    stream: &mut TcpStream,
+    changed: Result<(), String>,
+    failed: u16,
+) -> std::io::Result<()> {
     match changed {
         Ok(()) => respond_json(stream, 200, &deck_state_json()),
         Err(message) => {

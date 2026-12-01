@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::http;
+use crate::recent;
 use crate::render::{RENDER_CACHE, THUMB_MAX_SCALE};
 use crate::session::{remember, SESSION, UNSAVED_PATH};
-use crate::recent;
 
 /// How many backups the backups folder keeps: the newest, by name (each
 /// name starts with the time it was taken).
@@ -32,7 +32,10 @@ fn backup_before_overwrite(path: &std::path::Path) -> Result<Option<PathBuf>, St
         return Ok(None);
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-    let name = path.file_name().map_or_else(|| "presentation.pptx".into(), |n| n.to_string_lossy().into_owned());
+    let name = path.file_name().map_or_else(
+        || "presentation.pptx".into(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let dest = dir.join(format!("{} {name}", recent::now_unix()));
     std::fs::copy(path, &dest).map_err(|e| format!("cannot keep a backup of {name}: {e}"))?;
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -50,7 +53,10 @@ fn backup_before_overwrite(path: &std::path::Path) -> Result<Option<PathBuf>, St
 /// renamed over, so a failure part-way leaves the file as it was. The
 /// error is in words a person can act on.
 fn write_over(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let name = path.file_name().map_or_else(|| "presentation".into(), |n| n.to_string_lossy().into_owned());
+    let name = path.file_name().map_or_else(
+        || "presentation".into(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let temp = path.with_file_name(format!(".{name}.xenon-saving"));
     std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
@@ -147,7 +153,10 @@ pub(crate) fn serve_save(stream: &mut TcpStream) -> std::io::Result<()> {
 /// 400 rather than a silent re-serialize when nothing is staged: a download
 /// that quietly produced *a* file rather than *the* file the user was just
 /// shown a loss summary for would be the worse failure.
-pub(crate) fn serve_save_bytes(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_save_bytes(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let staged = match SAVED.lock() {
         Ok(slot) => slot.as_ref().map(|(bytes, _)| bytes.clone()),
         Err(_) => {
@@ -201,7 +210,13 @@ pub(crate) fn serve_save_bytes(stream: &mut TcpStream, request: &http::Request) 
     // section 4.3 has a client that understands both prefer it.
     let ascii_fallback: String = name
         .chars()
-        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let disposition = format!(
         "attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{}",
@@ -245,7 +260,10 @@ fn rfc5987_encode(raw: &str) -> String {
 /// new one goes in whole or not at all ([`write_over`]), and the replaced
 /// file becomes this deck's own, where Ctrl+S and saving automatically
 /// write from then on.
-pub(crate) fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_save_to(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let target = String::from_utf8_lossy(&request.body).trim().to_string();
     if target.is_empty() {
         return http::respond(
@@ -397,16 +415,29 @@ fn remember_saved_copy(target: &str) {
 /// replaced unasked. And the write is to a temporary file beside it, then
 /// a rename over the original, so a failure part-way (a full disk, a file
 /// held open by another program) leaves the original as it was.
-pub(crate) fn serve_save_here(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_save_here(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let replace = String::from_utf8_lossy(&request.body).trim() == "replace";
     let mut guard = match SESSION.lock() {
         Ok(g) => g,
         Err(_) => {
-            return http::respond(stream, 500, "application/json", br#"{"error":"session lock poisoned"}"#)
+            return http::respond(
+                stream,
+                500,
+                "application/json",
+                br#"{"error":"session lock poisoned"}"#,
+            )
         }
     };
     let Some(session) = guard.as_mut() else {
-        return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"no deck open"}"#,
+        );
     };
     if session.path == UNSAVED_PATH {
         return http::respond(

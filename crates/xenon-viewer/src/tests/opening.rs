@@ -17,16 +17,23 @@ use super::*;
 fn deck_state_says_whether_the_deck_has_edits_and_a_reloaded_page_is_still_told() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("one-title.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
     let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
 
-    assert!(state().contains(r#""edited":false"#), "just opened: {}", state());
+    assert!(
+        state().contains(r#""edited":false"#),
+        "just opened: {}",
+        state()
+    );
 
     let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
     assert!(state().contains(r#""edited":true"#), "{}", state());
-    assert!(state().contains(r#""edited":true"#), "and again, to a page that was not there: {}", state());
+    assert!(
+        state().contains(r#""edited":true"#),
+        "and again, to a page that was not there: {}",
+        state()
+    );
 
     // A refused transaction changes nothing, including this.
     let (code, _) = http_post(port, "/api/edit", r#"{"ops":[{"no_such_op":{}}]}"#);
@@ -58,7 +65,10 @@ fn new_deck_opens_a_blank_editable_presentation() {
     let state = String::from_utf8_lossy(&body).into_owned();
     assert_eq!(code, 200, "{state}");
     assert!(state.contains(r#""open":true"#), "{state}");
-    assert!(state.contains(r#""slide_count":1"#), "one blank slide: {state}");
+    assert!(
+        state.contains(r#""slide_count":1"#),
+        "one blank slide: {state}"
+    );
     assert!(
         state.contains(UNSAVED_PATH),
         "a deck with no file must say so rather than invent a path: {state}"
@@ -111,7 +121,10 @@ fn a_new_deck_can_take_a_title() {
         r#"{"ops":[{"add_title":{"slide":0,"text":"First slide"}}]}"#,
     );
     let result = String::from_utf8_lossy(&result).into_owned();
-    assert_eq!(code, 200, "a new deck's layout must support a title: {result}");
+    assert_eq!(
+        code, 200,
+        "a new deck's layout must support a title: {result}"
+    );
     assert!(result.contains(r#""created""#), "{result}");
 }
 
@@ -154,11 +167,20 @@ fn closing_drops_the_session_on_the_server() {
 /// anyone who ran `xenon-viewer deck.pptx` could never reach it at all.
 #[test]
 fn an_open_deck_can_return_to_the_start_screen() {
-    assert!(UI_HTML.contains(r#"id="homeBtn""#), "a way back to the start screen");
-    assert!(UI_HTML.contains("/api/close"), "it must really close the deck");
+    assert!(
+        UI_HTML.contains(r#"id="homeBtn""#),
+        "a way back to the start screen"
+    );
+    assert!(
+        UI_HTML.contains("/api/close"),
+        "it must really close the deck"
+    );
     // Closing discards unsaved edits, so it must not be a single
     // unguarded click when there are any.
-    let home = UI_HTML.split("async function goHome() {").nth(1).expect("goHome");
+    let home = UI_HTML
+        .split("async function goHome() {")
+        .nth(1)
+        .expect("goHome");
     let home = home.split("\n}\n").next().expect("its body");
     assert!(
         home.find("okToLeave()").expect("returning home asks first")

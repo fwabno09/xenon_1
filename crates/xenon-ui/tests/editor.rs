@@ -54,9 +54,15 @@ fn the_editor_adds_slides_and_draws_shapes_by_hand() {
     }
     // The rubber band is an outline in the page, never a drawing of the
     // slide: what appears on the slide afterwards is the engine's render.
-    let draw = PAGE.split("async function drawEnd").nth(1).expect("drawEnd");
+    let draw = PAGE
+        .split("async function drawEnd")
+        .nth(1)
+        .expect("drawEnd");
     let draw = draw.split("\nfunction ").next().expect("its body");
-    assert!(draw.contains("{ add_shape: op }"), "a drag ends in the engine's add_shape");
+    assert!(
+        draw.contains("{ add_shape: op }"),
+        "a drag ends in the engine's add_shape"
+    );
 }
 
 /// **The everyday editor: a bar, not a panel.** The format bar shows
@@ -93,8 +99,14 @@ fn the_format_bar_offers_the_everyday_controls_through_engine_ops() {
     // op the page names is real is `the_edit_panel_composes_exactly_
     // the_engines_current_op_set`'s job; this pins that the bar's own
     // verbs are among them.)
-    let bar = PAGE.split("// --- The format bar ---").nth(1).expect("the bar's script");
-    let bar = bar.split("// --- Picking, moving and resizing").next().expect("its end");
+    let bar = PAGE
+        .split("// --- The format bar ---")
+        .nth(1)
+        .expect("the bar's script");
+    let bar = bar
+        .split("// --- Picking, moving and resizing")
+        .next()
+        .expect("its end");
     for op in ["set_run_style", "set_run_font", "set_slide_background"] {
         assert!(bar.contains(op), "the bar should post {op}");
     }
@@ -103,10 +115,20 @@ fn the_format_bar_offers_the_everyday_controls_through_engine_ops() {
     // the "e" key. (A Transition button used to open the Slide dropdown
     // as well. It was a second door into the same room, and was taken
     // out on request: transitions are under Slide.)
-    assert!(PAGE.contains(r#"id="optSlide""#), "the options are reached from the bar");
-    assert_eq!(PAGE.matches("openOptions(").count(), 3, "its definition and two callers");
+    assert!(
+        PAGE.contains(r#"id="optSlide""#),
+        "the options are reached from the bar"
+    );
+    assert_eq!(
+        PAGE.matches("openOptions(").count(),
+        3,
+        "its definition and two callers"
+    );
     assert!(!PAGE.contains("fbTrans") && !PAGE.contains("openTransitionOptions"));
-    assert!(PAGE.contains("<h2>Transition</h2>"), "transitions are still offered, under Slide");
+    assert!(
+        PAGE.contains("<h2>Transition</h2>"),
+        "transitions are still offered, under Slide"
+    );
     assert!(!PAGE.contains("if (!editOpen()) toggleEdit();"));
 }
 
@@ -122,10 +144,17 @@ fn the_format_bar_offers_the_everyday_controls_through_engine_ops() {
 #[test]
 fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
     fn body(start: &str) -> &'static str {
-        let rest = PAGE.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+        let rest = PAGE
+            .split(start)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{start} is in the page"));
         rest.split("\n}\n").next().expect("a closed body")
     }
-    assert_eq!(PAGE.matches(r#"<div id="typeBox" contenteditable="true""#).count(), 1);
+    assert_eq!(
+        PAGE.matches(r#"<div id="typeBox" contenteditable="true""#)
+            .count(),
+        1
+    );
     assert_eq!(
         PAGE.matches("contenteditable").count(),
         1,
@@ -136,7 +165,10 @@ fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
 
     // Built from the report, piece by piece, as text.
     let blocks = body("function typeBlocksFor(model) {");
-    assert!(blocks.contains(r#"textNode("span", "", r.text)"#), "a run is a text node in a span");
+    assert!(
+        blocks.contains(r#"textNode("span", "", r.text)"#),
+        "a run is a text node in a span"
+    );
     assert!(body("function fillTypeBox(model, always) {").contains("replaceChildren(...blocks)"));
     // Read back as text, and nothing else.
     assert!(body("function typeValue() {").contains("typeBlocks().map(blockText)"));
@@ -150,17 +182,32 @@ fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
     ] {
         assert!(PAGE.contains(needed), "{needed}");
     }
-    assert!(!PAGE.contains(r#"getData("text/html")"#), "a paste is never read as markup");
+    assert!(
+        !PAGE.contains(r#"getData("text/html")"#),
+        "a paste is never read as markup"
+    );
 
     let ops = PAGE.split("function typingOps(").nth(1).expect("typingOps");
-    let ops = ops.split("// --- The format bar ---").next().expect("its end");
-    for op in ["insert_paragraph", "delete_paragraph", "set_run_text", "delete_run", "insert_run"] {
+    let ops = ops
+        .split("// --- The format bar ---")
+        .next()
+        .expect("its end");
+    for op in [
+        "insert_paragraph",
+        "delete_paragraph",
+        "set_run_text",
+        "delete_run",
+        "insert_run",
+    ] {
         assert!(ops.contains(op), "typing should be expressed with {op}");
     }
     // The model is re-read before each commit, and the ops are worked
     // out against it.
     let commit = body("async function commitTyping(t, value) {");
-    assert!(commit.contains("await fetchTextModel(t.id)"), "ops are computed against the engine's text");
+    assert!(
+        commit.contains("await fetchTextModel(t.id)"),
+        "ops are computed against the engine's text"
+    );
     assert!(commit.contains("typingOps(t.id, model, value"));
 }
 
@@ -185,29 +232,50 @@ fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
 #[test]
 fn an_edit_redraws_in_place_without_a_blink() {
     fn body(start: &str) -> &'static str {
-        let rest = PAGE.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+        let rest = PAGE
+            .split(start)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{start} is in the page"));
         rest.split("\n}\n").next().expect("a closed body")
     }
     // The slide: turned to, it fades up; drawn again, it does not.
     let show = body("async function showSlide(n) {");
     assert!(show.contains("const refresh = !movedSlide && !img.hidden && !!img.dataset.url;"));
-    let fade = show.find(r#"img.classList.add("in");"#).expect("the fade-up");
-    let guard = show.find("if (!refresh) {\n      // Restart the fade-up").expect("guarded by !refresh");
-    assert!(guard < fade, "the fade is only for a slide that was turned to");
+    let fade = show
+        .find(r#"img.classList.add("in");"#)
+        .expect("the fade-up");
+    let guard = show
+        .find("if (!refresh) {\n      // Restart the fade-up")
+        .expect("guarded by !refresh");
+    assert!(
+        guard < fade,
+        "the fade is only for a slide that was turned to"
+    );
     assert_eq!(show.matches(r#"img.classList.add("in");"#).count(), 1);
     assert!(
-        show.contains("await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);"),
+        show.contains(
+            "await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);"
+        ),
         "the new picture is ready before it is shown, and an unpainted page cannot stall the edit"
     );
     // The old picture is not given up before the new one is on screen.
     assert!(!show.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
-    assert!(show.contains(r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#));
+    assert!(show.contains(
+        r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#
+    ));
 
     // An edit: only the slides it changed are out of date.
     let post = body("async function postEdit(txn, label, group) {");
-    assert!(post.contains("JSON.parse(body).dirty_parts"), "read from the engine's own result");
+    assert!(
+        post.contains("JSON.parse(body).dirty_parts"),
+        "read from the engine's own result"
+    );
     assert!(post.contains("if (touched && !reshaped) staleThumbs(touched);\n  else dropThumbs();"));
-    assert_eq!(post.matches("dropThumbs()").count(), 1, "everything is dropped only when it has to be");
+    assert_eq!(
+        post.matches("dropThumbs()").count(),
+        1,
+        "everything is dropped only when it has to be"
+    );
     let after = body("async function refreshAfterEdits() {");
     assert!(after.contains("staleThumbs([current]);") && !after.contains("dropThumbs()"));
     // Out of date is not the same as gone: the picture stays in the cache.
@@ -218,11 +286,20 @@ fn an_edit_redraws_in_place_without_a_blink() {
     // The strip keeps its rows, and a picture is replaced inside its own element.
     let strip = body("function paintStrip() {");
     assert!(strip.contains("kids.push(makeThumb(i, had.get(String(i))));"));
-    assert!(strip.contains("setChildren(win, kids);") && !strip.contains("win.replaceChildren(...kids)"));
+    assert!(
+        strip.contains("setChildren(win, kids);")
+            && !strip.contains("win.replaceChildren(...kids)")
+    );
     let row = body("function makeThumb(i, old) {");
     assert!(row.contains("else if (img.dataset.url !== cached) showThumb(img, cached);"));
-    let pump = PAGE.split("function pumpThumbs() {").nth(1).expect("pumpThumbs");
-    assert!(pump.contains("if (img) showThumb(img, url);"), "a new picture goes into the element that is there");
+    let pump = PAGE
+        .split("function pumpThumbs() {")
+        .nth(1)
+        .expect("pumpThumbs");
+    assert!(
+        pump.contains("if (img) showThumb(img, url);"),
+        "a new picture goes into the element that is there"
+    );
     // A fade only where there was no picture.
     assert!(PAGE.contains(".thumb img.fresh { animation: fadeIn"));
     assert!(!PAGE.contains("display: block; border-radius: 4px; animation: fadeIn"));
@@ -251,9 +328,16 @@ fn down_is_the_next_slide_and_up_the_previous() {
     ));
     assert!(PAGE.contains(r#"case "ArrowLeft": case "ArrowUp": case "PageUp": case "Backspace":"#));
     // A selected shape takes the arrows first, and a field before that.
-    let keys = PAGE.split(r#"document.addEventListener("keydown", (e) => {"#).last().expect("the key handler");
-    let field = keys.find("e.target.isContentEditable) return;").expect("fields keep their keys");
-    let nudge = keys.find(r#"if (selectedId && e.key.startsWith("Arrow")) {"#).expect("a selected shape is moved");
+    let keys = PAGE
+        .split(r#"document.addEventListener("keydown", (e) => {"#)
+        .last()
+        .expect("the key handler");
+    let field = keys
+        .find("e.target.isContentEditable) return;")
+        .expect("fields keep their keys");
+    let nudge = keys
+        .find(r#"if (selectedId && e.key.startsWith("Arrow")) {"#)
+        .expect("a selected shape is moved");
     let page = keys
         .find(r#"case "ArrowRight": case "ArrowDown": case "PageDown": showSlide(current + 1);"#)
         .expect("then paging");
@@ -277,18 +361,36 @@ fn the_format_bar_is_one_fixed_row_so_the_slide_never_changes_size() {
     let css = PAGE.split("  #fmtBar {\n").nth(1).expect("the bar's rule");
     let css = css.split('}').next().expect("a closed rule");
     assert!(css.contains("flex-wrap: nowrap;"), "{css}");
-    assert!(css.contains("height: 58px; box-sizing: border-box;"), "a fixed height, not a minimum: {css}");
+    assert!(
+        css.contains("height: 58px; box-sizing: border-box;"),
+        "a fixed height, not a minimum: {css}"
+    );
     assert!(!css.contains("min-height"), "{css}");
-    assert!(css.contains("overflow-x: auto; overflow-y: hidden;"), "too much scrolls, it does not grow: {css}");
-    assert!(PAGE.contains("#fmtBar > * { flex: none; }"), "controls keep their size rather than squash");
-    assert!(!PAGE.contains("flex-wrap: wrap;\n    padding: 5px 12px"), "the wrapping rule is gone");
+    assert!(
+        css.contains("overflow-x: auto; overflow-y: hidden;"),
+        "too much scrolls, it does not grow: {css}"
+    );
+    assert!(
+        PAGE.contains("#fmtBar > * { flex: none; }"),
+        "controls keep their size rather than squash"
+    );
+    assert!(
+        !PAGE.contains("flex-wrap: wrap;\n    padding: 5px 12px"),
+        "the wrapping rule is gone"
+    );
     // The wheel reaches what is off the edge, and the edge says there is more.
     assert!(PAGE.contains(r#"$("fmtBar").addEventListener("wheel", (e) => {"#));
     assert!(PAGE.contains("function paintBarEdges() {"));
     let sync = PAGE.split("function syncBar() {").nth(1).expect("syncBar");
-    assert!(sync.split("
+    assert!(sync
+        .split(
+            "
 }
-").next().expect("its body").contains("setTimeout(paintBarEdges, 0);"));
+"
+        )
+        .next()
+        .expect("its body")
+        .contains("setTimeout(paintBarEdges, 0);"));
 }
 
 /// **The whole slide is in view in any window.** What it may be tall
@@ -330,22 +432,46 @@ fn every_button_and_menu_choice_has_an_icon_that_exists() {
     let wears = table("const ICON_FOR = {");
     // These are their own picture.
     let own = [
-        "homeBtn", "fbB", "fbI", "fbU", "fbColor", "fbAlign", "styB", "styI", "styU",
-        "startOpen", "startNew", "toolRect", "toolEllipse",
+        "homeBtn",
+        "fbB",
+        "fbI",
+        "fbU",
+        "fbColor",
+        "fbAlign",
+        "styB",
+        "styI",
+        "styU",
+        "startOpen",
+        "startNew",
+        "toolRect",
+        "toolEllipse",
     ];
     let markup = PAGE.split("<script>").next().expect("the markup");
     for button in markup.split("<button").skip(1) {
         let tag = button.split('>').next().expect("a tag");
-        let Some(id) = tag.split(" id=\"").nth(1).and_then(|rest| rest.split('"').next()) else {
+        let Some(id) = tag
+            .split(" id=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+        else {
             continue;
         };
-        assert!(own.contains(&id) || wears.contains(&format!("'#{id}'")), "{id} has no icon");
+        assert!(
+            own.contains(&id) || wears.contains(&format!("'#{id}'")),
+            "{id} has no icon"
+        );
     }
 
     // Every choice of the text dropdowns, too.
-    let menus = PAGE.split("function openListMenu() {").nth(1).expect("the menus");
+    let menus = PAGE
+        .split("function openListMenu() {")
+        .nth(1)
+        .expect("the menus");
     let menus = menus.split("\n/// ").next().expect("their end");
-    for line in menus.lines().filter(|l| l.trim_start().starts_with("[\"") || l.contains(", false, [[")) {
+    for line in menus
+        .lines()
+        .filter(|l| l.trim_start().starts_with("[\"") || l.contains(", false, [["))
+    {
         for choice in line.split("), \"").skip(1) {
             let name = choice.split('"').next().expect("a name");
             assert!(have(name), "no icon called {name}");
@@ -365,22 +491,44 @@ fn every_button_and_menu_choice_has_an_icon_that_exists() {
 fn a_dropdowns_sections_are_menu_rows_and_its_button_always_opens() {
     let sync = PAGE.split("function syncBar() {").nth(1).expect("syncBar");
     let sync = sync.split("\n}\n").next().expect("its body");
-    assert!(!sync.contains(".disabled"), "no bar button is greyed out by the selection");
+    assert!(
+        !sync.contains(".disabled"),
+        "no bar button is greyed out by the selection"
+    );
     assert!(!sync.contains("closeOptions()"), "and none shuts itself");
     assert!(PAGE.contains(r#"<div id="noSel" class="hint">Nothing is selected."#));
 
     let css = PAGE.split("  #edit h2 {").nth(1).expect("the row's rule");
     let css = css.split('}').next().expect("a closed rule");
-    assert!(css.contains("color: var(--ink);"), "as bright as any menu row: {css}");
-    assert!(!css.contains("uppercase") && !css.contains("--ink-dim"), "not a dim heading: {css}");
-    assert!(PAGE.contains("#edit h2:hover { background:"), "a row answers the pointer");
+    assert!(
+        css.contains("color: var(--ink);"),
+        "as bright as any menu row: {css}"
+    );
+    assert!(
+        !css.contains("uppercase") && !css.contains("--ink-dim"),
+        "not a dim heading: {css}"
+    );
+    assert!(
+        PAGE.contains("#edit h2:hover { background:"),
+        "a row answers the pointer"
+    );
 
     // One section open at a time.
-    let click = PAGE.split("function initFolding() {").nth(1).expect("initFolding");
+    let click = PAGE
+        .split("function initFolding() {")
+        .nth(1)
+        .expect("initFolding");
     let click = click.split("\n}\n").next().expect("its body");
     assert!(click.contains("if (opening) shutOtherSections(h2);"));
-    let open = PAGE.split("function openOptions(name) {").nth(1).expect("openOptions");
-    assert!(open.split("\n}\n").next().expect("its body").contains("tidySections(name);"));
+    let open = PAGE
+        .split("function openOptions(name) {")
+        .nth(1)
+        .expect("openOptions");
+    assert!(open
+        .split("\n}\n")
+        .next()
+        .expect("its body")
+        .contains("tidySections(name);"));
 }
 
 /// Every colour control opens the same palette: a grid of common
@@ -399,14 +547,26 @@ fn every_colour_control_opens_the_one_palette() {
         assert!(PAGE.contains(needed), "the palette needs {needed}");
     }
     // The seven colour boxes of the panel are all wired to it.
-    let fields = PAGE.split("const COLOUR_FIELDS = {").nth(1).expect("the field table");
+    let fields = PAGE
+        .split("const COLOUR_FIELDS = {")
+        .nth(1)
+        .expect("the field table");
     let fields = fields.split("};").next().expect("a closed table");
-    for id in ["bgHex", "fillHex", "gradTo", "lnHex", "txHex", "tHl", "pBulClr"] {
+    for id in [
+        "bgHex", "fillHex", "gradTo", "lnHex", "txHex", "tHl", "pBulClr",
+    ] {
         assert!(fields.contains(id), "{id} should open the palette");
-        assert!(PAGE.contains(&format!(r#"id="{id}""#)), "{id} is a real box");
+        assert!(
+            PAGE.contains(&format!(r#"id="{id}""#)),
+            "{id} is a real box"
+        );
     }
     // No other colour box exists that was left out.
-    assert_eq!(PAGE.matches(r#"placeholder="RRGGBB""#).count(), 8, "seven boxes and the palette's own");
+    assert_eq!(
+        PAGE.matches(r#"placeholder="RRGGBB""#).count(),
+        8,
+        "seven boxes and the palette's own"
+    );
 }
 
 /// **Copy, cut, paste and several shapes at once.** A cut is carried out
@@ -432,12 +592,21 @@ fn the_clipboard_is_made_of_engine_ops_and_holds_only_ids() {
     // What is remembered is which shapes or which slide -- ids -- never
     // their markup, and never through the system clipboard, which would
     // be document content leaving the page by a route nothing audits.
-    assert!(!PAGE.contains("navigator.clipboard"), "no system clipboard access");
-    let copy = PAGE.split("function copySelection(cut) {").nth(1).expect("copySelection");
+    assert!(
+        !PAGE.contains("navigator.clipboard"),
+        "no system clipboard access"
+    );
+    let copy = PAGE
+        .split("function copySelection(cut) {")
+        .nth(1)
+        .expect("copySelection");
     let copy = copy.split("\n}\n").next().expect("its body");
     assert!(copy.contains(r#"kind: "shapes", ids"#) && copy.contains(r#"kind: "slide", id:"#));
     // A cut on another slide is copies plus deletes in ONE transaction.
-    let paste = PAGE.split("async function pasteClipNow() {").nth(1).expect("pasteClip");
+    let paste = PAGE
+        .split("async function pasteClipNow() {")
+        .nth(1)
+        .expect("pasteClip");
     let paste = paste.split("\n}\n").next().expect("its body");
     assert!(paste.contains("delete_shape") && paste.matches("postEdit(").count() == 1);
 }
@@ -449,14 +618,32 @@ fn the_clipboard_is_made_of_engine_ops_and_holds_only_ids() {
 fn a_transition_applies_as_it_is_chosen_and_is_shown() {
     assert!(PAGE.contains(r#"for (const id of ["trDir", "trSpeed", "trBlack"]) $(id).addEventListener("change", applyTransitionNow);"#));
     assert!(PAGE.contains("function previewTransition"));
-    assert!(!PAGE.contains(r#"id="applyAdvance""#), "no second button to forget");
+    assert!(
+        !PAGE.contains(r#"id="applyAdvance""#),
+        "no second button to forget"
+    );
     // The preview moves the engine's own picture; it draws nothing.
-    let preview = PAGE.split("function previewTransition(t) {").nth(1).expect("previewTransition");
+    let preview = PAGE
+        .split("function previewTransition(t) {")
+        .nth(1)
+        .expect("previewTransition");
     let preview = preview.split("\n}\n").next().expect("its body");
     assert!(preview.contains(r#"$("slide")"#) && preview.contains(".animate("));
     // Every direction the menu offers is one the engine accepts.
-    for dir in ["up", "left", "down", "right", "horizontal_out", "horizontal_in", "vertical_out", "vertical_in"] {
-        assert!(PAGE.contains(&format!(r#"["{dir}", "#)), "direction {dir} is offered");
+    for dir in [
+        "up",
+        "left",
+        "down",
+        "right",
+        "horizontal_out",
+        "horizontal_in",
+        "vertical_out",
+        "vertical_in",
+    ] {
+        assert!(
+            PAGE.contains(&format!(r#"["{dir}", "#)),
+            "direction {dir} is offered"
+        );
     }
 }
 
@@ -469,14 +656,25 @@ fn a_transition_applies_as_it_is_chosen_and_is_shown() {
 /// functions rather than to copies of them.
 #[test]
 fn formatting_applies_to_the_selected_text_and_is_offered_at_the_text() {
-    let range = PAGE.split("function rangeTargets(").nth(1).expect("rangeTargets");
+    let range = PAGE
+        .split("function rangeTargets(")
+        .nth(1)
+        .expect("rangeTargets");
     let range = range.split("\n}\n").next().expect("its body");
-    assert!(range.contains("split_run"), "a partly covered run is split, not styled whole");
+    assert!(
+        range.contains("split_run"),
+        "a partly covered run is split, not styled whole"
+    );
     // The last selected run is cut before the first, and the keys allow
     // for the shift cutting the first one causes.
-    let last = range.find("last.b < last.r.text.length").expect("the last run's cut");
+    let last = range
+        .find("last.b < last.r.text.length")
+        .expect("the last run's cut");
     let first = range.find("first.a > 0").expect("the first run's cut");
-    assert!(last < first, "cut the last run first: cutting the first renumbers the rest");
+    assert!(
+        last < first,
+        "cut the last run first: cutting the first renumbers the rest"
+    );
     assert!(range.contains("h.ri + shift"));
     // Counted in characters, the unit the op takes -- not UTF-16 units.
     assert!(range.contains("[...text.slice(0, n)].length"));
@@ -485,10 +683,12 @@ fn formatting_applies_to_the_selected_text_and_is_offered_at_the_text() {
     for body in ["async function barRuns(", "async function barToggle("] {
         let f = PAGE.split(body).nth(1).expect("the function");
         let f = f.split("\n}\n").next().expect("its body");
-        assert!(f.contains("...t.pre"), "{body} must post the splits with its ops");
+        assert!(
+            f.contains("...t.pre"),
+            "{body} must post the splits with its ops"
+        );
         assert_eq!(f.matches("textEdit(").count(), 1, "{body} posts once");
     }
-
 }
 
 /// **No panel on the right.** Asked for directly: the panel "takes up
@@ -500,9 +700,16 @@ fn formatting_applies_to_the_selected_text_and_is_offered_at_the_text() {
 /// is reachable again; nothing is parked.
 #[test]
 fn the_three_tabs_are_dropdowns_on_the_bar_and_there_is_no_side_panel() {
-    for (id, opt) in [("optSlide", "slide"), ("optShape", "shape"), ("optText", "text")] {
+    for (id, opt) in [
+        ("optSlide", "slide"),
+        ("optShape", "shape"),
+        ("optText", "text"),
+    ] {
         assert_eq!(
-            PAGE.matches(&format!(r#"<button id="{id}" class="fb optBtn" type="button" data-opt="{opt}""#)).count(),
+            PAGE.matches(&format!(
+                r#"<button id="{id}" class="fb optBtn" type="button" data-opt="{opt}""#
+            ))
+            .count(),
             1,
             "{id}"
         );
@@ -512,15 +719,36 @@ fn the_three_tabs_are_dropdowns_on_the_bar_and_there_is_no_side_panel() {
     assert!(!PAGE.contains("parked"), "nothing is parked");
     // The sections live where they did; what holds them is positioned
     // over the page instead of beside the stage.
-    let css = PAGE.split("  #edit {").nth(1).expect("the options' own rule");
+    let css = PAGE
+        .split("  #edit {")
+        .nth(1)
+        .expect("the options' own rule");
     let css = css.split('}').next().expect("a closed rule");
-    assert!(css.contains("position: fixed"), "a dropdown floats; it does not take room: {css}");
-    assert!(!css.contains("flex: none"), "it is no longer a column of the layout");
-    for section in ["<h2>This slide</h2>", "<h2>Transition</h2>", "<h2>Position &amp; size</h2>", "<h2>Fill</h2>", "<h2>Arrange</h2>", "<h2>Run style</h2>", "<h2>Paragraph</h2>", "<h2>Text box</h2>"] {
+    assert!(
+        css.contains("position: fixed"),
+        "a dropdown floats; it does not take room: {css}"
+    );
+    assert!(
+        !css.contains("flex: none"),
+        "it is no longer a column of the layout"
+    );
+    for section in [
+        "<h2>This slide</h2>",
+        "<h2>Transition</h2>",
+        "<h2>Position &amp; size</h2>",
+        "<h2>Fill</h2>",
+        "<h2>Arrange</h2>",
+        "<h2>Run style</h2>",
+        "<h2>Paragraph</h2>",
+        "<h2>Text box</h2>",
+    ] {
         assert!(PAGE.contains(section), "{section} is still offered");
     }
     // One opener, one closer; a press anywhere else shuts it.
-    let open = PAGE.split("function openOptions(name) {").nth(1).expect("openOptions");
+    let open = PAGE
+        .split("function openOptions(name) {")
+        .nth(1)
+        .expect("openOptions");
     let open = open.split("\n}\n").next().expect("its body");
     assert!(open.contains("showTab(name);") && open.contains("panel.style.maxHeight"));
     assert!(PAGE.contains(

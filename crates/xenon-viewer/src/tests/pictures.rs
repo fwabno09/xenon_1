@@ -67,7 +67,10 @@ fn opening_a_different_deck_invalidates_every_cached_render() {
 
     let cache = RENDER_CACHE.lock().expect("cache lock");
     let c = cache.as_ref().expect("cache present");
-    assert!(c.entries.is_empty(), "a deck change must drop every cached render");
+    assert!(
+        c.entries.is_empty(),
+        "a deck change must drop every cached render"
+    );
     assert_eq!(c.bytes_held, 0, "byte accounting must reset with the map");
     assert_ne!(c.generation, gen_before, "generation must advance");
 }

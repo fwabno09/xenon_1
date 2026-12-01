@@ -37,7 +37,9 @@ fn not_prose(text: &str, start: usize, end: usize) -> bool {
         .rfind(char::is_whitespace)
         .and_then(|at| text[at..].chars().next().map(|c| at + c.len_utf8()))
         .unwrap_or(0);
-    let to = text[end..].find(char::is_whitespace).map_or(text.len(), |at| end + at);
+    let to = text[end..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |at| end + at);
     let chunk = &text[from..to];
     if chunk.contains(['@', '\\', '_', '#']) || chunk.contains("://") || chunk.starts_with("www.") {
         return true;
@@ -47,7 +49,8 @@ fn not_prose(text: &str, start: usize, end: usize) -> bool {
         return true;
     }
     let c: Vec<char> = chunk.chars().collect();
-    c.windows(3).any(|w| w[0].is_alphanumeric() && w[1] == '.' && w[2].is_ascii_lowercase())
+    c.windows(3)
+        .any(|w| w[0].is_alphanumeric() && w[1] == '.' && w[2].is_ascii_lowercase())
 }
 
 /// Check the paragraphs of one shape together. When most of its words are
@@ -79,7 +82,10 @@ fn check_shape(paragraphs: &[&str]) -> Vec<Vec<Issue>> {
         }
         for m in grammar::check(text, &words) {
             // One line under any one word: the first thing found wins.
-            if issues.iter().all(|had| m.end <= had.start || m.start >= had.end) {
+            if issues
+                .iter()
+                .all(|had| m.end <= had.start || m.start >= had.end)
+            {
                 issues.push(Issue {
                     start: m.start,
                     end: m.end,
@@ -103,7 +109,10 @@ fn utf16_at(text: &str, byte: usize) -> usize {
 }
 
 fn string_list(items: &[String]) -> String {
-    let quoted: Vec<String> = items.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect();
     format!("[{}]", quoted.join(","))
 }
 
@@ -169,7 +178,10 @@ pub fn slide_json(layout: &SlideTextLayout) -> String {
             });
         }
         if let Some(paragraph) = paragraphs.last_mut() {
-            run_at.insert((run.object.as_str(), run.paragraph, run.run), paragraph.text.len());
+            run_at.insert(
+                (run.object.as_str(), run.paragraph, run.run),
+                paragraph.text.len(),
+            );
             paragraph.text.push_str(&run.text);
         }
     }
@@ -182,7 +194,9 @@ pub fn slide_json(layout: &SlideTextLayout) -> String {
             .get_mut(piece.object.as_str())
             .and_then(|all| all.iter_mut().find(|p| p.index == piece.paragraph))
         {
-            paragraph.pieces.push((at + piece.start, at + piece.end, piece));
+            paragraph
+                .pieces
+                .push((at + piece.start, at + piece.end, piece));
         }
     }
 
@@ -239,7 +253,10 @@ pub fn text_json(text: &str) -> String {
 
 /// `POST /api/proof/suggest` -- what a misspelled word may have been.
 pub fn suggest_json(word: &str) -> String {
-    format!(r#"{{"fixes":{}}}"#, string_list(&spell::dictionary().suggest(word)))
+    format!(
+        r#"{{"fixes":{}}}"#,
+        string_list(&spell::dictionary().suggest(word))
+    )
 }
 
 #[cfg(test)]
@@ -250,8 +267,14 @@ mod tests {
     fn spelling_and_grammar_are_both_reported_in_utf16() {
         // The emoji is two UTF-16 units, so "teh" starts at 3.
         let got = text_json("\u{1f600} teh cold\nHe don't care");
-        assert!(got.contains(r#""paragraph":0,"from":3,"to":6,"kind":"spelling""#), "{got}");
-        assert!(got.contains(r#""paragraph":1,"from":3,"to":8,"kind":"grammar""#), "{got}");
+        assert!(
+            got.contains(r#""paragraph":0,"from":3,"to":6,"kind":"spelling""#),
+            "{got}"
+        );
+        assert!(
+            got.contains(r#""paragraph":1,"from":3,"to":8,"kind":"grammar""#),
+            "{got}"
+        );
         assert!(got.contains(r#""fixes":["doesn't"]"#), "{got}");
     }
 

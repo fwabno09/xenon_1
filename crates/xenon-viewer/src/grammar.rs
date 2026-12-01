@@ -44,7 +44,11 @@ pub fn words(text: &str) -> Vec<Word<'_>> {
             }
         }
         if let Some(start) = from.take() {
-            let end = if c.is_alphabetic() { at + c.len_utf8() } else { at };
+            let end = if c.is_alphabetic() {
+                at + c.len_utf8()
+            } else {
+                at
+            };
             let word = &text[start..end];
             out.push(Word {
                 start,
@@ -162,13 +166,15 @@ fn article_for(word: &str) -> Option<&'static str> {
         return Some("an");
     }
     if listed("one once ones", &w)
-        || starts(
-            "uni use usu usa usb uti ute utop uran uri ufo ukr ubiq unanim eu ewe one-",
-        )
+        || starts("uni use usu usa usb uti ute utop uran uri ufo ukr ubiq unanim eu ewe one-")
     {
         return Some("a");
     }
-    Some(if w.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" })
+    Some(if w.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    })
 }
 
 struct Scan<'a> {
@@ -180,9 +186,11 @@ struct Scan<'a> {
 impl Scan<'_> {
     /// Only blanks between word `i` and the next: they are one phrase.
     fn joined(&self, i: usize) -> bool {
-        self.words
-            .get(i + 1)
-            .is_some_and(|next| self.text[self.words[i].end..next.start].chars().all(is_blank))
+        self.words.get(i + 1).is_some_and(|next| {
+            self.text[self.words[i].end..next.start]
+                .chars()
+                .all(is_blank)
+        })
     }
 
     fn key(&self, i: usize) -> &str {
@@ -200,13 +208,16 @@ impl Scan<'_> {
 
     fn clause_start(&self, i: usize) -> bool {
         if i == 0 {
-            return self.text[..self.words[0].start].chars().all(|c| !c.is_ascii_digit());
+            return self.text[..self.words[0].start]
+                .chars()
+                .all(|c| !c.is_ascii_digit());
         }
         if self.joined(i - 1) {
             return listed(CLAUSE_OPENERS, self.key(i - 1));
         }
-        self.text[self.words[i - 1].end..self.words[i].start]
-            .contains(['.', ',', '!', '?', ';', ':', '\n', '\u{b}', '\u{2014}', '\u{2013}', '"', '\u{201c}'])
+        self.text[self.words[i - 1].end..self.words[i].start].contains([
+            '.', ',', '!', '?', ';', ':', '\n', '\u{b}', '\u{2014}', '\u{2013}', '"', '\u{201c}',
+        ])
     }
 
     fn mark(&mut self, start: usize, end: usize, message: &'static str, fixes: &[&str]) {
@@ -244,10 +255,21 @@ impl Scan<'_> {
 
         if key == "i" && w.text == "i" {
             let next = if joined { self.key(i + 1) } else { "" };
-            let alone = text[..w.start].chars().next_back().is_none_or(|c| is_blank(c) || c == '\u{201c}')
-                && text[w.end..].chars().next().is_none_or(|c| is_blank(c) || ",!?".contains(c));
+            let alone = text[..w.start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| is_blank(c) || c == '\u{201c}')
+                && text[w.end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| is_blank(c) || ",!?".contains(c));
             if alone && ((next.len() > 1 && !listed("and or", next)) || before == "and") {
-                self.mark(w.start, w.end, "The word \u{201c}I\u{201d} is always a capital", &["I"]);
+                self.mark(
+                    w.start,
+                    w.end,
+                    "The word \u{201c}I\u{201d} is always a capital",
+                    &["I"],
+                );
             }
         }
 
@@ -259,8 +281,12 @@ impl Scan<'_> {
         let next = n.key.as_str();
 
         if key == next && key.chars().count() > 1 {
-            let may_repeat = listed("that had bye very really so blah ha no knock hear yada", key);
-            let name = w.text.starts_with(char::is_uppercase) && n.text.starts_with(char::is_uppercase);
+            let may_repeat = listed(
+                "that had bye very really so blah ha no knock hear yada",
+                key,
+            );
+            let name =
+                w.text.starts_with(char::is_uppercase) && n.text.starts_with(char::is_uppercase);
             if !may_repeat && !name {
                 self.mark(w.start, n.end, "Repeated word", &[w.text]);
                 return;
@@ -297,7 +323,12 @@ impl Scan<'_> {
                 _ => None,
             };
             if let Some(right) = table.and_then(|table| paired(table, next)) {
-                self.swap(i + 1, i + 1, "The verb doesn\u{2019}t agree with its subject", right);
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "The verb doesn\u{2019}t agree with its subject",
+                    right,
+                );
                 return;
             }
             let pronoun = match (key, next) {
@@ -307,18 +338,31 @@ impl Scan<'_> {
                 _ => None,
             };
             if let Some(right) = pronoun {
-                self.swap(i + 1, i + 1, "The verb doesn\u{2019}t agree with its subject", right);
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "The verb doesn\u{2019}t agree with its subject",
+                    right,
+                );
                 return;
             }
             let plural_after = i + 2 < words.len()
                 && self.joined(i + 1)
-                && listed("many several two three four five six seven eight nine ten", self.key(i + 2));
+                && listed(
+                    "many several two three four five six seven eight nine ten",
+                    self.key(i + 2),
+                );
             if self.opening_rules(i) {
                 return;
             }
             if key == "there" && plural_after && (next == "is" || next == "was") {
                 let right = if next == "is" { "are" } else { "were" };
-                self.swap(i + 1, i + 1, "Use a plural verb with more than one thing", right);
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "Use a plural verb with more than one thing",
+                    right,
+                );
                 return;
             }
         }
@@ -326,19 +370,34 @@ impl Scan<'_> {
         if listed("could should would must might", key) && next == "of" {
             let of_course = i + 2 < words.len() && self.key(i + 2) == "course";
             if !of_course {
-                self.swap(i + 1, i + 1, "\u{201c}Have\u{201d} is meant here, not \u{201c}of\u{201d}", "have");
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "\u{201c}Have\u{201d} is meant here, not \u{201c}of\u{201d}",
+                    "have",
+                );
                 return;
             }
         }
         if listed("have has had having haven't hasn't hadn't", key) {
             if let Some(right) = paired(AFTER_HAVE, next) {
-                self.swap(i + 1, i + 1, "Wrong form of the verb after \u{201c}have\u{201d}", right);
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "Wrong form of the verb after \u{201c}have\u{201d}",
+                    right,
+                );
                 return;
             }
         }
         if key == "didn't" || (key == "not" && before == "did") {
             if let Some(right) = paired(AFTER_DID, next) {
-                self.swap(i + 1, i + 1, "Use the basic form of the verb after \u{201c}did\u{201d}", right);
+                self.swap(
+                    i + 1,
+                    i + 1,
+                    "Use the basic form of the verb after \u{201c}did\u{201d}",
+                    right,
+                );
                 return;
             }
         }
@@ -358,24 +417,39 @@ impl Scan<'_> {
 
         let confusion: Option<(usize, &'static str, &'static str)> = match (key, next) {
             ("your", "welcome" | "going" | "not" | "being" | "doing" | "a" | "an" | "the") => {
-                Some((i, "you're", "\u{201c}You\u{2019}re\u{201d} means \u{201c}you are\u{201d}"))
+                Some((
+                    i,
+                    "you're",
+                    "\u{201c}You\u{2019}re\u{201d} means \u{201c}you are\u{201d}",
+                ))
             }
             ("you're", "own") => Some((i, "your", "\u{201c}Your\u{201d} shows who owns it")),
-            ("its", "a" | "an" | "the" | "been" | "not" | "going" | "important" | "because" | "very") => {
-                Some((i, "it's", "\u{201c}It\u{2019}s\u{201d} means \u{201c}it is\u{201d} or \u{201c}it has\u{201d}"))
-            }
+            (
+                "its",
+                "a" | "an" | "the" | "been" | "not" | "going" | "important" | "because" | "very",
+            ) => Some((
+                i,
+                "it's",
+                "\u{201c}It\u{2019}s\u{201d} means \u{201c}it is\u{201d} or \u{201c}it has\u{201d}",
+            )),
             ("it's", "own") => Some((i, "its", "\u{201c}Its\u{201d} shows who owns it")),
-            ("their", "is" | "are" | "was" | "were") => {
-                Some((i, "there", "\u{201c}There\u{201d} is meant here, not \u{201c}their\u{201d}"))
+            ("their", "is" | "are" | "was" | "were") => Some((
+                i,
+                "there",
+                "\u{201c}There\u{201d} is meant here, not \u{201c}their\u{201d}",
+            )),
+            ("there" | "they're", "own") => {
+                Some((i, "their", "\u{201c}Their\u{201d} shows who owns it"))
             }
-            ("there" | "they're", "own") => Some((i, "their", "\u{201c}Their\u{201d} shows who owns it")),
-            ("their", "going") => Some((i, "they're", "\u{201c}They\u{2019}re\u{201d} means \u{201c}they are\u{201d}")),
+            ("their", "going") => Some((
+                i,
+                "they're",
+                "\u{201c}They\u{2019}re\u{201d} means \u{201c}they are\u{201d}",
+            )),
             ("to", "much") if !listed("amount amounts amounted", before) => {
                 Some((i, "too", "\u{201c}Too\u{201d} means more than enough"))
             }
-            (_, "then")
-                if listed("more less rather", key) || listed(DOUBLE_COMPARATIVE, key) =>
-            {
+            (_, "then") if listed("more less rather", key) || listed(DOUBLE_COMPARATIVE, key) => {
                 // "cools further, then": only when something follows it.
                 (i + 2 < words.len() && self.joined(i + 1)).then_some((
                     i + 1,
@@ -383,11 +457,17 @@ impl Scan<'_> {
                     "Use \u{201c}than\u{201d} to compare",
                 ))
             }
-            ("much", _) if listed(COUNTABLE, next) => {
-                Some((i, "many", "Use \u{201c}many\u{201d} with things you can count"))
-            }
+            ("much", _) if listed(COUNTABLE, next) => Some((
+                i,
+                "many",
+                "Use \u{201c}many\u{201d} with things you can count",
+            )),
             ("less", _) if listed(COUNTABLE, next) && !listed("times years days hours", next) => {
-                Some((i, "fewer", "Use \u{201c}fewer\u{201d} with things you can count"))
+                Some((
+                    i,
+                    "fewer",
+                    "Use \u{201c}fewer\u{201d} with things you can count",
+                ))
             }
             _ => None,
         };
@@ -402,41 +482,74 @@ impl Scan<'_> {
         let words = self.words;
         let (w, n) = (&words[i], &words[i + 1]);
         let (key, next) = (w.key.as_str(), n.key.as_str());
-        let third = if self.joined(i + 1) { words.get(i + 2) } else { None };
+        let third = if self.joined(i + 1) {
+            words.get(i + 2)
+        } else {
+            None
+        };
         let after = third.map_or("", |t| t.key.as_str());
 
         // "The planets is": a plain lower-case plural, then a singular verb.
-        if listed("the these those both all many some most our their his her my", key)
-            && n.text.chars().all(char::is_lowercase)
+        if listed(
+            "the these those both all many some most our their his her my",
+            key,
+        ) && n.text.chars().all(char::is_lowercase)
             && next.len() > 3
             && next.ends_with('s')
-            && !["ss", "us", "is", "ics"].iter().any(|end| next.ends_with(end))
+            && !["ss", "us", "is", "ics"]
+                .iter()
+                .any(|end| next.ends_with(end))
             && !listed(SINGULAR_IN_S, next)
         {
             let stem = &next[..next.len() - 1];
             if let Some(right) = paired(AFTER_PLURAL, after) {
                 if dictionary().accepts(stem, false) {
-                    self.swap(i + 2, i + 2, "The verb doesn\u{2019}t agree with its subject", right);
+                    self.swap(
+                        i + 2,
+                        i + 2,
+                        "The verb doesn\u{2019}t agree with its subject",
+                        right,
+                    );
                     return true;
                 }
             }
         }
         if key == "its"
             && listed(ITS_PREDICATE, next)
-            && (third.is_none() || listed("on in at there here outside today now and but because to that", after))
+            && (third.is_none()
+                || listed(
+                    "on in at there here outside today now and but because to that",
+                    after,
+                ))
         {
-            self.swap(i, i, "\u{201c}It\u{2019}s\u{201d} means \u{201c}it is\u{201d} or \u{201c}it has\u{201d}", "it's");
+            self.swap(
+                i,
+                i,
+                "\u{201c}It\u{2019}s\u{201d} means \u{201c}it is\u{201d} or \u{201c}it has\u{201d}",
+                "it's",
+            );
             return true;
         }
         if key == "me" && next == "and" {
             let other = match after {
                 "him" => Some("he"),
-                "her" if i + 3 >= words.len() || !self.joined(i + 2) || !listed(THEIRS, self.key(i + 3)) => Some("she"),
+                "her"
+                    if i + 3 >= words.len()
+                        || !self.joined(i + 2)
+                        || !listed(THEIRS, self.key(i + 3)) =>
+                {
+                    Some("she")
+                }
                 _ => None,
             };
             if let Some(other) = other {
                 let fix = format!("{other} and I");
-                self.swap(i, i + 2, "As the subject, say the other person first, then \u{201c}I\u{201d}", &fix);
+                self.swap(
+                    i,
+                    i + 2,
+                    "As the subject, say the other person first, then \u{201c}I\u{201d}",
+                    &fix,
+                );
                 return true;
             }
         }
@@ -479,7 +592,12 @@ impl Scan<'_> {
                 _ => false,
             };
             if stray && before.is_alphanumeric() {
-                self.mark(start, end + 1, "No space before punctuation", &[after.to_string().as_str()]);
+                self.mark(
+                    start,
+                    end + 1,
+                    "No space before punctuation",
+                    &[after.to_string().as_str()],
+                );
             } else if (2..=3).contains(&(k - from))
                 && (before.is_alphanumeric() || before == ',')
                 && after.is_alphanumeric()
@@ -514,7 +632,12 @@ impl Scan<'_> {
                 && !text[b.end..].starts_with(['.', '@', '/'])
             {
                 let fix = capitalised(b.text);
-                self.mark(b.start, b.end, "Start a sentence with a capital letter", &[fix.as_str()]);
+                self.mark(
+                    b.start,
+                    b.end,
+                    "Start a sentence with a capital letter",
+                    &[fix.as_str()],
+                );
             }
         }
     }
@@ -542,7 +665,12 @@ mod tests {
     fn first_fix(text: &str) -> Option<String> {
         let found = check(text, &words(text));
         let m = found.first()?;
-        Some(format!("{}{}{}", &text[..m.start], m.fixes.first()?, &text[m.end..]))
+        Some(format!(
+            "{}{}{}",
+            &text[..m.start],
+            m.fixes.first()?,
+            &text[m.end..]
+        ))
     }
 
     #[test]
@@ -554,18 +682,33 @@ mod tests {
             ("He don't agree", "He doesn't agree"),
             ("They was late", "They were late"),
             ("I is ready", "I am ready"),
-            ("Uranus is cold because it have no heat", "Uranus is cold because it has no heat"),
+            (
+                "Uranus is cold because it have no heat",
+                "Uranus is cold because it has no heat",
+            ),
             ("These is the rings", "These are the rings"),
             ("The planets is round", "The planets are round"),
-            ("Uranus are the seventh planet", "Uranus is the seventh planet"),
-            ("She walk to school every day", "She walks to school every day"),
+            (
+                "Uranus are the seventh planet",
+                "Uranus is the seventh planet",
+            ),
+            (
+                "She walk to school every day",
+                "She walks to school every day",
+            ),
             ("I seen the movie", "I saw the movie"),
             ("It effect the weather", "It affects the weather"),
             ("Its cold on Uranus", "It's cold on Uranus"),
             ("Me and him went home", "He and I went home"),
             ("There dog is big", "Their dog is big"),
-            ("Yesterday we go to the museum", "Yesterday we went to the museum"),
-            ("Uranus is cold and it have rings", "Uranus is cold and it has rings"),
+            (
+                "Yesterday we go to the museum",
+                "Yesterday we went to the museum",
+            ),
+            (
+                "Uranus is cold and it have rings",
+                "Uranus is cold and it has rings",
+            ),
             ("There is many moons", "There are many moons"),
             ("We could of won", "We could have won"),
             ("She has went home", "She has gone home"),
@@ -584,7 +727,10 @@ mod tests {
             ("It is cold , and windy", "It is cold, and windy"),
             ("It is very  cold", "It is very cold"),
             ("It is cold,and windy", "It is cold, and windy"),
-            ("It is cold. the wind is fast", "It is cold. The wind is fast"),
+            (
+                "It is cold. the wind is fast",
+                "It is cold. The wind is fast",
+            ),
         ] {
             assert_eq!(first_fix(wrong).as_deref(), Some(right), "{wrong}");
         }
@@ -628,7 +774,10 @@ mod tests {
             assert!(
                 found.is_empty(),
                 "{text}: {:?}",
-                found.iter().map(|m| (m.message, &text[m.start..m.end])).collect::<Vec<_>>()
+                found
+                    .iter()
+                    .map(|m| (m.message, &text[m.start..m.end]))
+                    .collect::<Vec<_>>()
             );
         }
     }

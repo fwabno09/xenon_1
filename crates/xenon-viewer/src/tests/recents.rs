@@ -28,7 +28,10 @@ fn an_opened_presentation_is_remembered_with_the_engines_own_picture() {
     let (_, listed) = http_call(port, "GET", "/api/recent");
     let listed = String::from_utf8_lossy(&listed).into_owned();
     assert!(listed.contains(r#""name":"three-slides.pptx""#), "{listed}");
-    assert!(listed.contains(r#""slides":3,"exists":true,"thumb":false"#), "{listed}");
+    assert!(
+        listed.contains(r#""slides":3,"exists":true,"thumb":false"#),
+        "{listed}"
+    );
     let key = json_field(&listed, "key").expect("a key").to_string();
 
     // The full-size stage render is not a thumbnail and is not kept.
@@ -45,7 +48,10 @@ fn an_opened_presentation_is_remembered_with_the_engines_own_picture() {
     assert_eq!(code, 200);
     let (code, kept) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
     assert_eq!(code, 200);
-    assert_eq!(kept, small, "the picture is the engine's render, byte for byte");
+    assert_eq!(
+        kept, small,
+        "the picture is the engine's render, byte for byte"
+    );
 
     let (_, listed) = http_call(port, "GET", "/api/recent");
     assert!(String::from_utf8_lossy(&listed).contains(r#""thumb":true"#));
@@ -74,7 +80,10 @@ fn a_render_made_after_an_edit_is_not_kept_as_the_files_picture() {
     let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=0.28");
     assert_eq!(code, 200);
     let (code, _) = http_call(port, "GET", &format!("/api/recent/thumb?key={key}"));
-    assert_eq!(code, 404, "an edited session's render is not the file's picture");
+    assert_eq!(
+        code, 404,
+        "an edited session's render is not the file's picture"
+    );
 }
 
 /// Removing one entry, clearing the list, and the endpoints refusing
@@ -147,5 +156,8 @@ fn a_saved_copy_is_remembered() {
     let (_, listed) = http_call(port, "GET", "/api/recent");
     let listed = String::from_utf8_lossy(&listed).into_owned();
     assert!(listed.contains(r#""name":"my new deck.pptx""#), "{listed}");
-    assert!(listed.contains(r#""slides":1,"exists":true,"thumb":true"#), "{listed}");
+    assert!(
+        listed.contains(r#""slides":1,"exists":true,"thumb":true"#),
+        "{listed}"
+    );
 }

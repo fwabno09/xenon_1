@@ -312,7 +312,10 @@ pub(crate) fn verify_status_json() -> String {
 /// `/api/verify/status` polls this endpoint exists to coexist with. One
 /// megabyte of `memcpy` is cheap; a progress endpoint that stalls behind a
 /// slow reader would reintroduce the defect this whole design removes.
-pub(crate) fn serve_verify_result(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_verify_result(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let want = request
         .query
         .get("job")

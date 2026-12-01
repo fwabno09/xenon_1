@@ -371,10 +371,8 @@ mod tests {
 
     /// A fresh, empty directory under the build's own temp area.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "xenon-recent-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xenon-recent-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -390,8 +388,16 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                Entry { path: "/decks/a.pptx".into(), opened_unix: 300, slides: 4 },
-                Entry { path: "/decks/b.pptx".into(), opened_unix: 200, slides: 5 },
+                Entry {
+                    path: "/decks/a.pptx".into(),
+                    opened_unix: 300,
+                    slides: 4
+                },
+                Entry {
+                    path: "/decks/b.pptx".into(),
+                    opened_unix: 200,
+                    slides: 5
+                },
             ]
         );
     }
@@ -407,7 +413,10 @@ mod tests {
         }
         let list = load(&dir);
         assert_eq!(list.len(), MAX_ENTRIES);
-        assert!(list.iter().all(|e| e.path != "/decks/0.pptx"), "the oldest fell off");
+        assert!(
+            list.iter().all(|e| e.path != "/decks/0.pptx"),
+            "the oldest fell off"
+        );
         assert_eq!(thumb(&dir, &first), None, "and its picture went with it");
     }
 
@@ -442,8 +451,16 @@ mod tests {
         assert_eq!(
             parse(&text),
             vec![
-                Entry { path: "/ok.pptx".into(), opened_unix: 10, slides: 2 },
-                Entry { path: "/also ok.pptx".into(), opened_unix: 13, slides: 4 },
+                Entry {
+                    path: "/ok.pptx".into(),
+                    opened_unix: 10,
+                    slides: 2
+                },
+                Entry {
+                    path: "/also ok.pptx".into(),
+                    opened_unix: 13,
+                    slides: 4
+                },
             ]
         );
     }
@@ -464,7 +481,13 @@ mod tests {
         let key = key_of("/decks/a.pptx");
         assert!(is_key(&key), "{key}");
         assert_ne!(key, key_of("/decks/b.pptx"));
-        for bad in ["", "abc", "../../etc/passwd", "0123456789abcdeg", "0123456789abcdef0"] {
+        for bad in [
+            "",
+            "abc",
+            "../../etc/passwd",
+            "0123456789abcdeg",
+            "0123456789abcdef0",
+        ] {
             assert!(!is_key(bad), "{bad:?}");
         }
         let dir = scratch("keys");
@@ -485,11 +508,20 @@ mod tests {
         record(&dir, "/no/such/gone.pptx", 2, 43).expect("gone");
 
         let json = list_json(Some(&dir));
-        assert!(json.starts_with(r#"{"recent_version":"0.1","enabled":true,"entries":[{"#), "{json}");
+        assert!(
+            json.starts_with(r#"{"recent_version":"0.1","enabled":true,"entries":[{"#),
+            "{json}"
+        );
         assert!(json.contains(r#""name":"gone.pptx""#), "{json}");
-        assert!(json.contains(r#""opened_unix":43,"slides":2,"exists":false,"thumb":false"#), "{json}");
+        assert!(
+            json.contains(r#""opened_unix":43,"slides":2,"exists":false,"thumb":false"#),
+            "{json}"
+        );
         assert!(json.contains(r#""name":"real deck.pptx""#), "{json}");
-        assert!(json.contains(r#""opened_unix":42,"slides":7,"exists":true,"thumb":true"#), "{json}");
+        assert!(
+            json.contains(r#""opened_unix":42,"slides":7,"exists":true,"thumb":true"#),
+            "{json}"
+        );
         assert!(json.contains(&format!(r#""key":"{key}""#)), "{json}");
 
         assert_eq!(
@@ -509,7 +541,11 @@ mod tests {
             }
         };
         assert_eq!(
-            resolve_data_dir(&env(&[("LOCALAPPDATA", r"C:\Users\me\AppData\Local")]), true, false),
+            resolve_data_dir(
+                &env(&[("LOCALAPPDATA", r"C:\Users\me\AppData\Local")]),
+                true,
+                false
+            ),
             Some(PathBuf::from(r"C:\Users\me\AppData\Local").join("Xenon"))
         );
         assert_eq!(
@@ -521,12 +557,20 @@ mod tests {
             Some(PathBuf::from("/home/me/.local/share/xenon"))
         );
         assert_eq!(
-            resolve_data_dir(&env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")]), false, false),
+            resolve_data_dir(
+                &env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")]),
+                false,
+                false
+            ),
             Some(PathBuf::from("/data/xenon"))
         );
         // An explicit override wins everywhere; nothing to go on is nothing.
         assert_eq!(
-            resolve_data_dir(&env(&[("XENON_DATA_DIR", "/elsewhere"), ("HOME", "/home/me")]), false, false),
+            resolve_data_dir(
+                &env(&[("XENON_DATA_DIR", "/elsewhere"), ("HOME", "/home/me")]),
+                false,
+                false
+            ),
             Some(PathBuf::from("/elsewhere"))
         );
         assert_eq!(resolve_data_dir(&env(&[]), true, false), None);

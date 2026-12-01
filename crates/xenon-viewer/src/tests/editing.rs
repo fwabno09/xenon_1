@@ -9,8 +9,7 @@ use super::*;
 fn served_model_view_is_the_engines_own_answer_verbatim() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
 
     let query = r#"{"kind":"slide","index":0}"#;
     let (code, served) = http_call(
@@ -23,7 +22,10 @@ fn served_model_view_is_the_engines_own_answer_verbatim() {
     let direct = {
         let mut guard = SESSION.lock().expect("session lock");
         let session = guard.as_mut().expect("an open session");
-        session.engine.model_view(query).expect("a slide model view")
+        session
+            .engine
+            .model_view(query)
+            .expect("a slide model view")
     };
     assert_eq!(
         String::from_utf8_lossy(&served),
@@ -38,8 +40,7 @@ fn served_model_view_is_the_engines_own_answer_verbatim() {
 fn a_refused_model_query_forwards_the_engines_own_error_record() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
 
     let (code, body) = http_call(
         port,
@@ -69,8 +70,7 @@ fn an_applied_transaction_invalidates_every_cached_render() {
     // `one-title`, not `three-slides`: the latter's first slide has an
     // empty shape tree, so there would be nothing to aim a transaction
     // at and the test would prove nothing about mutation.
-    open_deck(&corpus("one-title.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
 
     // Warm the cache, and keep the bytes to compare against.
     let (code, before) = http_call(port, "GET", "/api/slide?n=0&scale=1");
@@ -143,8 +143,7 @@ fn an_applied_transaction_invalidates_every_cached_render() {
 fn a_refused_transaction_leaves_the_render_cache_alone() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
     let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=1");
     assert_eq!(code, 200);
     let generation_before = RENDER_CACHE
@@ -182,8 +181,7 @@ fn a_refused_transaction_leaves_the_render_cache_alone() {
 fn deck_state_tracks_the_slide_count_after_a_structural_edit() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("one-title.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
 
     let (_, before) = http_call(port, "GET", "/api/deck");
     assert!(
@@ -194,7 +192,10 @@ fn deck_state_tracks_the_slide_count_after_a_structural_edit() {
     let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
     let result = String::from_utf8_lossy(&result).into_owned();
     assert_eq!(code, 200, "{result}");
-    assert!(result.contains(r#""slide":1"#), "the new slide's index: {result}");
+    assert!(
+        result.contains(r#""slide":1"#),
+        "the new slide's index: {result}"
+    );
 
     let (_, after) = http_call(port, "GET", "/api/deck");
     let after = String::from_utf8_lossy(&after).into_owned();

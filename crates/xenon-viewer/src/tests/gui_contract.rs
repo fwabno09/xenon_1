@@ -35,14 +35,26 @@ fn the_google_slides_link_is_the_pages_only_way_off_this_machine() {
         "/export/pptx",
         r#"link.rel = "noopener noreferrer""#,
     ] {
-        assert!(UI_HTML.contains(needed), "the Google Slides flow needs {needed}");
+        assert!(
+            UI_HTML.contains(needed),
+            "the Google Slides flow needs {needed}"
+        );
     }
     // One new tab, opened one way, from one function.
     assert_eq!(UI_HTML.matches(r#".target = "_blank""#).count(), 1);
-    let open = UI_HTML.split("async function openFromGoogle()").nth(1).expect("openFromGoogle");
+    let open = UI_HTML
+        .split("async function openFromGoogle()")
+        .nth(1)
+        .expect("openFromGoogle");
     let open = open.split("\nfunction ").next().expect("its body");
-    assert!(open.contains(r#"link.target = "_blank""#), "the tab is opened by openFromGoogle");
-    assert!(open.contains("googleExportLink("), "and only for a link that passed the gate");
+    assert!(
+        open.contains(r#"link.target = "_blank""#),
+        "the tab is opened by openFromGoogle"
+    );
+    assert!(
+        open.contains("googleExportLink("),
+        "and only for a link that passed the gate"
+    );
     // No other route off the page: no scripted window, no navigation of
     // this page, no frame, no second transport.
     for other in [
@@ -57,7 +69,10 @@ fn the_google_slides_link_is_the_pages_only_way_off_this_machine() {
         "WebSocket(",
         "EventSource(",
     ] {
-        assert!(!UI_HTML.contains(other), "VV-INV-2: the page must not use {other}");
+        assert!(
+            !UI_HTML.contains(other),
+            "VV-INV-2: the page must not use {other}"
+        );
     }
     // Every request the page itself makes goes to this listener: a
     // root-relative `/api/...` path, or the one variable that is built

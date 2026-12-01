@@ -10,8 +10,7 @@ use super::*;
 fn save_stages_one_serialize_and_serves_exactly_those_bytes() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
 
     let (code, body) = http_post(port, "/api/save", "");
     let summary = String::from_utf8_lossy(&body).into_owned();
@@ -28,7 +27,11 @@ fn save_stages_one_serialize_and_serves_exactly_those_bytes() {
 
     let (code, bytes) = http_call(port, "GET", "/api/save/bytes?name=out.pptx");
     assert_eq!(code, 200);
-    assert_eq!(bytes.len(), declared, "the download must be what was staged");
+    assert_eq!(
+        bytes.len(),
+        declared,
+        "the download must be what was staged"
+    );
     assert_eq!(&bytes[..2], b"PK", "a .pptx is a zip");
 }
 
@@ -37,8 +40,7 @@ fn save_stages_one_serialize_and_serves_exactly_those_bytes() {
 fn saving_to_an_existing_path_is_refused_rather_than_overwriting() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
     let (code, _) = http_post(port, "/api/save", "");
     assert_eq!(code, 200);
 
@@ -71,8 +73,7 @@ fn saving_to_an_existing_path_is_refused_rather_than_overwriting() {
 fn a_non_ascii_filename_survives_the_download_without_splitting_the_response() {
     let _guard = lock_globals();
     let port = start_test_server();
-    open_deck(&corpus("three-slides.pptx").to_string_lossy())
-        .expect("the smoke fixture must open");
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("the smoke fixture must open");
     let (code, _) = http_post(port, "/api/save", "");
     assert_eq!(code, 200);
 
@@ -80,7 +81,10 @@ fn a_non_ascii_filename_survives_the_download_without_splitting_the_response() {
     let requested = "Pr\u{e4}sentation \u{767a}\u{8868}\r\nX-Injected: yes.pptx";
     let (code, head) = http_call_head(
         port,
-        &format!("/api/save/bytes?name={}", percent_encode_for_test(requested)),
+        &format!(
+            "/api/save/bytes?name={}",
+            percent_encode_for_test(requested)
+        ),
     );
     assert_eq!(code, 200, "{head}");
 
@@ -157,7 +161,15 @@ fn ctrl_s_saves_over_the_file_being_worked_on() {
     std::fs::copy(corpus("one-title.pptx"), &file).expect("copy the fixture");
     let slides_in = |path: &std::path::Path| {
         let bytes = std::fs::read(path).expect("read");
-        Engine::open(&[Blob { name: "document", bytes: &bytes }], "{}").expect("opens").slide_count()
+        Engine::open(
+            &[Blob {
+                name: "document",
+                bytes: &bytes,
+            }],
+            "{}",
+        )
+        .expect("opens")
+        .slide_count()
     };
     let state = || String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).into_owned();
     open_deck(&file.to_string_lossy()).expect("open the copy");
@@ -169,7 +181,10 @@ fn ctrl_s_saves_over_the_file_being_worked_on() {
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
     assert_eq!(slides_in(&file), 2, "the file itself now has the new slide");
     assert!(state().contains(r#""saved":true"#), "{}", state());
-    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(left.len(), 1, "no temporary file left beside it: {left:?}");
 
     // Saved again with more work: fine, it is still what we wrote.
@@ -183,7 +198,11 @@ fn ctrl_s_saves_over_the_file_being_worked_on() {
     let (code, body) = http_post(port, "/api/save/here", "");
     assert_eq!(code, 409);
     assert!(String::from_utf8_lossy(&body).contains(r#""changed":true"#));
-    assert_eq!(slides_in(&file), 1, "the other program's version is still there");
+    assert_eq!(
+        slides_in(&file),
+        1,
+        "the other program's version is still there"
+    );
     // ...unless the person says to.
     assert_eq!(http_post(port, "/api/save/here", "replace").0, 200);
     assert_eq!(slides_in(&file), 4);
@@ -196,21 +215,32 @@ fn ctrl_s_saves_over_the_file_being_worked_on() {
     // Saved as a copy, that copy becomes its file.
     let fresh = dir.join("fresh.pptx");
     assert_eq!(http_post(port, "/api/save", "").0, 200);
-    assert_eq!(http_post(port, "/api/save/to", &fresh.to_string_lossy()).0, 200);
+    assert_eq!(
+        http_post(port, "/api/save/to", &fresh.to_string_lossy()).0,
+        200
+    );
     assert!(state().contains("fresh.pptx"), "{}", state());
     http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
     assert_eq!(http_post(port, "/api/save/here", "").0, 200);
     assert_eq!(slides_in(&fresh), 2);
     // Save a copy still never overwrites unasked.
     assert_eq!(http_post(port, "/api/save", "").0, 200);
-    assert_eq!(http_post(port, "/api/save/to", &file.to_string_lossy()).0, 409);
+    assert_eq!(
+        http_post(port, "/api/save/to", &file.to_string_lossy()).0,
+        409
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // The page: the key everywhere, typing included, and the question.
     assert!(UI_HTML.contains(r#"if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {"#));
-    assert!(UI_HTML.contains(r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#));
+    assert!(UI_HTML.contains(
+        r#"fetch("/api/save/here", { method: "POST", body: replace ? "replace" : "" });"#
+    ));
     assert!(UI_HTML.contains(r#"title: "This file was changed somewhere else","#));
-    assert!(UI_HTML.contains("if (hasFile) return saveHere();"), "leaving asks to Save, not only Save a copy");
+    assert!(
+        UI_HTML.contains("if (hasFile) return saveHere();"),
+        "leaving asks to Save, not only Save a copy"
+    );
 }
 
 /// **The name at the top renames the presentation.** A deck with a
@@ -242,7 +272,10 @@ fn the_name_at_the_top_renames_the_presentation() {
     assert_eq!(http_post(port, "/api/save/here", "").0, 200);
     assert!(!file.exists(), "nothing is written under the old name");
     let recents = String::from_utf8_lossy(&http_call(port, "GET", "/api/recent").1).into_owned();
-    assert!(recents.contains("Solar tour.pptx") && !recents.contains("talk.pptx"), "{recents}");
+    assert!(
+        recents.contains("Solar tour.pptx") && !recents.contains("talk.pptx"),
+        "{recents}"
+    );
 
     // A name already there, or one Windows cannot have: refused, unmoved.
     std::fs::copy(corpus("one-title.pptx"), dir.join("taken.pptx")).expect("copy");
@@ -306,7 +339,11 @@ fn changes_are_saved_automatically_and_the_old_file_is_kept() {
     assert_eq!(http_post(port, "/api/save/here", "").0, 200);
     let kept = backups();
     assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(std::fs::read(&kept[0]).unwrap(), original, "the backup is the file as it was");
+    assert_eq!(
+        std::fs::read(&kept[0]).unwrap(),
+        original,
+        "the backup is the file as it was"
+    );
     assert!(kept[0].to_string_lossy().ends_with(" talk.pptx"));
 
     // Save a copy onto another existing file: asked first...
@@ -320,15 +357,31 @@ fn changes_are_saved_automatically_and_the_old_file_is_kept() {
     let (code, body) = http_post(port, "/api/save/to?replace=1", &other.to_string_lossy());
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
     assert_eq!(backups().len(), 2);
-    assert!(state().contains("other.pptx") && state().contains(r#""saved":true"#), "{}", state());
+    assert!(
+        state().contains("other.pptx") && state().contains(r#""saved":true"#),
+        "{}",
+        state()
+    );
     http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#);
     assert_eq!(http_post(port, "/api/save/here", "").0, 200);
     let n = |p: &std::path::Path| {
         let b = std::fs::read(p).unwrap();
-        Engine::open(&[Blob { name: "document", bytes: &b }], "{}").unwrap().slide_count()
+        Engine::open(
+            &[Blob {
+                name: "document",
+                bytes: &b,
+            }],
+            "{}",
+        )
+        .unwrap()
+        .slide_count()
     };
     assert_eq!(n(&other), 4);
-    assert_eq!(n(&file), 3, "the first file keeps what it was last saved with");
+    assert_eq!(
+        n(&file),
+        3,
+        "the first file keeps what it was last saved with"
+    );
     assert_eq!(backups().len(), 2, "one backup per file per session");
     drop(data);
     let _ = std::fs::remove_dir_all(&dir);
@@ -338,8 +391,13 @@ fn changes_are_saved_automatically_and_the_old_file_is_kept() {
     assert!(UI_HTML.contains("const AUTOSAVE_AFTER_MS = 2000;"));
     assert!(UI_HTML.contains(r#"<button id="saveState" type="button" hidden></button>"#));
     assert!(UI_HTML.contains(r#"saved: ["Saved", "check", why || "All changes saved"],"#));
-    assert!(UI_HTML.contains(r#"res = await fetch("/api/save/to?replace=1", { method: "POST", body: target });"#));
-    assert!(UI_HTML.contains("if ((await saveHereGuarded(false, true)) === \"saved\") return true;"), "leaving saves first");
+    assert!(UI_HTML.contains(
+        r#"res = await fetch("/api/save/to?replace=1", { method: "POST", body: target });"#
+    ));
+    assert!(
+        UI_HTML.contains("if ((await saveHereGuarded(false, true)) === \"saved\") return true;"),
+        "leaving saves first"
+    );
 }
 
 /// **Saved work can be left without a question, and only saved work.**
@@ -350,11 +408,15 @@ fn saved_means_the_document_as_it_is_now_is_in_a_file() {
     let _guard = lock_globals();
     let port = start_test_server();
     open_deck(&corpus("one-title.pptx").to_string_lossy()).expect("the smoke fixture must open");
-    let says = |flag: &str| String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).contains(flag);
+    let says =
+        |flag: &str| String::from_utf8_lossy(&http_call(port, "GET", "/api/deck").1).contains(flag);
     let edit = || http_post(port, "/api/edit", r#"{"ops":[{"add_slide":{}}]}"#).0;
     let stage = || http_post(port, "/api/save", "").0;
     let write = |name: &str| {
-        let path = std::env::temp_dir().join(format!("xenon-saved-{}-{port}-{name}.pptx", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "xenon-saved-{}-{port}-{name}.pptx",
+            std::process::id()
+        ));
         let code = http_post(port, "/api/save/to", &path.to_string_lossy()).0;
         let _ = std::fs::remove_file(&path);
         code
@@ -369,5 +431,8 @@ fn saved_means_the_document_as_it_is_now_is_in_a_file() {
     assert_eq!(edit(), 200);
     assert!(says(r#""saved":false"#), "edited since");
     assert_eq!(write("b"), 200);
-    assert!(says(r#""saved":false"#), "what was written is the older document");
+    assert!(
+        says(r#""saved":false"#),
+        "what was written is the older document"
+    );
 }

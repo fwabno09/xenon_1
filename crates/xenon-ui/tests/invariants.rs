@@ -12,14 +12,26 @@ use xenon_ui::PAGE;
 #[test]
 fn no_feature_waits_on_a_browser_dialog() {
     for native in ["confirm(", "alert(", "prompt("] {
-        assert!(!PAGE.contains(native), "{native} can be switched off by the browser");
+        assert!(
+            !PAGE.contains(native),
+            "{native} can be switched off by the browser"
+        );
     }
     let part = |start: &str| {
-        let rest = PAGE.split(start).nth(1).unwrap_or_else(|| panic!("{start} is in the page"));
+        let rest = PAGE
+            .split(start)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{start} is in the page"));
         rest.split("\n}\n").next().expect("its body").to_string()
     };
-    for start in ["async function resetAllAsk() {", "async function clearRecents() {"] {
-        assert!(part(start).contains("await askUser({"), "{start} asks in the page");
+    for start in [
+        "async function resetAllAsk() {",
+        "async function clearRecents() {",
+    ] {
+        assert!(
+            part(start).contains("await askUser({"),
+            "{start} asks in the page"
+        );
     }
     // A slide is deleted at once, as in every editor: Undo brings it
     // back, so there is nothing to ask.
@@ -128,7 +140,6 @@ fn the_pages_scope_line_still_matches_what_the_page_can_actually_do() {
         // enforcing. The claim that replaced it is checked below,
         // against the endpoints, the same way every other positive
         // claim in this line is.
-
     ] {
         assert!(
             scope.contains(absent),

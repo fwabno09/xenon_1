@@ -200,7 +200,10 @@ pub(crate) fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> st
 /// Reads only, and is not the slide: the slide on screen is still the
 /// engine's own picture (VV-INV-1), and this image is editor chrome over
 /// it for as long as the crop is being changed.
-pub(crate) fn serve_picture_whole(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+pub(crate) fn serve_picture_whole(
+    stream: &mut TcpStream,
+    request: &http::Request,
+) -> std::io::Result<()> {
     let id = request.query.get("id").map_or("", String::as_str);
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return http::respond(

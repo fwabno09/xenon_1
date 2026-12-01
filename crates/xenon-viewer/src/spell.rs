@@ -81,16 +81,22 @@ impl Affix {
         if chars.len() < self.when.len() {
             return None;
         }
-        let from = if self.prefix { 0 } else { chars.len() - self.when.len() };
+        let from = if self.prefix {
+            0
+        } else {
+            chars.len() - self.when.len()
+        };
         for (&c, (none_of, set)) in chars.iter().skip(from).zip(&self.when) {
             if set.contains(c) == *none_of {
                 return None;
             }
         }
         if self.prefix {
-            word.strip_prefix(&self.strip).map(|rest| format!("{}{rest}", self.add))
+            word.strip_prefix(&self.strip)
+                .map(|rest| format!("{}{rest}", self.add))
         } else {
-            word.strip_suffix(&self.strip).map(|stem| format!("{stem}{}", self.add))
+            word.strip_suffix(&self.strip)
+                .map(|stem| format!("{stem}{}", self.add))
         }
     }
 }
@@ -126,7 +132,13 @@ fn parse_affixes(aff: &str) -> Vec<Affix> {
                     when.push((false, first.to_string()));
                 }
             }
-            let or_empty = |s: &str| if s == "0" { String::new() } else { s.to_string() };
+            let or_empty = |s: &str| {
+                if s == "0" {
+                    String::new()
+                } else {
+                    s.to_string()
+                }
+            };
             out.push(Affix {
                 prefix,
                 cross: cross.get(&(prefix, flag)).copied().unwrap_or(false),
@@ -210,7 +222,10 @@ impl Dictionary {
         }
         Self {
             words,
-            mistakes: KNOWN_MISTAKES.split(';').filter_map(|p| p.split_once('=')).collect(),
+            mistakes: KNOWN_MISTAKES
+                .split(';')
+                .filter_map(|p| p.split_once('='))
+                .collect(),
             common: COMMON.split_whitespace().map(|w| (w, ())).collect(),
             hyphen_parts: HYPHEN_PARTS.split_whitespace().map(|w| (w, ())).collect(),
         }
@@ -219,13 +234,15 @@ impl Dictionary {
     /// Whether `word` is in the dictionary with a capitalisation it allows:
     /// "paris" is wrong, while "Planet" and "PLANET" are both fine.
     fn listed(&self, word: &str) -> bool {
-        self.words.get(&word.to_ascii_lowercase()).is_some_and(|forms| {
-            is_all_caps(word)
-                || forms.iter().any(|f| {
-                    f.text == word
-                        || (is_title(word) && !f.text.chars().any(|c| c.is_ascii_uppercase()))
-                })
-        })
+        self.words
+            .get(&word.to_ascii_lowercase())
+            .is_some_and(|forms| {
+                is_all_caps(word)
+                    || forms.iter().any(|f| {
+                        f.text == word
+                            || (is_title(word) && !f.text.chars().any(|c| c.is_ascii_uppercase()))
+                    })
+            })
     }
 
     /// Whether `word` should be left without a red line. `hyphenated` says
@@ -241,21 +258,30 @@ impl Dictionary {
             return true;
         }
         for ending in ["'s", "'S"] {
-            if word.strip_suffix(ending).is_some_and(|base| self.listed(base)) {
+            if word
+                .strip_suffix(ending)
+                .is_some_and(|base| self.listed(base))
+            {
                 return true;
             }
         }
-        if word.strip_suffix('\'').is_some_and(|base| self.listed(base)) {
+        if word
+            .strip_suffix('\'')
+            .is_some_and(|base| self.listed(base))
+        {
             return true;
         }
-        if hyphenated && self.hyphen_parts.contains_key(word.to_ascii_lowercase().as_str()) {
+        if hyphenated
+            && self
+                .hyphen_parts
+                .contains_key(word.to_ascii_lowercase().as_str())
+        {
             return true;
         }
         // Short all-capitals words are acronyms, and a capital inside a
         // word is a name somebody coined (PowerPoint, GPUs).
         let caps = is_all_caps(&word);
-        (caps && word.len() <= 5)
-            || (!caps && word.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+        (caps && word.len() <= 5) || (!caps && word.chars().skip(1).any(|c| c.is_ascii_uppercase()))
     }
 
     /// Up to five replacements for `word`, best first, capitalised as it is.
@@ -334,7 +360,8 @@ impl Dictionary {
 /// `word` with its first letter in upper case.
 pub fn capitalised(word: &str) -> String {
     let mut c = word.chars();
-    c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
+    c.next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
 }
 
 /// How far a typed word is from a candidate, in the slips people make:
@@ -367,9 +394,19 @@ fn distance(typed: &[u8], want: &[u8], limit: f32) -> Option<f32> {
             } else {
                 1.1
             };
-            let extra = if i > 1 && typed[i - 2] == a { 0.65 } else { 1.0 };
-            let missed = if j > 1 && want[j - 2] == b { 0.65 } else { 0.95 };
-            let mut v = (back[j - 1] + swap).min(back[j] + extra).min(row[j - 1] + missed);
+            let extra = if i > 1 && typed[i - 2] == a {
+                0.65
+            } else {
+                1.0
+            };
+            let missed = if j > 1 && want[j - 2] == b {
+                0.65
+            } else {
+                0.95
+            };
+            let mut v = (back[j - 1] + swap)
+                .min(back[j] + extra)
+                .min(row[j - 1] + missed);
             if i > 1 && j > 1 && a == want[j - 2] && typed[i - 2] == b {
                 v = v.min(two_back[j - 2] + 0.7);
             }
@@ -394,9 +431,28 @@ mod tests {
     fn real_words_and_their_endings_are_accepted() {
         let d = dictionary();
         for word in [
-            "planet", "Planets", "PLANETS", "orbiting", "discovered", "happiest", "happiness",
-            "unhappy", "rereading", "Uranus", "Uranus's", "don't", "don\u{2019}t", "students'",
-            "I'm", "colder", "rotation", "atmosphere", "exoplanets", "NASA", "PowerPoint", "GPUs",
+            "planet",
+            "Planets",
+            "PLANETS",
+            "orbiting",
+            "discovered",
+            "happiest",
+            "happiness",
+            "unhappy",
+            "rereading",
+            "Uranus",
+            "Uranus's",
+            "don't",
+            "don\u{2019}t",
+            "students'",
+            "I'm",
+            "colder",
+            "rotation",
+            "atmosphere",
+            "exoplanets",
+            "NASA",
+            "PowerPoint",
+            "GPUs",
         ] {
             assert!(d.accepts(word, false), "{word} is spelled correctly");
         }
@@ -406,7 +462,16 @@ mod tests {
     #[test]
     fn misspellings_are_caught() {
         let d = dictionary();
-        for word in ["teh", "recieve", "planit", "definately", "Atmoshpere", "orbitting", "paris", "dont"] {
+        for word in [
+            "teh",
+            "recieve",
+            "planit",
+            "definately",
+            "Atmoshpere",
+            "orbitting",
+            "paris",
+            "dont",
+        ] {
             assert!(!d.accepts(word, false), "{word} is misspelled");
         }
     }
@@ -427,7 +492,11 @@ mod tests {
             ("distence", "distance"),
         ] {
             let got = d.suggest(typed);
-            assert_eq!(got.first().map(String::as_str), Some(meant), "{typed}: {got:?}");
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some(meant),
+                "{typed}: {got:?}"
+            );
         }
     }
 }

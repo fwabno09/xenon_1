@@ -8,9 +8,14 @@ use xenon_ui::PAGE;
 #[test]
 fn the_xenon_button_works_the_first_time() {
     let place = PAGE.split("function placePop(").nth(1).expect("placePop");
-    let place = place.split("
+    let place = place
+        .split(
+            "
 }
-").next().expect("its body");
+",
+        )
+        .next()
+        .expect("its body");
     assert!(place.contains("const below = full <= under || under >= over;"));
     assert!(PAGE.contains(r#"e.target.classList.contains("modal")"#));
 }
@@ -22,15 +27,33 @@ fn the_start_screen_offers_both_ways_in() {
     assert!(PAGE.contains(r#"id="start""#), "a start screen");
     assert!(PAGE.contains(r#"id="startOpen""#), "an open-a-deck choice");
     assert!(PAGE.contains(r#"id="startNew""#), "a create-a-deck choice");
-    assert!(PAGE.contains("/api/new"), "the create choice must call the endpoint");
+    assert!(
+        PAGE.contains("/api/new"),
+        "the create choice must call the endpoint"
+    );
     // The create path must land in the editor, not just open a deck.
     // The editor is the bar above the slide, which every open deck
     // has; a new one is pointed at it rather than at a side panel.
-    let new_deck = PAGE.split("async function newDeck()").nth(1).expect("newDeck");
-    let new_deck = new_deck.split("async function goHome()").next().expect("its body");
-    assert!(new_deck.contains("applyDeck(data)"), "a new deck is applied like any other");
-    assert!(new_deck.contains("Text box"), "and the user is told where to start");
-    assert!(PAGE.contains(r#"id="fmtBar""#), "the bar it points at exists");
+    let new_deck = PAGE
+        .split("async function newDeck()")
+        .nth(1)
+        .expect("newDeck");
+    let new_deck = new_deck
+        .split("async function goHome()")
+        .next()
+        .expect("its body");
+    assert!(
+        new_deck.contains("applyDeck(data)"),
+        "a new deck is applied like any other"
+    );
+    assert!(
+        new_deck.contains("Text box"),
+        "and the user is told where to start"
+    );
+    assert!(
+        PAGE.contains(r#"id="fmtBar""#),
+        "the bar it points at exists"
+    );
 }
 
 /// The home page is what the user asked for, held to the page: two

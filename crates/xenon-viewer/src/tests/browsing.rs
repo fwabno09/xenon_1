@@ -116,11 +116,23 @@ fn only_presentationml_extensions_are_offered_as_decks() {
 #[test]
 fn files_that_are_not_presentationml_are_refused_in_plain_words() {
     let gslides = unsupported_reason("Quarterly review.gslides").expect("a reason");
-    assert!(gslides.contains("Google Slides") && gslides.contains("paste the link"), "{gslides}");
-    assert!(unsupported_reason("OLD.PPT").expect("a reason").contains("before 2007"));
+    assert!(
+        gslides.contains("Google Slides") && gslides.contains("paste the link"),
+        "{gslides}"
+    );
+    assert!(unsupported_reason("OLD.PPT")
+        .expect("a reason")
+        .contains("before 2007"));
     assert!(unsupported_reason("talk.odp").is_some());
     assert!(unsupported_reason("talk.key").is_some());
-    for fine in ["deck.pptx", "deck.pptm", "show.ppsx", "template.potx", "notes.txt", "noextension"] {
+    for fine in [
+        "deck.pptx",
+        "deck.pptm",
+        "show.ppsx",
+        "template.potx",
+        "notes.txt",
+        "noextension",
+    ] {
         assert_eq!(unsupported_reason(fine), None, "{fine}");
     }
     // Every name the picker offers as a deck is one this does not refuse.
@@ -159,7 +171,14 @@ fn the_picker_lists_unopenable_presentations_with_the_reason() {
     assert!(others.contains(r#""name":"old.ppt""#), "{text}");
     assert!(others.contains(r#""name":"Plan.gslides""#), "{text}");
     assert!(others.contains("Google Slides"), "{text}");
-    assert!(!others.contains("notes.txt") && !others.contains("real.pptx"), "{text}");
+    assert!(
+        !others.contains("notes.txt") && !others.contains("real.pptx"),
+        "{text}"
+    );
     let decks = text.split(r#""decks":["#).nth(1).expect("decks");
-    assert!(decks.split(r#""others""#).next().expect("decks").contains("real.pptx"));
+    assert!(decks
+        .split(r#""others""#)
+        .next()
+        .expect("decks")
+        .contains("real.pptx"));
 }

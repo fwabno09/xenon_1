@@ -95,7 +95,10 @@ fn main() {
             y + dy
         ));
     }
-    println!("built {} move_shape op(s) from the engine's own hints", ops.len());
+    println!(
+        "built {} move_shape op(s) from the engine's own hints",
+        ops.len()
+    );
     if ops.is_empty() {
         println!("nothing to repair");
         return;
@@ -156,7 +159,10 @@ fn main() {
         let (repaired, loss) = engine.serialize().expect("serialize");
         std::fs::write(&out_path, &repaired).expect("write repaired deck");
         println!("wrote {out_path} ({} bytes)", repaired.len());
-        println!("loss summary: {}", loss.chars().take(200).collect::<String>());
+        println!(
+            "loss summary: {}",
+            loss.chars().take(200).collect::<String>()
+        );
     }
 
     println!(

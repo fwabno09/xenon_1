@@ -57,9 +57,8 @@ pub(crate) fn serve_model(stream: &mut TcpStream, request: &http::Request) -> st
 /// The engine is held just long enough to lay the text out; the checking
 /// is done after it is let go.
 pub(crate) fn serve_proof(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
-    let refuse = |stream: &mut TcpStream, body: &[u8]| {
-        http::respond(stream, 400, "application/json", body)
-    };
+    let refuse =
+        |stream: &mut TcpStream, body: &[u8]| http::respond(stream, 400, "application/json", body);
     let Some(slide) = request.query.get("n").and_then(|n| n.parse::<u32>().ok()) else {
         return refuse(stream, br#"{"error":"n must be a slide number"}"#);
     };
