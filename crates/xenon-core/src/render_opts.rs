@@ -39,7 +39,7 @@
 //! has never accepted those spellings from the CLI either.
 //!
 //! **Why the envelope walk below is not
-//! [`crate::model_view::extract_top_level_kind`] called with a different
+//! `crate::model_view::extract_top_level_kind` called with a different
 //! key.** That function hardcodes "the value must be a JSON string" at
 //! the point it recognizes its key, which is precisely the rule this
 //! module must *not* apply (a number is legal here). Generalizing it to
@@ -93,7 +93,7 @@ fn invalid_opts(stage: &str, reason: &str) -> XnError {
 /// **Duplicate `"scale"` keys: last one wins**, and the loop below keeps
 /// assigning on every match rather than short-circuiting on the first —
 /// the identical rule, for the identical reason, that
-/// [`crate::model_view::extract_top_level_kind`]'s own doc comment
+/// `crate::model_view::extract_top_level_kind`'s own doc comment
 /// records (this project's standing test-coverage rule names
 /// "overwriting an already-populated value" as a real, previously-missed
 /// bug class, so the behavior is chosen deliberately and pinned by a

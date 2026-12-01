@@ -258,7 +258,7 @@ pub(super) fn op_body_fields(
 }
 
 /// Last-wins field lookup — the identical rule
-/// [`crate::model_view::extract_top_level_raw`]'s own doc comment fixed
+/// `crate::model_view::extract_top_level_raw`'s own doc comment fixed
 /// for duplicate JSON object keys, applied here through
 /// [`crate::json::object_fields`]'s deliberately duplicate-preserving list.
 pub(super) fn last_field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {

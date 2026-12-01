@@ -133,7 +133,7 @@ impl Engine {
     /// `E_QUERY` when `query_json` names no `object_id` string field, or
     /// when `object_id` matches a real shape-tree node of a kind this
     /// slice does not answer (`p:pic`/`p:grpSp`/`p:graphicFrame` — see
-    /// [`crate::model_view::ShapeSearchResult::Unsupported`]'s own doc
+    /// [`crate::model_view::ShapeSearchResult::Unsupported`](crate::model_view::ShapeSearchResult::Unsupported)'s own doc
     /// comment). `E_UNKNOWN_OBJECT` when `object_id` matches no shape-tree
     /// node on any slide at all.
     pub(super) fn model_view_shape(&self, query_json: &str) -> Result<String, XnError> {

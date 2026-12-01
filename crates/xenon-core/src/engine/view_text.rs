@@ -28,7 +28,7 @@ impl Engine {
     /// slide, in presentation order, first `p:sp`/`p:cxnSp` node whose
     /// derived id matches; a real match of a different node kind is
     /// `E_QUERY`, "recognized but not covered by this slice", the same
-    /// posture [`crate::model_view::ShapeSearchResult::Unsupported`]'s own
+    /// posture [`crate::model_view::ShapeSearchResult::Unsupported`](crate::model_view::ShapeSearchResult::Unsupported)'s own
     /// doc comment already states) and the same slide->layout->master->
     /// theme chain, plus two chain inputs `"shape"` never needed:
     /// `master_raw` (the master's own **raw** tree — `p:txStyles` lives

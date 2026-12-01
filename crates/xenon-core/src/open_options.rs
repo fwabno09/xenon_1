@@ -187,7 +187,7 @@ fn narrow_usize(key: &str, value: u64) -> Result<usize, XnError> {
 /// `"limits"` object, or across two of them in the same envelope) therefore
 /// resolves to the **last** occurrence, and a ceiling named once leaves the
 /// other ten at their defaults. Both halves of that rule are deliberate —
-/// last-wins matches [`crate::model_view::extract_top_level_kind`]'s own
+/// last-wins matches `crate::model_view::extract_top_level_kind`'s own
 /// documented duplicate-key behavior (and every mainstream JSON decoder a
 /// caller is likely to have encoded with), and partial override is what
 /// makes `{"limits":{"max_parts":16}}` mean "tighten this one ceiling"

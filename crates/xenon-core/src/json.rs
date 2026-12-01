@@ -271,7 +271,7 @@ pub(crate) fn skip_value(chars: &[char], i: usize) -> Result<usize, String> {
 ///
 /// Elements come back as their own **source text** (`{"reset_all":{}}`,
 /// `"a string"`, `5`), not as any materialized value — the same posture
-/// [`crate::model_view::extract_top_level_raw`] already takes for object
+/// `crate::model_view::extract_top_level_raw` already takes for object
 /// field values, so a caller types each element itself (here, by handing it
 /// straight back to [`object_fields`]). The re-`chars()`-collect that costs
 /// at each nesting level is deliberate and bounded: these are
@@ -293,7 +293,7 @@ pub(crate) fn array_elements(json: &str) -> Result<Vec<String>, String> {
 /// document order, **duplicates included and in order** — resolving a
 /// repeated key is the caller's job, and every caller in this crate applies
 /// the same last-wins rule
-/// [`crate::model_view::extract_top_level_raw`]'s own doc comment already
+/// `crate::model_view::extract_top_level_raw`'s own doc comment already
 /// fixed for the single-key case. `json` must be exactly one object,
 /// optionally surrounded by insignificant whitespace, and nothing else.
 ///
