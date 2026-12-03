@@ -48,6 +48,70 @@ pub(crate) fn serve_model(stream: &mut TcpStream, request: &http::Request) -> st
     }
 }
 
+/// Ask the open document's engine something. `Ok(None)` means there was
+/// no engine to ask and the reason has already been sent as the response.
+fn ask_engine<T>(
+    stream: &mut TcpStream,
+    ask: impl FnOnce(&mut xenon_core::engine::Engine) -> T,
+) -> std::io::Result<Option<T>> {
+    let Ok(mut guard) = SESSION.lock() else {
+        http::respond(
+            stream,
+            500,
+            "application/json",
+            br#"{"error":"session lock poisoned"}"#,
+        )?;
+        return Ok(None);
+    };
+    let Some(session) = guard.as_mut() else {
+        http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"no deck open"}"#,
+        )?;
+        return Ok(None);
+    };
+    Ok(Some(ask(&mut session.engine)))
+}
+
+/// `GET /api/shapes?n=<slide>` -> **[`Engine::slide_shapes_json`](xenon_core::engine::Engine::slide_shapes_json),
+/// byte-for-byte**: the slide's own view and the view of every shape on
+/// it, in one answer.
+///
+/// The page asks this after every edit. It used to ask [`serve_model`]
+/// once for the slide and once more for each shape on it, which on a slide
+/// of thirty shapes was thirty-one requests before the selection could be
+/// drawn where the shape now was.
+pub(crate) fn serve_shapes(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let Some(slide) = request.query.get("n").and_then(|n| n.parse::<u32>().ok()) else {
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"n must be a slide number"}"#,
+        );
+    };
+    let Some(answered) = ask_engine(stream, |engine| engine.slide_shapes_json(slide))? else {
+        return Ok(());
+    };
+    match answered {
+        Ok(json) => http::respond(stream, 200, "application/json", json.as_bytes()),
+        Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// `GET /api/slides` -> **[`Engine::slides_json`](xenon_core::engine::Engine::slides_json),
+/// byte-for-byte**: the view of every slide, in order, in one answer --
+/// what the strip marks each slide with, and what a slide show plays
+/// between them.
+pub(crate) fn serve_slides(stream: &mut TcpStream) -> std::io::Result<()> {
+    let Some(json) = ask_engine(stream, xenon_core::engine::Engine::slides_json)? else {
+        return Ok(());
+    };
+    http::respond(stream, 200, "application/json", json.as_bytes())
+}
+
 /// `GET /api/proof?n=<slide>` -> the spelling and grammar mistakes on a
 /// slide, each with the boxes the engine drew those words in
 /// ([`proof::slide_json`]). Reads only: the document, the render cache and

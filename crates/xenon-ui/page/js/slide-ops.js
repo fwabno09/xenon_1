@@ -6,19 +6,20 @@ async function deleteSlide() {
   }
   if (typing || typingStop) await stopTyping();
   const wasAt = current;
-  const gone = await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide");
   // The slide that was here is gone, so there is no "stay where you
-  // were": clamp to whatever now occupies this position, or the new last.
-  await refreshDeck(Math.min(wasAt, slideCount - 1));
+  // were": whatever now occupies this position is shown, or the new last.
+  const gone = await postEdit({ ops: [{ delete_slide: { slide: current } }] }, "delete_slide", null,
+    { land: () => wasAt });
   if (gone) setStatus(`Slide ${wasAt + 1} deleted \u2014 Ctrl+Z brings it back`);
 }
 
 /// Copy the slide being viewed, and follow the copy.
 async function duplicateSlide() {
   const wasAt = current;
-  await postEdit({ ops: [{ duplicate_slide: { slide: current } }] }, "duplicate_slide");
+  if (typing || typingStop) await stopTyping();
   // The copy is inserted directly after the source, so that is where to go.
-  await refreshDeck(wasAt + 1);
+  await postEdit({ ops: [{ duplicate_slide: { slide: current } }] }, "duplicate_slide", null,
+    { land: () => wasAt + 1 });
 }
 
 /// Move the slide being viewed to `to` (0-based).
@@ -35,9 +36,9 @@ async function reorderSlide(from, to) {
     return;
   }
   if (typing || typingStop) await stopTyping();
-  const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide");
+  const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide", null,
+    { land: () => to });
   if (!done) return;
-  await showSlide(to);
   setStatus(`Slide moved to position ${to + 1} \u2014 Ctrl+Z puts it back`);
 }
 

@@ -17,11 +17,7 @@ async function sendTxn(ops, label, group) {
     return null;
   }
   logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
-  dirty = true;
-  savedCopy = false;
-  $("dirtyDot").hidden = false;
-  $("saveTop").classList.add("dirty");
-  stepTaken();
+  noteEdited();
   try { return JSON.parse(body); } catch (e) { return null; }
 }
 
@@ -113,14 +109,22 @@ async function stepHistory(back) {
   }
 }
 
-/// Redraw after `sendTxn` when no `postEdit` followed it.
+/// Redraw after `sendTxn` when no `postEdit` followed it: the slide's
+/// picture first, its shapes right behind, its thumbnail after.
 async function refreshAfterEdits() {
   // What was sent quietly was all on the slide being shown.
   staleThumbs([current]);
-  paintStrip();
-  await showSlide(current);
-  await loadShapes();
-  await refreshSlideFlags();
+  holdThumbs();
+  let shapes;
+  try {
+    const drawn = showSlide(current, { shapes: false });
+    shapes = loadShapes();
+    await drawn;
+  } finally {
+    releaseThumbs();
+  }
+  await shapes;
+  fetchDeckState().then((deck) => noteDeck(deck, ""));
 }
 
 /// Copy the selected shapes -- or, with nothing selected, this slide.
@@ -181,8 +185,7 @@ async function pasteSlide() {
     // being looked at" is.
     const to = current < src ? current + 1 : current;
     if (src === current || to === src) { paintStrip(); setStatus("That slide is already here"); return; }
-    await postEdit({ ops: [{ reorder_slide: { slide: src, to } }] }, "reorder_slide");
-    await refreshDeck(to);
+    await postEdit({ ops: [{ reorder_slide: { slide: src, to } }] }, "reorder_slide", null, { land: () => to });
     setStatus(`Slide moved: it is now slide ${to + 1}`);
     return;
   }
@@ -192,8 +195,7 @@ async function pasteSlide() {
   const to = current + 1;
   const ops = [{ duplicate_slide: { slide: src } }];
   if (src + 1 !== to) ops.push({ reorder_slide: { slide: src + 1, to } });
-  if (!(await postEdit({ ops }, "duplicate_slide"))) return;
-  await refreshDeck(to);
+  if (!(await postEdit({ ops }, "duplicate_slide", null, { land: () => to }))) return;
   setStatus(`Slide pasted as slide ${to + 1}`);
 }
 

@@ -40,12 +40,15 @@ const ROW_H = 64;
 const OVERSCAN = 6;
 
 // VV-REQ-10: "thumbnails requested lazily at <= 4 concurrent". The engine
-// takes `&mut self`, so the server serializes render calls anyway; an
-// unbounded fan-out would just pile requests behind each other and starve
-// the main view. SPEC-09 lists thumbnail cache eviction as an open question,
-// so nothing is evicted here -- the cache is dropped whole when a new deck
-// is opened.
-const THUMB_CONCURRENCY = 4;
+// takes `&mut self`, so the server draws one picture at a time whatever is
+// asked of it: several thumbnails in flight are drawn no sooner than one
+// after another would be, and all that asking for four at once did was
+// put four renders in front of whatever the user did next -- an edit made
+// while the strip was filling waited for all of them. One at a time, an
+// edit waits for at most the one being drawn. SPEC-09 lists thumbnail
+// cache eviction as an open question, so nothing is evicted here -- the
+// cache is dropped whole when a new deck is opened.
+const THUMB_CONCURRENCY = 1;
 const thumbCache = new Map();
 /// Slides whose held picture is out of date but still on screen, waiting
 /// for its replacement (`staleThumbs`).
@@ -56,6 +59,10 @@ const thumbVer = new Map();
 /// Counts every time ALL pictures were dropped (`dropThumbs`).
 let thumbGen = 0;
 const thumbQueue = [];
+/// How many pictures for the stage are being drawn right now. Thumbnails
+/// wait while there is one (`holdThumbs`): the engine draws one picture at
+/// a time, and the one being looked at goes first.
+let thumbHeld = 0;
 // Saving (Ctrl+S and automatically): declared up here so nothing that
 // runs while the page loads can reach them before they exist.
 let saveHereBusy = false;

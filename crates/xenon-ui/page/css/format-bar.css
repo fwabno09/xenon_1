@@ -14,7 +14,7 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46vw;
     background: transparent; border: 1px solid transparent; border-radius: 6px;
     padding: 3px 7px; margin-left: -4px; outline: none; field-sizing: content;
-    min-width: 4ch;
+    min-width: 4ch; flex: 0 1 auto;
   }
   #deckName[hidden] { display: none; }
   #deckName:hover { border-color: var(--line-2); }
@@ -39,23 +39,39 @@
      away from the slide, so the slide shrank when a text box was selected
      and grew back when typing began. Reported, and fixed here: the bar
      never wraps and its height is fixed, so the slide's size depends on
-     the window and nothing else. What does not fit scrolls sideways (the
-     mouse wheel scrolls it), with a fade at the edge where more is. */
+     the window and nothing else.
+
+     What does not fit scrolls sideways. Undo and Redo stay where they
+     are while it does; an arrow stands at each edge that has more past it
+     (the mouse wheel scrolls the bar too); and when something is selected
+     the bar brings that thing's own controls into view by itself
+     (`barFollowsSelection`), so in a narrow window the controls for what
+     was just clicked are the ones on screen. */
   #fmtBar {
     display: flex; align-items: center; gap: 2px; flex: none; flex-wrap: nowrap;
-    padding: 0 12px; height: 58px; box-sizing: border-box;
-    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    padding: 0 12px 0 0; height: 58px; box-sizing: border-box; position: relative;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-behavior: smooth;
     background: var(--panel); border-bottom: 1px solid var(--line);
   }
   #fmtBar::-webkit-scrollbar { display: none; }
-  #fmtBar.moreRight { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent);
-                      mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); }
-  #fmtBar.moreLeft { -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px);
-                     mask-image: linear-gradient(90deg, transparent, #000 40px); }
-  #fmtBar.moreLeft.moreRight {
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
-    mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent);
+  /* The bar's own left margin is inside this group, so that nothing shows
+     in it as the rest scrolls underneath. */
+  #fmtBar > #fgHistory {
+    position: sticky; left: 0; z-index: 2; padding-left: 12px; align-self: stretch;
+    background: var(--panel);
   }
+  #fmtBar.moreLeft > #fgHistory { box-shadow: 12px 0 12px -10px rgba(0, 0, 0, .8); }
+  #fmtBar button.barEdge {
+    position: sticky; z-index: 3; flex: none; align-self: stretch; width: 26px; min-width: 26px;
+    height: auto; padding: 0; border: 0; border-radius: 0; box-shadow: none; transform: none;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--panel); color: var(--ink);
+  }
+  #fmtBar button.barEdge:hover { background: var(--panel-3); }
+  #fmtBar button.barEdge[hidden] { display: none; }
+  #fmtBar button.barEdge svg.i { width: 15px; height: 15px; margin: 0; stroke-width: 2.2; }
+  #barBack { margin-right: -26px; border-right: 1px solid var(--line-2) !important; }
+  #barMore { right: 0; margin-left: -26px; border-left: 1px solid var(--line-2) !important; box-shadow: -12px 0 12px -10px rgba(0, 0, 0, .8) !important; }
   #fmtBar[hidden] { display: none; }
   #fmtBar .sp { flex: 1; }
   #fmtBar > * { flex: none; }

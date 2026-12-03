@@ -5,7 +5,7 @@ const ICON_FOR = {
   '#askCancel': "close", '#askOk': "check", '#askOther': "exit",
   '#saveTop': "save", '#saveBtn': "save", '#verifyBtn': "verify", '#presentBtn': "present", '#browseBtn': "open",
   '#openBtn': "open", '#pickGo': "open", '#gOpen': "open", '#aboutBtn': "help", '#startAbout': "help",
-  '#fbUndo': "undo", '#fbRedo': "redo", '#saveState': "check", '#insImage': "picture",
+  '#fbUndo': "undo", '#fbRedo': "redo", '#barBack': "prev", '#barMore': "next", '#saveState': "check", '#insImage': "picture",
   '#fbInsert': "insert", '#toolText': "textbox", '#fbEdit': "edit", '#fbThemes': "themes", '#optSlide': "slide",
   '#tabSlide': "slide", '#optShape': "shape", '#tabShape': "shape", '#optText': "text", '#tabText': "text",
   '#fbBg': "background", '#fbFill': "fill", '#applyFill': "fill", '#fbLine': "outline", '#applyLine': "outline",

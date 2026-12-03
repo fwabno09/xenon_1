@@ -138,7 +138,17 @@ function requestThumb(i) {
   pumpThumbs();
 }
 
+/// Thumbnails wait until `releaseThumbs`: the stage's own picture is about
+/// to be asked for, and it is drawn first.
+function holdThumbs() { thumbHeld++; }
+
+function releaseThumbs() {
+  thumbHeld = Math.max(0, thumbHeld - 1);
+  pumpThumbs();
+}
+
 function pumpThumbs() {
+  if (thumbHeld > 0) return;
   while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length > 0) {
     const i = thumbQueue.shift();
     if ((thumbCache.has(i) && !thumbStale.has(i)) || thumbInFlight.has(i)) continue;

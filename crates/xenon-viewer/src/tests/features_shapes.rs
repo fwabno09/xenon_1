@@ -64,8 +64,9 @@ fn a_slide_is_dragged_to_its_place_in_the_strip() {
         "if (Math.hypot(d.x - d.x0, d.y - d.y0) < STRIP_DRAG_START_PX) return;",
         "const to = stripTargetFor(stripGapAt(d.y), d.from);",
         "return gap > from ? gap - 1 : gap;",
-        "if (moved) permuteThumbs(moved.from, moved.to);",
-        r#"const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide");"#,
+        "permuteThumbs(moved.from, moved.to);",
+        r#"const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide", null,"#,
+        "{ land: () => to });",
         "<td>Drag a slide</td>",
     ] {
         assert!(UI_HTML.contains(needle), "missing: {needle}");
@@ -409,7 +410,11 @@ fn a_picture_can_be_selected_moved_and_resized() {
         .split("async function loadShapes() {")
         .nth(1)
         .expect("loadShapes");
-    assert!(load.contains(r#"JSON.stringify({ kind: "shape", object_id: s.id })"#));
+    assert!(
+        load.contains(r#"await fetch("/api/shapes?n=" + slide)"#),
+        "one answer for the whole slide, every kind of shape in it"
+    );
+    assert!(UI_HTML.contains("flat = (answer.shapes || []).map(shapeRowOf);"));
     let paint = UI_HTML
         .split("function paintOverlay() {")
         .nth(1)

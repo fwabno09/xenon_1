@@ -19,6 +19,7 @@ mod style_lifecycle;
 mod text_props;
 mod transaction;
 mod verify;
+mod view_editor;
 mod views_after_edit;
 mod visibility_transitions;
 

@@ -29,58 +29,83 @@ function startRenderTicker(seq, n, total) {
   }, 250);
 }
 
-async function showSlide(n) {
+/// Show slide `n`. Turning to another slide puts away what belonged to the
+/// one being left; drawing the same slide again (after an edit) changes
+/// its picture and nothing else. `opts.turned` says the slide at `n` is a
+/// different slide from the one that was there (the one before it was
+/// deleted, say), and `opts.shapes === false` that the caller reads the
+/// slide's shapes itself.
+async function showSlide(n, opts) {
   if (cropping) finishCrop(true);
   if (slideCount === 0) return;
   const was = current;
   current = Math.max(0, Math.min(n, slideCount - 1));
-  const movedSlide = was !== current;
+  const movedSlide = was !== current || !!(opts && opts.turned);
   // Typing belongs to a shape on the slide being left: send it and put the
   // field away before anything about that slide is forgotten. (`stopTyping`
   // takes the field down at once; only the sending waits.)
   if (movedSlide && typing) stopTyping();
+  // The stage's picture is drawn before any thumbnail: the engine draws
+  // one picture at a time, and this is the one being looked at.
+  holdThumbs();
+  try {
+    bringThumbIntoView(current);
+    paintStrip();
+    $("counter").textContent = `${current + 1} / ${slideCount}`;
+    paintSlideControls();
+    $("prevBtn").disabled = current === 0;
+    $("nextBtn").disabled = current === slideCount - 1;
+    if (movedSlide) leaveSlide(!(opts && opts.shapes === false));
+    await drawSlide(!movedSlide);
+  } finally {
+    releaseThumbs();
+  }
+}
 
-  const top = current * thumbH;
+/// Scroll the strip just far enough that slide `n`'s row is in it.
+function bringThumbIntoView(n) {
+  const top = n * thumbH;
   const strip = $("strip");
   if (top < strip.scrollTop) strip.scrollTop = top;
   else if (top + thumbH > strip.scrollTop + strip.clientHeight) {
     strip.scrollTop = top + thumbH - strip.clientHeight;
   }
-  paintStrip();
+}
 
-  $("counter").textContent = `${current + 1} / ${slideCount}`;
-  paintSlideControls();
-  $("prevBtn").disabled = current === 0;
-  $("nextBtn").disabled = current === slideCount - 1;
+/// The shape tree belongs to a slide, so moving slides invalidates it and
+/// any selection into it. Cleared at once rather than after the render, so
+/// no stale outline is ever painted over a new slide.
+function leaveSlide(readShapes) {
+  slideShapes = [];
+  shapesAsked = false;
+  picked.clear();
+  selectedId = null;
+  selectedShape = null;
+  selectedText = null;
+  $("sel").hidden = true;
+  $("overlay").replaceChildren();
+  forgetProof();
+  closePalette();
+  closeMenu();
+  syncBar();
+  if (readShapes) loadShapes();
+}
 
-  // The shape tree belongs to a slide, so moving slides invalidates it and
-  // any selection into it. Cleared synchronously here rather than after the
-  // render, so no stale outline is ever painted over a new slide.
-  if (movedSlide) {
-    slideShapes = [];
-    shapesAsked = false;
-    picked.clear();
-    selectedId = null;
-    selectedShape = null;
-    selectedText = null;
-    $("sel").hidden = true;
-    $("overlay").replaceChildren();
-    forgetProof();
-    closePalette();
-    closeMenu();
-    syncBar();
-    loadShapes();
-  }
-
+/// Ask the engine for the picture of the slide being shown and put it on
+/// the stage. `refresh` is the SAME slide being drawn again, after an
+/// edit, as against another slide being turned to: it says nothing in the
+/// status line while it waits.
+///
+/// Either way the new picture takes the old one's place in a single step:
+/// it is decoded before it is shown, and the old one stays up until then.
+/// A slide used to fade up from nothing each time, which between two
+/// slides is a flash of the empty stage -- a blink, on every turn.
+async function drawSlide(refresh) {
   const img = $("slide");
   const err = $("slideErr");
   err.style.display = "none";
-  // The SAME slide being drawn again -- after an edit -- as against a
-  // different slide being turned to. The first must not look like the
-  // second: no "rendering" notice, no fade, the new picture simply in the
-  // old one's place.
-  const refresh = !movedSlide && !img.hidden && !!img.dataset.url;
-  if (!refresh) setStatus(`Slide ${current + 1} of ${slideCount} \u2014 rendering\u2026`);
+  const quiet = refresh && !img.hidden && !!img.dataset.url;
+  if (!quiet) setStatus(`Slide ${current + 1} of ${slideCount} \u2014 rendering\u2026`);
 
   // Fetched rather than assigned straight to img.src so a render error can
   // show the engine's real error-0.1 record instead of a broken-image icon.
@@ -92,29 +117,16 @@ async function showSlide(n) {
     if (seq !== slideSeq) return;
     if (!res.ok) {
       const detail = await res.text();
+      if (seq !== slideSeq) return;
       img.hidden = true;
       err.style.display = "block";
       err.textContent = detail;
       setStatus(`Slide ${current + 1} of ${slideCount} \u2014 could not be drawn`);
       return;
     }
-    const blob = await res.blob();
-    if (seq !== slideSeq) return;
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(await res.blob());
+    if (seq !== slideSeq || !(await pictureReady(url, seq))) { URL.revokeObjectURL(url); return; }
     const old = img.dataset.url;
-    if (refresh) {
-      // Decoded before it is shown, so that the new picture takes the old
-      // one's place in a single step. The old picture stays up meanwhile.
-      const ready = new Image();
-      ready.src = url;
-      // With a limit: a page that is not being painted (a hidden pane, a
-      // minimised window) may NEVER settle decode(), and everything after
-      // an edit waits on this. An edit must not wait on a picture.
-      try {
-        await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);
-      } catch (e) { /* shown anyway */ }
-      if (seq !== slideSeq) { URL.revokeObjectURL(url); return; }
-    }
     img.dataset.url = url;
     img.src = url;
     // The old picture's address is given up once the new one is showing.
@@ -122,35 +134,33 @@ async function showSlide(n) {
     img.alt = `Slide ${current + 1}`;
     img.hidden = false;
     $("canvasWrap").hidden = false;
-    if (!refresh) {
-      // Restart the fade-up, for a slide that was turned to. A CSS
-      // animation runs once per element, and this <img> is reused for
-      // every slide, so swapping `src` alone would animate the first
-      // slide and nothing after it. Removing the class, forcing a reflow
-      // by reading a layout property, then re-adding it is the one way to
-      // retrigger without recreating the element.
-      //
-      // NOT after an edit: the slide fading up again every time something
-      // on it was changed is the blink that was reported.
-      img.classList.remove("in");
-      void img.offsetWidth;
-      img.classList.add("in");
-    }
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
-    // asserting a budget.
-    // The round-trip time is still measured and still available -- on
-    // the status line's tooltip, where it does not compete with the
-    // one fact a reader wants from a status line.
+    // asserting a budget -- on the status line's tooltip, where it does
+    // not compete with the one fact a reader wants from a status line.
     const ms = Math.round(performance.now() - t0);
     setStatus(`Slide ${current + 1} of ${slideCount}`);
     statusEl.title = `Rendered by the engine in ${ms} ms`;
   } catch (e) {
-    setStatus("Could not draw the slide: " + e);
+    if (seq === slideSeq) setStatus("Could not draw the slide: " + e);
   } finally {
-    // Only this render's own ticker: a newer showSlide may already have
+    // Only this render's own ticker: a newer one may already have
     // superseded us and started its own.
     stopRenderTicker(seq);
   }
 }
 
+/// Wait until the picture at `url` can be shown without a gap, and say
+/// whether it is still the one wanted (`seq`).
+///
+/// With a limit: a page that is not being painted (a hidden pane, a
+/// minimised window) may NEVER settle decode(), and everything after an
+/// edit waits on this. An edit must not wait on a picture.
+async function pictureReady(url, seq) {
+  const ready = new Image();
+  ready.src = url;
+  try {
+    await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);
+  } catch (e) { /* shown anyway */ }
+  return seq === slideSeq;
+}

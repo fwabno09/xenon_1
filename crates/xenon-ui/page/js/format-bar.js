@@ -12,14 +12,51 @@ function setBar(id, hex) {
 /// them). Their position, order and the rest are still the bar's.
 const NO_FILL_KINDS = ["pic", "grpSp", "graphicFrame"];
 
-/// Mark which edges of the format bar have more controls past them, for
-/// the fade that says so. The bar is one fixed row and scrolls sideways
-/// when what it shows is wider than the window (see its stylesheet).
+/// Mark which edges of the format bar have more controls past them, and
+/// show the arrow at each edge that does. The bar is one fixed row and
+/// scrolls sideways when what it shows is wider than the window (see its
+/// stylesheet).
 function paintBarEdges() {
   const bar = $("fmtBar");
   const over = bar.scrollWidth - bar.clientWidth > 1;
-  bar.classList.toggle("moreLeft", over && bar.scrollLeft > 1);
-  bar.classList.toggle("moreRight", over && bar.scrollLeft < bar.scrollWidth - bar.clientWidth - 1);
+  const left = over && bar.scrollLeft > 1;
+  const right = over && bar.scrollLeft < bar.scrollWidth - bar.clientWidth - 1;
+  bar.classList.toggle("moreLeft", left);
+  bar.classList.toggle("moreRight", right);
+  $("barBack").hidden = !left;
+  $("barMore").hidden = !right;
+  // The left arrow stands just past Undo and Redo, which do not scroll.
+  $("barBack").style.left = $("fgHistory").offsetWidth + "px";
+}
+
+/// What the bar is showing controls FOR: nothing, a shape, text being
+/// typed. The bar moves by itself only when this changes.
+let barShows = "";
+
+/// In a window too narrow for the whole bar, bring the controls of what
+/// was just selected into view, right after Undo and Redo -- and when the
+/// selection goes, go back to the start. A bar that stayed where it was
+/// showed Insert and Themes to someone who had just clicked a text box,
+/// with the font and the colours out of sight past the right-hand edge.
+function barFollowsSelection() {
+  const bar = $("fmtBar");
+  const lead = ["fgShape", "fgText", "fgArrange"].map($).find((g) => !g.hidden);
+  const shows = bar.classList.contains("textMode") ? "typing" : lead && selectedId ? lead.id : "";
+  if (shows === barShows) return;
+  barShows = shows;
+  let to = 0;
+  if (shows && shows !== "typing") {
+    // Past Undo and Redo, and past the arrow that will stand beside them.
+    const past = $("fgHistory").getBoundingClientRect().right + 26;
+    to = Math.max(0, bar.scrollLeft + lead.getBoundingClientRect().left - past);
+  }
+  if (Math.abs(to - bar.scrollLeft) > 1) bar.scrollTo({ left: to });
+}
+
+/// Scroll the bar one screenful of controls towards `way` (-1 or 1).
+function pageBar(way) {
+  const bar = $("fmtBar");
+  bar.scrollBy({ left: way * Math.max(120, bar.clientWidth - $("fgHistory").offsetWidth - 60) });
 }
 
 function syncBar() {
@@ -35,9 +72,10 @@ function syncBar() {
   const textMode = !!typing;
   if (frameEl) paintFrame();
   $("fmtBar").classList.toggle("textMode", textMode);
-  // Which controls show changes how wide the bar is: re-mark its edges
-  // once this update has been laid out.
-  setTimeout(paintBarEdges, 0);
+  // Which controls show changes how wide the bar is: once this update has
+  // been laid out, bring the selection's controls into view and re-mark
+  // the bar's edges.
+  setTimeout(() => { barFollowsSelection(); paintBarEdges(); }, 0);
   $("fgInsert").hidden = textMode;
   $("optSlide").hidden = textMode;
   $("fbThemes").hidden = textMode;

@@ -13,9 +13,6 @@
     max-width: 100%; max-height: max(80px, calc(100cqh - 52px)); border-radius: 4px;
     box-shadow: var(--sh-3), 0 0 0 1px rgba(255, 255, 255, .05);
   }
-  /* Each slide fades up as it lands, so paging reads as movement
-     instead of as the picture being swapped out from under you. On the
-     CLASS, not on #slide itself: the element is reused across slides,
-     and showSlide retriggers this by removing and re-adding it. */
-  #slide.in { animation: slideIn .2s var(--ease) both; }
-  @keyframes slideIn { from { opacity: 0; transform: translateY(4px) scale(.995); } to { opacity: 1; transform: none; } }
+  /* No fade as a slide lands: its picture is decoded first and takes the
+     last one's place in one step (see `drawSlide`). Fading up from nothing
+     showed the empty stage between two slides. */

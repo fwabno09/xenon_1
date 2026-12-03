@@ -1,74 +1,45 @@
-/// Flatten the shape tree /api/model returns for a slide. Group children are
-/// nested in the engine's answer and are individually addressable, so they
-/// are listed individually here (indented by depth) rather than hidden
-/// inside their parent.
-function flattenShapes(list, depth, out) {
-  for (const node of list || []) {
-    out.push({ id: node.object_id, kind: node.node_kind, depth });
-    if (node.children) flattenShapes(node.children, depth + 1, out);
-  }
-  return out;
-}
-
+/// Read the shapes of the slide being shown: which there are, where each
+/// one is, and what it is.
+///
+/// One request (`/api/shapes`), answered by the engine with its own
+/// "slide" view and the "shape" view of every shape on the slide. This
+/// runs after every edit, and it used to be one request for the slide and
+/// one more for each shape on it, four at a time: on a full slide the
+/// selection waited on dozens of round trips before it could be drawn
+/// where the shape now was.
 async function loadShapes() {
   // Read whenever a deck is open, not only with the panel up: picking a
   // shape on the slide is how the format bar knows what to offer.
   if (slideCount === 0) return;
   const seq = ++shapeSeq;
-  $("shapeList").replaceChildren(textNode("div", "hint", "reading the model…"));
+  const slide = current;
   $("shapeNote").textContent = "";
 
   let flat;
   try {
-    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: current })));
+    const res = await fetch("/api/shapes?n=" + slide);
     const body = await res.text();
     if (seq !== shapeSeq) return;
     if (!res.ok) {
       $("shapeList").replaceChildren(textNode("div", "hint warn", body));
       return;
     }
-    flat = flattenShapes(JSON.parse(body).shapes, 0, []);
+    const answer = JSON.parse(body);
+    flat = (answer.shapes || []).map(shapeRowOf);
+    noteSlideView(slide, answer.slide);
   } catch (e) {
     if (seq !== shapeSeq) return;
     $("shapeList").replaceChildren(textNode("div", "hint warn", "model query failed: " + e));
     return;
   }
 
-  // Ask the engine about each shape. Capped like the thumbnail fan-out and
-  // for the same reason: the engine is one `&mut self`, so an unbounded
-  // fan-out only queues -- and these queries queue behind whatever renders
-  // are already in flight, which on a first open is the main slide plus four
-  // thumbnails. On a real deck that is several seconds before the last
-  // answer arrives.
-  //
-  // So the list is painted after **every batch**, not once at the end. A
-  // static "reading the model…" for six seconds is indistinguishable from a
-  // hang; rows appearing four at a time, with a count of how many are still
-  // outstanding, is the same wait made legible. It is the same reasoning the
-  // verify panel already applies to its own long call.
   slideShapes = flat;
   shapesAsked = true;
-  let resolved = 0;
-  for (let i = 0; i < flat.length; i += 4) {
-    const batch = flat.slice(i, i + 4);
-    await Promise.all(batch.map(async (s) => {
-      try {
-        const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "shape", object_id: s.id })));
-        const body = await res.text();
-        if (res.ok) { s.info = JSON.parse(body); s.readable = true; }
-        else { s.readable = false; s.why = body; }
-      } catch (e) { s.readable = false; s.why = String(e); }
-    }));
-    if (seq !== shapeSeq) return;
-    resolved += batch.length;
-    paintShapeList(resolved < flat.length ? flat.length - resolved : 0);
-    paintOverlay();
-  }
-  if (seq !== shapeSeq) return;
-
   paintShapeList();
   paintOverlay();
-  await loadProof();
+  // The spelling and grammar lines are read after the shapes and are not
+  // waited for: nothing that follows an edit depends on them.
+  loadProof();
   // Awaited, so `postEdit` really has settled when it returns. Firing this
   // and returning left a window in which the transaction had been applied,
   // the dirty flag cleared, and the run boxes still showing the pre-edit
@@ -84,6 +55,21 @@ async function loadShapes() {
   } else if (selectedId) await selectShape(selectedId, true);
 }
 
+/// One entry of the engine's answer as the page keeps a shape: its id,
+/// its element name, how deep in groups it sits, and the engine's "shape"
+/// view of it -- or, for a shape that view refuses, the refusal.
+function shapeRowOf(row) {
+  const s = { id: row.object_id, kind: row.node_kind, depth: row.depth };
+  if (row.shape) {
+    s.info = row.shape;
+    s.readable = true;
+  } else {
+    s.readable = false;
+    s.why = row.refused ? JSON.stringify(row.refused) : "the engine declined to describe this shape";
+  }
+  return s;
+}
+
 /// The engine reports a node's XML element name; the panel shows the
 /// word a person would use for it.
 const KIND_LABELS = {
@@ -92,14 +78,38 @@ const KIND_LABELS = {
 };
 function kindLabel(kind) { return KIND_LABELS[kind] || kind; }
 
+/// What a person would call shape `s`: not the name the file gives it
+/// ("Google Shape;57;p15"), which is nobody's word for anything.
+function plainName(s) {
+  const frame = s.info && s.info.frame;
+  if (frame === "table") return "Table";
+  if (frame === "chart") return "Chart";
+  if (frame === "diagram") return "Diagram";
+  if (s.kind === "pic") return "Picture";
+  if (s.kind === "grpSp") return "Group";
+  if (s.kind === "graphicFrame") return "Object";
+  const preset = s.info && s.info.geometry ? s.info.geometry.preset : null;
+  if (s.kind === "cxnSp" || isStraightLine({ preset })) return "Line";
+  return s.info && s.info.has_text ? "Text box" : "Shape";
+}
+
+/// The status line for a shape that was just selected: what it is, and
+/// the one thing to do next that is not obvious from looking at it.
+function selectedSaying(s) {
+  const name = plainName(s);
+  if (s.kind === "pic" && s.depth === 0) return `${name} selected — double-click it to crop`;
+  if (s.kind === "sp" && name !== "Line") return `${name} selected — click it again to type`;
+  if (s.kind === "grpSp") return `${name} selected — double-click a piece of it to type there`;
+  return `${name} selected`;
+}
+
 function shapeLabel(s) {
   if (s.info && s.info.name) return s.info.name;
   return `${kindLabel(s.kind)} ${s.id.slice(0, 6)}`;
 }
 
-/// `pending` is how many shapes the engine has not answered for yet; the
-/// note says so rather than leaving the list looking complete when it is not.
-function paintShapeList(pending) {
+/// The list of the slide's shapes in the Shape dropdown.
+function paintShapeList() {
   const list = $("shapeList");
   if (slideShapes.length === 0) {
     list.replaceChildren(textNode("div", "hint", shapesAsked
@@ -110,18 +120,12 @@ function paintShapeList(pending) {
   }
   const rows = slideShapes.map((s) => {
     const b = document.createElement("button");
-    // Three states, not two: answered, refused, and not-asked-yet. Treating
-    // the third as "refused" (which `!s.readable` alone does, since it is
-    // `undefined` before the query returns) would flash a false "read-only
-    // here" on every shape during the incremental paint.
-    const asked = s.readable !== undefined;
-    b.className = "shapeRow" + (!asked || s.readable ? "" : " locked");
+    b.className = "shapeRow" + (s.readable ? "" : " locked");
     b.setAttribute("aria-pressed", String(s.id === selectedId));
     b.style.marginLeft = (s.depth * 12) + "px";
     const hidden = !!(s.info && s.info.hidden);
     if (hidden) b.classList.add("isHidden");
-    const kind = kindLabel(s.kind) + (!asked ? " · loading…" : s.readable ? "" : " · view only")
-      + (hidden ? " · hidden" : "");
+    const kind = kindLabel(s.kind) + (s.readable ? "" : " \u00b7 view only") + (hidden ? " \u00b7 hidden" : "");
     b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
     b.dataset.id = s.id;
     b.addEventListener("click", (e) => {
@@ -140,13 +144,6 @@ function paintShapeList(pending) {
   }
   paintGroupSet();
 
-  if (pending) {
-    $("shapeNote").className = "hint";
-    $("shapeNote").textContent =
-      `${slideShapes.length} item${slideShapes.length === 1 ? "" : "s"} on this slide; `
-      + `loading ${pending}\u2026`;
-    return;
-  }
   const locked = slideShapes.filter((s) => !s.readable).length;
   $("shapeNote").className = locked ? "hint warn" : "hint";
   const n = slideShapes.length;
@@ -320,6 +317,7 @@ async function pickShape(id, quiet) {
   const head = $("selHead");
   head.className = "hint";
   if (!s) { head.textContent = "This shape is no longer on the slide"; return; }
+  if (!quiet) setStatus(selectedSaying(s));
 
   if (!s.readable) {
     // The engine's own refusal, verbatim -- not a viewer paraphrase of it.
@@ -392,6 +390,5 @@ async function pickShape(id, quiet) {
   } catch (e) {
     if (selectedId === id) { $("textWrap").hidden = false; setRunEditors(null, String(e)); }
   }
-  if (!quiet) setStatus(`Selected: ${shapeLabel(s)}`);
 }
 

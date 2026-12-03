@@ -24,6 +24,41 @@ function staleThumbs(indices) {
   }
 }
 
+/// Slides were added, removed or put in another order. Every picture that
+/// is still a picture of a slide in the deck goes to where that slide now
+/// is, and only what is new or was changed is drawn -- the strip used to
+/// go blank and fill up again each time a slide was added or deleted.
+///
+/// `before` and `after` are the slides' marks (`slideFlags`) on either
+/// side of the change: a slide is the same slide when its id is. Which of
+/// the pictures carried over are out of date is the caller's to say
+/// (`staleThumbs`).
+function rekeyThumbs(before, after) {
+  const was = new Map();
+  before.forEach((f, i) => { if (f && f.id) was.set(f.id, i); });
+  const cache = new Map(), ver = new Map(), stale = new Set(), kept = new Set();
+  after.forEach((f, j) => {
+    const i = f && f.id ? was.get(f.id) : undefined;
+    if (i === undefined || !thumbCache.has(i)) return;
+    cache.set(j, thumbCache.get(i));
+    kept.add(thumbCache.get(i));
+    ver.set(j, thumbVer.get(i) || 0);
+    if (thumbStale.has(i)) stale.add(j);
+  });
+  for (const url of thumbCache.values()) if (!kept.has(url)) URL.revokeObjectURL(url);
+  thumbCache.clear();
+  thumbVer.clear();
+  thumbStale.clear();
+  for (const [j, url] of cache) thumbCache.set(j, url);
+  for (const [j, v] of ver) thumbVer.set(j, v);
+  for (const j of stale) thumbStale.add(j);
+  // Pictures being drawn were asked for by position, and the positions
+  // now name other slides: they are let go.
+  thumbQueue.length = 0;
+  thumbInFlight.clear();
+  thumbGen++;
+}
+
 function applyDeck(state) {
   dropThumbs();
   if (!state.open) {
@@ -74,6 +109,7 @@ function applyDeck(state) {
   paintStrip();
   slideFlags = [];
   showSlide(0);
+  readTheme(state);
   refreshSlideFlags();
   setStatus(`${state.slide_count} slide${state.slide_count === 1 ? "" : "s"}`);
   $("nav").hidden = false;

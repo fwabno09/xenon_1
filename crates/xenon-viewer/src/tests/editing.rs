@@ -34,6 +34,57 @@ fn served_model_view_is_the_engines_own_answer_verbatim() {
     );
 }
 
+/// **After an edit the page asks twice, not once per shape.**
+/// `/api/shapes` is the slide's view with the view of every shape on it,
+/// and `/api/slides` every slide's view: each the engine's own joined
+/// answer ([`Engine::slide_shapes_json`](xenon_core::engine::Engine::slide_shapes_json),
+/// [`Engine::slides_json`](xenon_core::engine::Engine::slides_json)), byte
+/// for byte. A slide of thirty shapes used to cost thirty-one requests
+/// before the selection could be drawn where a moved shape now was.
+#[test]
+fn a_slide_and_its_shapes_are_served_as_the_engines_one_answer() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    open_deck(&corpus("anim-media.pptx").to_string_lossy()).expect("a deck with pictures");
+
+    let (code, served) = http_call(port, "GET", "/api/shapes?n=0");
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&served));
+    let (direct, every) = {
+        let mut guard = SESSION.lock().expect("session lock");
+        let session = guard.as_mut().expect("an open session");
+        (
+            session
+                .engine
+                .slide_shapes_json(0)
+                .expect("the first slide"),
+            session.engine.slides_json(),
+        )
+    };
+    assert_eq!(String::from_utf8_lossy(&served), direct);
+    assert!(
+        direct
+            .matches(r#""node_kind":"pic","depth":0,"shape":{"#)
+            .count()
+            >= 2,
+        "the fixture's pictures are described, each in the one answer: {direct}"
+    );
+
+    let (code, served) = http_call(port, "GET", "/api/slides");
+    assert_eq!(code, 200);
+    assert_eq!(String::from_utf8_lossy(&served), every);
+
+    // A slide that is not there is refused in the engine's own words, and
+    // a request that names no slide in the server's.
+    let (code, refused) = http_call(port, "GET", "/api/shapes?n=999");
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&refused).contains(r#""name":"E_RANGE""#));
+    assert_eq!(http_call(port, "GET", "/api/shapes").0, 400);
+
+    close_session().expect("close");
+    assert_eq!(http_call(port, "GET", "/api/shapes?n=0").0, 400);
+    assert_eq!(http_call(port, "GET", "/api/slides").0, 400);
+}
+
 /// A query the engine refuses comes back as the engine's own `error-0.1`
 /// record, not a viewer paraphrase.
 #[test]

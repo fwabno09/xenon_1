@@ -15,7 +15,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::document::{serve_edit, serve_model, serve_proof};
+use crate::document::{serve_edit, serve_model, serve_proof, serve_shapes, serve_slides};
 use crate::files::{
     serve_browse, serve_recent_clear, serve_recent_list, serve_recent_remove, serve_recent_thumb,
 };
@@ -182,6 +182,8 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/api/recent/remove") => serve_recent_remove(stream, &request),
         ("POST", "/api/recent/clear") => serve_recent_clear(stream),
         ("GET", "/api/model") => serve_model(stream, &request),
+        ("GET", "/api/shapes") => serve_shapes(stream, &request),
+        ("GET", "/api/slides") => serve_slides(stream),
         ("GET", "/api/picture/whole") => serve_picture_whole(stream, &request),
         ("GET", "/api/themes") => respond_json(stream, 200, &themes_json()),
         ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),

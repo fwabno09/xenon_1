@@ -31,14 +31,17 @@ document.addEventListener("pointerdown", (e) => {
 }, true);
 $("palNone").addEventListener("click", () => choosePaletteColour(null));
 // The format bar scrolls sideways when it is wider than the window: the
-// wheel scrolls it, and its edges fade where there is more.
+// wheel scrolls it (at once -- the glide is for the arrows and for the
+// bar moving by itself), and an arrow stands at each edge with more past it.
 $("fmtBar").addEventListener("wheel", (e) => {
   const bar = $("fmtBar");
   if (bar.scrollWidth <= bar.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-  bar.scrollLeft += e.deltaY;
+  bar.scrollTo({ left: bar.scrollLeft + e.deltaY, behavior: "instant" });
   e.preventDefault();
 }, { passive: false });
 $("fmtBar").addEventListener("scroll", paintBarEdges);
+$("barBack").addEventListener("click", () => pageBar(-1));
+$("barMore").addEventListener("click", () => pageBar(1));
 window.addEventListener("resize", paintBarEdges);
 $("palApply").addEventListener("click", useCustomColour);
 $("palHex").addEventListener("keydown", (e) => {

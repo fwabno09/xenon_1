@@ -2,7 +2,11 @@
 /// refusal -- and in both cases logs the engine's own bytes, because a
 /// mutation UI that paraphrased a rejection would be hiding the one string
 /// that says why.
-async function postEdit(txn, label, group) {
+///
+/// `opts.land(result)` names the slide to be on afterwards, for an edit
+/// that adds, removes or moves slides; without it the page stays where it
+/// is.
+async function postEdit(txn, label, group, opts) {
   // Any other change while a crop is open: the crop is made first, so the
   // two do not pull the picture's frame two ways at once.
   if (cropping && label !== "set_picture_crop") await finishCrop(true);
@@ -21,64 +25,174 @@ async function postEdit(txn, label, group) {
     return null;
   }
   logEdit(`${opLabel(label)} \u2014 applied`, "good", body);
+  noteEdited();
+  let result = null;
+  try { result = JSON.parse(body); } catch (e) { /* not a result this page can read */ }
+  await redrawAfter(txn, label, result, opts);
+  return result;
+}
+
+/// An edit was applied: the document has changes that are in no file yet,
+/// and there is a step to take back.
+function noteEdited() {
   dirty = true;
   savedCopy = false;
   $("dirtyDot").hidden = false;
   $("saveTop").classList.add("dirty");
   stepTaken();
-  // The document changed, so pictures of it are out of date -- but which?
-  // An edit to something on a slide changes that slide's own part and no
-  // other, and then only that slide's thumbnail is drawn again, keeping its
-  // old picture until the new one is ready. Anything wider (slides added,
-  // removed or reordered, the page size, a part that is not a slide) and
-  // no picture can be trusted to be of the slide it sits on: those are all
-  // dropped, below. Speaker notes are not in any picture.
+}
+
+/// The ops after which the slides themselves may be other slides: more or
+/// fewer of them, in another order, on another size of page, or the whole
+/// document at another of its versions.
+const SLIDE_SET_OPS = new Set([
+  "add_slide", "delete_slide", "duplicate_slide", "reorder_slide", "set_slide_size", "set_theme",
+  "undo", "redo", "reset_all",
+]);
+
+function changesSlideSet(txn) {
+  return ((txn && txn.ops) || []).some((op) => Object.keys(op || {}).some((name) => SLIDE_SET_OPS.has(name)));
+}
+
+/// The slide a changed part belongs to, as its index; -1 for a part that
+/// is in no slide's picture (its notes, an image file put into the
+/// package, the package's list of types); null for a part this page
+/// cannot place, after which no picture can be trusted.
+function slideOfPart(part) {
+  if (part.startsWith("/ppt/notesSlides/") || part.startsWith("/ppt/media/")) return -1;
+  // Which slides there are and in what order: no slide's own picture.
+  if (["/[Content_Types].xml", "/ppt/presentation.xml", "/ppt/_rels/presentation.xml.rels"].includes(part)) return -1;
+  // A slide's relationships are part of how it is drawn (its pictures).
+  const rels = /^\/ppt\/slides\/_rels\/([^/]+)\.rels$/.exec(part);
+  const own = rels ? "/ppt/slides/" + rels[1] : part;
+  const at = slideFlags.findIndex((f) => f && f.part === own);
+  return at >= 0 ? at : null;
+}
+
+/// The slides whose pictures an edit changed, by index; null when it
+/// changed something that is not one slide's own.
+function touchedSlides(result) {
+  if (!result) return null;
+  const at = (result.dirty_parts || []).map(slideOfPart);
+  if (at.some((i) => i === null)) return null;
+  return [...new Set(at.filter((i) => i >= 0))];
+}
+
+/// The server's account of the deck, or null when it cannot be had.
+async function fetchDeckState() {
+  try {
+    return await (await fetch("/api/deck")).json();
+  } catch (e) {
+    return null;
+  }
+}
+
+/// Take from the server's account of the deck what an edit can change
+/// about the deck as a whole: whether there are steps to take back or
+/// again, its theme, and -- after a step through the history, which can
+/// land on the document as it was opened -- whether anything is unsaved.
+function noteDeck(deck, label) {
+  if (!deck || !deck.open) return;
+  paintHistory(deck);
+  noteTheme(deck);
+  if (WHOLE_DOCUMENT_STEPS.has(label)) {
+    dirty = !!deck.edited;
+    $("dirtyDot").hidden = !dirty;
+    $("saveTop").classList.toggle("dirty", dirty);
+  }
+}
+
+/// Bring the page up to date with an edit the engine has just applied.
+///
+/// The picture of the slide being looked at is asked for first, and the
+/// shapes on it right behind; thumbnails wait until that picture is in
+/// (`holdThumbs`). It used to go one thing after another -- the deck, the
+/// thumbnail, the slide, each shape, every slide's marks -- and the slide
+/// itself came second to its own thumbnail.
+async function redrawAfter(txn, label, result, opts) {
+  const before = slideFlags[current] && slideFlags[current].id;
+  holdThumbs();
+  let shapes;
   let touched = null;
   try {
-    const parts = (JSON.parse(body).dirty_parts || []).filter((part) => !part.startsWith("/ppt/notesSlides/"));
-    const at = parts.map((part) => slideFlags.findIndex((f) => f && f.part === part));
-    if (at.every((i) => i >= 0)) touched = at;
-  } catch (e) { /* not a result this page can read: every picture is redrawn */ }
-  let reshaped = false;
-  // Re-read the deck's own state, because an edit can now change the slide
-  // COUNT (`add_slide`). The strip is sized from `slideCount`, so a stale
-  // one would leave a new slide with no thumbnail and no way to reach it.
-  // Asked of the server rather than predicted from the op, for the same
-  // reason `/api/deck` reads the engine rather than a cache.
-  try {
-    const deck = await (await fetch("/api/deck")).json();
-    paintHistory(deck);
-    // A step through the history can land on the document as it was
-    // opened, which has nothing left to save.
-    if (deck.open && WHOLE_DOCUMENT_STEPS.has(label)) {
-      dirty = !!deck.edited;
-      $("dirtyDot").hidden = !dirty;
-      $("saveTop").classList.toggle("dirty", dirty);
+    const deckAsked = fetchDeckState();
+    if (changesSlideSet(txn)) {
+      await slidesChanged(txn, label, result, await deckAsked);
+    } else {
+      // Which slides there are cannot have changed: what the deck says of
+      // itself is taken when it arrives, and nothing waits for it.
+      deckAsked.then((deck) => noteDeck(deck, label));
+      touched = touchedSlides(result);
+      // Pictures that may be out of date stay up until their new ones are
+      // drawn: all of them, when what changed cannot be placed.
+      staleThumbs(touched || [...Array(slideCount).keys()]);
     }
-    // A size change resizes every thumbnail and every overlay box, so
-    // it has to re-measure exactly as a count change does.
-    const sizeChanged = deck.open
-      && (deck.slide_cx_emu !== slideCx || deck.slide_cy_emu !== slideCy);
-    if (deck.open && (deck.slide_count !== slideCount || sizeChanged)) {
-      slideCount = deck.slide_count;
-      if (deck.slide_cx_emu > 0) slideCx = deck.slide_cx_emu;
-      if (deck.slide_cy_emu > 0) slideCy = deck.slide_cy_emu;
-      measureThumb();
-      reshaped = true;
-    }
-  } catch (e) { /* the strip keeps its old count; the next open fixes it */ }
-  // A slide moved: every picture is still a picture of its slide, so the
-  // pictures move with them rather than all being drawn again.
-  const moved = !reshaped ? reorderIn(txn) : null;
-  if (moved) permuteThumbs(moved.from, moved.to);
-  else if (touched && !reshaped) staleThumbs(touched);
-  else dropThumbs();
-  paintStrip();
-  await showSlide(current);
-  await loadShapes();
-  await refreshSlideFlags();
+    const land = opts && opts.land ? opts.land(result) : current;
+    const target = Math.max(0, Math.min(Number.isInteger(land) ? land : current, slideCount - 1));
+    const after = slideFlags[target] && slideFlags[target].id;
+    // The same place in the deck can hold another slide now (the one that
+    // was here was deleted): that is a slide turned to, not drawn again.
+    const drawn = showSlide(target, { turned: !!before && !!after && before !== after, shapes: false });
+    shapes = loadShapes();
+    await drawn;
+  } finally {
+    releaseThumbs();
+  }
+  await shapes;
+  await marksAfter(touched, changesSlideSet(txn));
   await typingFollowsEdit();
-  try { return JSON.parse(body); } catch (e) { return null; }
+}
+
+/// After an edit that may have changed which slides there are: take the
+/// deck's count and page size, read what each slide now is, and carry
+/// every picture that is still good to where its slide went.
+async function slidesChanged(txn, label, result, deck) {
+  noteDeck(deck, label);
+  let sized = false;
+  if (deck && deck.open) {
+    sized = deck.slide_cx_emu !== slideCx || deck.slide_cy_emu !== slideCy;
+    slideCount = deck.slide_count;
+    if (deck.slide_cx_emu > 0) slideCx = deck.slide_cx_emu;
+    if (deck.slide_cy_emu > 0) slideCy = deck.slide_cy_emu;
+    // A size change resizes every thumbnail and every overlay box, and a
+    // count change can bring the strip a scrollbar: both re-measure.
+    measureThumb();
+  }
+  // One slide moved: every picture is still a picture of its slide, so
+  // the pictures move with them and nothing is drawn again.
+  const moved = !sized ? reorderIn(txn) : null;
+  if (moved && slideFlags.length === slideCount) {
+    permuteThumbs(moved.from, moved.to);
+    return;
+  }
+  const was = slideFlags;
+  const now = await fetchSlideFlags();
+  if (now) slideFlags = now;
+  if (!now || sized) dropThumbs();
+  else {
+    rekeyThumbs(was, now);
+    // Of the pictures carried over, those of slides the edit changed are
+    // drawn again -- every one, when it changed something they all share.
+    staleThumbs(touchedSlides(result) || [...Array(slideCount).keys()]);
+  }
+  current = Math.max(0, Math.min(current, slideCount - 1));
+}
+
+/// The slides' marks after an edit. An edit to the slide being shown had
+/// them read with its shapes (`loadShapes`); another slide an edit
+/// touched is read by itself; and when what changed cannot be placed,
+/// every slide is read.
+async function marksAfter(touched, slideSet) {
+  if (slideSet) {
+    paintStrip();
+    paintSlideControls();
+    return;
+  }
+  if (!touched || slideFlags.length !== slideCount) {
+    await refreshSlideFlags();
+    return;
+  }
+  await Promise.all(touched.filter((i) => i !== current).map(refreshSlideFlag));
 }
 
 /// An edit that drew the slide again while text is being typed -- one made

@@ -3,6 +3,9 @@
     <button id="fbUndo" class="fb" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
     <button id="fbRedo" class="fb" type="button" disabled title="Redo (Ctrl+Y)">Redo</button>
   </div>
+  <!-- When the bar holds more than fits, an arrow at the edge that has
+       more past it. They lie over the bar's own edge and take no room. -->
+  <button id="barBack" class="barEdge" type="button" hidden tabindex="-1" title="More controls" aria-label="Show the controls to the left"></button>
   <div class="fGroup" id="fgInsert">
     <button id="fbInsert" class="fb" type="button" title="Pictures, shapes, lines, tables, charts and diagrams">Insert</button>
     <button id="toolText" class="tool" type="button" data-draw="textbox" aria-pressed="false"
@@ -66,5 +69,6 @@
     <button id="fbDel" class="fb" type="button" title="Delete (Del)" aria-label="Delete"></button>
   </div>
 
+  <button id="barMore" class="barEdge" type="button" hidden tabindex="-1" title="More controls" aria-label="Show the controls to the right"></button>
 </div>
 

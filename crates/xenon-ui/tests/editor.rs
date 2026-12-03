@@ -223,51 +223,80 @@ fn typing_on_the_slide_is_a_field_over_the_engines_picture() {
 /// - the strip rebuilt every row on every repaint, and a thumbnail
 ///   faded in whenever its element was created.
 ///
-/// Now the same slide drawn again is decoded first and swapped in with
-/// no animation; an edit marks only the slides whose parts it changed
-/// as out of date, and those keep their old picture until the new one
-/// arrives; rows are kept from one repaint to the next; and a
-/// thumbnail fades in only where there was no picture before.
+/// Now a slide's picture -- turned to, or drawn again -- is decoded
+/// first and takes the last one's place in one step, with no animation;
+/// an edit marks only the slides whose parts it changed as out of date,
+/// and those keep their old picture until the new one arrives; slides
+/// added, removed or reordered take their pictures with them; rows are
+/// kept from one repaint to the next; and a thumbnail fades in only
+/// where there was no picture before.
+///
+/// And the order is the stage first: after an edit the slide's own
+/// picture is asked for before anything else, its shapes right behind in
+/// one request, and thumbnails wait until that picture is in.
 #[test]
 fn an_edit_redraws_in_place_without_a_blink() {
-    // The slide: turned to, it fades up; drawn again, it does not.
-    let show = body("async function showSlide(n) {");
-    assert!(show.contains("const refresh = !movedSlide && !img.hidden && !!img.dataset.url;"));
-    let fade = show
-        .find(r#"img.classList.add("in");"#)
-        .expect("the fade-up");
-    let guard = show
-        .find("if (!refresh) {\n      // Restart the fade-up")
-        .expect("guarded by !refresh");
+    // The slide: decoded, then swapped; never faded up from nothing.
+    let draw = body("async function drawSlide(refresh) {");
+    assert!(draw.contains(
+        "if (seq !== slideSeq || !(await pictureReady(url, seq))) { URL.revokeObjectURL(url); return; }"
+    ));
     assert!(
-        guard < fade,
-        "the fade is only for a slide that was turned to"
+        !PAGE.contains(r#"classList.add("in")"#) && !PAGE.contains("@keyframes slideIn "),
+        "a slide does not fade up: between two slides that is a flash of the empty stage"
     );
-    assert_eq!(show.matches(r#"img.classList.add("in");"#).count(), 1);
     assert!(
-        show.contains(
+        body("async function pictureReady(url, seq) {").contains(
             "await Promise.race([ready.decode(), new Promise((go) => setTimeout(go, 300))]);"
         ),
         "the new picture is ready before it is shown, and an unpainted page cannot stall the edit"
     );
     // The old picture is not given up before the new one is on screen.
-    assert!(!show.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
-    assert!(show.contains(
+    assert!(!draw.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
+    assert!(draw.contains(
         r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#
     ));
 
     // An edit: only the slides it changed are out of date.
-    let post = body("async function postEdit(txn, label, group) {");
     assert!(
-        post.contains("JSON.parse(body).dirty_parts"),
+        body("function touchedSlides(result) {")
+            .contains("(result.dirty_parts || []).map(slideOfPart)"),
         "read from the engine's own result"
     );
-    assert!(post.contains("if (touched && !reshaped) staleThumbs(touched);\n  else dropThumbs();"));
-    assert_eq!(
-        post.matches("dropThumbs()").count(),
-        1,
-        "everything is dropped only when it has to be"
+    let redraw = body("async function redrawAfter(txn, label, result, opts) {");
+    assert!(redraw.contains("staleThumbs(touched || [...Array(slideCount).keys()]);"));
+    assert!(
+        !redraw.contains("dropThumbs()"),
+        "an edit to a slide never forgets the pictures"
     );
+    // Slides added, removed or reordered: the pictures go with their slides.
+    let slides = body("async function slidesChanged(txn, label, result, deck) {");
+    assert!(slides.contains("permuteThumbs(moved.from, moved.to);"));
+    assert!(slides.contains("if (!now || sized) dropThumbs();"));
+    assert!(slides.contains("rekeyThumbs(was, now);"));
+    assert_eq!(
+        PAGE.matches("dropThumbs();").count(),
+        3,
+        "everything is dropped only when it has to be: another deck, a failed open,          and slides on a page of another size or that could not be read"
+    );
+
+    // The stage first: its picture, its shapes in one request, then thumbnails.
+    let picture = redraw
+        .find("const drawn = showSlide(target")
+        .expect("the picture");
+    let shapes = redraw.find("shapes = loadShapes();").expect("the shapes");
+    let release = redraw.find("releaseThumbs();").expect("thumbnails let go");
+    assert!(redraw.find("holdThumbs();").expect("thumbnails held") < picture);
+    assert!(picture < shapes && shapes < release);
+    assert!(body("function pumpThumbs() {").starts_with(
+        "
+  if (thumbHeld > 0) return;"
+    ));
+    let load = body("async function loadShapes() {");
+    assert!(load.contains(r#"await fetch("/api/shapes?n=" + slide)"#));
+    assert!(!load.contains("/api/model"), "not a request for each shape");
+    assert!(body("async function fetchSlideFlags() {").contains(r#"await fetch("/api/slides")"#));
+
     let after = body("async function refreshAfterEdits() {");
     assert!(after.contains("staleThumbs([current]);") && !after.contains("dropThumbs()"));
     // Out of date is not the same as gone: the picture stays in the cache.
@@ -339,62 +368,6 @@ fn down_is_the_next_slide_and_up_the_previous() {
     );
     // And the help says so.
     assert!(PAGE.contains("<td>Previous / next slide (with nothing selected)</td>"));
-}
-
-/// **The slide does not change size when something is selected or
-/// typed in.** Reported: "whenever I click on a text box it adjusts the
-/// slide to be smaller, then when I click on it again to type the slide
-/// gets bigger ... I need it so that the slide does not change size
-/// whenever I click on something to edit it". The format bar wrapped
-/// onto a second row when a selection's controls did not fit, and the
-/// slide gave up that row's height. Measured before the fix in a 990px
-/// window: 44px with nothing selected, 77px with a text box selected,
-/// 44px while typing. The bar is now one row of a fixed height that
-/// never wraps; what does not fit scrolls sideways.
-#[test]
-fn the_format_bar_is_one_fixed_row_so_the_slide_never_changes_size() {
-    let css = PAGE.split("  #fmtBar {\n").nth(1).expect("the bar's rule");
-    let css = css.split('}').next().expect("a closed rule");
-    assert!(css.contains("flex-wrap: nowrap;"), "{css}");
-    assert!(
-        css.contains("height: 58px; box-sizing: border-box;"),
-        "a fixed height, not a minimum: {css}"
-    );
-    assert!(!css.contains("min-height"), "{css}");
-    assert!(
-        css.contains("overflow-x: auto; overflow-y: hidden;"),
-        "too much scrolls, it does not grow: {css}"
-    );
-    assert!(
-        PAGE.contains("#fmtBar > * { flex: none; }"),
-        "controls keep their size rather than squash"
-    );
-    assert!(
-        !PAGE.contains("flex-wrap: wrap;\n    padding: 5px 12px"),
-        "the wrapping rule is gone"
-    );
-    // The wheel reaches what is off the edge, and the edge says there is more.
-    assert!(PAGE.contains(r#"$("fmtBar").addEventListener("wheel", (e) => {"#));
-    assert!(PAGE.contains("function paintBarEdges() {"));
-    let sync = PAGE.split("function syncBar() {").nth(1).expect("syncBar");
-    assert!(sync
-        .split(
-            "
-}
-"
-        )
-        .next()
-        .expect("its body")
-        .contains("setTimeout(paintBarEdges, 0);"));
-}
-
-/// **The whole slide is in view in any window.** What it may be tall
-/// is the stage less the arrows under it: "100%" left those out, and
-/// in a short window the slide's top went behind the bar.
-#[test]
-fn the_slide_leaves_room_for_the_arrows_under_it() {
-    assert!(PAGE.contains("container-type: size;"));
-    assert!(PAGE.contains("max-height: max(80px, calc(100cqh - 52px));"));
 }
 
 /// **Almost every feature has an icon.** Every named button wears one

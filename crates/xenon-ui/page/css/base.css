@@ -58,7 +58,12 @@
     --row-box: 57px;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  /* The page itself never scrolls: it is the window, and each part of it
+     that can hold more than fits (the strip, the bar, the report) scrolls
+     itself. A page that could scroll sideways grew a scrollbar the moment
+     anything in it was a pixel too wide, and the scrollbar took its height
+     out of the slide. */
+  html, body { height: 100%; margin: 0; overflow: hidden; }
   body {
     /* A very low-contrast wash from the top-left, so the window has a
        light source and the panels sit in it. No image, no gradient mesh
@@ -113,6 +118,29 @@
     background: linear-gradient(90deg, transparent, rgba(255,255,255,.07) 20%, rgba(255,255,255,.07) 80%, transparent);
   }
   header h1 { font-size: 14px; font-weight: 650; margin: 0; letter-spacing: .2px; }
+  /* The top bar fits any window. As the window narrows, the buttons on
+     the right keep their pictures and lose their words (the words stay as
+     their tooltips), then the Xenon mark loses its name; the
+     presentation's own name is what gives way last, and it shortens with
+     an ellipsis rather than pushing anything off the edge. The words are
+     taken away by size, not by removing them, so the buttons are still
+     named to a screen reader. */
+  header { min-width: 0; }
+  header > button { flex: none; }
+  @media (max-width: 780px) {
+    #saveTop, #verifyBtn { font-size: 0; padding: 7px 10px; }
+    #saveTop > svg.i, #verifyBtn > svg.i { margin-right: 0; }
+    #saveTop.dirty::after { margin-left: 6px; }
+  }
+  @media (max-width: 540px) {
+    header { gap: 8px; padding: 11px 10px; }
+    #homeBtn { padding-right: 6px; gap: 0; }
+    #homeBtn h1 { display: none; }
+    #presentBtn { font-size: 0; padding: 7px 12px; }
+    #presentBtn > svg.i { margin-right: 0; }
+    #saveState { font-size: 0; padding: 3px 2px; }
+    #saveState > svg.i { margin-right: 0; }
+  }
   #path {
     flex: 1; min-width: 0; padding: 8px 11px;
     background: rgba(0, 0, 0, .28); color: var(--ink);

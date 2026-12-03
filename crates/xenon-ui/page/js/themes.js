@@ -13,14 +13,21 @@ function tone(slot, plain) {
   return theme ? theme.colors[THEME_SLOTS.indexOf(slot)] : plain;
 }
 
-/// Read which theme the deck has, and whether there is a look to go back to.
-async function readTheme() {
+/// Read which theme the deck has, and whether there is a look to go back
+/// to: from `deck`, the server's account of the deck, when the caller
+/// already has one.
+async function readTheme(deck) {
   try {
     if (!themeList.length) themeList = (await (await fetch("/api/themes")).json()).themes;
-    const deck = await (await fetch("/api/deck")).json();
-    themeId = deck.theme || null;
-    $("themeBack").hidden = !deck.original_look;
+    noteTheme(deck || await (await fetch("/api/deck")).json());
   } catch (e) { /* the cards are asked for again when the menu next opens */ }
+}
+
+/// Take the deck's theme from the server's account of the deck.
+function noteTheme(deck) {
+  if (!deck || !deck.open) return;
+  themeId = deck.theme || null;
+  $("themeBack").hidden = !deck.original_look;
   for (const card of $("themeGrid").children) {
     card.setAttribute("aria-pressed", String(card.dataset.theme === themeId));
   }

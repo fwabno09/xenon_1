@@ -1,43 +1,69 @@
 // ---------------------------------------------------------------------------
 // Per-slide flags: which slides are hidden, and what each is called.
 //
-// Asked of the engine's own slide view, one small query per slide, and
-// refreshed after every edit -- the same "the server is the source of
-// truth" posture `/api/deck` takes. Nothing here renders; it decides
-// how the strip marks a slide and which slides presentation mode
-// skips.
+// The engine's own slide views -- every slide's in one answer when the
+// deck is opened or its slides change, one slide's after an edit to it --
+// the same "the server is the source of truth" posture `/api/deck` takes.
+// Nothing here renders; it decides how the strip marks a slide and which
+// slides presentation mode skips.
 // ---------------------------------------------------------------------------
 let slideFlags = [];
 let flagsSeq = 0;
 
-async function refreshSlideFlags() {
-  readTheme();
-  const seq = ++flagsSeq;
-  const next = new Array(slideCount).fill(null);
-  for (let i = 0; i < slideCount; i += 6) {
-    await Promise.all(next.slice(i, i + 6).map(async (_, k) => {
-      const n = i + k;
-      try {
-        const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: n })));
-        if (!res.ok) return;
-        const v = await res.json();
-        next[n] = {
-          id: v.object_id || null,
-          hidden: !!v.hidden, name: v.name, transition: v.transition || null,
-          notes: typeof v.notes === "string" ? v.notes : null,
-          // Which part of the package this slide is: how an edit's list of
-          // changed parts is turned into the slides whose pictures changed.
-          part: v.part_name || null,
-          // What the slide is painted on, as the engine resolves it.
-          background: v.background || null,
-        };
-      } catch (e) { /* that slide stays unmarked; the next refresh retries */ }
-    }));
-    if (seq !== flagsSeq) return;
+/// What the page keeps of one slide's view.
+function flagsOf(v) {
+  if (!v) return null;
+  return {
+    id: v.object_id || null,
+    hidden: !!v.hidden, name: v.name, transition: v.transition || null,
+    notes: typeof v.notes === "string" ? v.notes : null,
+    // Which part of the package this slide is: how an edit's list of
+    // changed parts is turned into the slides whose pictures changed.
+    part: v.part_name || null,
+    // What the slide is painted on, as the engine resolves it.
+    background: v.background || null,
+  };
+}
+
+/// Every slide's marks as the engine has them now, or null when they
+/// could not be read.
+async function fetchSlideFlags() {
+  try {
+    const res = await fetch("/api/slides");
+    if (!res.ok) return null;
+    return ((await res.json()).slides || []).map(flagsOf);
+  } catch (e) {
+    return null;
   }
+}
+
+async function refreshSlideFlags() {
+  const seq = ++flagsSeq;
+  const next = await fetchSlideFlags();
+  if (!next || seq !== flagsSeq) return;
   slideFlags = next;
   paintStrip();
   paintSlideControls();
+}
+
+/// One slide's view has just been read (with its shapes, or by itself):
+/// its marks are brought up to date, and what shows them with it.
+function noteSlideView(n, view) {
+  if (!view || !(n >= 0 && n < slideCount)) return;
+  // The whole list is being read, or was never read: that answer stands.
+  if (slideFlags.length !== slideCount) return;
+  const had = slideFlags[n], now = flagsOf(view);
+  slideFlags[n] = now;
+  if (!had || had.hidden !== now.hidden || had.name !== now.name) paintStrip();
+  if (n === current) paintSlideControls();
+}
+
+/// Read one slide's marks again: an edit changed that slide.
+async function refreshSlideFlag(n) {
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: n })));
+    if (res.ok) noteSlideView(n, await res.json());
+  } catch (e) { /* that slide keeps the marks it had; the next read retries */ }
 }
 
 /// The "This slide" box follows the current slide.
