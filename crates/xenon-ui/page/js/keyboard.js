@@ -152,6 +152,10 @@ function keyEditCommand(e) {
   const act = {
     c: () => copySelection(false), x: () => copySelection(true), v: pasteClip,
     d: duplicateSelected, a: selectAllShapes,
+    // With Ctrl these are the browser's own zoom, which would resize the
+    // whole page: here they resize the slide.
+    "=": () => zoomStep(1), "+": () => zoomStep(1), "-": () => zoomStep(-1), "_": () => zoomStep(-1),
+    "0": () => setZoom(null),
   }[key];
   if (!act) return false;
   act();
@@ -183,6 +187,9 @@ function keyShortcut(e, tag) {
     case "e": if (slideCount > 0) toggleEdit(); break;
     case "t": if (slideCount > 0) armDraw("textbox"); break;
     case "f": if (!$("presentBtn").disabled) enterPresent(); break;
+    case "+": case "=": zoomStep(1); break;
+    case "-": zoomStep(-1); break;
+    case "0": setZoom(null); break;
     case "Escape":
       if (drawKind) disarmDraw();
       else if (clip && clip.cut) { clip = null; paintOverlay(); paintStrip(); setStatus("Cut cancelled"); }

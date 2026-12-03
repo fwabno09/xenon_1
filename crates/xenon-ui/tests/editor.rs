@@ -251,8 +251,10 @@ fn an_edit_redraws_in_place_without_a_blink() {
         "the new picture is ready before it is shown, and an unpainted page cannot stall the edit"
     );
     // The old picture is not given up before the new one is on screen.
-    assert!(!draw.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
-    assert!(draw.contains(
+    assert!(draw.contains("putSlidePicture(url, scale);"));
+    let put = body("function putSlidePicture(url, scale) {");
+    assert!(!put.contains("if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);"));
+    assert!(put.contains(
         r#"if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });"#
     ));
 

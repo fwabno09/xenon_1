@@ -30,7 +30,7 @@ fn a_dragged_shape_is_the_engines_own_picture_of_it_moved() {
     // what the server returned.
     let want = body("async function wantLift(asked) {");
     assert!(want.contains(
-        "await fetch(`/api/lift?n=${mine.slide}&ids=${ids.join(\",\")}&above=${over.join(\",\")}`)"
+        "await fetch(`/api/lift?n=${mine.slide}&scale=${scale}&ids=${ids.join(\",\")}&above=${over.join(\",\")}`)"
     ));
     let picture = body("async function liftPicture(key, layer) {");
     assert!(picture.contains("const url = URL.createObjectURL(await res.blob());"));
@@ -68,7 +68,9 @@ fn layers_never_outlive_the_document_they_are_of() {
     let sent = end
         .find("await postEdit({ ops }, label)")
         .expect("the edit");
-    let hidden = end.find("if (!drag) hideLift();").expect("the layers come off");
+    let hidden = end
+        .find("if (!drag) hideLift();")
+        .expect("the layers come off");
     assert!(sent < hidden, "after the engine's picture is on the stage");
     assert!(body("function cancelDrag() {").contains("hideLift();"));
     assert!(body("function leaveSlide(readShapes) {").contains(
@@ -111,7 +113,7 @@ fn a_drag_is_painted_once_a_frame_without_measuring_the_page() {
         "a page that is not being painted still follows"
     );
     assert!(body("function hitDown(e, id) {")
-        .contains(r#"rect: box, stageRect: $("stage").getBoundingClientRect(),"#));
+        .contains(r#"rect: box, stageRect: $("stageView").getBoundingClientRect(),"#));
     let frame = body("function paintFrame() {");
     assert!(frame.contains(
         r#"const r = dragged && d.rect ? d.rect : $("overlay").getBoundingClientRect();"#

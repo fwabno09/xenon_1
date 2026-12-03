@@ -71,7 +71,9 @@
   #fmtBar button.barEdge[hidden] { display: none; }
   #fmtBar button.barEdge svg.i { width: 15px; height: 15px; margin: 0; stroke-width: 2.2; }
   #barBack { margin-right: -26px; border-right: 1px solid var(--line-2) !important; }
-  #barMore { right: 0; margin-left: -26px; border-left: 1px solid var(--line-2) !important; box-shadow: -12px 0 12px -10px rgba(0, 0, 0, .8) !important; }
+  /* Out to the bar's own edge, past its margin: stopping short of it
+     left a strip beside the arrow with the next control showing in it. */
+  #barMore { right: -12px; margin-left: -26px; border-left: 1px solid var(--line-2) !important; box-shadow: -12px 0 12px -10px rgba(0, 0, 0, .8) !important; }
   #fmtBar[hidden] { display: none; }
   #fmtBar .sp { flex: 1; }
   #fmtBar > * { flex: none; }

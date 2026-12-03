@@ -193,6 +193,78 @@ fn a_slide_is_taken_apart_into_the_engines_own_layers() {
     assert!(String::from_utf8_lossy(&unknown).contains("E_UNKNOWN_OBJECT"));
 }
 
+/// The width a PNG says it has (bytes 16..20 of its header).
+fn png_width(png: &[u8]) -> u32 {
+    u32::from_be_bytes([png[16], png[17], png[18], png[19]])
+}
+
+/// **Layers and previews are drawn at the scale asked for.** A slide shown
+/// large is shown from a picture with more pixels, and what is laid over
+/// it while a shape is held has to be as fine, or the slide would go soft
+/// the moment a shape was picked up. `scale` is the engine's own render
+/// scale; without it the layers are at the slide's real size, as before.
+#[test]
+fn layers_and_previews_are_drawn_at_the_scale_asked_for() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    let (rect, _) = deck_with_two_filled_shapes(port);
+    let width_of = |meta: &[u8]| -> u32 {
+        let meta = String::from_utf8_lossy(meta).into_owned();
+        meta.split("\"width\":")
+            .nth(1)
+            .and_then(|tail| tail.split(',').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("a width in {meta}"))
+    };
+    let (code, plain) = http_call(port, "GET", &format!("/api/lift?n=0&ids={rect}"));
+    assert_eq!(code, 200);
+    let (code, fine) = http_call(port, "GET", &format!("/api/lift?n=0&scale=1.5&ids={rect}"));
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&fine));
+    assert_eq!(
+        width_of(&fine) * 2,
+        width_of(&plain) * 3,
+        "half as wide again"
+    );
+    // The layer is the engine's own at that scale, and the key says which.
+    let fine = String::from_utf8_lossy(&fine).into_owned();
+    let key = json_field(&fine, "key").expect("a key").to_owned();
+    assert!(key.contains("-1.5-"), "{key}");
+    let (code, backdrop) = http_call(
+        port,
+        "GET",
+        &format!("/api/lift/png?key={key}&layer=backdrop"),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(png_width(&backdrop), width_of(fine.as_bytes()));
+
+    let txn = format!(
+        r#"{{"ops":[{{"set_shape_transform":{{"target":"{rect}","off_emu":{{"x":0,"y":0}}}}}}]}}"#
+    );
+    let (_, one) = http_post(port, "/api/preview?n=0", &txn);
+    let (code, two) = http_post(port, "/api/preview?n=0&scale=2", &txn);
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&two));
+    assert_eq!(png_width(&two), png_width(&one) * 2);
+
+    // A scale that is not one is refused before anything is drawn.
+    for bad in ["0", "-1", "9", "big", "NaN"] {
+        assert_eq!(
+            http_call(
+                port,
+                "GET",
+                &format!("/api/lift?n=0&scale={bad}&ids={rect}")
+            )
+            .0,
+            400,
+            "scale={bad}"
+        );
+        assert_eq!(
+            http_post(port, &format!("/api/preview?n=0&scale={bad}"), &txn).0,
+            400,
+            "scale={bad}"
+        );
+    }
+}
+
 /// **A preview is a picture of a change, not the change.** `/api/preview`
 /// is the slide as a transaction would leave it
 /// ([`Engine::preview_png`](xenon_core::engine::Engine::preview_png)),

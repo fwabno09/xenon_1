@@ -102,11 +102,38 @@ fn the_top_bar_and_the_footer_fit_any_window() {
     assert!(!footer.contains("flex-wrap: wrap"), "{footer}");
 }
 
-/// **The whole slide is in view in any window.** What it may be tall
-/// is the stage less the arrows under it: "100%" left those out, and
-/// in a short window the slide's top went behind the bar.
+/// **The whole slide is in view in any window, and the arrows under it
+/// are never behind it.** The slide used to be sized against the whole
+/// stage with the arrows' height taken off by hand; they are now in a row
+/// of their own under the slide's room, and the slide is fitted to the
+/// room: as wide as the room, or as wide as the room's height lets a
+/// slide of its shape be.
 #[test]
-fn the_slide_leaves_room_for_the_arrows_under_it() {
-    assert!(PAGE.contains("container-type: size;"));
-    assert!(PAGE.contains("max-height: max(80px, calc(100cqh - 52px));"));
+fn the_slide_is_fitted_to_its_room_with_the_arrows_in_a_row_of_their_own() {
+    let markup = PAGE.split("<script>").next().expect("the markup");
+    let room = markup.find(r#"<div id="stageView">"#).expect("the room");
+    let wrap = markup
+        .find(r#"<div id="canvasWrap" hidden>"#)
+        .expect("the slide");
+    let foot = markup
+        .find(r#"<div id="stageFoot">"#)
+        .expect("the row under it");
+    let nav = markup.find(r#"<div id="nav" hidden>"#).expect("the arrows");
+    assert!(room < wrap && wrap < foot && foot < nav);
+    assert!(PAGE.contains(
+        "width: max(80px, min(100cqw, calc(100cqh * var(--slide-w, 16) / var(--slide-h, 9))));"
+    ));
+    let view = PAGE
+        .split(
+            "  #stageView {
+",
+        )
+        .nth(1)
+        .expect("the room's rule");
+    let view = view.split('}').next().expect("a closed rule");
+    assert!(view.contains("container-type: size;"), "{view}");
+    assert!(
+        !PAGE.contains("max-height: max(80px, calc(100cqh - 52px));"),
+        "no height taken off by hand for the arrows"
+    );
 }

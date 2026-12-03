@@ -324,8 +324,13 @@ fn a_picture_has_eight_handles_and_a_circle_to_turn_it() {
             "{kept} is still under Shape"
         );
     }
-    // The slide keeps its size when a handle reaches past its edge.
-    let stage = UI_HTML.split("  #stage {").nth(1).expect("the stage");
+    // The slide keeps its size when a handle reaches past its edge: fitted
+    // to its room, the room clips (it scrolls only when the slide is shown
+    // larger than fits, and then the slide's size is not the room's).
+    let stage = UI_HTML
+        .split("  #stageView {")
+        .nth(1)
+        .expect("the slide's room");
     assert!(stage
         .split('}')
         .next()

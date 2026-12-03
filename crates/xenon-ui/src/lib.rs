@@ -67,6 +67,7 @@ pub const PAGE: &str = concat!(
     include_str!("../page/js/deck.js"),
     include_str!("../page/js/strip.js"),
     include_str!("../page/js/stage.js"),
+    include_str!("../page/js/zoom.js"),
     include_str!("../page/js/verify.js"),
     include_str!("../page/js/wiring-main.js"),
     include_str!("../page/js/home.js"),

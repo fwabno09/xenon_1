@@ -162,6 +162,7 @@ async function slidesChanged(txn, label, result, deck) {
     // A size change resizes every thumbnail and every overlay box, and a
     // count change can bring the strip a scrollbar: both re-measure.
     measureThumb();
+    if (sized) sizeStage();
   }
   // One slide moved: every picture is still a picture of its slide, so
   // the pictures move with them and nothing is drawn again.

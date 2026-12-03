@@ -254,7 +254,7 @@ function paintFrame() {
   // PowerPoint's own charts, tables and diagrams do not turn.
   knob.hidden = line || it.kind === "graphicFrame";
   if (knob.hidden) return;
-  const stage = dragged && d.stageRect ? d.stageRect : $("stage").getBoundingClientRect();
+  const stage = dragged && d.stageRect ? d.stageRect : $("stageView").getBoundingClientRect();
   const c = centreOf(now);
   const cx = r.left + c.x / slideCx * r.width, cy = r.top + c.y / slideCy * r.height;
   const high = Math.max(h, thinH ? 14 : 0) / 2 + 25;
@@ -282,7 +282,7 @@ function frameDown(e, which) {
   drag = {
     id: it.id, mode, group: false, was: true, moved: false, items: [it],
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height, dx: 0, dy: 0,
-    rect: box, stageRect: $("stage").getBoundingClientRect(),
+    rect: box, stageRect: $("stageView").getBoundingClientRect(),
     hx: mode === "size" ? HANDLE_AT[which][0] : 0, hy: mode === "size" ? HANDLE_AT[which][1] : 0,
     end: which === 0 ? 0 : 1, turn: 0, shift: e.shiftKey, alt: e.altKey,
   };
@@ -319,6 +319,8 @@ function endTurning() {
 function cancelDrag() {
   drag = null;
   dragPaintAsked = false;
+  clearTimeout(edgeScrollTimer);
+  edgeScrollTimer = null;
   hideLift();
   paintGuides(null);
   endTurning();

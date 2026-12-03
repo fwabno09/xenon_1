@@ -54,17 +54,35 @@ fn ids_of(raw: Option<&String>) -> Option<Vec<&str>> {
     (ids.len() <= 256 && ids.iter().all(hex)).then_some(ids)
 }
 
-/// The render generation, and the stage's own picture of slide `slide` if
-/// it is in the cache (the page asks for it at scale 1 before it asks
-/// for anything here).
-fn cached_full_render(slide: u32) -> (u64, Option<Vec<u8>>) {
+/// The largest scale a layer or a preview is drawn at. The stage's own
+/// picture may be sharper than this; what is shown while a shape is held
+/// is drawn quickly rather than finely.
+const MAX_SCALE: f64 = 4.0;
+
+/// The scale a request asks for its pictures at: `scale` in the query, 1
+/// when there is none. `None` for a scale that is not a number between 0
+/// and [`MAX_SCALE`].
+fn scale_of(request: &http::Request) -> Option<f64> {
+    match request.query.get("scale") {
+        None => Some(1.0),
+        Some(raw) => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= MAX_SCALE),
+    }
+}
+
+/// The render generation, and the stage's own picture of slide `slide` at
+/// `scale` if it is in the cache (the page shows the slide before it asks
+/// for anything here, so at the stage's own scale it usually is).
+fn cached_full_render(slide: u32, scale: f64) -> (u64, Option<Vec<u8>>) {
     let Ok(cache) = RENDER_CACHE.lock() else {
         return (0, None);
     };
     cache.as_ref().map_or((0, None), |c| {
         (
             c.generation,
-            c.entries.get(&(slide, 1.0_f64.to_bits())).cloned(),
+            c.entries.get(&(slide, scale.to_bits())).cloned(),
         )
     })
 }
@@ -110,7 +128,7 @@ fn draw_layers(job: &LiftJob, full: Option<Vec<u8>>) -> Result<LiftedLayers, XnE
     Ok(LiftJob::layers(&full?, uncovered.as_deref(), backdrop))
 }
 
-/// `GET /api/lift?n=<slide>&ids=<id,id>&above=<id,id>` -> where the layers
+/// `GET /api/lift?n=<slide>&ids=<id,id>&above=<id,id>&scale=<f>` -> where the layers
 /// of [`Engine::lift_shapes_png`](xenon_core::engine::Engine::lift_shapes_png)
 /// are, as JSON:
 ///
@@ -122,7 +140,9 @@ fn draw_layers(job: &LiftJob, full: Option<Vec<u8>>) -> Result<LiftedLayers, XnE
 /// `lifted` and `above` are the boxes of those two layers in the slide's
 /// picture, in its pixels; either is `null` when that layer is empty. The
 /// pictures themselves are then fetched from [`serve_lift_png`] by `key`.
-/// Always at scale 1, which is the scale of the stage's picture.
+/// `scale` is the scale the layers are drawn at (1 when it is not given):
+/// the page asks for the scale of the picture it is showing, so that the
+/// slide does not change sharpness when a shape is picked up.
 pub(crate) fn serve_lift(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
     let Some(slide) = request.query.get("n").and_then(|n| n.parse::<u32>().ok()) else {
         return refuse(stream, 400, "n must be a slide number");
@@ -136,7 +156,10 @@ pub(crate) fn serve_lift(stream: &mut TcpStream, request: &http::Request) -> std
     if ids.is_empty() {
         return refuse(stream, 400, "ids names no shape");
     }
-    let (generation, full) = cached_full_render(slide);
+    let Some(scale) = scale_of(request) else {
+        return refuse(stream, 400, "scale must be a number above 0, at most 4");
+    };
+    let (generation, full) = cached_full_render(slide, scale);
     // The engine is held only to make the job; the pictures are drawn
     // after it is let go, side by side.
     let job = {
@@ -148,13 +171,17 @@ pub(crate) fn serve_lift(stream: &mut TcpStream, request: &http::Request) -> std
         };
         session
             .engine
-            .lift_job(slide, r#"{"scale":1}"#, &ids, &above)
+            .lift_job(slide, &format!(r#"{{"scale":{scale}}}"#), &ids, &above)
     };
     let layers = match job.and_then(|job| draw_layers(&job, full)) {
         Ok(layers) => layers,
         Err(e) => return http::respond(stream, 400, "application/json", e.record().as_bytes()),
     };
-    let key = format!("{generation}-{slide}-{}-{}", ids.join("."), above.join("."));
+    let key = format!(
+        "{generation}-{slide}-{scale}-{}-{}",
+        ids.join("."),
+        above.join(".")
+    );
     let (width, height) = layers
         .lifted
         .as_ref()
@@ -200,10 +227,10 @@ pub(crate) fn serve_lift_png(
     }
 }
 
-/// `POST /api/preview?n=<slide>` (body = a transaction) -> the picture of
-/// that slide as it would be after the transaction, which is NOT applied:
-/// [`Engine::preview_png`](xenon_core::engine::Engine::preview_png)'s PNG,
-/// byte for byte, at the stage's scale. A transaction the engine would
+/// `POST /api/preview?n=<slide>&scale=<f>` (body = a transaction) -> the
+/// picture of that slide as it would be after the transaction, which is
+/// NOT applied: [`Engine::preview_png`](xenon_core::engine::Engine::preview_png)'s
+/// PNG, byte for byte, at `scale` (1 when it is not given). A transaction the engine would
 /// refuse is refused here in the engine's own words.
 pub(crate) fn serve_preview(
     stream: &mut TcpStream,
@@ -211,6 +238,9 @@ pub(crate) fn serve_preview(
 ) -> std::io::Result<()> {
     let Some(slide) = request.query.get("n").and_then(|n| n.parse::<u32>().ok()) else {
         return refuse(stream, 400, "n must be a slide number");
+    };
+    let Some(scale) = scale_of(request) else {
+        return refuse(stream, 400, "scale must be a number above 0, at most 4");
     };
     let txn = String::from_utf8_lossy(&request.body);
     let job = {
@@ -220,7 +250,9 @@ pub(crate) fn serve_preview(
         let Some(session) = guard.as_ref() else {
             return refuse(stream, 400, "no deck open");
         };
-        session.engine.preview_job(&txn, slide, r#"{"scale":1}"#)
+        session
+            .engine
+            .preview_job(&txn, slide, &format!(r#"{{"scale":{scale}}}"#))
     };
     // Drawn with the engine let go: a preview is asked for many times a
     // second while a shape is resized, and the edit that ends the drag

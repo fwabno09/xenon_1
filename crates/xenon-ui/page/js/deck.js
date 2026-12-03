@@ -78,6 +78,7 @@ function applyDeck(state) {
     $("verifyBtn").disabled = true;
     $("presentBtn").disabled = true;
     $("stripAdd").hidden = true;
+    $("zoomBar").hidden = true;
     $("deckName").hidden = true;
     $("saveTop").disabled = true;
     disarmDraw();
@@ -99,6 +100,12 @@ function applyDeck(state) {
   document.title = (state.title || (state.path === UNSAVED_PATH || !base ? "Untitled" : base)) + " \u2014 Xenon";
   slideCx = state.slide_cx_emu > 0 ? state.slide_cx_emu : 9144000;
   slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
+  // Every deck opens fitted to the window, whatever the last was shown at.
+  zoom = null;
+  $("stage").classList.remove("zoomed");
+  sizeStage();
+  paintZoom();
+  $("zoomBar").hidden = false;
   $("path").value = state.path;
   openPath = state.path;
   $("empty").hidden = true;

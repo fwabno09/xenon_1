@@ -254,10 +254,19 @@ $("saveSheet").addEventListener("click", (e) => { if (e.target === $("saveSheet"
 // hit boxes, so a click that lands on a shape never reaches here.
 $("stage").addEventListener("click", (e) => {
   if (hitPress) return;
-  if (e.target === $("stage") || e.target === $("slide") || e.target === $("overlay")) {
+  if (e.target === $("stage") || e.target === $("stageView") || e.target === $("slide") || e.target === $("overlay")) {
     clearSelection();
   }
 });
+// How large the slide is shown: the buttons under it, Ctrl with the
+// wheel over it; and what has to follow when its size on screen changes.
+$("zoomOut").addEventListener("click", () => zoomStep(-1));
+$("zoomIn").addEventListener("click", () => zoomStep(1));
+$("zoomMenu").addEventListener("click", openZoomMenu);
+$("stageView").addEventListener("wheel", zoomWheel, { passive: false });
+$("stageView").addEventListener("scroll", stageScrolled);
+window.addEventListener("resize", stageResized);
+if (window.ResizeObserver) new ResizeObserver(stageResized).observe($("stageView"));
 
 $("presentBtn").addEventListener("click", enterPresent);
 $("pExit").addEventListener("click", exitPresent);

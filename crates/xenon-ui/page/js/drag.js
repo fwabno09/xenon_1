@@ -17,7 +17,7 @@ function hitDown(e, id) {
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
     // Where the slide and the stage are on screen, measured once: they
     // do not move while a shape is held.
-    rect: box, stageRect: $("stage").getBoundingClientRect(),
+    rect: box, stageRect: $("stageView").getBoundingClientRect(),
     was: selectedId === id && picked.size === 1, moved: false,
     items: (group ? [...picked] : [id]).map(boxOf).filter(Boolean),
     dx: 0, dy: 0,
@@ -36,6 +36,8 @@ function dragMove(e) {
   const dx = e.clientX - d.x0, dy = e.clientY - d.y0;
   d.shift = e.shiftKey;
   d.alt = e.altKey;
+  d.px = e.clientX;
+  d.py = e.clientY;
   if (!d.moved && Math.hypot(dx, dy) < (d.mode ? 2 : 4)) return;
   if (d.mode === "turn") {
     d.turn = (Math.atan2(e.clientY - d.cy, e.clientX - d.cx) - d.a0) * 180 / Math.PI;
@@ -51,6 +53,46 @@ function dragMove(e) {
   // A shape being moved lines up with the slide and the shapes on it.
   if (!d.mode) snapMove(d);
   askDragPaint();
+  // Held at the edge of a slide that is larger than its room, it brings
+  // more of the slide into view.
+  if (zoom !== null && edgeScrollTimer === null) edgeScrollTimer = setTimeout(edgeScroll, 16);
+}
+
+// --- Dragging to the edge of the room ------------------------------------------
+//
+// A slide shown larger than its room has parts out of view. While a shape
+// is held within a few pixels of an edge of the room, the room scrolls
+// that way -- faster the nearer the pointer is to the edge -- and the
+// shape stays under the pointer (`stageScrolled`), so it can be carried
+// to where it could not be seen when it was picked up.
+
+const EDGE_SCROLL_PX = 28;
+let edgeScrollTimer = null;
+
+/// How far the room should scroll this step, across and down, for a drag
+/// whose pointer is at `d.px`, `d.py`.
+function edgeScrollStep(d) {
+  const r = d.stageRect;
+  const past = (at, lo, hi) => (at < lo + EDGE_SCROLL_PX ? at - (lo + EDGE_SCROLL_PX)
+    : at > hi - EDGE_SCROLL_PX ? at - (hi - EDGE_SCROLL_PX) : 0);
+  const pace = (by) => Math.sign(by) * Math.min(18, Math.ceil(Math.abs(by) / 2));
+  return { x: pace(past(d.px, r.left, r.right)), y: pace(past(d.py, r.top, r.bottom)) };
+}
+
+function edgeScroll() {
+  edgeScrollTimer = null;
+  const d = drag;
+  if (!d || !d.moved || d.toggle || !d.stageRect || zoom === null) return;
+  const view = $("stageView");
+  const step = edgeScrollStep(d);
+  const left = view.scrollLeft, top = view.scrollTop;
+  view.scrollLeft += step.x;
+  view.scrollTop += step.y;
+  // Nothing more of the slide that way: the next movement asks again.
+  if (view.scrollLeft === left && view.scrollTop === top) return;
+  stageScrolled();
+  // The pointer has not moved, but the slide has moved under it.
+  dragMove({ clientX: d.px, clientY: d.py, shiftKey: d.shift, altKey: d.alt });
 }
 
 /// Whether a repaint of the drag is waiting for the next frame.
@@ -215,6 +257,8 @@ async function dragEnd() {
   const d = drag;
   drag = null;
   dragPaintAsked = false;
+  clearTimeout(edgeScrollTimer);
+  edgeScrollTimer = null;
   if (!d) return;
   // Where it was let go is where it is shown, whatever frame was pending.
   if (d.moved && !d.toggle) { drag = d; paintDrag(); drag = null; }

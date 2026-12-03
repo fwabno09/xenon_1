@@ -102,6 +102,14 @@ function leaveSlide(readShapes) {
 /// it is decoded before it is shown, and the old one stays up until then.
 /// A slide used to fade up from nothing each time, which between two
 /// slides is a flash of the empty stage -- a blink, on every turn.
+///
+/// **At the scale the screen can show.** A slide shown large, or on a
+/// screen with several pixels to the point, wants a picture with more
+/// pixels than its real size has (`wantedScale`). Up to the scale that is
+/// still quick to draw (`QUICK_MAX_SCALE`) that picture is the only one
+/// asked for. Past it, a picture at that scale is shown first, so that an
+/// edit is seen at once, and the sharp one takes its place when things
+/// have been still for a moment (`sharpenSlide`).
 async function drawSlide(refresh) {
   const img = $("slide");
   const err = $("slideErr");
@@ -113,14 +121,17 @@ async function drawSlide(refresh) {
   // show the engine's real error-0.1 record instead of a broken-image icon.
   const seq = ++slideSeq;
   const t0 = performance.now();
+  const want = wantedScale();
+  const scale = Math.min(want, QUICK_MAX_SCALE);
   startRenderTicker(seq, current + 1, slideCount);
   try {
-    const res = await fetch(`/api/slide?n=${current}&scale=1`);
+    const res = await fetch(`/api/slide?n=${current}&scale=${scale}`);
     if (seq !== slideSeq) return;
     if (!res.ok) {
       const detail = await res.text();
       if (seq !== slideSeq) return;
       img.hidden = true;
+      $("canvasWrap").hidden = true;
       err.style.display = "block";
       err.textContent = detail;
       setStatus(`Slide ${current + 1} of ${slideCount} \u2014 could not be drawn`);
@@ -128,14 +139,7 @@ async function drawSlide(refresh) {
     }
     const url = URL.createObjectURL(await res.blob());
     if (seq !== slideSeq || !(await pictureReady(url, seq))) { URL.revokeObjectURL(url); return; }
-    const old = img.dataset.url;
-    img.dataset.url = url;
-    img.src = url;
-    // The old picture's address is given up once the new one is showing.
-    if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });
-    img.alt = `Slide ${current + 1}`;
-    img.hidden = false;
-    $("canvasWrap").hidden = false;
+    putSlidePicture(url, scale);
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
     // asserting a budget -- on the status line's tooltip, where it does
@@ -144,6 +148,10 @@ async function drawSlide(refresh) {
     lastRenderMs = ms;
     setStatus(`Slide ${current + 1} of ${slideCount}`);
     statusEl.title = `Rendered by the engine in ${ms} ms`;
+    if (scale < want) {
+      clearTimeout(stageResizeTimer);
+      stageResizeTimer = setTimeout(sharpenSlide, 160);
+    }
   } catch (e) {
     if (seq === slideSeq) setStatus("Could not draw the slide: " + e);
   } finally {
@@ -151,6 +159,42 @@ async function drawSlide(refresh) {
     // superseded us and started its own.
     stopRenderTicker(seq);
   }
+}
+
+/// Put a picture of the slide, drawn at `scale`, on the stage in place of
+/// the one that is there.
+function putSlidePicture(url, scale) {
+  const img = $("slide");
+  const old = img.dataset.url;
+  img.dataset.url = url;
+  img.dataset.scale = String(scale);
+  img.src = url;
+  // The old picture's address is given up once the new one is showing.
+  if (old) img.addEventListener("load", () => URL.revokeObjectURL(old), { once: true });
+  img.alt = `Slide ${current + 1}`;
+  img.hidden = false;
+  $("canvasWrap").hidden = false;
+}
+
+/// When the picture on the stage is coarser than the screen can show at
+/// the size the slide now has -- it was zoomed, the window grew, or a
+/// quick picture was shown first after an edit -- ask for the sharp one
+/// and put it in the other's place. It is a picture of the same slide of
+/// the same document or it is not shown.
+async function sharpenSlide() {
+  const img = $("slide");
+  if (slideCount === 0 || presenting || img.hidden || !img.dataset.url) return;
+  const want = wantedScale();
+  if (want <= (Number(img.dataset.scale) || 1)) return;
+  const seq = slideSeq, slide = current, rev = docRev;
+  const still = () => seq === slideSeq && slide === current && rev === docRev;
+  try {
+    const res = await fetch(`/api/slide?n=${slide}&scale=${want}`);
+    if (!res.ok || !still()) return;
+    const url = URL.createObjectURL(await res.blob());
+    if (!(await pictureReady(url, seq)) || !still()) { URL.revokeObjectURL(url); return; }
+    putSlidePicture(url, want);
+  } catch (e) { /* the picture on the stage stays */ }
 }
 
 /// Wait until the picture at `url` can be shown without a gap, and say

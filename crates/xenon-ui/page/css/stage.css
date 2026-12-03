@@ -1,18 +1,55 @@
-  #stage {
-    flex: 1; min-width: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; padding: 18px;
-    /* The slide is fitted to this, so nothing needs scrolling. Were it to
-       scroll, a handle past the slide's edge would bring a scrollbar with
-       it, and the scrollbar would shrink the slide. */
-    overflow: clip;
-    container-type: size;
+  /* The stage: the slide's room, and under it the row that holds the
+     arrows and how large the slide is shown. */
+  #stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  /* The slide's room. FITTED (the usual state) the slide is as large as
+     the room allows -- as wide as the room, or as wide as its height lets
+     a slide of this shape be -- so it fills a large window and nothing
+     needs scrolling. Were the room to scroll then, a handle past the
+     slide's edge would bring a scrollbar with it, and the scrollbar would
+     shrink the slide: so it clips.
+
+     SHOWN LARGER than fits (`#stage.zoomed`), the slide has the width it
+     was given and the room scrolls. Its size no longer comes from the
+     room, so a scrollbar changes nothing. */
+  #stageView {
+    flex: 1; min-width: 0; min-height: 0; display: flex; padding: 18px;
+    overflow: clip; container-type: size;
   }
+  /* Centred while there is room to be, and from the top left corner
+     once there is not: centring by alignment would put the top and the
+     left of a slide larger than the room out of reach. */
+  #stageView > * { margin: auto; flex: none; }
+  #stage.zoomed #stageView { overflow: auto; }
+  #canvasWrap {
+    width: max(80px, min(100cqw, calc(100cqh * var(--slide-w, 16) / var(--slide-h, 9))));
+    aspect-ratio: var(--slide-w, 16) / var(--slide-h, 9);
+  }
+  #stage.zoomed #canvasWrap { width: var(--zoom-w, 960px); }
   #slide {
-    /* Whole, in any window: the stage's height less the arrows under it
-       (38px and their 14px margin). */
-    max-width: 100%; max-height: max(80px, calc(100cqh - 52px)); border-radius: 4px;
+    display: block; width: 100%; height: 100%; border-radius: 4px;
     box-shadow: var(--sh-3), 0 0 0 1px rgba(255, 255, 255, .05);
   }
   /* No fade as a slide lands: its picture is decoded first and takes the
      last one's place in one step (see `drawSlide`). Fading up from nothing
      showed the empty stage between two slides. */
+  /* Under the room: the arrows in the middle, how large the slide is
+     shown at the right. In a narrow window the arrows give way to the
+     left rather than the two meeting. */
+  #stageFoot {
+    flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    column-gap: 10px; padding: 0 14px 12px; min-width: 0;
+  }
+  #nav { grid-column: 2; }
+  #zoomBar { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 2px; }
+  #zoomBar[hidden] { display: none; }
+  #zoomBar button {
+    height: 30px; min-width: 30px; padding: 0 6px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    background: transparent; border-color: transparent; box-shadow: none;
+    color: var(--ink); font-size: 12.5px; line-height: 1; white-space: nowrap;
+  }
+  #zoomBar button:hover:not(:disabled) {
+    background: rgba(167, 139, 250, .15); border-color: transparent; transform: none; box-shadow: none;
+  }
+  #zoomBar button svg.i { width: 17px; height: 17px; margin: 0; }
+  #zoomMenu { min-width: 52px; font-variant-numeric: tabular-nums; }

@@ -6,6 +6,10 @@
   </div>
 
   <section id="stage">
+    <!-- The slide's room. Fitted, the slide is as large as this leaves
+         space for; shown larger than that, this is what scrolls. The row
+         under it (the arrows, and how large the slide is shown) stays put. -->
+    <div id="stageView">
     <div id="empty" hidden>
       No deck open. Type a path above and press <kbd>Enter</kbd>.
       <code>xenon-viewer path/to/deck.pptx</code>
@@ -27,15 +31,25 @@
       <div id="typeLayer" hidden><div id="typeBox" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Text of the selected shape"></div></div>
     </div>
     <div id="slideErr" role="alert"></div>
+    </div>
 
-    <!-- Explicit prev/next, so slide navigation never depends on the page
-         happening to have keyboard focus. The arrow keys do the same thing;
-         these exist because a control you can see is discoverable and a
-         keybinding is not. -->
-    <div id="nav" hidden>
-      <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)"></button>
-      <span id="counter" aria-live="polite">-</span>
-      <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)"></button>
+    <div id="stageFoot">
+      <!-- Explicit prev/next, so slide navigation never depends on the page
+           happening to have keyboard focus. The arrow keys do the same thing;
+           these exist because a control you can see is discoverable and a
+           keybinding is not. -->
+      <div id="nav" hidden>
+        <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)"></button>
+        <span id="counter" aria-live="polite">-</span>
+        <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)"></button>
+      </div>
+      <!-- How large the slide is shown: smaller, a dropdown of sizes (it
+           says which is in force), larger. -->
+      <div id="zoomBar" hidden>
+        <button id="zoomOut" type="button" title="Zoom out (&minus;, or Ctrl + scroll)" aria-label="Zoom out"></button>
+        <button id="zoomMenu" type="button" aria-haspopup="menu" title="How large the slide is shown">Fit</button>
+        <button id="zoomIn" type="button" title="Zoom in (+, or Ctrl + scroll)" aria-label="Zoom in"></button>
+      </div>
     </div>
   </section>
 

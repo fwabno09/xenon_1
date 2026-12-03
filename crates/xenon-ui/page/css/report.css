@@ -11,8 +11,8 @@
     font: 12px ui-monospace, Consolas, monospace; color: var(--ink); text-align: left;
   }
   #nav {
-    display: flex; align-items: center; justify-content: center; gap: 10px;
-    margin-top: 14px; flex: none; flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    flex: none; flex-wrap: nowrap;
   }
   #nav[hidden] { display: none; }
   #nav button {
@@ -20,7 +20,7 @@
     display: flex; align-items: center; justify-content: center;
   }
   #counter {
-    min-width: 92px; text-align: center; color: var(--ink-dim);
+    min-width: 72px; text-align: center; color: var(--ink-dim);
     font: 12px ui-monospace, Consolas, monospace;
   }
   #slideErr {

@@ -38,6 +38,15 @@ let lastRenderMs = 0;
 /// The preview being asked for while a shape is resized.
 const preview = { busy: false, want: null, shown: null, url: null, seq: 0 };
 
+/// The scale the layers of a drag are drawn at: the scale the stage's own
+/// picture is wanted at, so that picking a shape up does not change how
+/// sharp the slide looks -- up to the scale that is still quick to draw,
+/// which is also the scale of the picture shown the moment the shape is
+/// let go, so that letting go changes nothing either.
+function liftScale() {
+  return Math.min(wantedScale(), QUICK_MAX_SCALE);
+}
+
 /// The top-level shapes drawn over ALL of `ids`: everything later in the
 /// drawing order than the last of them. They go in a layer of their own
 /// over the held shapes, so that a shape dragged under another is seen to
@@ -97,12 +106,13 @@ async function wantLift(asked) {
   // press that follows are asking for the same thing.
   const ids = [...asked].sort();
   const over = shapesOver(ids);
-  const sig = `${docRev}|${current}|${ids.join(",")}|${over.join(",")}`;
+  const scale = liftScale();
+  const sig = `${docRev}|${current}|${scale}|${ids.join(",")}|${over.join(",")}`;
   if (lift && lift.sig === sig) return;
   if (lift !== liftOnStage) freeLift(lift);
   const mine = lift = { sig, rev: docRev, slide: current, ids: [...ids], state: "asked", urls: null, box: null, over: null };
   try {
-    const res = await fetch(`/api/lift?n=${mine.slide}&ids=${ids.join(",")}&above=${over.join(",")}`);
+    const res = await fetch(`/api/lift?n=${mine.slide}&scale=${scale}&ids=${ids.join(",")}&above=${over.join(",")}`);
     if (!res.ok) throw new Error(await res.text());
     const meta = await res.json();
     // A shape that draws nothing has nothing to follow the pointer.
