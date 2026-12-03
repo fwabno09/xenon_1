@@ -263,8 +263,9 @@ async function dragEnd() {
     }
   }
   // The engine's picture of the slide as it now is has taken the stage:
-  // the layers that showed the shape on its way there are done.
-  hideLift();
+  // the layers that showed the shape on its way there are done -- unless
+  // another drag has begun in the meantime, whose layers these now are.
+  if (!drag) hideLift();
   proofMoving = null;
   paintProof();
 }
@@ -361,7 +362,7 @@ async function pumpNudge() {
     nudgeRun.from.clear();
     nudgeRun.lift = null;
     nudgeRun.busy = false;
-    hideLift();
+    if (!drag) hideLift();
     // The layers for the next run, of the slide as it now is.
     scheduleLift();
   }

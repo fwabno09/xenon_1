@@ -68,7 +68,7 @@ fn layers_never_outlive_the_document_they_are_of() {
     let sent = end
         .find("await postEdit({ ops }, label)")
         .expect("the edit");
-    let hidden = end.find("hideLift();").expect("the layers come off");
+    let hidden = end.find("if (!drag) hideLift();").expect("the layers come off");
     assert!(sent < hidden, "after the engine's picture is on the stage");
     assert!(body("function cancelDrag() {").contains("hideLift();"));
     assert!(body("function leaveSlide(readShapes) {").contains(
@@ -166,7 +166,7 @@ fn every_arrow_key_press_moves_the_shape() {
         pump.contains("if (want === sent) {") && drawn < sent,
         "drawn only once nothing newer is waiting"
     );
-    assert!(pump.contains("hideLift();"));
+    assert!(pump.contains("if (!drag) hideLift();"));
     // The shape's own picture goes with it.
     assert!(
         body("function paintNudge() {").contains(r#"$("liftHeld").style.transform = `translate("#)

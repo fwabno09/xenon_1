@@ -27,6 +27,10 @@ let docRev = 0;
 /// The layers asked for or held: `{sig, rev, slide, ids, state, urls,
 /// box, over}` with `state` one of "asked", "ready", "failed".
 let lift = null;
+/// The layers on the stage now. Usually `lift`; not when newer layers
+/// were asked for while these were still being shown, and these are the
+/// ones whose pictures must then be kept until they come off.
+let liftOnStage = null;
 let liftTimer = null;
 /// How long the stage's last picture took the engine, in milliseconds:
 /// layers are not fetched ahead of need on a slide that is slow to draw.
@@ -65,7 +69,7 @@ function freeLift(held) {
 /// Forget the layers: the document moved on, or another slide is shown.
 function dropLift() {
   clearTimeout(liftTimer);
-  if (!liftShowing()) freeLift(lift);
+  if (lift !== liftOnStage) freeLift(lift);
   lift = null;
 }
 
@@ -95,7 +99,7 @@ async function wantLift(asked) {
   const over = shapesOver(ids);
   const sig = `${docRev}|${current}|${ids.join(",")}|${over.join(",")}`;
   if (lift && lift.sig === sig) return;
-  if (!liftShowing()) freeLift(lift);
+  if (lift !== liftOnStage) freeLift(lift);
   const mine = lift = { sig, rev: docRev, slide: current, ids: [...ids], state: "asked", urls: null, box: null, over: null };
   try {
     const res = await fetch(`/api/lift?n=${mine.slide}&ids=${ids.join(",")}&above=${over.join(",")}`);
@@ -182,6 +186,9 @@ function showLift() {
   }
   $("liftLayer").dataset.sig = lift.sig;
   $("liftLayer").hidden = false;
+  const was = liftOnStage;
+  liftOnStage = lift;
+  if (was && was !== lift) freeLift(was);
 }
 
 /// Take the layers off the stage: the engine's picture of the slide as it
@@ -196,8 +203,12 @@ function hideLift() {
   for (const id of ["liftBack", "liftHeld", "liftAbove"]) $(id).removeAttribute("src");
   if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }
   preview.shown = null;
-  // Layers that outlived the document they were of were only being kept
-  // for as long as they were on the stage.
+  // Layers that outlived the document they were of, or were replaced
+  // while they were on the stage, were only being kept for as long as
+  // they were shown.
+  const was = liftOnStage;
+  liftOnStage = null;
+  if (was && was !== lift) freeLift(was);
   if (lift && lift.rev !== docRev) { freeLift(lift); lift = null; }
 }
 
@@ -207,6 +218,10 @@ function paintLift(d) {
   if (!d || !d.moved || d.toggle) return;
   if (!liftFits(d)) {
     if (d.mode === "size" || d.mode === "end") previewDrag(d);
+    // No layers of the slide as it is now (the last edit has only just
+    // landed, say): they are asked for, and the shape is taken up when
+    // they come. Asking again for what is already asked for is nothing.
+    else wantLift(d.items.map((it) => it.id));
     return;
   }
   showLift();

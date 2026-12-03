@@ -14,6 +14,8 @@ says how the source is organised and which rules a change has to keep.
 | One formatting, the default rustfmt | `cargo fmt --check` (see "What is left" for the files that do not pass yet, and why). |
 | No `unsafe` outside `xenon-ffi`; no `unwrap`/`expect` in crate code; no unordered collections or wall clock in the engine | `[workspace.lints]` in `Cargo.toml`, `clippy.toml`. |
 | The build and every test are green at every commit | `cargo test --workspace --no-fail-fast`. |
+| The app never waits on a picture to make an edit | The server holds the engine only for edits and questions; every picture is a *job* (`Engine::render_job`, `lift_job`, `preview_job`) made under the lock and drawn outside it. See `crates/xenon-core/src/engine/jobs.rs`. |
+| What the stage shows is the engine's pixels, also while a shape is dragged | The page has no drawing surface (`crates/xenon-ui/tests/invariants.rs`); a held shape is the engine's own picture of it, moved. See `docs/decisions/arch-002-live-drag.md`. |
 
 ### The code-size baseline is a ratchet
 
