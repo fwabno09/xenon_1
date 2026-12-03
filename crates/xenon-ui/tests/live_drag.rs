@@ -117,3 +117,58 @@ fn a_drag_is_painted_once_a_frame_without_measuring_the_page() {
         r#"const r = dragged && d.rect ? d.rect : $("overlay").getBoundingClientRect();"#
     ));
 }
+
+/// **Every press of an arrow key moves the shape, however fast they
+/// come.** Measured before: eight quick presses moved a picture one step.
+/// Each press sent its own edit, worked out from where the page last
+/// heard the shape was, and presses that outran the engine's answers all
+/// started from the same place. Now a press moves the shape on the page
+/// at once -- its outline, and its own picture when the layers are in
+/// hand -- and the engine is sent one edit at a time, each carrying
+/// wherever the keys have got to, with the slide drawn once at the end.
+/// The run is one step for Undo.
+#[test]
+fn every_arrow_key_press_moves_the_shape() {
+    let nudge = body("function keyNudge(dx, dy, big) {");
+    assert!(
+        nudge.contains("const was = nudgeRun.at.get(it.id) || it.off;"),
+        "a press starts from where the last press left the shape, not from the engine's last word"
+    );
+    assert!(
+        nudge.contains("nudgeRun.at.set(it.id, { x: was.x + dx * step, y: was.y + dy * step });")
+    );
+    assert!(
+        nudge.contains(
+            "paintNudge();
+  pumpNudge();"
+        ),
+        "shown, then sent"
+    );
+    assert!(
+        !nudge.contains("postEdit("),
+        "not an edit and a redraw per press"
+    );
+    let pump = body("async function pumpNudge() {");
+    assert!(
+        pump.starts_with(
+            "
+  if (nudgeRun.busy) return;"
+        ),
+        "one edit at a time"
+    );
+    assert!(
+        pump.contains(r#"sendTxn(ops, "nudge", nudgeRun.group)"#),
+        "one step for Undo"
+    );
+    let sent = pump.find("sendTxn(").expect("the edits");
+    let drawn = pump.find("await refreshAfterEdits();").expect("the redraw");
+    assert!(
+        pump.contains("if (want === sent) {") && drawn < sent,
+        "drawn only once nothing newer is waiting"
+    );
+    assert!(pump.contains("hideLift();"));
+    // The shape's own picture goes with it.
+    assert!(
+        body("function paintNudge() {").contains(r#"$("liftHeld").style.transform = `translate("#)
+    );
+}

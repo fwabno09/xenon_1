@@ -86,7 +86,9 @@ async function liftPicture(key, layer) {
 
 /// Ask the engine for the slide taken apart round the shapes `ids`.
 async function wantLift(asked) {
-  if (slideCount === 0 || asked.length === 0 || typing || cropping) return;
+  // Not while the arrow keys are moving shapes: their run is being shown
+  // with the layers it began with.
+  if (slideCount === 0 || asked.length === 0 || typing || cropping || nudgeRun.busy) return;
   // In one order, whoever asks: the pointer resting on a shape and the
   // press that follows are asking for the same thing.
   const ids = [...asked].sort();

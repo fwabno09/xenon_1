@@ -287,22 +287,36 @@ async function groupPicked() {
   if (created) await selectShape(created);
 }
 
-/// The Arrange dropdown: order, turning and grouping -- what the old Shape
-/// tab had that a slide cannot be built without.
+/// The Arrange dropdown: order, turning, lining up, spacing out and
+/// grouping -- one dropdown for the family, under headings. Lining up
+/// says what it will line the selection up WITH: several shapes with
+/// each other, one shape with the slide.
 function openArrangeMenu() {
-  const items = [
-    { label: "Bring to front", ic: "front", run: () => arrangeZ("front") },
-    { label: "Bring forward", ic: "forward", run: () => arrangeZ("forward") },
-    { label: "Send backward", ic: "backward", run: () => arrangeZ("backward") },
-    { label: "Send to back", ic: "back", run: () => arrangeZ("back") },
-    { label: "Rotate right 90\u00b0", ic: "rotateRight", run: () => spin(90) },
-    { label: "Rotate left 90\u00b0", ic: "rotateLeft", run: () => spin(-90) },
-    { label: "Flip left to right", ic: "flipH", run: () => flip("h") },
-    { label: "Flip top to bottom", ic: "flipV", run: () => flip("v") },
+  const several = picked.size > 1;
+  const align = (edge) => () => alignShapes(edge);
+  const groups = [
+    ["Order", false, [
+      ["Bring to front", () => arrangeZ("front"), "front"], ["Bring forward", () => arrangeZ("forward"), "forward"],
+      ["Send backward", () => arrangeZ("backward"), "backward"], ["Send to back", () => arrangeZ("back"), "back"],
+    ]],
+    [several ? "Line up with each other" : "Line up with the slide", false, [
+      ["Left", align("left"), "alignL"], ["Centre", align("center"), "alignC"], ["Right", align("right"), "alignR"],
+      ["Top", align("top"), "alignT"], ["Middle", align("middle"), "alignM"], ["Bottom", align("bottom"), "alignB"],
+    ]],
   ];
-  if (picked.size > 1) items.push({ label: `Group these ${picked.size} shapes`, ic: "group", run: groupPicked });
-  else items.push({ label: "Ungroup", ic: "ungroup", run: ungroupSelected });
-  openMenu($("fbArrange"), items);
+  if (picked.size >= 3) {
+    groups.push(["Space out evenly", false, [
+      ["Across", () => distributeShapes("horizontal"), "distH"], ["Down", () => distributeShapes("vertical"), "distV"],
+    ]]);
+  }
+  groups.push(["Turn and flip", false, [
+    ["Rotate right 90°", () => spin(90), "rotateRight"], ["Rotate left 90°", () => spin(-90), "rotateLeft"],
+    ["Flip left to right", () => flip("h"), "flipH"], ["Flip top to bottom", () => flip("v"), "flipV"],
+  ]]);
+  groups.push(["Group", false, [several
+    ? [`Group these ${picked.size} shapes`, groupPicked, "group"]
+    : ["Ungroup", ungroupSelected, "ungroup"]]]);
+  openSettings($("fbArrange"), groups);
 }
 
 /// Throw away every change made since the presentation was opened. It

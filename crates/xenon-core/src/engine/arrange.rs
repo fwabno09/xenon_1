@@ -60,10 +60,9 @@ impl Engine {
     /// position from the layout is given a transform of its own, with the
     /// size (and any rotation) it already showed, so it keeps its shape.
     ///
-    /// **Top-level shapes, connectors and groups only.** A shape inside a
-    /// group is positioned in the group's own coordinates, and pictures,
-    /// tables and charts cannot be moved by this engine yet; both are
-    /// refused rather than half-handled.
+    /// **Top-level objects only** -- shapes, connectors, groups, pictures,
+    /// tables and charts. A shape inside a group is positioned in the
+    /// group's own coordinates, and is refused rather than half-handled.
     ///
     /// # Errors
     /// `E_MUTATION_REJECTED` for a target this cannot move, as above.
@@ -142,12 +141,14 @@ impl Engine {
                     s.sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some()
                 }
                 ShapeNode::Group(g) => g.grp_sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some(),
-                ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {
-                    return Err(refuse(format!(
-                        "shape {} is a picture, table or chart, which this engine cannot move yet",
-                        id.to_hex()
-                    )))
-                }
+                // A picture, a table and a chart are moved like any other
+                // shape (`set_shape_transform` reaches all three), so they
+                // line up like any other shape. They used to be refused
+                // here, from the time they could not be moved at all --
+                // which made Align fail on any selection with a picture in
+                // it.
+                ShapeNode::Picture(p) => p.sp_pr.as_ref().and_then(|p| p.xfrm.as_ref()).is_some(),
+                ShapeNode::GraphicFrame(f) => f.xfrm.is_some(),
             };
             let resolved = scene.shapes.iter().find(|r| r.id == id).ok_or_else(|| {
                 refuse(format!(

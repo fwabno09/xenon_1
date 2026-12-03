@@ -164,3 +164,52 @@ fn arrange_refuses_what_it_cannot_move() {
         .expect_err("a grouped shape");
     assert!(err.to_string().contains("inside a group"), "{err}");
 }
+
+/// **A picture lines up like any other shape.** Align and Distribute
+/// refused any selection with a picture in it -- left over from when a
+/// picture could not be moved at all -- so on a deck of pictures and
+/// captions Align simply did nothing. A picture is moved by the same
+/// `set_shape_transform` a shape is, and is aligned and distributed with
+/// them.
+#[test]
+fn pictures_are_aligned_and_distributed_with_shapes() {
+    let (mut engine, ids) = three_arrangeable_shapes();
+    let added = engine
+        .apply_transaction(&format!(
+            r#"{{"ops":[{{"add_picture":{{"slide":0,"off_emu":{{"x":4000000,"y":300000}},"ext_emu":{{"cx":600000,"cy":400000}},"format":"png","image_base64":"{}"}}}}]}}"#,
+            tiny_png_base64()
+        ))
+        .expect("a picture added");
+    let picture = added
+        .split(r#""created":""#)
+        .nth(1)
+        .and_then(|tail| tail.split('"').next())
+        .expect("its id")
+        .to_string();
+
+    engine
+        .apply_transaction(&format!(
+            r#"{{"ops":[{{"align_shapes":{{"targets":["{}","{}"],"align":"left"}}}}]}}"#,
+            ids[0], picture
+        ))
+        .expect("a shape and a picture align");
+    assert_eq!(
+        off_of(&mut engine, &picture),
+        (500_000, 300_000),
+        "to the shape's left edge, and nowhere else"
+    );
+
+    engine
+        .apply_transaction(&format!(
+            r#"{{"ops":[{{"align_shapes":{{"targets":["{picture}"],"align":"top"}}}}]}}"#
+        ))
+        .expect("a picture aligns to the slide");
+    assert_eq!(off_of(&mut engine, &picture).1, 0);
+
+    engine
+        .apply_transaction(&format!(
+            r#"{{"ops":[{{"distribute_shapes":{{"targets":["{}","{}","{}"],"direction":"horizontal"}}}}]}}"#,
+            ids[0], ids[1], picture
+        ))
+        .expect("a picture is spaced out with shapes");
+}

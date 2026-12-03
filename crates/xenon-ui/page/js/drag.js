@@ -269,18 +269,100 @@ async function dragEnd() {
   paintProof();
 }
 
+// --- Moving with the arrow keys -------------------------------------------------
+//
+// Each press moves the selected shapes one step, and a run of presses is
+// one move: one step back with Undo. The shapes are WHERE THE KEYS HAVE
+// PUT THEM from the moment of the press -- their outlines, and their own
+// pictures when the slide's layers are in hand (`lift.js`) -- and the
+// engine is told as fast as it can take it: one edit at a time, each
+// carrying wherever the keys have got to by then.
+//
+// It used to send an edit per press, each worked out from where the page
+// last heard the shape was. Presses that came faster than the engine
+// answered all started from the same place, so eight quick presses moved
+// a shape one step.
+
+/// The run of arrow-key moves in hand: its undo group (until the keys rest
+/// a second), where each shape is to be (`at`, by id), where each was when
+/// the run began (`from`), and whether edits are being sent.
+const nudgeRun = { group: null, timer: null, at: new Map(), from: new Map(), busy: false, lift: null };
+
 /// Move every selected shape one step with the arrow keys.
-async function keyNudge(dx, dy, big) {
+function keyNudge(dx, dy, big) {
   const step = Math.round(slideCx / (big ? 40 : 200));
-  const ops = [...picked].map(boxOf).filter(Boolean)
-    .map((it) => moveOp(it.id, { x: it.off.x + dx * step, y: it.off.y + dy * step }, it.ext));
-  // A run of presses is one move: one step back.
+  const items = [...picked].map(boxOf).filter(Boolean);
+  if (items.length === 0) return;
   clearTimeout(nudgeRun.timer);
   if (!nudgeRun.group) nudgeRun.group = newGroup("nudge");
   nudgeRun.timer = setTimeout(() => { nudgeRun.group = null; }, 1000);
-  if (ops.length) await postEdit({ ops }, "nudge", nudgeRun.group);
+  if (nudgeRun.at.size === 0) {
+    // The layers of the slide as it is now serve for the whole run: its
+    // own edits only move what they were lifted round.
+    const same = lift && lift.state === "ready" && lift.rev === docRev && lift.slide === current
+      && lift.ids.length === items.length && items.every((it) => lift.ids.includes(it.id));
+    nudgeRun.lift = same ? lift : null;
+  }
+  for (const it of items) {
+    const was = nudgeRun.at.get(it.id) || it.off;
+    if (!nudgeRun.from.has(it.id)) nudgeRun.from.set(it.id, { ...it.off });
+    nudgeRun.at.set(it.id, { x: was.x + dx * step, y: was.y + dy * step });
+  }
+  paintNudge();
+  pumpNudge();
 }
 
-/// The group a run of arrow-key moves shares, until the keys rest a second.
-const nudgeRun = { group: null, timer: null };
+/// Show the shapes where the keys have put them.
+function paintNudge() {
+  let moved = null;
+  for (const [id, at] of nudgeRun.at) {
+    const s = slideShapes.find((x) => x.id === id);
+    if (!s || !s.info || !s.info.xfrm) continue;
+    s.info.xfrm.off = { ...at };
+    const from = nudgeRun.from.get(id);
+    if (from && !moved) moved = { x: at.x - from.x, y: at.y - from.y };
+  }
+  paintOverlay();
+  // The shapes' own picture goes with them, while the layers it is in
+  // are still the ones this run began with.
+  if (!moved || !nudgeRun.lift || nudgeRun.lift !== lift || !lift.urls) return;
+  const r = $("overlay").getBoundingClientRect();
+  showLift();
+  $("liftHeld").style.transformOrigin = "0 0";
+  $("liftHeld").style.transform = `translate(${moved.x / slideCx * r.width}px, ${moved.y / slideCy * r.height}px)`;
+}
 
+/// Tell the engine where the keys have put the shapes: one edit at a time,
+/// each with the latest places, then the slide drawn once when they rest.
+async function pumpNudge() {
+  if (nudgeRun.busy) return;
+  nudgeRun.busy = true;
+  try {
+    let sent = null;
+    for (;;) {
+      const want = JSON.stringify([...nudgeRun.at]);
+      if (want === sent) {
+        // Nothing newer than what the engine has: draw it. Presses that
+        // arrive while it is being drawn go round again.
+        await refreshAfterEdits();
+        if (JSON.stringify([...nudgeRun.at]) === sent) break;
+        paintNudge();
+        continue;
+      }
+      const ops = [...nudgeRun.at].map(([id, at]) => {
+        const it = boxOf(id);
+        return it ? moveOp(id, at, it.ext) : null;
+      }).filter(Boolean);
+      sent = want;
+      if (!ops.length || !(await sendTxn(ops, "nudge", nudgeRun.group))) break;
+    }
+  } finally {
+    nudgeRun.at.clear();
+    nudgeRun.from.clear();
+    nudgeRun.lift = null;
+    nudgeRun.busy = false;
+    hideLift();
+    // The layers for the next run, of the slide as it now is.
+    scheduleLift();
+  }
+}

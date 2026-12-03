@@ -1,35 +1,49 @@
-/// Align and distribute act on the Ctrl-click collection when it holds two
-/// or more shapes, and otherwise on the selected shape against the slide --
-/// the same rule every editor's Arrange menu follows.
+/// Align and distribute act on what is SELECTED ON THE SLIDE: several
+/// shapes are lined up with each other, one shape with the slide -- the
+/// rule every editor's Arrange menu follows. In drawing order, top-level
+/// objects only (a piece of a group moves with its group).
+///
+/// They used to act on a separate collection made by Ctrl-clicking rows
+/// of the shape list, and ignored the selection: six shapes selected on
+/// the slide, Align Left pressed, and one of them went to the slide's
+/// edge. That collection still serves when nothing more than one shape is
+/// selected on the slide.
 function arrangeTargets() {
+  const onSlide = slideShapes.filter((s) => s.depth === 0 && picked.has(s.id)).map((s) => s.id);
+  if (onSlide.length >= 2) return onSlide;
   if (groupSet.size >= 2) return [...groupSet];
-  return selectedId ? [selectedId] : [];
+  return onSlide.length ? onSlide : selectedId ? [selectedId] : [];
 }
 
 function paintArrangeNote() {
-  const n = groupSet.size;
+  const n = arrangeTargets().length;
   $("arrangeNote").textContent = n >= 2
-    ? `Acts on the ${n} collected shapes.`
-    : "Acts on the selected shape, against the slide. Ctrl-click shapes in the list to collect several.";
+    ? `Acts on the ${n} selected shapes.`
+    : "Acts on the selected shape, against the slide. Select several (Shift-click, or drag a box round them) to line them up with each other.";
 }
 
 async function alignShapes(edge) {
   const targets = arrangeTargets();
-  if (targets.length === 0) { logEdit("Select a shape first", "bad"); return; }
+  if (targets.length === 0) { setStatus("Select a shape first"); return; }
   const op = { targets, align: edge };
-  if (targets.length === 1 || $("arrangeToSlide").checked) op.relative_to = "slide";
-  await postEdit({ ops: [{ align_shapes: op }] }, "align_shapes");
+  const toSlide = targets.length === 1 || $("arrangeToSlide").checked;
+  if (toSlide) op.relative_to = "slide";
+  if (await postEdit({ ops: [{ align_shapes: op }] }, "align_shapes")) {
+    setStatus(toSlide ? "Lined up with the slide" : `${targets.length} shapes lined up with each other`);
+  }
 }
 
 async function distributeShapes(direction) {
   const targets = arrangeTargets();
   const toSlide = $("arrangeToSlide").checked;
   if (targets.length < (toSlide ? 1 : 3)) {
-    logEdit("Distribute: collect at least three shapes, or tick Relative to slide", "bad");
+    setStatus("To space shapes out evenly, select at least three of them");
     return;
   }
   const op = { targets, direction, relative_to: toSlide ? "slide" : "shapes" };
-  await postEdit({ ops: [{ distribute_shapes: op }] }, "distribute_shapes");
+  if (await postEdit({ ops: [{ distribute_shapes: op }] }, "distribute_shapes")) {
+    setStatus(`${targets.length} shapes spaced out evenly`);
+  }
 }
 
 /// The next slide in `dir` (+1/-1) that is not hidden, starting from
