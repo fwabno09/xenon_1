@@ -15,10 +15,16 @@ function hitDown(e, id) {
   drag = {
     id, mode: null, group,
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height,
+    // Where the slide and the stage are on screen, measured once: they
+    // do not move while a shape is held.
+    rect: box, stageRect: $("stage").getBoundingClientRect(),
     was: selectedId === id && picked.size === 1, moved: false,
     items: (group ? [...picked] : [id]).map(boxOf).filter(Boolean),
     dx: 0, dy: 0,
   };
+  // The slide taken apart round what is about to be dragged, so that the
+  // shapes themselves follow the pointer (`lift.js`).
+  wantLift(drag.items.map((it) => it.id));
   if (!group && !drag.was) selectShape(id);
 }
 
@@ -44,7 +50,25 @@ function dragMove(e) {
   d.dy = dy / d.h * slideCy;
   // A shape being moved lines up with the slide and the shapes on it.
   if (!d.mode) snapMove(d);
-  paintDrag();
+  askDragPaint();
+}
+
+/// Whether a repaint of the drag is waiting for the next frame.
+let dragPaintAsked = false;
+
+/// Paint the drag where it has got to, once per frame however many times
+/// the pointer reported moving in it. A page that is not being painted
+/// runs no animation frames, so a timer stands behind the frame.
+function askDragPaint() {
+  if (dragPaintAsked) return;
+  dragPaintAsked = true;
+  const paint = () => {
+    if (!dragPaintAsked) return;
+    dragPaintAsked = false;
+    paintDrag();
+  };
+  requestAnimationFrame(paint);
+  setTimeout(paint, 50);
 }
 
 // --- Line-up guides -----------------------------------------------------------
@@ -147,6 +171,7 @@ function snapMove(d) {
 function paintGuides(guides) {
   const layer = $("guides");
   if (!layer) return;
+  if (!(guides && guides.length) && !layer.firstChild) return;
   const kids = (guides || []).map((g) => {
     const el = document.createElement("div");
     el.className = "guide " + (g.axis === "x" ? "v" : "h");
@@ -176,6 +201,8 @@ function paintDrag() {
   }
   paintFrame();
   paintGuides(d.guides);
+  // And the shapes themselves, not just their outlines.
+  paintLift(d);
 }
 
 async function dragEnd() {
@@ -187,7 +214,10 @@ async function dragEnd() {
   if (marq) { marqueeEnd(); return; }
   const d = drag;
   drag = null;
+  dragPaintAsked = false;
   if (!d) return;
+  // Where it was let go is where it is shown, whatever frame was pending.
+  if (d.moved && !d.toggle) { drag = d; paintDrag(); drag = null; }
   paintGuides(null);
   endTurning();
   setTimeout(() => { hitPress = false; }, 0);
@@ -232,6 +262,9 @@ async function dragEnd() {
       paintOverlay();
     }
   }
+  // The engine's picture of the slide as it now is has taken the stage:
+  // the layers that showed the shape on its way there are done.
+  hideLift();
   proofMoving = null;
   paintProof();
 }

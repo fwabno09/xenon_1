@@ -218,7 +218,9 @@ function paintFrame() {
   // While a handle is held, which ones show and where the knob is stay put.
   if (dragged && d.mode && !line) return;
 
-  const r = $("overlay").getBoundingClientRect();
+  // Mid-drag the slide is where it was when the drag began: reading its
+  // place again at every frame would lay the page out at every frame.
+  const r = dragged && d.rect ? d.rect : $("overlay").getBoundingClientRect();
   const w = now.ext.cx / slideCx * r.width, h = now.ext.cy / slideCy * r.height;
   const squares = el.querySelectorAll(".handle");
   HANDLE_AT.forEach(([hx, hy], i) => {
@@ -252,7 +254,7 @@ function paintFrame() {
   // PowerPoint's own charts, tables and diagrams do not turn.
   knob.hidden = line || it.kind === "graphicFrame";
   if (knob.hidden) return;
-  const stage = $("stage").getBoundingClientRect();
+  const stage = dragged && d.stageRect ? d.stageRect : $("stage").getBoundingClientRect();
   const c = centreOf(now);
   const cx = r.left + c.x / slideCx * r.width, cy = r.top + c.y / slideCy * r.height;
   const high = Math.max(h, thinH ? 14 : 0) / 2 + 25;
@@ -280,9 +282,13 @@ function frameDown(e, which) {
   drag = {
     id: it.id, mode, group: false, was: true, moved: false, items: [it],
     x0: e.clientX, y0: e.clientY, w: box.width, h: box.height, dx: 0, dy: 0,
+    rect: box, stageRect: $("stage").getBoundingClientRect(),
     hx: mode === "size" ? HANDLE_AT[which][0] : 0, hy: mode === "size" ? HANDLE_AT[which][1] : 0,
     end: which === 0 ? 0 : 1, turn: 0, shift: e.shiftKey, alt: e.altKey,
   };
+  // A turn, and a picture being resized, are shown by the shape's own
+  // picture (`lift.js`); other changes of size are previewed.
+  if (mode === "turn" || (mode === "size" && it.kind === "pic")) wantLift([it.id]);
   if (mode === "turn") {
     const c = centreOf(it);
     drag.cx = box.left + c.x / slideCx * box.width;
@@ -312,6 +318,8 @@ function endTurning() {
 /// Esc while dragging: everything back where it was.
 function cancelDrag() {
   drag = null;
+  dragPaintAsked = false;
+  hideLift();
   paintGuides(null);
   endTurning();
   proofMoving = null;

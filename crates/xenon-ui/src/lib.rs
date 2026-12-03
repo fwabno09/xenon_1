@@ -88,6 +88,7 @@ pub const PAGE: &str = concat!(
     include_str!("../page/js/handles.js"),
     include_str!("../page/js/crop.js"),
     include_str!("../page/js/drag.js"),
+    include_str!("../page/js/lift.js"),
     include_str!("../page/js/multi-select.js"),
     include_str!("../page/js/history.js"),
     include_str!("../page/js/transition-preview.js"),

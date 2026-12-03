@@ -244,6 +244,8 @@ function paintOverlay() {
       d.addEventListener("pointermove", (e) => {
         d.style.cursor = proofAt(id, e.clientX, e.clientY) ? "pointer" : "";
       });
+      // A shape the pointer rests on may be about to be dragged.
+      d.addEventListener("pointerenter", () => hoverLift(id));
     }
     // A level line has no height to press on, and an upright one no width.
     const thinH = x.ext.cy < slideCy / 100, thinV = x.ext.cx < slideCx / 100;
@@ -300,6 +302,7 @@ async function selectShape(id, quiet) {
   } finally {
     syncBar();
     layoutTypeBox();
+    scheduleLift();
   }
 }
 

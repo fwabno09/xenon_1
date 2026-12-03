@@ -5,6 +5,7 @@ mod changeset;
 mod effects_geometry;
 mod gradient;
 mod later_ops;
+mod lift;
 mod line_parity;
 mod model_view;
 mod notes_arrange;

@@ -468,6 +468,7 @@ mod error;
 mod fill;
 mod geometry;
 mod group;
+mod hide;
 mod hyperlink;
 mod line;
 mod locate;
@@ -530,6 +531,7 @@ pub use self::group::{
     group_shapes_and_reserialize, group_shapes_and_reserialize_recording,
     ungroup_shapes_and_reserialize, ungroup_shapes_and_reserialize_recording,
 };
+pub use self::hide::with_shapes_hidden;
 pub use self::hyperlink::{
     set_run_hyperlink_and_reserialize, set_run_hyperlink_and_reserialize_recording,
 };

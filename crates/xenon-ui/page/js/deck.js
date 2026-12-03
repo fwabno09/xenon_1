@@ -60,6 +60,9 @@ function rekeyThumbs(before, after) {
 }
 
 function applyDeck(state) {
+  docRev++;
+  dropLift();
+  hideLift();
   dropThumbs();
   if (!state.open) {
     slideCount = 0;

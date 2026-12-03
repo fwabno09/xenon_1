@@ -19,6 +19,7 @@ use crate::document::{serve_edit, serve_model, serve_proof, serve_shapes, serve_
 use crate::files::{
     serve_browse, serve_recent_clear, serve_recent_list, serve_recent_remove, serve_recent_thumb,
 };
+use crate::lift::{serve_lift, serve_lift_png, serve_preview};
 use crate::rename::serve_rename;
 use crate::render::{serve_picture_whole, serve_slide};
 use crate::save::{serve_save, serve_save_bytes, serve_save_here, serve_save_to};
@@ -185,6 +186,9 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("GET", "/api/shapes") => serve_shapes(stream, &request),
         ("GET", "/api/slides") => serve_slides(stream),
         ("GET", "/api/picture/whole") => serve_picture_whole(stream, &request),
+        ("GET", "/api/lift") => serve_lift(stream, &request),
+        ("GET", "/api/lift/png") => serve_lift_png(stream, &request),
+        ("POST", "/api/preview") => serve_preview(stream, &request),
         ("GET", "/api/themes") => respond_json(stream, 200, &themes_json()),
         ("GET", "/api/theme/preview") => serve_theme_preview(stream, &request),
         ("GET", "/api/proof") => serve_proof(stream, &request),

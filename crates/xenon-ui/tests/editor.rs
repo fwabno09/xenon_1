@@ -20,17 +20,16 @@ fn shapes_line_up_while_they_are_dragged() {
         r#"<div id="guides" aria-hidden="true"></div>"#,
         "const GUIDE_SNAP_PX = 6;",
         "  if (!d.mode) snapMove(d);
-  paintDrag();",
+  askDragPaint();",
         "  if (d.alt || slideCx <= 0 || slideCy <= 0) return;",
         "const out = [{ at: 0, by: null }, { at: size / 2, by: null }, { at: size, by: null }];",
         "d.dx += nearestLineUp(before, xs, \"x\", reachX);",
         "  paintFrame();
-  paintGuides(d.guides);
-}",
-        "  if (!d) return;
+  paintGuides(d.guides);",
+        "  if (d.moved && !d.toggle) { drag = d; paintDrag(); drag = null; }
   paintGuides(null);
   endTurning();",
-        "  drag = null;
+        "  hideLift();
   paintGuides(null);
   endTurning();",
         "<td>Drag a shape</td>",

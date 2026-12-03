@@ -332,6 +332,7 @@ mod document;
 mod files;
 mod grammar;
 mod http;
+mod lift;
 mod proof;
 mod recent;
 mod rename;

@@ -12,6 +12,10 @@
     </div>
     <div id="canvasWrap" hidden>
       <img id="slide" alt="" hidden draggable="false">
+      <!-- The slide in layers, while shapes are held: each picture here is
+           the engine's own (see `lift.js`), and the layer is taken away the
+           moment the engine's picture of the finished edit is on the stage. -->
+      <div id="liftLayer" hidden aria-hidden="true"><img id="liftBack" alt="" draggable="false"><img id="liftHeld" alt="" draggable="false"><img id="liftAbove" alt="" draggable="false"></div>
       <!-- Chrome, never picture: see #overlay in the stylesheet. -->
       <div id="overlay"></div>
       <div id="guides" aria-hidden="true"></div>

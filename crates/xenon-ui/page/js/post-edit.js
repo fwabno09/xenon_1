@@ -35,6 +35,7 @@ async function postEdit(txn, label, group, opts) {
 /// An edit was applied: the document has changes that are in no file yet,
 /// and there is a step to take back.
 function noteEdited() {
+  docRev++;
   dirty = true;
   savedCopy = false;
   $("dirtyDot").hidden = false;

@@ -267,6 +267,103 @@ pub fn source_image_png(raw_bytes: &[u8], grayscale: bool, max_edge: u32) -> Opt
     encode_png(ow, oh, &out).ok()
 }
 
+/// What one picture has that another of the same size has not: the
+/// pixels that differ, cut out on a clear ground, with where they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutOut {
+    /// The differing pixels as a PNG, clear wherever the two pictures
+    /// agree, no larger than the box that holds every difference.
+    pub png: Vec<u8>,
+    /// Where that box is in the pictures compared, in pixels.
+    pub x: u32,
+    /// See [`CutOut::x`].
+    pub y: u32,
+    /// The box's own size, in pixels.
+    pub width: u32,
+    /// See [`CutOut::width`].
+    pub height: u32,
+    /// The size of the pictures compared.
+    pub full_width: u32,
+    /// See [`CutOut::full_width`].
+    pub full_height: u32,
+}
+
+/// Cut out of `with` everything `without` does not have.
+///
+/// Both are PNGs of the same size -- two renders of one slide, the second
+/// with some shapes left out -- and the result is those shapes by
+/// themselves: each pixel of `with` that differs from `without`, at full
+/// strength, and nothing anywhere else. An editor shows it over the second
+/// render while the shapes are dragged, so that what moves under the
+/// pointer is the engine's own drawing of them rather than an outline.
+///
+/// The pixels are compared exactly: a render is deterministic, so two
+/// renders differ only where what was left out had been drawn. A pixel on
+/// a shape's soft edge is one the shape only part-covered; it is kept
+/// whole, with what was behind it mixed in, which is a rim one pixel wide
+/// and the price of telling the two apart without a second kind of render.
+///
+/// `None` when either is not a PNG this crate decodes, when their sizes
+/// differ, or when they are the same picture (what was left out drew
+/// nothing).
+#[must_use]
+pub fn cut_out_png(with: &[u8], without: &[u8]) -> Option<CutOut> {
+    let a = crate::image::decode_png(with)?;
+    let b = crate::image::decode_png(without)?;
+    if a.width != b.width || a.height != b.height {
+        return None;
+    }
+    let (w, h) = (a.width as usize, a.height as usize);
+    let (pa, pb) = (&a.premultiplied_rgba, &b.premultiplied_rgba);
+    if pa.len() != w * h * 4 || pb.len() != pa.len() {
+        return None;
+    }
+    let differs = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        pa[i..i + 4] != pb[i..i + 4]
+    };
+    // The box that holds every difference.
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0_usize, 0_usize);
+    for y in 0..h {
+        for x in 0..w {
+            if differs(x, y) {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+    let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+    let mut out = vec![0_u8; cw * ch * 4];
+    for y in 0..ch {
+        for x in 0..cw {
+            if !differs(x0 + x, y0 + y) {
+                continue;
+            }
+            let i = ((y0 + y) * w + x0 + x) * 4;
+            let o = (y * cw + x) * 4;
+            // A render is opaque, so its colour is the same premultiplied
+            // or not; it is kept at full strength.
+            out[o..o + 3].copy_from_slice(&pa[i..i + 3]);
+            out[o + 3] = 255;
+        }
+    }
+    let size = |n: usize| u32::try_from(n).ok();
+    Some(CutOut {
+        png: encode_png(size(cw)?, size(ch)?, &out).ok()?,
+        x: size(x0)?,
+        y: size(y0)?,
+        width: size(cw)?,
+        height: size(ch)?,
+        full_width: a.width,
+        full_height: a.height,
+    })
+}
+
 fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, RasterError> {
     let mut buf = Vec::new();
     {
@@ -318,6 +415,82 @@ mod tests {
         assert_eq!(reader.info().height, 720);
         assert_eq!(reader.info().color_type, png::ColorType::Rgba);
         assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    }
+
+    /// A flat picture of one colour, with a block of another colour in it.
+    fn flat_png(
+        w: u32,
+        h: u32,
+        ground: [u8; 3],
+        block: Option<(u32, u32, u32, u32, [u8; 3])>,
+    ) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = block.is_some_and(|(bx, by, bw, bh, _)| {
+                    x >= bx && x < bx + bw && y >= by && y < by + bh
+                });
+                let c = if inside {
+                    block.map_or(ground, |b| b.4)
+                } else {
+                    ground
+                };
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        encode_png(w, h, &px).expect("encodes")
+    }
+
+    #[test]
+    fn a_cut_out_is_the_differing_pixels_and_where_they_were() {
+        let ground = [20, 30, 40];
+        let with = flat_png(40, 30, ground, Some((7, 5, 12, 9, [250, 200, 10])));
+        let without = flat_png(40, 30, ground, None);
+        let cut = cut_out_png(&with, &without).expect("they differ");
+        assert_eq!((cut.x, cut.y, cut.width, cut.height), (7, 5, 12, 9));
+        assert_eq!((cut.full_width, cut.full_height), (40, 30));
+        let img = crate::image::decode_png(&cut.png).expect("a PNG");
+        assert_eq!((img.width, img.height), (12, 9));
+        assert!(
+            img.premultiplied_rgba
+                .chunks_exact(4)
+                .all(|p| p == [250, 200, 10, 255]),
+            "every pixel of the block, at full strength"
+        );
+    }
+
+    #[test]
+    fn a_cut_out_is_clear_where_the_two_pictures_agree() {
+        // Two blocks differ; the box round both holds ground between them,
+        // which must come out clear rather than as a slab of the ground.
+        let ground = [9, 9, 9];
+        let mut with = Vec::new();
+        for y in 0..10_u32 {
+            for x in 0..20_u32 {
+                let on = (x < 3 && y < 3) || (x >= 15 && y >= 6);
+                let c = if on { [200, 0, 0] } else { ground };
+                with.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let with = encode_png(20, 10, &with).expect("encodes");
+        let without = flat_png(20, 10, ground, None);
+        let cut = cut_out_png(&with, &without).expect("they differ");
+        assert_eq!((cut.x, cut.y, cut.width, cut.height), (0, 0, 20, 10));
+        let img = crate::image::decode_png(&cut.png).expect("a PNG");
+        let at =
+            |x: usize, y: usize| &img.premultiplied_rgba[(y * 20 + x) * 4..(y * 20 + x) * 4 + 4];
+        assert_eq!(at(1, 1), [200, 0, 0, 255]);
+        assert_eq!(at(16, 8), [200, 0, 0, 255]);
+        assert_eq!(at(10, 5), [0, 0, 0, 0], "the ground between them is clear");
+    }
+
+    #[test]
+    fn nothing_is_cut_out_of_the_same_picture_or_of_mismatched_ones() {
+        let one = flat_png(8, 8, [1, 2, 3], None);
+        assert_eq!(cut_out_png(&one, &one), None, "nothing differs");
+        let other = flat_png(9, 8, [1, 2, 3], None);
+        assert_eq!(cut_out_png(&one, &other), None, "not the same size");
+        assert_eq!(cut_out_png(b"not a png", &one), None);
     }
 
     #[test]

@@ -85,6 +85,8 @@ function leaveSlide(readShapes) {
   $("sel").hidden = true;
   $("overlay").replaceChildren();
   forgetProof();
+  dropLift();
+  hideLift();
   closePalette();
   closeMenu();
   syncBar();
@@ -139,6 +141,7 @@ async function drawSlide(refresh) {
     // asserting a budget -- on the status line's tooltip, where it does
     // not compete with the one fact a reader wants from a status line.
     const ms = Math.round(performance.now() - t0);
+    lastRenderMs = ms;
     setStatus(`Slide ${current + 1} of ${slideCount}`);
     statusEl.title = `Rendered by the engine in ${ms} ms`;
   } catch (e) {

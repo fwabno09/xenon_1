@@ -85,6 +85,160 @@ fn a_slide_and_its_shapes_are_served_as_the_engines_one_answer() {
     assert_eq!(http_call(port, "GET", "/api/slides").0, 400);
 }
 
+/// Open the smoke deck and put two filled shapes on its first slide, the
+/// way the page makes them; returns their ids.
+fn deck_with_two_filled_shapes(port: u16) -> (String, String) {
+    open_deck(&corpus("three-slides.pptx").to_string_lossy()).expect("open");
+    let (code, added) = http_post(
+        port,
+        "/api/edit",
+        r#"{"ops":[
+            {"add_shape":{"slide":0,"kind":"rectangle","off_emu":{"x":1000000,"y":1000000},"ext_emu":{"cx":3000000,"cy":2000000}}},
+            {"add_shape":{"slide":0,"kind":"ellipse","off_emu":{"x":3000000,"y":2000000},"ext_emu":{"cx":2500000,"cy":2000000}}}]}"#,
+    );
+    let added = String::from_utf8_lossy(&added).into_owned();
+    assert_eq!(code, 200, "{added}");
+    let ids: Vec<&str> = added
+        .split(r#""created":""#)
+        .skip(1)
+        .filter_map(|tail| tail.split('"').next())
+        .collect();
+    assert_eq!(ids.len(), 2, "{added}");
+    let fills = format!(
+        r#"{{"ops":[{{"set_shape_fill":{{"target":"{}","fill":{{"solid":"C0392B"}}}}}},{{"set_shape_fill":{{"target":"{}","fill":{{"solid":"2E86C1"}}}}}}]}}"#,
+        ids[0], ids[1]
+    );
+    assert_eq!(http_post(port, "/api/edit", &fills).0, 200);
+    (ids[0].to_owned(), ids[1].to_owned())
+}
+
+/// **A shape held under the pointer is the engine's picture of it.**
+/// `/api/lift` answers where the layers of a slide taken apart are, and
+/// `/api/lift/png` serves each of them: the engine's own
+/// [`lift_shapes_png`](xenon_core::engine::Engine::lift_shapes_png), byte
+/// for byte. Taking the slide apart does not change the document.
+#[test]
+fn a_slide_is_taken_apart_into_the_engines_own_layers() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    let (rect, ellipse) = deck_with_two_filled_shapes(port);
+    let deck_before = http_call(port, "GET", "/api/deck").1;
+    // The stage's picture, as the page asks for it before anything else.
+    let (code, full) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+    assert_eq!(code, 200);
+
+    let (code, meta) = http_call(port, "GET", &format!("/api/lift?n=0&ids={rect}"));
+    let meta = String::from_utf8_lossy(&meta).into_owned();
+    assert_eq!(code, 200, "{meta}");
+    let key = json_field(&meta, "key").expect("a key").to_owned();
+    assert!(meta.contains(r#""lifted":{"x":"#), "{meta}");
+    assert!(
+        meta.contains(r#""above":null"#),
+        "nothing was named as over it: {meta}"
+    );
+
+    let direct = {
+        let guard = SESSION.lock().expect("session lock");
+        let session = guard.as_ref().expect("an open session");
+        session
+            .engine
+            .lift_shapes_png(0, r#"{"scale":1}"#, &[&rect], &[], Some(&full))
+            .expect("lifted")
+    };
+    let layer = |name: &str| {
+        http_call(
+            port,
+            "GET",
+            &format!("/api/lift/png?key={key}&layer={name}"),
+        )
+    };
+    assert_eq!(layer("backdrop"), (200, direct.backdrop_png.clone()));
+    assert_eq!(
+        layer("lifted"),
+        (200, direct.lifted.expect("the shape draws").png)
+    );
+    assert_eq!(layer("above").0, 404, "an empty layer has no picture");
+    assert_eq!(
+        http_call(port, "GET", "/api/lift/png?key=0-0-stale-&layer=backdrop").0,
+        404,
+        "only the answer that is held"
+    );
+
+    // With the other shape named as lying over it there are three layers,
+    // and the first answer has given way to the second.
+    let (code, meta) = http_call(
+        port,
+        "GET",
+        &format!("/api/lift?n=0&ids={rect}&above={ellipse}"),
+    );
+    assert_eq!(code, 200);
+    assert!(String::from_utf8_lossy(&meta).contains(r#""above":{"x":"#));
+    assert_eq!(layer("backdrop").0, 404);
+
+    assert_eq!(http_call(port, "GET", "/api/deck").1, deck_before);
+    assert_eq!(
+        http_call(port, "GET", "/api/slide?n=0&scale=1"),
+        (200, full)
+    );
+
+    // Only ids reach the engine, and it refuses the ones it does not know.
+    assert_eq!(http_call(port, "GET", "/api/lift?n=0").0, 400);
+    assert_eq!(http_call(port, "GET", "/api/lift?n=0&ids=not-an-id").0, 400);
+    let (code, unknown) = http_call(
+        port,
+        "GET",
+        "/api/lift?n=0&ids=00000000000000000000000000000000",
+    );
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&unknown).contains("E_UNKNOWN_OBJECT"));
+}
+
+/// **A preview is a picture of a change, not the change.** `/api/preview`
+/// is the slide as a transaction would leave it
+/// ([`Engine::preview_png`](xenon_core::engine::Engine::preview_png)),
+/// and the document is afterwards exactly as it was: same picture, same
+/// account of itself, nothing to take back that was not there before.
+#[test]
+fn a_change_is_previewed_without_being_made() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    let (rect, _) = deck_with_two_filled_shapes(port);
+    let deck_before = http_call(port, "GET", "/api/deck").1;
+    let (_, full) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+
+    let txn = format!(
+        r#"{{"ops":[{{"set_shape_transform":{{"target":"{rect}","off_emu":{{"x":0,"y":0}}}}}}]}}"#
+    );
+    let (code, preview) = http_post(port, "/api/preview?n=0", &txn);
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&preview));
+    assert_ne!(preview, full, "the shape is somewhere else in it");
+    assert_eq!(
+        http_call(port, "GET", "/api/slide?n=0&scale=1"),
+        (200, full),
+        "the slide itself is as it was"
+    );
+    assert_eq!(
+        http_call(port, "GET", "/api/deck").1,
+        deck_before,
+        "the deck says of itself what it said before"
+    );
+    // Made for real, the change gives the picture the preview showed.
+    assert_eq!(http_post(port, "/api/edit", &txn).0, 200);
+    assert_eq!(
+        http_call(port, "GET", "/api/slide?n=0&scale=1"),
+        (200, preview)
+    );
+
+    let (code, refused) = http_post(port, "/api/preview?n=0", r#"{"ops":[{"no_such_op":{}}]}"#);
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&refused).contains("error_version"));
+    assert_eq!(
+        http_post(port, "/api/preview", &txn).0,
+        400,
+        "no slide named"
+    );
+}
+
 /// A query the engine refuses comes back as the engine's own `error-0.1`
 /// record, not a viewer paraphrase.
 #[test]
