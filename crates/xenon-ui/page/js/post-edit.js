@@ -128,7 +128,11 @@ async function redrawAfter(txn, label, result, opts) {
       // drawn: all of them, when what changed cannot be placed.
       staleThumbs(touched || [...Array(slideCount).keys()]);
     }
-    const land = opts && opts.land ? opts.land(result) : current;
+    // Where to be afterwards: where the caller says; else with the slide
+    // that was being looked at, wherever it now is (a step back through
+    // the history can move it); else at the same place in the deck.
+    const follow = before ? slideFlags.findIndex((f) => f && f.id === before) : -1;
+    const land = opts && opts.land ? opts.land(result) : follow >= 0 ? follow : current;
     const target = Math.max(0, Math.min(Number.isInteger(land) ? land : current, slideCount - 1));
     const after = slideFlags[target] && slideFlags[target].id;
     // The same place in the deck can hold another slide now (the one that

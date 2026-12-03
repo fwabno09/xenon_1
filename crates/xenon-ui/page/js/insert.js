@@ -67,7 +67,9 @@ async function buildShapesNow(specs, label, asOne) {
     }
     if (s.anchor) ops.push({ set_shape_text_anchor: { target: id, anchor: s.anchor } });
     anchorOf.set(id, s.anchor === "middle" ? "middle" : "top");
-    if (s.align) ops.push({ set_paragraph_align: { target: `${id}:p0`, align: s.align } });
+    // Left is how a new paragraph already is: saying so again is an op
+    // per shape for nothing (a table is dozens of shapes).
+    if (s.align && s.align !== "left") ops.push({ set_paragraph_align: { target: `${id}:p0`, align: s.align } });
     const style = { target: `${id}:p0:r0` };
     if (s.size) style.size_centipt = Math.round(s.size * 100);
     if (s.color) style.color_rgb = s.color;
@@ -130,6 +132,7 @@ async function insertTable(rows, cols) {
       });
     }
   }
+  setStatus("Adding the table…");
   const made = await buildShapes(specs, "add_shape", true);
   if (made.length) setStatus("Table added \u2014 drag it to move it; double-click a cell to type in it");
 }

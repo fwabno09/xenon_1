@@ -15,13 +15,15 @@ async function deleteSelected() {
   // Whatever was being typed in it goes with it.
   dropTyping();
   const targets = picked.size ? [...picked] : [selectedId];
+  // What is going, in a person's word for it, while it can still be asked.
+  const one = slideShapes.find((s) => s.id === targets[0]);
+  const what = targets.length > 1 ? `${targets.length} shapes` : one ? plainName(one) : "Shape";
   for (const target of targets) forgetShapeNotes(target);
   // Cleared before the round trip: the shapes are about to stop existing,
   // and leaving them selected would have `loadShapes` try to re-read them.
   clearSelection();
   if (await postEdit({ ops: targets.map((target) => ({ delete_shape: { target } })) }, "delete_shape")) {
-    setStatus(`${targets.length > 1 ? `${targets.length} shapes` : "Shape"} deleted \u2014 Ctrl+Z brings ${
-      targets.length > 1 ? "them" : "it"} back`);
+    setStatus(`${what} deleted \u2014 Ctrl+Z brings ${targets.length > 1 ? "them" : "it"} back`);
   }
 }
 
