@@ -201,8 +201,18 @@ impl Engine {
         new_bytes: Vec<u8>,
         unit: ChangeSet,
     ) -> Result<(), XnError> {
-        let package = Package::open(&new_bytes, &OpcLimits::default(), &XmlLimits::default())
-            .map_err(|e| map_package_error(&format!("{stage}.reopen"), &e))?;
+        // The package `Package::open` would build from the new bytes,
+        // without reading again what this mutation did not change: on a
+        // deck with large pictures a full open is most of what an op
+        // costs, and a transaction pays it once per op.
+        let package = Package::reopen(
+            &self.package,
+            &self.current,
+            &new_bytes,
+            &OpcLimits::default(),
+            &XmlLimits::default(),
+        )
+        .map_err(|e| map_package_error(&format!("{stage}.reopen"), &e))?;
 
         // **The log is admitted BEFORE the bytes are, and that ordering is
         // the whole point.** `ChangeSet::append` enforces the A17 ceiling

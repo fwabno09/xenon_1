@@ -131,6 +131,7 @@ mod apply;
 mod arrange;
 mod changes;
 mod history;
+mod jobs;
 mod lift;
 mod look;
 mod mutate_shape;
@@ -161,7 +162,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
 
 pub(crate) use self::changes::CHANGESET_VERSION;
-pub use self::lift::{CutOut, LiftedLayers};
+pub use self::jobs::RenderJob;
+pub use self::lift::{CutOut, LiftJob, LiftedLayers, PreviewJob};
 pub use self::render::resolve_thumb_edge_scale;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named

@@ -12,13 +12,13 @@ use crate::{http, recent};
 /// Rendered PNG bytes, keyed by `(slide, scale-bits)`, behind their OWN
 /// lock.
 ///
-/// **Why a separate lock rather than a field on [`Session`](crate::session::Session).** A render
-/// holds `SESSION` for its whole duration (`Engine::render_png` takes
-/// `&mut self`). If the cache lived inside that lock, a cache HIT --
-/// microseconds of work -- would still queue behind whatever render was
-/// running. Split, an already-rendered slide is served immediately no
-/// matter what else is in flight, which is what makes stepping back and
-/// forth through a deck feel instant after the first pass. Measured on a
+/// **Why a separate lock rather than a field on [`Session`](crate::session::Session).** Whatever
+/// holds `SESSION` -- an edit, a verify -- would otherwise stand in front
+/// of a cache HIT, which is microseconds of work. Split, an
+/// already-rendered slide is served immediately no matter what else is in
+/// flight, which is what makes stepping back and forth through a deck
+/// feel instant after the first pass. (A render itself no longer holds
+/// `SESSION`: see [`serve_slide`].) Measured on a
 /// real 28-slide deck: cold 0.236s, cached 0.0068s, and 0.014s for a
 /// cached slide requested while six renders were in flight.
 ///
@@ -130,8 +130,13 @@ pub(crate) fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> st
         }
     };
 
-    let rendered = {
-        let mut guard = match SESSION.lock() {
+    // The engine is held only for as long as it takes to copy out what
+    // the picture needs; the picture itself is drawn here, on this
+    // request's own thread, with the engine free for the next edit, the
+    // next question and the next picture. Drawn under the lock, every
+    // thumbnail stood in front of whatever the user did next.
+    let job = {
+        let guard = match SESSION.lock() {
             Ok(g) => g,
             Err(_) => {
                 return http::respond(
@@ -142,7 +147,7 @@ pub(crate) fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> st
                 )
             }
         };
-        let Some(session) = guard.as_mut() else {
+        let Some(session) = guard.as_ref() else {
             return http::respond(
                 stream,
                 400,
@@ -151,8 +156,9 @@ pub(crate) fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> st
             );
         };
         let opts = format!(r#"{{"scale":{scale}}}"#);
-        session.engine.render_png(n, &opts)
+        session.engine.render_job(n, &opts)
     };
+    let rendered = job.and_then(|job| job.run());
 
     match rendered {
         Ok(png) => {

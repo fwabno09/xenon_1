@@ -249,3 +249,63 @@ fn a_preview_is_the_picture_the_change_would_make() {
         .expect_err("refused");
     assert!(refused.record().contains("E_"), "{}", refused.record());
 }
+
+/// A job is the call it stands in for, run somewhere else: same bytes.
+/// And it is a picture of the document as it was when the job was made,
+/// whatever has happened to the document since.
+#[test]
+fn a_job_draws_what_the_engine_would_have_drawn_when_it_was_made() {
+    let (mut engine, rect, ellipse) = deck_with_two_overlapping_shapes();
+    let picture = engine.render_png(0, "{}").expect("the slide");
+    let small = engine
+        .render_png(0, "{\"scale\":0.25}")
+        .expect("the slide, small");
+
+    let render = engine.render_job(0, "{}").expect("a job");
+    let render_small = engine.render_job(0, "{\"scale\":0.25}").expect("a job");
+    let lift = engine
+        .lift_job(0, "{}", &[&rect], &[&ellipse])
+        .expect("a job");
+    let expected = engine
+        .lift_shapes_png(0, "{}", &[&rect], &[&ellipse], None)
+        .expect("lifted");
+    let move_it = format!(
+        "{{\"ops\":[{{\"set_shape_transform\":{{\"target\":\"{rect}\",\"off_emu\":{{\"x\":0,\"y\":0}}}}}}]}}"
+    );
+    let preview = engine.preview_job(&move_it, 0, "{}");
+
+    // The document moves on; the jobs are of the one they were made from.
+    engine
+        .apply_transaction(&format!(
+            "{{\"ops\":[{{\"delete_shape\":{{\"target\":\"{ellipse}\"}}}}]}}"
+        ))
+        .expect("the ellipse is deleted");
+    assert_ne!(engine.render_png(0, "{}").expect("the slide"), picture);
+
+    assert_eq!(render.run().expect("drawn"), picture);
+    assert_eq!(render_small.run().expect("drawn"), small);
+    assert_eq!(lift.run(None).expect("lifted"), expected);
+    // Its pictures drawn one by one and put together are the same layers.
+    let together = LiftJob::layers(
+        &lift.full().expect("drawn"),
+        lift.uncovered().expect("drawn").as_deref(),
+        lift.backdrop().expect("drawn"),
+    );
+    assert_eq!(together, expected);
+    // The preview moved the rectangle in a document that still had the
+    // ellipse: both are in it.
+    let shown = decode(&preview.run().expect("previewed"));
+    let was = decode(&picture);
+    assert!(differing_pixels(&shown, &was) > 1000, "the rectangle moved");
+
+    // A job is refused where the call would have been.
+    let range = engine.render_job(99, "{}").expect_err("no such slide");
+    assert_eq!(
+        range.record(),
+        engine
+            .render_png(99, "{}")
+            .expect_err("no such slide")
+            .record()
+    );
+    assert!(engine.render_job(0, "{\"scale\":-1}").is_err());
+}

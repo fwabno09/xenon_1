@@ -325,6 +325,21 @@ impl Engine {
     /// (`E_MALFORMED_REQUIRED` for an unparseable or non-shape-bearing
     /// slide part, `E_INTERNAL` for a lift/raster invariant).
     pub fn render_png(&mut self, slide: u32, opts_json: &str) -> Result<Vec<u8>, XnError> {
+        let (part_name, scale_fx) = self.render_target(slide, opts_json)?;
+        render_slide_png_with_theme(&self.current, &part_name, scale_fx)
+            .map_err(|e| map_render_slide_error("render_png", &e))
+    }
+
+    /// What [`Engine::render_png`] renders for these arguments: the
+    /// slide's part and the scale, each resolved and refused exactly as
+    /// that call resolves and refuses them. One function, so that a
+    /// render made away from the engine ([`Engine::render_job`]) cannot
+    /// come to disagree with one made by it.
+    pub(super) fn render_target(
+        &self,
+        slide: u32,
+        opts_json: &str,
+    ) -> Result<(String, i64), XnError> {
         let opts = crate::render_opts::parse_render_opts("render_png", opts_json)?;
         let names = self.ordered_slide_part_names();
         let part_name = names.get(slide as usize).ok_or_else(|| {
@@ -338,8 +353,7 @@ impl Engine {
                 &format!("{{\"requested\":{slide},\"available\":{}}}", names.len()),
             )
         })?;
-        render_slide_png_with_theme(&self.current, part_name, opts.scale_fx)
-            .map_err(|e| map_render_slide_error("render_png", &e))
+        Ok((part_name.clone(), opts.scale_fx))
     }
 
     /// Where this slide's own text was drawn, word by word

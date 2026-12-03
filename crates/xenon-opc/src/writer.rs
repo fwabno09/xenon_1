@@ -283,6 +283,21 @@ fn classic_u32_field(v: u64) -> u32 {
     }
 }
 
+/// Room for a whole archive at once: each member's bytes, its two headers
+/// (local 30 + central 46, the name in each, and a ZIP64 extra field's
+/// worth to spare) and the end records. Grown as it went, the output
+/// buffer was copied over and over on its way up to the size of the
+/// document -- for a deck with large pictures, the whole document copied
+/// again for every part that was edited. An allocation size only: it
+/// never affects the bytes written.
+fn room_for(members: &[RawMember], comment: &[u8]) -> usize {
+    let members: usize = members
+        .iter()
+        .map(|m| m.compressed.len() + 2 * m.name.len() + 30 + 46 + 48)
+        .sum();
+    members + comment.len() + 128
+}
+
 /// Assemble a ZIP/OPC container from `members`, in exactly the given order,
 /// under the SPEC-03 pinned writer settings, with no archive comment (the
 /// pinned table's "none" default for freshly-assembled output — there is no
@@ -322,7 +337,7 @@ pub fn write_zip_with_comment(
     if comment.len() > usize::from(u16::MAX) {
         return Err(WriteError::CommentTooLong { len: comment.len() });
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(room_for(members, comment));
     let mut local_header_offsets: Vec<u64> = Vec::with_capacity(members.len());
 
     for m in members {

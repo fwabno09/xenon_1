@@ -215,8 +215,10 @@ const LOCAL_HEADER_LEN: usize = 30;
 /// LH general-purpose flag bit 3: sizes live in a trailing data descriptor;
 /// zero LH sizes are then the format's own convention, not a discrepancy.
 const FLAG_DATA_DESCRIPTOR: u16 = 1 << 3;
-const METHOD_STORED: u16 = 0;
-const METHOD_DEFLATE: u16 = 8;
+/// ZIP compression method 0: the member's bytes as they are.
+pub const METHOD_STORED: u16 = 0;
+/// ZIP compression method 8: Deflate.
+pub const METHOD_DEFLATE: u16 = 8;
 const ZIP64_LOCATOR_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x07];
 const ZIP64_LOCATOR_LEN: usize = 20;
 const ZIP64_EOCD_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x06];
@@ -428,6 +430,27 @@ pub fn read_member_raw_bytes(
     entry: &MemberEntry,
     limits: &OpcLimits,
 ) -> Result<RawMemberBytes, ContainerError> {
+    let (data, notes) = member_raw_slice(file, entry, limits)?;
+    Ok(RawMemberBytes {
+        bytes: data.to_vec(),
+        notes,
+    })
+}
+
+/// [`read_member_raw_bytes`] without the copy: the member's
+/// still-compressed bytes where they lie in `file`, under the same
+/// local-header consultation and the same ceiling, with the same notes.
+/// For a reader that only needs to LOOK at them -- to compare one
+/// package's member with another's, say -- and would otherwise copy every
+/// picture in the document to do it.
+///
+/// # Errors
+/// What [`read_member_raw_bytes`] returns.
+pub fn member_raw_slice<'a>(
+    file: &'a [u8],
+    entry: &MemberEntry,
+    limits: &OpcLimits,
+) -> Result<(&'a [u8], Vec<ContainerNote>), ContainerError> {
     let (data_offset, notes) = consult_local_header(file, entry)?;
     if entry.compressed_size > limits.max_part_bytes {
         return Err(ContainerError::Resource {
@@ -439,11 +462,10 @@ pub fn read_member_raw_bytes(
             detail: "member data outside file",
         });
     }
-    let data = &file[data_offset..data_offset + entry.compressed_size as usize];
-    Ok(RawMemberBytes {
-        bytes: data.to_vec(),
+    Ok((
+        &file[data_offset..data_offset + entry.compressed_size as usize],
         notes,
-    })
+    ))
 }
 
 /// The local-header consultation of IO-A5's extraction note: validate the

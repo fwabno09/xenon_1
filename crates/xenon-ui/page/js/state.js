@@ -39,16 +39,13 @@ const GROUP_THRESHOLD = 50;
 const ROW_H = 64;
 const OVERSCAN = 6;
 
-// VV-REQ-10: "thumbnails requested lazily at <= 4 concurrent". The engine
-// takes `&mut self`, so the server draws one picture at a time whatever is
-// asked of it: several thumbnails in flight are drawn no sooner than one
-// after another would be, and all that asking for four at once did was
-// put four renders in front of whatever the user did next -- an edit made
-// while the strip was filling waited for all of them. One at a time, an
-// edit waits for at most the one being drawn. SPEC-09 lists thumbnail
+// VV-REQ-10: "thumbnails requested lazily at <= 4 concurrent". The server
+// draws each picture on its request's own thread, with the engine let go
+// (`serve_slide`), so four in flight really are drawn four at a time --
+// and none of them stands in front of an edit. SPEC-09 lists thumbnail
 // cache eviction as an open question, so nothing is evicted here -- the
 // cache is dropped whole when a new deck is opened.
-const THUMB_CONCURRENCY = 1;
+const THUMB_CONCURRENCY = 4;
 const thumbCache = new Map();
 /// Slides whose held picture is out of date but still on screen, waiting
 /// for its replacement (`staleThumbs`).

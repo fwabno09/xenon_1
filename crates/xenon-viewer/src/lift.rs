@@ -16,7 +16,8 @@
 use std::net::TcpStream;
 use std::sync::Mutex;
 
-use xenon_core::engine::LiftedLayers;
+use xenon_core::engine::{LiftJob, LiftedLayers};
+use xenon_core::error::{XnCode, XnError};
 
 use crate::http;
 use crate::render::RENDER_CACHE;
@@ -80,6 +81,35 @@ fn box_json(cut: Option<&xenon_core::engine::CutOut>) -> String {
     )
 }
 
+/// Draw a lift's pictures -- the slide as it is (unless `full` is
+/// already in hand), the slide with the lifted shapes uncovered, and the
+/// backdrop -- each on a thread of its own, and put the layers together.
+/// They are independent renders of the job's own copy of the document, so
+/// three of them take about as long as one.
+fn draw_layers(job: &LiftJob, full: Option<Vec<u8>>) -> Result<LiftedLayers, XnError> {
+    let (full, uncovered, backdrop) = std::thread::scope(|scope| {
+        let uncovered = scope.spawn(|| job.uncovered());
+        let backdrop = scope.spawn(|| job.backdrop());
+        let full = match full {
+            Some(png) => Ok(png),
+            None => job.full(),
+        };
+        (full, uncovered.join(), backdrop.join())
+    });
+    // A render that panicked is reported, not passed on as a panic of
+    // this request's thread.
+    let lost = || {
+        XnError::new(
+            XnCode::Internal,
+            "lift_shapes_png",
+            "a render did not finish",
+        )
+    };
+    let uncovered = uncovered.map_err(|_| lost())??;
+    let backdrop = backdrop.map_err(|_| lost())??;
+    Ok(LiftJob::layers(&full?, uncovered.as_deref(), backdrop))
+}
+
 /// `GET /api/lift?n=<slide>&ids=<id,id>&above=<id,id>` -> where the layers
 /// of [`Engine::lift_shapes_png`](xenon_core::engine::Engine::lift_shapes_png)
 /// are, as JSON:
@@ -107,7 +137,9 @@ pub(crate) fn serve_lift(stream: &mut TcpStream, request: &http::Request) -> std
         return refuse(stream, 400, "ids names no shape");
     }
     let (generation, full) = cached_full_render(slide);
-    let answered = {
+    // The engine is held only to make the job; the pictures are drawn
+    // after it is let go, side by side.
+    let job = {
         let Ok(guard) = SESSION.lock() else {
             return refuse(stream, 500, "session lock poisoned");
         };
@@ -116,9 +148,9 @@ pub(crate) fn serve_lift(stream: &mut TcpStream, request: &http::Request) -> std
         };
         session
             .engine
-            .lift_shapes_png(slide, r#"{"scale":1}"#, &ids, &above, full.as_deref())
+            .lift_job(slide, r#"{"scale":1}"#, &ids, &above)
     };
-    let layers = match answered {
+    let layers = match job.and_then(|job| draw_layers(&job, full)) {
         Ok(layers) => layers,
         Err(e) => return http::respond(stream, 400, "application/json", e.record().as_bytes()),
     };
@@ -181,15 +213,19 @@ pub(crate) fn serve_preview(
         return refuse(stream, 400, "n must be a slide number");
     };
     let txn = String::from_utf8_lossy(&request.body);
-    let answered = {
+    let job = {
         let Ok(guard) = SESSION.lock() else {
             return refuse(stream, 500, "session lock poisoned");
         };
         let Some(session) = guard.as_ref() else {
             return refuse(stream, 400, "no deck open");
         };
-        session.engine.preview_png(&txn, slide, r#"{"scale":1}"#)
+        session.engine.preview_job(&txn, slide, r#"{"scale":1}"#)
     };
+    // Drawn with the engine let go: a preview is asked for many times a
+    // second while a shape is resized, and the edit that ends the drag
+    // must not wait behind the last of them.
+    let answered = job.run();
     match answered {
         Ok(png) => http::respond(stream, 200, "image/png", &png),
         Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),

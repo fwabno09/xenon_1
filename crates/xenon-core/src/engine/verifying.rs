@@ -124,6 +124,10 @@ impl Engine {
             .map_err(|reason| XnError::new(XnCode::InvalidArg, "verify", reason))?;
         let xml_limits = XmlLimits::default();
         let token = self.cancel_handle().token();
+        // The report names the document it is about by fingerprint. After
+        // an edit the package was reopened without one (`Package::reopen`
+        // leaves it to whoever first wants it), and this is who wants it.
+        self.package.fingerprint(&self.current);
         let report = crate::verify::verify_package_cancellable(
             &self.package,
             &xml_limits,

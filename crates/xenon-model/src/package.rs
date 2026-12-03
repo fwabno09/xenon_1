@@ -15,13 +15,15 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::content_types::ContentTypeMap;
 use crate::diag::{Diagnostic, InvalidValueHandling};
 use crate::lift::{NS_DML, NS_PML, NS_REL};
 use crate::rels::{self, RelGraph};
 use xenon_opc::container::{
-    read_inventory, read_member_bytes, ContainerError, ContainerNote, OpcLimits, QuarantineReason,
+    member_raw_slice, read_inventory, read_member_bytes, ContainerError, ContainerNote,
+    MemberEntry, OpcLimits, PartInventory, QuarantineReason, METHOD_DEFLATE, METHOD_STORED,
 };
 use xenon_opc::fingerprint::input_sha256_hex;
 use xenon_xml::guard::XmlLimits;
@@ -84,7 +86,10 @@ pub enum OoxmlVariant {
 #[derive(Debug)]
 pub struct Part {
     name: String,
-    bytes: Vec<u8>,
+    /// Shared, not copied, between a package and the one reopened from it
+    /// after an edit ([`Package::reopen`]): an edit rewrites one part, and
+    /// every other part of the next package is these same bytes.
+    bytes: Arc<Vec<u8>>,
     xml: OnceCell<RawTree>,
 }
 
@@ -218,8 +223,124 @@ pub struct Package {
     /// value a report envelope's `input_sha256` field (Appendix E) would
     /// carry verbatim. Computed once, over the same `bytes` slice every
     /// other step below interprets, never over anything decoded/rebuilt
-    /// from it.
-    input_sha256: String,
+    /// from it. [`Package::reopen`] leaves it to be computed when it is
+    /// first wanted ([`Package::fingerprint`]).
+    input_sha256: OnceCell<String>,
+}
+
+/// What reading a package's members gives: the parts, and what was noted
+/// while reading them. The first half of [`Package::open`]; the second
+/// ([`Package::assemble`]) builds the content types and the relationship
+/// graph over it.
+#[derive(Default)]
+struct Members {
+    parts: Vec<Part>,
+    lookup: BTreeMap<String, usize>,
+    quarantined: Vec<QuarantinedMember>,
+    diagnostics: Vec<Diagnostic>,
+    container_notes: Vec<(String, ContainerNote)>,
+}
+
+/// One member of the package a reopened one is an edit of: where its
+/// still-compressed bytes are, how the directory describes them, and the
+/// part they were inflated to.
+struct KeptMember<'a> {
+    entry: &'a MemberEntry,
+    raw: &'a [u8],
+    bytes: &'a Arc<Vec<u8>>,
+}
+
+/// How often each part name occurs in an inventory. A name that occurs
+/// more than once is the duplicate-member case (last wins, both
+/// recorded), which is read in full rather than reasoned about.
+fn name_counts(inventory: &PartInventory) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for name in inventory.members.iter().filter_map(MemberEntry::part_name) {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The members of `previous_bytes` that a package reopened from an edit
+/// of them may take over unread: each uniquely named member whose raw
+/// bytes can be located and whose part `previous` holds.
+fn kept_members<'a>(
+    previous: &'a Package,
+    previous_bytes: &'a [u8],
+    inventory: &'a PartInventory,
+    opc_limits: &OpcLimits,
+) -> BTreeMap<String, KeptMember<'a>> {
+    let counts = name_counts(inventory);
+    let mut kept = BTreeMap::new();
+    for entry in &inventory.members {
+        let Some(name) = entry.part_name() else {
+            continue;
+        };
+        if counts.get(&name) != Some(&1) {
+            continue;
+        }
+        let (Ok((raw, _)), Some(part)) = (
+            member_raw_slice(previous_bytes, entry, opc_limits),
+            previous.part(&name),
+        ) else {
+            continue;
+        };
+        kept.insert(
+            name,
+            KeptMember {
+                entry,
+                raw,
+                bytes: &part.bytes,
+            },
+        );
+    }
+    kept
+}
+
+/// The part for member `entry` of `bytes`, taken over from the package
+/// this one is an edit of -- when it is certain that reading the member
+/// would give exactly that part: the directory describes the two members
+/// alike, their still-compressed bytes are the same bytes, and the part's
+/// size is within every ceiling [`read_member_bytes`] holds a member to
+/// under `opc_limits` (which need not be the limits the earlier package
+/// was opened under). The notes are the new member's own: they are about
+/// its header, which the edit rewrote.
+fn taken_over(
+    kept: &BTreeMap<String, KeptMember<'_>>,
+    bytes: &[u8],
+    entry: &MemberEntry,
+    name: &str,
+    opc_limits: &OpcLimits,
+) -> Option<(Arc<Vec<u8>>, Vec<ContainerNote>)> {
+    let was = kept.get(name)?;
+    let alike = was.entry.method == entry.method
+        && was.entry.crc32 == entry.crc32
+        && was.entry.compressed_size == entry.compressed_size
+        && was.entry.uncompressed_size == entry.uncompressed_size;
+    if !alike {
+        return None;
+    }
+    let len = was.bytes.len() as u64;
+    let within = match entry.method {
+        METHOD_STORED => {
+            entry.compressed_size <= opc_limits.max_part_bytes
+                && entry.compressed_size <= entry.uncompressed_size
+        }
+        METHOD_DEFLATE => {
+            len <= opc_limits.max_part_bytes
+                && len <= entry.uncompressed_size
+                && len
+                    <= entry
+                        .compressed_size
+                        .saturating_mul(opc_limits.max_part_ratio)
+        }
+        _ => false,
+    };
+    if !within {
+        return None;
+    }
+    let (raw, notes) = member_raw_slice(bytes, entry, opc_limits).ok()?;
+    (raw == was.raw).then(|| (Arc::clone(was.bytes), notes))
 }
 
 impl Package {
@@ -237,44 +358,109 @@ impl Package {
         // fingerprint alongside a failed-open report (not wired to one
         // yet: `open` currently returns it only on success, via the
         // `Package` it builds).
-        let input_sha256 = input_sha256_hex(bytes);
+        let input_sha256 = OnceCell::from(input_sha256_hex(bytes));
 
         let inventory = read_inventory(bytes, opc_limits)?;
+        let members = Self::read_members(bytes, &inventory, opc_limits, &BTreeMap::new());
+        Self::assemble(members, input_sha256, xml_limits)
+    }
 
-        let mut parts: Vec<Part> = Vec::new();
-        let mut lookup: BTreeMap<String, usize> = BTreeMap::new();
-        let mut quarantined: Vec<QuarantinedMember> = Vec::new();
-        let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        let mut container_notes: Vec<(String, ContainerNote)> = Vec::new();
+    /// Open `bytes`, an edit of `previous_bytes`, which `previous` was
+    /// opened from -- **the package [`Package::open`] would return for
+    /// `bytes`, without reading again what the edit did not change.**
+    ///
+    /// An edit rewrites one or two small parts of a package and copies
+    /// every other member across untouched; opening the result from
+    /// nothing inflates all of them again, pictures included, and hashes
+    /// the whole file -- work proportional to the size of the document for
+    /// a change of a few bytes, repeated for every op of a transaction.
+    /// Here a member that is byte for byte a member of the same name in
+    /// `previous_bytes` is not read again: its part is the one `previous`
+    /// holds, shared. Everything built over the parts -- content types,
+    /// the relationship graph, every diagnostic -- is built afresh, as
+    /// `open` builds it.
+    ///
+    /// The fingerprint of the input is not computed here either: it is
+    /// computed when first asked for with the input in hand
+    /// ([`Package::fingerprint`]), and until then
+    /// [`Package::input_sha256`] is empty.
+    ///
+    /// `previous` must be the package `previous_bytes` opens to. Nothing
+    /// is assumed about how `bytes` came from them: a member that is not
+    /// found the same in both is simply read.
+    ///
+    /// # Errors
+    /// What [`Package::open`] returns for `bytes`.
+    pub fn reopen(
+        previous: &Package,
+        previous_bytes: &[u8],
+        bytes: &[u8],
+        opc_limits: &OpcLimits,
+        xml_limits: &XmlLimits,
+    ) -> Result<Package, PackageError> {
+        let inventory = read_inventory(bytes, opc_limits)?;
+        // An earlier input that no longer reads as a package lends nothing.
+        let earlier = read_inventory(previous_bytes, opc_limits).ok();
+        let kept = earlier.as_ref().map_or_else(BTreeMap::new, |earlier| {
+            kept_members(previous, previous_bytes, earlier, opc_limits)
+        });
+        let members = Self::read_members(bytes, &inventory, opc_limits, &kept);
+        Self::assemble(members, OnceCell::new(), xml_limits)
+    }
 
+    /// Materialize the parts of `bytes` in member order, taking over from
+    /// `kept` each part that reading would only produce again.
+    fn read_members(
+        bytes: &[u8],
+        inventory: &PartInventory,
+        opc_limits: &OpcLimits,
+        kept: &BTreeMap<String, KeptMember<'_>>,
+    ) -> Members {
+        let mut read = Members::default();
+        let counts = if kept.is_empty() {
+            BTreeMap::new()
+        } else {
+            name_counts(inventory)
+        };
         for entry in &inventory.members {
             match entry.part_name() {
-                Some(name) => match read_member_bytes(bytes, entry, opc_limits) {
-                    Ok(member) => {
-                        for note in member.notes {
-                            container_notes.push((name.clone(), note));
+                Some(name) => {
+                    let unread = (counts.get(&name) == Some(&1))
+                        .then(|| taken_over(kept, bytes, entry, &name, opc_limits))
+                        .flatten();
+                    let member = match unread {
+                        Some(taken) => Ok(taken),
+                        None => read_member_bytes(bytes, entry, opc_limits)
+                            .map(|m| (Arc::new(m.bytes), m.notes)),
+                    };
+                    match member {
+                        Ok((part_bytes, notes)) => {
+                            for note in notes {
+                                read.container_notes.push((name.clone(), note));
+                            }
+                            let idx = read.parts.len();
+                            if read.lookup.insert(name.clone(), idx).is_some() {
+                                // Edge table: duplicate member name — last wins
+                                // content; both recorded; duplicate-part warn.
+                                read.diagnostics
+                                    .push(Diagnostic::DuplicatePartName { name: name.clone() });
+                            }
+                            read.parts.push(Part {
+                                name,
+                                bytes: part_bytes,
+                                xml: OnceCell::new(),
+                            });
                         }
-                        let idx = parts.len();
-                        if lookup.insert(name.clone(), idx).is_some() {
-                            // Edge table: duplicate member name — last wins
-                            // content; both recorded; duplicate-part warn.
-                            diagnostics.push(Diagnostic::DuplicatePartName { name: name.clone() });
+                        Err(e) => {
+                            // Recoverable class: malformed part — diagnose,
+                            // continue (IO-REQ-15).
+                            read.diagnostics.push(Diagnostic::MalformedPart {
+                                name,
+                                detail: e.to_string(),
+                            });
                         }
-                        parts.push(Part {
-                            name,
-                            bytes: member.bytes,
-                            xml: OnceCell::new(),
-                        });
                     }
-                    Err(e) => {
-                        // Recoverable class: malformed part — diagnose,
-                        // continue (IO-REQ-15).
-                        diagnostics.push(Diagnostic::MalformedPart {
-                            name,
-                            detail: e.to_string(),
-                        });
-                    }
-                },
+                }
                 None => {
                     let reason = match entry.quarantine {
                         Some(reason) => reason,
@@ -284,12 +470,12 @@ impl Package {
                     };
                     let member_bytes = read_member_bytes(bytes, entry, opc_limits).ok();
                     if member_bytes.is_none() {
-                        diagnostics.push(Diagnostic::MalformedPart {
+                        read.diagnostics.push(Diagnostic::MalformedPart {
                             name: String::from_utf8_lossy(&entry.name_raw).into_owned(),
                             detail: String::from("quarantined member bytes unreadable"),
                         });
                     }
-                    quarantined.push(QuarantinedMember {
+                    read.quarantined.push(QuarantinedMember {
                         name_raw: entry.name_raw.clone(),
                         reason,
                         bytes: member_bytes.map(|m| m.bytes),
@@ -297,6 +483,24 @@ impl Package {
                 }
             }
         }
+        read
+    }
+
+    /// Build the package over its materialized parts: IO-A8 content
+    /// types, the IO-A1 relationship graph, the officeDocument gate, and
+    /// the role/type check.
+    fn assemble(
+        members: Members,
+        input_sha256: OnceCell<String>,
+        xml_limits: &XmlLimits,
+    ) -> Result<Package, PackageError> {
+        let Members {
+            parts,
+            lookup,
+            quarantined,
+            mut diagnostics,
+            container_notes,
+        } = members;
 
         // IO-A8: content types (fatal class: missing content types).
         let ct_idx = lookup.get("/[Content_Types].xml").copied();
@@ -374,60 +578,7 @@ impl Package {
         }
         rels.office_document = Some(first_od);
 
-        // A14 role/type mismatch (SPEC-03 §"Part-name normalization &
-        // classification reference", the normative classification-
-        // precedence rule): a part's role comes from the relationship(s)
-        // targeting it, its declared type from content types, both
-        // recorded, and a disagreement is an `invalid-value` diagnostic
-        // naming both. Scoped to the P0 role table (`ROLE_CONTENT_TYPES`)
-        // and only when a type is genuinely declared (Override or
-        // Default) — `Unknown` (no content-type mapping at all) is the
-        // separate "unknown content type" class, not this rule.
-        for (idx, part) in parts.iter().enumerate() {
-            if lookup.get(part.name.as_str()) != Some(&idx) {
-                continue; // superseded duplicate member; winner is checked
-            }
-            let Some(role) = role_of(&part.name, &rels) else {
-                continue;
-            };
-            let Some(expected) = expected_content_type(role) else {
-                continue; // role outside the P0-scoped table: not checked
-            };
-            let resolution = content_types.content_type_of(&part.name);
-            if let Some(declared) = resolution.content_type() {
-                if declared != expected {
-                    // `attr` names the winning content-types row kind the
-                    // declared type actually came from (`CtResolution`
-                    // knows which); `handling` is the one truthful fit in
-                    // Appendix E's closed three-value set: nothing is
-                    // skipped and nothing clamped -- the declared value is
-                    // recorded but not *used* for classification (the
-                    // rel-derived role's expected content type governs,
-                    // per this rule's own classification-precedence
-                    // comment above), which is exactly
-                    // "attribute ignored, default used" with the
-                    // role-derived expectation standing as the default.
-                    let attr = match resolution {
-                        crate::content_types::CtResolution::Override(_) => "Override/@ContentType",
-                        crate::content_types::CtResolution::Default(_) => "Default/@ContentType",
-                        // Unreachable: `content_type()` returned `Some`.
-                        crate::content_types::CtResolution::Unknown => "Override/@ContentType",
-                    };
-                    diagnostics.push(Diagnostic::InvalidValue {
-                        part: part.name.clone(),
-                        attr: attr.to_string(),
-                        raw: declared.to_string(),
-                        handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
-                        clamped_to: None,
-                        detail: format!(
-                            "{}: role (from rel type) is \"{role}\", which expects content \
-                             type \"{expected}\", but the declared content type is \"{declared}\"",
-                            part.name
-                        ),
-                    });
-                }
-            }
-        }
+        role_type_mismatches(&parts, &lookup, &rels, &content_types, &mut diagnostics);
 
         Ok(Package {
             parts,
@@ -491,7 +642,80 @@ impl Package {
     /// lowercase hex characters — the `input_sha256` report-envelope
     /// field (Appendix E), hashed before any ZIP/OPC interpretation.
     pub fn input_sha256(&self) -> &str {
-        &self.input_sha256
+        self.input_sha256.get().map_or("", String::as_str)
+    }
+
+    /// The fingerprint [`Package::input_sha256`] names, computed now if it
+    /// has not been yet. `input` must be the bytes this package was opened
+    /// (or reopened) from: a package made by [`Package::reopen`] has no
+    /// fingerprint until this is called with them.
+    pub fn fingerprint(&self, input: &[u8]) -> &str {
+        self.input_sha256.get_or_init(|| input_sha256_hex(input))
+    }
+}
+
+/// A14 role/type mismatch, for every part of an assembled package: see the
+/// rule in the body.
+fn role_type_mismatches(
+    parts: &[Part],
+    lookup: &BTreeMap<String, usize>,
+    rels: &RelGraph,
+    content_types: &ContentTypeMap,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // A14 role/type mismatch (SPEC-03 §"Part-name normalization &
+    // classification reference", the normative classification-
+    // precedence rule): a part's role comes from the relationship(s)
+    // targeting it, its declared type from content types, both
+    // recorded, and a disagreement is an `invalid-value` diagnostic
+    // naming both. Scoped to the P0 role table (`ROLE_CONTENT_TYPES`)
+    // and only when a type is genuinely declared (Override or
+    // Default) — `Unknown` (no content-type mapping at all) is the
+    // separate "unknown content type" class, not this rule.
+    for (idx, part) in parts.iter().enumerate() {
+        if lookup.get(part.name.as_str()) != Some(&idx) {
+            continue; // superseded duplicate member; winner is checked
+        }
+        let Some(role) = role_of(&part.name, rels) else {
+            continue;
+        };
+        let Some(expected) = expected_content_type(role) else {
+            continue; // role outside the P0-scoped table: not checked
+        };
+        let resolution = content_types.content_type_of(&part.name);
+        if let Some(declared) = resolution.content_type() {
+            if declared != expected {
+                // `attr` names the winning content-types row kind the
+                // declared type actually came from (`CtResolution`
+                // knows which); `handling` is the one truthful fit in
+                // Appendix E's closed three-value set: nothing is
+                // skipped and nothing clamped -- the declared value is
+                // recorded but not *used* for classification (the
+                // rel-derived role's expected content type governs,
+                // per this rule's own classification-precedence
+                // comment above), which is exactly
+                // "attribute ignored, default used" with the
+                // role-derived expectation standing as the default.
+                let attr = match resolution {
+                    crate::content_types::CtResolution::Override(_) => "Override/@ContentType",
+                    crate::content_types::CtResolution::Default(_) => "Default/@ContentType",
+                    // Unreachable: `content_type()` returned `Some`.
+                    crate::content_types::CtResolution::Unknown => "Override/@ContentType",
+                };
+                diagnostics.push(Diagnostic::InvalidValue {
+                    part: part.name.clone(),
+                    attr: attr.to_string(),
+                    raw: declared.to_string(),
+                    handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                    clamped_to: None,
+                    detail: format!(
+                        "{}: role (from rel type) is \"{role}\", which expects content \
+                         type \"{expected}\", but the declared content type is \"{declared}\"",
+                        part.name
+                    ),
+                });
+            }
+        }
     }
 }
 
