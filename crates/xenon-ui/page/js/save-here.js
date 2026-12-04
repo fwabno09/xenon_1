@@ -50,8 +50,9 @@ async function saveHereGuarded(replace, quiet) {
 //
 // As Google Slides does: a moment after each change the presentation is
 // saved over its own file, and the note beside its name says "Saving..."
-// then "Saved". The server keeps a copy of the file as it was before the
-// first save of the session, in Xenon's backups folder. A file another
+// then "Saved". The server first keeps the file as it was -- before the
+// first save of the session, and then every ten minutes -- as a version
+// that History (versions.js) can go back to. A file another
 // program has saved over is not written to again until the person says
 // so (Ctrl+S asks); a file that could not be written (open in PowerPoint)
 // is tried again. A new presentation has no file to save to until it is
@@ -134,7 +135,7 @@ async function saveHere() {
       const name = String(openPath || "").split(/[\\/]/).pop();
       const answer = await askUser({
         title: "This file was changed somewhere else",
-        text: `Since you opened ${name} here, another program has saved over it. Replace that version with this one?`,
+        text: `Since you opened ${name} here, another program has saved over it. Replace that version with this one? The other one is kept: History can bring it back.`,
         ok: "Replace it", okIcon: "save", danger: true,
       });
       if (answer !== "ok") {

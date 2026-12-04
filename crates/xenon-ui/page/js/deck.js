@@ -81,6 +81,8 @@ function applyDeck(state) {
     $("stripAdd").hidden = true;
     $("zoomBar").hidden = true;
     $("deckName").hidden = true;
+    $("versionsBtn").hidden = true;
+    closeVersions();
     $("saveTop").disabled = true;
     disarmDraw();
     dropTyping();
@@ -156,6 +158,7 @@ function applyDeck(state) {
   log.dataset.empty = "";
   log.replaceChildren(document.createTextNode("no transactions yet"));
   showTitle(state.title, state.path);
+  $("versionsBtn").hidden = false;
   $("saveTop").disabled = false;
   $("saveTop").classList.toggle("dirty", dirty);
   markSaved(!!state.saved);

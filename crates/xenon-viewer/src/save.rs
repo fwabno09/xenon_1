@@ -1,6 +1,7 @@
 //! Writing the open document to a file: staging one serialize, saving a
-//! copy, saving over the deck's own file (Ctrl+S and saving automatically),
-//! and the backup taken before a file is first written over.
+//! copy, and saving over the deck's own file (Ctrl+S and saving
+//! automatically), which first keeps the file as it was as a version
+//! ([`crate::versions`]).
 
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -9,50 +10,13 @@ use std::sync::Mutex;
 use crate::http;
 use crate::recent;
 use crate::render::{RENDER_CACHE, THUMB_MAX_SCALE};
-use crate::session::{remember, SESSION, UNSAVED_PATH};
-
-/// How many backups the backups folder keeps: the newest, by name (each
-/// name starts with the time it was taken).
-const MAX_BACKUPS: usize = 30;
-
-/// Keep a copy of the file at `path` in the data folder's `backups`
-/// before it is written over -- once per session per file, so saving
-/// automatically, every few seconds, can never cost the version that was
-/// there when the person started. Nothing to keep (no file there, or no
-/// data folder) is not a failure.
-///
-/// # Errors
-/// When there is a file and a data folder and the copy could not be made:
-/// the caller then does not overwrite.
-fn backup_before_overwrite(path: &std::path::Path) -> Result<Option<PathBuf>, String> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let Some(dir) = recent::data_dir().map(|d| d.join("backups")) else {
-        return Ok(None);
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-    let name = path.file_name().map_or_else(
-        || "presentation.pptx".into(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let dest = dir.join(format!("{} {name}", recent::now_unix()));
-    std::fs::copy(path, &dest).map_err(|e| format!("cannot keep a backup of {name}: {e}"))?;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut names: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        names.sort();
-        let extra = names.len().saturating_sub(MAX_BACKUPS);
-        for old in names.into_iter().take(extra) {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Ok(Some(dest))
-}
+use crate::session::{remember, Session, SESSION, UNSAVED_PATH};
+use crate::versions;
 
 /// Write `bytes` over `path`: to a temporary file beside it first, then
 /// renamed over, so a failure part-way leaves the file as it was. The
 /// error is in words a person can act on.
-fn write_over(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_over(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let name = path.file_name().map_or_else(
         || "presentation".into(),
         |n| n.to_string_lossy().into_owned(),
@@ -256,7 +220,7 @@ fn rfc5987_encode(raw: &str) -> String {
 /// **This never overwrites unasked.** An existing destination is a 409
 /// with the path named and `"exists":true`. Only `?replace=1` -- which the
 /// page sends after asking "Replace it?" -- writes over it: the old file
-/// is first kept in the backups folder ([`backup_before_overwrite`]), the
+/// is first kept as a version of it ([`versions::keep`]), the
 /// new one goes in whole or not at all ([`write_over`]), and the replaced
 /// file becomes this deck's own, where Ctrl+S and saving automatically
 /// write from then on.
@@ -320,17 +284,17 @@ pub(crate) fn serve_save_to(
 }
 
 /// Replace a file the person named, after the page asked them: the old one
-/// is kept in the backups folder, the new one goes in whole or not at all,
+/// is kept as a version of it, the new one goes in whole or not at all,
 /// and from now on it is this deck's file. The reply body, or why not.
 fn replace_file(path: &std::path::Path, target: &str, bytes: &[u8]) -> Result<String, String> {
-    backup_before_overwrite(path).and_then(|_| write_over(path, bytes))?;
+    versions::keep(path).and_then(|_| write_over(path, bytes))?;
     let slides = match SESSION.lock() {
         Ok(mut guard) => guard.as_mut().map(|session| {
             session.saved = session.staged;
             if session.staged {
                 session.path = target.to_string();
                 session.on_disk = Some(fingerprint(bytes));
-                session.backed_up = true;
+                session.kept_a_version();
             }
             session.engine.slide_count()
         }),
@@ -359,7 +323,7 @@ fn write_new_file(path: &std::path::Path, target: &str, bytes: &[u8]) -> Result<
                 session.path = target.to_string();
                 session.on_disk = Some(fingerprint(bytes));
                 // Nothing was there before: nothing to keep.
-                session.backed_up = true;
+                session.kept_a_version();
             }
         }
     }
@@ -399,14 +363,76 @@ fn remember_saved_copy(target: &str) {
     }
 }
 
+/// Why the document was not written over its own file.
+pub(crate) enum NotSaved {
+    /// It has no file yet: the page asks where.
+    NoFile,
+    /// Another program has written to the file since this session last
+    /// read or wrote it, and nobody has said to replace that.
+    Changed,
+    /// The engine would not serialize: its own error record.
+    Engine(String),
+    /// The version could not be kept, or the file could not be written:
+    /// why, in words.
+    Failed(String),
+}
+
+/// Write the document as it is now over the file it was opened from, and
+/// say where that is and how many bytes went there.
+///
+/// **A version is kept first** ([`versions::keep`]): the file as it was
+/// before this session first wrote over it, and whatever another program
+/// has written there when the person says to replace that -- without
+/// those copies the file is not written over at all -- and then the file
+/// as it stands, whenever [`versions::KEEP_EVERY_SECS`] have passed since
+/// the last one. Saving automatically, every few seconds, therefore costs
+/// neither the version that was there when the person started nor more
+/// than ten minutes of the way back. A copy of the ten-minute kind that
+/// cannot be made does not stop the save: the work in hand matters more
+/// than its history.
+///
+/// # Errors
+/// [`NotSaved`]: no file, a file changed elsewhere (unless `replace`), an
+/// engine refusal, or a failed copy or write. The file is then as it was.
+pub(crate) fn save_over_own_file(
+    session: &mut Session,
+    replace: bool,
+) -> Result<(String, usize), NotSaved> {
+    if session.path == UNSAVED_PATH {
+        return Err(NotSaved::NoFile);
+    }
+    let path = PathBuf::from(&session.path);
+    // Whether the file holds something this session neither read nor
+    // wrote: another program's work.
+    let theirs = std::fs::read(&path).is_ok_and(|now| session.on_disk != Some(fingerprint(&now)));
+    if theirs && !replace {
+        return Err(NotSaved::Changed);
+    }
+    let (bytes, _loss) = session
+        .engine
+        .serialize()
+        .map_err(|e| NotSaved::Engine(e.record().to_string()))?;
+    if !session.backed_up || theirs {
+        versions::keep(&path).map_err(NotSaved::Failed)?;
+        session.kept_a_version();
+    } else if recent::now_unix().saturating_sub(session.versions_at) >= versions::KEEP_EVERY_SECS {
+        let _ = versions::keep(&path);
+        session.kept_a_version();
+    }
+    write_over(&path, &bytes).map_err(NotSaved::Failed)?;
+    session.on_disk = Some(fingerprint(&bytes));
+    session.saved = true;
+    Ok((session.path.clone(), bytes.len()))
+}
+
 /// `POST /api/save/here` -> the document as it is now, written over the
 /// file it was opened from: what Ctrl+S does. A body of `replace` writes
 /// even when the file has changed since.
 ///
 /// **The one route that replaces a file, and only that file.** It takes no
 /// path: the destination is the session's own, so it cannot be pointed at
-/// anything else. The first write over it in a session keeps a copy of the
-/// file as it was in the backups folder ([`backup_before_overwrite`]).
+/// anything else. The file as it was is kept as a version first
+/// ([`save_over_own_file`]).
 ///
 /// **Three guards.** A deck with no file yet is a 409 with `"choose":true`
 /// (the page asks where). A file that no longer holds what this session
@@ -439,52 +465,38 @@ pub(crate) fn serve_save_here(
             br#"{"error":"no deck open"}"#,
         );
     };
-    if session.path == UNSAVED_PATH {
-        return http::respond(
-            stream,
-            409,
-            "application/json",
-            br#"{"error":"this presentation has no file yet","choose":true}"#,
-        );
-    }
-    let path = PathBuf::from(&session.path);
-    if !replace {
-        if let Ok(now) = std::fs::read(&path) {
-            if session.on_disk != Some(fingerprint(&now)) {
-                return http::respond(
-                    stream,
-                    409,
-                    "application/json",
-                    br#"{"error":"the file has been changed by another program since it was opened here","changed":true}"#,
-                );
-            }
-        }
-    }
-    let (bytes, _loss) = match session.engine.serialize() {
+    let (target, len) = match save_over_own_file(session, replace) {
         Ok(done) => done,
-        Err(e) => return http::respond(stream, 400, "application/json", e.record().as_bytes()),
-    };
-    if !session.backed_up {
-        if let Err(why) = backup_before_overwrite(&path) {
+        Err(NotSaved::NoFile) => {
+            return http::respond(
+                stream,
+                409,
+                "application/json",
+                br#"{"error":"this presentation has no file yet","choose":true}"#,
+            )
+        }
+        Err(NotSaved::Changed) => {
+            return http::respond(
+                stream,
+                409,
+                "application/json",
+                br#"{"error":"the file has been changed by another program since it was opened here","changed":true}"#,
+            )
+        }
+        Err(NotSaved::Engine(record)) => {
+            return http::respond(stream, 400, "application/json", record.as_bytes())
+        }
+        Err(NotSaved::Failed(why)) => {
             let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
             return http::respond(stream, 400, "application/json", body.as_bytes());
         }
-        session.backed_up = true;
-    }
-    if let Err(why) = write_over(&path, &bytes) {
-        let body = format!(r#"{{"error":"{}"}}"#, http::json_escape(&why));
-        return http::respond(stream, 400, "application/json", body.as_bytes());
-    }
-    session.on_disk = Some(fingerprint(&bytes));
-    session.saved = true;
-    let target = session.path.clone();
+    };
     let slides = session.engine.slide_count();
     drop(guard);
     remember(&target, slides, true);
     let body = format!(
-        r#"{{"written":"{}","bytes":{}}}"#,
-        http::json_escape(&target),
-        bytes.len()
+        r#"{{"written":"{}","bytes":{len}}}"#,
+        http::json_escape(&target)
     );
     http::respond(stream, 200, "application/json", body.as_bytes())
 }

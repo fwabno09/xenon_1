@@ -759,7 +759,7 @@
         <button id="resetBtn" class="danger">Reset all edits</button>
       </div>
       <details class="why"><summary>About saving</summary>
-        <p><em>Save a copy</em> writes a new file; the presentation you opened is never modified. <em>Reset all edits</em> discards every change made in this session.</p>
+        <p><em>Save a copy</em> writes a new file. Changes are also saved to the file you opened as you work, and <em>History</em>, beside its name, keeps its earlier versions. <em>Reset all edits</em> discards every change made in this session.</p>
       </details>
 
       <details class="why" id="logBox"><summary>Edit history</summary>
@@ -807,8 +807,8 @@
       <input id="savePath" type="text" spellcheck="false" aria-label="Destination path"
              style="width:100%;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
       <div class="hint">If a file is already there, Xenon asks before replacing it, and keeps the
-        old one in its backups. A replaced file becomes this presentation&rsquo;s own: changes are
-        saved there from then on.</div>
+        old one as an earlier version. A replaced file becomes this presentation&rsquo;s own: changes
+        are saved there from then on, and History can bring the old one back.</div>
       <div id="saveMsg" class="hint"></div>
     </div>
     <div class="sheetFoot">

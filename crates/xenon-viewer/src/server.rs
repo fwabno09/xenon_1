@@ -7,7 +7,8 @@
 //! document ([`crate::session`]), pictures of it ([`crate::render`]), the
 //! verify job ([`crate::verify_job`]), finding files ([`crate::files`]),
 //! reading and changing the document ([`crate::document`]), saving
-//! ([`crate::save`], [`crate::rename`]) and themes ([`crate::themes`]).
+//! ([`crate::save`], [`crate::rename`]), the file's earlier versions
+//! ([`crate::version_routes`]) and themes ([`crate::themes`]).
 //! The page itself is the GUI crate's ([`xenon_ui`]); this module serves
 //! its bytes and knows nothing of how it is built.
 
@@ -27,6 +28,10 @@ use crate::session::{close_session, deck_state_json, open_blank_deck, open_deck}
 use crate::themes::{serve_theme_preview, themes_json};
 use crate::verify_job::{
     serve_verify, serve_verify_cancel, serve_verify_result, serve_verify_start, verify_status_json,
+};
+use crate::version_routes::{
+    serve_version_copy, serve_version_done, serve_version_info, serve_version_restore,
+    serve_version_slide, serve_versions,
 };
 use crate::{http, proof};
 
@@ -202,6 +207,12 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         ("POST", "/api/save/to") => serve_save_to(stream, &request),
         ("POST", "/api/save/here") => serve_save_here(stream, &request),
         ("POST", "/api/rename") => serve_rename(stream, &request),
+        ("GET", "/api/versions") => serve_versions(stream),
+        ("GET", "/api/version") => serve_version_info(stream, &request),
+        ("GET", "/api/version/slide") => serve_version_slide(stream, &request),
+        ("POST", "/api/version/restore") => serve_version_restore(stream, &request),
+        ("POST", "/api/version/copy") => serve_version_copy(stream, &request),
+        ("POST", "/api/version/done") => serve_version_done(stream),
         _ => http::respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
     }
 }

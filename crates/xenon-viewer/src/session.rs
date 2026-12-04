@@ -82,9 +82,13 @@ pub(crate) struct Session {
     /// ([`serve_save_here`](crate::save::serve_save_here)) checks the file still holds this, so a change
     /// made to it by another program is asked about, not silently replaced.
     pub(crate) on_disk: Option<u64>,
-    /// Whether the file at `path` was copied to the backups folder before
-    /// this session first wrote over it (`save::backup_before_overwrite`).
+    /// Whether the file at `path` was kept as a version before this session
+    /// first wrote over it ([`versions::keep`](crate::versions::keep)).
     pub(crate) backed_up: bool,
+    /// When this session last kept a version of the file (or first had
+    /// nothing to keep), in seconds since the Unix epoch: another is kept
+    /// once [`KEEP_EVERY_SECS`](crate::versions::KEEP_EVERY_SECS) have passed.
+    pub(crate) versions_at: u64,
     /// The name given to a presentation that has no file yet, which its
     /// first save is named after. A deck with a file is named by its file.
     pub(crate) title: Option<String>,
@@ -96,9 +100,9 @@ pub(crate) struct Session {
 ///
 /// **Lock order, one rule:** [`SESSION`] may be acquired *before* [`VERIFY`]
 /// (the verify worker does exactly that, to publish its cancel handle while
-/// it owns the engine). [`VERIFY`] is never held while acquiring
-/// [`SESSION`]. Every request handler takes at most one of the two, so the
-/// worker is the only place both are ever held and there is no cycle.
+/// it owns the engine; [`replace_open_deck`] does it to drop the report of
+/// the deck it replaces). [`VERIFY`] is never held while acquiring
+/// [`SESSION`], and neither is the render cache, so there is no cycle.
 pub(crate) static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// The name a presentation goes by: its file's name without the
@@ -122,8 +126,33 @@ fn deck_title(session: &Session) -> String {
 const FIRST_SLIDE: &str =
     r#"{"ops":[{"add_slide":{"layout":"title"}},{"delete_slide":{"slide":0}}]}"#;
 
+impl Session {
+    /// A deck just opened from `path`: nothing edited, nothing saved, no
+    /// version of its file kept yet.
+    fn opened(path: String, engine: Engine, on_disk: Option<u64>) -> Self {
+        Session {
+            path,
+            engine,
+            edited: false,
+            staged: false,
+            saved: false,
+            on_disk,
+            backed_up: false,
+            versions_at: 0,
+            title: None,
+        }
+    }
+
+    /// A version of the file has just been kept, or there was nothing to
+    /// keep: the next one is due [`KEEP_EVERY_SECS`](crate::versions::KEEP_EVERY_SECS) from now.
+    pub(crate) fn kept_a_version(&mut self) {
+        self.backed_up = true;
+        self.versions_at = recent::now_unix();
+    }
+}
+
 /// An engine over `bytes`, which it copies.
-fn engine_over(bytes: &[u8]) -> Result<Engine, String> {
+pub(crate) fn engine_over(bytes: &[u8]) -> Result<Engine, String> {
     let blobs = [Blob {
         name: "document",
         bytes,
@@ -182,21 +211,36 @@ fn adopt_session(path: String, engine: Engine, on_disk: Option<u64>) -> Result<u
     let mut guard = SESSION
         .lock()
         .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
-    *guard = Some(Session {
-        path,
-        engine,
-        edited: false,
-        staged: false,
-        saved: false,
-        on_disk,
-        backed_up: false,
-        title: None,
-    });
+    *guard = Some(Session::opened(path, engine, on_disk));
     // A new deck invalidates any report the previous one produced.
     if let Ok(mut jobs) = VERIFY.lock() {
         jobs.job = None;
     }
     Ok(slide_count)
+}
+
+/// Put `engine` in the place of the open deck, with the session lock
+/// already held: for a change that must not let another request in between
+/// reading the deck that is open and replacing it (going back to an
+/// earlier version of its file, [`crate::version_routes`]).
+///
+/// The same discipline as [`adopt_session`]: the pictures of the deck that
+/// was open are dropped before the new one can be seen, and its report
+/// after. Holding the session lock across both is safe because nothing
+/// holds the render cache or the verify job while waiting for the session.
+pub(crate) fn replace_open_deck(
+    slot: &mut Option<Session>,
+    path: String,
+    engine: Engine,
+    on_disk: Option<u64>,
+) -> u32 {
+    let slide_count = engine.slide_count();
+    invalidate_renders();
+    *slot = Some(Session::opened(path, engine, on_disk));
+    if let Ok(mut jobs) = VERIFY.lock() {
+        jobs.job = None;
+    }
+    slide_count
 }
 
 /// Open `path` through the real engine, replacing any current session.

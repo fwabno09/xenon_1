@@ -22,13 +22,13 @@ async function writeSaved() {
     let res = await fetch("/api/save/to", { method: "POST", body: target });
     let body = await res.text();
     // A file is already there: replaced only if the person says so. The
-    // old one is kept in the backups folder, and this becomes the file
-    // the presentation saves to.
+    // old one is kept as a version of that file, and this becomes the
+    // file the presentation saves to.
     if (res.status === 409 && /"exists":true/.test(body)) {
       const leaf = target.split(/[\\/]/).pop();
       const answer = await askUser({
         title: `Replace ${leaf}?`,
-        text: `There is already a file called ${leaf} there. Replace it with this presentation? The old one is kept in Xenon's backups, and this presentation is saved there from now on.`,
+        text: `There is already a file called ${leaf} there. Replace it with this presentation? The old one is kept (History can bring it back), and this presentation is saved there from now on.`,
         ok: "Replace it", okIcon: "save", danger: true,
       });
       if (answer !== "ok") {

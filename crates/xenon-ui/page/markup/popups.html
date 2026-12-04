@@ -106,6 +106,36 @@
   </div>
 </div>
 
+<!-- Version history: the earlier versions kept of this presentation's
+     file, newest first, each shown as the engine draws it. One can be
+     gone back to, or opened as a copy beside the file. The list and the
+     buttons are filled in by the script from what the server has kept. -->
+<div id="versionSheet" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="versionTitle">
+  <div class="sheet">
+    <header><h2 id="versionTitle">Version history</h2><span class="sp"></span><button id="versionClose" type="button">Close</button></header>
+    <div class="sheetBody">
+      <div id="versionSay" class="hint" role="status"></div>
+      <div id="versionPanes" hidden>
+        <ul id="versionList" aria-label="Versions, newest first"></ul>
+        <div id="versionView">
+          <div id="versionFrame"><img id="versionImg" alt=""><div id="versionMsg" hidden></div></div>
+          <div id="versionNav">
+            <button id="versionPrev" type="button" title="Previous slide of this version (left arrow)" aria-label="Previous slide"></button>
+            <span id="versionCount"></span>
+            <button id="versionNext" type="button" title="Next slide of this version (right arrow)" aria-label="Next slide"></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="sheetFoot" id="versionFoot" hidden>
+      <span id="versionWhich"></span>
+      <span class="sp"></span>
+      <button id="versionCopy" type="button" title="Open this version as a new file beside this one; this presentation is left as it is">Open as a copy</button>
+      <button id="versionRestore" class="primary" type="button" title="Go back to this version. What you have now is kept as a version too">Restore this version</button>
+    </div>
+  </div>
+</div>
+
 <div id="askSheet" class="modal" hidden role="alertdialog" aria-modal="true" aria-labelledby="askTitle" aria-describedby="askText">
   <div class="sheet">
     <header><h2 id="askTitle"></h2></header>

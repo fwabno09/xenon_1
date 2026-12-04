@@ -1,0 +1,76 @@
+  /* --- Version history ------------------------------------------------------
+     A list of the earlier versions kept of the file, by date, and beside
+     it the one being looked at, slide by slide. Every slide in it is the
+     engine's picture in an <img>; this only arranges them. */
+  /* Beside the presentation's name: a small button, not one of the bar's
+     main ones. */
+  #versionsBtn { padding: 4px 9px; font-size: 12.5px; font-weight: 500; gap: 5px; }
+  #versionsBtn[hidden] { display: none; }
+  #versionsBtn > svg.i { width: 15px; height: 15px; }
+  /* With versions to show (`listed`) the sheet is as large as the window
+     allows. With none it is a few words, and only as large as they are. */
+  #versionSheet .sheet { width: min(560px, 100%); }
+  #versionSheet.listed .sheet { width: min(1000px, 100%); height: min(660px, 100%); }
+  #versionSheet .sheetBody { flex: 1; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  #versionSay { margin: 10px 4px 12px; font-size: 13.5px; line-height: 1.55; color: var(--ink); flex: none; }
+  #versionSheet.listed #versionSay { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-dim); }
+  #versionSheet #versionSay.warn, #versionSheet.listed #versionSay.warn { color: var(--warn); }
+  #versionPanes {
+    flex: 1; min-height: 0; display: grid; gap: 14px;
+    grid-template-columns: minmax(190px, 250px) minmax(0, 1fr);
+  }
+  #versionPanes[hidden], #versionFoot[hidden], #versionMsg[hidden], #versionImg[hidden] { display: none; }
+  #versionList {
+    list-style: none; margin: 0; padding: 0 4px 0 0; min-height: 0; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .vRow {
+    display: flex; gap: 10px; align-items: center; width: 100%; text-align: left;
+    padding: 6px 8px; box-shadow: none; background: transparent; border-color: transparent;
+  }
+  .vRow:hover:not(:disabled) { transform: none; box-shadow: none; background: var(--panel-2); border-color: var(--line); }
+  .vRow[aria-pressed="true"], .vRow[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--accent-soft); border-color: var(--accent);
+  }
+  .vRow > img {
+    flex: none; width: 84px; aspect-ratio: 16 / 9; object-fit: contain; display: block;
+    background: #000; border-radius: 3px; box-shadow: 0 0 0 1px rgba(255, 255, 255, .1);
+  }
+  .vWords { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .vWhen { font-size: 13px; font-weight: 560; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vAgo { font-size: 12px; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #versionView { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+  /* The slide is as large as the pane allows, at the version's own shape. */
+  #versionFrame {
+    flex: 1; min-width: 0; min-height: 0; container-type: size;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #versionImg {
+    width: min(100cqw, calc(100cqh * var(--slide-w, 16) / var(--slide-h, 9)));
+    aspect-ratio: var(--slide-w, 16) / var(--slide-h, 9); display: block; background: #000;
+    border-radius: 4px; box-shadow: 0 0 0 1px rgba(255, 255, 255, .12);
+  }
+  #versionMsg { color: var(--ink-dim); font-size: 13px; text-align: center; padding: 20px; line-height: 1.5; }
+  #versionNav { flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; }
+  #versionNav > button { padding: 6px 10px; }
+  #versionCount { min-width: 96px; text-align: center; font-size: 12.5px; color: var(--ink-dim); }
+  #versionWhich { font-size: 12.5px; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* It keeps its word for as long as Present keeps its own: the name
+     beside it is what gives way first. */
+  @media (max-width: 540px) {
+    #versionsBtn { font-size: 0; padding: 5px 7px; }
+    #versionsBtn > svg.i { margin-right: 0; }
+  }
+  /* A narrow window: the slide on top, and under it the versions in a
+     row that scrolls sideways. */
+  @media (max-width: 700px) {
+    #versionSheet { padding: 10px; }
+    #versionPanes { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+    #versionView { order: -1; }
+    #versionList { flex-direction: row; overflow-x: auto; overflow-y: hidden; padding: 0 0 6px; }
+    #versionList > li { flex: none; }
+    .vRow { flex-direction: column; align-items: stretch; width: 132px; gap: 6px; }
+    .vRow > img { width: 100%; }
+    #versionFoot { flex-wrap: wrap; }
+    #versionWhich { flex: 1 1 100%; }
+  }

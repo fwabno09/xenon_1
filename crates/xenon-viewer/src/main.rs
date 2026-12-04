@@ -92,9 +92,13 @@
 //!   or write it to a path. `save/to` never overwrites unasked -- an
 //!   existing destination is a 409 with the path named, and only
 //!   `?replace=1`, which the page sends after asking, writes over it (the
-//!   old file kept in the backups folder). `/api/save/here` (Ctrl+S and
-//!   saving automatically) writes over the deck's own file, backed up the
-//!   first time.
+//!   old file kept as a version of it). `/api/save/here` (Ctrl+S and
+//!   saving automatically) writes over the deck's own file, which is kept
+//!   as a version the first time and then every ten minutes.
+//! - **`/api/versions` and `/api/version/...`** are the way back to those
+//!   versions ([`versions`], [`version_routes`]): the list, the engine's
+//!   own pictures of one, going back to one and opening one as a copy. A
+//!   version is named by a number from the list, never by a path.
 //!
 //! The one correctness rule tying the editing surface to the rest of this
 //! file: **a successful transaction invalidates every cached render**
@@ -343,6 +347,8 @@ mod session;
 mod spell;
 mod themes;
 mod verify_job;
+mod version_routes;
+mod versions;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

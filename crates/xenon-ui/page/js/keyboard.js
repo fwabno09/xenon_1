@@ -98,6 +98,7 @@ function keyHome(e) {
 /// A modal likewise: Esc closes it, and nothing else pages the deck behind
 /// it. Checked before the INPUT guard so Esc works from the path box.
 function keySheets(e) {
+  if (keyVersions(e)) return true;
   if ($("picker").hidden && $("saveSheet").hidden && $("aboutSheet").hidden && $("chartSheet").hidden) return false;
   if (e.key === "Escape") { closePicker(); closeSave(); closeAbout(); closeChartSheet(); e.preventDefault(); }
   return true;

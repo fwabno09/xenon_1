@@ -4,11 +4,11 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 
 use crate::session::{remember, SESSION, UNSAVED_PATH};
-use crate::{http, recent};
+use crate::{http, recent, versions};
 
 /// `raw` as a file name for a presentation, without its extension -- or,
 /// in words a person can act on, why it cannot be one.
-fn title_to_leaf(raw: &str) -> Result<String, String> {
+pub(crate) fn title_to_leaf(raw: &str) -> Result<String, String> {
     let mut title = raw.trim().to_string();
     if title.to_ascii_lowercase().ends_with(".pptx") {
         title.truncate(title.len() - 5);
@@ -55,7 +55,8 @@ fn title_to_leaf(raw: &str) -> Result<String, String> {
 /// with a file has the file renamed where it is (keeping its extension),
 /// and saves go to the new name from then on; a file of that name already
 /// there is never replaced. A deck with no file keeps the name for its
-/// first save. Replies `{"title":..,"path":..}`.
+/// first save. The file's earlier versions follow it to its new name
+/// ([`versions::follow_rename`]). Replies `{"title":..,"path":..}`.
 pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
     let title = match title_to_leaf(&String::from_utf8_lossy(&request.body)) {
         Ok(t) => t,
@@ -119,6 +120,8 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
         let body = format!(r#"{{"error":"{}","exists":true}}"#, http::json_escape(&why));
         return http::respond(stream, 409, "application/json", body.as_bytes());
     }
+    // Asked before the file moves: its versions are filed under its path.
+    let filed_under = versions::owner_of(&old);
     if old.exists() {
         if let Err(e) = std::fs::rename(&old, &new) {
             let held = e.kind() == std::io::ErrorKind::PermissionDenied
@@ -134,6 +137,7 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
     }
     session.path.clone_from(&new_s);
     let slides = session.engine.slide_count();
+    versions::follow_rename(&filed_under, &new);
     drop(guard);
     // The recent list follows the file to its new name.
     if let Some(dir) = recent::data_dir() {

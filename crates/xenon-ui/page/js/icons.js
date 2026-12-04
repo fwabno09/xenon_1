@@ -41,7 +41,9 @@ const ICON_FOR = {
   '#applyInset': "inset", '#applyVert': "readDown", '#applyAutofit': "shrink", '#applyCols': "col2",
   '#applyCtr': "centreBlock", '#insPara': "paraAdd", '#delPara': "paraDel", '#insRun': "runAdd",
   '#delRun': "runDel", '#resetBtn': "discard", '#pickUp': "folderUp", '#pickClose': "close", '#saveClose': "close",
-  '#aboutClose': "close", '#chartClose': "close", '#saveDownload': "download", '#saveWrite': "writeFile",
+  '#aboutClose': "close", '#chartClose': "close", '#versionClose': "close", '#versionsBtn': "history",
+  '#versionPrev': "prev", '#versionNext': "next", '#versionCopy': "duplicate", '#versionRestore': "restart",
+  '#saveDownload': "download", '#saveWrite': "writeFile",
   '#pNotes': "notes", '#pExit': "exit", '#presentMore': "chevDown", '#pvPause': "pause", '#pvReset': "restart",
   '#pvExit': "exit", '#pvPrev': "prev", '#pvNext': "next", '#pvOpen': "desktop", '#recentClear': "clear", '#clearGroupSet': "clear", '#themeBack': "undo",
   '[data-chart="column"]': "chartColumn", '#chartInsert': "chartColumn", '[data-chart="bar"]': "chartBar",
@@ -62,7 +64,7 @@ const HEAD_ICON = {
   'Save a copy': "saveAs", 'Write to a file on this machine': "writeFile", 'Insert a chart': "charts",
   'About Xenon': "info", 'Keyboard shortcuts': "keyboard", 'What this version covers': "all",
   'Recent presentations': "recent", 'Shapes': "shape", 'Lines': "arrows", 'Table': "table", 'Chart': "charts",
-  'Diagram': "hierarchy", 'Image': "picture", 'New slide': "slideNew",
+  'Diagram': "hierarchy", 'Image': "picture", 'New slide': "slideNew", 'Version history': "history",
 };
 /// The bar's main commands, shown as a picture over a name.
 const TILE_BUTTONS = "#fbUndo,#fbRedo,#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbTable,#fbArrange,#fbCrop,#fbCropReset";

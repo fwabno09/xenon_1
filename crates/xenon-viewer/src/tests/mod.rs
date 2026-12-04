@@ -18,6 +18,7 @@ mod pictures;
 mod recents;
 mod saving;
 mod verifying;
+mod version_history;
 
 use crate::files::*;
 use crate::recent;
