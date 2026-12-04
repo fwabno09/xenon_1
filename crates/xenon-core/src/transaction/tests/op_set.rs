@@ -158,7 +158,7 @@ fn the_original_three_ops_parse_exactly_as_before() {
 
     // And the op-set version says growth happened, so a reader of the
     // constant and a reader of this test cannot disagree.
-    assert_eq!(OP_SET_VERSION, "0.26");
+    assert_eq!(OP_SET_VERSION, "0.27");
     assert_eq!(
         &SUPPORTED_OPS[..3],
         &["set_run_text", "set_shape_transform", "reset_all"]
@@ -471,4 +471,53 @@ fn an_unknown_op_lists_the_whole_current_op_set() {
         record.contains(&format!(r#""op_set_version":"{OP_SET_VERSION}""#)),
         "the refusal must say which op-set revision answered: {record}"
     );
+}
+
+/// `add_slide`'s two optional fields (op set 0.27): a kind of slide, by
+/// one of five names, and the slide the new one is to match.
+#[test]
+fn add_slide_takes_a_kind_of_slide_and_a_slide_to_match() {
+    use xenon_model::edit::SlideLayoutKind;
+    // The names the parser takes are the kinds the model knows, in the
+    // model's own order: the list a refusal shows cannot come apart from
+    // what is accepted.
+    let names: Vec<&str> = SlideLayoutKind::ALL.iter().map(|k| k.name()).collect();
+    assert_eq!(names, SUPPORTED_SLIDE_LAYOUTS);
+
+    for (name, kind) in SUPPORTED_SLIDE_LAYOUTS.iter().zip(SlideLayoutKind::ALL) {
+        let ops = parse_transaction(&format!(
+            r#"{{"ops":[{{"add_slide":{{"layout":"{name}","near":4}}}}]}}"#
+        ))
+        .expect(name);
+        let asked = NewSlide {
+            layout: Some(kind),
+            near: Some(4),
+        };
+        assert_eq!(ops, vec![TxnOp::AddSlide(asked)], "{name}");
+    }
+    // A kind with no slide named: the engine matches the last slide.
+    let ops = parse_transaction(r#"{"ops":[{"add_slide":{"layout":"blank"}}]}"#).expect("alone");
+    let asked = NewSlide {
+        layout: Some(SlideLayoutKind::Blank),
+        near: None,
+    };
+    assert_eq!(ops, vec![TxnOp::AddSlide(asked)]);
+
+    for (body, says) in [
+        // A layout's display name is not a kind: decks name their layouts
+        // as they please.
+        (r#"{"layout":"Title Slide"}"#, "supported_layouts"),
+        (r#"{"layout":7}"#, "layout"),
+        (r#"{"near":0}"#, "means nothing without"),
+        (r#"{"layout":"title","near":-1}"#, "0-based"),
+        (r#"{"layout":"title","near":"2"}"#, "near"),
+    ] {
+        let refused =
+            parse_transaction(&format!(r#"{{"ops":[{{"add_slide":{body}}}]}}"#)).expect_err(body);
+        assert!(
+            refused.record().contains(says),
+            "{body}: {}",
+            refused.record()
+        );
+    }
 }

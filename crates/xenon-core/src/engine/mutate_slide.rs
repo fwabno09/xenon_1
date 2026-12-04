@@ -4,12 +4,13 @@
 use super::Engine;
 use crate::error::{map_edit_error, XnError};
 use xenon_model::edit::{
-    add_slide_and_reserialize_recording, add_title_and_reserialize_recording,
-    delete_slide_and_reserialize_recording, duplicate_slide_and_reserialize_recording,
-    reorder_slide_and_reserialize_recording, set_slide_background_and_reserialize_recording,
-    set_slide_name_and_reserialize_recording, set_slide_notes_and_reserialize_recording,
-    set_slide_show_and_reserialize_recording, set_slide_size_and_reserialize_recording,
-    set_slide_transition_and_reserialize_recording, SlideBackgroundEdit, TransitionWrite,
+    add_layout_slide_and_reserialize_recording, add_slide_and_reserialize_recording,
+    add_title_and_reserialize_recording, delete_slide_and_reserialize_recording,
+    duplicate_slide_and_reserialize_recording, reorder_slide_and_reserialize_recording,
+    set_slide_background_and_reserialize_recording, set_slide_name_and_reserialize_recording,
+    set_slide_notes_and_reserialize_recording, set_slide_show_and_reserialize_recording,
+    set_slide_size_and_reserialize_recording, set_slide_transition_and_reserialize_recording,
+    SlideBackgroundEdit, SlideLayoutKind, TransitionWrite,
 };
 use xenon_model::object_id::ObjectId;
 
@@ -154,6 +155,30 @@ impl Engine {
     pub fn add_slide(&mut self) -> Result<String, XnError> {
         let (bytes, new_part, unit) = add_slide_and_reserialize_recording(&self.current)
             .map_err(|e| map_edit_error("add_slide", &e))?;
+        self.adopt_mutation("add_slide", bytes, unit)?;
+        Ok(new_part)
+    }
+
+    /// `add_slide` with a `layout`: append a slide of `kind`, with that
+    /// kind's placeholders, each empty; returns its part name.
+    ///
+    /// The slide is on the deck's own layout of that kind -- the one on
+    /// the master of the slide at `near` (the last slide when none is
+    /// named) before any other master's -- and a deck with no such layout
+    /// gains one, which the next slide of the kind then uses.
+    ///
+    /// # Errors
+    /// `E_RANGE` for a `near` past the last slide; `E_MUTATION_REJECTED`
+    /// for a deck with no slide list or no slide master to build on;
+    /// `E_UNKNOWN_OBJECT` when a part the deck names is missing.
+    pub fn add_layout_slide(
+        &mut self,
+        kind: SlideLayoutKind,
+        near: Option<u32>,
+    ) -> Result<String, XnError> {
+        let (bytes, new_part, unit) =
+            add_layout_slide_and_reserialize_recording(&self.current, kind, near)
+                .map_err(|e| map_edit_error("add_slide", &e))?;
         self.adopt_mutation("add_slide", bytes, unit)?;
         Ok(new_part)
     }

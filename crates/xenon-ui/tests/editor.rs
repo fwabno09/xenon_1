@@ -39,13 +39,14 @@ fn shapes_line_up_while_they_are_dragged() {
 }
 
 /// The editor's direct-manipulation controls exist and are wired to the
-/// engine's own ops: the "+" under the slide strip adds a slide, and the
-/// draw tools turn a drag on the slide into one `add_shape`.
+/// engine's own ops: the "+" under the slide strip asks what kind of
+/// slide to add, and the draw tools turn a drag on the slide into one
+/// `add_shape`.
 #[test]
 fn the_editor_adds_slides_and_draws_shapes_by_hand() {
     for needed in [
         r#"id="stripAdd""#,
-        r#"$("stripAdd").addEventListener("click", addSlide)"#,
+        r#"$("stripAdd").addEventListener("click", () => openSlideKinds($("stripAdd")))"#,
         r#"id="drawLayer""#,
         r#"id="toolText""#,
         r#"id="toolRect""#,

@@ -479,7 +479,7 @@ fn a_negative_insert_index_is_refused_as_an_index() {
 fn the_slide_group_and_decoration_ops_parse() {
     assert_eq!(
         parse_transaction(r#"{"ops":[{"add_slide":{}}]}"#).expect("add_slide"),
-        vec![TxnOp::AddSlide]
+        vec![TxnOp::AddSlide(NewSlide::default())]
     );
     assert_eq!(
         parse_transaction(r#"{"ops":[{"add_title":{"slide":2,"text":"Agenda"}}]}"#)

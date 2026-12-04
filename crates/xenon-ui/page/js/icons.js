@@ -46,6 +46,9 @@ const ICON_FOR = {
   '[data-chart="column"]': "chartColumn", '#chartInsert': "chartColumn", '[data-chart="bar"]': "chartBar",
   '[data-chart="line"]': "chartLine", '[data-diagram="process"]': "process", '[data-diagram="cycle"]': "cycle",
   '[data-diagram="hierarchy"]': "hierarchy", '[data-diagram="timeline"]': "timeline", '#palApply': "check",
+  '[data-layout="title"]': "layTitle", '[data-layout="title_text"]': "layText",
+  '[data-layout="two_columns"]': "layCols", '[data-layout="picture_caption"]': "layPic",
+  '[data-layout="blank"]': "layBlank",
 };
 /// The icon of each section or sheet, by the words of its heading.
 const HEAD_ICON = {
@@ -58,7 +61,7 @@ const HEAD_ICON = {
   'Save a copy': "saveAs", 'Write to a file on this machine': "writeFile", 'Insert a chart': "charts",
   'About Xenon': "info", 'Keyboard shortcuts': "keyboard", 'What this version covers': "all",
   'Recent presentations': "recent", 'Shapes': "shape", 'Lines': "arrows", 'Table': "table", 'Chart': "charts",
-  'Diagram': "hierarchy", 'Image': "picture",
+  'Diagram': "hierarchy", 'Image': "picture", 'New slide': "slideNew",
 };
 /// The bar's main commands, shown as a picture over a name.
 const TILE_BUTTONS = "#fbUndo,#fbRedo,#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange,#fbCrop,#fbCropReset";

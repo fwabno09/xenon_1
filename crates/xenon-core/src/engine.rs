@@ -142,9 +142,11 @@ mod render;
 mod serialize;
 mod verifying;
 mod view;
+mod view_chain;
 mod view_editor;
 mod view_shape;
 mod view_text;
+mod view_text_box;
 
 use self::history::{BeforeTheme, History};
 use crate::cancel::CancelHandle;

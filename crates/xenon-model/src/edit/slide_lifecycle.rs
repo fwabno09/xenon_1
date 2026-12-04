@@ -608,7 +608,7 @@ pub fn duplicate_slide_and_reserialize_recording(
 }
 
 /// `/ppt/slides/slideN.xml` -> `/ppt/slides/_rels/slideN.xml.rels`.
-fn slide_rels_part_name(slide_part: &str) -> String {
+pub(super) fn slide_rels_part_name(slide_part: &str) -> String {
     match slide_part.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{slide_part}.rels"),

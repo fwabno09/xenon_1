@@ -77,7 +77,10 @@ fn ask_engine<T>(
 
 /// `GET /api/shapes?n=<slide>` -> **[`Engine::slide_shapes_json`](xenon_core::engine::Engine::slide_shapes_json),
 /// byte-for-byte**: the slide's own view and the view of every shape on
-/// it, in one answer.
+/// it, in one answer -- and, for each shape that holds text, where its
+/// text sits and what typing in it while it is empty will look like
+/// (`text_boxes`), which is all the editor draws a "Click to add title"
+/// prompt from.
 ///
 /// The page asks this after every edit. It used to ask [`serve_model`]
 /// once for the slide and once more for each shape on it, which on a slide

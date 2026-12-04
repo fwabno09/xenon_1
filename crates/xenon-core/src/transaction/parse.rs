@@ -15,10 +15,10 @@ use super::parse_shape_props::{
     parse_set_shape_soft_edge,
 };
 use super::parse_slide::{
-    parse_add_title, parse_delete_slide, parse_duplicate_slide, parse_reorder_slide,
-    parse_set_slide_advance, parse_set_slide_background, parse_set_slide_hidden,
-    parse_set_slide_name, parse_set_slide_notes, parse_set_slide_size, parse_set_slide_transition,
-    parse_set_theme,
+    parse_add_slide, parse_add_title, parse_delete_slide, parse_duplicate_slide,
+    parse_reorder_slide, parse_set_slide_advance, parse_set_slide_background,
+    parse_set_slide_hidden, parse_set_slide_name, parse_set_slide_notes, parse_set_slide_size,
+    parse_set_slide_transition, parse_set_theme,
 };
 use super::parse_text::{
     parse_delete_paragraph, parse_delete_run, parse_insert_paragraph, parse_insert_run,
@@ -303,17 +303,7 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
         "ungroup_shapes" => parse_ungroup_shapes(index, body),
         "set_slide_background" => parse_set_slide_background(index, body),
         "add_title" => parse_add_title(index, body),
-        "add_slide" => {
-            // No fields, but still an object -- the same rule `reset_all`
-            // follows, and for the same reason: `{"add_slide":true}` is a
-            // typo, not a request.
-            object_fields(body).map_err(|e| {
-                invalid_arg(&format!(
-                    "ops[{index}].add_slide must be a JSON object: {e}"
-                ))
-            })?;
-            Ok(TxnOp::AddSlide)
-        }
+        "add_slide" => parse_add_slide(index, body),
         "reset_all" => {
             // The value carries no fields (DM-REQ-17), but it must still
             // *be* an object: `{"reset_all":{}}`. Any field inside is

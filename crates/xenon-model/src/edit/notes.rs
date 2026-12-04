@@ -43,7 +43,8 @@ const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationsh
 
 /// The three namespaces every part this path creates declares, with the
 /// prefixes PowerPoint itself uses.
-const PML_PART_NS: &str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+pub(super) const PML_PART_NS: &str =
+    "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
      xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
      xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"";
 

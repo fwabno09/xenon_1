@@ -79,16 +79,17 @@ fn a_slide_is_dragged_to_its_place_in_the_strip() {
 
 /// **A picture from this computer goes on the slide.** Insert > Image
 /// opens the file chooser and a picture file dropped on the editor is
-/// placed where it lands; either way the page sends one `add_picture`
-/// at the picture's own size (made to fit), and the engine takes it
-/// through the server and reports the new picture.
+/// placed where it lands (in the empty picture box it lands on, where
+/// there is one); either way the page sends one `add_picture` at the
+/// picture's own size (made to fit), and the engine takes it through
+/// the server and reports the new picture.
 #[test]
 fn a_picture_from_this_computer_goes_on_the_slide() {
     assert!(UI_HTML
         .contains(r#"<button id="insImage" type="button" title="A picture from this computer">"#));
     assert!(UI_HTML.contains(r#"<input id="imgFile" type="file" hidden accept="image/*">"#));
     assert!(
-        UI_HTML.contains("insertImageFile(file, slideFraction(e));"),
+        UI_HTML.contains("insertImageFile(file, slideFraction(e), pictureBoxAt(e));"),
         "a drop lands where it is let go"
     );
     assert!(
@@ -105,8 +106,9 @@ fn a_picture_from_this_computer_goes_on_the_slide() {
         "a sideways phone photo is found"
     );
     assert!(
-        UI_HTML
-            .contains("rot_60kdeg: turn.rot * 60000, flip_h: !!turn.flipH, flip_v: !!turn.flipV,"),
+        UI_HTML.contains(
+            "rot_60kdeg: Math.round(wholeTurn(place.deg + turn.rot) * 60000), flip_h: !!turn.flipH, flip_v: !!turn.flipV,"
+        ),
         "and turned upright by its frame"
     );
     assert!(
@@ -419,7 +421,7 @@ fn a_picture_can_be_selected_moved_and_resized() {
         load.contains(r#"await fetch("/api/shapes?n=" + slide)"#),
         "one answer for the whole slide, every kind of shape in it"
     );
-    assert!(UI_HTML.contains("flat = (answer.shapes || []).map(shapeRowOf);"));
+    assert!(UI_HTML.contains("flat = (answer.shapes || []).map((row) => shapeRowOf(row, boxes));"));
     let paint = UI_HTML
         .split("function paintOverlay() {")
         .nth(1)

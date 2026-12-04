@@ -112,7 +112,27 @@ fn deck_title(session: &Session) -> String {
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
 }
 
-/// Open the compiled-in [`BLANK_DECK`] as a new session.
+/// What a new presentation starts as: the template's empty slide replaced
+/// by a title slide, whose two boxes ask to be typed in.
+///
+/// The slide is the engine's own (`add_slide{layout}`, op set 0.27), made
+/// the way "New slide" makes one, so the first slide of a deck lines up
+/// with every title slide added to it later. The template's own slide goes
+/// second, because the only slide of a deck cannot be deleted.
+const FIRST_SLIDE: &str =
+    r#"{"ops":[{"add_slide":{"layout":"title"}},{"delete_slide":{"slide":0}}]}"#;
+
+/// An engine over `bytes`, which it copies.
+fn engine_over(bytes: &[u8]) -> Result<Engine, String> {
+    let blobs = [Blob {
+        name: "document",
+        bytes,
+    }];
+    Engine::open(&blobs, "{}").map_err(|e| format!("{e}"))
+}
+
+/// Open the compiled-in [`BLANK_DECK`] as a new session, on a title slide
+/// ([`FIRST_SLIDE`]).
 ///
 /// Shares every line of [`open_deck`]'s publishing discipline through
 /// [`adopt_session`] -- same render-cache generation bump, same stale
@@ -120,19 +140,26 @@ fn deck_title(session: &Session) -> String {
 /// different opened file does. The only difference is where the bytes came
 /// from and what `path` the page is told.
 ///
+/// **The session is opened from the bytes that have the title slide**, not
+/// handed the engine that made it. Making the slide is an edit, and a deck
+/// nobody has touched must not say it has one: there is nothing to undo
+/// in a new presentation, and "discard all changes" brings back the title
+/// slide, not the template's empty one.
+///
 /// # Errors
-/// Only if the embedded template fails to open, which would mean the
-/// compiled-in bytes are not a valid package -- a build-time mistake, not
-/// anything a user can cause. The message says so rather than blaming the
-/// caller.
+/// Only if the embedded template fails to open or to take its first slide,
+/// which would mean the compiled-in bytes are not the package this build
+/// expects -- a build-time mistake, not anything a user can cause. The
+/// message says so rather than blaming the caller.
 pub(crate) fn open_blank_deck() -> Result<u32, String> {
-    let blobs = [Blob {
-        name: "document",
-        bytes: BLANK_DECK,
-    }];
-    let engine = Engine::open(&blobs, "{}").map_err(|e| {
-        format!("the compiled-in blank template did not open ({e}); this is a build defect")
-    })?;
+    let defect = |what: &str, why: String| {
+        format!("the compiled-in blank template did not {what} ({why}); this is a build defect")
+    };
+    let mut template = engine_over(BLANK_DECK).map_err(|e| defect("open", e))?;
+    template
+        .apply_transaction(FIRST_SLIDE)
+        .map_err(|e| defect("take a title slide", format!("{e}")))?;
+    let engine = engine_over(template.document_bytes()).map_err(|e| defect("reopen", e))?;
     adopt_session(UNSAVED_PATH.to_string(), engine, None)
 }
 
@@ -191,13 +218,7 @@ pub(crate) fn open_deck(path: &str) -> Result<u32, String> {
     // `Engine::open` borrows the blob bytes, and `Session` needs to outlive
     // this call, so the engine is built from a slice of the owned buffer
     // and the buffer's ownership moves into the engine's own retention.
-    let engine = {
-        let blobs = [Blob {
-            name: "document",
-            bytes: &bytes,
-        }];
-        Engine::open(&blobs, "{}").map_err(|e| format!("{e}"))?
-    };
+    let engine = engine_over(&bytes)?;
     // Publishing is [`adopt_session`]'s, shared with `/api/new`: the
     // cache-generation bump and the stale-verify-job drop are required
     // identically by both, and a second copy here is a second place for

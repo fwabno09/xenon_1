@@ -31,6 +31,16 @@
   .pop button.tool[aria-pressed="true"] { background: rgba(167, 139, 250, .3); color: #fff; }
   .insBtns { display: flex; gap: 6px; flex-wrap: wrap; }
   .insBtns button { padding: 6px 11px; font-size: 12.5px; }
+  /* New slide: the kinds of slide, each a small drawing of it over its
+     name. Five in a row where the window has the room. */
+  #slidePop { width: min(496px, calc(100vw - 16px)); padding: 12px; }
+  #slidePop .layBtns { display: grid; grid-template-columns: repeat(auto-fit, minmax(82px, 1fr)); }
+  #slidePop .layBtns button {
+    min-width: 0; padding: 9px 4px 7px; gap: 7px;
+    display: flex; flex-direction: column; align-items: center;
+    white-space: normal; line-height: 1.2; font-size: 12px;
+  }
+  #slidePop .layBtns button svg.i { width: 63px; height: 48px; stroke-width: .8; }
   #tblGrid { display: grid; grid-template-columns: repeat(8, 18px); gap: 3px; }
   #tblGrid button {
     width: 18px; height: 18px; min-width: 0; padding: 0; border-radius: 3px;

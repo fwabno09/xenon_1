@@ -103,13 +103,17 @@ $("fbArrange").addEventListener("click", openArrangeMenu);
 $("fbUndo").addEventListener("click", () => stepHistory(true));
 $("saveState").addEventListener("click", () => saveHere());
 $("insImage").addEventListener("click", () => {
+  pictureBoxWaiting = null;
   $("imgFile").value = "";
   $("imgFile").click();
 });
 $("imgFile").addEventListener("change", () => {
   const file = $("imgFile").files && $("imgFile").files[0];
+  // Chosen from an empty picture box, the picture is for that box.
+  const into = pictureBoxWaiting;
+  pictureBoxWaiting = null;
   closePops();
-  if (file) insertImageFile(file, null);
+  if (file) insertImageFile(file, null, into);
 });
 // A picture file dropped on the editor goes on the slide where it lands.
 // Dropped anywhere else (the start page, a sheet) it is turned away
@@ -127,7 +131,8 @@ document.addEventListener("drop", (e) => {
   if (slideCount === 0 || !$("start").hidden || presenting) return;
   const file = [...e.dataTransfer.files].find((f) => /^image\//.test(f.type));
   if (!file) { setStatus("Only a picture can be dropped on a slide"); return; }
-  insertImageFile(file, slideFraction(e));
+  // On an empty picture box it fills that box; anywhere else it lies loose.
+  insertImageFile(file, slideFraction(e), pictureBoxAt(e));
 });
 $("fbRedo").addEventListener("click", () => stepHistory(false));
 $("fbCrop").addEventListener("click", () => {
@@ -208,7 +213,7 @@ $("styU").addEventListener("click", () => toggleRunStyle("underline"));
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => showTab(tab.dataset.tab));
 }
-$("stripAdd").addEventListener("click", addSlide);
+$("stripAdd").addEventListener("click", () => openSlideKinds($("stripAdd")));
 for (const tool of document.querySelectorAll(".tool[data-draw]")) {
   tool.addEventListener("click", () => armDraw(tool.dataset.draw, {
     preset: tool.dataset.preset, arrow: tool.dataset.arrow, name: tool.dataset.name,
@@ -220,6 +225,7 @@ $("fbThemes").addEventListener("click", openThemes);
 $("themeBack").addEventListener("click", () => applyTheme("original"));
 $("themePop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
 $("insertPop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
+$("slidePop").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
 for (const b of document.querySelectorAll("#insertPop [data-chart]")) {
   b.addEventListener("click", () => openChartSheet(b.dataset.chart));
 }

@@ -47,7 +47,9 @@ function caretLook(t) {
   const rec = span ? t.pends.get(span.dataset.pend) : null;
   if (rec) return rec.look;
   const from = typeSel()[0];
-  return textRange(t.base, from, from).runs[0] || firstRunOf(t.base) || { props: {} };
+  // In a box with no text yet, the next letter looks as the engine says
+  // text typed there will.
+  return textRange(t.base, from, from).runs[0] || firstRunOf(t.base) || emptyBoxRun(t.id);
 }
 
 /// Put the caret at the end of a pending piece.

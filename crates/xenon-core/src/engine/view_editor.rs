@@ -9,11 +9,14 @@
 //! thirty-one round trips, after every single edit.
 //!
 //! The two methods here are those same queries, run in one call and joined
-//! into one answer. They add no view of their own: every view in the
-//! answer is `model_view`'s own text, byte for byte, so nothing here can
-//! come to disagree with it. Like [`Engine::slide_text_layout`], they are
-//! Rust-surface helpers for an editor and not among App L C.2's frozen
-//! calls.
+//! into one answer. Every view in the answer is `model_view`'s own text,
+//! byte for byte, so nothing here can come to disagree with it. Like
+//! [`Engine::slide_text_layout`], they are Rust-surface helpers for an
+//! editor and not among App L C.2's frozen calls.
+//!
+//! One thing rides along that no view carries, because only an editor
+//! asks it: where each text box's text sits, and what an empty box's text
+//! will look like (`text_boxes`, [`Engine::text_boxes_json`]).
 
 use super::Engine;
 use crate::error::{json_string, XnError};
@@ -57,21 +60,26 @@ impl Engine {
     /// ```json
     /// {"slide": <the "slide" view>,
     ///  "shapes": [{"object_id": "..", "node_kind": "sp", "depth": 0,
-    ///              "shape": <the "shape" view>}, ..]}
+    ///              "shape": <the "shape" view>}, ..],
+    ///  "text_boxes": {"<object id>": {"anchor": "..", "typed": ..}, ..}}
     /// ```
     ///
     /// `shapes` is the slide's shape tree flattened in drawing order, a
     /// group followed by its members one `depth` further in. A shape the
     /// `"shape"` view refuses carries `"refused": <the error record>` in
     /// place of `"shape"`, so one shape that cannot be described does not
-    /// cost the answer for the others.
+    /// cost the answer for the others. `text_boxes` has an entry for each
+    /// shape that has a text body -- see [`Engine::text_boxes_json`].
     ///
     /// # Errors
     /// What the `"slide"` view returns for this index: `E_RANGE` when it
     /// is outside the deck.
     pub fn slide_shapes_json(&mut self, slide: u32) -> Result<String, XnError> {
         let slide_view = self.model_view(&format!("{{\"kind\":\"slide\",\"index\":{slide}}}"))?;
-        let rows = self.shape_rows(slide);
+        let part = self.slide_part_name(slide);
+        let rows = part
+            .as_deref()
+            .map_or_else(Vec::new, |p| self.shape_rows(p));
         let mut out = String::with_capacity(slide_view.len() + rows.len() * 700 + 32);
         out.push_str("{\"slide\":");
         out.push_str(&slide_view);
@@ -97,7 +105,12 @@ impl Engine {
             }
             out.push('}');
         }
-        out.push_str("]}");
+        out.push_str("],\"text_boxes\":");
+        match part.as_deref() {
+            Some(part) => out.push_str(&self.text_boxes_json(part)),
+            None => out.push_str("{}"),
+        }
+        out.push('}');
         Ok(out)
     }
 
@@ -121,22 +134,19 @@ impl Engine {
         out
     }
 
-    /// Slide `slide`'s shapes, flattened; none when the slide is not there
-    /// or its part does not lift.
-    fn shape_rows(&self, slide: u32) -> Vec<ShapeRow> {
+    /// The shapes of the slide at `part`, flattened; none when its part
+    /// does not lift.
+    fn shape_rows(&self, part: &str) -> Vec<ShapeRow> {
         let mut rows = Vec::new();
-        let Some(part) = self.slide_part_name(slide) else {
-            return rows;
-        };
         let Some(tree) = self
             .package
-            .part(&part)
+            .part(part)
             .and_then(|p| p.xml(&self.xml_limits).ok())
         else {
             return rows;
         };
         let mut diags = Vec::new();
-        if let Ok(Some(lifted)) = lift_part(tree, &part, &mut diags) {
+        if let Ok(Some(lifted)) = lift_part(tree, part, &mut diags) {
             flatten(&lifted.tree.shapes, 0, &mut rows);
         }
         rows

@@ -13,7 +13,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_model::edit::{add_slide_and_reserialize, EditError};
+use xenon_model::edit::{
+    add_layout_slide_and_reserialize_recording, add_slide_and_reserialize,
+    delete_slide_and_reserialize_recording, EditError, SlideLayoutKind,
+};
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -213,6 +216,86 @@ fn new_slides_own_rels_file_reuses_slide_1s_own_layout_relationship_verbatim() {
         new_rels_text.matches("<Relationship ").count(),
         1,
         "the new slide's own rels file must have exactly one relationship"
+    );
+}
+
+/// The text of `part` in `pptx`.
+fn part_text(pptx: &[u8], part: &str) -> String {
+    let bytes = open(pptx)
+        .part(part)
+        .unwrap_or_else(|| panic!("{part} is in the package"))
+        .bytes()
+        .to_vec();
+    String::from_utf8(bytes).expect("XML is UTF-8")
+}
+
+/// **A deck with no `slide1.xml` can still be given a slide.** Part names
+/// are not an order and a number is never minted twice, so a deck whose
+/// first-made slide was deleted has no `slide1.xml` again -- and this
+/// primitive, which reads that part by name, refused such a deck for
+/// good. It now takes the layout of the first slide in presentation
+/// order, which is the slide "slide 1" means to anyone looking.
+///
+/// The deck is made here the way the viewer makes a new presentation: a
+/// slide of another layout is added, and the first-made slide deleted.
+#[test]
+fn a_deck_without_a_slide1_part_takes_the_layout_of_its_first_slide() {
+    const SLIDE_LAYOUT: &str = "relationships/slideLayout\"";
+    let layout_of = |pptx: &[u8], rels_part: &str| {
+        let rels = part_text(pptx, rels_part);
+        let row = rels
+            .split("<Relationship ")
+            .find(|row| row.contains(SLIDE_LAYOUT))
+            .unwrap_or_else(|| panic!("{rels_part} names a layout: {rels}"));
+        let target = row.split("Target=\"").nth(1).expect("a target");
+        target.split('"').next().expect("its end").to_string()
+    };
+
+    let original = corpus_pptx("one-title.pptx");
+    let (two, second, _) =
+        add_layout_slide_and_reserialize_recording(&original, SlideLayoutKind::TwoColumns, None)
+            .expect("a two-column slide is added");
+    assert_eq!(second, "/ppt/slides/slide2.xml");
+    let first_layout = layout_of(&two, "/ppt/slides/_rels/slide1.xml.rels");
+    let second_layout = layout_of(&two, "/ppt/slides/_rels/slide2.xml.rels");
+    assert_ne!(
+        first_layout, second_layout,
+        "the two slides are of different layouts, so the test can tell them apart"
+    );
+    // While `slide1.xml` is there, it is the one read, as it always was.
+    let (with_first, third) = add_slide_and_reserialize(&two).expect("a slide is added");
+    assert_eq!(
+        layout_of(
+            &with_first,
+            &third
+                .replace("/slides/", "/slides/_rels/")
+                .replace(".xml", ".xml.rels")
+        ),
+        first_layout
+    );
+
+    let (one, _) = delete_slide_and_reserialize_recording(&two, 0).expect("the first is deleted");
+    assert!(open(&one).part("/ppt/slides/slide1.xml").is_none());
+    assert!(open(&one)
+        .part("/ppt/slides/_rels/slide1.xml.rels")
+        .is_none());
+
+    let (edited, new_part) =
+        add_slide_and_reserialize(&one).expect("a deck with no slide1.xml takes a slide");
+    assert_eq!(
+        new_part, "/ppt/slides/slide3.xml",
+        "the next number after the highest in use, never a reused one"
+    );
+    assert_eq!(
+        layout_of(&edited, "/ppt/slides/_rels/slide3.xml.rels"),
+        second_layout,
+        "the layout of the slide that is first now"
+    );
+    assert_eq!(
+        part_text(&edited, "/ppt/presentation.xml")
+            .matches("<p:sldId ")
+            .count(),
+        2
     );
 }
 

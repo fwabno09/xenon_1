@@ -106,6 +106,8 @@ pub const PAGE: &str = concat!(
     include_str!("../page/js/slide-panel.js"),
     include_str!("../page/js/shape-panel.js"),
     include_str!("../page/js/slide-level-ops.js"),
+    include_str!("../page/js/new-slide.js"),
+    include_str!("../page/js/prompts.js"),
     include_str!("../page/js/save-sheet.js"),
     include_str!("../page/js/title.js"),
     include_str!("../page/js/save-write.js"),

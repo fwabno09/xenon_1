@@ -19,9 +19,19 @@ let typing = null;
 /// that box is given when the line above it reports no font of its own.
 const faceOf = new Map();
 /// Where a shape's text sits in its box ("top" or "middle"), for the shapes
-/// this session drew or set. The model view does not report it; where it
-/// is known, the typing field puts its text in the same place.
+/// this session drew or set: what the typing field goes by until the
+/// engine has been asked about the shape (`textAnchorOf`).
 const anchorOf = new Map();
+
+/// Where the text of shape `id` sits in its box -- "top", "middle" or
+/// "bottom" -- so the typing field can put its text in the same place:
+/// the engine's own answer (`text_boxes`), which covers what the box
+/// inherits from its layout, or else what this session set.
+function textAnchorOf(id) {
+  const s = slideShapes.find((x) => x.id === id);
+  const said = s && s.box ? { t: "top", ctr: "middle", b: "bottom" }[s.box.anchor] : null;
+  return said || anchorOf.get(id) || null;
+}
 
 /// Forget what this session remembered about shapes. An object id names a
 /// place in a document, not a shape for all time: the first shape of
@@ -67,6 +77,16 @@ function firstRunOf(model) {
     for (const r of p.runs || []) return r;
   }
   return null;
+}
+
+/// What text typed into the empty box `id` will look like, as a run of
+/// the text model would say it: the engine's answer (`text_boxes`). A
+/// run with no look of its own for a box that has text or is not known.
+function emptyBoxRun(id) {
+  const s = slideShapes.find((x) => x.id === id);
+  const look = s && s.box ? s.box.typed : null;
+  if (!look) return { props: {} };
+  return { props: { sz_centipt: look.sz_centipt, color: { srgb: look.color } }, typeface: look.typeface };
 }
 
 function refocusTyping() {

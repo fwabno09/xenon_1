@@ -3,7 +3,7 @@
 use super::query::{extract_top_level_string, query_error};
 use super::MODELVIEW_VERSION;
 use crate::error::{json_string, XnError};
-use xenon_model::tree::AlignKind;
+use xenon_model::tree::{AlignKind, BulletKind};
 use xenon_raster::backend::TextDecoration;
 
 /// Parse the `"text"` query kind's own `object_id` field (App L C.6.2:
@@ -154,7 +154,18 @@ pub(crate) enum TextBulletView {
 }
 
 impl TextBulletView {
-    fn json(&self) -> String {
+    /// The view of a bullet as the chain resolved it; none resolved is no
+    /// bullet.
+    pub(crate) fn of(kind: Option<&BulletKind>) -> Self {
+        match kind {
+            None | Some(BulletKind::None) => TextBulletView::None,
+            Some(BulletKind::Char(c)) => TextBulletView::Char(c.clone()),
+            Some(BulletKind::AutoNum { scheme, .. }) => TextBulletView::AutoNum(scheme.clone()),
+        }
+    }
+
+    /// The bullet in the words `set_paragraph_bullet` takes.
+    pub(crate) fn json(&self) -> String {
         match self {
             TextBulletView::None => "\"none\"".to_string(),
             TextBulletView::Char(c) => format!("{{\"char\":{}}}", json_string(c)),

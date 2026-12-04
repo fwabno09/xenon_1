@@ -698,59 +698,45 @@ impl Engine {
             }
             TxnOp::DuplicateSlide { slide } => {
                 let new_part = self.duplicate_slide(*slide)?;
-                // Looked up rather than assumed to be `slide + 1`, the
-                // same reasoning `add_slide` states below: where the
-                // primitive puts the copy is the primitive's business,
-                // and a caller told the wrong index edits the wrong
-                // slide next.
-                let index = self
-                    .ordered_slide_part_names()
-                    .iter()
-                    .position(|p| *p == new_part)
-                    .and_then(|i| u32::try_from(i).ok())
-                    .ok_or_else(|| {
-                        XnError::new(
-                            XnCode::Internal,
-                            "apply_transaction",
-                            format!(
-                                "E_INTERNAL: duplicate_slide minted {new_part} but it is not \
-                                 in presentation order"
-                            ),
-                        )
-                    })?;
-                Ok(Some(Created::Slide {
-                    id: ObjectId::derive_part(&new_part),
-                    index,
-                }))
+                self.created_slide(&new_part, "duplicate_slide").map(Some)
             }
-            TxnOp::AddSlide => {
-                let new_part = self.add_slide()?;
-                // The new slide's index is looked up in presentation order
-                // rather than assumed to be `slide_count() - 1`: whether
-                // the primitive appends to `p:sldIdLst` or inserts is its
-                // business, and a caller told the wrong index would put its
-                // next shape on the wrong slide.
-                let index = self
-                    .ordered_slide_part_names()
-                    .iter()
-                    .position(|p| *p == new_part)
-                    .and_then(|i| u32::try_from(i).ok())
-                    .ok_or_else(|| {
-                        XnError::new(
-                            XnCode::Internal,
-                            "apply_transaction",
-                            format!(
-                                "E_INTERNAL: add_slide minted {new_part} but it is not in \
-                                 presentation order"
-                            ),
-                        )
-                    })?;
-                Ok(Some(Created::Slide {
-                    id: ObjectId::derive_part(&new_part),
-                    index,
-                }))
+            TxnOp::AddSlide(new) => {
+                let new_part = match new.layout {
+                    Some(kind) => self.add_layout_slide(kind, new.near)?,
+                    None => self.add_slide()?,
+                };
+                self.created_slide(&new_part, "add_slide").map(Some)
             }
         }
+    }
+
+    /// What `op` reports for the slide part it just made: its id, and
+    /// where it now stands.
+    ///
+    /// The index is looked up in presentation order rather than assumed
+    /// (`slide_count() - 1` for a new slide, `slide + 1` for a copy):
+    /// whether a primitive appends to `p:sldIdLst` or inserts is its
+    /// business, and a caller told the wrong index would put its next
+    /// shape on the wrong slide.
+    fn created_slide(&self, new_part: &str, op: &str) -> Result<Created, XnError> {
+        let index = self
+            .ordered_slide_part_names()
+            .iter()
+            .position(|p| p == new_part)
+            .and_then(|i| u32::try_from(i).ok())
+            .ok_or_else(|| {
+                XnError::new(
+                    XnCode::Internal,
+                    "apply_transaction",
+                    format!(
+                        "E_INTERNAL: {op} minted {new_part} but it is not in presentation order"
+                    ),
+                )
+            })?;
+        Ok(Created::Slide {
+            id: ObjectId::derive_part(new_part),
+            index,
+        })
     }
 
     /// Put the session back exactly as `apply_transaction` found it. Same

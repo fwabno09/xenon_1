@@ -47,10 +47,9 @@ file 1360 crates/xenon-wasm/src/lib.rs
 file 1943 tools/sbom-gen/src/lib.rs
 fn 133 crates/xenon-cli/src/cmd_inspect.rs::run_inspect
 fn 101 crates/xenon-cli/src/cmd_render.rs::parse_render_args
-fn 360 crates/xenon-core/src/engine/apply.rs::apply_one_op
-fn 191 crates/xenon-core/src/engine/arrange.rs::arrange_shapes
+fn 327 crates/xenon-core/src/engine/apply.rs::apply_one_op
+fn 187 crates/xenon-core/src/engine/arrange.rs::arrange_shapes
 fn 285 crates/xenon-core/src/engine/view_shape.rs::model_view_shape
-fn 151 crates/xenon-core/src/engine/view_text.rs::model_view_text
 fn 449 crates/xenon-core/src/render.rs::build_glyph_runs
 fn 138 crates/xenon-core/src/render.rs::resolve_slide_render_inputs
 fn 291 crates/xenon-core/src/render.rs::resolve_slide_scene_with_theme
@@ -59,7 +58,7 @@ fn 109 crates/xenon-core/src/text.rs::resolve_shape_text_runs
 fn 115 crates/xenon-core/src/theme.rs::collect_strokes_with_chain
 fn 109 crates/xenon-core/src/theme_apply.rs::design_master
 fn 255 crates/xenon-core/src/theme_apply.rs::themed_parts
-fn 115 crates/xenon-core/src/transaction/parse.rs::parse_op
+fn 108 crates/xenon-core/src/transaction/parse.rs::parse_op
 fn 123 crates/xenon-core/src/transaction/parse_shape.rs::parse_set_line_attr
 fn 140 crates/xenon-core/src/transaction/parse_text.rs::parse_set_body_attr
 fn 120 crates/xenon-core/src/transaction/parse_text.rs::parse_set_run_attr
@@ -105,7 +104,7 @@ fn 111 crates/xenon-model/src/edit/paragraph.rs::set_paragraph_props_and_reseria
 fn 174 crates/xenon-model/src/edit/run_style.rs::set_run_style_and_reserialize_recording
 fn 104 crates/xenon-model/src/edit/shadow.rs::set_shape_shadow_and_reserialize_recording
 fn 129 crates/xenon-model/src/edit/shape_copy.rs::duplicate_shape_and_reserialize_recording
-fn 135 crates/xenon-model/src/edit/slide_add.rs::add_slide_and_reserialize_recording
+fn 133 crates/xenon-model/src/edit/slide_add.rs::add_slide_and_reserialize_recording
 fn 163 crates/xenon-model/src/edit/slide_lifecycle.rs::duplicate_slide_and_reserialize_recording
 fn 140 crates/xenon-model/src/edit/transition.rs::set_slide_transition_and_reserialize_recording
 fn 101 crates/xenon-model/src/emit/adjust.rs::emit_sp_pr_adjust

@@ -56,8 +56,14 @@ fn deck_state_says_whether_the_deck_has_edits_and_a_reloaded_page_is_still_told(
 /// session that results is a document the engine can render and edit —
 /// which is the whole claim the start screen's "Create a presentation"
 /// button makes.
+///
+/// **It starts on a title slide**, not an empty one: a title box and a
+/// subtitle box, both empty, which the editor shows as "Click to add
+/// title" and "Click to add subtitle". The slide is there when the deck
+/// opens, so making it is not an edit: nothing is unsaved, nothing can be
+/// undone, and discarding every change brings the same slide back.
 #[test]
-fn new_deck_opens_a_blank_editable_presentation() {
+fn new_deck_opens_on_an_empty_title_slide_it_can_edit() {
     let _guard = lock_globals();
     let port = start_test_server();
 
@@ -67,7 +73,7 @@ fn new_deck_opens_a_blank_editable_presentation() {
     assert!(state.contains(r#""open":true"#), "{state}");
     assert!(
         state.contains(r#""slide_count":1"#),
-        "one blank slide: {state}"
+        "one slide, the title slide: {state}"
     );
     assert!(
         state.contains(UNSAVED_PATH),
@@ -76,24 +82,38 @@ fn new_deck_opens_a_blank_editable_presentation() {
     // 16:9, so a new deck does not open at some surprising shape.
     assert!(state.contains(r#""slide_cx_emu":12192000"#), "{state}");
     assert!(state.contains(r#""slide_cy_emu":6858000"#), "{state}");
+    for untouched in [
+        r#""edited":false"#,
+        r#""can_undo":false"#,
+        r#""can_redo":false"#,
+    ] {
+        assert!(state.contains(untouched), "{untouched}: {state}");
+    }
 
     // It renders.
     let (code, png) = http_call(port, "GET", "/api/slide?n=0&scale=1");
     assert_eq!(code, 200);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "real PNG bytes");
 
-    // It is empty, and it is editable: a shape added to it resolves.
-    let (_, slide) = http_call(
-        port,
-        "GET",
-        &format!(
-            "/api/model?q={}",
-            percent_encode_for_test(r#"{"kind":"slide","index":0}"#)
-        ),
+    // Its slide holds the title layout's two boxes, with nothing in them.
+    let boxes = || {
+        let (code, shapes) = http_call(port, "GET", "/api/shapes?n=0");
+        assert_eq!(code, 200);
+        String::from_utf8_lossy(&shapes).into_owned()
+    };
+    let first = boxes();
+    assert_eq!(first.matches(r#""placeholder":{"#).count(), 2, "{first}");
+    assert!(first.contains(r#""type":"ctrTitle""#), "{first}");
+    assert!(first.contains(r#""type":"subTitle""#), "{first}");
+    assert!(
+        !first.contains(r#""has_text":true"#),
+        "nothing typed yet: {first}"
     );
-    let slide = String::from_utf8_lossy(&slide).into_owned();
-    assert!(slide.contains(r#""shapes":[]"#), "a blank slide: {slide}");
+    // And the engine says what typing in each will look like, which is
+    // what the editor draws its prompts from.
+    assert_eq!(first.matches(r#""typed":{"#).count(), 2, "{first}");
 
+    // It is editable: a shape added to it resolves...
     let (code, result) = http_post(
         port,
         "/api/edit",
@@ -101,6 +121,63 @@ fn new_deck_opens_a_blank_editable_presentation() {
     );
     let result = String::from_utf8_lossy(&result).into_owned();
     assert_eq!(code, 200, "a new deck must be editable: {result}");
+    assert!(boxes().contains(r#""has_text":true"#));
+
+    // ...and discarding every change is back at the title slide, not at
+    // the template's empty one.
+    let (code, result) = http_post(port, "/api/edit", r#"{"ops":[{"reset_all":{}}]}"#);
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&result));
+    assert_eq!(boxes(), first);
+}
+
+/// **Every kind of slide can be added to a new deck**, each arriving with
+/// its layout's boxes empty: what "New slide" offers (`add_slide{layout,
+/// near}`) is answered by the template this viewer ships, over the same
+/// route the page uses.
+#[test]
+fn a_new_deck_takes_every_kind_of_slide() {
+    let _guard = lock_globals();
+    let port = start_test_server();
+    assert_eq!(http_post(port, "/api/new", "").0, 200);
+
+    // The kind, and how many boxes its slide arrives with.
+    for (at, (kind, boxes)) in [
+        ("title", 2),
+        ("title_text", 2),
+        ("two_columns", 3),
+        ("picture_caption", 3),
+        ("blank", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = at + 1;
+        let (code, result) = http_post(
+            port,
+            "/api/edit",
+            &format!(r#"{{"ops":[{{"add_slide":{{"layout":"{kind}","near":{at}}}}}]}}"#),
+        );
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "{kind}: {result}");
+        assert!(
+            result.contains(&format!(r#""slide":{slide}"#)),
+            "{kind} is added at the end: {result}"
+        );
+
+        let (code, shapes) = http_call(port, "GET", &format!("/api/shapes?n={slide}"));
+        assert_eq!(code, 200);
+        let shapes = String::from_utf8_lossy(&shapes).into_owned();
+        assert_eq!(
+            shapes.matches(r#""placeholder":{"#).count(),
+            boxes,
+            "{kind}: {shapes}"
+        );
+        assert!(!shapes.contains(r#""has_text":true"#), "{kind}: {shapes}");
+        // An empty box is nothing in the picture, but the slide renders.
+        let (code, png) = http_call(port, "GET", &format!("/api/slide?n={slide}&scale=0.5"));
+        assert_eq!(code, 200, "{kind}");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{kind}");
+    }
 }
 
 /// **The template's layout can take a title**, which is the one

@@ -152,7 +152,11 @@ pub(crate) use self::supported::ORIGINAL_LOOK;
 #[cfg(test)]
 pub(crate) use self::supported::SUPPORTED_GEOMETRIES;
 #[cfg(test)]
+pub(crate) use self::supported::SUPPORTED_SLIDE_LAYOUTS;
+#[cfg(test)]
 pub(crate) use self::supported::SUPPORTED_UNDERLINES;
+#[cfg(test)]
+pub(crate) use self::txn_op::NewSlide;
 pub(crate) use self::txn_op::TxnOp;
 
 #[cfg(test)]

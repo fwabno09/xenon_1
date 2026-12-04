@@ -422,9 +422,11 @@
 //! are fixed rather than caller-chosen, each a stated, deliberate
 //! boundary, not an oversight: the new slide always reuses SLIDE 1's own
 //! `slideLayout` relationship verbatim ([`EditError::Slide1HasNoLayoutRelationship`]
-//! if slide 1 itself somehow has none); the new `p:sldId` is always
-//! APPENDED at the end of `p:sldIdLst` (never inserted at a caller-chosen
-//! position); the new slide's own content is always the bootstrap-empty
+//! if slide 1 itself somehow has none; in a package whose `slide1.xml` is
+//! gone, the first slide in presentation order stands in for it); the new
+//! `p:sldId` is always APPENDED at the end of `p:sldIdLst` (never inserted
+//! at a caller-chosen position); the new slide's own content is always
+//! the bootstrap-empty
 //! shape `NEW_SLIDE_BOOTSTRAP_XML`'s own doc comment describes (no
 //! initial shapes/text — a caller wanting content calls
 //! [`add_shape_and_reserialize`]/[`insert_paragraph_and_reserialize`]
@@ -470,6 +472,8 @@ mod geometry;
 mod group;
 mod hide;
 mod hyperlink;
+mod layout_kind;
+mod layout_new;
 mod line;
 mod locate;
 mod notes;
@@ -483,6 +487,7 @@ mod shadow;
 mod shape_copy;
 mod shape_lifecycle;
 mod slide_add;
+mod slide_from_layout;
 mod slide_lifecycle;
 mod slide_props;
 mod title;
@@ -535,6 +540,7 @@ pub use self::hide::with_shapes_hidden;
 pub use self::hyperlink::{
     set_run_hyperlink_and_reserialize, set_run_hyperlink_and_reserialize_recording,
 };
+pub use self::layout_kind::SlideLayoutKind;
 pub use self::line::{
     set_shape_line_and_reserialize, set_shape_line_and_reserialize_recording, ShapeLineEdit,
 };
@@ -572,6 +578,7 @@ pub use self::shape_lifecycle::{
     delete_shape_and_reserialize_recording, NewShapeKind, NewShapeSpec,
 };
 pub use self::slide_add::{add_slide_and_reserialize, add_slide_and_reserialize_recording};
+pub use self::slide_from_layout::add_layout_slide_and_reserialize_recording;
 pub use self::slide_lifecycle::{
     delete_slide_and_reserialize_recording, duplicate_slide_and_reserialize_recording,
     reorder_slide_and_reserialize_recording,

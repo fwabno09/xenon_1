@@ -21,6 +21,20 @@
   <div id="themeGrid" class="themeGrid"></div>
 </div>
 
+<!-- New slide: the kinds of slide. Each is one of the presentation's own
+     layouts, found or built by the engine, so every slide of a kind lines
+     up with every other and follows the theme. -->
+<div id="slidePop" class="pop" hidden role="dialog" aria-label="New slide">
+  <div class="insHead">New slide <span>choose how it starts</span></div>
+  <div class="insBtns layBtns">
+    <button type="button" data-layout="title" title="A big title with a line under it">Title</button>
+    <button type="button" data-layout="title_text" title="A title, and text under it">Title and text</button>
+    <button type="button" data-layout="two_columns" title="A title, and text in two columns">Two columns</button>
+    <button type="button" data-layout="picture_caption" title="A title, a picture, and a few words beside it">Picture with caption</button>
+    <button type="button" data-layout="blank" title="An empty slide">Blank</button>
+  </div>
+</div>
+
 <div id="insertPop" class="pop" hidden role="dialog" aria-label="Insert">
   <div class="insHead">Image <span>or drag a picture onto the slide</span></div>
   <div class="insBtns">

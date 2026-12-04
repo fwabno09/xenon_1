@@ -9,15 +9,58 @@ use super::fields::{
 };
 use super::parse::{invalid_arg, rejected};
 use super::supported::{
-    ORIGINAL_LOOK, STAGE, SUPPORTED_SPLITS, SUPPORTED_TRANSITIONS, SUPPORTED_TRANSITION_SIDES,
-    SUPPORTED_TRANSITION_SPEEDS,
+    ORIGINAL_LOOK, STAGE, SUPPORTED_SLIDE_LAYOUTS, SUPPORTED_SPLITS, SUPPORTED_TRANSITIONS,
+    SUPPORTED_TRANSITION_SIDES, SUPPORTED_TRANSITION_SPEEDS,
 };
-use super::txn_op::TxnOp;
+use super::txn_op::{NewSlide, TxnOp};
 use crate::error::{XnCode, XnError};
 use crate::json::object_fields;
 use xenon_model::edit::{
-    SlideBackgroundEdit, TransitionEffect, TransitionSide, TransitionWrite, SLIDE_SIZE_PRESETS,
+    SlideBackgroundEdit, SlideLayoutKind, TransitionEffect, TransitionSide, TransitionWrite,
+    SLIDE_SIZE_PRESETS,
 };
+
+/// `add_slide{layout?, near?}`.
+///
+/// Both fields are optional, and `{}` is the op it has always been: an
+/// empty slide on slide 1's layout. The value must still be an object --
+/// `{"add_slide":true}` is a typo, not a request -- the same rule
+/// `reset_all` follows.
+///
+/// `layout` is one of [`SUPPORTED_SLIDE_LAYOUTS`], a kind of slide rather
+/// than the name of a layout: layouts are named by whatever made the deck,
+/// and a caller cannot know those names. `near` is a 0-based slide index,
+/// and means something only with `layout`: without one there is no layout
+/// to choose, so a `near` on its own is refused rather than ignored.
+pub(super) fn parse_add_slide(index: usize, body: &str) -> Result<TxnOp, XnError> {
+    let fields = op_body_fields(index, "add_slide", body)?;
+    let layout = match optional_string(index, "add_slide", &fields, "layout")? {
+        Some(word) => Some(SlideLayoutKind::from_name(&word).ok_or_else(|| {
+            XnError::with_details(
+                XnCode::InvalidArg,
+                STAGE,
+                format!("ops[{index}].add_slide.layout {word:?} is not a supported value"),
+                &named_list_detail("supported_layouts", &SUPPORTED_SLIDE_LAYOUTS),
+            )
+        })?),
+        None => None,
+    };
+    let near = match integer_field(index, "add_slide", &fields, "near")? {
+        Some(raw) => Some(u32::try_from(raw).map_err(|_| {
+            invalid_arg(&format!(
+                "ops[{index}].add_slide.near {raw} is not a 0-based slide index"
+            ))
+        })?),
+        None => None,
+    };
+    if near.is_some() && layout.is_none() {
+        return Err(invalid_arg(&format!(
+            "ops[{index}].add_slide.near says which slide the new one's layout should match, \
+             and means nothing without \"layout\""
+        )));
+    }
+    Ok(TxnOp::AddSlide(NewSlide { layout, near }))
+}
 
 /// `delete_slide{slide}`.
 pub(super) fn parse_delete_slide(index: usize, body: &str) -> Result<TxnOp, XnError> {

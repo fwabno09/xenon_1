@@ -1,20 +1,22 @@
 //! `model_view`'s text view: a shape's paragraphs and runs as the engine
 //! resolves them.
 
-use super::view_shape::{
-    shape_find_rel_target, shape_read_clr_map_for, shape_try_lift_named_part,
-    SHAPE_SLIDE_LAYOUT_REL_SUFFIX, SHAPE_SLIDE_MASTER_REL_SUFFIX, SHAPE_THEME_REL_SUFFIX,
-};
+use super::view_chain::TextChain;
 use super::Engine;
 use crate::error::{XnCode, XnError};
-use crate::model_view::ShapeSearchResult;
+use crate::model_view::{
+    align_kind_wire_str, text_decoration_wire_str, ShapeSearchResult, TextBulletView,
+    TextParagraphView, TextRunView,
+};
 use crate::text::{
     resolve_slide_paragraph_aligns_with_provenance, resolve_slide_paragraph_bullets_with_chain,
     resolve_slide_run_styles, resolve_slide_text_runs_with_chain,
 };
-use crate::theme::{effective_clr_map, read_color_scheme, read_font_scheme};
 use xenon_model::lift::lift_part;
+use xenon_model::object_id::ObjectId;
+use xenon_model::tree::ShapeTree;
 use xenon_raster::backend::TextDecoration;
+use xenon_xml::rawtree::RawTree;
 
 impl Engine {
     /// The `"text"` query kind's response body (App L C.6.2:
@@ -125,138 +127,8 @@ impl Engine {
                 }
             };
 
-            // The slide->layout->master->theme chain, best-effort at every
-            // hop -- same posture `model_view_shape` already established.
-            let layout_name =
-                shape_find_rel_target(&self.package, &part_name, SHAPE_SLIDE_LAYOUT_REL_SUFFIX);
-            let layout_tree = layout_name
-                .as_deref()
-                .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
-            let master_name = layout_name.as_deref().and_then(|ln| {
-                shape_find_rel_target(&self.package, ln, SHAPE_SLIDE_MASTER_REL_SUFFIX)
-            });
-            let master_tree = master_name
-                .as_deref()
-                .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
-            let theme_name = master_name
-                .as_deref()
-                .and_then(|m| shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX));
-            let theme_raw = theme_name
-                .as_deref()
-                .and_then(|n| self.package.part(n))
-                .and_then(|p| p.xml(&self.xml_limits).ok());
-            // `"text"`'s own two extra chain inputs beyond `"shape"`'s: the
-            // master's own RAW tree (`p:txStyles`) and the officeDocument
-            // part's own raw tree (`p:defaultTextStyle`) -- see this
-            // method's own doc comment.
-            let master_raw = master_name
-                .as_deref()
-                .and_then(|n| self.package.part(n))
-                .and_then(|p| p.xml(&self.xml_limits).ok());
-            let presentation_raw =
-                crate::presentation::presentation_raw_tree(&self.package, &self.xml_limits);
-
-            let master_map = master_name
-                .as_deref()
-                .and_then(|m| shape_read_clr_map_for(&self.package, m, &self.xml_limits))
-                .unwrap_or_default();
-            let clr_map = effective_clr_map(Some(slide_raw), &master_map);
-            let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
-            let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-
-            let aligns = resolve_slide_paragraph_aligns_with_provenance(
-                &lifted.tree,
-                layout_tree.as_ref(),
-                master_tree.as_ref(),
-                master_raw,
-                presentation_raw,
-            );
-            let text_runs = resolve_slide_text_runs_with_chain(
-                &lifted.tree,
-                layout_tree.as_ref(),
-                master_tree.as_ref(),
-                master_raw,
-                Some(slide_raw),
-                presentation_raw,
-                &clr_map,
-                &scheme,
-            );
-            let run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-            // The same chain the renderer resolves a bullet through, so the
-            // view and the picture cannot disagree about which lines have one.
-            let bullets = resolve_slide_paragraph_bullets_with_chain(
-                &lifted.tree,
-                layout_tree.as_ref(),
-                master_tree.as_ref(),
-                master_raw,
-            );
-
-            let mut paragraphs: Vec<crate::model_view::TextParagraphView> = aligns
-                .iter()
-                .filter(|a| a.shape_id == shape.id)
-                .map(|a| crate::model_view::TextParagraphView {
-                    index: a.paragraph_index,
-                    align: crate::model_view::align_kind_wire_str(a.align),
-                    align_provenance: a.provenance.clone(),
-                    runs: Vec::new(),
-                    bullet: bullets
-                        .iter()
-                        .find(|b| b.shape_id == shape.id && b.paragraph_index == a.paragraph_index)
-                        .and_then(|b| b.kind.as_ref())
-                        .map_or(crate::model_view::TextBulletView::None, |kind| match kind {
-                            xenon_model::tree::BulletKind::None => {
-                                crate::model_view::TextBulletView::None
-                            }
-                            xenon_model::tree::BulletKind::Char(c) => {
-                                crate::model_view::TextBulletView::Char(c.clone())
-                            }
-                            xenon_model::tree::BulletKind::AutoNum { scheme, .. } => {
-                                crate::model_view::TextBulletView::AutoNum(scheme.clone())
-                            }
-                        }),
-                })
-                .collect();
-
-            for run in text_runs.iter().filter(|r| r.shape_id == shape.id) {
-                let Some(para_view) = paragraphs
-                    .iter_mut()
-                    .find(|p| p.index == run.paragraph_index)
-                else {
-                    // Unreachable in practice: `aligns` carries one entry
-                    // per real paragraph on this shape (including runless
-                    // ones), so every `text_runs` entry's own
-                    // `paragraph_index` already has a matching view above.
-                    // Skipped, not panicked, per REL-REQ-5.
-                    continue;
-                };
-                let style = run_styles.iter().find(|s| {
-                    s.shape_id == shape.id
-                        && s.paragraph_index == run.paragraph_index
-                        && s.run_index == run.run_index
-                });
-                para_view.runs.push(crate::model_view::TextRunView {
-                    key: format!(
-                        "{}:p{}:r{}",
-                        shape.id.to_hex(),
-                        run.paragraph_index,
-                        run.run_index
-                    ),
-                    text: run.text.clone(),
-                    sz_centipt: run.sz_centipt,
-                    bold: style.is_some_and(|s| s.bold),
-                    italic: style.is_some_and(|s| s.italic),
-                    underline: crate::model_view::text_decoration_wire_str(
-                        style.map_or(TextDecoration::None, |s| s.underline),
-                    ),
-                    strike: crate::model_view::text_decoration_wire_str(
-                        style.map_or(TextDecoration::None, |s| s.strike),
-                    ),
-                    color: (run.color.r, run.color.g, run.color.b, run.color.a),
-                    typeface: style.and_then(|s| s.typeface.clone()),
-                    highlight: style.and_then(|s| s.highlight),
-                });
-            }
-
+            let chain = self.text_chain(&part_name, slide_raw);
+            let paragraphs = text_paragraphs(&lifted.tree, slide_raw, &chain, shape.id);
             return Ok(crate::model_view::text_response_json(
                 &shape.id.to_hex(),
                 &paragraphs,
@@ -265,4 +137,94 @@ impl Engine {
 
         Err(crate::model_view::unknown_object_error(&object_id))
     }
+}
+
+/// The paragraphs of shape `shape_id` on the slide `tree`, each with its
+/// runs, as the engine resolves them along `chain`: what
+/// [`Engine::model_view_text`] reports, and its doc comment says which
+/// resolver each field comes from.
+fn text_paragraphs(
+    tree: &ShapeTree,
+    slide_raw: &RawTree,
+    chain: &TextChain<'_>,
+    shape_id: ObjectId,
+) -> Vec<TextParagraphView> {
+    let (layout, master) = (chain.layout.as_ref(), chain.master.as_ref());
+    let aligns = resolve_slide_paragraph_aligns_with_provenance(
+        tree,
+        layout,
+        master,
+        chain.master_raw,
+        chain.presentation_raw,
+    );
+    let text_runs = resolve_slide_text_runs_with_chain(
+        tree,
+        layout,
+        master,
+        chain.master_raw,
+        Some(slide_raw),
+        chain.presentation_raw,
+        &chain.clr_map,
+        &chain.scheme,
+    );
+    let run_styles = resolve_slide_run_styles(tree, &chain.font_scheme);
+    // The same chain the renderer resolves a bullet through, so the view
+    // and the picture cannot disagree about which lines have one.
+    let bullets =
+        resolve_slide_paragraph_bullets_with_chain(tree, layout, master, chain.master_raw);
+
+    let mut paragraphs: Vec<TextParagraphView> = aligns
+        .iter()
+        .filter(|a| a.shape_id == shape_id)
+        .map(|a| TextParagraphView {
+            index: a.paragraph_index,
+            align: align_kind_wire_str(a.align),
+            align_provenance: a.provenance.clone(),
+            runs: Vec::new(),
+            bullet: TextBulletView::of(
+                bullets
+                    .iter()
+                    .find(|b| b.shape_id == shape_id && b.paragraph_index == a.paragraph_index)
+                    .and_then(|b| b.kind.as_ref()),
+            ),
+        })
+        .collect();
+
+    for run in text_runs.iter().filter(|r| r.shape_id == shape_id) {
+        // `aligns` carries one entry per real paragraph of the shape
+        // (runless ones included), so every run's paragraph has a view
+        // above. One that somehow has none is skipped, not panicked on
+        // (REL-REQ-5).
+        let Some(para_view) = paragraphs
+            .iter_mut()
+            .find(|p| p.index == run.paragraph_index)
+        else {
+            continue;
+        };
+        let style = run_styles.iter().find(|s| {
+            s.shape_id == shape_id
+                && s.paragraph_index == run.paragraph_index
+                && s.run_index == run.run_index
+        });
+        para_view.runs.push(TextRunView {
+            key: format!(
+                "{}:p{}:r{}",
+                shape_id.to_hex(),
+                run.paragraph_index,
+                run.run_index
+            ),
+            text: run.text.clone(),
+            sz_centipt: run.sz_centipt,
+            bold: style.is_some_and(|s| s.bold),
+            italic: style.is_some_and(|s| s.italic),
+            underline: text_decoration_wire_str(
+                style.map_or(TextDecoration::None, |s| s.underline),
+            ),
+            strike: text_decoration_wire_str(style.map_or(TextDecoration::None, |s| s.strike)),
+            color: (run.color.r, run.color.g, run.color.b, run.color.a),
+            typeface: style.and_then(|s| s.typeface.clone()),
+            highlight: style.and_then(|s| s.highlight),
+        });
+    }
+    paragraphs
 }

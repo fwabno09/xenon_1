@@ -352,7 +352,27 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// **0.26** adds `add_picture`: an image (base64, one of the formats
 /// `set_shape_picture_fill` takes) stored in the package and shown on a
 /// slide in a new `p:pic`, reported back as `created` like `add_shape`.
-pub(crate) const OP_SET_VERSION: &str = "0.26";
+///
+/// **0.27** adds no op: `add_slide` learned `layout` -- a KIND of slide
+/// ([`SUPPORTED_SLIDE_LAYOUTS`]) -- and `near`, the slide the new one is to
+/// match. The slide arrives with that kind's placeholders, on the deck's
+/// own layout of the kind, which is built when the deck has none. Until
+/// now a new slide was always empty and always on slide 1's layout; with
+/// neither field it still is. New VALUES an existing op accepts, and the
+/// version moves for the reason 0.20's did: an older engine ignores them
+/// and answers with an empty slide.
+pub(crate) const OP_SET_VERSION: &str = "0.27";
+
+/// `add_slide`'s accepted `layout` values: the kinds of slide
+/// [`xenon_model::edit::SlideLayoutKind`] names, one for one and in its
+/// order (pinned by a test).
+pub(crate) const SUPPORTED_SLIDE_LAYOUTS: [&str; 5] = [
+    "title",
+    "title_text",
+    "two_columns",
+    "picture_caption",
+    "blank",
+];
 
 /// `set_paragraph_align`'s accepted values, matching
 /// [`xenon_model::tree::AlignKind`]'s seven ECMA `ST_TextAlignType`

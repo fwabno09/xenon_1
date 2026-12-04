@@ -8,7 +8,7 @@ use xenon_model::edit::{
     AdjustWrite, AlphaTarget, BodyPropsEdit, IdentityWrite, ImageFormat, NewShapeKind,
     NewShapeSpec, ParaPropsEdit, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit,
     ShapeGradientEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
-    TransitionWrite, ZOrderMove,
+    SlideLayoutKind, TransitionWrite, ZOrderMove,
 };
 use xenon_model::tree::AlignKind;
 
@@ -360,10 +360,25 @@ pub(crate) enum TxnOp {
     },
     /// `add_title{slide, text}` — a slide index, and a created id.
     AddTitle { slide: u32, text: String },
-    /// `add_slide{}` — **no target at all**, and the one op in the set
-    /// that changes the package's part set. Reports the new slide's id in
-    /// `created` and its 0-based presentation index in `slide`.
-    AddSlide,
+    /// `add_slide{layout?, near?}` — **no target at all**. Reports the new
+    /// slide's id in `created` and its 0-based presentation index in
+    /// `slide`.
+    ///
+    /// With no `layout` the slide is empty and on slide 1's layout, as it
+    /// has always been. With one -- a kind of slide, by name -- it arrives
+    /// with that kind's placeholders, on the deck's own layout of the kind
+    /// (built, when the deck has none), chosen to match the slide at
+    /// `near` (the last slide when none is named).
+    AddSlide(NewSlide),
+}
+
+/// What an `add_slide` op asks for beyond "one more slide".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NewSlide {
+    /// The kind of slide; none for an empty slide on slide 1's layout.
+    pub(crate) layout: Option<SlideLayoutKind>,
+    /// The slide (0-based) the new one's layout should match.
+    pub(crate) near: Option<u32>,
 }
 
 impl TxnOp {
@@ -422,7 +437,7 @@ impl TxnOp {
             TxnOp::UngroupShapes { .. } => "ungroup_shapes",
             TxnOp::SetSlideBackground { .. } => "set_slide_background",
             TxnOp::AddTitle { .. } => "add_title",
-            TxnOp::AddSlide => "add_slide",
+            TxnOp::AddSlide { .. } => "add_slide",
         }
     }
 
@@ -473,7 +488,7 @@ impl TxnOp {
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
-            | TxnOp::AddSlide
+            | TxnOp::AddSlide { .. }
             | TxnOp::DeleteSlide { .. }
             | TxnOp::ReorderSlide { .. }
             | TxnOp::DuplicateSlide { .. }
@@ -536,6 +551,9 @@ impl TxnOp {
             // `duplicate_shape`'s own optional destination: a slide the
             // copy is to land on, checked up front like any other ordinal.
             TxnOp::DuplicateShape { to_slide, .. } => *to_slide,
+            // `add_slide`'s own optional ordinal: the slide the new one is
+            // to match.
+            TxnOp::AddSlide(new) => new.near,
             _ => None,
         }
     }
@@ -599,7 +617,7 @@ impl TxnOp {
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
-            | TxnOp::AddSlide
+            | TxnOp::AddSlide { .. }
             | TxnOp::DeleteSlide { .. }
             | TxnOp::ReorderSlide { .. }
             | TxnOp::DuplicateSlide { .. }

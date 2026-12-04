@@ -277,11 +277,14 @@ async function dragEnd() {
     if (marked) {
       openProofMenu(marked.issue, marked.rect, (to) => fixOnSlide(marked.issue, to),
         () => typeAt(d.id, d.x0, d.y0));
-    } else if (d.was) {
-      // A picture holds no text: a second click on it is the first half
-      // of the double-click that crops it, and says nothing of its own.
+    } else {
       const s = slideShapes.find((x) => x.id === d.id);
-      if (!s || s.kind !== "pic") typeAt(d.id, d.x0, d.y0);
+      // An empty box of the slide's layout does what its prompt says, at
+      // the first click. Otherwise it is a second click that types -- and
+      // a picture holds no text: a second click on it is the first half
+      // of the double-click that crops it, and says nothing of its own.
+      if (answerPrompt(s, d.x0, d.y0)) return;
+      if (d.was && (!s || s.kind !== "pic")) typeAt(d.id, d.x0, d.y0);
     }
     return;
   }

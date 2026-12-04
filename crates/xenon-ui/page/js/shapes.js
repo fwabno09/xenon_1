@@ -2,7 +2,9 @@
 /// one is, and what it is.
 ///
 /// One request (`/api/shapes`), answered by the engine with its own
-/// "slide" view and the "shape" view of every shape on the slide. This
+/// "slide" view, the "shape" view of every shape on the slide, and what
+/// it knows of each text box (`text_boxes`: where the text sits in it,
+/// and what text typed into an empty one will look like). This
 /// runs after every edit, and it used to be one request for the slide and
 /// one more for each shape on it, four at a time: on a full slide the
 /// selection waited on dozens of round trips before it could be drawn
@@ -25,7 +27,8 @@ async function loadShapes() {
       return;
     }
     const answer = JSON.parse(body);
-    flat = (answer.shapes || []).map(shapeRowOf);
+    const boxes = answer.text_boxes || {};
+    flat = (answer.shapes || []).map((row) => shapeRowOf(row, boxes));
     noteSlideView(slide, answer.slide);
   } catch (e) {
     if (seq !== shapeSeq) return;
@@ -57,9 +60,11 @@ async function loadShapes() {
 
 /// One entry of the engine's answer as the page keeps a shape: its id,
 /// its element name, how deep in groups it sits, and the engine's "shape"
-/// view of it -- or, for a shape that view refuses, the refusal.
-function shapeRowOf(row) {
-  const s = { id: row.object_id, kind: row.node_kind, depth: row.depth };
+/// view of it -- or, for a shape that view refuses, the refusal. `box` is
+/// its entry in `boxes`, the engine's `text_boxes`: null for a shape that
+/// holds no text.
+function shapeRowOf(row, boxes) {
+  const s = { id: row.object_id, kind: row.node_kind, depth: row.depth, box: boxes[row.object_id] || null };
   if (row.shape) {
     s.info = row.shape;
     s.readable = true;
@@ -90,6 +95,9 @@ function plainName(s) {
   if (s.kind === "graphicFrame") return "Object";
   const preset = s.info && s.info.geometry ? s.info.geometry.preset : null;
   if (s.kind === "cxnSp" || isStraightLine({ preset })) return "Line";
+  // An empty box of the slide's layout is what it is waiting for.
+  const waiting = promptKind(s);
+  if (waiting) return PROMPT_NAMES[waiting];
   return s.info && s.info.has_text ? "Text box" : "Shape";
 }
 
@@ -98,6 +106,8 @@ function plainName(s) {
 function selectedSaying(s) {
   const name = plainName(s);
   if (s.kind === "pic" && s.depth === 0) return `${name} selected — double-click it to crop`;
+  const waiting = promptKind(s);
+  if (waiting) return `${name} selected — click ${waiting === "picture" ? "its button to choose a picture" : "it to type"}`;
   if (s.kind === "sp" && name !== "Line") return `${name} selected — click it again to type`;
   if (s.kind === "grpSp") return `${name} selected — double-click a piece of it to type there`;
   return `${name} selected`;
@@ -233,11 +243,13 @@ function paintOverlay() {
       const id = s.id;
       d.addEventListener("pointerdown", (e) => hitDown(e, id));
       d.addEventListener("click", (e) => e.stopPropagation());
-      // A double-click types in a shape, and crops a picture.
+      // A double-click types in a shape, crops a picture, and asks for
+      // the picture of an empty picture box.
       d.addEventListener("dblclick", (e) => {
         e.stopPropagation();
         const now = slideShapes.find((x) => x.id === id);
         if (now && now.kind === "pic") startCrop(id);
+        else if (promptKind(now) === "picture") choosePictureFor(id);
         else typeAt(id, e.clientX, e.clientY);
       });
       // Marked words answer a click, so the pointer says so over them.
@@ -266,6 +278,8 @@ function paintOverlay() {
   setChildren(ov, boxes);
   paintFrame();
   paintCrop();
+  // The prompts of the boxes nothing has been put in yet.
+  paintPrompts();
   // A box being dragged stays where the pointer has it: a repaint that
   // happens to land mid-drag must not snap it back to where it started.
   paintDrag();

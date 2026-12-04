@@ -306,7 +306,7 @@ impl PartialEq for TxnOp {
                     text: b_text,
                 },
             ) => (a_slide, a_text) == (b_slide, b_text),
-            (TxnOp::AddSlide, TxnOp::AddSlide) => true,
+            (TxnOp::AddSlide(a), TxnOp::AddSlide(b)) => a == b,
             (
                 TxnOp::SetShapeIdentity {
                     op: a_op,

@@ -27,7 +27,7 @@ let marq = null;
 function closePops() {
   closePalette();
   closeMenu();
-  for (const id of ["insertPop", "linkPop", "themePop"]) {
+  for (const id of ["insertPop", "linkPop", "themePop", "slidePop"]) {
     const pop = document.getElementById(id);
     if (pop) pop.hidden = true;
   }

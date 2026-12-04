@@ -109,7 +109,10 @@ function syncBar() {
     const caret = typing ? typeSel() : null;
     const at = caret ? textRange(model, caret[0], caret[1]) : null;
     // With only a caret, the bar shows what the NEXT letter will look like.
-    const run = typing && caret[0] === caret[1] ? caretLook(typing) : (at && at.runs[0]) || firstRunOf(model);
+    // An empty box has no text to describe: the bar shows what the engine
+    // says text typed there will look like.
+    const run = typing && caret[0] === caret[1] ? caretLook(typing)
+      : (at && at.runs[0]) || firstRunOf(model) || emptyBoxRun(selectedId);
     const p = run ? run.props || {} : {};
     if (document.activeElement !== $("fbSz")) $("fbSz").value = p.sz_centipt ? String(p.sz_centipt / 100) : "";
     $("fbB").setAttribute("aria-pressed", String(!!p.b));
@@ -366,12 +369,12 @@ async function boxOp(op, fields) {
     // sit on the box as it now is.
     if (!(await postEdit({ ops: [{ [op]: { target: t.id, ...fields } }] }, op))) return;
     t.stale = false;
-    // Once the text's place in the box has been SET here, the typing field
-    // knows it (top and middle it can follow; bottom it cannot).
+    // The text's place in the box has been SET: the typing field follows
+    // it, by the engine's word for where it now is.
     if (op === "set_shape_text_anchor") {
       if (fields.anchor === "top" || fields.anchor === "middle") anchorOf.set(t.id, fields.anchor);
       else anchorOf.delete(t.id);
-      t.anchor = anchorOf.get(t.id) || null;
+      t.anchor = textAnchorOf(t.id);
     }
     await afterBarEdit();
   });

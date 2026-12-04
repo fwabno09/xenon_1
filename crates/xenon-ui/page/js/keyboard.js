@@ -2,9 +2,9 @@
 //
 // One listener, and a list of who may claim a key, in order: saving; a
 // question that is open; a crop; a drag; the slide show; the home page; an
-// open sheet; and last the editor's own shortcuts. Each claimant answers
-// true when the key is its to deal with -- whether or not it did anything
-// with it -- and the key goes no further.
+// open sheet; the kinds of slide; and last the editor's own shortcuts.
+// Each claimant answers true when the key is its to deal with -- whether
+// or not it did anything with it -- and the key goes no further.
 
 /// Ctrl+S is Xenon's everywhere, typing included -- never the browser's
 /// "save this web page".
@@ -163,6 +163,14 @@ function keyEditCommand(e) {
   return true;
 }
 
+/// Enter on the selected shape `s`: a picture is cropped, an empty picture
+/// box asks for its picture, and anything else is typed in.
+function keyEnterOnShape(s) {
+  if (picked.size === 1 && s && s.kind === "pic") startCrop(selectedId);
+  else if (promptKind(s) === "picture") choosePictureFor(selectedId);
+  else startTyping(selectedId, { say: true });
+}
+
 /// A key pressed on its own in the editor. True when it did something
 /// (and so must not also do what the browser would do with it).
 function keyShortcut(e, tag) {
@@ -175,9 +183,7 @@ function keyShortcut(e, tag) {
     case "ArrowLeft":  case "ArrowUp":   case "PageUp":   showSlide(current - 1); break;
     case "Enter":
       if (!selectedId || tag === "BUTTON") return false;
-      // Enter on a picture crops it; on anything else, types in it.
-      if (picked.size === 1 && (slideShapes.find((x) => x.id === selectedId) || {}).kind === "pic") startCrop(selectedId);
-      else startTyping(selectedId, { say: true });
+      keyEnterOnShape(slideShapes.find((x) => x.id === selectedId));
       break;
     case "Delete": case "Backspace": if (selectedId) deleteSelected(); else return false; break;
     case "Home": showSlide(0); break;
@@ -203,7 +209,7 @@ function keyShortcut(e, tag) {
 }
 
 /// Who may claim a key, first to last.
-const KEY_CLAIMS = [keySave, keyAsk, keyCrop, keyDragCancel, keyPresent, keyHome, keySheets, keyEditor];
+const KEY_CLAIMS = [keySave, keyAsk, keyCrop, keyDragCancel, keyPresent, keyHome, keySheets, keySlideKinds, keyEditor];
 
 document.addEventListener("keydown", (e) => {
   for (const claim of KEY_CLAIMS) {

@@ -30,6 +30,31 @@
     position: absolute; border: 1px solid transparent; border-radius: 1px;
     pointer-events: auto; cursor: default; transform-origin: center center; touch-action: none;
   }
+  /* An empty box of the slide's layout: a dashed outline, and a prompt in
+     the size, colour and place its text will have. Editor chrome like the
+     selection frame -- never in the engine's picture, so never in a
+     thumbnail, the slide show or a saved file. `--pt` is one point of the
+     slide at the size it is shown (`noteSlideScale`). */
+  #overlay .hit.ph { border: 1px dashed var(--ph-edge, rgba(128, 128, 128, .6)); }
+  .phSay {
+    position: absolute; inset: 0; box-sizing: border-box; pointer-events: none; user-select: none;
+    display: flex; flex-direction: column; justify-content: flex-start;
+    padding: calc(var(--pt, 1px) * 3.6) calc(var(--pt, 1px) * 7.2);
+    color: var(--ph-ink, #808080); line-height: 1.2; font-size: 14px;
+  }
+  .phLine { opacity: .66; overflow-wrap: break-word; }
+  .phLine.bul { position: relative; }
+  .phLine.bul::before { content: attr(data-mark); position: absolute; left: -1em; white-space: nowrap; }
+  /* A picture box: a button in the middle of it. */
+  .phSay.pic { align-items: center; justify-content: center; padding: 0; }
+  .phPick {
+    display: inline-flex; align-items: center; gap: .5em; max-width: 92%; text-align: center;
+    padding: .55em .9em; border-radius: 999px; border: 1px solid var(--ph-edge, rgba(128, 128, 128, .6));
+    font: 500 clamp(11px, calc(var(--pt, 1px) * 16), 22px) / 1.2 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: rgba(128, 128, 128, .12);
+  }
+  .phPick svg.i { width: 1.3em; height: 1.3em; margin: 0; flex: none; }
+  #overlay .hit.ph:hover .phPick { border-color: rgba(167,139,250,.85); background: rgba(167, 139, 250, .2); }
   #overlay .hit:hover { border-color: rgba(167,139,250,.85); }
   #overlay .hit.sel {
     border: 2px solid var(--accent); cursor: move;

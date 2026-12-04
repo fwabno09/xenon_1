@@ -25,6 +25,11 @@ document.addEventListener("pointerdown", (e) => {
   if (!$("linkPop").hidden && !e.target.closest("#linkPop") && !$("fbLink").contains(e.target)) {
     $("linkPop").hidden = true;
   }
+  // The kinds of slide shut on a press anywhere but themselves and the
+  // button that opened them, which shuts them itself.
+  if (!$("slidePop").hidden && !e.target.closest("#slidePop, #stripAdd, #addSlideBtn")) {
+    $("slidePop").hidden = true;
+  }
   // An options dropdown shuts on a press anywhere but itself, its own
   // button, or a palette or menu it opened.
   if (optionsOpen && !e.target.closest("#edit, .optBtn, #palette, #menu")) closeOptions();
@@ -219,7 +224,10 @@ $("zForward").addEventListener("click", () => moveZ("forward"));
 $("zFront").addEventListener("click", () => moveZ("front"));
 $("dupBtn").addEventListener("click", duplicateSelected);
 $("applyLine").addEventListener("click", applyLine);
-$("addSlideBtn").addEventListener("click", addSlide);
+$("addSlideBtn").addEventListener("click", () => openSlideKinds($("addSlideBtn")));
+for (const kind of document.querySelectorAll("#slidePop button[data-layout]")) {
+  kind.addEventListener("click", () => addSlide(kind.dataset.layout));
+}
 $("addTitleBtn").addEventListener("click", addTitle);
 $("applyBg").addEventListener("click", () => applyBackground("solid"));
 $("clearBg").addEventListener("click", () => applyBackground("none"));
@@ -267,6 +275,9 @@ $("stageView").addEventListener("wheel", zoomWheel, { passive: false });
 $("stageView").addEventListener("scroll", stageScrolled);
 window.addEventListener("resize", stageResized);
 if (window.ResizeObserver) new ResizeObserver(stageResized).observe($("stageView"));
+// One point of the slide at the size the slide is shown, for the prompts
+// of empty boxes: kept as the slide is zoomed and the window resized.
+if (window.ResizeObserver) new ResizeObserver(noteSlideScale).observe($("overlay"));
 
 $("presentBtn").addEventListener("click", enterPresent);
 $("pExit").addEventListener("click", exitPresent);

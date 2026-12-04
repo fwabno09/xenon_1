@@ -315,12 +315,19 @@ function layoutTypeBox() {
   const unit = slideCx > 0 ? 100 * 12700 / slideCx : 0.1;
   // PowerPoint's default text insets: 0.1 in at the sides, 0.05 in above.
   box.style.padding = `${(3.6 * unit).toFixed(4)}cqw ${(7.2 * unit).toFixed(4)}cqw`;
-  // Text that sits in the middle of its shape is typed in the middle.
+  // Text that sits in the middle of its shape is typed in the middle, and
+  // text that stands on the bottom of it, at the bottom.
   box.classList.toggle("middle", typing.anchor === "middle");
+  box.classList.toggle("bottom", typing.anchor === "bottom");
 
-  const run = firstRunOf(typing.base);
-  const props = run ? run.props || {} : {};
-  box.style.fontSize = ((props.sz_centipt ? props.sz_centipt / 100 : 18) * unit).toFixed(4) + "cqw";
+  // An empty box has no text to take its look from. The engine has said
+  // what text typed there will look like (`text_boxes`), so the first
+  // letter is shown as the engine is going to draw it.
+  const own = firstRunOf(typing.base);
+  const run = own || emptyBoxRun(typing.id);
+  const props = run.props || {};
+  box.style.fontSize = ((props.sz_centipt || 1800) / 100 * unit).toFixed(4) + "cqw";
+  box.style.fontFamily = !own && run.typeface ? previewFace(run.typeface) : "";
   const ink = props.color && props.color.srgb ? props.color.srgb : "000000";
   box.style.setProperty("--tb-ink", "#" + ink);
   // The veil is the colour the slide itself shows behind this text, so the
@@ -407,7 +414,7 @@ async function startTyping(id, opts) {
   if (selectedId !== id) await selectShape(id, true);
   if (selectedId !== id || typing) return;
   typing = {
-    id, fresh: !!(opts && opts.fresh), anchor: anchorOf.get(id) || null,
+    id, fresh: !!(opts && opts.fresh), anchor: textAnchorOf(id),
     base: model, value: modelText(model), sel: [0, 0],
     timer: null, queue: Promise.resolve(), stale: false, composing: false,
     // Formatting chosen with only a caret, waiting for the letters it is for.
@@ -419,6 +426,8 @@ async function startTyping(id, opts) {
   const box = $("typeBox");
   box.contentEditable = "true";
   fillTypeBox(model, true);
+  // A box that was asking to be typed in is now being typed in.
+  paintPrompts();
   $("typeLayer").hidden = false;
   layoutTypeBox();
   box.focus();
@@ -445,6 +454,7 @@ function dropTyping() {
   $("typeLayer").hidden = true;
   clearTypedProof();
   proofCovered = null;
+  paintPrompts();
 }
 
 /// Finish typing: send what is still unsent, have the engine draw the
@@ -473,7 +483,14 @@ async function stopTyping() {
       proofCovered = null;
       paintProof();
     }
+    // A box left empty asks to be typed in again.
+    paintPrompts();
     syncBar();
+    // Nothing was typed, so nothing has said the typing is over.
+    const left = slideShapes.find((x) => x.id === t.id);
+    if (!typing && left && selectedId === t.id && $("status").textContent.startsWith("Typing ")) {
+      setStatus(selectedSaying(left));
+    }
   })();
   try {
     await typingStop;

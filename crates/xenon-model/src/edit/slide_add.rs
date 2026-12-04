@@ -1,6 +1,7 @@
 //! The new-slide path: adding a slide to the presentation.
 
 use super::error::EditError;
+use super::slide_lifecycle::{slide_entries, slide_rels_part_name};
 use crate::lift::{NS_PML, NS_REL};
 use crate::{content_types, rels};
 use xenon_opc::changeset::ChangeSet;
@@ -93,7 +94,8 @@ pub(super) const SLIDE_CONTENT_TYPE: &str =
 ///    doc comment) and reused byte-for-byte in the brand-new slide's own
 ///    `.rels` file, needing no re-escaping at all
 ///    ([`EditError::Slide1HasNoLayoutRelationship`] if slide 1 itself has
-///    none).
+///    none). A package with no `slide1.xml` part gives the first slide
+///    in presentation order instead ([`layout_donor`]).
 /// 6. Every changed/new part's bytes are built:
 ///    [`append_last_child`] splices the new `p:sldId` into
 ///    `p:sldIdLst`; [`rels::append_relationship`] splices the new
@@ -140,8 +142,9 @@ pub(super) const SLIDE_CONTENT_TYPE: &str =
 /// # Errors
 ///
 /// [`EditError::PartNotFound`] if `/ppt/presentation.xml`,
-/// `/ppt/_rels/presentation.xml.rels`, `/[Content_Types].xml`, or
-/// `/ppt/slides/_rels/slide1.xml.rels` is missing;
+/// `/ppt/_rels/presentation.xml.rels`, `/[Content_Types].xml`, or the
+/// `.rels` part of the slide the layout is taken from ([`layout_donor`])
+/// is missing;
 /// [`EditError::PresentationHasNoSldIdLst`]/
 /// [`EditError::PresentationMissingNamespaceDeclaration`]/
 /// [`EditError::Slide1HasNoLayoutRelationship`] for the three v1-boundary
@@ -301,17 +304,14 @@ pub fn add_slide_and_reserialize_recording(
         Some(format!("Types/Override({new_slide_part})")),
     )?;
 
-    // ---- 5. slide1.xml.rels: reuse slide 1's own slideLayout relationship
-    // verbatim (v1 boundary: always slide 1 -- this module's own doc
-    // comment).
-    let slide1_rels_entry = find_part_entry(&inventory, "/ppt/slides/_rels/slide1.xml.rels")
-        .ok_or_else(|| EditError::PartNotFound {
-            name: "/ppt/slides/_rels/slide1.xml.rels".to_string(),
-        })?;
+    // ---- 5. Reuse slide 1's own slideLayout relationship verbatim (v1
+    // boundary: always slide 1, which [`layout_donor`] names).
+    let (donor, donor_rels) = layout_donor(&inventory, &pres_tree, sldidlst_node, &pres_rels_tree);
+    let slide1_rels_entry = find_part_entry(&inventory, &donor_rels)
+        .ok_or(EditError::PartNotFound { name: donor_rels })?;
     let slide1_rels_member = read_member_bytes(pptx_bytes, slide1_rels_entry, &opc_limits)?;
     let slide1_rels_tree = RawTree::parse(&slide1_rels_member.bytes, &xml_limits)?;
-    let slide1_rels_rows =
-        rels::parse_rels_tree(&slide1_rels_tree, "/ppt/slides/slide1.xml", &mut diags);
+    let slide1_rels_rows = rels::parse_rels_tree(&slide1_rels_tree, &donor, &mut diags);
     let layout_rel = slide1_rels_rows
         .iter()
         .find(|r| r.type_uri.rsplit('/').next() == Some("slideLayout"))
@@ -379,6 +379,42 @@ pub fn add_slide_and_reserialize_recording(
     )?;
 
     Ok((final_bytes, new_slide_part, changeset))
+}
+
+/// The slide a new slide takes its layout from, and that slide's `.rels`
+/// part: `/ppt/slides/slide1.xml`, as it always has been, wherever the
+/// package has that part.
+///
+/// **A package without one used to be refused.** Slide parts are named
+/// independently of presentation order and a number is never minted
+/// twice ([`mint_next_slide_number`]), so a deck whose `slide1.xml` was
+/// deleted has none for good -- and from then on could not be given a
+/// slide at all. Such a deck now gives the layout of its first slide in
+/// presentation order: the slide anyone looking at it calls "slide 1".
+/// Every package that was accepted before is answered exactly as before.
+///
+/// Where the first slide cannot be resolved either, the names returned
+/// are still `slide1.xml`'s, so the refusal that follows reads as it
+/// always did.
+fn layout_donor(
+    inventory: &PartInventory,
+    pres_tree: &RawTree,
+    sldidlst_node: usize,
+    pres_rels_tree: &RawTree,
+) -> (String, String) {
+    const SLIDE_1: &str = "/ppt/slides/slide1.xml";
+    const SLIDE_1_RELS: &str = "/ppt/slides/_rels/slide1.xml.rels";
+    let first = || {
+        let slides = slide_entries(pres_tree, sldidlst_node, pres_rels_tree).ok()?;
+        slides.into_iter().next().map(|slide| slide.part_name)
+    };
+    match first() {
+        Some(slide) if find_part_entry(inventory, SLIDE_1_RELS).is_none() => {
+            let rels = slide_rels_part_name(&slide);
+            (slide, rels)
+        }
+        _ => (SLIDE_1.to_string(), SLIDE_1_RELS.to_string()),
+    }
 }
 
 /// The next unused `/ppt/slides/slideN.xml` part-name number: `max(N) + 1`

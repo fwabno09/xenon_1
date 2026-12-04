@@ -2,17 +2,6 @@
 // Slide-level ops, grouping, effects.
 // ---------------------------------------------------------------------------
 
-async function addSlide() {
-  if (typing || typingStop) await stopTyping();
-  // The engine reports the new slide's index; go there, since a user who
-  // just made a slide almost certainly wants to see it.
-  const made = (result) => {
-    const entry = result && (result.applied || []).find((a) => a.op === "add_slide");
-    return entry && Number.isInteger(entry.slide) ? entry.slide : current;
-  };
-  await postEdit({ ops: [{ add_slide: {} }] }, "add_slide", null, { land: made });
-}
-
 async function addTitle() {
   const result = await postEdit(
     { ops: [{ add_title: { slide: current, text: $("titleText").value } }] },
