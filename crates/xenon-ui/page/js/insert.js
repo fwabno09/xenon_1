@@ -13,7 +13,7 @@ function buildShapes(specs, label, asOne) {
 }
 
 async function buildShapesNow(specs, label, asOne) {
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   const adds = specs.map((s) => {
     if (s.kind === "line") {
       return { add_shape: {
@@ -109,32 +109,6 @@ async function drawLine(a, b, dragged, arrow) {
   if (x0 === x1 && y0 === y1) return;
   const made = await buildShapes([{ kind: "line", x0, y0, x1, y1, arrow }], "add_shape");
   if (made.length) setStatus(`${arrow ? "Arrow" : "Line"} added \u2014 drag it to move it; its colour and thickness are in the bar`);
-}
-
-const TABLE_INK = "1F1F1F";
-
-/// A table: one rectangle per cell, a filled header row, banded rows.
-async function insertTable(rows, cols) {
-  const w = slideCx * 0.78, rowH = slideCy * 0.085;
-  const x = (slideCx - w) / 2;
-  const y = Math.max(slideCy * 0.06, (slideCy - rowH * rows) / 2);
-  const cw = w / cols;
-  const specs = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const head = r === 0;
-      specs.push({
-        kind: "rectangle", x: x + c * cw, y: y + r * rowH, w: cw, h: rowH,
-        fill: head ? tone("accent1", "4472C4") : r % 2 ? tone("lt1", "E9EDF7") : tone("lt2", "D2DAEE"),
-        line: tone("lt2", "FFFFFF"), lineWidth: 1,
-        anchor: "middle", align: "left", size: 14, bold: head,
-        color: head ? tone("lt1", "FFFFFF") : tone("dk1", TABLE_INK),
-      });
-    }
-  }
-  setStatus("Adding the table…");
-  const made = await buildShapes(specs, "add_shape", true);
-  if (made.length) setStatus("Table added \u2014 drag it to move it; double-click a cell to type in it");
 }
 
 /// The shapes that draw `values` as a column, bar or line chart.

@@ -400,7 +400,7 @@ let typingStop = null;
 async function startTyping(id, opts) {
   if (typingStop) await typingStop;
   if (typing && typing.id === id) { $("typeBox").focus(); return; }
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   const model = await fetchTextModel(id);
   const paras = model ? model.paragraphs || [] : [];
   if (paras.length === 0) {
@@ -445,6 +445,8 @@ async function startTyping(id, opts) {
 /// Leave the field without sending anything: the shape it belonged to is
 /// going away, or the deck is.
 function dropTyping() {
+  // A table's cells are typed in by a session of their own.
+  dropCellTyping();
   if (!typing) return;
   clearTimeout(typing.timer);
   // The field no longer shows this session's text: nothing still queued
@@ -461,6 +463,8 @@ function dropTyping() {
 /// slide as it now is, and only then take the field away -- so the text is
 /// never seen to blink back to what it was.
 async function stopTyping() {
+  // A table's cells are typed in by a session of their own.
+  if (cellTyping) return stopCellTyping();
   const t = typing;
   if (!t) return typingStop;
   t.value = typeValue();

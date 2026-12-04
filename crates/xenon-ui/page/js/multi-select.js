@@ -19,7 +19,7 @@ async function togglePicked(id) {
 
 /// Select exactly these shapes; the last becomes the one the bar describes.
 async function selectMany(ids) {
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   if (ids.length === 0) { clearSelection(); return; }
   picked.clear();
   for (const id of ids) picked.add(id);

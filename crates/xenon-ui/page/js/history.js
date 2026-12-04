@@ -93,7 +93,7 @@ async function stepHistory(back) {
       if (back) { setStatus("Crop cancelled"); return; }
     }
     // What is being typed is sent first, so it is part of what is undone.
-    if (typing || typingStop) await stopTyping();
+    if (typing || cellTyping || typingStop) await stopTyping();
     if (!(back ? canUndo : canRedo)) {
       setStatus(back ? "Nothing to undo" : "Nothing to redo");
       return;
@@ -205,7 +205,7 @@ function pasteClip() {
 
 async function pasteClipNow() {
   if (!clip) { setStatus("Nothing to paste yet \u2014 copy a shape or a slide first"); return; }
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   if (clip.kind === "slide") { await pasteSlide(); return; }
   const c = clip;
   if (c.ids.some((id) => slideShapes.some((s) => s.id === id))) {

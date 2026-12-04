@@ -4,7 +4,7 @@ async function deleteSlide() {
     logEdit("This is the only slide; a presentation must keep at least one", "bad");
     return;
   }
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   const wasAt = current;
   // The slide that was here is gone, so there is no "stay where you
   // were": whatever now occupies this position is shown, or the new last.
@@ -16,7 +16,7 @@ async function deleteSlide() {
 /// Copy the slide being viewed, and follow the copy.
 async function duplicateSlide() {
   const wasAt = current;
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   // The copy is inserted directly after the source, so that is where to go.
   await postEdit({ ops: [{ duplicate_slide: { slide: current } }] }, "duplicate_slide", null,
     { land: () => wasAt + 1 });
@@ -35,7 +35,7 @@ async function reorderSlide(from, to) {
     logEdit(`There is no slide ${to + 1}; this presentation has ${slideCount}`, "bad");
     return;
   }
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   const done = await postEdit({ ops: [{ reorder_slide: { slide: from, to } }] }, "reorder_slide", null,
     { land: () => to });
   if (!done) return;

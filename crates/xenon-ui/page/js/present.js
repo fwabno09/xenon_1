@@ -61,7 +61,7 @@ async function enterPresent() {
   $("present").hidden = false;
   tryFullscreen(true);
   // What is still in the typing field belongs in the show; the field does not.
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   await presentShow(presentAt);
   flashPresentUi();
 }

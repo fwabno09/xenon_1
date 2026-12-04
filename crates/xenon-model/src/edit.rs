@@ -490,6 +490,10 @@ mod slide_add;
 mod slide_from_layout;
 mod slide_lifecycle;
 mod slide_props;
+mod table;
+mod table_cell;
+mod table_new;
+mod table_view;
 mod title;
 mod transform;
 mod transition;
@@ -587,6 +591,12 @@ pub use self::slide_props::{
     set_slide_name_and_reserialize_recording, set_slide_show_and_reserialize_recording,
     set_slide_size_and_reserialize_recording, SLIDE_SIZE_PRESETS,
 };
+pub use self::table::{
+    edit_table_and_reserialize_recording, TableEdit, TableEditError, TABLE_MAX_LINES,
+    TABLE_MAX_SIZE_EMU, TABLE_MIN_SIZE_EMU,
+};
+pub use self::table_new::{add_table_and_reserialize_recording, NewTableSpec};
+pub use self::table_view::{table_facts, CellFacts, TableFacts};
 pub use self::title::{add_title_and_reserialize, add_title_and_reserialize_recording};
 pub use self::transform::{
     set_shape_transform_and_reserialize, set_shape_transform_and_reserialize_recording,

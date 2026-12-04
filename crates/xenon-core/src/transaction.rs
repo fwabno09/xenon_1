@@ -93,6 +93,7 @@ mod parse;
 mod parse_shape;
 mod parse_shape_props;
 mod parse_slide;
+mod parse_table;
 mod parse_text;
 mod supported;
 mod txn_eq;

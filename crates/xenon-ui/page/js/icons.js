@@ -14,7 +14,7 @@ const ICON_FOR = {
   '#applyStrike': "strike", '#fbHl': "highlight", '#applyHl': "highlight", '#fbList': "bullets",
   '#bulDot': "bullets", '#fbSpacing': "spacing", '#applyLine2': "spacing", '#fbCase': "case", '#fbBox': "boxLayout",
   '#fbLink': "link", '#fbLinkApply': "link", '#setLink': "link", '#fbLinkRemove': "unlink", '#clearLink': "unlink",
-  '#fbArrange': "arrange", '#fbCrop': "crop", '#fbCropReset': "uncrop", '#fbDup': "duplicate", '#dupBtn': "duplicate", '#fbDel': "trash",
+  '#fbArrange': "arrange", '#fbTable': "table", '#fbCrop': "crop", '#fbCropReset': "uncrop", '#fbDup': "duplicate", '#dupBtn': "duplicate", '#fbDel': "trash",
   '#deleteShapeBtn': "trash", '#stripAdd': "slideNew", '#addSlideBtn': "slideNew", '#prevBtn': "prev",
   '#pPrev': "prev", '#nextBtn': "next", '#pNext': "next", '#cancelBtn': "cancel", '#gCancel': "cancel",
   '[data-sev="all"]': "all", '[data-sev="error"]': "error", '[data-sev="warning"]': "warning",
@@ -64,7 +64,7 @@ const HEAD_ICON = {
   'Diagram': "hierarchy", 'Image': "picture", 'New slide': "slideNew",
 };
 /// The bar's main commands, shown as a picture over a name.
-const TILE_BUTTONS = "#fbUndo,#fbRedo,#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbArrange,#fbCrop,#fbCropReset";
+const TILE_BUTTONS = "#fbUndo,#fbRedo,#fbInsert,#toolText,#fbEdit,#fbThemes,#optSlide,#optShape,#optText,#fbBg,#fbTable,#fbArrange,#fbCrop,#fbCropReset";
 
 /// A copy of the named icon.
 function icon(name) {

@@ -111,6 +111,15 @@ pub(crate) const SUPPORTED_OPS: &[&str] = &[
     "redo",
     // 0.26: a picture from a file, onto a slide.
     "add_picture",
+    // 0.28: a real table, and the seven things done to one.
+    "add_table",
+    "set_table_cell_text",
+    "insert_table_row",
+    "delete_table_row",
+    "insert_table_column",
+    "delete_table_column",
+    "set_table_column_width",
+    "set_table_row_height",
 ];
 
 /// `set_slide_transition`'s effects: the five base effects
@@ -361,7 +370,14 @@ pub(crate) const SUPPORTED_UNDERLINES: &[(&str, UnderlineKind)] = &[
 /// neither field it still is. New VALUES an existing op accepts, and the
 /// version moves for the reason 0.20's did: an older engine ignores them
 /// and answers with an empty slide.
-pub(crate) const OP_SET_VERSION: &str = "0.27";
+///
+/// **0.28** adds the eight table ops. `add_table` makes a real table (an
+/// `a:tbl` in a `p:graphicFrame`), reported back as `created`; the other
+/// seven take a table's shape target and change the text of one cell, add
+/// or remove a row or a column, or set a column's width or a row's
+/// height. They work on any table, not only one made here -- with one
+/// refusal: the rows and columns of a table that has merged cells.
+pub(crate) const OP_SET_VERSION: &str = "0.28";
 
 /// `add_slide`'s accepted `layout` values: the kinds of slide
 /// [`xenon_model::edit::SlideLayoutKind`] names, one for one and in its

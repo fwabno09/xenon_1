@@ -509,8 +509,10 @@ fn a_picture_can_be_selected_moved_and_resized() {
 /// `set_shape_transform` would not move), and one made from the Insert
 /// menu (forty separate shapes, moved a cell at a time). Now the engine
 /// describes and moves frames and groups, the page draws one box per
-/// top-level object, and Insert builds a table, chart or diagram as one
-/// group. A piece of a group is typed in by double-clicking it.
+/// top-level object, and Insert builds a chart or diagram as one group.
+/// A piece of a group is typed in by double-clicking it. (A table from
+/// Insert is the file's own kind of table since op set 0.28: one frame,
+/// made by one `add_table`.)
 #[test]
 fn tables_and_charts_move_as_one() {
     // One box per top-level object.
@@ -520,7 +522,6 @@ fn tables_and_charts_move_as_one() {
     assert!(build.contains("{ group_shapes: { targets: ids } }"));
     assert!(build.contains("await selectShape(group);"));
     for insert in [
-        "async function insertTable(",
         "async function insertChart(",
         "async function insertDiagram(",
     ] {
@@ -531,6 +532,12 @@ fn tables_and_charts_move_as_one() {
             "{insert} builds one group"
         );
     }
+    // A table is one frame from the start: one op, no shapes to group.
+    let table = body("async function insertTable(rows, cols) {");
+    assert!(table.contains(
+        "{ add_table: { slide: current, rows, cols, off_emu: off, ext_emu: { cx, cy } } }"
+    ));
+    assert!(!table.contains("add_shape"), "{table}");
     // Typing reaches a piece of a group, placed where it really is.
     assert!(body("function memberAt(id, clientX, clientY) {").contains("membersOf(g).filter"));
     // (A picture's double-click crops it instead.)
@@ -633,7 +640,7 @@ fn themes_are_offered_drawn_applied_and_taken_off() {
 
     // One button on the bar, out of the way while text is being typed.
     assert_eq!(UI_HTML.matches(r#"id="fbThemes""#).count(), 1);
-    assert!(UI_HTML.contains(r#"$("fbThemes").hidden = textMode;"#));
+    assert!(UI_HTML.contains(r#"$("fbThemes").hidden = apart;"#));
 }
 
 /// **Insert offers what the engine can really make, and says what the

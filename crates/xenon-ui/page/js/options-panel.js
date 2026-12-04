@@ -93,6 +93,9 @@ const OP_LABELS = {
   set_slide_advance: "Slide timing", set_slide_notes: "Speaker notes",
   align_shapes: "Aligned", distribute_shapes: "Distributed",
   reset_all: "All edits reset", undo: "Undo", redo: "Redo", nudge: "Moved", add_picture: "Picture added",
+  add_table: "Table added", set_table_cell_text: "Cell text", insert_table_row: "Row added",
+  delete_table_row: "Row deleted", insert_table_column: "Column added", delete_table_column: "Column deleted",
+  set_table_column_width: "Column width", set_table_row_height: "Row height",
 };
 
 function opLabel(name) {

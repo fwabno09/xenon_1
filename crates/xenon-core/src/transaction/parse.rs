@@ -20,6 +20,7 @@ use super::parse_slide::{
     parse_set_slide_hidden, parse_set_slide_name, parse_set_slide_notes, parse_set_slide_size,
     parse_set_slide_transition, parse_set_theme,
 };
+use super::parse_table::parse_table_op;
 use super::parse_text::{
     parse_delete_paragraph, parse_delete_run, parse_insert_paragraph, parse_insert_run,
     parse_set_body_attr, parse_set_para_attr, parse_set_paragraph_align,
@@ -327,8 +328,6 @@ fn parse_op(index: usize, element: &str) -> Result<TxnOp, XnError> {
                 TxnOp::Redo
             })
         }
-        other => Err(invalid_arg(&format!(
-            "ops[{index}] names unknown op {other:?}"
-        ))),
+        other => parse_table_op(index, other, body),
     }
 }

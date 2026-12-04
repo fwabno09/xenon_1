@@ -77,7 +77,7 @@ function answerAsk(answer) {
 /// in no file is asked about, with saving it one of the answers.
 async function okToLeave() {
   if (slideCount === 0) return true;
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   if (!dirty || savedCopy) return true;
   // A deck with a file is saved on the way out, as it would have been a
   // moment later; only if that fails is there anything to ask.

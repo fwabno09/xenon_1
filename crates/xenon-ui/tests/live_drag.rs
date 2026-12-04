@@ -94,7 +94,7 @@ fn the_layers_are_fetched_when_the_pointer_rests_on_a_shape() {
     assert!(PAGE.contains(r#"d.addEventListener("pointerenter", () => hoverLift(id));"#));
     let hover = body("function hoverLift(id) {");
     assert!(hover.contains(
-        "if (lastRenderMs > 350 || drag || marq || typing || cropping || drawKind) return;"
+        "if (lastRenderMs > 350 || drag || marq || typing || cellTyping || cropping || drawKind) return;"
     ));
     assert!(body("function hitDown(e, id) {").contains("wantLift(drag.items.map((it) => it.id));"));
     assert!(body("async function selectShape(id, quiet) {").contains("scheduleLift();"));

@@ -256,7 +256,7 @@ async function moveZ(direction) {
 
 async function duplicateSelected() {
   if (!selectedId) return;
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   // The copies are what end up selected, not the originals: they are what
   // the user just made and almost certainly what they want to move next.
   await duplicateIds(slideShapes.filter((s) => picked.has(s.id)).map((s) => s.id), 1);

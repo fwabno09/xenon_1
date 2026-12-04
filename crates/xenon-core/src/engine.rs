@@ -136,6 +136,7 @@ mod lift;
 mod look;
 mod mutate_shape;
 mod mutate_slide;
+mod mutate_table;
 mod mutate_text;
 mod open;
 mod render;
@@ -145,6 +146,7 @@ mod view;
 mod view_chain;
 mod view_editor;
 mod view_shape;
+mod view_table;
 mod view_text;
 mod view_text_box;
 

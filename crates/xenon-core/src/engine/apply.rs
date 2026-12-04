@@ -688,6 +688,26 @@ impl Engine {
                 self.set_shape_gradient(part, shape_id, edit)?;
                 Ok(None)
             }
+            TxnOp::DeleteSlide { .. }
+            | TxnOp::ReorderSlide { .. }
+            | TxnOp::DuplicateSlide { .. }
+            | TxnOp::AddSlide(_) => self.apply_slide_lifecycle_op(op),
+            TxnOp::AddTable { slide, spec } => {
+                let part = slide_part(self, *slide, "add_table")?;
+                Ok(Some(Created::Shape(self.add_table(&part, *spec)?)))
+            }
+            TxnOp::TableOp { edit, .. } => {
+                let (part, shape_id) = one(target, edit.op_name())?;
+                self.edit_table(part, shape_id, edit)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The four ops that add, remove or move a whole slide. They take no
+    /// resolved target: a slide is named by its place in the deck.
+    fn apply_slide_lifecycle_op(&mut self, op: &TxnOp) -> Result<Option<Created>, XnError> {
+        match op {
             TxnOp::DeleteSlide { slide } => {
                 self.delete_slide(*slide)?;
                 Ok(None)
@@ -707,6 +727,12 @@ impl Engine {
                 };
                 self.created_slide(&new_part, "add_slide").map(Some)
             }
+            // `apply_one_op` sends only those four here.
+            other => Err(XnError::new(
+                XnCode::Internal,
+                "apply_transaction",
+                format!("E_INTERNAL: {} is not a slide lifecycle op", other.name()),
+            )),
         }
     }
 

@@ -369,12 +369,42 @@ impl PartialEq for TxnOp {
                     to_slide: b_slide,
                 },
             ) => (a_op, a_targets, a_slide) == (b_op, b_targets, b_slide),
-            _ => false,
+            _ => table_ops_eq(self, other),
         }
     }
 }
 
 impl Eq for TxnOp {}
+
+/// The table ops (op set 0.28), compared: the last arm of
+/// [`TxnOp`]'s `eq`, and `false` for any other pair.
+fn table_ops_eq(a: &TxnOp, b: &TxnOp) -> bool {
+    match (a, b) {
+        (
+            TxnOp::AddTable {
+                slide: a_slide,
+                spec: a_spec,
+            },
+            TxnOp::AddTable {
+                slide: b_slide,
+                spec: b_spec,
+            },
+        ) => (a_slide, a_spec) == (b_slide, b_spec),
+        (
+            TxnOp::TableOp {
+                target: a_target,
+                shape_hex: a_hex,
+                edit: a_edit,
+            },
+            TxnOp::TableOp {
+                target: b_target,
+                shape_hex: b_hex,
+                edit: b_edit,
+            },
+        ) => (a_target, a_hex, a_edit) == (b_target, b_hex, b_edit),
+        _ => false,
+    }
+}
 
 /// [`NewShapeSpec`]'s fields as one comparable tuple — the same shape
 /// [`transform_fields`] takes for [`ShapeTransformEdit`], and for the same

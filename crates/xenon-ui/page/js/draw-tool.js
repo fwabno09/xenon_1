@@ -37,7 +37,7 @@ function armDraw(kind, opts) {
     b.setAttribute("aria-pressed", String(b.dataset.draw === kind
       && (b.dataset.preset || null) === next.preset && (b.dataset.arrow || null) === next.arrow));
   }
-  if (typing) stopTyping();
+  if (typing || cellTyping) stopTyping();
   closePops();
   setStatus(`Drag on the slide to draw the ${next.name || DRAW_WORDS[kind]}. Press Esc to cancel.`);
 }

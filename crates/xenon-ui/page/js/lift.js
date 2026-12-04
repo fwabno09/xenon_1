@@ -101,7 +101,7 @@ async function liftPicture(key, layer) {
 async function wantLift(asked) {
   // Not while the arrow keys are moving shapes: their run is being shown
   // with the layers it began with.
-  if (slideCount === 0 || asked.length === 0 || typing || cropping || nudgeRun.busy) return;
+  if (slideCount === 0 || asked.length === 0 || typing || cellTyping || cropping || nudgeRun.busy) return;
   // In one order, whoever asks: the pointer resting on a shape and the
   // press that follows are asking for the same thing.
   const ids = [...asked].sort();
@@ -144,7 +144,7 @@ function scheduleLift() {
   clearTimeout(liftTimer);
   if (lastRenderMs > 350) return;
   liftTimer = setTimeout(() => {
-    if (drag || marq || typing || cropping || presenting) return;
+    if (drag || marq || typing || cellTyping || cropping || presenting) return;
     const ids = slideShapes.filter((s) => s.depth === 0 && picked.has(s.id)).map((s) => s.id);
     if (ids.length) wantLift(ids);
   }, 220);
@@ -155,9 +155,9 @@ function scheduleLift() {
 /// from the first movement instead of catching up a moment later.
 function hoverLift(id) {
   clearTimeout(liftTimer);
-  if (lastRenderMs > 350 || drag || marq || typing || cropping || drawKind) return;
+  if (lastRenderMs > 350 || drag || marq || typing || cellTyping || cropping || drawKind) return;
   liftTimer = setTimeout(() => {
-    if (drag || marq || typing || cropping || presenting) return;
+    if (drag || marq || typing || cellTyping || cropping || presenting) return;
     const together = picked.has(id) && picked.size > 1;
     wantLift(together ? slideShapes.filter((s) => s.depth === 0 && picked.has(s.id)).map((s) => s.id) : [id]);
   }, 90);

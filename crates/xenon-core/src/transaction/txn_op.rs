@@ -6,9 +6,9 @@ use super::attr_ops::{
 };
 use xenon_model::edit::{
     AdjustWrite, AlphaTarget, BodyPropsEdit, IdentityWrite, ImageFormat, NewShapeKind,
-    NewShapeSpec, ParaPropsEdit, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit,
+    NewShapeSpec, NewTableSpec, ParaPropsEdit, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit,
     ShapeGradientEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
-    SlideLayoutKind, TransitionWrite, ZOrderMove,
+    SlideLayoutKind, TableEdit, TransitionWrite, ZOrderMove,
 };
 use xenon_model::tree::AlignKind;
 
@@ -370,6 +370,20 @@ pub(crate) enum TxnOp {
     /// (built, when the deck has none), chosen to match the slide at
     /// `near` (the last slide when none is named).
     AddSlide(NewSlide),
+    /// `add_table{slide, rows, cols, off_emu, ext_emu}` -- a new table, in
+    /// front of everything on the slide. Reports its id in `created`.
+    AddTable { slide: u32, spec: NewTableSpec },
+    /// The seven ops on a table that exists (`set_table_cell_text`,
+    /// `insert_table_row`, `delete_table_row`, `insert_table_column`,
+    /// `delete_table_column`, `set_table_column_width`,
+    /// `set_table_row_height`): the table's shape `target`, and what to do
+    /// to the table at it. One variant, named by its `edit`, for the
+    /// reason [`TxnOp::SetRunAttr`] is one.
+    TableOp {
+        target: String,
+        shape_hex: String,
+        edit: TableEdit,
+    },
 }
 
 /// What an `add_slide` op asks for beyond "one more slide".
@@ -438,6 +452,8 @@ impl TxnOp {
             TxnOp::SetSlideBackground { .. } => "set_slide_background",
             TxnOp::AddTitle { .. } => "add_title",
             TxnOp::AddSlide { .. } => "add_slide",
+            TxnOp::AddTable { .. } => "add_table",
+            TxnOp::TableOp { edit, .. } => edit.op_name(),
         }
     }
 
@@ -474,6 +490,7 @@ impl TxnOp {
             | TxnOp::SetRunHyperlink { target, .. }
             | TxnOp::SetParagraphBullet { target, .. }
             | TxnOp::SetShapeShadow { target, .. }
+            | TxnOp::TableOp { target, .. }
             | TxnOp::UngroupShapes { target, .. } => Some(target),
             // `reset_all` addresses the whole session; `add_slide` nothing
             // at all; the slide-level ops a slide, which this field's
@@ -485,6 +502,7 @@ impl TxnOp {
             | TxnOp::Redo
             | TxnOp::AddShape { .. }
             | TxnOp::AddPicture { .. }
+            | TxnOp::AddTable { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }
@@ -514,6 +532,7 @@ impl TxnOp {
         match self {
             TxnOp::AddShape { slide, .. }
             | TxnOp::AddPicture { slide, .. }
+            | TxnOp::AddTable { slide, .. }
             | TxnOp::SetSlideBackground { slide, .. }
             | TxnOp::AddTitle { slide, .. }
             // The slide-lifecycle ops address a slide the same way.
@@ -608,12 +627,14 @@ impl TxnOp {
             | TxnOp::SetRunHyperlink { shape_hex, .. }
             | TxnOp::SetParagraphBullet { shape_hex, .. }
             | TxnOp::SetShapeShadow { shape_hex, .. }
+            | TxnOp::TableOp { shape_hex, .. }
             | TxnOp::UngroupShapes { shape_hex, .. } => Some(shape_hex),
             TxnOp::ResetAll
             | TxnOp::Undo
             | TxnOp::Redo
             | TxnOp::AddShape { .. }
             | TxnOp::AddPicture { .. }
+            | TxnOp::AddTable { .. }
             | TxnOp::GroupShapes { .. }
             | TxnOp::SetSlideBackground { .. }
             | TxnOp::AddTitle { .. }

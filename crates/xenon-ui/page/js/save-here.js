@@ -125,7 +125,7 @@ async function saveHere() {
   autosaveTimer = null;
   saveHereBusy = true;
   try {
-    if (typing || typingStop) await stopTyping();
+    if (typing || cellTyping || typingStop) await stopTyping();
     if (cropping) await finishCrop(true);
     let result = await saveHereOnce(false);
     if (result === "changed") {

@@ -3,6 +3,7 @@
 mod envelope;
 mod op_set;
 mod style_structure;
+mod tables;
 
 use super::*;
 

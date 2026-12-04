@@ -64,7 +64,7 @@ async function applyTheme(id) {
   closePops();
   setStatus(id === "original" ? "Putting the original look back\u2026" : "Applying the theme\u2026");
   try {
-    if (typing || typingStop) await stopTyping();
+    if (typing || cellTyping || typingStop) await stopTyping();
     if (await postEdit({ ops: [{ set_theme: { id } }] }, "set_theme")) {
       await readTheme();
       const theme = themeList.find((t) => t.id === id);

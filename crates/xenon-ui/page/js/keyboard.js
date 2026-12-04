@@ -1,8 +1,9 @@
 // --- The keyboard ----------------------------------------------------------------
 //
 // One listener, and a list of who may claim a key, in order: saving; a
-// question that is open; a crop; a drag; the slide show; the home page; an
-// open sheet; the kinds of slide; and last the editor's own shortcuts.
+// question that is open; a crop; a drag; a table's line being dragged; the
+// slide show; the home page; an open sheet; the kinds of slide; and last
+// the editor's own shortcuts.
 // Each claimant answers true when the key is its to deal with -- whether
 // or not it did anything with it -- and the key goes no further.
 
@@ -164,10 +165,12 @@ function keyEditCommand(e) {
 }
 
 /// Enter on the selected shape `s`: a picture is cropped, an empty picture
-/// box asks for its picture, and anything else is typed in.
+/// box asks for its picture, a table is typed in from its first cell, and
+/// anything else is typed in.
 function keyEnterOnShape(s) {
   if (picked.size === 1 && s && s.kind === "pic") startCrop(selectedId);
   else if (promptKind(s) === "picture") choosePictureFor(selectedId);
+  else if (s && tableOf(s.id)) startCellTyping(s.id, 0, 0, "all");
   else startTyping(selectedId, { say: true });
 }
 
@@ -209,7 +212,8 @@ function keyShortcut(e, tag) {
 }
 
 /// Who may claim a key, first to last.
-const KEY_CLAIMS = [keySave, keyAsk, keyCrop, keyDragCancel, keyPresent, keyHome, keySheets, keySlideKinds, keyEditor];
+const KEY_CLAIMS = [keySave, keyAsk, keyCrop, keyDragCancel, keyTableDrag, keyPresent, keyHome,
+  keySheets, keySlideKinds, keyEditor];
 
 document.addEventListener("keydown", (e) => {
   for (const claim of KEY_CLAIMS) {

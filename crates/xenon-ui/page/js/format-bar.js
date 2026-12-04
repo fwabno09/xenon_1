@@ -30,7 +30,8 @@ function paintBarEdges() {
 }
 
 /// What the bar is showing controls FOR: nothing, a shape, text being
-/// typed. The bar moves by itself only when this changes.
+/// typed, a table's cells being typed in. The bar moves by itself only
+/// when this changes.
 let barShows = "";
 
 /// In a window too narrow for the whole bar, bring the controls of what
@@ -40,12 +41,13 @@ let barShows = "";
 /// with the font and the colours out of sight past the right-hand edge.
 function barFollowsSelection() {
   const bar = $("fmtBar");
-  const lead = ["fgShape", "fgText", "fgArrange"].map($).find((g) => !g.hidden);
-  const shows = bar.classList.contains("textMode") ? "typing" : lead && selectedId ? lead.id : "";
+  const lead = ["fgShape", "fgText", "fgTable", "fgArrange"].map($).find((g) => !g.hidden);
+  const whole = bar.classList.contains("textMode") ? "typing" : bar.classList.contains("cellMode") ? "cells" : "";
+  const shows = whole || (lead && selectedId ? lead.id : "");
   if (shows === barShows) return;
   barShows = shows;
   let to = 0;
-  if (shows && shows !== "typing") {
+  if (shows && !whole) {
     // Past Undo and Redo, and past the arrow that will stand beside them.
     const past = $("fgHistory").getBoundingClientRect().right + 26;
     to = Math.max(0, bar.scrollLeft + lead.getBoundingClientRect().left - past);
@@ -70,23 +72,30 @@ function syncBar() {
   // slide's and the shape's own controls and arranging all step aside
   // until the typing ends, and the text group shows everything it has.
   const textMode = !!typing;
+  // And while a table's cells are typed in, it is the table's: what there
+  // is to do to its rows and columns, with Undo and Redo.
+  const cellMode = !!cellTyping;
+  const apart = textMode || cellMode;
   if (frameEl) paintFrame();
   $("fmtBar").classList.toggle("textMode", textMode);
+  $("fmtBar").classList.toggle("cellMode", cellMode);
   // Which controls show changes how wide the bar is: once this update has
   // been laid out, bring the selection's controls into view and re-mark
   // the bar's edges.
   setTimeout(() => { barFollowsSelection(); paintBarEdges(); }, 0);
-  $("fgInsert").hidden = textMode;
-  $("optSlide").hidden = textMode;
-  $("fbThemes").hidden = textMode;
-  $("optShape").hidden = textMode;
-  $("fgSlide").hidden = textMode || !!selectedId;
+  $("fgInsert").hidden = apart;
+  $("optSlide").hidden = apart;
+  $("fbThemes").hidden = apart;
+  $("optShape").hidden = apart;
+  $("fgSlide").hidden = apart || !!selectedId;
   // A picture has no fill or outline of the kind these three set (the
   // engine would refuse them), so they are not offered for one.
   const picked1 = selectedId ? slideShapes.find((x) => x.id === selectedId) : null;
-  $("fgShape").hidden = textMode || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));
-  $("fgText").hidden = !hasText;
-  $("fgArrange").hidden = textMode || !selectedId;
+  $("fgShape").hidden = apart || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));
+  $("fgText").hidden = !hasText || cellMode;
+  // One table selected, or being typed in: its rows and columns.
+  $("fgTable").hidden = !(cellMode || (picked.size === 1 && !textMode && !!selectedId && !!tableOf(selectedId)));
+  $("fgArrange").hidden = apart || !selectedId;
   // A picture is sized and turned by its handles, so it has no Arrange
   // button. Its order and mirroring are under Shape. Several at once keep
   // the button, which is where they are grouped.
@@ -284,7 +293,7 @@ async function arrangeZ(direction) {
 async function groupPicked() {
   const targets = slideShapes.filter((s) => picked.has(s.id) && s.depth === 0).map((s) => s.id);
   if (targets.length < 2) { setStatus("Select two or more shapes to group them"); return; }
-  if (typing) await stopTyping();
+  if (typing || cellTyping) await stopTyping();
   const result = await postEdit({ ops: [{ group_shapes: { targets } }] }, "group_shapes");
   const created = result && (result.applied || []).map((a) => a.created).find(Boolean);
   if (created) await selectShape(created);
@@ -326,7 +335,7 @@ function openArrangeMenu() {
 /// asks first, being so much at once; Undo brings it all back.
 async function resetAllAsk() {
   if (!dirty) { setStatus("There are no changes to discard"); return; }
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   if (await askUser({
     title: "Discard all changes?",
     text: "Every change made since this presentation was opened will be taken away. Undo (Ctrl+Z) brings them back.",

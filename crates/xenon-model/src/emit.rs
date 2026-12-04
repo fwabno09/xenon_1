@@ -451,7 +451,8 @@ mod xfrm;
 
 pub use self::adjust::AttrEdit;
 pub(crate) use self::adjust::{
-    blip_fill_with_crop, cnvpr_with_identity, part_with_rewritten_attrs, shape_preset_name,
+    blip_fill_with_crop, build_start_tag_with_attrs, cnvpr_with_identity,
+    part_with_rewritten_attrs, shape_preset_name,
 };
 pub use self::background::emit_part_with_bg;
 pub(crate) use self::background::synthesize_bg_pr_xml;

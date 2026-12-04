@@ -2,9 +2,10 @@
 /// one is, and what it is.
 ///
 /// One request (`/api/shapes`), answered by the engine with its own
-/// "slide" view, the "shape" view of every shape on the slide, and what
-/// it knows of each text box (`text_boxes`: where the text sits in it,
-/// and what text typed into an empty one will look like). This
+/// "slide" view, the "shape" view of every shape on the slide, what it
+/// knows of each text box (`text_boxes`: where the text sits in it, and
+/// what text typed into an empty one will look like), and what it knows
+/// of each table (`tables`: its grid and its cells). This
 /// runs after every edit, and it used to be one request for the slide and
 /// one more for each shape on it, four at a time: on a full slide the
 /// selection waited on dozens of round trips before it could be drawn
@@ -29,6 +30,10 @@ async function loadShapes() {
     const answer = JSON.parse(body);
     const boxes = answer.text_boxes || {};
     flat = (answer.shapes || []).map((row) => shapeRowOf(row, boxes));
+    // What the engine says of each table: its grid, and what each cell
+    // holds and looks like (`table-cells.js`).
+    const tables = answer.tables || {};
+    for (const s of flat) s.table = tables[s.id] || null;
     noteSlideView(slide, answer.slide);
   } catch (e) {
     if (seq !== shapeSeq) return;
@@ -106,6 +111,7 @@ function plainName(s) {
 function selectedSaying(s) {
   const name = plainName(s);
   if (s.kind === "pic" && s.depth === 0) return `${name} selected — double-click it to crop`;
+  if (s.table && s.depth === 0) return `${name} selected — click a cell to type in it`;
   const waiting = promptKind(s);
   if (waiting) return `${name} selected — click ${waiting === "picture" ? "its button to choose a picture" : "it to type"}`;
   if (s.kind === "sp" && name !== "Line") return `${name} selected — click it again to type`;
@@ -212,11 +218,14 @@ function memberAt(id, clientX, clientY) {
   return hits.length ? hits[hits.length - 1].id : null;
 }
 
-/// Type in what is at the pointer: the shape itself, or for a group, the
-/// piece of it there.
+/// Type in what is at the pointer: the shape itself; for a group, the
+/// piece of it there; for a table, the cell there.
 function typeAt(id, clientX, clientY) {
   proofMenuSeq++;
   closeMenu();
+  const table = tableOf(id);
+  const cell = table ? cellAtPoint(table, clientX, clientY) : null;
+  if (cell) { startCellTyping(id, cell[0], cell[1], { x: clientX, y: clientY }); return; }
   startTyping(memberAt(id, clientX, clientY) || id, { say: true });
 }
 
@@ -275,11 +284,14 @@ function paintOverlay() {
   // The handles last, so they are over every box -- and the crop view
   // over those.
   boxes.push(frameLayer(), cropLayer());
+  // And a selected table's own lines and buttons.
+  boxes.push(tableLayer());
   setChildren(ov, boxes);
   paintFrame();
   paintCrop();
   // The prompts of the boxes nothing has been put in yet.
   paintPrompts();
+  paintTable();
   // A box being dragged stays where the pointer has it: a repaint that
   // happens to land mid-drag must not snap it back to where it started.
   paintDrag();
@@ -289,7 +301,7 @@ function clearSelection() {
   if (cropping) finishCrop(true);
   disarmDelete();
   // Clicking away from a shape is how typing in it ends.
-  if (typing) stopTyping();
+  if (typing || cellTyping) stopTyping();
   picked.clear();
   selectedId = null;
   selectedShape = null;

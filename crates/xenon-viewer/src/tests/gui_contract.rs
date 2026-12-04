@@ -178,6 +178,7 @@ fn the_edit_panel_composes_exactly_the_engines_current_op_set() {
         75 => "seventy-five",
         77 => "seventy-seven",
         78 => "seventy-eight",
+        86 => "eighty-six",
         n => panic!("no spelling pinned for {n} ops; add one and update the scope line"),
     };
     // Phrased for a reader ("Seventy-two editing operations"), so the

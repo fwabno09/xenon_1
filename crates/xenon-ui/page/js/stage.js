@@ -44,7 +44,7 @@ async function showSlide(n, opts) {
   // Typing belongs to a shape on the slide being left: send it and put the
   // field away before anything about that slide is forgotten. (`stopTyping`
   // takes the field down at once; only the sending waits.)
-  if (movedSlide && typing) stopTyping();
+  if (movedSlide && (typing || cellTyping)) stopTyping();
   // The stage's picture is drawn before any thumbnail: the engine draws
   // one picture at a time, and this is the one being looked at.
   holdThumbs();

@@ -16,7 +16,8 @@
 //!
 //! One thing rides along that no view carries, because only an editor
 //! asks it: where each text box's text sits, and what an empty box's text
-//! will look like (`text_boxes`, [`Engine::text_boxes_json`]).
+//! will look like (`text_boxes`, [`Engine::text_boxes_json`]); and what is
+//! in each table (`tables`, [`Engine::tables_json`]).
 
 use super::Engine;
 use crate::error::{json_string, XnError};
@@ -61,7 +62,8 @@ impl Engine {
     /// {"slide": <the "slide" view>,
     ///  "shapes": [{"object_id": "..", "node_kind": "sp", "depth": 0,
     ///              "shape": <the "shape" view>}, ..],
-    ///  "text_boxes": {"<object id>": {"anchor": "..", "typed": ..}, ..}}
+    ///  "text_boxes": {"<object id>": {"anchor": "..", "typed": ..}, ..},
+    ///  "tables": {"<object id>": {"cols": [..], "rows": [..], "cells": ..}, ..}}
     /// ```
     ///
     /// `shapes` is the slide's shape tree flattened in drawing order, a
@@ -69,7 +71,9 @@ impl Engine {
     /// `"shape"` view refuses carries `"refused": <the error record>` in
     /// place of `"shape"`, so one shape that cannot be described does not
     /// cost the answer for the others. `text_boxes` has an entry for each
-    /// shape that has a text body -- see [`Engine::text_boxes_json`].
+    /// shape that has a text body -- see [`Engine::text_boxes_json`] -- and
+    /// `tables` one for each table: its grid and what each cell holds --
+    /// see [`Engine::tables_json`].
     ///
     /// # Errors
     /// What the `"slide"` view returns for this index: `E_RANGE` when it
@@ -108,6 +112,11 @@ impl Engine {
         out.push_str("],\"text_boxes\":");
         match part.as_deref() {
             Some(part) => out.push_str(&self.text_boxes_json(part)),
+            None => out.push_str("{}"),
+        }
+        out.push_str(",\"tables\":");
+        match part.as_deref() {
+            Some(part) => out.push_str(&self.tables_json(part)),
             None => out.push_str("{}"),
         }
         out.push('}');

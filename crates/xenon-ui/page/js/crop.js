@@ -58,7 +58,7 @@ async function startCrop(id) {
     if (cropping.id === id) return;
     await finishCrop(true);
   }
-  if (typing) stopTyping();
+  if (typing || cellTyping) stopTyping();
   if (selectedId !== id || picked.size !== 1) await selectShape(id);
   const it = boxOf(id);
   const now = slideShapes.find((x) => x.id === id);

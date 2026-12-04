@@ -1,0 +1,57 @@
+  /* --- Tables --------------------------------------------------------------
+     A table is typed in one cell at a time. The field is a text area laid
+     over the cell, and -- like the field for a shape's text -- it is not a
+     drawing of the slide: its letters are the browser's, shown only while
+     the cell is typed in, dressed as the engine's picture has that cell's
+     text (size, colour, margins, the first line standing where the engine
+     stands it). A cell that was typed in a moment ago wears a cover of the
+     same look until the engine's picture of it has arrived. What the slide
+     shows once the typing is over is the engine's render and nothing else
+     (VV-INV-1). Sizes are in container units of the slide's own width, so
+     the field stays on its cell at any display size. */
+  #cellLayer { position: absolute; inset: 0; z-index: 3; pointer-events: none; container-type: size; }
+  #cellLayer[hidden], #cellBox[hidden] { display: none; }
+  #cellBox, .cellCover, .cellProbe {
+    font-family: Calibri, Carlito, "Segoe UI", Arial, sans-serif; font-weight: 400; font-style: normal;
+    line-height: 1em; white-space: pre; letter-spacing: 0; text-align: left; text-indent: 0;
+  }
+  #cellBox {
+    position: absolute; pointer-events: auto; box-sizing: border-box; margin: 0; border: 0; border-radius: 1px;
+    resize: none; overflow: hidden; cursor: text; outline: 2px solid var(--accent);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 10px 28px -10px rgba(0, 0, 0, .65);
+  }
+  /* A cover stays inside its cell's own lines, which are the picture's. */
+  .cellCover { position: absolute; box-sizing: border-box; overflow: hidden; clip-path: inset(1px); }
+  /* Measures where the browser's face stands its letters (`cellBaseline`). */
+  .cellProbe { position: absolute; left: 0; top: 0; visibility: hidden; font-size: 200px; padding: 0; }
+  .cellProbe > span { display: inline-block; width: 0; height: 0; }
+
+  /* A selected table's own chrome: a strip along every line of its grid,
+     to drag that line, and a "+" on its right and bottom edges. Chrome over
+     the picture like the selection's handles, never part of it. */
+  #overlay .tblChrome { position: absolute; pointer-events: none; box-sizing: border-box; }
+  #overlay .tblChrome[hidden] { display: none; }
+  #overlay .tblEdge { position: absolute; pointer-events: auto; touch-action: none; }
+  /* `--t` is how thick the strip is: less on a table shown small, so
+     that its cells can still be pressed between their lines. */
+  #overlay .tblEdge.v { top: 0; bottom: 0; width: var(--t, 9px); margin-left: calc(var(--t, 9px) / -2); cursor: col-resize; }
+  #overlay .tblEdge.h { left: 0; right: 0; height: var(--t, 9px); margin-top: calc(var(--t, 9px) / -2); cursor: row-resize; }
+  #overlay .tblEdge::after { content: ""; position: absolute; background: var(--accent); opacity: 0; }
+  #overlay .tblEdge.v::after { left: calc(50% - 1px); top: 0; bottom: 0; width: 2px; }
+  #overlay .tblEdge.h::after { top: calc(50% - 1px); left: 0; right: 0; height: 2px; }
+  #overlay .tblEdge:hover::after { opacity: .5; }
+  #overlay .tblEdge.held::after { opacity: 1; box-shadow: 0 0 0 1px rgba(0, 0, 0, .45); }
+  #overlay .tblAdd {
+    position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; padding: 0; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center; pointer-events: auto;
+    background: var(--panel); border: 1.5px solid var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, .55);
+  }
+  #overlay .tblAdd.col { left: 100%; top: 50%; }
+  #overlay .tblAdd.row { left: 50%; top: 100%; }
+  #overlay .tblAdd:hover:not(:disabled) { background: var(--accent-deep); transform: none; }
+  #overlay .tblAdd svg.i { width: 14px; height: 14px; margin: 0; stroke-width: 2.6; }
+  #overlay .tblAdd:hover svg.i [class] { --k: #fff; }
+  /* While its cells are typed in, a press on the table goes to a cell. */
+  #overlay .hit.cells, #overlay .hit.sel.cells { cursor: text; }
+  /* The bar while a table's cells are typed in: Undo, Redo and Table. */
+  #fmtBar.cellMode #fgTabs { display: none; }

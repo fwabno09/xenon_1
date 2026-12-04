@@ -104,6 +104,15 @@ fn supported_ops_keeps_dm_req_17s_own_three_at_its_head_in_order() {
             "redo",
             // 0.26: a picture from a file.
             "add_picture",
+            // 0.28: tables.
+            "add_table",
+            "set_table_cell_text",
+            "insert_table_row",
+            "delete_table_row",
+            "insert_table_column",
+            "delete_table_column",
+            "set_table_column_width",
+            "set_table_row_height",
         ],
         "every addition beyond the frozen three is named here deliberately; \
              see OP_SET_VERSION for the obligations adding one carries"
@@ -158,7 +167,7 @@ fn the_original_three_ops_parse_exactly_as_before() {
 
     // And the op-set version says growth happened, so a reader of the
     // constant and a reader of this test cannot disagree.
-    assert_eq!(OP_SET_VERSION, "0.27");
+    assert_eq!(OP_SET_VERSION, "0.28");
     assert_eq!(
         &SUPPORTED_OPS[..3],
         &["set_run_text", "set_shape_transform", "reset_all"]

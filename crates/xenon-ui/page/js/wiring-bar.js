@@ -197,6 +197,23 @@ $("typeBox").addEventListener("paste", (e) => {
     if (line) document.execCommand("insertText", false, line.replace(/[\u000b\u200b]/g, " "));
   });
 });
+// A table's cells: the field for the one being typed in, and the Table
+// button in the bar.
+$("cellBox").addEventListener("keydown", cellKeyDown);
+$("cellBox").addEventListener("input", cellTyped);
+$("cellBox").addEventListener("paste", cellPasted);
+$("cellBox").addEventListener("drop", (e) => e.preventDefault());
+$("cellBox").addEventListener("compositionstart", () => { if (cellTyping) cellTyping.composing = true; });
+$("cellBox").addEventListener("compositionend", () => { if (cellTyping) cellTyping.composing = false; });
+// A press in the field is typing, not a press on the slide under it.
+$("cellBox").addEventListener("pointerdown", (e) => e.stopPropagation());
+$("cellBox").addEventListener("click", (e) => e.stopPropagation());
+$("fbTable").addEventListener("click", openTableMenu);
+// The field's size is its text's when that is larger than its cell, and
+// the strips along a table's lines are as thick as its cells leave room
+// for: both are measured in pixels, so both are measured again when the
+// slide is shown at another size.
+if (window.ResizeObserver) new ResizeObserver(() => { if (tableEl && !tableEl.hidden) paintTable(); }).observe($("overlay"));
 window.addEventListener("pointermove", dragMove);
 // Which handles fit, and where the knob has room, depend on the size of things.
 window.addEventListener("resize", () => paintOverlay());

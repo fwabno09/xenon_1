@@ -29,6 +29,10 @@
       <!-- A field to type in, laid over the selected shape. See #typeLayer
            in the stylesheet for why this is not a second renderer. -->
       <div id="typeLayer" hidden><div id="typeBox" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Text of the selected shape"></div></div>
+      <!-- The field for one cell of a table, and covers for the cells typed
+           in a moment ago that the engine's picture does not show yet. See
+           #cellLayer in the stylesheet. -->
+      <div id="cellLayer" hidden><div id="cellCovers" aria-hidden="true"></div><textarea id="cellBox" wrap="off" spellcheck="false" autocomplete="off" aria-label="Text of the table cell"></textarea></div>
     </div>
     <div id="slideErr" role="alert"></div>
     </div>

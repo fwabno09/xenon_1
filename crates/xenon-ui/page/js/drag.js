@@ -2,7 +2,14 @@ function hitDown(e, id) {
   if (e.button !== 0) return;
   hitPress = true;
   closePops();
-  if (typing && typing.id !== id) stopTyping();
+  // A press on the table being typed in is a press on one of its cells.
+  if (cellTyping && cellTyping.id === id && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    drag = { toggle: true };
+    cellPress(e);
+    return;
+  }
+  if ((typing && typing.id !== id) || cellTyping) stopTyping();
   e.preventDefault();
   // Shift or Ctrl adds a shape to the selection, or takes it back out.
   if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -243,6 +250,8 @@ function paintDrag() {
   }
   paintFrame();
   paintGuides(d.guides);
+  // A table's own lines and buttons are put away while it is carried.
+  paintTable();
   // And the shapes themselves, not just their outlines.
   paintLift(d);
 }

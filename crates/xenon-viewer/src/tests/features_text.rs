@@ -427,11 +427,13 @@ fn while_typing_the_bar_is_text_only_and_has_every_text_feature() {
     // buttons out, or the two tab buttons stay on screen while typing.
     assert!(UI_HTML.contains("#fmtBar button[hidden] { display: none; }"));
     for hidden in [
-        r#"$("fgInsert").hidden = textMode;"#,
-        r#"$("optSlide").hidden = textMode;"#,
-        r#"$("optShape").hidden = textMode;"#,
-        r#"$("fgShape").hidden = textMode || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));"#,
-        r#"$("fgArrange").hidden = textMode || !selectedId;"#,
+        // `apart`: text is being typed, in a shape or in a table's cell.
+        "const apart = textMode || cellMode;",
+        r#"$("fgInsert").hidden = apart;"#,
+        r#"$("optSlide").hidden = apart;"#,
+        r#"$("optShape").hidden = apart;"#,
+        r#"$("fgShape").hidden = apart || !info || (!!picked1 && NO_FILL_KINDS.includes(picked1.kind));"#,
+        r#"$("fgArrange").hidden = apart || !selectedId;"#,
     ] {
         assert!(sync.contains(hidden), "{hidden}");
     }

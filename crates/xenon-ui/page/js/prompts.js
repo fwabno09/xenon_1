@@ -33,6 +33,23 @@ function promptKind(s) {
   return ph.type ? PROMPT_KIND[ph.type] || null : "text";
 }
 
+/// Whether something lies over the empty box `s`: a shape in front of it
+/// on the slide whose box crosses its own. Other empty boxes do not count
+/// -- nothing of them is drawn. The prompt is chrome over the engine's
+/// picture, so it cannot be drawn UNDER what is in front of the box; it
+/// used to be written across a table or a picture put there.
+function promptCovered(s) {
+  const a = slideBox(s);
+  if (!a) return false;
+  for (let i = slideShapes.indexOf(s) + 1; i < slideShapes.length; i++) {
+    const over = slideShapes[i];
+    if (over.depth !== 0 || promptKind(over) || (over.info && over.info.hidden)) continue;
+    const b = slideBox(over);
+    if (b && b.x < a.x + a.cx && b.x + b.cx > a.x && b.y < a.y + a.cy && b.y + b.cy > a.y) return true;
+  }
+  return false;
+}
+
 /// The colour a prompt is written in: the colour text typed in `s` will
 /// have (`hex`) -- or, where that would be lost against what the slide
 /// shows behind the box, whichever of dark and light can be read there.
@@ -92,7 +109,10 @@ function paintPrompts() {
   let shown = false;
   for (const d of ov.querySelectorAll(":scope > .hit")) {
     const s = slideShapes.find((x) => x.id === d.dataset.id);
-    const kind = typing && typing.id === d.dataset.id ? null : promptKind(s);
+    const asks = typing && typing.id === d.dataset.id ? null : promptKind(s);
+    // An empty box with something over it keeps quiet: its prompt would
+    // be written across whatever that is.
+    const kind = asks && !promptCovered(s) ? asks : null;
     const old = d.querySelector(":scope > .phSay");
     d.classList.toggle("ph", !!kind);
     if (!kind) {

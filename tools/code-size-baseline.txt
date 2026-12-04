@@ -47,7 +47,7 @@ file 1360 crates/xenon-wasm/src/lib.rs
 file 1943 tools/sbom-gen/src/lib.rs
 fn 133 crates/xenon-cli/src/cmd_inspect.rs::run_inspect
 fn 101 crates/xenon-cli/src/cmd_render.rs::parse_render_args
-fn 327 crates/xenon-core/src/engine/apply.rs::apply_one_op
+fn 321 crates/xenon-core/src/engine/apply.rs::apply_one_op
 fn 187 crates/xenon-core/src/engine/arrange.rs::arrange_shapes
 fn 285 crates/xenon-core/src/engine/view_shape.rs::model_view_shape
 fn 449 crates/xenon-core/src/render.rs::build_glyph_runs
@@ -58,7 +58,7 @@ fn 109 crates/xenon-core/src/text.rs::resolve_shape_text_runs
 fn 115 crates/xenon-core/src/theme.rs::collect_strokes_with_chain
 fn 109 crates/xenon-core/src/theme_apply.rs::design_master
 fn 255 crates/xenon-core/src/theme_apply.rs::themed_parts
-fn 108 crates/xenon-core/src/transaction/parse.rs::parse_op
+fn 106 crates/xenon-core/src/transaction/parse.rs::parse_op
 fn 123 crates/xenon-core/src/transaction/parse_shape.rs::parse_set_line_attr
 fn 140 crates/xenon-core/src/transaction/parse_text.rs::parse_set_body_attr
 fn 120 crates/xenon-core/src/transaction/parse_text.rs::parse_set_run_attr

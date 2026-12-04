@@ -15,6 +15,9 @@
 // the slide being drawn again, and it is drawn once, when the typing ends.
 // ---------------------------------------------------------------------------
 let typing = null;
+/// The session of typing in a table, one cell at a time (`table-cells.js`).
+/// Never open at the same time as `typing`: starting either ends the other.
+let cellTyping = null;
 /// The typeface chosen for a shape in this session: what a new line in
 /// that box is given when the line above it reports no font of its own.
 const faceOf = new Map();

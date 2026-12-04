@@ -194,7 +194,7 @@ async function insertImageFile(file, at, into) {
     setStatus(refused);
     return;
   }
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   if (cropping) await finishCrop(true);
   setStatus("Adding the picture\u2026");
   let pic;

@@ -56,7 +56,7 @@ const NEW_SLIDE_SAYING = {
 /// shown, where the presentation has more than one.
 async function addSlide(layout) {
   closePops();
-  if (typing || typingStop) await stopTyping();
+  if (typing || cellTyping || typingStop) await stopTyping();
   // The engine reports the new slide's index; go there, since a user who
   // just made a slide almost certainly wants to see it.
   const made = (result) => {
