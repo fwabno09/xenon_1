@@ -53,7 +53,7 @@ fn proofreading_reports_boxes_and_leaves_slide_show_and_document_alone() {
         let rest = UI_HTML.split(start).nth(1).expect("the function");
         rest.split("\n}\n").next().expect("its body").to_string()
     };
-    let enter = part("async function enterPresent() {");
+    let enter = part("async function enterPresent(withNotes) {");
     assert!(enter.contains("paintProof();") && enter.contains("clearTypedProof();"));
     let paint = part("function paintProof() {");
     assert!(paint.contains("layer.hidden = presenting;"));

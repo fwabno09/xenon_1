@@ -296,7 +296,17 @@ if (window.ResizeObserver) new ResizeObserver(stageResized).observe($("stageView
 // of empty boxes: kept as the slide is zoomed and the window resized.
 if (window.ResizeObserver) new ResizeObserver(noteSlideScale).observe($("overlay"));
 
-$("presentBtn").addEventListener("click", enterPresent);
+$("presentBtn").addEventListener("click", () => enterPresent());
+$("presentMore").addEventListener("click", openPresentMenu);
+$("pvExit").addEventListener("click", exitPresent);
+$("pvPrev").addEventListener("click", () => presentShow(nextShown(presentAt - 1, -1)));
+$("pvNext").addEventListener("click", presentNext);
+$("pvNowImg").addEventListener("click", presenterSlideClicked);
+$("pvPause").addEventListener("click", toggleClock);
+$("pvReset").addEventListener("click", resetClock);
+$("pvOpen").addEventListener("click", reopenAudience);
+// The audience's window does not outlive the page that runs it.
+window.addEventListener("pagehide", stopPresenter);
 $("pExit").addEventListener("click", exitPresent);
 $("pPrev").addEventListener("click", (e) => { e.stopPropagation(); presentShow(nextShown(presentAt - 1, -1)); });
 $("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentNext(); });
@@ -305,7 +315,7 @@ $("present").addEventListener("click", (e) => {
   // hidden slides as the keys do. The bar's own buttons stopPropagation so
   // they do not also advance. A slide whose timing turns "On click" off
   // waits for the keyboard or its timer, as in PowerPoint.
-  if (e.target.closest("#presentBar")) return;
+  if (e.target.closest("#presentBar, #presenter")) return;
   const t = slideFlags[presentAt] && slideFlags[presentAt].transition;
   if (t && !t.advance_on_click) return;
   presentNext();
@@ -314,6 +324,6 @@ $("present").addEventListener("mousemove", flashPresentUi);
 // Leaving fullscreen by the browser's own Esc must leave presentation mode
 // too, or the page is left with a black overlay and no visible way out.
 document.addEventListener("fullscreenchange", () => {
-  if (!document.fullscreenElement && presenting) exitPresent();
+  if (!document.fullscreenElement && presenting && !presenter) exitPresent();
 });
 

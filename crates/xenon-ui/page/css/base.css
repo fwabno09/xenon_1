@@ -127,6 +127,11 @@
      named to a screen reader. */
   header { min-width: 0; }
   header > button { flex: none; }
+  /* Present, and joined to it the arrow with the other way to present. */
+  #presentSplit { flex: none; display: inline-flex; gap: 1px; }
+  #presentSplit > #presentBtn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  #presentSplit > #presentMore { border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 7px 7px; }
+  #presentMore > svg.i { margin-right: 0; width: 14px; height: 14px; stroke-width: 2.2; }
   @media (max-width: 780px) {
     #saveTop, #verifyBtn { font-size: 0; padding: 7px 10px; }
     #saveTop > svg.i, #verifyBtn > svg.i { margin-right: 0; }

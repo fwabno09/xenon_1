@@ -55,10 +55,9 @@ fn the_google_slides_link_is_the_pages_only_way_off_this_machine() {
         open.contains("googleExportLink("),
         "and only for a link that passed the gate"
     );
-    // No other route off the page: no scripted window, no navigation of
-    // this page, no frame, no second transport.
+    // No other route off the page: no window sent to an address, no
+    // navigation of this page, no frame, no second transport.
     for other in [
-        "window.open(",
         "location.assign(",
         "location.replace(",
         "location.href =",
@@ -72,6 +71,26 @@ fn the_google_slides_link_is_the_pages_only_way_off_this_machine() {
         assert!(
             !UI_HTML.contains(other),
             "VV-INV-2: the page must not use {other}"
+        );
+    }
+    // The page opens one window by script: the audience's, for presenting
+    // with notes. It is opened on no address at all -- a blank page of
+    // this page's own origin, which this page then fills in with the
+    // engine's pictures -- so it is not a way off this machine. Pinned:
+    // one call, in one function, with the empty address, and nothing
+    // that would send that window anywhere afterwards.
+    assert_eq!(UI_HTML.matches("window.open(").count(), 1);
+    let audience = super::body("function openAudience() {");
+    assert!(
+        audience.contains(
+            r#"win = window.open("", "xenonAudience", "popup=yes,width=960,height=540");"#
+        ),
+        "the one scripted window is opened blank: {audience}"
+    );
+    for sends in [".location", ".navigate(", ".href"] {
+        assert!(
+            !audience.contains(sends),
+            "VV-INV-2: the audience's window is given no address ({sends})"
         );
     }
     // Every request the page itself makes goes to this listener: a

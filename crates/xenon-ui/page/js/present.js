@@ -48,8 +48,13 @@ function tryFullscreen(on) {
   } catch (e) { /* refused; the overlay covers the page regardless */ }
 }
 
-async function enterPresent() {
-  if (slideCount === 0) return;
+/// Start the show: over the whole screen, or -- `withNotes` -- as the
+/// presenter's view here with the slide in a window of its own.
+async function enterPresent(withNotes) {
+  if (slideCount === 0 || presenting) return;
+  // The audience's window is asked for while the click that started the
+  // show is still being handled: a browser opens a window only then.
+  if (withNotes === true) startPresenter();
   presenting = true;
   // No spelling or grammar line is ever part of a slide show, fixed or not.
   closeMenu();
@@ -59,15 +64,22 @@ async function enterPresent() {
   presentAt = current;
   shownAt = -1;
   $("present").hidden = false;
-  tryFullscreen(true);
+  // The presenter's view stays a window among the others; the plain show
+  // takes the whole screen.
+  if (!presenter) tryFullscreen(true);
   // What is still in the typing field belongs in the show; the field does not.
   if (typing || cellTyping) await stopTyping();
+  // And the notes the presenter is about to read are the ones just typed.
+  await settleNotes();
+  // Nothing behind the show keeps the keyboard: a key pressed is the show's.
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   await presentShow(presentAt);
   flashPresentUi();
 }
 
 async function exitPresent() {
   presenting = false;
+  stopPresenter();
   clearAdvance();
   finishTransition();
   $("presentOld").hidden = true;
@@ -89,6 +101,7 @@ async function presentShow(n) {
   presentAt = Math.max(0, Math.min(n, slideCount - 1));
   $("presentCount").textContent = `${presentAt + 1} / ${slideCount}`;
   paintPresentNotes();
+  paintPresenter();
   const msg = $("presentMsg");
   const want = presentAt;
   const seq = ++presentSeq;
@@ -110,6 +123,9 @@ async function presentShow(n) {
     }
     const url = URL.createObjectURL(await res.blob());
     if (!presenting || seq !== presentSeq) { URL.revokeObjectURL(url); return; }
+    // The picture is here: the message has nothing left to say, and must
+    // not come up while the slide's transition plays.
+    clearTimeout(slow);
     msg.hidden = true;
     await swapIn(url, want);
   } catch (e) {
@@ -126,9 +142,7 @@ async function presentShow(n) {
 let presentNotesOn = false;
 function paintPresentNotes() {
   const box = $("presentNotes");
-  const f = slideFlags[presentAt];
-  const text = f && f.notes ? f.notes : "";
-  box.textContent = text || "No notes for this slide.";
+  box.textContent = notesOf(presentAt) || "No notes for this slide.";
   box.hidden = !presentNotesOn;
 }
 
@@ -172,11 +186,13 @@ function finishTransition() {
 /// the front; the transition only moves, fades and reveals those two
 /// engine images. `swapSeq` makes a swap that a quicker key press has
 /// overtaken leave the screen alone.
+///
+/// The two images are the show's own -- or, presenting with notes, those
+/// of the audience's window (`showImages`).
 async function swapIn(url, want) {
   const my = ++swapSeq;
   finishTransition();
-  const img = $("presentImg");
-  const old = $("presentOld");
+  const { img, old } = showImages();
   const prevUrl = img.dataset.url || null;
   const from = shownAt;
   old.src = prevUrl || BLACK_PIXEL;
@@ -185,6 +201,7 @@ async function swapIn(url, want) {
   img.src = url;
   img.dataset.url = url;
   img.alt = `Slide ${want + 1}`;
+  paintPresenterNow(url, want);
   try { await img.decode(); } catch (e) { /* shown as soon as it loads */ }
 
   const t = slideFlags[want] && slideFlags[want].transition;
@@ -194,7 +211,10 @@ async function swapIn(url, want) {
   // never the newer swap's.
   const anims = [];
   running = anims;
-  if (my === swapSeq && t && forward && !still) await playTransition(t, img, old, anims);
+  // With notes and no window for the audience, the two images are not on
+  // screen at all: there is nothing to play a transition on.
+  const seen = !presenter || img.offsetParent !== null;
+  if (my === swapSeq && t && forward && !still && seen) await playTransition(t, img, old, anims);
 
   for (const a of anims) a.cancel();
   if (running === anims) running = [];
@@ -223,7 +243,7 @@ function playTransition(t, img, old, anims) {
   // A push moves by the slide's own on-screen size, not the window's,
   // so the two slides travel edge to edge even when the screen's shape
   // letterboxes them.
-  const box = $("present").getBoundingClientRect();
+  const box = img.parentElement.getBoundingClientRect();
   const nw = img.naturalWidth || box.width;
   const nh = img.naturalHeight || box.height;
   const fit = Math.min(box.width / nw, box.height / nh);

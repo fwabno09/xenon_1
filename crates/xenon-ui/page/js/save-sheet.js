@@ -2,6 +2,7 @@
 async function openSave() {
   // What is being typed is part of what is saved.
   if (typing || cellTyping || typingStop) await stopTyping();
+  await settleNotes();
   $("saveSheet").hidden = false;
   $("saveMsg").textContent = "";
   $("lossBox").textContent = "Preparing…";

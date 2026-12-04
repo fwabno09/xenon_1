@@ -37,6 +37,13 @@
     <div id="slideErr" role="alert"></div>
     </div>
 
+    <!-- What to say on this slide: typed here, and saved as it is typed.
+         Notes are for the presenter and are no part of the slide. -->
+    <div id="notesBar" hidden>
+      <textarea id="notesStrip" spellcheck="true" autocomplete="off" aria-label="Speaker notes for this slide"
+                placeholder="Click to add speaker notes"></textarea>
+    </div>
+
     <div id="stageFoot">
       <!-- Explicit prev/next, so slide navigation never depends on the page
            happening to have keyboard focus. The arrow keys do the same thing;
@@ -130,16 +137,6 @@
       <details class="why"><summary>About the slide</summary>
         <p>A title takes its position from the slide&rsquo;s layout. Layouts without a title placeholder cannot receive one.</p>
         <p>A hidden slide stays in the presentation and keeps its number, but is skipped in slide show. The slide name labels the slide itself and is separate from its title.</p>
-      </details>
-
-      <h2>Speaker notes</h2>
-      <textarea id="notesText" rows="4" placeholder="What to say on this slide"></textarea>
-      <div class="btnRow">
-        <button id="applyNotes" class="primary">Save notes</button>
-      </div>
-      <details class="why"><summary>About speaker notes</summary>
-        <p>Notes are for the presenter and never appear on the slide. Each line becomes a paragraph. In slide show, press <kbd>N</kbd> to show or hide them.</p>
-        <p>A presentation that has never had notes is given a notes page layout the first time, as PowerPoint does. Clearing the box empties the notes but keeps the page.</p>
       </details>
 
       <h2>Transition</h2>
@@ -833,6 +830,36 @@
     <button id="pNext" aria-label="Next slide"></button>
     <button id="pNotes" title="Speaker notes (N)">Notes</button>
     <button id="pExit">Exit</button>
+  </div>
+  <!-- Presenting with notes: the presenter's own view. The audience has a
+       window of their own that holds the slide alone (`presenter.js`). -->
+  <div id="presenter" hidden>
+    <div id="pvTop">
+      <span id="pvClock" title="How long the show has run">0:00</span>
+      <button id="pvPause" type="button" title="Pause the clock, or let it run again">Pause</button>
+      <button id="pvReset" type="button" title="Start the clock again from zero">Reset</button>
+      <span class="sp"></span>
+      <span id="pvCount">-</span>
+      <button id="pvExit" type="button" title="End the show (Esc)">End show</button>
+    </div>
+    <div id="pvNow" class="pvPane">
+      <div class="pvLabel">Showing now</div>
+      <div class="pvFrame"><img id="pvNowImg" alt="" title="Click for the next slide" draggable="false"></div>
+    </div>
+    <div id="pvNextPane" class="pvPane">
+      <div class="pvLabel">Next</div>
+      <div class="pvFrame"><img id="pvNextImg" alt="" draggable="false"><div id="pvEnd" hidden>This is the last slide</div></div>
+    </div>
+    <div id="pvNotesPane" class="pvPane">
+      <div class="pvLabel">Notes</div>
+      <div id="pvNotes"></div>
+    </div>
+    <div id="pvFoot">
+      <button id="pvPrev" type="button" title="Previous slide (Left arrow)">Back</button>
+      <button id="pvNext" type="button" class="primary" title="Next slide (Right arrow, or Space)">Next</button>
+      <span id="pvScreenSay"></span>
+      <button id="pvOpen" type="button" hidden title="Open a window that shows the slide alone">Open the audience&rsquo;s window</button>
+    </div>
   </div>
 </div>
 </main>

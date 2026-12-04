@@ -32,6 +32,22 @@
   /* No fade as a slide lands: its picture is decoded first and takes the
      last one's place in one step (see `drawSlide`). Fading up from nothing
      showed the empty stage between two slides. */
+  /* Under the slide: what to say on it, typed here and saved as it is
+     typed. Notes are no part of a slide's picture, so nothing in the
+     strip is drawn by the engine, and none of it is in the show. */
+  #notesBar {
+    flex: none; display: flex; align-items: flex-start; gap: 9px; margin: 0 18px 10px; padding: 9px 12px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  }
+  #notesBar[hidden] { display: none; }
+  #notesBar:focus-within { border-color: var(--accent); }
+  #notesBar > svg.i { margin: 2px 0 0; }
+  #notesStrip {
+    flex: 1; min-width: 0; height: clamp(38px, 10vh, 92px); margin: 0; padding: 0; resize: none;
+    border: 0; outline: 0; box-shadow: none; background: transparent; color: var(--ink);
+    font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #notesStrip::placeholder { color: var(--ink-dim); }
   /* Under the room: the arrows in the middle, how large the slide is
      shown at the right. In a narrow window the arrows give way to the
      left rather than the two meeting. */

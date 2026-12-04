@@ -21,7 +21,7 @@ const ICON_FOR = {
   '[data-sev="info"]': "info", '#foldAll': "up", '#nUp': "up", '#unfoldAll': "down", '#nDown': "down",
   '#nLeft': "left", '#nRight': "right", '#applyBg': "bgApply", '#clearBg': "bgNone", '#addTitleBtn': "slideTitle",
   '#applySlideName': "name", '#applyName': "name", '#toggleHidden': "eyeOff", '#hideShape': "eyeOff",
-  '#showShape': "eye", '#applyNotes': "notesSave", '#applyTransition': "replay", '#applyPageSize': "pageSize",
+  '#showShape': "eye", '#applyTransition': "replay", '#applyPageSize': "pageSize",
   '#dupSlideBtn': "slideDup", '#delSlideBtn': "slideDel", '#slideLeft': "earlier", '#slideRight': "later",
   '#moveSlideBtn': "move", '#addShapeBtn': "shapeAdd", '#flipH': "flipH", '#flipV': "flipV",
   '#rotCcw': "rotateLeft", '#rotCw': "rotateRight", '#applyXfrm': "position", '#applyGrad': "fillGradient",
@@ -42,7 +42,8 @@ const ICON_FOR = {
   '#applyCtr': "centreBlock", '#insPara': "paraAdd", '#delPara': "paraDel", '#insRun': "runAdd",
   '#delRun': "runDel", '#resetBtn': "discard", '#pickUp': "folderUp", '#pickClose': "close", '#saveClose': "close",
   '#aboutClose': "close", '#chartClose': "close", '#saveDownload': "download", '#saveWrite': "writeFile",
-  '#pNotes': "notes", '#pExit': "exit", '#recentClear': "clear", '#clearGroupSet': "clear", '#themeBack': "undo",
+  '#pNotes': "notes", '#pExit': "exit", '#presentMore': "chevDown", '#pvPause': "pause", '#pvReset': "restart",
+  '#pvExit': "exit", '#pvPrev': "prev", '#pvNext': "next", '#pvOpen': "desktop", '#recentClear': "clear", '#clearGroupSet': "clear", '#themeBack': "undo",
   '[data-chart="column"]': "chartColumn", '#chartInsert': "chartColumn", '[data-chart="bar"]': "chartBar",
   '[data-chart="line"]': "chartLine", '[data-diagram="process"]': "process", '[data-diagram="cycle"]': "cycle",
   '[data-diagram="hierarchy"]': "hierarchy", '[data-diagram="timeline"]': "timeline", '#palApply': "check",
@@ -52,7 +53,7 @@ const ICON_FOR = {
 };
 /// The icon of each section or sheet, by the words of its heading.
 const HEAD_ICON = {
-  'This slide': "slide", 'Speaker notes': "notes", 'Transition': "transition", 'Page setup': "pageSize",
+  'This slide': "slide", 'Transition': "transition", 'Page setup': "pageSize",
   'Slides': "slides", 'Add a shape': "shapeAdd", 'Position & size': "position", 'Fill': "fill",
   'Outline, shadow & edges': "effects", 'Shape': "changeShape", 'Line style': "dash",
   'Name, alt text & visibility': "altText", 'Arrange': "arrange", 'Which text': "whichText",

@@ -72,7 +72,7 @@ function paintSlideControls() {
   if (f && f.hidden) setLabel($("toggleHidden"), "Show slide", "eye");
   else setLabel($("toggleHidden"), "Hide slide", "eyeOff");
   paintTransitionControls(f ? f.transition : null);
-  if (document.activeElement !== $("notesText")) $("notesText").value = (f && f.notes) || "";
+  paintNotesStrip();
   if (presenting) paintPresentNotes();
   if (document.activeElement !== $("slideName")) $("slideName").value = (f && f.name) || "";
   const cx = slideCx, cy = slideCy;
@@ -187,10 +187,5 @@ async function applyAdvance() {
     on_click: $("advClick").checked,
     after_ms: secs === null ? null : Math.round(secs * 1000),
   } }] }, "set_slide_advance");
-}
-
-async function applyNotes() {
-  await postEdit({ ops: [{ set_slide_notes: { slide: current, text: $("notesText").value } }] },
-    "set_slide_notes");
 }
 

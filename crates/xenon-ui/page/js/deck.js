@@ -77,12 +77,14 @@ function applyDeck(state) {
     $("canvasWrap").hidden = true;
     $("verifyBtn").disabled = true;
     $("presentBtn").disabled = true;
+    $("presentMore").disabled = true;
     $("stripAdd").hidden = true;
     $("zoomBar").hidden = true;
     $("deckName").hidden = true;
     $("saveTop").disabled = true;
     disarmDraw();
     dropTyping();
+    dropNotes();
     forgetShapeNotes();
     closePalette();
     closeMenu();
@@ -113,11 +115,14 @@ function applyDeck(state) {
   $("canvasWrap").hidden = false;
   $("verifyBtn").disabled = false;
   $("presentBtn").disabled = false;
+  $("presentMore").disabled = false;
   $("stripAdd").hidden = false;
   disarmDraw();
   measureThumb();
   paintStrip();
   slideFlags = [];
+  // Nothing typed for the deck that was open is sent to this one.
+  dropNotes();
   showSlide(0);
   readTheme(state);
   refreshSlideFlags();

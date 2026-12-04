@@ -43,6 +43,7 @@ async function goHome() {
     // re-showing a slide -- and there is no longer a deck to show.
     if (presenting) {
       presenting = false;
+      stopPresenter();
       $("present").hidden = true;
       tryFullscreen(false);
     }

@@ -10,6 +10,9 @@ async function postEdit(txn, label, group, opts) {
   // Any other change while a crop is open: the crop is made first, so the
   // two do not pull the picture's frame two ways at once.
   if (cropping && label !== "set_picture_crop") await finishCrop(true);
+  // Notes typed under the slide are sent before any other change, so the
+  // changes reach the engine in the order they were made.
+  if (notesDirty) await settleNotes();
   let res, body;
   try {
     res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(withGroup(txn, group)) });

@@ -94,6 +94,8 @@ async function stepHistory(back) {
     }
     // What is being typed is sent first, so it is part of what is undone.
     if (typing || cellTyping || typingStop) await stopTyping();
+    // So are notes typed under the slide.
+    await settleNotes();
     if (!(back ? canUndo : canRedo)) {
       setStatus(back ? "Nothing to undo" : "Nothing to redo");
       return;

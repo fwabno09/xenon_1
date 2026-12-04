@@ -78,6 +78,7 @@ function answerAsk(answer) {
 async function okToLeave() {
   if (slideCount === 0) return true;
   if (typing || cellTyping || typingStop) await stopTyping();
+  await settleNotes();
   if (!dirty || savedCopy) return true;
   // A deck with a file is saved on the way out, as it would have been a
   // moment later; only if that fails is there anything to ask.

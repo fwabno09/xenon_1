@@ -141,7 +141,12 @@ $("fbCrop").addEventListener("click", () => {
 });
 $("fbCropReset").addEventListener("click", uncropAll);
 $("canvasWrap").addEventListener("pointerdown", marqueeStart);
-$("applyNotes").addEventListener("click", applyNotes);
+$("notesStrip").addEventListener("input", notesTyped);
+$("notesStrip").addEventListener("blur", notesLeft);
+$("notesStrip").addEventListener("keydown", notesKeyDown);
+// The strip is not the slide: typing that was going on there is over.
+$("notesStrip").addEventListener("focus", () => { if (typing || cellTyping) stopTyping(); });
+$("notesBar").prepend(icon("notes"));
 for (const b of document.querySelectorAll(".alignRow button")) {
   b.addEventListener("click", () => alignShapes(b.dataset.align));
 }

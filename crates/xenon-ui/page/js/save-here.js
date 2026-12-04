@@ -127,6 +127,8 @@ async function saveHere() {
   try {
     if (typing || cellTyping || typingStop) await stopTyping();
     if (cropping) await finishCrop(true);
+    // The notes under the slide are part of what is saved.
+    await settleNotes();
     let result = await saveHereOnce(false);
     if (result === "changed") {
       const name = String(openPath || "").split(/[\\/]/).pop();

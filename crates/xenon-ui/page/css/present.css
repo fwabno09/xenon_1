@@ -46,9 +46,63 @@
     color: var(--ink); font-size: 15px; line-height: 1.5; box-shadow: var(--sh-3);
   }
   #presentNotes[hidden] { display: none; }
-  /* Prose, not a value: the panel's monospace field font would make
-     notes read like code. Two ids, to outrank `#edit textarea`. */
-  #edit #notesText {
-    min-height: 84px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    font-size: 13px; line-height: 1.45;
+
+  /* --- Presenting with notes ----------------------------------------------
+     The presenter's own view, in this window: the slide now showing, the
+     one after it, the notes in large text and a clock. The slides in it
+     are the engine's pictures, as everywhere. The audience sees none of
+     this: their window holds the slide alone. */
+  #present.notesMode { display: block; cursor: default; background: #0c0a13; }
+  #present.notesMode > .pimg, #present.notesMode > #presentBar, #present.notesMode > #presentNotes { display: none; }
+  /* What the show has to say -- a slide still being drawn, one that could
+     not be -- is said over the presenter's view, not behind it. */
+  #present.notesMode > #presentMsg {
+    inset: auto auto 72px 50%; transform: translateX(-50%); z-index: 2;
+    padding: 8px 16px; border-radius: 999px; color: var(--ink);
+    background: rgba(16, 14, 23, .94); border: 1px solid var(--line-2);
+  }
+  #presenter {
+    position: absolute; inset: 0; display: grid; gap: 10px 14px; padding: 14px 16px; color: var(--ink);
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    grid-template-rows: auto minmax(0, 2fr) minmax(0, 3fr) auto;
+    grid-template-areas: "top top" "now next" "now notes" "foot foot";
+  }
+  #presenter[hidden] { display: none; }
+  #pvTop { grid-area: top; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #pvTop .sp { flex: 1; }
+  #pvClock { font: 600 28px/1 ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; min-width: 86px; }
+  #pvCount { color: var(--ink-dim); font-size: 13px; white-space: nowrap; }
+  #pvNow { grid-area: now; }
+  #pvNextPane { grid-area: next; }
+  #pvNotesPane { grid-area: notes; }
+  .pvPane { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+  .pvLabel { flex: none; font-size: 12.5px; color: var(--ink-dim); }
+  /* A slide in the view is as large as its pane allows, at its own shape. */
+  .pvFrame { flex: 1; min-width: 0; min-height: 0; container-type: size; display: flex; align-items: flex-start; }
+  .pvFrame > img {
+    width: min(100cqw, calc(100cqh * var(--slide-w, 16) / var(--slide-h, 9)));
+    aspect-ratio: var(--slide-w, 16) / var(--slide-h, 9); display: block; border-radius: 4px; background: #000;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, .1);
+  }
+  .pvFrame > img[hidden], #pvEnd[hidden], #pvOpen[hidden] { display: none; }
+  #pvNowImg { cursor: pointer; box-shadow: 0 0 0 2px var(--accent); }
+  #pvEnd { color: var(--ink-dim); font-size: 14px; padding: 8px 2px; }
+  #pvNotes {
+    flex: 1; min-height: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    padding: 12px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line);
+    font-size: clamp(17px, 2.1vw, 30px); line-height: 1.45;
+  }
+  #pvNotes.none { color: var(--ink-dim); }
+  #pvFoot { grid-area: foot; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  #pvPrev, #pvNext { padding: 9px 18px; font-size: 14px; }
+  #pvScreenSay { flex: 1; min-width: 180px; color: var(--ink-dim); font-size: 12.5px; line-height: 1.35; }
+  /* A narrow window: the slide across the top, and under it the next
+     slide and the notes side by side. */
+  @media (max-width: 760px) {
+    #presenter {
+      grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+      grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr) auto;
+      grid-template-areas: "top top" "now now" "next notes" "foot foot";
+    }
+    #pvClock { font-size: 22px; min-width: 64px; }
   }
