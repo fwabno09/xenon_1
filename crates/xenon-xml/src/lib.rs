@@ -12,3 +12,4 @@ pub mod emit;
 pub mod guard;
 pub mod rawtree;
 pub mod text;
+// CI trial: one comment line on a throwaway branch. It is never merged.
