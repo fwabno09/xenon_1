@@ -138,7 +138,8 @@ private channel.
 
 ## 9. A first contribution
 
-Issues meant as a starting point carry the `good first issue` label. They
-are chosen away from the parser and from determinism-relevant code: the
-application and its page (`crates/xenon-viewer`, `crates/xenon-ui`),
-command-line ergonomics, fixtures, and documentation (DEV-REQ-8).
+Issues meant as a starting point carry the `good-first` label (the label
+set is SPEC-21's, "Issue taxonomy"). They are chosen away from the parser
+and from determinism-relevant code: the application and its page
+(`crates/xenon-viewer`, `crates/xenon-ui`), command-line ergonomics,
+fixtures, and documentation (DEV-REQ-8).
