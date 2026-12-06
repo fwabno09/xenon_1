@@ -20,14 +20,18 @@
 # 0.9.5's own "MIT/Apache-2.0", pre-dating the " OR " SPDX convention)
 # parse to the same identifiers already listed here.
 #
-# Known limitation, stated honestly: this file's exact schema has not been
-# validated by an actual `cargo deny check` run in this repository (no
-# cargo-deny binary install has been sanctioned yet -- see the tool-intake
-# note's "Verification" section). It is written from the documented
-# cargo-deny config schema and paired with a real, currently-passing Rust
-# test (license_gate.rs) that enforces the same allow-list/ban-list
-# invariants this file declares, using only the data already in
-# specs/dependencies-v0.1.toml -- no network, no new binary required.
+# What a real run has shown. One exists: GitHub Actions run 47585761254
+# (2026-12-06, cargo-deny-action@v2, the `master` line at 9c8944e, this file
+# as it then was). The tool read the file; `licenses` and `sources` passed;
+# `bans` failed on the workspace's own path dependencies (changed since: see
+# allow-wildcard-paths under [bans]); `advisories` failed on two findings
+# that are still open (see [advisories]). cargo-deny is not installed on the
+# development machine, so what was changed after that run has not been run
+# against the tool: the next hosted run is its test. The record is
+# docs/decisions/tool-intake-001-cargo-deny.md, "The first real run".
+# The licence allow-list is also enforced without the tool, on every
+# `cargo test`, by license_gate.rs, from the data in
+# specs/dependencies-v0.1.toml.
 
 [graph]
 all-features = false
@@ -63,6 +67,15 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The workspace's own crates depend on each other by path, with no version
+# requirement (`xenon-core = { path = "../xenon-core" }`). cargo-deny counts
+# that as a wildcard: the first real run failed here for each of the nine
+# crates that had such a dependency. Every crate of this workspace is
+# private (`publish = false`, from [workspace.package]), and for private
+# crates this setting stops path and git dependencies from being reported
+# as wildcards. A `*` requirement on a registry crate is still an error, and
+# a git dependency is still refused by [sources] below.
+allow-wildcard-paths = true
 deny = [
     # F2 amendment (docs/dependency-intake.md): the `image` crate is
     # deleted from the v0.1 candidate set -- MEDIA-REQ-1/App K B.1 require
@@ -80,6 +93,18 @@ skip = [
     { name = "miniz_oxide", version = "=0.8.9" },
 ]
 
+# OPEN, 2026-12-06. The first real run reported two findings in this
+# section. Neither is silenced here, so the cargo-deny job fails on them
+# until each is settled: both are decisions about a dependency, and those
+# are made by the owner through an intake-scored change request
+# (ARCH-REQ-18), not by a CI fix.
+#   - RUSTSEC-2026-0206: `rustybuzz` 0.20.1, xenon-layout's shaper, was
+#     declared unmaintained by its maintainer (advisory issued 2026-07-12;
+#     an information notice, no vulnerability; no patched version).
+#   - `pin-project-lite` 0.2.17, which `tracing` depends on, was withdrawn
+#     ("yanked") from crates.io; 0.2.19 (2026-12-02) replaces it.
+# docs/decisions/tool-intake-001-cargo-deny.md, "The first real run", has
+# the details and what settling each one would take.
 [advisories]
 version = 2
 db-path = "~/.cargo/advisory-db"

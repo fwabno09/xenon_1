@@ -181,3 +181,76 @@ recorded once, not duplicated here to avoid the two ever drifting apart.
   and ARCH-REQ-12's panic-containment gates (the other two gaps this
   round's audit found) are untouched, left for separate, equally
   well-scoped rounds.
+
+## The first real run (added 2026-12-06)
+
+Everything above records the round that wrote `deny.toml` without the
+tool. The tool has now run once: GitHub Actions run 47585761254 on
+2026-12-06 (`EmbarkStudios/cargo-deny-action@v2`, the `master` line at
+9c8944e, the job took 32 seconds). The job **failed**. Its last line:
+
+```
+advisories FAILED, bans FAILED, licenses ok, sources ok
+```
+
+The run's summary page lists three failed jobs under "Annotations" and
+this one is not among them; the job page shows it failed.
+
+What that run settles from "Not proven" above:
+
+- A real `cargo-deny` read `deny.toml` and reported nothing about the file
+  itself.
+- `licenses ok` and `sources ok`: the allow-list and the registry rule,
+  checked by the tool against the real dependency graph, held.
+
+What it found:
+
+1. **bans: the workspace's own path dependencies count as wildcards.**
+   `wildcards = "deny"` reported every crate that depends on a sibling by
+   path with no version requirement: nine crates, sixteen dependencies
+   (`xenon-core` alone has seven). **Changed**: `allow-wildcard-paths =
+   true`. By cargo-deny's documentation, with that setting path and git
+   dependencies of private crates are no longer reported; every crate of
+   this workspace is private (`publish = false`). Not yet run against the
+   tool.
+2. **advisories: RUSTSEC-2026-0206, `rustybuzz` is unmaintained.**
+   `rustybuzz` 0.20.1 is `xenon-layout`'s shaper (dep-intake-004). The
+   advisory (reported 2026-07-11, issued 2026-07-12) is an information
+   notice: the maintainer has said the crate will get no further fixes.
+   It names no vulnerability and no patched version, and points to
+   `harfrust` as the maintained alternative. **Open.**
+3. **advisories: `pin-project-lite` 0.2.17 is yanked.** It is in the tree
+   only as a dependency of `tracing` 0.1.44 (dep-intake-009); no code of
+   this workspace calls its macro. Its changelog says that 0.2.19
+   (2026-12-02) fixes cases where the macro accepted input it should have
+   rejected, one of which allows a drop guarantee to be violated, and
+   marks releases 0.2.7 to 0.2.18 as yanked for that. crates.io lists
+   0.2.19 as not yanked. **Open.**
+
+Neither open finding is silenced in `deny.toml`, so the job keeps failing
+on them. Each is a decision about a dependency, which this project makes
+through an intake-scored change request (ARCH-REQ-18) and an assessment
+by the owner (REL-REQ-10), not as a side effect of making CI pass. What
+settling each would take:
+
+- `pin-project-lite`: move the lockfile to 0.2.19 (`cargo update -p
+  pin-project-lite --precise 0.2.19`, a new download from crates.io),
+  read the difference between the two versions, and amend dep-intake-009
+  and the `pin-project-lite` entry of `specs/dependencies-v0.1.toml`
+  (version, checksum, the count of `unsafe`). The alternative is an
+  `ignore` entry for `pin-project-lite@0.2.17` with a reason.
+- `rustybuzz`: either an `ignore` entry for RUSTSEC-2026-0206 with a
+  reason (and, if wanted, an expiry date), which accepts the notice for
+  now while the job still fails on any other advisory; or a dependency
+  intake for a replacement shaper. A replacement changes text layout,
+  whose files are among those not to be touched until the fidelity line
+  is integrated (`docs/ENGINEERING.md`, "What is left").
+
+Still not done: `cargo-deny` is not installed on the development machine,
+so no change made to `deny.toml` after that run has been run against the
+tool. The run was of the `master` line. On `main`, when this was written,
+the 55 third-party packages in `Cargo.lock` were the same as there (name,
+version, checksum), `deny.toml` was byte-identical to that run's before
+the change above, and the workspace had two more crates (`xenon-ui`,
+`xenon-viewer`), which declare their dependencies on siblings the same
+way.
