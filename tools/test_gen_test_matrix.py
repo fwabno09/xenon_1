@@ -4,6 +4,10 @@
 Exercises `gen_test_matrix.extract()` (direct function call) against small,
 synthetic, on-disk `.rs` fixtures (via a temp dir), so the real extraction
 logic runs against real file I/O and real regex/lexer code, not a mock.
+`StoredMatrixTestCase` does the same for `generate()` and for the command's
+`--check` / `--write` modes (a temp repository with one crate, a stored
+matrix and a protected list), and `CommandLineTestCase` runs the real
+command once to pin the bytes that reach standard output.
 
 The `format_string_braces_do_not_break_function_span_detection` case is a
 direct regression test for a real bug found during this script's own
@@ -20,6 +24,9 @@ during development).
 Run: python tools/test_gen_test_matrix.py
      (or: python -m unittest tools.test_gen_test_matrix -v from the repo root)
 """
+import contextlib
+import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -242,6 +249,105 @@ class ExtractTestCase(unittest.TestCase):
             "}\n",
         )
         self.assertEqual(g.extract(path), g.extract(path))
+
+
+class StoredMatrixTestCase(unittest.TestCase):
+    """`generate()` and the command's `--check` / `--write` modes against
+    a temp repository: one crate with one citing test, a stored matrix,
+    and optionally a protected list (tools/protected_files.py)."""
+
+    FRESH = b"requirement_id,file,test_fn,line\nDM-REQ-19,crates/a/tests/t.rs,some_test,3\n"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._orig_root = g.ROOT
+        g.ROOT = self.root
+        tests = self.root / "crates" / "a" / "tests"
+        tests.mkdir(parents=True)
+        (tests / "t.rs").write_text(
+            "/// DM-REQ-19: cited.\n#[test]\nfn some_test() {\n    assert!(true);\n}\n",
+            encoding="utf-8",
+        )
+        (self.root / "crates" / "not-a-crate.txt").write_text("ignored", encoding="utf-8")
+        self.stored = self.root / "tools" / "test-matrix.csv"
+        self.stored.parent.mkdir()
+
+    def tearDown(self):
+        g.ROOT = self._orig_root
+        self._tmp.cleanup()
+
+    def protect(self, *paths):
+        listing = self.root / "tools" / "refactor" / "protected-files.txt"
+        listing.parent.mkdir(exist_ok=True)
+        listing.write_text("".join(p + "\n" for p in paths), encoding="utf-8")
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = g.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_csv_has_a_header_one_row_per_citation_and_lf_only(self):
+        text, rows = g.generate()
+        self.assertEqual(text.encode("utf-8"), self.FRESH)
+        self.assertEqual(rows, [("DM-REQ-19", "crates/a/tests/t.rs", "some_test", 3)])
+
+    def test_check_passes_on_a_stored_matrix_that_is_fresh(self):
+        self.stored.write_bytes(self.FRESH)
+        self.assertEqual(self.run_main("--check")[0], 0)
+
+    def test_check_fails_on_a_stale_matrix(self):
+        self.stored.write_bytes(b"requirement_id,file,test_fn,line\n")
+        code, _out, err = self.run_main("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("fix: python tools/gen_test_matrix.py --write", err)
+
+    def test_check_fails_on_the_same_rows_stored_with_crlf(self):
+        """What the first hosted run of the workflow failed on."""
+        self.stored.write_bytes(self.FRESH.replace(b"\n", b"\r\n"))
+        code, _out, err = self.run_main("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("only the line endings differ", err)
+
+    def test_a_stale_matrix_is_excused_while_it_is_protected_and_only_then(self):
+        self.stored.write_bytes(b"requirement_id,file,test_fn,line\n")
+        self.protect("tools/test-matrix.csv")
+        code, out, _err = self.run_main("--check")
+        self.assertEqual(code, 0)
+        self.assertIn("tools/test-matrix.csv is stale, excused", out)
+        self.protect()
+        self.assertEqual(self.run_main("--check")[0], 1)
+
+    def test_write_stores_lf_bytes(self):
+        self.stored.write_bytes(b"old\r\n")
+        self.assertEqual(self.run_main("--write")[0], 0)
+        self.assertEqual(self.stored.read_bytes(), self.FRESH)
+
+    def test_write_refuses_to_change_a_protected_matrix(self):
+        self.stored.write_bytes(b"old\r\n")
+        self.protect("tools/test-matrix.csv")
+        code, _out, err = self.run_main("--write")
+        self.assertEqual(code, 1)
+        self.assertIn("refused", err)
+        self.assertEqual(self.stored.read_bytes(), b"old\r\n")
+
+    def test_a_tree_without_a_citing_test_is_a_failure(self):
+        (self.root / "crates" / "a" / "tests" / "t.rs").write_text("fn helper() {}\n", encoding="utf-8")
+        self.assertEqual(self.run_main("--check")[0], 1)
+
+
+class CommandLineTestCase(unittest.TestCase):
+    def test_standard_output_carries_lf_bytes_on_every_platform(self):
+        """The real command over this repository: text-mode standard
+        output would turn every LF into CR LF on Windows."""
+        done = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "gen_test_matrix.py")],
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(done.stdout.startswith(b"requirement_id,file,test_fn,line\n"))
+        self.assertNotIn(b"\r", done.stdout)
 
 
 if __name__ == "__main__":

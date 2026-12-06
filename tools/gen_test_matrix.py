@@ -69,16 +69,28 @@ would need section-boundary detection this pass does not build. This is
 an intentional false-negative, not a bug: the derived list undercounts
 such sections rather than guessing their extent.
 
-Usage: python3 tools/gen_test_matrix.py > test-matrix-candidate.csv
+Usage: python tools/gen_test_matrix.py --check   compare tools/test-matrix.csv with a fresh run
+       python tools/gen_test_matrix.py --write   replace tools/test-matrix.csv
+       python tools/gen_test_matrix.py           the CSV on standard output
 (cwd-independent: the crate walk is anchored to this script's location)
+
+The CSV is UTF-8 with LF line endings on every platform (tools/freshness.py).
+While tools/test-matrix.csv is on the protected list (tools/protected_files.py)
+it cannot be regenerated on this line: `--check` then reports that it is
+stale and passes, and `--write` refuses. Both become strict the moment the
+file leaves that list.
 """
+import argparse
 import csv
+import io
 import re
 import sys
 from pathlib import Path
 
+import freshness
+
 ROOT = Path(__file__).resolve().parent.parent
-CRATES_DIR = ROOT / "crates"
+STORED = "tools/test-matrix.csv"
 
 REQ_ID_RE = re.compile(r"\b([A-Z]{2,10}-(?:REQ|INV)-[0-9]+[a-z]?)\b")
 TEST_ATTR_RE = re.compile(r"^[ \t]*#\[test\][ \t]*$")
@@ -288,9 +300,10 @@ def extract(path: Path):
     return rows
 
 
-def main() -> int:
+def generate():
+    """(the CSV text, its rows) for every crate under ROOT."""
     rows = []
-    for crate_dir in sorted(p for p in CRATES_DIR.iterdir() if p.is_dir()):
+    for crate_dir in sorted(p for p in (ROOT / "crates").iterdir() if p.is_dir()):
         for sub in ("src", "tests"):
             base = crate_dir / sub
             if not base.exists():
@@ -299,15 +312,35 @@ def main() -> int:
                 rows.extend(extract(path))
 
     rows = sorted(set(rows))
-    w = csv.writer(sys.stdout, lineterminator="\n")
+    out = io.StringIO(newline="")
+    w = csv.writer(out, lineterminator="\n")
     w.writerow(["requirement_id", "file", "test_fn", "line"])
     for rid, rel, fn_name, line in rows:
         w.writerow([rid, rel, fn_name, line])
+    return out.getvalue(), rows
 
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--write", action="store_true")
+    args = parser.parse_args(argv)
+
+    text, rows = generate()
     unique_ids = len({r[0] for r in rows})
     print(f"rows: {len(rows)}", file=sys.stderr)
     print(f"unique requirement ids cited: {unique_ids}", file=sys.stderr)
-    return 0 if rows else 1
+    if not rows:
+        return 1
+    if args.check:
+        return freshness.check(
+            STORED, text, "tools/gen_test_matrix.py", root=str(ROOT), excusable=True
+        )
+    if args.write:
+        return freshness.write(STORED, text, root=str(ROOT))
+    freshness.emit(text)
+    return 0
 
 
 if __name__ == "__main__":

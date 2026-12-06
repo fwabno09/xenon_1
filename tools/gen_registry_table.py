@@ -3,12 +3,21 @@
 Same no-drift discipline as gen_registry.py: the CSV is the input,
 this rendering is a projection; docs CI diffs a fresh run against the
 checked-in appendix/appB-registry-table.tex.
+
+Usage: python tools/gen_registry_table.py --check    compare the stored table with a fresh run
+       python tools/gen_registry_table.py [--write]  replace the stored table
+
+The table is UTF-8 with LF line endings on every platform, and a table
+that is already fresh is not written again (tools/freshness.py).
 """
-import csv, sys
+import argparse, csv, sys
 from pathlib import Path
+
+import freshness
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "tools" / "registry.csv"
-DST = ROOT / "appendix" / "appB-registry-table.tex"
+STORED = "appendix/appB-registry-table.tex"
 
 def esc(s):
     for a, b in [("\\", "\\textbackslash{}"), ("&", "\\&"), ("%", "\\%"),
@@ -17,8 +26,10 @@ def esc(s):
         s = s.replace(a, b)
     return s
 
-def main():
-    rows = list(csv.DictReader(open(SRC, newline="")))
+def generate(src=SRC):
+    """(the LaTeX text, the number of rows) for the registry at `src`."""
+    with open(src, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
     out = []
     out.append("% AUTO-GENERATED from tools/registry.csv by tools/gen_registry_table.py -- do not edit by hand\n")
     out.append("\\section{Full registry table (v1.9, generated)}\n")
@@ -33,8 +44,19 @@ def main():
         prev_prefix = prefix
         out.append(f'{esc(r["id"])} & {esc(r["title"])} & {esc(r["source"])} & {esc(r["test_family"])} & {esc(r["phase"])} & {esc(r["gate"])} \\\\\n')
     out.append("\\end{longtable}}\n")
-    DST.write_text("".join(out))
-    print(f"wrote {DST} ({len(rows)} rows)")
+    return "".join(out), len(rows)
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--write", action="store_true")
+    args = parser.parse_args(argv)
+    text, n = generate()
+    print(f"rows: {n}", file=sys.stderr)
+    if args.check:
+        return freshness.check(STORED, text, "tools/gen_registry_table.py")
+    return freshness.write(STORED, text)
 
 if __name__ == "__main__":
     sys.exit(main())
