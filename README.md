@@ -39,14 +39,16 @@ target/release/xenon-viewer [FILE.pptx] [--port N] [--open]
 ## The checks a change has to pass
 
 ```
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+python tools/check_fmt.py
+python tools/check_clippy.py
 cargo test --workspace --no-fail-fast
 python tools/check_code_size.py
 ```
 
-Two of these are not yet green on every file, and `docs/ENGINEERING.md`
-says exactly which files and why. The others in CI
+The first two are `cargo fmt --check` and `cargo clippy --workspace
+--all-targets -- -D warnings` with one exception: a listed set of files
+that may not be touched yet is left out, and every run says what it left
+out. `docs/ENGINEERING.md` says which files and why. The other jobs in CI
 (`.github/workflows/ci.yml`) are described there, job by job.
 
 ## Where to read next

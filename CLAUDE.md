@@ -75,9 +75,10 @@ The specs are the contract; the code follows them, never the other way around.
   string-contains assertions on golden artifacts.
 - Rustdoc on public items cites the requirement ID it implements.
 - **Registry discipline**: never invent or renumber REQ IDs. The enumeration
-  lives in `appendix/appB.tex`; `tools/gen_registry.py` +
-  `tools/gen_registry_table.py` regenerate `tools/registry.csv` and the
-  rendered table. Edit the appendix, regenerate, commit all three together.
+  lives in `appendix/appB.tex`; `python tools/gen_registry.py --write` +
+  `python tools/gen_registry_table.py --write` regenerate
+  `tools/registry.csv` and the rendered table (CI runs both with
+  `--check`). Edit the appendix, regenerate, commit all three together.
 - Worked-example arithmetic in App K (B.15, B.44, B.48, B.53, B.76 …) doubles
   as unit-test vectors — transcribe those numbers into tests verbatim.
 
@@ -94,12 +95,22 @@ The specs are the contract; the code follows them, never the other way around.
 
 ## Commands
 
-- `cargo build` · `cargo test` · `cargo fmt --check` ·
-  `cargo clippy -- -D warnings` (lint set hardens in W1 per SPEC-02/21).
+- `cargo build` · `cargo test --workspace --no-fail-fast`.
+- `python tools/check_fmt.py` · `python tools/check_clippy.py` -- these
+  are `cargo fmt --check` and `cargo clippy --workspace --all-targets --
+  -D warnings`, leaving out the protected files (next item) and printing
+  what they left out. Never format the whole workspace (`cargo fmt`,
+  `cargo fmt --all`): `python tools/refactor/fmt_safe.py <path prefix>`
+  formats what may be formatted.
 - `python tools/check_code_size.py` -- no file over 1,000 lines, no
   function over 100 lines of code. `docs/ENGINEERING.md` has the rules,
   the layout of the crates, and which files must not be touched until
   the fidelity line is integrated.
+- `python -m unittest discover -s tools -p "test_*.py"` -- the tests of
+  the scripts under `tools/`.
+- CI is `.github/workflows/ci.yml`: every push to `main` and every pull
+  request. Its header says, job by job, what has and has not been seen
+  to run on GitHub; keep that true when you change it.
 
 ## W1–W4 ticket digest (from plan/plan.tex; PROGRESS.md tracks status)
 

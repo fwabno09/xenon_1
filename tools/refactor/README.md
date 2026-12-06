@@ -14,8 +14,8 @@ discard what they did before running another.
 | `modsplit.py` | Splits one module file into itself plus submodule files from a *plan* (item or line range -> submodule), then runs `cargo check` in a loop and settles visibility (`pub(super)`), each file's imports, and the parent's re-exports from the compiler's own messages. Ends by checking that every item of the original is present. |
 | `modsplit2.py` | The same, plus sharing out one large `impl T { .. }` among the submodules and moving an in-file `mod tests { .. }` to `<module>/tests/`. |
 | `doclinks.py` | After a split: repoints the doc links the move left dangling, from rustdoc's own list of unresolved links. |
-| `fmt_safe.py` | rustfmt, one file at a time on standard input, for every tracked Rust file **except** those in `protected-files.txt`. |
-| `protected-files.txt` | The files the unmerged `fidelity/vertical-glyph-fit` line also changed (`git diff --name-only $(git merge-base HEAD fidelity/vertical-glyph-fit) fidelity/vertical-glyph-fit`). Nothing here may alter one of them until the two lines are integrated; regenerate or empty the list then. |
+| `fmt_safe.py` | rustfmt, one file at a time on standard input, for every tracked Rust file **except** those in `protected-files.txt`. The matching check is `tools/check_fmt.py`. |
+| `protected-files.txt` | The files the unmerged `fidelity/vertical-glyph-fit` line also changed (`git diff --name-only $(git merge-base HEAD fidelity/vertical-glyph-fit) fidelity/vertical-glyph-fit`). Nothing here may alter one of them until the two lines are integrated; regenerate or empty the list then. CI reads this list (through `tools/protected_files.py`): its format, clippy and test-matrix checks leave out exactly these files, so emptying the list is also what ends that exception (`docs/ENGINEERING.md`, "What CI leaves out until then"). |
 
 ## A plan
 

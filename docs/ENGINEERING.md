@@ -11,9 +11,11 @@ says how the source is organised and which rules a change has to keep.
 | No source file over **1,000 lines**; no function over **100 lines of code** | `python tools/check_code_size.py` (CI job `code-size`). Lines of code are counted as `clippy::too_many_lines` counts them. |
 | The **GUI is decoupled** from everything else | The page lives in `crates/xenon-ui`, a crate with no dependencies. `crates/xenon-core/tests/layer_check.rs` fails if it gains one, or if anything but `xenon-viewer` depends on it. See `docs/decisions/arch-001-ui-crate.md`. |
 | Crates only depend **downward** (opc ← model ← layout ← raster; core on top; cli, ffi, wasm, viewer are leaves) | `layer_check.rs` (ARCH-REQ-1/6). |
-| One formatting, the default rustfmt | `cargo fmt --check` (see "What is left" for the files that do not pass yet, and why). |
-| No `unsafe` outside `xenon-ffi`; no `unwrap`/`expect` in crate code; no unordered collections or wall clock in the engine | `[workspace.lints]` in `Cargo.toml`, `clippy.toml`. |
-| The build and every test are green at every commit | `cargo test --workspace --no-fail-fast`. |
+| One formatting, the default rustfmt | `python tools/check_fmt.py` (CI job `rust`): `cargo fmt --check`, leaving out the protected files (see "What CI leaves out until then"). |
+| No `unsafe` outside `xenon-ffi`; no `unwrap`/`expect` in crate code; no unordered collections or wall clock in the engine | `[workspace.lints]` in `Cargo.toml`, `clippy.toml`, and `python tools/check_clippy.py` (CI job `rust`): clippy over every crate and target with a warning counted as a failure, leaving out the warnings inside protected files. |
+| The build and every test are green at every commit | `cargo test --workspace --no-fail-fast` (CI job `rust`). |
+| The requirement registry and the test matrix are generated, never edited by hand | `python tools/gen_registry.py --check`, `python tools/gen_registry_table.py --check`, `python tools/gen_test_matrix.py --check` (CI jobs `registry-freshness`, `test-matrix-freshness`). |
+| The gates are tested themselves | `python -m unittest discover -s tools -p "test_*.py"` (CI job `tool-tests`). |
 | The app never waits on a picture to make an edit | The server holds the engine only for edits and questions; every picture is a *job* (`Engine::render_job`, `lift_job`, `preview_job`) made under the lock and drawn outside it. See `crates/xenon-core/src/engine/jobs.rs`. |
 | What the stage shows is the engine's pixels, also while a shape is dragged | The page has no drawing surface (`crates/xenon-ui/tests/invariants.rs`); a held shape is the engine's own picture of it, moved. See `docs/decisions/arch-002-live-drag.md`. |
 
@@ -84,6 +86,47 @@ the files over 1,000 lines, 34 of the functions over 100, the 15 files
 `cargo fmt --check` still lists and all 44 remaining clippy findings)
 are done after the two lines are integrated. The list is
 `tools/refactor/protected-files.txt`.
+
+### What CI leaves out until then
+
+CI (`.github/workflows/ci.yml`) runs on every push to `main` and on every
+pull request. Three of its checks would fail on protected files alone,
+which nothing here may fix. They read the list (through
+`tools/protected_files.py`) and leave out exactly what is on it:
+
+| Check | What it leaves out (measured on 2026-12-06) |
+| --- | --- |
+| `tools/check_fmt.py` | the 15 protected files rustfmt would change |
+| `tools/check_clippy.py` | 44 warnings, all of them inside 11 protected files |
+| `tools/gen_test_matrix.py --check` | the stored `tools/test-matrix.csv`, which is on the list itself and out of date: 118 lines stored, 322 generated |
+
+Each run prints what it left out, and on GitHub also shows it as a notice
+on the run's page, so a green run says what it did not check. Nothing
+else is left out: a finding in any other file fails the job, and so does
+an error (as opposed to a warning) in any file.
+
+The registry checks leave nothing out. `appendix/appB.tex` and the two
+files generated from it are on the list as well, so none of them changes
+here and the three stay in step.
+
+The exception ends with the list. As part of integrating the two lines:
+empty `tools/refactor/protected-files.txt`, format the files, fix the
+clippy findings, and run `python tools/gen_test_matrix.py --write`. From
+the commit that empties the list the three checks hold for every file,
+with no change to the workflow.
+
+### The dependency check is red, and nothing hides it
+
+One CI job is expected to fail: `cargo-deny`. Its first run on GitHub
+(2026-12-06) reported two findings about dependencies, and neither is
+silenced. `rustybuzz`, the text shaper, was declared unmaintained by its
+maintainer (RUSTSEC-2026-0206). `pin-project-lite` 0.2.17, which `tracing`
+depends on, was withdrawn from crates.io; 0.2.19 replaces it. Each is
+settled by a decision about that dependency, not by a change to CI.
+`docs/decisions/tool-intake-001-cargo-deny.md`, "The first real run", says
+what each would take.
+
+### The rest
 
 Everything else is being worked down, largest first: the remaining large
 modules of `xenon-core` and `xenon-model`, the long functions (most of

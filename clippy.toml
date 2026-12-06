@@ -1,8 +1,9 @@
 # ARCH-REQ-18 determinism lints (SPEC-02 section "Cross-cutting mechanisms";
-# CI rule ARCH-REQ-17c). Effective when CI runs `cargo clippy -- -D warnings`
-# with clippy::disallowed_types / clippy::disallowed_methods denied.
-# NOTE: the clippy component is not yet installed on this machine (see
-# docs/PROGRESS.md); this config is unverified until a real clippy run.
+# CI rule ARCH-REQ-17c). clippy reports a use of one of these as a warning
+# (clippy::disallowed_types / clippy::disallowed_methods). The gate is
+# `python tools/check_clippy.py` (CI job `rust`), where a warning fails the
+# job unless it is inside a file of tools/refactor/protected-files.txt
+# (docs/ENGINEERING.md, "What CI leaves out until then").
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "ARCH-REQ-18: unordered iteration must never reach an output path; use BTreeMap or another approved ordered structure" },
     { path = "std::collections::HashSet", reason = "ARCH-REQ-18: use BTreeSet or another approved ordered structure" },

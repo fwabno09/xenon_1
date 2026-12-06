@@ -43,16 +43,25 @@ not cover them.
 The other checks a change has to pass:
 
 ```
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+python tools/check_fmt.py
+python tools/check_clippy.py
 python tools/check_code_size.py
 ```
 
-Two of these are not yet green on every file. `docs/ENGINEERING.md` says
-which files, and why they may not be touched yet (they are listed in
-`tools/refactor/protected-files.txt`). Do not format the whole workspace:
+The first two are `cargo fmt --check` and `cargo clippy --workspace
+--all-targets -- -D warnings`, except that they leave out the files listed
+in `tools/refactor/protected-files.txt`. Those files may not be touched
+yet (`docs/ENGINEERING.md` says why), so neither check can ask for them to
+be fixed; each run prints what it left out. The plain cargo commands
+report those files as well. Do not format the whole workspace:
 `python tools/refactor/fmt_safe.py <path prefix> ...` formats the Rust
 files under the paths you give it and leaves the protected ones alone.
+
+The scripts under `tools/` have tests of their own, and CI runs them too:
+
+```
+python -m unittest discover -s tools -p "test_*.py"
+```
 
 ## 3. What to read first
 
@@ -79,8 +88,11 @@ Every normative statement in the suite has an id (`IO-REQ-7`, `VV-INV-1`,
 
 - Never invent or renumber an id. To add one, edit `appendix/appB.tex`,
   regenerate `tools/registry.csv` and the rendered table with
-  `tools/gen_registry.py` and `tools/gen_registry_table.py`, and commit
-  the three together.
+  `python tools/gen_registry.py --write` and
+  `python tools/gen_registry_table.py --write`, and commit the three
+  together. CI runs both with `--check`. (For now all three files are on
+  the protected list, so a new id has to wait for the integration that
+  list is waiting for; `--write` refuses to change a protected file.)
 - A change to what the engine does (anything under `crates/*/src/`) cites
   the ids it implements or amends in the pull request, and updates the
   spec text and the Appendix B rows in the same pull request (DEV-REQ-2).
@@ -90,7 +102,11 @@ Every normative statement in the suite has an id (`IO-REQ-7`, `VV-INV-1`,
 - Tests bind requirements by citing their ids in a doc comment or an
   adjacent comment. `tools/gen_test_matrix.py` derives
   `tools/test-matrix.csv` from those citations, and CI compares the
-  checked-in file with a fresh run.
+  checked-in file with a fresh run
+  (`python tools/gen_test_matrix.py --check`). For now the checked-in
+  file is on the protected list and out of date: CI reports that and
+  does not fail on it, and the file is regenerated (`--write`) when it
+  leaves the list.
 
 ## 5. Tests come with the change
 

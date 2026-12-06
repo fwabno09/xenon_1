@@ -1,6 +1,6 @@
 # W1 lint baseline (SPEC-02 / SPEC-21). Default rustfmt style; deliberate pins only.
-# NOTE: rustfmt component is not yet installed on this machine (see
-# docs/PROGRESS.md); this config is exercised the first time `cargo fmt --check`
-# actually runs. Do not claim the fmt gate green until then.
+# The gate is `python tools/check_fmt.py` (CI job `rust`): `cargo fmt --check`
+# for every file except those in tools/refactor/protected-files.txt, which
+# may not be reformatted yet (docs/ENGINEERING.md, "What is left").
 edition = "2021"
 newline_style = "Unix"
