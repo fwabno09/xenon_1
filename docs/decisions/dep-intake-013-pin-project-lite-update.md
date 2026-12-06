@@ -165,9 +165,15 @@ development machine (Windows). The commit that adds this note states the
 result of the whole test suite and of every CI job's commands, run on
 that machine in a clean checkout.
 
-Not verified: cargo-deny itself has not been run on this lockfile. It is
-not installed on the development machine, so the next hosted run is the
-test that the yank finding is gone.
+Not verified when this note was written: cargo-deny itself had not been
+run on this lockfile. It is not installed on the development machine, so
+the next hosted run was the test that the yank finding is gone.
+
+Added 2026-12-06, after that run (GitHub Actions run 47705222723, `main`
+at 4b1b96d, the commit that carries this update): cargo-deny 0.22.2
+printed `advisories ok, bans ok, licenses ok, sources ok` for this
+lockfile, so the yank finding is gone. The same run built the workspace
+with 0.2.19 on Linux and ran its tests: 3,456 passed, none failed.
 
 `docs/PROGRESS.md` is not updated: it is one of the files not to be
 touched until the fidelity line is integrated (`docs/ENGINEERING.md`).

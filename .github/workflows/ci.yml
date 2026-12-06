@@ -12,10 +12,10 @@
 #   (b) cargo-deny licence/bans/advisories/sources — deny.toml (workspace
 #                                     root) + cargo-deny-action (tool-intake-001,
 #                                     docs/decisions/tool-intake-001-cargo-deny.md).
-#                                     The one hosted run of that job failed
-#                                     on three findings. Each is answered
-#                                     in this revision, and none of the
-#                                     answers has been run against the tool
+#                                     The first hosted run of that job
+#                                     failed on three findings. Each was
+#                                     answered, and in the second run the
+#                                     tool passed all four of its checks
 #                                     (see STATUS below).
 #                                     tools/check_deny.py runs first in the
 #                                     same job: deny.toml parses, and every
@@ -132,8 +132,12 @@
 # change for that.
 #
 # STATUS — what has, and what has not, been seen to work on GitHub itself.
-# ONE run of this workflow exists: run 47585761254 (2026-12-06 UTC), from a
-# push to `master` at 9c8944e, with the file as it was at that commit.
+# Two runs are recorded here, both of 2026-12-06 (UTC). Every push to
+# `main` starts another; a later run belongs here when it shows something
+# these two did not.
+#
+# Run 47585761254, from a push to `master` at 9c8944e, with the file as it
+# was at that commit:
 #   passed   `corpus-manifest-check`, and no other job.
 #   failed   `rust`, at its first step (`cargo fmt --check`), so its clippy,
 #            build and test steps did not run; `registry-freshness` and
@@ -143,44 +147,67 @@
 #            sources ok" (the run's summary page does not list this job
 #            among its errors; the job's own page shows it failed).
 #   skipped  `dco-check` and `pr-requirement-id`: it was a push.
-# That run is what this revision answers.
+# The rework of this file, and of the gates behind it, answers that run.
 #
-# `cargo-deny` IS THE JOB TO WATCH. That run found three things in it, and
-# each is answered in this revision:
-#   bans        the workspace's own path dependencies were counted as
-#               wildcards: `allow-wildcard-paths` in deny.toml;
-#   advisories  `pin-project-lite` 0.2.17 had been withdrawn from
-#               crates.io: the lockfile has 0.2.19
-#               (docs/decisions/dep-intake-013-pin-project-lite-update.md);
-#   advisories  `rustybuzz` was declared unmaintained (RUSTSEC-2026-0206):
-#               accepted in deny.toml until the fidelity line is
-#               integrated, and no longer (tools/check_deny.py;
-#               docs/decisions/tool-intake-001-cargo-deny.md).
-# The last two are decisions about a dependency (ARCH-REQ-18, REL-REQ-10);
-# the owner made both on 2026-12-06. None of the three answers has been
-# run against cargo-deny, which is not installed on the development
-# machine: they rest on its documentation and on what crates.io lists. A
-# run of this revision is their test. If the job is red, its log names the
-# finding; the advisory database changes daily, so a new finding can
-# appear with no change here.
+# Run 47705222723, from a push to `main` at 4b1b96d: the first run of the
+# reworked file, and the first to build and test the root workspace on
+# Linux. (The commit that recorded it here changed comments only.) Its
+# conclusion was success, after 2 min 11 s. From each job's own log:
+#   passed   `rust`: check_fmt.py excused 15 protected files and found
+#            every other file formatted; check_clippy.py excused 44
+#            warnings in 11 protected files and found nothing else; the
+#            build; the tests: 3,456 passed, 0 failed, 0 ignored, in 174
+#            result sets. Each of those numbers is also what the Windows
+#            development machine gives in a clean checkout of that tree.
+#            `cargo-deny`: check_deny.py named the one accepted advisory;
+#            then cargo-deny 0.22.2, which the action installed, printed
+#            "advisories ok, bans ok, licenses ok, sources ok" and no
+#            warning. That was the first run against the tool of the
+#            three answers to the first run's findings:
+#              bans        the workspace's own path dependencies were
+#                          counted as wildcards: `allow-wildcard-paths`
+#                          in deny.toml;
+#              advisories  `pin-project-lite` 0.2.17 had been withdrawn
+#                          from crates.io: the lockfile has 0.2.19
+#                          (docs/decisions/dep-intake-013-pin-project-lite-update.md);
+#              advisories  `rustybuzz` was declared unmaintained
+#                          (RUSTSEC-2026-0206): accepted in deny.toml
+#                          until the fidelity line is integrated, and no
+#                          longer (tools/check_deny.py;
+#                          docs/decisions/tool-intake-001-cargo-deny.md).
+#            The last two are decisions about a dependency (ARCH-REQ-18,
+#            REL-REQ-10); the owner made both on 2026-12-06.
+#            `registry-freshness`: both files fresh, 324 rows each.
+#            `test-matrix-freshness`: stale and excused, 118 lines stored
+#            against 322 generated.
+#            `tool-tests`: 181 tests.
+#            `corpus-manifest-check`: 57 tests, and 10 fixtures validated.
+#            `code-size`: exit 0 and no output. By the script's rules that
+#            means it found over a limit exactly the 127 items its
+#            baseline lists (38 files, 89 functions), none of them grown.
+#   skipped  `dco-check` and `pr-requirement-id`: it was a push.
+# The run's summary page carried four notices, one for each thing a gate
+# excused or accepted: rustfmt, clippy, the test matrix, the advisory.
+# What the seven jobs ran on: `ubuntu-latest` was the image ubuntu-26.04
+# (20261129.15.1); rustup installed 1.97.1 for x86_64-unknown-linux-gnu
+# from rust-toolchain.toml; setup-python gave CPython 3.12.16. Each job's
+# token had `Contents: read` and `Metadata: read` and no other permission
+# (`permissions:` below asks for the first).
 #
-# As of the commit that made the changes below, NONE of them has run on a
-# hosted runner:
-#   - the triggers (`main` instead of `master`, `workflow_dispatch`), the
-#     `permissions` block, the `timeout-minutes` bounds, the `!cancelled()`
-#     step conditions, actions/checkout@v7 and actions/setup-python@v7;
-#   - tools/check_fmt.py and tools/check_clippy.py, and everything in the
-#     `rust` job after them: no run of this project has yet built or tested
-#     the root workspace on Linux;
-#   - the `--check` form of the three freshness commands, the `tool-tests`
-#     job, and the `code-size` job (added after that run);
-#   - the changes to deny.toml and to the lockfile (above), the
-#     tools/check_deny.py step, and the `env:` settings for disk space.
-# What stands behind them instead: on the Windows development machine, in a
-# clean checkout of this revision (tracked files only, the bytes git
-# stores) and with the `env:` settings below, every command of every
-# push-triggered job passes. The one thing not run there is the cargo-deny
-# action itself: that tool is not installed on that machine.
+# What neither run showed, the second being green and both being pushes:
+#   - a gate of the reworked file turning a job red on GitHub. That each
+#     one fails when it should is shown by its tests (tools/test_*.py,
+#     which that run executed on Linux) and, for cargo-deny, by the first
+#     run;
+#   - a step running after an earlier step of its job failed (the
+#     `!cancelled()` conditions), or a `timeout-minutes` bound ending a
+#     job;
+#   - the "Run workflow" button (`workflow_dispatch`);
+#   - anything on a pull request (next paragraph).
+# The advisory database changes daily, so `cargo-deny` can turn red with
+# no change here; its log names the finding. cargo-deny is not installed
+# on the development machine, so a change to deny.toml or to the lockfile
+# meets the tool only on GitHub.
 # The two pull-request jobs have never run at all: no pull request event
 # has reached this repository. `pr-requirement-id` specifically has an
 # untested seam: `${{ github.event.pull_request.body }}` may be null
@@ -191,8 +218,8 @@
 # citation" (fails the gate on an engine diff, same as any other missing
 # citation), but that specific GitHub Actions env-var-unset-vs-empty
 # behavior is asserted from documentation, not from a run.
-# Whoever sees a run of this revision: replace the list above with what
-# that run showed.
+# Whoever sees a later run show one of those things, or show otherwise
+# than is written here: bring this block up to date.
 #
 # WHY `main` AND NOT `master`: `main` is the repository's default branch and
 # the branch SPEC-21 DEV-REQ-10 names as the protected one. For a push,
@@ -239,8 +266,10 @@ env:
   # tests run. Measured on the Windows development machine, from an empty
   # target directory: the clippy, build and test steps left 6.4 GiB of build
   # output with the two settings; build and test alone had left 14.6 GiB
-  # without them. How much room a hosted runner has was not measured; the
-  # `rust` job's last step prints it.
+  # without them. On the hosted runner of run 47705222723 the same three
+  # steps left 4.6G (`du -sh target`), on a disk of 145G with 85G free
+  # afterwards (`df -h .`). The `rust` job's last step prints both on
+  # every run.
   #
   # A hosted runner starts from an empty target directory every time, so the
   # incremental-compilation cache is written and never read.
@@ -249,11 +278,12 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 # `timeout-minutes` on each job is a bound for a run that hangs, not a
-# duration budget: DEV-REQ-10's "stated duration budget" needs timings from
-# hosted runners, and there are none yet. (Measured on the Windows
-# development machine, from an empty target directory, with the settings
-# above: the clippy step 80 s, `cargo build --workspace` 64 s,
-# `cargo test --workspace` 305 s.)
+# duration budget: DEV-REQ-10's "stated duration budget" is not stated
+# yet. One hosted run's timings are recorded here (47705222723): the
+# run took 2 min 11 s; in the `rust` job the clippy step took 16 s,
+# `cargo build --workspace` 14 s and `cargo test --workspace` 77 s.
+# (Measured on the Windows development machine, from an empty target
+# directory, with the settings above: 80 s, 64 s and 305 s.)
 jobs:
   rust:
     name: fmt + clippy + build + test (pinned toolchain)

@@ -14,21 +14,27 @@
 # crates/xenon-core/tests/license_gate.rs cross-checks this file against
 # specs/dependencies-v0.1.toml on every `cargo test --workspace` run, so a
 # future dependency intake that introduces a new licence family must update
-# both files in the same commit or that test (today) / `cargo deny` itself
-# (once the tool is actually installed in CI) fails closed. Legacy
+# both files in the same commit or that test (on every `cargo test`) /
+# `cargo deny` itself (in CI) fails closed. Legacy
 # slash-separated licence fields some older crates use (e.g. version_check
 # 0.9.5's own "MIT/Apache-2.0", pre-dating the " OR " SPDX convention)
 # parse to the same identifiers already listed here.
 #
-# What a real run has shown. One exists: GitHub Actions run 47585761254
-# (2026-12-06, cargo-deny-action@v2, the `master` line at 9c8944e, this file
-# as it then was). The tool read the file; `licenses` and `sources` passed;
-# `bans` failed on the workspace's own path dependencies (changed since: see
+# What real runs have shown. Two are recorded here, both GitHub Actions
+# runs of 2026-12-06 with cargo-deny-action@v2.
+# Run 47585761254 (the `master` line at 9c8944e, this file as it then
+# was): the tool read the file; `licenses` and `sources` passed; `bans`
+# failed on the workspace's own path dependencies (changed since: see
 # allow-wildcard-paths under [bans]); `advisories` failed on two findings,
-# both settled since (see [advisories]). cargo-deny is not installed on the
-# development machine, so what was changed after that run has not been run
-# against the tool: the next hosted run is its test. The record is
-# docs/decisions/tool-intake-001-cargo-deny.md, "The first real run".
+# both settled since (see [advisories]).
+# Run 47705222723 (`main` at 4b1b96d, cargo-deny 0.22.2), the first with
+# allow-wildcard-paths, with the `ignore` entry below and with a lockfile
+# that has no withdrawn release: "advisories ok, bans ok, licenses ok,
+# sources ok", and no warning.
+# cargo-deny is not installed on the development machine, so a change to
+# this file meets the tool only on GitHub. The record is
+# docs/decisions/tool-intake-001-cargo-deny.md, "The first real run" and
+# "The second run".
 # tools/check_deny.py checks, without the tool, that this file parses and
 # that everything it accepts has a reason and a record.
 # The licence allow-list is also enforced without the tool, on every
@@ -75,8 +81,9 @@ wildcards = "deny"
 # crates that had such a dependency. Every crate of this workspace is
 # private (`publish = false`, from [workspace.package]), and for private
 # crates this setting stops path and git dependencies from being reported
-# as wildcards. A `*` requirement on a registry crate is still an error, and
-# a git dependency is still refused by [sources] below.
+# as wildcards (the second run: `bans ok`). A `*` requirement on a registry
+# crate is still an error, and a git dependency is still refused by
+# [sources] below.
 allow-wildcard-paths = true
 deny = [
     # F2 amendment (docs/dependency-intake.md): the `image` crate is

@@ -139,9 +139,11 @@ also as a notice, like the three checks above. The record is
 `docs/decisions/tool-intake-001-cargo-deny.md`, "The first real run".
 
 cargo-deny itself is not installed on the development machine, so what
-the tool makes of these changes shows only on GitHub. The workflow's
-header (`.github/workflows/ci.yml`, STATUS) records what has been seen
-there.
+the tool makes of a change shows only on GitHub. It passed there on the
+first run after these changes (2026-12-06, the first run of CI on
+`main`, in which every job passed). The workflow's header
+(`.github/workflows/ci.yml`, STATUS) records what has been seen there,
+and what has not.
 
 ### The rest
 

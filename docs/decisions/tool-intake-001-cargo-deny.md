@@ -213,8 +213,8 @@ What it found:
    dependencies of private crates are no longer reported; every crate of
    this workspace is private (`publish = false`). By `cargo metadata` on
    `main`: all fifteen workspace crates have an empty `publish` list, and
-   ten of them have path dependencies, eighteen in all. Not yet run
-   against the tool.
+   ten of them have path dependencies, eighteen in all. Run against the
+   tool in the second run (below): `bans ok`.
 2. **advisories: RUSTSEC-2026-0206, `rustybuzz` is unmaintained.**
    `rustybuzz` 0.20.1 is `xenon-layout`'s shaper (dep-intake-004). The
    advisory (reported 2026-07-11, issued 2026-07-12) is an information
@@ -279,14 +279,14 @@ The entry has no expiry date, though cargo-deny offers one: the
 condition is the integration, not a day, and a date would turn the job
 red with no change to the repository.
 
-### Still not done
+### What was still untested when these changes were made
 
-`cargo-deny` is not installed on the development machine, so nothing
-changed after that run has been run against the tool: not
+`cargo-deny` is not installed on the development machine, so none of the
+three changes had been run against the tool when it was made: not
 `allow-wildcard-paths`, not the `ignore` entry, not the lockfile without
-the yanked release. The next hosted run is their test.
-`tools/check_deny.py` shows only that `deny.toml` is valid TOML and keeps
-this project's own rules for it.
+the yanked release. The next hosted run was their test, and it is
+recorded below ("The second run"). `tools/check_deny.py` shows only that
+`deny.toml` is valid TOML and keeps this project's own rules for it.
 
 The run was of the `master` line. On `main`, before the update above, the
 55 third-party packages in `Cargo.lock` were the same as there (name,
@@ -295,3 +295,51 @@ byte-identical to that run's before the changes recorded here. The
 workspace has two more crates than `master` (`xenon-ui`,
 `xenon-viewer`), which declare their dependencies on siblings the same
 way.
+
+## The second run (added 2026-12-06)
+
+GitHub Actions run 47705222723, the same day: a push to `main` at
+4b1b96d. It is the first run of the tool on `main`, and the first with
+the three changes above. The job **passed**, in 51 seconds.
+
+`tools/check_deny.py` ran first and printed the one accepted advisory,
+which the run's summary page shows as a notice. Then the action
+(`EmbarkStudios/cargo-deny-action@v2`, which installed cargo-deny 0.22.2
+and, from `rust-toolchain.toml`, Rust 1.97.1) ran
+`check licenses bans advisories sources`, with `--all-features`, which
+is the action's default, and printed one line:
+
+```
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+cargo-deny printed nothing else: no error, and no warning at the action's
+log level, which is `warn`. (The lines before it in the job's log are
+rustup's, from the action installing the pinned toolchain into its
+container. One of them begins `error:` and says that the toolchain
+`rust-toolchain.toml` names is not installed; rustup installs it in the
+lines that follow.)
+
+What that settles, by the tool:
+
+- **bans.** With `allow-wildcard-paths = true` the workspace's own path
+  dependencies are not reported.
+- **advisories, the yanked release.** With `pin-project-lite` at 0.2.19
+  the tool reports no yanked release in `Cargo.lock`, and `yanked` is
+  still `"deny"`.
+- **advisories, RUSTSEC-2026-0206.** With the `ignore` entry the advisory
+  does not fail the job. The tool's documentation says an `ignore` entry
+  that matches nothing is reported as a warning; none was printed.
+- **licenses, sources.** They passed, as in the first run.
+
+What it does not settle:
+
+- The advisory database changes daily. `advisories ok` says what the
+  database held when the job ran (2026-12-06, 21:40 UTC); the job can
+  turn red later with no change to this repository.
+- `cargo-deny` is still not installed on the development machine. A
+  change to `deny.toml` or to `Cargo.lock` meets the tool only on GitHub;
+  before that, `tools/check_deny.py` and
+  `crates/xenon-core/tests/license_gate.rs` are what check it.
+- The decision about `rustybuzz` is open again when the fidelity line is
+  integrated, as recorded above.

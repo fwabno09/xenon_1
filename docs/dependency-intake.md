@@ -129,7 +129,10 @@
 > unmaintained; no vulnerability is reported) is accepted in `deny.toml`
 > until the fidelity line is integrated, when it has to be decided again;
 > `tools/check_deny.py` enforces that. Numbers 011 and 012 under
-> `docs/decisions/` are proposals that were not adopted.
+> `docs/decisions/` are proposals that were not adopted. With both in
+> place the `cargo-deny` job passed on its next run, the first on `main`
+> (run 47705222723, the same day): "advisories ok, bans ok, licenses ok,
+> sources ok".
 
 ## The rule
 
