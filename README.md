@@ -57,4 +57,6 @@ says exactly which files and why. The others in CI
   and how they are enforced, and what is still to do.
 - `docs/decisions/` -- one record per decision: dependencies, fonts,
   media formats, architecture.
-- `SECURITY.md`, `NOTICE`.
+- `CONTRIBUTING.md` -- how to send a change: the tests, the requirement
+  IDs, the sign-off.
+- `SECURITY.md`, `LICENSE`, `NOTICE`.
