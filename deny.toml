@@ -24,11 +24,13 @@
 # (2026-12-06, cargo-deny-action@v2, the `master` line at 9c8944e, this file
 # as it then was). The tool read the file; `licenses` and `sources` passed;
 # `bans` failed on the workspace's own path dependencies (changed since: see
-# allow-wildcard-paths under [bans]); `advisories` failed on two findings
-# that are still open (see [advisories]). cargo-deny is not installed on the
+# allow-wildcard-paths under [bans]); `advisories` failed on two findings,
+# both settled since (see [advisories]). cargo-deny is not installed on the
 # development machine, so what was changed after that run has not been run
 # against the tool: the next hosted run is its test. The record is
 # docs/decisions/tool-intake-001-cargo-deny.md, "The first real run".
+# tools/check_deny.py checks, without the tool, that this file parses and
+# that everything it accepts has a reason and a record.
 # The licence allow-list is also enforced without the tool, on every
 # `cargo test`, by license_gate.rs, from the data in
 # specs/dependencies-v0.1.toml.
@@ -93,24 +95,34 @@ skip = [
     { name = "miniz_oxide", version = "=0.8.9" },
 ]
 
-# OPEN, 2026-12-06. The first real run reported two findings in this
-# section. Neither is silenced here, so the cargo-deny job fails on them
-# until each is settled: both are decisions about a dependency, and those
-# are made by the owner through an intake-scored change request
-# (ARCH-REQ-18), not by a CI fix.
+# The first real run reported two findings in this section. Both were
+# settled on 2026-12-06, each by the owner's decision about that dependency
+# (ARCH-REQ-18, REL-REQ-10):
+#   - `pin-project-lite` 0.2.17, which `tracing` depends on, had been
+#     withdrawn ("yanked") from crates.io. The lockfile now has 0.2.19
+#     (docs/decisions/dep-intake-013-pin-project-lite-update.md). Nothing
+#     is ignored for it, and `yanked` stays at "deny".
 #   - RUSTSEC-2026-0206: `rustybuzz` 0.20.1, xenon-layout's shaper, was
 #     declared unmaintained by its maintainer (advisory issued 2026-07-12;
-#     an information notice, no vulnerability; no patched version).
-#   - `pin-project-lite` 0.2.17, which `tracing` depends on, was withdrawn
-#     ("yanked") from crates.io; 0.2.19 (2026-12-02) replaces it.
-# docs/decisions/tool-intake-001-cargo-deny.md, "The first real run", has
-# the details and what settling each one would take.
+#     an information notice, no vulnerability; no patched version). It is
+#     accepted below until the fidelity line is integrated, and no longer:
+#     a replacement changes text layout, whose files are not to be touched
+#     before then, and tools/check_deny.py fails on this entry once
+#     tools/refactor/protected-files.txt is empty.
+#     docs/decisions/tool-intake-001-cargo-deny.md, "The first real run",
+#     is the record.
+# Every entry of `ignore` is a table with a `reason`, and is named by a
+# file under docs/decisions/ (tools/check_deny.py, CI job `cargo-deny`).
+# Keep each entry on one line: cargo-deny reads the file as TOML, where an
+# inline table may not span lines.
 [advisories]
 version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz is unmaintained; the advisory reports no vulnerability. Replacing the shaper changes text layout, in files not to be touched until the fidelity line is integrated; to be decided again then (docs/decisions/tool-intake-001-cargo-deny.md)" },
+]
 
 [sources]
 unknown-registry = "deny"

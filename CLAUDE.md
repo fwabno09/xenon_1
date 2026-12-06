@@ -106,6 +106,10 @@ The specs are the contract; the code follows them, never the other way around.
   function over 100 lines of code. `docs/ENGINEERING.md` has the rules,
   the layout of the crates, and which files must not be touched until
   the fidelity line is integrated.
+- `python tools/check_deny.py` -- run it after touching `deny.toml`: the
+  file parses, and every finding it tells cargo-deny to overlook has a
+  reason and a record under `docs/decisions/`. A dependency's version
+  changes only through an intake record (`docs/dependency-intake.md`).
 - `python -m unittest discover -s tools -p "test_*.py"` -- the tests of
   the scripts under `tools/`.
 - CI is `.github/workflows/ci.yml`: every push to `main` and every pull

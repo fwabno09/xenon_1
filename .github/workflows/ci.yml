@@ -12,13 +12,18 @@
 #   (b) cargo-deny licence/bans/advisories/sources — deny.toml (workspace
 #                                     root) + cargo-deny-action (tool-intake-001,
 #                                     docs/decisions/tool-intake-001-cargo-deny.md).
-#                                     RED UNTIL TWO DEPENDENCY DECISIONS ARE
-#                                     MADE: the one hosted run of that job
-#                                     failed, and two of its findings are
-#                                     left standing on purpose (see STATUS
-#                                     below). The network-free enforcement
-#                                     of the licence allow-list is a
-#                                     `cargo test`
+#                                     The one hosted run of that job failed
+#                                     on three findings. Each is answered
+#                                     in this revision, and none of the
+#                                     answers has been run against the tool
+#                                     (see STATUS below).
+#                                     tools/check_deny.py runs first in the
+#                                     same job: deny.toml parses, and every
+#                                     finding it tells cargo-deny to
+#                                     overlook has a reason, a record and,
+#                                     where one was set, an end. The
+#                                     network-free enforcement of the
+#                                     licence allow-list is a `cargo test`
 #                                     (crates/xenon-core/tests/license_gate.rs).
 #   registry-diff (F7a / DEV-REQ-2) — both projections regenerated and
 #                                     compared byte for byte with the
@@ -140,16 +145,24 @@
 #   skipped  `dco-check` and `pr-requirement-id`: it was a push.
 # That run is what this revision answers.
 #
-# ONE JOB IS EXPECTED TO STAY RED: `cargo-deny`. Its `bans` failure came from
-# this repository's own configuration and is changed (deny.toml,
-# allow-wildcard-paths). Its two `advisories` findings are about
-# dependencies: `rustybuzz` was declared unmaintained (RUSTSEC-2026-0206),
-# and `pin-project-lite` 0.2.17 was withdrawn from crates.io. They are left
-# standing: settling either is the owner's decision about a dependency
-# (ARCH-REQ-18, REL-REQ-10), not a CI fix. deny.toml and
-# docs/decisions/tool-intake-001-cargo-deny.md ("The first real run") say
-# what each would take. So a run of this revision is expected to show that
-# one job failed, on those two findings and nothing else.
+# `cargo-deny` IS THE JOB TO WATCH. That run found three things in it, and
+# each is answered in this revision:
+#   bans        the workspace's own path dependencies were counted as
+#               wildcards: `allow-wildcard-paths` in deny.toml;
+#   advisories  `pin-project-lite` 0.2.17 had been withdrawn from
+#               crates.io: the lockfile has 0.2.19
+#               (docs/decisions/dep-intake-013-pin-project-lite-update.md);
+#   advisories  `rustybuzz` was declared unmaintained (RUSTSEC-2026-0206):
+#               accepted in deny.toml until the fidelity line is
+#               integrated, and no longer (tools/check_deny.py;
+#               docs/decisions/tool-intake-001-cargo-deny.md).
+# The last two are decisions about a dependency (ARCH-REQ-18, REL-REQ-10);
+# the owner made both on 2026-12-06. None of the three answers has been
+# run against cargo-deny, which is not installed on the development
+# machine: they rest on its documentation and on what crates.io lists. A
+# run of this revision is their test. If the job is red, its log names the
+# finding; the advisory database changes daily, so a new finding can
+# appear with no change here.
 #
 # As of the commit that made the changes below, NONE of them has run on a
 # hosted runner:
@@ -161,13 +174,13 @@
 #     the root workspace on Linux;
 #   - the `--check` form of the three freshness commands, the `tool-tests`
 #     job, and the `code-size` job (added after that run);
-#   - the change to deny.toml, and the `env:` settings for disk space.
+#   - the changes to deny.toml and to the lockfile (above), the
+#     tools/check_deny.py step, and the `env:` settings for disk space.
 # What stands behind them instead: on the Windows development machine, in a
 # clean checkout of this revision (tracked files only, the bytes git
 # stores) and with the `env:` settings below, every command of every
-# push-triggered job passes, except cargo-deny's: that tool is not
-# installed there, so the deny.toml change rests on its documentation
-# alone.
+# push-triggered job passes. The one thing not run there is the cargo-deny
+# action itself: that tool is not installed on that machine.
 # The two pull-request jobs have never run at all: no pull request event
 # has reached this repository. `pr-requirement-id` specifically has an
 # untested seam: `${{ github.event.pull_request.body }}` may be null
@@ -291,13 +304,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # What deny.toml tells cargo-deny to overlook, said before the tool
+      # runs: the file is valid TOML, and every advisory or yanked release
+      # it accepts has a reason, a record under docs/decisions/ and, where
+      # one was set, an end (tools/check_deny.py). Each accepted finding is
+      # raised as a notice on the run's summary page.
+      - name: deny.toml parses, and what it accepts is on record
+        run: python3 tools/check_deny.py
       # deny.toml (workspace root) is the config; see
       # docs/decisions/tool-intake-001-cargo-deny.md for the sanctioning
       # record. The advisories part reads a database that changes daily, so
       # this job can turn red without any change to this repository.
-      # EXPECTED TO FAIL FOR NOW, on two open findings about dependencies
-      # (header, STATUS). Nothing here hides that: no `continue-on-error`.
+      # Nothing softens a failure: no `continue-on-error`. The action runs
+      # even when the step above failed, so one run reports both.
       - uses: EmbarkStudios/cargo-deny-action@v2
+        if: ${{ !cancelled() }}
         with:
           command: check licenses bans advisories sources
 

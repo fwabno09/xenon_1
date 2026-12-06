@@ -50,6 +50,12 @@
 # Originally numbered 009 too; renumbered to 010 after a same-session
 # collision with the tracing intake immediately above, resolved in
 # tracing's favor since its own registration reached this file first.
+# Amended by dep-intake-013 (2026-12-06): pin-project-lite 0.2.17 -> 0.2.19,
+# a version change of an existing transitive entry (tracing's dependency).
+# Its author withdrew ("yanked") 0.2.7 to 0.2.18 from crates.io, and
+# cargo-deny refuses a yanked release (deny.toml, `yanked = "deny"`). No
+# crate added or removed, no feature change. Numbers 011 and 012 are
+# proposals that were not adopted and have no entry here.
 
 schema = 1
 
@@ -638,14 +644,14 @@ intake = "docs/decisions/dep-intake-009-tracing.md"
 
 [[dependency]]
 name = "pin-project-lite"
-version = "0.2.17"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+version = "0.2.19"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 license = "Apache-2.0 OR MIT"
 kind = "transitive"
 used_by = ["tracing"]
 features = []
-concern = "tracing's own pin-projection helper for its async Instrumented<T> future wrapper; 9 real unsafe usages, all inside a declarative macro template this workspace's own code never invokes directly (recorded in the intake note)"
-intake = "docs/decisions/dep-intake-009-tracing.md"
+concern = "tracing's own pin-projection helper for its async Instrumented<T> future wrapper; 12 uses of the unsafe keyword in 0.2.19 (the 9 blocks and functions 0.2.17 had, plus one marker trait and two implementations of it), in a declarative macro and its support module, which this workspace's own code never invokes (recorded in the two intake notes)"
+intake = "docs/decisions/dep-intake-009-tracing.md; version changed 0.2.17 -> 0.2.19 by docs/decisions/dep-intake-013-pin-project-lite-update.md"
 
 [[dependency]]
 name = "jpeg-encoder"

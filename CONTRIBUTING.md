@@ -117,7 +117,11 @@ Every normative statement in the suite has an id (`IO-REQ-7`, `VV-INV-1`,
   before they are committed, and never updated all at once. A pull request
   that changes goldens names the fixtures and the reason.
 - A change to parser code brings a fuzz seed (DEV-REQ-3).
-- A new dependency needs an intake record first: `docs/dependency-intake.md`.
+- A new dependency, or a different version of one already used, needs an
+  intake record first: `docs/dependency-intake.md`.
+- A finding the dependency check is told to overlook (an entry in
+  `deny.toml`'s `ignore` list) needs a reason there and a record under
+  `docs/decisions/`. `python tools/check_deny.py` checks both.
 
 ## 6. Sign your commits (DCO)
 

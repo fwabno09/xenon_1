@@ -7,6 +7,14 @@ this round: **crates.io + the public RustSec advisory-db GitHub repository
 (read-only content fetches)**, the same crates.io-only-plus-published-
 advisory-lookup posture every prior round in this file has used.
 
+> Amended 2026-12-06 by dep-intake-013
+> (`docs/decisions/dep-intake-013-pin-project-lite-update.md`): the pinned
+> `pin-project-lite` is now **0.2.19**. Its author withdrew 0.2.17 from
+> crates.io. Everything below about `pin-project-lite` 0.2.17 (its
+> licence, its count of `unsafe`, its checksum) is the record of what was
+> measured on 2026-08-05 and is left as written; the current figures are
+> in dep-intake-013. Nothing about `tracing` or `tracing-core` changed.
+
 **Trigger:** SPEC-19 (Observability, Logging, Metrics & Debug Bundles),
 specifically OBS-REQ-3 ("Log records are structured... levels
 error/warn/info/debug/trace") and OBS-REQ-4 (per-operation trace ids). No

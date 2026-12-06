@@ -15,6 +15,7 @@ says how the source is organised and which rules a change has to keep.
 | No `unsafe` outside `xenon-ffi`; no `unwrap`/`expect` in crate code; no unordered collections or wall clock in the engine | `[workspace.lints]` in `Cargo.toml`, `clippy.toml`, and `python tools/check_clippy.py` (CI job `rust`): clippy over every crate and target with a warning counted as a failure, leaving out the warnings inside protected files. |
 | The build and every test are green at every commit | `cargo test --workspace --no-fail-fast` (CI job `rust`). |
 | The requirement registry and the test matrix are generated, never edited by hand | `python tools/gen_registry.py --check`, `python tools/gen_registry_table.py --check`, `python tools/gen_test_matrix.py --check` (CI jobs `registry-freshness`, `test-matrix-freshness`). |
+| A known finding about a dependency is accepted only in writing: with a reason, a record and, where one was set, an end | `python tools/check_deny.py` (CI job `cargo-deny`, before the tool itself): it reads `deny.toml`'s list of accepted advisories and withdrawn releases. See "One dependency finding is accepted until then". |
 | The gates are tested themselves | `python -m unittest discover -s tools -p "test_*.py"` (CI job `tool-tests`). |
 | The app never waits on a picture to make an edit | The server holds the engine only for edits and questions; every picture is a *job* (`Engine::render_job`, `lift_job`, `preview_job`) made under the lock and drawn outside it. See `crates/xenon-core/src/engine/jobs.rs`. |
 | What the stage shows is the engine's pixels, also while a shape is dragged | The page has no drawing surface (`crates/xenon-ui/tests/invariants.rs`); a held shape is the engine's own picture of it, moved. See `docs/decisions/arch-002-live-drag.md`. |
@@ -111,20 +112,36 @@ here and the three stay in step.
 
 The exception ends with the list. As part of integrating the two lines:
 empty `tools/refactor/protected-files.txt`, format the files, fix the
-clippy findings, and run `python tools/gen_test_matrix.py --write`. From
-the commit that empties the list the three checks hold for every file,
-with no change to the workflow.
+clippy findings, run `python tools/gen_test_matrix.py --write`, and
+decide again about the text shaper (next section). From the commit that
+empties the list the three checks hold for every file, with no change to
+the workflow.
 
-### The dependency check is red, and nothing hides it
+### One dependency finding is accepted until then
 
-One CI job is expected to fail: `cargo-deny`. Its first run on GitHub
-(2026-12-06) reported two findings about dependencies, and neither is
-silenced. `rustybuzz`, the text shaper, was declared unmaintained by its
-maintainer (RUSTSEC-2026-0206). `pin-project-lite` 0.2.17, which `tracing`
-depends on, was withdrawn from crates.io; 0.2.19 replaces it. Each is
-settled by a decision about that dependency, not by a change to CI.
-`docs/decisions/tool-intake-001-cargo-deny.md`, "The first real run", says
-what each would take.
+The `cargo-deny` job's first run on GitHub (2026-12-06) failed. One
+finding was the project's own configuration and is changed. The other two
+were about dependencies, and the owner decided both the same day:
+
+- `pin-project-lite` 0.2.17, which `tracing` depends on, had been
+  withdrawn from crates.io by its author. It was updated to 0.2.19
+  (`docs/decisions/dep-intake-013-pin-project-lite-update.md`).
+- `rustybuzz`, the text shaper, was declared unmaintained by its
+  maintainer (RUSTSEC-2026-0206). No vulnerability is reported.
+  Replacing it changes text layout, which lives in protected files, so
+  the notice is accepted in `deny.toml` **until the integration, and no
+  longer**.
+
+`python tools/check_deny.py` holds that end. It runs in the `cargo-deny`
+job before the tool and fails on the accepted advisory once the protected
+list is empty. On every run it prints what `deny.toml` accepts, on GitHub
+also as a notice, like the three checks above. The record is
+`docs/decisions/tool-intake-001-cargo-deny.md`, "The first real run".
+
+cargo-deny itself is not installed on the development machine, so what
+the tool makes of these changes shows only on GitHub. The workflow's
+header (`.github/workflows/ci.yml`, STATUS) records what has been seen
+there.
 
 ### The rest
 

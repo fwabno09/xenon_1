@@ -116,6 +116,20 @@
 > its own decision doc, `Cargo.lock`, and `xenon-core/src/lib.rs`
 > registration had already landed under 009 by the time this collision was
 > found.
+>
+> Status note (2026-12-06, the first real cargo-deny run and what followed):
+> the `cargo-deny` job ran for the first time on GitHub and failed; the
+> record is `docs/decisions/tool-intake-001-cargo-deny.md`, "The first real
+> run". Two things about dependencies came out of it, both decided by the
+> owner that day. Intake 013 moved `pin-project-lite` (round 9's
+> transitive crate) from 0.2.17 to 0.2.19, because its author withdrew
+> 0.2.17 from crates.io; see
+> `docs/decisions/dep-intake-013-pin-project-lite-update.md`. And the
+> advisory RUSTSEC-2026-0206 (`rustybuzz`, round 4's shaper, is
+> unmaintained; no vulnerability is reported) is accepted in `deny.toml`
+> until the fidelity line is integrated, when it has to be decided again;
+> `tools/check_deny.py` enforces that. Numbers 011 and 012 under
+> `docs/decisions/` are proposals that were not adopted.
 
 ## The rule
 

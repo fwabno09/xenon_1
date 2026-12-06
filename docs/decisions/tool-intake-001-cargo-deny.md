@@ -211,46 +211,87 @@ What it found:
    (`xenon-core` alone has seven). **Changed**: `allow-wildcard-paths =
    true`. By cargo-deny's documentation, with that setting path and git
    dependencies of private crates are no longer reported; every crate of
-   this workspace is private (`publish = false`). Not yet run against the
-   tool.
+   this workspace is private (`publish = false`). By `cargo metadata` on
+   `main`: all fifteen workspace crates have an empty `publish` list, and
+   ten of them have path dependencies, eighteen in all. Not yet run
+   against the tool.
 2. **advisories: RUSTSEC-2026-0206, `rustybuzz` is unmaintained.**
    `rustybuzz` 0.20.1 is `xenon-layout`'s shaper (dep-intake-004). The
    advisory (reported 2026-07-11, issued 2026-07-12) is an information
    notice: the maintainer has said the crate will get no further fixes.
    It names no vulnerability and no patched version, and points to
-   `harfrust` as the maintained alternative. **Open.**
+   `harfrust` as the maintained alternative. **Accepted until the
+   fidelity line is integrated** (below).
 3. **advisories: `pin-project-lite` 0.2.17 is yanked.** It is in the tree
    only as a dependency of `tracing` 0.1.44 (dep-intake-009); no code of
    this workspace calls its macro. Its changelog says that 0.2.19
    (2026-12-02) fixes cases where the macro accepted input it should have
    rejected, one of which allows a drop guarantee to be violated, and
    marks releases 0.2.7 to 0.2.18 as yanked for that. crates.io lists
-   0.2.19 as not yanked. **Open.**
+   0.2.19 as not yanked. **Updated to 0.2.19** (below).
 
-Neither open finding is silenced in `deny.toml`, so the job keeps failing
-on them. Each is a decision about a dependency, which this project makes
-through an intake-scored change request (ARCH-REQ-18) and an assessment
-by the owner (REL-REQ-10), not as a side effect of making CI pass. What
-settling each would take:
+Findings 2 and 3 are each a decision about a dependency, which this
+project makes through an intake-scored change request (ARCH-REQ-18) and
+an assessment by the owner (REL-REQ-10), not as a side effect of making
+CI pass. So both were first left standing, with the job failing on them,
+and put to the owner, who decided both on 2026-12-06.
 
-- `pin-project-lite`: move the lockfile to 0.2.19 (`cargo update -p
-  pin-project-lite --precise 0.2.19`, a new download from crates.io),
-  read the difference between the two versions, and amend dep-intake-009
-  and the `pin-project-lite` entry of `specs/dependencies-v0.1.toml`
-  (version, checksum, the count of `unsafe`). The alternative is an
-  `ignore` entry for `pin-project-lite@0.2.17` with a reason.
-- `rustybuzz`: either an `ignore` entry for RUSTSEC-2026-0206 with a
-  reason (and, if wanted, an expiry date), which accepts the notice for
-  now while the job still fails on any other advisory; or a dependency
-  intake for a replacement shaper. A replacement changes text layout,
-  whose files are among those not to be touched until the fidelity line
-  is integrated (`docs/ENGINEERING.md`, "What is left").
+### `pin-project-lite`: updated
 
-Still not done: `cargo-deny` is not installed on the development machine,
-so no change made to `deny.toml` after that run has been run against the
-tool. The run was of the `master` line. On `main`, when this was written,
-the 55 third-party packages in `Cargo.lock` were the same as there (name,
-version, checksum), `deny.toml` was byte-identical to that run's before
-the change above, and the workspace had two more crates (`xenon-ui`,
+The lockfile moved to 0.2.19. The scoring, the reading of the difference
+between the two versions and the new pin are in
+`docs/decisions/dep-intake-013-pin-project-lite-update.md`. Nothing is
+ignored in `deny.toml` for it, and `yanked` stays at `"deny"`.
+
+### RUSTSEC-2026-0206 (`rustybuzz`): accepted, with an end
+
+The assessment (REL-REQ-10):
+
+- **What it says.** The crate is unmaintained. The advisory's entry in
+  the RustSec database (read 2026-12-06) has
+  `informational = "unmaintained"` and an empty list of patched
+  versions, and it is the only advisory on file for `rustybuzz`.
+- **What it means here.** `rustybuzz` shapes text for `xenon-layout`, its
+  only direct dependent, behind the `Shaper` seam of dep-intake-004. It
+  is pinned by version and checksum, so what is built does not change.
+  What the notice changes is what happens next: a fault found in 0.20.1
+  from now on will not be fixed by its maintainer.
+- **Why it is not replaced now.** A replacement shaper is a dependency
+  intake of its own, and it changes text layout. The layout files are
+  among those the unmerged fidelity line also changed, which this line
+  does not touch until the two are integrated (`docs/ENGINEERING.md`,
+  "What is left").
+- **Decision.** Accept the notice until that integration, then decide
+  again. `deny.toml` carries one `ignore` entry for this id, with the
+  reason. cargo-deny still fails on any other advisory, a new one for
+  `rustybuzz` included.
+
+The end is enforced, not left to memory. `tools/check_deny.py` (a step
+of the `cargo-deny` job, with its own tests in
+`tools/test_check_deny.py`) fails on this entry once
+`tools/refactor/protected-files.txt` is empty, and emptying that list is
+part of integrating the two lines. The same gate requires every `ignore`
+entry to have a reason and to be named by a file in this directory, and
+prints each accepted finding on every run, on GitHub also as a notice on
+the run's page.
+
+The entry has no expiry date, though cargo-deny offers one: the
+condition is the integration, not a day, and a date would turn the job
+red with no change to the repository.
+
+### Still not done
+
+`cargo-deny` is not installed on the development machine, so nothing
+changed after that run has been run against the tool: not
+`allow-wildcard-paths`, not the `ignore` entry, not the lockfile without
+the yanked release. The next hosted run is their test.
+`tools/check_deny.py` shows only that `deny.toml` is valid TOML and keeps
+this project's own rules for it.
+
+The run was of the `master` line. On `main`, before the update above, the
+55 third-party packages in `Cargo.lock` were the same as there (name,
+version, checksum); the update changed one of them. `deny.toml` was
+byte-identical to that run's before the changes recorded here. The
+workspace has two more crates than `master` (`xenon-ui`,
 `xenon-viewer`), which declare their dependencies on siblings the same
 way.
