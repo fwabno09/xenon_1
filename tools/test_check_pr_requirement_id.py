@@ -505,6 +505,93 @@ class TestOnlyTheRequirementIdsSectionCounts(EngineChangeCase):
         self.assert_accepted("##Requirement IDs\n\n## Tests\nLR-REQ-12\n")
 
 
+class TestOnlyThePullRequestsOwnChangesCount(RepoTestCase):
+    """Runs 47725187889 and 47725694273 on GitHub (2026-12-07) handed the
+    script a range whose base was `main`'s tip and whose head was a branch
+    cut from the commit before it. `git diff BASE..HEAD` lists what differs
+    between two commits, so the script read the five files `main` had
+    changed since as if the pull request had changed them. What counts is
+    what the branch changed since it left its base."""
+
+    def branch_behind_its_base(self, branch_file, base_file):
+        """A branch cut from the root with one commit, touching
+        `branch_file`, and a base branch that has gained one commit since,
+        touching `base_file`. Returns the range BASE..HEAD."""
+        base_branch = _git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        _git(self.repo, "checkout", "-q", "-b", "feature")
+        self.write(branch_file, "the pull request's change\n")
+        head = self.commit_all("the pull request's commit")
+        _git(self.repo, "checkout", "-q", base_branch)
+        self.write(base_file, "what the base branch changed meanwhile\n")
+        base = self.commit_all("a later commit on the base branch")
+        return "%s..%s" % (base, head)
+
+    def test_the_bases_engine_change_is_not_charged_to_a_docs_only_branch(self):
+        rev_range = self.branch_behind_its_base(
+            "docs/guide.md", "crates/xenon-xml/src/lib.rs"
+        )
+        self.assertEqual(
+            checker.diff_files(rev_range, cwd=self.repo), ["docs/guide.md"]
+        )
+        ok, reason = checker.check(rev_range, "", cwd=self.repo)
+        self.assertTrue(ok, reason)
+        self.assertIn("not applicable", reason)
+
+    def test_a_branch_behind_its_base_answers_for_its_own_engine_change(self):
+        rev_range = self.branch_behind_its_base(
+            "crates/xenon-raster/src/paint.rs", "crates/xenon-xml/src/lib.rs"
+        )
+        self.assertEqual(
+            checker.engine_behavior_paths(rev_range, cwd=self.repo),
+            ["crates/xenon-raster/src/paint.rs"],
+        )
+        ok, reason = checker.check(rev_range, "", cwd=self.repo)
+        self.assertFalse(ok, reason)
+        self.assertIn("1 engine-behavior file(s)", reason)
+        self.assertIn("crates/xenon-raster/src/paint.rs", reason)
+        self.assertNotIn("crates/xenon-xml/src/lib.rs", reason)
+
+    def test_two_dots_and_three_dots_name_the_same_two_commits(self):
+        rev_range = self.branch_behind_its_base(
+            "docs/guide.md", "crates/xenon-xml/src/lib.rs"
+        )
+        three_dots = rev_range.replace("..", "...")
+        self.assertNotEqual(three_dots, rev_range)
+        self.assertEqual(
+            checker.split_range(three_dots), checker.split_range(rev_range)
+        )
+        self.assertEqual(
+            checker.diff_files(three_dots, cwd=self.repo), ["docs/guide.md"]
+        )
+
+    def test_a_file_moved_out_of_src_is_a_change_to_src(self):
+        # git lists a rename under its new path only, unless told not to
+        # pair the removal with the addition.
+        self.write(
+            "crates/xenon-xml/src/old.rs", "pub fn answer() -> u32 {\n    41\n}\n" * 12
+        )
+        before = self.commit_all("an engine file")
+        moved = Path(self.repo) / "attic" / "old.rs"
+        moved.parent.mkdir()
+        (Path(self.repo) / "crates" / "xenon-xml" / "src" / "old.rs").rename(moved)
+        after = self.commit_all("move it out of the crate")
+        rev_range = "%s..%s" % (before, after)
+        self.assertEqual(
+            sorted(checker.diff_files(rev_range, cwd=self.repo)),
+            ["attic/old.rs", "crates/xenon-xml/src/old.rs"],
+        )
+        ok, reason = checker.check(rev_range, "", cwd=self.repo)
+        self.assertFalse(ok, reason)
+        self.assertIn("crates/xenon-xml/src/old.rs", reason)
+
+    def test_a_range_has_to_name_two_commits(self):
+        self.assertEqual(checker.split_range("a..b"), ("a", "b"))
+        self.assertEqual(checker.split_range("a...b"), ("a", "b"))
+        for not_a_range in ("HEAD", "..HEAD", "HEAD..", "...", " .. ", ""):
+            with self.assertRaises(ValueError, msg=repr(not_a_range)):
+                checker.split_range(not_a_range)
+
+
 class TestCliEntryPoint(RepoTestCase):
     def test_cli_refuses_the_untouched_template_and_says_where_it_looked(self):
         self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
@@ -648,6 +735,25 @@ class TestCliEntryPoint(RepoTestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 2)
+
+    def test_cli_one_revision_alone_is_a_usage_error_not_a_pass(self):
+        # `git diff HEAD` compares HEAD with the working tree and lists
+        # nothing here; taken as the pull request's diff that would read
+        # "no engine file touched", whatever the commit changed.
+        self.write("crates/xenon-verify/src/report.rs", "fn a() {}\n")
+        self.commit_all("verify: change report shape")
+        with tempfile.TemporaryDirectory() as bodydir:
+            body = Path(bodydir) / "body.txt"
+            body.write_text("no citation, no attestation\n", encoding="utf-8")
+            for not_a_range in ("HEAD", "..HEAD"):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), not_a_range, str(body)],
+                    cwd=self.repo,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("BASE..HEAD", result.stderr)
 
 
 if __name__ == "__main__":

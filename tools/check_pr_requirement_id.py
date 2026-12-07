@@ -57,7 +57,33 @@ filled in. Two rules now decide what counts:
     heading is read, down to the next heading of the same or a larger
     size. A body without that heading (written without the template) is
     read whole, because DEV-REQ-2 asks for the ids "in its description".
-The label route does not depend on the body at all.
+The label route does not depend on the body at all. Seen on GitHub on
+2026-12-07: run 47725187889 refused the template as GitHub fills it in,
+and run 47725694273 passed the same text once `no-normative-change` stood
+on its `Implements/amends:` line.
+
+Which files count as the PR's (changed 2026-12-07). `<rev-range>` names
+two commits, BASE..HEAD (BASE...HEAD is taken to mean the same). The files
+read are those HEAD's side changed since it left BASE's history (`git diff
+BASE...HEAD`), not every file that differs between the two commits. The
+two are the same until the branch is behind its base. Runs 47725187889 and
+47725694273 handed this script cb14adc..9e222eb: `main`'s tip, and a
+branch cut from the commit before it. Six files differ between those two
+commits; the pull request changed one of them (GitHub's API counted 1
+changed file) and `main` the other five. This script read all six. None of
+the five was an engine file, so both verdicts were right, but a docs-only
+pull request behind a `main` that had changed an engine file would have
+been refused for a file it never touched. Renames are read as a removal
+and an addition, so a file moved out of a crate's src/ tree counts as a
+change to that tree; git otherwise lists only the new path. A range that
+does not name two commits is a usage error: `git diff` takes a single
+revision to mean "compared with the working tree", finds nothing in a
+fresh checkout, and the gate would call that "not applicable".
+Not covered: a BASE older than a `main` that the branch has since merged
+in. The files of that `main` then count as the PR's. On GitHub BASE has
+been `main`'s tip or, in the first run of a reopened pull request
+(47724583034), the tip as it was before the pull request was closed; a
+BASE behind a merged-in `main` has not been seen.
 
 What this check cannot tell: whether a cited id exists, or is the id the
 diff really affects. It tests the form of an id only (below). It does not
@@ -144,16 +170,34 @@ HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*?)[ \t]*$", re.MULTILINE)
 SECTION_TITLE_START = "requirement id"
 
 
+def split_range(rev_range: str):
+    """Return (base, head) for `BASE..HEAD` or `BASE...HEAD`; raise
+    ValueError for anything else. See the module docstring, "Which files
+    count as the PR's", for why one revision alone is refused."""
+    for dots in ("...", ".."):
+        base, found, head = rev_range.partition(dots)
+        if found:
+            break
+    if not (found and base.strip() and head.strip()):
+        raise ValueError(
+            "not a BASE..HEAD range (two commits are needed): %r" % rev_range
+        )
+    return base, head
+
+
 def diff_files(rev_range: str, cwd: str | None = None):
-    """Return every file path touched in `rev_range`, in whatever order
-    `git diff --name-only` reports them. Callers must not assume this is
+    """Return every file path the head of `rev_range` changed since it left
+    the base's history (see the module docstring, "Which files count as
+    the PR's"), a rename counting as two paths, in whatever order `git diff
+    --name-only` reports them. Callers must not assume this is
     sorted, deduplicated beyond what git already does, or that the first
     entry represents the whole diff -- a diff review that only inspected
     entry [0] would miss engine-behavior files listed later, exactly the
     "don't stop at the first/only-populated slot" bug class this
     project's test-writing rules call out."""
+    base, head = split_range(rev_range)
     out = subprocess.run(
-        ["git", "diff", "--name-only", rev_range],
+        ["git", "diff", "--name-only", "--no-renames", "%s...%s" % (base, head)],
         capture_output=True,
         text=True,
         check=True,
@@ -302,6 +346,9 @@ def main(argv):
         labels = [line for line in labels_text.splitlines() if line.strip()]
     try:
         ok, reason = check(rev_range, pr_body, labels=labels)
+    except ValueError as exc:
+        print("check_pr_requirement_id: %s" % exc, file=sys.stderr)
+        return 2
     except subprocess.CalledProcessError as exc:
         print(
             "check_pr_requirement_id: git diff failed: %s" % (exc.stderr or exc),

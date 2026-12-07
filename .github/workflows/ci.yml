@@ -134,10 +134,11 @@
 # change for that.
 #
 # STATUS — what has, and what has not, been seen to work on GitHub itself.
-# Recorded here, all of 2026-12-06 (UTC): two runs that pushes started,
-# and the seven runs of one trial pull request. Every push to `main` and
-# every pull request starts more; a later run belongs here when it shows
-# something these did not.
+# Recorded here, of 2026-12-06 and 2026-12-07 (UTC): three runs that
+# pushes started, and the ten runs of one trial pull request, seven before
+# a repair and three after it. Every push to `main` and every pull request
+# starts more; a later run belongs here when it shows something these did
+# not.
 #
 # Run 47585761254, from a push to `master` at 9c8944e, with the file as it
 # was at that commit:
@@ -200,9 +201,9 @@
 # The trial pull request: number 1, opened from a branch of this
 # repository with one commit, which added one comment line to
 # crates/xenon-xml/src/lib.rs; closed without merging, and the branch
-# deleted. Each change to it started a run of all nine jobs, of between
-# 2 min 7 s and 2 min 58 s. The seven jobs a push also runs passed in every
-# one. The two pull-request jobs, from their own logs:
+# deleted. Each change to it on 2026-12-06 started a run of all nine jobs,
+# of between 2 min 7 s and 2 min 58 s. The seven jobs a push also runs
+# passed in every one. The two pull-request jobs, from their own logs:
 #   run          started by   the pull request then, and the result
 #   47716459660  opened       commit not signed off, no description:
 #                             `dco-check` failed ("missing Signed-off-by
@@ -249,8 +250,57 @@
 # sets HTML comments aside and, when the description has a `Requirement
 # IDs` heading, reads only the text under it; its tests take the
 # repository's own template, untouched and filled in, with the line ends
-# GitHub stores. The repaired check has not run as a job on GitHub: that
-# takes another pull request. Its tests run in `tool-tests` on every run.
+# GitHub stores. Its tests run in `tool-tests` on every run.
+#
+# The re-check of 2026-12-07. The repair went to `main` as cb14adc. Run
+# 47724154134, of that push, passed in 2 min 12 s with the numbers of the
+# earlier push runs, `tool-tests` now running 205 tests. The trial's
+# branch was then put back at its old commit and the pull request
+# reopened, changed twice, closed again without merging, and the branch
+# deleted again. All nine jobs ran each time (2 min 59 s, 2 min 58 s and
+# 1 min 56 s):
+#   run          started by   the pull request then, and the result
+#   47724583034  reopened     description as it was when closed: all nine
+#                             jobs passed, on a tree from before the
+#                             repair; below.
+#   47725187889  edited       description set to what GitHub fills in
+#                             today, with nothing filled in:
+#                             `pr-requirement-id` FAILED, "the PR body's
+#                             `Requirement IDs` section cites no
+#                             XX-REQ-n/XX-INV-n id ..."; the other eight
+#                             jobs passed.
+#   47725694273  edited       the same text with `no-normative-change`
+#                             written on its "Implements/amends:" line:
+#                             all nine jobs passed, "the PR body's
+#                             `Requirement IDs` section carries the
+#                             no-normative-change attestation".
+# What that settled:
+#   - the repaired check runs as a job: it refuses the description GitHub
+#     fills in, and passes it once that line is filled in;
+#   - `reopened` starts a run, and that run tested an older `main`. `main`
+#     had moved from 0a3d512 to cb14adc while the pull request was closed.
+#     The run, started two seconds after the reopening, checked out
+#     407eb0c, the merge of the branch into 0a3d512 that GitHub had made
+#     during the first seven runs: its `tool-tests` ran 181 tests, its
+#     `pr-requirement-id` printed the old script's message, and the range
+#     both pull-request jobs were handed began at 0a3d512. Less than four
+#     minutes after the reopening GitHub's API showed a new merge,
+#     fad4909, of the branch into cb14adc; the two `edited` runs checked
+#     that one out (205 tests). A green run on a reopened pull request can
+#     therefore be a statement about `main` as it was;
+#   - in those two runs the range handed to the pull-request jobs was
+#     cb14adc..9e222eb: `main`'s tip, and a branch cut from the commit
+#     before it. `dco-check` reads the commits of that range: the pull
+#     request's one commit. tools/check_pr_requirement_id.py read the
+#     files that differ between the two commits: six, of which the pull
+#     request changed one (GitHub's API: `changed_files` 1) and `main`
+#     five. None of the five was an engine file, so both verdicts were
+#     right; a docs-only pull request behind a `main` that had changed an
+#     engine file would have been refused for a file it never touched.
+#     The script now reads what the branch changed since it left `main`,
+#     counts a renamed file under both its paths, and refuses a range
+#     that does not name two commits. That correction has its tests and
+#     has not run on GitHub.
 #
 # What none of these runs showed:
 #   - one of the seven jobs a push runs turning red under the reworked
@@ -261,9 +311,10 @@
 #     `!cancelled()` conditions), or a `timeout-minutes` bound ending a
 #     job;
 #   - the "Run workflow" button (`workflow_dispatch`);
-#   - a pull request from a fork, a reopened one, one with several commits
-#     or a merge commit, or a sign-off whose address does not match the
-#     commit's author.
+#   - a pull request from a fork, one with several commits or a merge
+#     commit, one behind a `main` that had changed an engine file, one
+#     whose branch has merged `main`, or a sign-off whose address does not
+#     match the commit's author.
 # `dco-check` runs for pull requests only. A commit pushed straight to
 # `main` is not checked by it: of the 781 commits on `main` at 0a3d512,
 # 5 carry a Signed-off-by line.
@@ -293,9 +344,10 @@
 # Requirement IDs section after already pushing commits, a realistic
 # authoring order this file's trigger list previously did not re-check
 # automatically). The trial pull request (STATUS above) showed `opened`,
-# `synchronize`, `edited`, `labeled` and `unlabeled` each starting a run,
-# with the base and head SHAs, the body and the labels arriving as the two
-# pull-request jobs expect. `reopened` was not tried.
+# `synchronize`, `reopened`, `edited`, `labeled` and `unlabeled` each
+# starting a run, with the base and head SHAs, the body and the labels
+# arriving as the two pull-request jobs expect. Which base SHA and which
+# merge a run gets once `main` has moved is recorded there.
 name: ci
 
 on:
@@ -630,7 +682,9 @@ jobs:
       # the PR must carry the repo's `spec-touch` label. The body is read
       # outside its HTML comments and, when it has a `Requirement IDs`
       # heading, under that heading only: the template GitHub fills in is
-      # refused until someone fills it in. See
+      # refused until someone fills it in (seen in runs 47725187889 and
+      # 47725694273). The files read are those the branch changed since it
+      # left the base, a renamed file counting under both paths. See
       # tools/check_pr_requirement_id.py's own module doc for exactly what
       # counts as "engine-behavior", what of the body is read, and what
       # the check cannot tell (it tests the form of an id, not that the id
