@@ -72,7 +72,7 @@
 //!   can be opened without knowing its path. It lists *names*; it opens
 //!   nothing and reads no file contents. Its reach is the reach the person
 //!   at this machine already has through any file dialog, and it is
-//!   defensible only because [`server::serve`] binds loopback -- if that ever
+//!   defensible only because [`server::bind_loopback`] binds loopback -- if that ever
 //!   changes, this endpoint is the first thing that must not survive.
 //! - **`/api/model` and `/api/edit`** are thin passthroughs to
 //!   [`Engine::model_view`](xenon_core::engine::Engine::model_view) and [`Engine::apply_transaction`](xenon_core::engine::Engine::apply_transaction), with the same
@@ -336,6 +336,7 @@ mod document;
 mod files;
 mod grammar;
 mod http;
+mod launch;
 mod lift;
 mod proof;
 mod recent;
@@ -350,106 +351,14 @@ mod verify_job;
 mod version_routes;
 mod versions;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::server::serve;
-use crate::session::open_deck;
-
+/// Everything about starting is [`launch`]'s: reading the command line,
+/// telling a double-click from a command, and what each of them gets.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut port: u16 = 7391;
-    let mut deck: Option<String> = None;
-    let mut open_browser = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--port" | "-p" => {
-                let Some(raw) = args.get(i + 1) else {
-                    eprintln!("xenon-viewer: --port needs a value");
-                    return ExitCode::from(3);
-                };
-                match raw.parse::<u16>() {
-                    Ok(p) if p > 0 => port = p,
-                    _ => {
-                        eprintln!("xenon-viewer: --port {raw:?} is not a valid port");
-                        return ExitCode::from(3);
-                    }
-                }
-                i += 2;
-            }
-            "--open" | "-o" => {
-                open_browser = true;
-                i += 1;
-            }
-            "--data-dir" => {
-                let Some(raw) = args.get(i + 1).filter(|v| !v.trim().is_empty()) else {
-                    eprintln!("xenon-viewer: --data-dir needs a folder");
-                    return ExitCode::from(3);
-                };
-                recent::set_dir(Some(PathBuf::from(raw)));
-                i += 2;
-            }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("xenon-viewer: unrecognized flag {other:?}\n{USAGE}");
-                return ExitCode::from(3);
-            }
-            other => {
-                deck = Some(other.to_string());
-                i += 1;
-            }
-        }
-    }
-
-    // Opening the deck named on the command line is a convenience, not a
-    // precondition: the page has its own path box, so a failure here is
-    // reported and the server still starts.
-    if let Some(path) = deck {
-        match open_deck(&path) {
-            Ok(count) => println!("xenon-viewer: opened {path} ({count} slide(s))"),
-            Err(message) => eprintln!("xenon-viewer: {message}"),
-        }
-    }
-
-    match serve(port, open_browser) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("xenon-viewer: {e}");
-            ExitCode::from(1)
-        }
-    }
+    launch::run(&args)
 }
 
-const USAGE: &str = "\
-usage: xenon-viewer [FILE.pptx] [--port N] [--open] [--data-dir DIR]
-
-Opens a local, loopback-only review UI over the real Xenon engine.
-Every slide image it shows is Engine::render_png output (VV-INV-1);
-the listener binds 127.0.0.1 only and the page loads nothing off-machine
-(VV-INV-2).
-
-The page can browse this machine for a deck, step through slides, present
-full screen, run the engine's verify, and apply the engine's twenty-three
-mutation ops (text, style, bullets, links, transform, fill, outline,
-shadow, z-order, grouping, paragraph and run insert/delete, shape
-insert/duplicate/delete, titles, slide backgrounds, new slides, reset)
-before saving -- over its own file (Ctrl+S, and automatically after each
-change), backed up first, or as a copy.
-
-With no FILE it starts on the home page: open a presentation, create a
-new one, or pick up one opened before. That list of recent files (paths
-and a small picture of each first slide) is kept in this user's own
-application-data folder, unless --data-dir or XENON_DATA_DIR names another.
-
-  FILE.pptx      deck to open at startup (optional; the page can browse)
-  --port, -p N   port to bind on 127.0.0.1 (default 7391)
-  --open, -o     open the page in the default browser once listening
-  --data-dir DIR keep the recent-presentations list in DIR
-  --help, -h     this message";
 #[cfg(test)]
 mod tests;

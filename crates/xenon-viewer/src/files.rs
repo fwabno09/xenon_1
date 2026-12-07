@@ -5,7 +5,7 @@
 //! Lists *names*; opens nothing and reads no file contents. Its reach is
 //! the reach the person at this machine already has through any file
 //! dialog, and it is defensible only because the listener binds loopback
-//! ([`crate::server::serve`]).
+//! ([`crate::server::bind_loopback`]).
 
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -109,7 +109,7 @@ pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
 /// **Scope, stated rather than implied.** This lists names and sizes; it
 /// opens nothing, reads no file contents, and follows no symlink it did not
 /// get from `read_dir`. It is reachable only from the loopback listener
-/// VV-INV-2 pins ([`serve`](crate::server::serve)), so its reach is the reach the person sitting
+/// VV-INV-2 pins ([`bind_loopback`](crate::server::bind_loopback)), so its reach is the reach the person sitting
 /// at this machine already has through any file dialog. That is the whole
 /// justification -- it is a file picker for a local tool, not a remote
 /// filesystem API, and it must not become one if this listener ever stops

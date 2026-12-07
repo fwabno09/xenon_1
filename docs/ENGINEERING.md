@@ -46,8 +46,9 @@ crates/
   xenon-cli      the command-line tool
   xenon-ffi      the C ABI          xenon-wasm   the WASM facade
   xenon-viewer   the application server: one module per responsibility
-                 (server, session, render, verify_job, files, document,
-                 save, rename, themes) and its tests under src/tests/
+                 (launch, server, session, render, verify_job, files,
+                 document, save, rename, themes) and its tests under
+                 src/tests/
   xenon-ui       the GUI: page/ (head, css/, markup/, js/) joined into one
                  page at compile time; its own tests under tests/
 tools/           gates and generators (each with its own test file)

@@ -13,6 +13,7 @@ mod editing;
 mod features_shapes;
 mod features_text;
 mod gui_contract;
+mod launching;
 mod opening;
 mod pictures;
 mod recents;

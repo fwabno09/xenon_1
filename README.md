@@ -61,6 +61,9 @@ target/release/xenon-viewer [FILE.pptx] [--port N] [--open]
 ```
 
 `xenon-viewer` binds 127.0.0.1 only and loads nothing off this machine.
+Started with no option at all, as a double-click starts it, it opens its
+page in the default browser. With any option it does so only if `--open`
+asks (`docs/decisions/arch-007-starting-as-an-application.md`).
 
 ## The checks a change has to pass
 

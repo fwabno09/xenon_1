@@ -12,7 +12,6 @@
 //! The page itself is the GUI crate's ([`xenon_ui`]); this module serves
 //! its bytes and knows nothing of how it is built.
 
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -55,7 +54,13 @@ static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_LIVE_CONNECTIONS: usize = 64;
 
-/// Bind loopback and serve until the process is killed.
+/// What this program calls itself when asked (`/api/about`). A second
+/// start reads it to learn that the program already listening on its port
+/// is Xenon ([`crate::launch::claim`]).
+pub(crate) const APP_NAME: &str = "Xenon Viewer";
+
+/// Bind `port` on this computer's loopback address: the one place this
+/// program makes a listener.
 ///
 /// **VV-INV-2 is enforced here, in one line**: [`Ipv4Addr::LOCALHOST`],
 /// never `UNSPECIFIED`/`0.0.0.0`. A viewer that bound all interfaces would
@@ -64,46 +69,14 @@ const MAX_LIVE_CONNECTIONS: usize = 64;
 ///
 /// # Errors
 /// Binding failure (port already in use is the common one).
-pub(crate) fn serve(port: u16, open_browser: bool) -> std::io::Result<()> {
-    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let listener = TcpListener::bind(addr)?;
-    println!("xenon-viewer: http://127.0.0.1:{port}  (loopback only; ctrl-c to stop)");
-    let _ = std::io::stdout().flush();
-    if open_browser {
-        launch_browser(port);
-    }
-    serve_on(&listener)
+pub(crate) fn bind_loopback(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
-/// Ask the operating system to show this viewer's own page in the person's
-/// default browser -- what `--open` does, so starting Xenon is one action
-/// rather than "run this, then go and type an address".
-///
-/// Only ever this process's own loopback address: the URL is built here
-/// from the port just bound, never from input. Failing to launch is
-/// reported and otherwise ignored; the address is already printed above
-/// and the server is up either way.
-fn launch_browser(port: u16) {
-    let url = format!("http://127.0.0.1:{port}/");
-    let spawned = if cfg!(windows) {
-        // `start` is a cmd builtin; its first quoted argument is a window
-        // title, hence the empty one.
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(&url).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(&url).spawn()
-    };
-    if let Err(e) = spawned {
-        eprintln!("xenon-viewer: could not open a browser ({e}); visit {url}");
-    }
-}
-
-/// The accept loop, split out from [`serve`] so a test can bind port 0 and
-/// drive the real HTTP surface over a real socket rather than calling the
-/// handlers directly.
+/// The accept loop, apart from the binding ([`bind_loopback`]) so a test
+/// can bind port 0 and drive the real HTTP surface over a real socket
+/// rather than calling the handlers directly. Starting the program
+/// ([`crate::launch`]) binds, then runs this.
 ///
 /// **Thread-per-connection**, and the reason is the point of this loop
 /// rather than an aesthetic preference: `Engine::verify` on a real deck
@@ -227,7 +200,7 @@ fn respond_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Res
 /// binary that is answering.
 fn serve_about(stream: &mut TcpStream) -> std::io::Result<()> {
     let body = format!(
-        r#"{{"name":"Xenon Viewer","version":"{}","license":"{}"}}"#,
+        r#"{{"name":"{APP_NAME}","version":"{}","license":"{}"}}"#,
         env!("CARGO_PKG_VERSION"),
         env!("CARGO_PKG_LICENSE")
     );
