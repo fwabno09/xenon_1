@@ -193,6 +193,24 @@ What a package holds:
   way round is a command (`--port N --open`).
 - **Dropping several files opens the last one**, as a command line
   naming several did before.
+- **An antivirus may take the program for a threat.** One release build
+  of this change was reported by the antivirus that comes with Windows
+  (as `Trojan:Win32/Bearfoos.A!ml`) at its second start, seconds after
+  its first start with no option from a freshly unzipped folder, and
+  was removed. The report was not reproduced. A second build of the
+  same commit, made in another folder (the two files differ, though the
+  commit and the settings were the same), went through the same starts,
+  and through a start as a file marked as downloaded from the internet
+  with a watch of twelve minutes after it, and was left alone. So were
+  three other builds: one of the code before this change, and two of
+  this change with one constant altered. A build written afterwards to
+  the path where the first had been reported was reported in turn,
+  having only printed its usage, which points at the place rather than
+  at the code. Why the one file was reported was not established, so it
+  is not known whether a start that opens the browser unasked, through
+  the command shell, weighs in such a verdict. The program carries no
+  publisher's signature, and someone who is given a build may meet the
+  same report on their own computer.
 - **What was not run:** a double-click in File Explorer itself (the
   start through the shell stands in for it). On a first start the
   browser coming up was not seen from the browser's side; on a second
