@@ -77,9 +77,11 @@
 #                                     other half of DEV-REQ-2 registry-diff
 #                                     above doesn't cover (a normative diff
 #                                     to crates/*/src/**.rs must have its
-#                                     PR body cite a real XX-REQ-n/XX-INV-n
-#                                     id or an explicit no-normative-change
-#                                     attestation); see that job's comment.
+#                                     PR body cite an XX-REQ-n/XX-INV-n id
+#                                     or carry the no-normative-change
+#                                     attestation, under its `Requirement
+#                                     IDs` heading and outside HTML
+#                                     comments); see that job's comment.
 #                                     Round-3 slice (same job): a third
 #                                     route, the `spec-touch` label
 #                                     (DEV-REQ-2's own text names it
@@ -132,9 +134,10 @@
 # change for that.
 #
 # STATUS — what has, and what has not, been seen to work on GitHub itself.
-# Two runs are recorded here, both of 2026-12-06 (UTC). Every push to
-# `main` starts another; a later run belongs here when it shows something
-# these two did not.
+# Recorded here, all of 2026-12-06 (UTC): two runs that pushes started,
+# and the seven runs of one trial pull request. Every push to `main` and
+# every pull request starts more; a later run belongs here when it shows
+# something these did not.
 #
 # Run 47585761254, from a push to `master` at 9c8944e, with the file as it
 # was at that commit:
@@ -194,30 +197,80 @@
 # token had `Contents: read` and `Metadata: read` and no other permission
 # (`permissions:` below asks for the first).
 #
-# What neither run showed, the second being green and both being pushes:
-#   - a gate of the reworked file turning a job red on GitHub. That each
-#     one fails when it should is shown by its tests (tools/test_*.py,
-#     which that run executed on Linux) and, for cargo-deny, by the first
-#     run;
+# The trial pull request: number 1, opened from a branch of this
+# repository with one commit, which added one comment line to
+# crates/xenon-xml/src/lib.rs; closed without merging, and the branch
+# deleted. Each change to it started a run of all nine jobs, of between
+# 2 min 7 s and 2 min 58 s. The seven jobs a push also runs passed in every
+# one. The two pull-request jobs, from their own logs:
+#   run          started by   the pull request then, and the result
+#   47716459660  opened       commit not signed off, no description:
+#                             `dco-check` failed ("missing Signed-off-by
+#                             trailer"), `pr-requirement-id` failed.
+#   47716764539  synchronize  the commit replaced by a signed-off one:
+#                             `dco-check` passed, as in every later run;
+#                             `pr-requirement-id` failed.
+#   47716877724  labeled      `spec-touch` put on: passed, by the label.
+#   47716986452  unlabeled    the label taken off: failed again.
+#   47717143965  edited       description set to what GitHub fills in for
+#                             a new pull request (the commit's message,
+#                             then .github/PULL_REQUEST_TEMPLATE.md), with
+#                             nothing filled in: PASSED, "PR body cites a
+#                             requirement/invariant id". A defect; below.
+#   47717324279  edited       description `no-normative-change`: passed,
+#                             by the attestation.
+#   47717435931  edited       description citing two ids under a
+#                             `Requirement IDs` heading: passed, and so
+#                             did the other eight jobs.
+# What that settled:
+#   - both pull-request jobs run, and each was seen both to pass and to
+#     turn the run red. The summary page of a red run names the job and
+#     says only "Process completed with exit code 1"; the reason is in the
+#     job's own log;
+#   - `opened`, `synchronize`, `edited`, `labeled` and `unlabeled` each
+#     start a run (`types:` below);
+#   - a pull request with no description: GitHub's API gives its body as
+#     null, `PR_BODY` arrived empty, and the check refused the empty file.
+#     A description typed into GitHub's form is stored with CRLF line ends
+#     (73 of 73 in the one the API returned);
+#   - on a pull request a job checks out GitHub's merge of the branch into
+#     `main` (`refs/pull/1/merge`; read in the `dco-check` log of run
+#     47716764539 and the `rust` log of run 47717435931), so it builds,
+#     tests and runs the tools/ scripts of that merge. That `rust` job
+#     gave the numbers of the push runs: 15 files and 44 warnings in 11
+#     files excused, 3,456 tests passed in 174 result sets; the run's
+#     summary page had the same four notices;
+#   - the token of both pull-request jobs had `Contents: read` and
+#     `Metadata: read`, as on a push.
+# The defect and its repair. tools/check_pr_requirement_id.py searched the
+# whole description. The template names requirement ids in its
+# instructions, which are HTML comments, and in its other sections, so
+# the description passed before anyone had filled it in. The script now
+# sets HTML comments aside and, when the description has a `Requirement
+# IDs` heading, reads only the text under it; its tests take the
+# repository's own template, untouched and filled in, with the line ends
+# GitHub stores. The repaired check has not run as a job on GitHub: that
+# takes another pull request. Its tests run in `tool-tests` on every run.
+#
+# What none of these runs showed:
+#   - one of the seven jobs a push runs turning red under the reworked
+#     file. That each of those gates fails when it should is shown by its
+#     tests (tools/test_*.py, which every run of the reworked file executed
+#     on Linux) and, for cargo-deny, by the first run;
 #   - a step running after an earlier step of its job failed (the
 #     `!cancelled()` conditions), or a `timeout-minutes` bound ending a
 #     job;
 #   - the "Run workflow" button (`workflow_dispatch`);
-#   - anything on a pull request (next paragraph).
+#   - a pull request from a fork, a reopened one, one with several commits
+#     or a merge commit, or a sign-off whose address does not match the
+#     commit's author.
+# `dco-check` runs for pull requests only. A commit pushed straight to
+# `main` is not checked by it: of the 781 commits on `main` at 0a3d512,
+# 5 carry a Signed-off-by line.
 # The advisory database changes daily, so `cargo-deny` can turn red with
 # no change here; its log names the finding. cargo-deny is not installed
 # on the development machine, so a change to deny.toml or to the lockfile
 # meets the tool only on GitHub.
-# The two pull-request jobs have never run at all: no pull request event
-# has reached this repository. `pr-requirement-id` specifically has an
-# untested seam: `${{ github.event.pull_request.body }}` may be null
-# (GitHub allows a PR with no description at all), and this file has never
-# observed what `printf '%s' "$PR_BODY"` does when the env var is unset vs.
-# empty-string on a real Actions runner — locally both produce an empty
-# file, which `check_pr_requirement_id.py` correctly treats as "no
-# citation" (fails the gate on an engine diff, same as any other missing
-# citation), but that specific GitHub Actions env-var-unset-vs-empty
-# behavior is asserted from documentation, not from a run.
 # Whoever sees a later run show one of those things, or show otherwise
 # than is written here: bring this block up to date.
 #
@@ -239,11 +292,10 @@
 # reason on the existing body-citation route (a contributor filling in the
 # Requirement IDs section after already pushing commits, a realistic
 # authoring order this file's trigger list previously did not re-check
-# automatically). None of this is verified against a real Actions runner
-# yet — see this file's own STATUS note above; the same "asserted from
-# documentation, not from a run" caveat applies to `labeled`/`unlabeled`/
-# `edited` re-triggering as already applies to the base/head SHA and body
-# seams.
+# automatically). The trial pull request (STATUS above) showed `opened`,
+# `synchronize`, `edited`, `labeled` and `unlabeled` each starting a run,
+# with the base and head SHAs, the body and the labels arriving as the two
+# pull-request jobs expect. `reopened` was not tried.
 name: ci
 
 on:
@@ -572,18 +624,19 @@ jobs:
           printf '%s' "$PR_LABELS_JSON" > "$RUNNER_TEMP/pr_labels.json"
           python3 tools/extract_pr_labels.py "$RUNNER_TEMP/pr_labels.json" "$RUNNER_TEMP/pr_labels.txt"
       # DEV-REQ-2: a diff touching engine-behavior source (crates/*/src/**.rs)
-      # must have its PR body cite a real XX-REQ-n/XX-INV-n id, the literal
-      # no-normative-change attestation (see
+      # must have its PR body cite an XX-REQ-n/XX-INV-n id or carry the
+      # literal no-normative-change attestation (see
       # .github/PULL_REQUEST_TEMPLATE.md's own Requirement IDs section), or
-      # carry the repo's `spec-touch` label. See
+      # the PR must carry the repo's `spec-touch` label. The body is read
+      # outside its HTML comments and, when it has a `Requirement IDs`
+      # heading, under that heading only: the template GitHub fills in is
+      # refused until someone fills it in. See
       # tools/check_pr_requirement_id.py's own module doc for exactly what
-      # counts as "engine-behavior" and for the honest caveat on the label
-      # route (recognizing the label is wired and tested here; the label
-      # itself must still be created once in this repo's real GitHub
-      # settings by a maintainer --- a live/manual step no script in this
-      # tree can perform), and tools/test_check_pr_requirement_id.py for
-      # the sabotage-then-revert-proven test suite backing all three
-      # routes.
+      # counts as "engine-behavior", what of the body is read, and what
+      # the check cannot tell (it tests the form of an id, not that the id
+      # exists), and tools/test_check_pr_requirement_id.py for the test
+      # suite backing all three routes. The label exists in this
+      # repository; run 47716877724 passed by it.
       - name: diff touches engine-behavior paths => body must cite a requirement id, attest no-normative-change, or the PR must carry spec-touch
         run: |
           python3 tools/check_pr_requirement_id.py \

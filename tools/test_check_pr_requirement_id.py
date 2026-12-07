@@ -289,7 +289,259 @@ class TestSpecTouchLabelLookAlikesDoNotFalselySatisfy(RepoTestCase):
         self.assertTrue(checker.has_spec_touch_label([" spec-touch "]))
 
 
+TEMPLATE_PATH = (
+    Path(__file__).resolve().parent.parent / ".github" / "PULL_REQUEST_TEMPLATE.md"
+)
+
+# The line of the template a contributor is asked to fill in.
+PLACEHOLDER_LINE = "Implements/amends: <!-- XX-REQ-n, XX-INV-n, ... -->"
+
+# What GitHub put in front of the template when pull request 1 was opened
+# from a branch of one commit: the body of that commit's message, on one
+# line, and a blank line.
+PREFILLED_LEAD = (
+    "A throwaway change for a trial pull request. Two of the workflow's "
+    "jobs run only on a pull request and have never run. This adds one "
+    "comment line to crates/xenon-xml/src/lib.rs so that both have "
+    "something to check. The pull request is closed, not merged, and this "
+    "branch is deleted.\n\n"
+)
+
+
+def template_text():
+    """The repository's own pull request template, with LF line ends."""
+    return TEMPLATE_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def as_github_stores(text):
+    """`text` with the line ends GitHub stores for a description typed into
+    its web form. Its API returned the description of pull request 1 of
+    fwabno09/xenon_1 (2026-12-06) with 73 line ends, every one of them
+    CRLF."""
+    return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+class EngineChangeCase(RepoTestCase):
+    """A repo whose range touches one engine-behavior file, so the gate
+    applies and the verdict depends on the description alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("crates/xenon-xml/src/lib.rs", "// one comment line\n")
+        self.commit_all("xml: one comment line")
+
+    def verdict(self, body, labels=None):
+        return checker.check(
+            self.range_from_root(), body, cwd=self.repo, labels=labels
+        )
+
+    def assert_refused(self, body):
+        ok, reason = self.verdict(body)
+        self.assertFalse(ok, "accepted, with: %s" % reason)
+        self.assertIn("DEV-REQ-2", reason)
+        return reason
+
+    def assert_accepted(self, body):
+        ok, reason = self.verdict(body)
+        self.assertTrue(ok, reason)
+        return reason
+
+
+class TestUntouchedTemplateDoesNotSatisfyTheGate(EngineChangeCase):
+    """Run 47717143965 on GitHub (2026-12-06) passed this job for a
+    description nobody had filled in: GitHub's own pre-filled text. The
+    template names ids in its instructions and in its other sections, and
+    spells out the attestation token; the gate read all of it as if the
+    contributor had written it. SPEC-21's template section says the
+    opposite: "CI blocks merge if empty"."""
+
+    def test_the_template_is_the_trap_this_class_is_about(self):
+        # Guards the tests below against passing for the wrong reason: the
+        # template must still have the placeholder line they edit, ids
+        # inside its comments, ids in other sections, and the token.
+        template = template_text()
+        self.assertEqual(template.count(PLACEHOLDER_LINE), 1)
+        self.assertIsNotNone(checker.REQ_ID_RE.search(template))
+        self.assertIsNotNone(checker.ATTESTATION_RE.search(template))
+        without_comments = checker.visible_text(template)
+        self.assertIsNotNone(
+            checker.REQ_ID_RE.search(without_comments),
+            "the template no longer names an id outside its comments; the "
+            "section rule is then untested by the real file",
+        )
+        self.assertIsNone(checker.ATTESTATION_RE.search(without_comments))
+
+    def test_the_template_as_stored_is_refused(self):
+        reason = self.assert_refused(template_text())
+        self.assertIn("Requirement IDs", reason)
+
+    def test_what_github_prefills_is_refused(self):
+        # The commit's message, a blank line, the template; CRLF line ends.
+        self.assert_refused(as_github_stores(PREFILLED_LEAD + template_text()))
+
+    def test_ticking_boxes_elsewhere_does_not_fill_in_the_section(self):
+        ticked = template_text().replace("- [ ]", "- [x]")
+        self.assertNotEqual(ticked, template_text())
+        self.assert_refused(as_github_stores(ticked))
+
+    def test_an_id_written_on_the_placeholder_line_is_accepted(self):
+        for line in (
+            "Implements/amends: IO-REQ-23",
+            "Implements/amends: IO-REQ-23 <!-- XX-REQ-n, XX-INV-n, ... -->",
+        ):
+            filled = template_text().replace(PLACEHOLDER_LINE, line)
+            for body in (filled, as_github_stores(filled)):
+                reason = self.assert_accepted(body)
+                self.assertIn("cites a requirement", reason)
+
+    def test_the_attestation_written_on_the_placeholder_line_is_accepted(self):
+        filled = template_text().replace(
+            PLACEHOLDER_LINE, "Implements/amends: no-normative-change"
+        )
+        for body in (filled, as_github_stores(filled)):
+            reason = self.assert_accepted(body)
+            self.assertIn("no-normative-change", reason)
+
+    def test_the_label_still_satisfies_an_untouched_template(self):
+        ok, reason = self.verdict(
+            as_github_stores(template_text()), labels=["spec-touch"]
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn("spec-touch", reason)
+
+
+class TestHtmlCommentsDoNotCount(EngineChangeCase):
+    def test_an_id_inside_a_comment_is_not_a_citation(self):
+        self.assert_refused("Fixes the clamp. <!-- LR-REQ-12 -->\n")
+
+    def test_the_attestation_inside_a_comment_is_not_an_attestation(self):
+        self.assert_refused("Refactor. <!-- write no-normative-change here -->\n")
+
+    def test_a_comment_over_several_lines_is_set_aside_whole(self):
+        self.assert_refused("Text.\n<!-- first line\nLR-REQ-12\nlast line -->\nMore.\n")
+        self.assert_refused("Text.\r\n<!-- first\r\nno-normative-change\r\n-->\r\n")
+
+    def test_text_beside_a_comment_still_counts(self):
+        self.assert_accepted("<!-- which id? --> LR-REQ-12 <!-- thanks -->\n")
+        self.assert_accepted("<!-- a --><!-- b -->no-normative-change\n")
+
+    def test_a_comment_that_never_closes_hides_what_follows(self):
+        # The gate reads nothing after an opening `<!--` that has no `-->`.
+        # It errs on the side of refusing: the author closes the comment.
+        self.assert_refused("Text.\n<!-- forgot to close\nLR-REQ-12\n")
+        self.assert_accepted("LR-REQ-12\n<!-- forgot to close\n")
+
+    def test_visible_text_keeps_everything_outside_comments(self):
+        self.assertEqual(checker.visible_text("a<!-- x -->b"), "a b")
+        self.assertEqual(checker.visible_text("a\r\nb\rc\n"), "a\nb\nc\n")
+        self.assertEqual(checker.visible_text("no comment here"), "no comment here")
+        self.assertEqual(checker.visible_text(""), "")
+
+
+class TestOnlyTheRequirementIdsSectionCounts(EngineChangeCase):
+    def test_an_id_under_another_heading_does_not_fill_in_the_section(self):
+        body = (
+            "## What\nClamps the bullet size per LR-REQ-12.\n\n"
+            "## Requirement IDs\nImplements/amends:\n\n"
+            "## Tests\n- [x] covered (DEV-REQ-3)\n"
+        )
+        for text in (body, as_github_stores(body)):
+            reason = self.assert_refused(text)
+            self.assertIn("Requirement IDs", reason)
+
+    def test_the_attestation_under_another_heading_does_not_count(self):
+        self.assert_refused(
+            "## What\nA no-normative-change refactor.\n## Requirement IDs\n\n## Tests\n"
+        )
+
+    def test_the_section_is_read_to_the_end_when_it_is_the_last_one(self):
+        self.assert_accepted("## What\nText.\n## Requirement IDs\nLR-REQ-12")
+        self.assert_accepted("## What\nText.\r\n## Requirement IDs\r\nLR-REQ-12\r\n")
+
+    def test_a_smaller_heading_inside_the_section_belongs_to_it(self):
+        self.assert_accepted(
+            "## Requirement IDs\n### Amended\nLR-REQ-12\n## Tests\nnone\n"
+        )
+
+    def test_the_section_ends_at_the_next_heading_of_its_own_size(self):
+        self.assert_refused("## Requirement IDs\n\n## Tests\nLR-REQ-12\n")
+        self.assert_refused("### Requirement IDs\n\n## Tests\nLR-REQ-12\n")
+
+    def test_the_heading_is_recognised_in_the_forms_people_type(self):
+        for heading in (
+            "## Requirement IDs",
+            "# Requirement IDs",
+            "### requirement ids",
+            "## Requirement IDs ##",
+            "## Requirement IDs:",
+            "## **Requirement IDs**",
+            "## Requirement ID",
+            "   ## Requirement IDs   ",
+            "## Requirement IDs (DEV-REQ-2)",
+        ):
+            # `# Tests` ends a section of any size, so in the first body the
+            # id lies outside the section and in the second inside it.
+            self.assert_refused("%s\n\n# Tests\nLR-REQ-12\n" % heading)
+            self.assert_accepted("# What\nText.\n%s\nLR-REQ-12\n# Tests\n" % heading)
+
+    def test_any_section_with_that_heading_may_carry_the_citation(self):
+        self.assert_accepted(
+            "## Requirement IDs\n\n## Tests\nnone\n## Requirement IDs\nLR-REQ-12\n"
+        )
+
+    def test_a_description_without_the_heading_is_read_whole(self):
+        # DEV-REQ-2 asks for the ids "in its description"; the section is
+        # the template's place for them, not a second requirement.
+        reason = self.assert_accepted("Clamps the bullet size per LR-REQ-12.\n")
+        self.assertNotIn("Requirement IDs", reason)
+        self.assert_accepted("#12 follow-up: no-normative-change\n")
+        reason = self.assert_refused("Clamps the bullet size.\n")
+        self.assertNotIn("section", reason)
+
+    def test_a_line_that_only_looks_like_the_heading_is_not_one(self):
+        # No `#` marker, or no space after it: plain text, so the
+        # description has no such section and is read whole.
+        self.assert_accepted("Requirement IDs\n\nSee LR-REQ-12.\n")
+        self.assert_accepted("##Requirement IDs\n\n## Tests\nLR-REQ-12\n")
+
+
 class TestCliEntryPoint(RepoTestCase):
+    def test_cli_refuses_the_untouched_template_and_says_where_it_looked(self):
+        self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
+        self.commit_all("opc: change part resolution")
+        with tempfile.TemporaryDirectory() as bodydir:
+            body = Path(bodydir) / "body.txt"
+            # Bytes, as the workflow's `printf '%s' "$PR_BODY"` writes them.
+            body.write_bytes(as_github_stores(template_text()).encode("utf-8"))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), self.range_from_root(), str(body)],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Requirement IDs", result.stderr)
+        self.assertIn("HTML comment", result.stderr)
+        self.assertIn("crates/xenon-opc/src/reader.rs", result.stderr)
+
+    def test_cli_accepts_the_template_once_its_section_is_filled_in(self):
+        self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
+        self.commit_all("opc: change part resolution")
+        filled = template_text().replace(
+            PLACEHOLDER_LINE, "Implements/amends: IO-REQ-23"
+        )
+        with tempfile.TemporaryDirectory() as bodydir:
+            body = Path(bodydir) / "body.txt"
+            body.write_bytes(as_github_stores(filled).encode("utf-8"))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), self.range_from_root(), str(body)],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Requirement IDs", result.stderr)
+
     def test_cli_exit_codes_match_the_library(self):
         self.write("crates/xenon-opc/src/reader.rs", "fn a() {}\n")
         self.commit_all("opc: change part resolution")

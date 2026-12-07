@@ -84,7 +84,9 @@ can be older than they are.
 ## 4. Requirement IDs
 
 Every normative statement in the suite has an id (`IO-REQ-7`, `VV-INV-1`,
-...). The enumeration is `appendix/appB.tex`.
+...). `appendix/appB.tex` enumerates the requirements (`-REQ-`), one row
+each; the invariants (`-INV-`) are stated in the specs and have no row
+there.
 
 - Never invent or renumber an id. To add one, edit `appendix/appB.tex`,
   regenerate `tools/registry.csv` and the rendered table with
@@ -98,7 +100,11 @@ Every normative statement in the suite has an id (`IO-REQ-7`, `VV-INV-1`,
   spec text and the Appendix B rows in the same pull request (DEV-REQ-2).
   A change that alters no documented behaviour says `no-normative-change`
   instead. The CI job `pr-requirement-id` checks this; the pull request
-  template explains the three ways to satisfy it.
+  template explains the three ways to satisfy it. The job reads what is
+  written under the description's `## Requirement IDs` heading and not
+  what is inside an HTML comment, so the template GitHub fills in is
+  refused until that line is filled in. It checks that an id has the
+  right form, not that the id exists.
 - Tests bind requirements by citing their ids in a doc comment or an
   adjacent comment. `tools/gen_test_matrix.py` derives
   `tools/test-matrix.csv` from those citations, and CI compares the
