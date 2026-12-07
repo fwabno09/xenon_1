@@ -134,7 +134,7 @@
 # change for that.
 #
 # STATUS — what has, and what has not, been seen to work on GitHub itself.
-# Recorded here, of 2026-12-06 and 2026-12-07 (UTC): three runs that
+# Recorded here, of 2026-12-06 and 2026-12-07 (UTC): four runs that
 # pushes started, and the ten runs of one trial pull request, seven before
 # a repair and three after it. Every push to `main` and every pull request
 # starts more; a later run belongs here when it shows something these did
@@ -299,8 +299,13 @@
 #     engine file would have been refused for a file it never touched.
 #     The script now reads what the branch changed since it left `main`,
 #     counts a renamed file under both its paths, and refuses a range
-#     that does not name two commits. That correction has its tests and
-#     has not run on GitHub.
+#     that does not name two commits.
+# That correction went to `main` as 640dcbd. Run 47731539097, of that
+# push, passed with the numbers of the earlier push runs, `tool-tests` now
+# running 211 tests, six more than in run 47724154134: the correction's.
+# (Its timings are with `timeout-minutes` below.) When this was written
+# the corrected script had run on GitHub in those tests and nowhere else:
+# no pull request had been opened or changed since, so it had judged none.
 #
 # What none of these runs showed:
 #   - one of the seven jobs a push runs turning red under the reworked
@@ -383,9 +388,11 @@ env:
 
 # `timeout-minutes` on each job is a bound for a run that hangs, not a
 # duration budget: DEV-REQ-10's "stated duration budget" is not stated
-# yet. One hosted run's timings are recorded here (47705222723): the
-# run took 2 min 11 s; in the `rust` job the clippy step took 16 s,
-# `cargo build --workspace` 14 s and `cargo test --workspace` 77 s.
+# yet. Two hosted runs' timings are recorded here. Run 47705222723 took
+# 2 min 11 s; in the `rust` job the clippy step took 16 s,
+# `cargo build --workspace` 14 s and `cargo test --workspace` 77 s. Run
+# 47731539097, three commits later with no file under crates/ and no
+# Cargo file changed, took 3 min 6 s: 23 s, 19 s and 121 s.
 # (Measured on the Windows development machine, from an empty target
 # directory, with the settings above: 80 s, 64 s and 305 s.)
 jobs:
