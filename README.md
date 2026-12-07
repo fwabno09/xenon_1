@@ -1,5 +1,31 @@
 # Xenon
 
+Xenon is software for PowerPoint (`.pptx`) presentations: an app that
+opens, shows and edits them, and the engine the app is built on. The app
+runs on your own computer, in your web browser, and the presentations you
+open are not sent anywhere.
+
+![Xenon with a presentation open](docs/images/xenon-editor.png)
+
+Xenon is at an early stage. A slide can look different from how
+PowerPoint shows it, and some things PowerPoint can do are missing.
+
+- **Trying it.** There is no ready-made download on this page. If
+  someone sent you a preview, its `READ ME FIRST` file says how to start
+  it. Building Xenon yourself needs a programmer's tools: see "Build,
+  test, run" below.
+- **Saying what you think.** If someone sent you a preview, tell them
+  what you did, what you expected, and what happened instead. You can
+  also [open an issue](../../issues), which needs a free GitHub account.
+  The forms there are written for programmers; the preview's
+  `READ ME FIRST` file says what to enter where they ask for a version.
+
+Xenon is open source, under the Apache License 2.0 (`LICENSE`).
+
+The rest of this page is for people who work on the code.
+
+---
+
 A deterministic, headless, embeddable **.pptx** engine -- layout,
 verification, rendering and editing -- written in Rust (Apache-2.0), with
 a command-line tool and a local application built on it.
