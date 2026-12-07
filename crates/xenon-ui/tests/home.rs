@@ -80,4 +80,21 @@ fn the_home_page_has_two_ways_in_and_the_recent_list() {
     assert!(!PAGE.contains("startPath") && !PAGE.contains("startGo"));
     // Clearing forgets a list, not files, and asks first.
     assert!(PAGE.contains("function clearRecents") && PAGE.contains("Only the list is cleared"));
+    // The foot of the page says of saving what happens: a change is
+    // written to the opened file a moment later, and the file as it was
+    // is kept first. It used to say the opened file is never changed,
+    // which stopped being so when Xenon began to save as the work goes.
+    let foot = PAGE
+        .split(r#"<div class="startFoot">"#)
+        .nth(1)
+        .expect("the home page's foot");
+    let foot = foot.split("</div>").next().expect("the end of the foot");
+    assert!(!foot.contains("never changed") && !foot.contains("writes a copy"));
+    for needed in [
+        "Your files never leave it",
+        "Changes are saved to the file you opened",
+        "first keeps the file as it was",
+    ] {
+        assert!(foot.contains(needed), "the home page's foot needs {needed}");
+    }
 }
