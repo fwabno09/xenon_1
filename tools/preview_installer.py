@@ -99,12 +99,16 @@ def defines(names, files, out_dir):
 
 
 def compiler_candidates(environ, which=shutil.which):
-    """Where the compiler may be, the likeliest first."""
-    on_path = which("ISCC")
-    places = [on_path] if on_path else []
+    """Where the compiler may be: where Inno Setup installs itself first,
+    because its licence is there. An ISCC.exe on the PATH can be a stand-in
+    in a folder of such stand-ins (a hosted runner has one)."""
+    places = []
     for variable in ("ProgramFiles(x86)", "ProgramFiles"):
         if environ.get(variable):
             places.append(os.path.join(environ[variable], COMPILER_FOLDER, COMPILER))
+    on_path = which("ISCC")
+    if on_path:
+        places.append(on_path)
     return places
 
 
@@ -130,7 +134,7 @@ def add_to_files(files, compiler, root):
     """Put the icon and Inno Setup's own licence among the files: its setup
     and uninstall programs go to every computer the installer runs on."""
     folder = os.path.dirname(compiler)
-    licence = [name for name in os.listdir(folder) if name.lower() == ITS_LICENCE]
+    licence = sorted(name for name in os.listdir(folder) if name.lower() == ITS_LICENCE)
     if not licence:
         raise SystemExit("no %s beside the compiler; the folder holds: %s"
                          % (ITS_LICENCE, ", ".join(sorted(os.listdir(folder))[:40])))
@@ -274,13 +278,13 @@ def last_of(log, lines=3):
 
 
 def run_setup(setup, log):
-    return subprocess.run([setup, *QUIET, "/SP-", "/LOG=" + log], timeout=900).returncode
+    return subprocess.run([setup, *QUIET, "/SP-", "/LOG=" + log], timeout=300).returncode
 
 
 def run_uninstaller(app, log):
     """Start the uninstaller without its windows. It hands the work to a
     copy of itself and ends, so the caller waits for what it wants to see."""
-    return subprocess.run([os.path.join(app, UNINSTALLER), *QUIET, "/LOG=" + log], timeout=900).returncode
+    return subprocess.run([os.path.join(app, UNINSTALLER), *QUIET, "/LOG=" + log], timeout=300).returncode
 
 
 def wait_until(holds, seconds):

@@ -113,6 +113,15 @@
 # (2026-12-12): the development machine has no Inno Setup. What ran there
 # is their tests (tools/test_preview_installer.py), which stand in for the
 # compiler and for Windows.
+#
+# Runs 48926147364 and 48926147038 (2026-12-12, commit 5a2f106, the second
+# for the tag `preview-2026-12-12`): `tests` passed on Windows for the
+# first time, in both. `package` stopped in "compile the installer",
+# before the compiler was started: the ISCC.exe that the runner's PATH
+# gives is a stand-in in a folder of such stand-ins, with no licence file
+# beside it, and the tool said so on the run's page. The tool now looks
+# where Inno Setup installs itself first. Nothing was published, and the
+# tag was taken back to be given to the corrected commit.
 name: preview
 
 on:

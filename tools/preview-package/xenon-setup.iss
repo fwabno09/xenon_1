@@ -86,7 +86,8 @@ Filename: "{app}\Xenon.exe"; WorkingDir: "{userdocs}"; Description: "Start Xenon
 
 [Code]
 // Whether the installed program is running. Windows lets nobody open a
-// running program for writing, so trying to is the test.
+// running program for writing, so trying to is the test. The mode is
+// "read and write" (2) with "shared with nobody" (16).
 function XenonIsRunning(): Boolean;
 var
   Stream: TFileStream;
@@ -97,7 +98,7 @@ begin
   if not FileExists(Path) then
     Exit;
   try
-    Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+    Stream := TFileStream.Create(Path, 2 or 16);
     Stream.Free;
   except
     Result := True;

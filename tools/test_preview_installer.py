@@ -119,8 +119,14 @@ class Compiling(unittest.TestCase):
     def test_where_the_compiler_is_looked_for(self):
         environ = {"ProgramFiles(x86)": "x86", "ProgramFiles": "pf"}
         places = preview_installer.compiler_candidates(environ, which=lambda name: "on-path")
-        self.assertEqual(places, ["on-path", os.path.join("x86", "Inno Setup 6", "ISCC.exe"),
-                                  os.path.join("pf", "Inno Setup 6", "ISCC.exe")])
+        self.assertEqual(places, [os.path.join("x86", "Inno Setup 6", "ISCC.exe"),
+                                  os.path.join("pf", "Inno Setup 6", "ISCC.exe"), "on-path"])
+        # The PATH's one is taken only when Inno Setup is in neither place:
+        # on a hosted runner it is a stand-in with no licence beside it.
+        self.assertEqual(preview_installer.find_compiler(environ, is_file=lambda p: True, which=lambda n: "on-path"),
+                         os.path.join("x86", "Inno Setup 6", "ISCC.exe"))
+        self.assertEqual(preview_installer.find_compiler(environ, is_file=lambda p: p == "on-path",
+                                                         which=lambda n: "on-path"), "on-path")
         found = preview_installer.find_compiler(environ, is_file=lambda p: p.startswith("pf"), which=lambda n: None)
         self.assertEqual(found, os.path.join("pf", "Inno Setup 6", "ISCC.exe"))
         with self.assertRaises(SystemExit) as stopped:
