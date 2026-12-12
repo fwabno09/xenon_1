@@ -1,0 +1,234 @@
+# The Windows preview: the app (xenon-viewer) as a download that somebody
+# who is not a programmer can unzip and start.
+#
+# WHY THIS FILE EXISTS. SPEC-18 REL-REQ-1 allows no hand-built release, and
+# REL-REQ-8 names a channel for builds that are not releases ("nightly":
+# unsigned, clearly marked). So a download on the project's page is built
+# here, by GitHub, from a commit of this repository, and by nothing else.
+# The decision, with what was weighed and what is not done, is
+# docs/decisions/release-001-windows-preview-built-by-ci.md.
+#
+# WHEN IT RUNS, AND WHAT COMES OF IT.
+#   - A push to `main` that changes the recipe (this file, the tools it
+#     runs, the texts that go into the zip), and the "Run workflow" button:
+#     the preview is built, packaged, checked and tried, and the workspace's
+#     tests run on Windows. The zip is kept with the run for 14 days as a
+#     workflow artifact, which only somebody signed in to GitHub can fetch.
+#     Nothing is published.
+#   - A push of a tag `preview-YYYY-MM-DD` (or `preview-YYYY-MM-DD.N` for a
+#     further one on the same day): the same, and when both jobs are green
+#     the zip is published as a GitHub pre-release under that tag. That is
+#     the download. A tag that begins with `preview-` and is not such a date
+#     fails the run (tools/preview_zip.py refuses to name it).
+#   A published preview is not meant to be replaced. The job only creates a
+#   release; it changes and deletes none, and GitHub keeps one release a
+#   tag, so a second run for a published tag is expected to fail at that
+#   step (not tried). A newer preview is a newer tag.
+#
+# THE JOBS.
+#   package   On a Windows runner: build the program with the pinned
+#             toolchain for x86_64-pc-windows-gnu, with the runner's own
+#             paths rewritten out of it (tools/preview_build.py); collect
+#             the licence texts of the crates inside it
+#             (tools/preview_notices.py); write the project's SBOM
+#             (tools/sbom-gen, REL-REQ-3); put the zip together
+#             (tools/preview_zip.py); check what the program needs in order
+#             to start and that no path of the runner is left in the zip
+#             (tools/preview_check.py); then unpack the zip into an empty
+#             folder and start what is inside, as a command and as a
+#             double-click does, and open, change and save a presentation
+#             with it (tools/preview_smoke.py; REL-REQ-7 asks for tests of
+#             the packaged artifact).
+#   tests     On a Windows runner, with the same toolchain: the workspace's
+#             tests. The `ci` workflow runs them on Linux; this is the only
+#             place they run on the platform the preview is for.
+#   publish   Only for a `preview-` tag, only after both: the pre-release.
+#             It is the one job that may write to the repository, and it
+#             runs no code of the project's: it checks the zip against its
+#             SHA-256 and hands the files to `gh`.
+#
+# WHY x86_64-pc-windows-gnu. It is the triple of the development machine
+# (rust-toolchain.toml), where the suite and the app are run on Windows.
+# SPEC-02's Windows triple for the engine's native artifacts is
+# windows-msvc; no build for it has been made or tested, here or anywhere,
+# so the preview is not the place to start. The record weighs both.
+# A hosted Windows runner has a MinGW compiler on its PATH and the
+# development machine has none; with one on PATH the toolchain links with
+# that MinGW's start-up code instead of its own. tools/preview_build.py
+# leaves such folders out of PATH for cargo and prints them.
+#
+# LINE ENDS. Git for Windows on a hosted runner turns LF into CRLF on
+# checkout unless told otherwise, and .gitattributes pins only some paths.
+# The first step of both Windows jobs switches that off, so the sources
+# compiled into the program are byte for byte the committed ones, as they
+# are on the development machine (`core.autocrlf` is false in its clone).
+#
+# WHAT THIS DOES NOT DO (the record says more): the program carries no
+# publisher's signature (Windows may warn, and an antivirus may object:
+# arch-007 section 7); there is no build-provenance attestation and no
+# signature on the files (REL-REQ-3, REL-REQ-4), and the tag is not signed
+# (REL-REQ-9); the build is not made twice and compared (REL-REQ-2); only
+# Windows on x86_64 is built.
+#
+# STATUS. When this file was written (2026-12-12) it had not run on GitHub.
+# The five tools had run on the development machine, on Windows 11: the
+# build, the notices (52 crates), the SBOM (88 packages), the zip, the
+# check (7 DLLs, each a part of Windows; no path of that machine found) and
+# the trial (27 of 27 checks). What that machine cannot show is everything
+# this file adds to them: the runner's toolchain installation, the PATH of
+# a hosted runner, the artifact hand-over and the pre-release. Whoever
+# sees a run of this workflow: put here what it showed, with its number.
+name: preview
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/preview.yml"
+      - "tools/preview_*.py"
+      - "tools/preview-package/**"
+    tags: ["preview-*"]
+  workflow_dispatch:
+
+# Only `publish` writes, and it says so itself.
+permissions:
+  contents: read
+
+# Two runs for the same ref do not overlap; a publishing run is never
+# cancelled half-way.
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in the `ci` workflow: a hosted runner starts from an empty target
+  # directory, and backtraces need file and line, no more.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  package:
+    name: build, package and try the Windows preview
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep line ends as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # rust-toolchain.toml pins the version; the default host decides the
+      # triple it is installed for. `minimal` leaves out the offline
+      # documentation, which is tens of thousands of small files.
+      - name: install the pinned toolchain for x86_64-pc-windows-gnu
+        run: |
+          rustup set profile minimal
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install
+          rustup show active-toolchain
+      # The date inside the zip and in the SBOM is the commit's, not the
+      # clock's (REL-REQ-2).
+      - name: take the date from the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: build the program
+        run: python tools/preview_build.py
+      - name: collect the licence texts of the crates inside it
+        run: |
+          mkdir -p build-preview
+          python tools/preview_notices.py --write build-preview/Rust-crates.txt
+      - name: write the SBOM
+        run: python tools/preview_build.py --sbom build-preview/sbom.spdx.json
+      - name: put the zip together
+        run: |
+          python tools/preview_zip.py \
+            --program target/release/xenon-viewer.exe \
+            --notices build-preview/Rust-crates.txt \
+            --rust-copyright "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+            --sbom build-preview/sbom.spdx.json \
+            --ref "$GITHUB_REF" --commit "$GITHUB_SHA" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --project-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --out-dir dist
+          cat dist/names.txt
+          echo "PREVIEW_ZIP=dist/$(sed -n 's/^zip=//p' dist/names.txt)" >> "$GITHUB_ENV"
+      # The owner's name is part of the project's address, which the guide
+      # gives; should the runner's account ever be named alike, that address
+      # is not a leak.
+      - name: check what the program needs, and that no path of this runner is in the zip
+        run: python tools/preview_check.py "$PREVIEW_ZIP" --public "$GITHUB_REPOSITORY_OWNER"
+      - name: unpack the zip into an empty folder and try what is inside
+        run: python tools/preview_smoke.py "$PREVIEW_ZIP" "$RUNNER_TEMP/preview trial"
+      - name: keep the zip with the run
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-preview
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  tests:
+    name: the workspace's tests on Windows (the preview's toolchain)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: keep line ends as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: install the pinned toolchain for x86_64-pc-windows-gnu
+        run: |
+          rustup set profile minimal
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install
+          rustup show active-toolchain
+      # --no-fail-fast, as in `ci`: one failing crate does not hide the
+      # others. The tool arranges the linker as for the build.
+      - name: cargo test --workspace
+        run: python tools/preview_build.py --tests
+
+  publish:
+    name: publish the preview as a pre-release
+    if: startsWith(github.ref, 'refs/tags/preview-')
+    needs: [package, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: fetch what the package job made
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-preview
+          path: dist
+      - name: the zip is the one that was checked and tried
+        working-directory: dist
+        run: |
+          cat names.txt
+          sha256sum --check --strict "$(sed -n 's/^zip=//p' names.txt).sha256"
+      # --verify-tag: the release is for the tag that was pushed, and `gh`
+      # creates none. --prerelease is GitHub's own mark for "not a release".
+      - name: create the pre-release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          label="$(sed -n 's/^label=//p' names.txt)"
+          zip="$(sed -n 's/^zip=//p' names.txt)"
+          sbom="$(sed -n 's/^sbom=//p' names.txt)"
+          title="$(sed -n 's/^title=//p' names.txt)"
+          test "$(sed -n 's/^publish=//p' names.txt)" = yes
+          test "refs/tags/$label" = "$GITHUB_REF"
+          gh release create "$label" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$title" --notes-file release-notes.md "$zip" "$zip.sha256" "$sbom"
+          gh release view "$label" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets \
+            --jq '.url, .isPrerelease, (.assets[] | "\(.name) \(.size)")'

@@ -154,3 +154,37 @@ them one large `match` or one long recording primitive), the large test
 files, and two enums whose variants carry so much documentation that the
 file holding each is over the limit by itself (`edit/error.rs`,
 `loss/op_kind.rs`).
+
+## The Windows preview
+
+A download on the project's page is built by GitHub, by
+`.github/workflows/preview.yml`, and by nothing else: SPEC-18 REL-REQ-1
+allows no hand-built release. The record is
+`docs/decisions/release-001-windows-preview-built-by-ci.md`; the
+workflow's header says what each job does and what has been seen of it.
+
+To make a preview of a commit that is on `main`:
+
+1. Tag the commit `preview-YYYY-MM-DD` (a further one on the same day is
+   `preview-YYYY-MM-DD.2`) and push the tag. Another name that begins
+   with `preview-` fails the run.
+2. The `preview` workflow runs for the tag. When its `package` and
+   `tests` jobs are green, its `publish` job creates a pre-release under
+   that tag, holding the zip, the zip's SHA-256 and the SBOM.
+
+A published preview is not replaced; a newer one gets a newer tag.
+
+The steps are tools, each with its tests beside it
+(`tools/test_preview_*.py`), so the same commands run on a Windows
+development machine:
+
+| Tool | What it does |
+| --- | --- |
+| `tools/preview_build.py` | builds the program with the builder's paths rewritten out of it; `--tests` runs the workspace's tests and `--sbom` writes the SBOM, both linked the same way |
+| `tools/preview_notices.py` | collects the licence texts of the crates inside the program |
+| `tools/preview_zip.py` | names the build after its git ref and puts the zip together |
+| `tools/preview_check.py` | fails if the program needs a DLL that is not a part of Windows, or if a path of the builder is left in any file of the zip |
+| `tools/preview_smoke.py` | unpacks the zip into an empty folder and starts what is inside, as a command and as a double-click does |
+
+A zip made on a development machine is for trying the recipe. It is not
+put on the page.

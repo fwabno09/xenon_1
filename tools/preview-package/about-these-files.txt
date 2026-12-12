@@ -1,0 +1,17 @@
+What is in this folder
+======================
+
+Xenon-LICENSE.txt    the licence of Xenon itself (Apache License 2.0)
+Xenon-NOTICE.txt     Xenon's own notices: the JPEG code it uses and the
+                     English spelling dictionary that is built in
+fonts\               the licence of each of the font families that are
+                     built in
+Rust-crates.txt      the software libraries the program is built from,
+                     each with its licence text
+Rust-standard-library.html
+                     the copyright notices of the Rust standard library,
+                     which is part of every Rust program
+
+The program was built with the Rust toolchain for x86_64-pc-windows-gnu,
+which adds start-up code from the MinGW-w64 project and from GCC's
+runtime library (libgcc, used under the GCC Runtime Library Exception).
