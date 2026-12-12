@@ -1,0 +1,110 @@
+XENON - a preview to try out
+============================
+
+Xenon opens, shows and edits PowerPoint (.pptx) presentations. This is an
+early preview, shared so that you can try it and say what you think.
+
+
+HOW TO START
+
+  Xenon is in your Start menu and on your desktop: double-click "Xenon".
+
+  A black window opens, and a moment later Xenon appears in your web
+  browser. Keep the black window open while you use Xenon.
+
+  If no browser comes up, the black window shows an address. Type that
+  address into your browser.
+
+  If Xenon is already running, starting it again shows you the one that
+  is running.
+
+  If Windows Security, or another antivirus, stops Xenon or removes it
+  as a suspected threat: that can happen to a new program that has no
+  publisher's certificate, and it happened once to a test build of this
+  one. Do not switch your antivirus off for it. Tell the person who sent
+  you this instead.
+
+
+HOW TO QUIT
+
+  Close the black window. The page in the browser stops working then and
+  can be closed too.
+
+
+HOW TO REMOVE IT
+
+  Quit Xenon first. Then open the Settings of Windows, choose "Apps",
+  find "Xenon (preview)" in the list of installed apps, and choose
+  "Uninstall". That removes the program, its entry in the Start menu and
+  its icon on the desktop.
+
+  Xenon's own folder stays (see below), because it holds the earlier
+  versions of presentations you changed. Delete it yourself if you do
+  not want them.
+
+
+GOOD TO KNOW
+
+  * Xenon works on your computer only. The page in your browser comes from
+    the program you started, not from the internet, and Xenon sends your
+    presentations nowhere.
+    One thing goes online, and only when you ask for it: if you paste a
+    link to a Google Slides presentation, your browser fetches that
+    presentation from Google so that Xenon can open it.
+
+  * Xenon saves by itself. A change you make is written into the
+    presentation you opened about two seconds later. The first time it
+    changes a file it keeps a copy of the file as it was; the "History"
+    button brings earlier versions back.
+    All the same: try Xenon on a COPY of any presentation that matters.
+
+  * Xenon keeps three things in a folder of its own: the list of
+    presentations you opened, a small picture of each for that list, and
+    those earlier versions. The folder is
+        %LOCALAPPDATA%\Xenon
+    (paste that into the address bar of a File Explorer window to see it).
+    The program itself is in
+        %LOCALAPPDATA%\Programs\Xenon
+    It was installed for you alone, and nothing was changed for other
+    people who use this computer.
+
+  * It is made for Windows 10 and 11 (64-bit) and a current browser such
+    as Edge, Chrome or Firefox.
+
+
+WHAT TO EXPECT
+
+  This is unfinished software. A slide can look different from
+  PowerPoint, and some things PowerPoint can do are missing. Those are
+  exactly the things worth reporting.
+
+
+FEEDBACK
+
+  The simplest way: tell the person who sent you this. It helps to say
+  what you did, what you expected, and what happened instead; a picture
+  of the screen helps too, and so does the presentation itself if you
+  are free to share it.
+
+  With a free GitHub account you can also file a report at
+      @PROJECT@/issues
+  The form there is written for programmers. Where it asks for a
+  version, copy the first line under ABOUT THIS BUILD below; where it
+  asks for a platform, say which Windows you have.
+
+
+ABOUT THIS BUILD
+
+  Xenon @VERSION@, @WHAT@, source commit @COMMIT@
+
+  It was built by the project's own workflow on GitHub, from the commit
+  named above. It is a preview for feedback: it carries no publisher's
+  signature, and it is not an official release of the project. The
+  project's page is
+      @PROJECT@
+
+  Xenon is open source under the Apache License 2.0. The "licenses" folder
+  beside this file holds that licence, and the licences and notices of
+  the fonts, the spelling dictionary and the software libraries that are
+  part of the program, and of Inno Setup, with which the installer was
+  made.

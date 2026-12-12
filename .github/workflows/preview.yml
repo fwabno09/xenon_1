@@ -1,12 +1,14 @@
 # The Windows preview: the app (xenon-viewer) as a download that somebody
-# who is not a programmer can unzip and start.
+# who is not a programmer can install and start: an installer, and beside
+# it a zip of the same program.
 #
 # WHY THIS FILE EXISTS. SPEC-18 REL-REQ-1 allows no hand-built release, and
 # REL-REQ-8 names a channel for builds that are not releases ("nightly":
 # unsigned, clearly marked). So a download on the project's page is built
 # here, by GitHub, from a commit of this repository, and by nothing else.
 # The decision, with what was weighed and what is not done, is
-# docs/decisions/release-001-windows-preview-built-by-ci.md.
+# docs/decisions/release-001-windows-preview-built-by-ci.md; the
+# installer's is release-002-windows-preview-installer.md.
 #
 # WHEN IT RUNS, AND WHAT COMES OF IT.
 #   - A push to `main` that changes the recipe (this file, the tools it
@@ -17,8 +19,9 @@
 #     Nothing is published.
 #   - A push of a tag `preview-YYYY-MM-DD` (or `preview-YYYY-MM-DD.N` for a
 #     further one on the same day): the same, and when both jobs are green
-#     the zip is published as a GitHub pre-release under that tag. That is
-#     the download. A tag that begins with `preview-` and is not such a date
+#     the installer and the zip are published as a GitHub pre-release
+#     under that tag. That is the download. A tag that begins with
+#     `preview-` and is not such a date
 #     fails the run (tools/preview_zip.py refuses to name it).
 #   A published preview is not meant to be replaced. The job only creates a
 #   release; it changes and deletes none, and GitHub keeps one release a
@@ -38,14 +41,20 @@
 #             folder and start what is inside, as a command and as a
 #             double-click does, and open, change and save a presentation
 #             with it (tools/preview_smoke.py; REL-REQ-7 asks for tests of
-#             the packaged artifact).
+#             the packaged artifact). Then the installer
+#             (tools/preview_installer.py): compiled from the same files
+#             with the Inno Setup compiler the runner carries, run without
+#             its windows for the runner's own account, what it installed
+#             held against those files byte for byte, Xenon started from
+#             its Start-menu entry, installed once more over itself, put
+#             through the zip's trial, and removed again.
 #   tests     On a Windows runner, with the same toolchain: the workspace's
 #             tests. The `ci` workflow runs them on Linux; this is the only
 #             place they run on the platform the preview is for.
 #   publish   Only for a `preview-` tag, only after both: the pre-release.
 #             It is the one job that may write to the repository, and it
-#             runs no code of the project's: it checks the zip against its
-#             SHA-256 and hands the files to `gh`.
+#             runs no code of the project's: it checks the installer and
+#             the zip against their SHA-256 and hands the files to `gh`.
 #
 # WHY x86_64-pc-windows-gnu. It is the triple of the development machine
 # (rust-toolchain.toml), where the suite and the app are run on Windows.
@@ -89,6 +98,21 @@
 #     for the job). Which tests could not be read without the log. The
 #     step was then made to name them on the run's own page.
 #   - `publish` was skipped, as it is for a push to `main`.
+#
+# Run 48923577007 (2026-12-12, commit 3015c1a; 4 min 6 s), read the same
+# way: `package` passed again (2 min 44 s). `tests` failed again, and this
+# time said why on the run's page: one test,
+# `tests::saving::the_name_at_the_top_renames_the_presentation`. It had
+# found a defect of the program: a presentation opened through a path that
+# was spelt otherwise than Windows resolves it (there, the runner's temp
+# folder in its short form, `RUNNER~1`) stayed on the home page under its
+# old name after a rename. Corrected with the commit that brought the
+# installer, with a test that needs no such folder.
+#
+# The installer's two steps had not run anywhere when they were written
+# (2026-12-12): the development machine has no Inno Setup. What ran there
+# is their tests (tools/test_preview_installer.py), which stand in for the
+# compiler and for Windows.
 name: preview
 
 on:
@@ -154,7 +178,7 @@ jobs:
           python tools/preview_notices.py --write build-preview/Rust-crates.txt
       - name: write the SBOM
         run: python tools/preview_build.py --sbom build-preview/sbom.spdx.json
-      - name: put the zip together
+      - name: put the zip and the installer's files together
         run: |
           python tools/preview_zip.py \
             --program target/release/xenon-viewer.exe \
@@ -164,7 +188,7 @@ jobs:
             --ref "$GITHUB_REF" --commit "$GITHUB_SHA" \
             --source-date-epoch "$SOURCE_DATE_EPOCH" \
             --project-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --out-dir dist
+            --out-dir dist --installer-files build-preview/installer-files
           cat dist/names.txt
           echo "PREVIEW_ZIP=dist/$(sed -n 's/^zip=//p' dist/names.txt)" >> "$GITHUB_ENV"
       # The owner's name is part of the project's address, which the guide
@@ -174,7 +198,17 @@ jobs:
         run: python tools/preview_check.py "$PREVIEW_ZIP" --public "$GITHUB_REPOSITORY_OWNER"
       - name: unpack the zip into an empty folder and try what is inside
         run: python tools/preview_smoke.py "$PREVIEW_ZIP" "$RUNNER_TEMP/preview trial"
-      - name: keep the zip with the run
+      # Inno Setup is part of the runner's image; the tool finds its
+      # compiler, puts its licence among the files, and says on the run's
+      # page what it made and with which version.
+      - name: compile the installer
+        run: python tools/preview_installer.py compile --files build-preview/installer-files --out-dir dist
+      # For the runner's own account, and removed again at the end.
+      - name: install it, start what it installed, install over it, try it, remove it
+        run: >-
+          python tools/preview_installer.py try --files build-preview/installer-files --out-dir dist
+          "$RUNNER_TEMP/installer trial"
+      - name: keep the installer and the zip with the run
         uses: actions/upload-artifact@v7
         with:
           name: windows-preview
@@ -225,10 +259,11 @@ jobs:
         with:
           name: windows-preview
           path: dist
-      - name: the zip is the one that was checked and tried
+      - name: the installer and the zip are the ones that were checked and tried
         working-directory: dist
         run: |
           cat names.txt
+          sha256sum --check --strict "$(sed -n 's/^setup=//p' names.txt).sha256"
           sha256sum --check --strict "$(sed -n 's/^zip=//p' names.txt).sha256"
       # --verify-tag: the release is for the tag that was pushed, and `gh`
       # creates none. --prerelease is GitHub's own mark for "not a release".
@@ -238,12 +273,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           label="$(sed -n 's/^label=//p' names.txt)"
+          setup="$(sed -n 's/^setup=//p' names.txt)"
           zip="$(sed -n 's/^zip=//p' names.txt)"
           sbom="$(sed -n 's/^sbom=//p' names.txt)"
           title="$(sed -n 's/^title=//p' names.txt)"
           test "$(sed -n 's/^publish=//p' names.txt)" = yes
           test "refs/tags/$label" = "$GITHUB_REF"
           gh release create "$label" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "$title" --notes-file release-notes.md "$zip" "$zip.sha256" "$sbom"
+            --title "$title" --notes-file release-notes.md \
+            "$setup" "$setup.sha256" "$zip" "$zip.sha256" "$sbom"
           gh release view "$label" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets \
             --jq '.url, .isPrerelease, (.assets[] | "\(.name) \(.size)")'

@@ -312,6 +312,52 @@ fn the_name_at_the_top_renames_the_presentation() {
     }
 }
 
+/// **A rename takes the old name off the recent list, however the path
+/// was spelt when the file was opened.** The list knows a file by its
+/// resolved path (`recent::normalise`: one presentation opened by two
+/// spellings is one entry), and a path can be resolved only while the
+/// file is there. A rename that asked after moving the file looked for
+/// the spelling it was given, found no such entry, and left the old name
+/// on the home page as a file that no longer exists.
+///
+/// Here the spelling is a `.` step in the path. On a hosted Windows
+/// runner it was the temp folder itself, which Windows hands out there in
+/// its short form (`RUNNER~1`): that is how this was found (preview run
+/// 48923577007).
+#[test]
+fn a_rename_takes_the_old_name_off_the_recent_list_however_the_path_was_spelt() {
+    let _guard = lock_globals();
+    let data = RecentDir::new("rename-spelt");
+    let port = start_test_server();
+    let dir =
+        std::env::temp_dir().join(format!("xenon-rename-spelt-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::copy(corpus("one-title.pptx"), dir.join("talk.pptx")).expect("copy");
+    let spelt = dir.join(".").join("talk.pptx");
+    let recents = || String::from_utf8_lossy(&http_call(port, "GET", "/api/recent").1).into_owned();
+
+    open_deck(&spelt.to_string_lossy()).expect("open");
+    assert_eq!(
+        recents().matches("talk.pptx").count(),
+        2,
+        "listed once: {}",
+        recents()
+    );
+
+    let (code, body) = http_post(port, "/api/rename", "Solar tour");
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(dir.join("Solar tour.pptx").is_file() && !dir.join("talk.pptx").exists());
+    let after = recents();
+    assert!(
+        after.contains("Solar tour.pptx") && !after.contains("talk.pptx"),
+        "{after}"
+    );
+
+    drop(data);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **Saved automatically, with the old file kept first.** The page
 /// saves a moment after every change through the same route as Ctrl+S;
 /// the first write over a file in a session copies the file as it was

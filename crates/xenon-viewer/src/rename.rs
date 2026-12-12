@@ -120,8 +120,11 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
         let body = format!(r#"{{"error":"{}","exists":true}}"#, http::json_escape(&why));
         return http::respond(stream, 409, "application/json", body.as_bytes());
     }
-    // Asked before the file moves: its versions are filed under its path.
+    // Asked before the file moves: its versions are filed under its path,
+    // and the recent list knows it by its resolved path, which can be
+    // resolved only while the file is there.
     let filed_under = versions::owner_of(&old);
+    let listed_as = recent::normalise(&old_s);
     if old.exists() {
         if let Err(e) = std::fs::rename(&old, &new) {
             let held = e.kind() == std::io::ErrorKind::PermissionDenied
@@ -141,7 +144,7 @@ pub(crate) fn serve_rename(stream: &mut TcpStream, request: &http::Request) -> s
     drop(guard);
     // The recent list follows the file to its new name.
     if let Some(dir) = recent::data_dir() {
-        recent::remove(&dir, &recent::key_of(&recent::normalise(&old_s)));
+        recent::remove(&dir, &recent::key_of(&listed_as));
         recent::remove(&dir, &recent::key_of(&old_s));
     }
     remember(&new_s, slides, true);

@@ -32,7 +32,7 @@ def checkout(root, fonts=("caladea", "carlito")):
     package = Path(root, preview_zip.PACKAGE_DIR)
     package.mkdir(parents=True)
     real = Path(protected_files.ROOT, preview_zip.PACKAGE_DIR)
-    for name in ("read-me-first.txt", "about-these-files.txt", "release-notes.md"):
+    for name in ("read-me-first.txt", "read-me-first-installed.txt", "about-these-files.txt", "release-notes.md"):
         (package / name).write_bytes((real / name).read_bytes())
     Path(root, "Cargo.toml").write_text('[workspace.package]\nversion = "9.8.7"\n', encoding="utf-8")
     Path(root, "LICENSE").write_bytes(b"the licence\nline two\n")
@@ -114,10 +114,14 @@ class Guide(unittest.TestCase):
 
     def test_the_release_notes_fill_and_mark_the_build(self):
         template = Path(protected_files.ROOT, preview_zip.PACKAGE_DIR, "release-notes.md").read_text(encoding="utf-8")
-        notes = preview_zip.release_notes(template, "0.1.0", self.label, COMMIT, "ab" * 32)
+        names = preview_zip.read_names(preview_zip.names_file(self.label, "0.1.0", COMMIT, PROJECT))
+        notes = preview_zip.release_notes(template, names, "cd" * 32, "ab" * 32)
         self.assertIn("preview of 2026-12-12", notes)
-        self.assertIn("Xenon-preview-2026-12-12-windows.zip", notes)
-        self.assertIn("ab" * 32, notes)
+        self.assertIn("Download **Xenon-preview-2026-12-12-setup.exe**", notes)
+        self.assertIn("SHA-256 of `Xenon-preview-2026-12-12-setup.exe`: `%s`" % ("cd" * 32), notes)
+        self.assertIn("SHA-256 of `Xenon-preview-2026-12-12-windows.zip`: `%s`" % ("ab" * 32), notes)
+        self.assertIn("commit `01234567`", notes)
+        self.assertIn('uninstall "Xenon (preview)"', notes)
         self.assertIn("It is not an official release", notes)
         self.assertIn("no publisher's signature", notes)
         self.assertIn("`Xenon-preview-2026-12-12.spdx.json`", notes)
@@ -125,14 +129,32 @@ class Guide(unittest.TestCase):
 
     def test_what_the_publishing_job_is_told(self):
         """REL-REQ-8: the title of a published preview says it is one."""
-        self.assertEqual(preview_zip.names_file(self.label),
+        told = preview_zip.names_file(self.label, "0.1.0", COMMIT, PROJECT)
+        self.assertEqual(told,
                          "label=preview-2026-12-12\n"
+                         "what=preview of 2026-12-12\n"
+                         "version=0.1.0\n"
+                         "commit=01234567\n"
+                         "project=https://example.test/someone/xenon\n"
+                         "setup=Xenon-preview-2026-12-12-setup.exe\n"
                          "zip=Xenon-preview-2026-12-12-windows.zip\n"
                          "sbom=Xenon-preview-2026-12-12.spdx.json\n"
                          "title=Xenon for Windows: preview of 2026-12-12\n"
                          "publish=yes\n")
+        self.assertEqual(preview_zip.read_names(told)["title"], "Xenon for Windows: preview of 2026-12-12")
         test_build = preview_zip.label_for("refs/heads/main", COMMIT)
-        self.assertTrue(preview_zip.names_file(test_build).endswith("publish=no\n"))
+        self.assertTrue(preview_zip.names_file(test_build, "0.1.0", COMMIT, PROJECT).endswith("publish=no\n"))
+        with self.assertRaises(ValueError):
+            preview_zip.names_file(self.label, "0.1.0\nzip=other", COMMIT, PROJECT)
+
+    def test_the_guide_of_an_installed_xenon_says_where_it_is_and_how_to_remove_it(self):
+        template = Path(protected_files.ROOT, preview_zip.PACKAGE_DIR, preview_zip.GUIDE_WHEN_INSTALLED)
+        guide = preview_zip.fill_guide(template.read_text(encoding="utf-8"), "0.1.0", self.label, COMMIT, PROJECT)
+        self.assertIn("Xenon 0.1.0, preview of 2026-12-12, source commit 01234567", guide)
+        self.assertIn('find "Xenon (preview)" in the list of installed apps', guide)
+        self.assertIn("%LOCALAPPDATA%\\Programs\\Xenon", guide)
+        self.assertIn("Do not switch your antivirus off", guide)
+        self.assertNotIn("unzip", guide.lower())
 
 
 class Zip(unittest.TestCase):
@@ -221,20 +243,31 @@ class Zip(unittest.TestCase):
             code = preview_zip.main([
                 "--program", str(program), "--notices", str(notices), "--rust-copyright", str(rust),
                 "--ref", "refs/tags/preview-2026-12-12", "--commit", COMMIT, "--source-date-epoch", str(EPOCH),
-                "--project-url", PROJECT, "--sbom", str(sbom), "--out-dir", out], root=self.root)
+                "--project-url", PROJECT, "--sbom", str(sbom), "--out-dir", out,
+                "--installer-files", os.path.join(self.tmp.name, "to install")], root=self.root)
         self.assertEqual(code, 0)
         name = "Xenon-preview-2026-12-12-windows.zip"
-        self.assertEqual(sorted(os.listdir(out)), sorted([name, name + ".sha256", "names.txt", "release-notes.md",
+        self.assertEqual(sorted(os.listdir(out)), sorted([name, name + ".sha256", "names.txt",
                                                           "Xenon-preview-2026-12-12.spdx.json"]))
         self.assertEqual(Path(out, "Xenon-preview-2026-12-12.spdx.json").read_bytes(), sbom.read_bytes())
         digest = Path(out, name + ".sha256").read_text(encoding="ascii").split()[0]
         self.assertEqual(Path(out, name + ".sha256").read_text(encoding="ascii"), "%s  %s\n" % (digest, name))
         self.assertIn(digest, printed.getvalue())
-        self.assertIn(digest, Path(out, "release-notes.md").read_text(encoding="utf-8"))
-        self.assertEqual(Path(out, "names.txt").read_text(encoding="ascii"), preview_zip.names_file(self.label))
+        self.assertEqual(Path(out, "names.txt").read_text(encoding="ascii"),
+                         preview_zip.names_file(self.label, "9.8.7", COMMIT, PROJECT))
         with zipfile.ZipFile(os.path.join(out, name)) as z:
             guide = z.read("Xenon-preview-2026-12-12/READ ME FIRST.txt").decode("utf-8")
+            zipped = {n.split("/", 1)[1]: z.read(n) for n in z.namelist()}
         self.assertIn("Xenon 9.8.7, preview of 2026-12-12, source commit 01234567", guide)
+        # The folder for the installer: the zip's files, with the guide of
+        # an installed Xenon in place of the zip's.
+        folder = Path(self.tmp.name, "to install")
+        installed = {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        self.assertEqual(sorted(installed), sorted(zipped))
+        different = sorted(n for n in zipped if zipped[n] != installed[n])
+        self.assertEqual(different, ["READ ME FIRST.txt"])
+        self.assertIn(b"HOW TO REMOVE IT", installed["READ ME FIRST.txt"])
+        self.assertNotIn(b"\n", installed["READ ME FIRST.txt"].replace(b"\r\n", b""))
 
     def test_a_test_build_is_named_after_its_commit_and_not_published(self):
         program = Path(self.tmp.name, "p.exe")
@@ -247,7 +280,8 @@ class Zip(unittest.TestCase):
                               "--ref", "refs/heads/main", "--commit", COMMIT, "--source-date-epoch", str(EPOCH),
                               "--project-url", PROJECT, "--sbom", str(notices), "--out-dir", out], root=self.root)
         names = Path(out, "names.txt").read_text(encoding="ascii")
-        self.assertIn("label=preview-test-01234567\nzip=Xenon-preview-test-01234567-windows.zip\n", names)
+        self.assertIn("label=preview-test-01234567\n", names)
+        self.assertIn("setup=Xenon-preview-test-01234567-setup.exe\nzip=Xenon-preview-test-01234567-windows.zip\n", names)
         self.assertTrue(names.endswith("publish=no\n"))
 
     def test_an_empty_sbom_stops_the_build(self):

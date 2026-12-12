@@ -15,3 +15,7 @@ Rust-standard-library.html
 The program was built with the Rust toolchain for x86_64-pc-windows-gnu,
 which adds start-up code from the MinGW-w64 project and from GCC's
 runtime library (libgcc, used under the GCC Runtime Library Exception).
+
+An installed Xenon has one more file here, Inno-Setup-LICENSE.txt: the
+licence of Inno Setup, the tool its installer and its uninstaller were
+made with.

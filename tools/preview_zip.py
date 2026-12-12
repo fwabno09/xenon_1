@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""The Windows preview package: its names, its guide and the zip itself.
+"""The Windows preview package: its names, its guides, the zip, and the
+folder the installer is made from.
 
-A preview is the app (`xenon-viewer`) for Windows, zipped with a guide and
-the licences, for people who are not programmers to download and try. It is
-built by `.github/workflows/preview.yml` and by nothing else: SPEC-18
-REL-REQ-1 allows no hand-built release, and REL-REQ-8 has a channel for
-builds that are not releases ("nightly": unsigned, clearly marked). The
-decision is docs/decisions/release-001-windows-preview-built-by-ci.md.
+A preview is the app (`xenon-viewer`) for Windows with a guide and the
+licences, for people who are not programmers to download and try: as an
+installer (tools/preview_installer.py compiles it from the folder written
+here) and as a zip of the same program. It is built by
+`.github/workflows/preview.yml` and by nothing else: SPEC-18 REL-REQ-1
+allows no hand-built release, and REL-REQ-8 has a channel for builds that
+are not releases ("nightly": unsigned, clearly marked). The decisions are
+docs/decisions/release-001-windows-preview-built-by-ci.md and
+release-002-windows-preview-installer.md.
 
 Layout inside the zip (one top folder, so that "Extract All" leaves one
 folder, with one thing in it to click):
@@ -14,6 +18,9 @@ folder, with one thing in it to click):
     <top>/Xenon.exe              the program (cargo builds xenon-viewer.exe)
     <top>/READ ME FIRST.txt      tools/preview-package/read-me-first.txt
     <top>/licenses/...           Xenon's own, the fonts', the crates', Rust's
+
+The folder for the installer holds the same files without the top folder,
+with the guide for an installed Xenon (read-me-first-installed.txt).
 
 What the build is called comes from the git ref it was built for:
 
@@ -32,11 +39,12 @@ Usage:
       --notices NOTICES.txt --rust-copyright COPYRIGHT-library.html
       --ref refs/tags/preview-2026-12-12 --commit SHA
       --source-date-epoch SECONDS --project-url URL --sbom SBOM.json
-      --out-dir DIR
+      --out-dir DIR [--installer-files FOLDER]
 It writes DIR/<zip>, DIR/<zip>.sha256, a copy of the SBOM under the
-build's name, DIR/release-notes.md and DIR/names.txt (the label, the file
-names, the release's title and whether to publish, one `key=value` a
-line), and prints what the zip holds.
+build's name and DIR/names.txt (what the build is called and what its
+files are called, one `key=value` a line, for the steps that follow), and
+prints what the zip holds. With --installer-files it also writes FOLDER,
+which must not exist yet.
 """
 import argparse
 import datetime
@@ -54,10 +62,12 @@ import protected_files  # noqa: E402
 PROGRAM = "Xenon.exe"
 GUIDE = "READ ME FIRST.txt"
 PACKAGE_DIR = "tools/preview-package"
+GUIDE_IN_THE_ZIP = "read-me-first.txt"
+GUIDE_WHEN_INSTALLED = "read-me-first-installed.txt"
 FONTS_DIR = "crates/xenon-core/assets/fonts"
 TAG = re.compile(r"^preview-(\d{4}-\d{2}-\d{2})(?:\.([1-9]\d?))?$")
 GUIDE_MARKS = ("@VERSION@", "@WHAT@", "@COMMIT@", "@PROJECT@")
-NOTES_MARKS = ("@WHAT@", "@ZIP@", "@SHA256@", "@COMMIT@", "@VERSION@", "@SBOM@")
+NOTES_MARKS = ("@WHAT@", "@SETUP@", "@SETUPSHA256@", "@ZIP@", "@SHA256@", "@COMMIT@", "@VERSION@", "@SBOM@")
 
 
 class Label(NamedTuple):
@@ -97,6 +107,10 @@ def zip_name(label):
     return top_folder(label) + "-windows.zip"
 
 
+def setup_name(label):
+    return top_folder(label) + "-setup.exe"
+
+
 def sbom_name(label):
     return top_folder(label) + ".spdx.json"
 
@@ -105,11 +119,20 @@ def title(label):
     return "Xenon for Windows: " + label.what
 
 
-def names_file(label):
-    """What the publishing job reads: one `key=value` a line."""
-    pairs = [("label", label.name), ("zip", zip_name(label)), ("sbom", sbom_name(label)),
-             ("title", title(label)), ("publish", "yes" if label.published else "no")]
+def names_file(label, version, commit, project_url):
+    """What the steps after this one read: one `key=value` a line."""
+    pairs = [("label", label.name), ("what", label.what), ("version", version), ("commit", commit[:8]),
+             ("project", project_url), ("setup", setup_name(label)), ("zip", zip_name(label)),
+             ("sbom", sbom_name(label)), ("title", title(label)), ("publish", "yes" if label.published else "no")]
+    for key, value in pairs:
+        if not value or "\n" in value or "\r" in value:
+            raise ValueError("not a value for one line: %s=%r" % (key, value))
     return "".join("%s=%s\n" % pair for pair in pairs)
+
+
+def read_names(text):
+    """The pairs of a names file, as a dict."""
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
 def workspace_version(root):
@@ -140,9 +163,11 @@ def fill_guide(template, version, label, commit, project_url):
     return text
 
 
-def release_notes(template, version, label, commit, digest):
-    return fill(template, {"@WHAT@": label.what, "@ZIP@": zip_name(label), "@SHA256@": digest,
-                           "@COMMIT@": commit[:8], "@VERSION@": version, "@SBOM@": sbom_name(label)}, NOTES_MARKS)
+def release_notes(template, names, setup_digest, zip_digest):
+    """The text of the release's page. `names` is a names file as a dict."""
+    return fill(template, {"@WHAT@": names["what"], "@SETUP@": names["setup"], "@SETUPSHA256@": setup_digest,
+                           "@ZIP@": names["zip"], "@SHA256@": zip_digest, "@COMMIT@": names["commit"],
+                           "@VERSION@": names["version"], "@SBOM@": names["sbom"]}, NOTES_MARKS)
 
 
 def crlf(raw):
@@ -212,11 +237,22 @@ def write_zip(path, top, listed, epoch):
         return [(info.filename, info.file_size) for info in z.infolist()]
 
 
+def write_folder(path, listed):
+    """Write `listed` as files under the new folder `path`."""
+    os.makedirs(path)
+    for name, body in listed:
+        target = os.path.join(path, *name.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(body)
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(description="Put the Windows preview together as one zip.")
     for name in ("program", "notices", "rust-copyright", "ref", "commit", "project-url", "sbom", "out-dir"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--source-date-epoch", required=True, type=int)
+    parser.add_argument("--installer-files")
     return parser.parse_args(argv)
 
 
@@ -226,10 +262,13 @@ def main(argv=None, root=protected_files.ROOT):
     label = label_for(args.ref, args.commit)
     version = workspace_version(root)
     package = os.path.join(root, PACKAGE_DIR)
-    guide = fill_guide(read(os.path.join(package, "read-me-first.txt")).decode("utf-8"),
-                       version, label, args.commit, args.project_url)
-    program = read(args.program)
-    listed = entries(root, program, guide, read(args.notices), read(args.rust_copyright))
+    program, notices, rust_copyright = read(args.program), read(args.notices), read(args.rust_copyright)
+    guides = {name: fill_guide(read(os.path.join(package, name)).decode("utf-8"),
+                               version, label, args.commit, args.project_url)
+              for name in (GUIDE_IN_THE_ZIP, GUIDE_WHEN_INSTALLED)}
+    listed = entries(root, program, guides[GUIDE_IN_THE_ZIP], notices, rust_copyright)
+    if args.installer_files:
+        write_folder(args.installer_files, entries(root, program, guides[GUIDE_WHEN_INSTALLED], notices, rust_copyright))
     sbom = read(args.sbom)
     if not sbom.strip():
         raise ValueError("the SBOM is empty: %s" % args.sbom)
@@ -242,12 +281,8 @@ def main(argv=None, root=protected_files.ROOT):
     digest = hashlib.sha256(read(out)).hexdigest()
     with open(out + ".sha256", "w", encoding="ascii", newline="\n") as f:
         f.write("%s  %s\n" % (digest, zip_name(label)))
-    notes = release_notes(read(os.path.join(package, "release-notes.md")).decode("utf-8"),
-                          version, label, args.commit, digest)
-    with open(os.path.join(args.out_dir, "release-notes.md"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(notes)
-    with open(os.path.join(args.out_dir, "names.txt"), "w", encoding="ascii", newline="\n") as f:
-        f.write(names_file(label))
+    with open(os.path.join(args.out_dir, "names.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(names_file(label, version, args.commit, args.project_url))
     print("build: Xenon %s, %s, commit %s" % (version, label.what, args.commit[:8]))
     print("zip: %s, %d bytes" % (zip_name(label), os.path.getsize(out)))
     print("zip sha256: %s" % digest)

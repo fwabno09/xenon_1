@@ -19,7 +19,8 @@ asks for tests of the packaged artifact, not of the build tree).
    and said to be, when another program holds the usual address.
 
 Every process started here uses a data folder inside WORK_DIR, so nobody's
-own Xenon folder is read or written. Windows only.
+own Xenon folder is read or written. Windows only. On GitHub a failed
+check is also told as an error on the run's own page.
 
 Usage: python tools/preview_smoke.py THE.zip WORK_DIR [--deck FILE.pptx]
 WORK_DIR must not exist yet. Exit 0 if every check passed.
@@ -34,10 +35,12 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import preview_test_report  # noqa: E402
 import protected_files  # noqa: E402
 
 USUAL_PORT = 7391
@@ -49,12 +52,45 @@ DEFAULT_DECK = "corpus/00_smoke/three-slides.pptx"
 NOTE = "Typed by the preview's own test."
 OFF_MACHINE = (b"http://", b"https://", b"//cdn", b"//fonts.")
 
+TOLD = 12
 results = []
+failed = []
 
 
 def check(label, ok, detail=""):
     results.append(bool(ok))
-    print("%s  %s%s" % ("ok  " if ok else "FAIL", label, ("  [%s]" % detail) if detail else ""), flush=True)
+    line = "%s%s" % (label, ("  [%s]" % detail) if detail else "")
+    if not ok:
+        failed.append(line)
+    print("%s  %s" % ("ok  " if ok else "FAIL", line), flush=True)
+
+
+def finish(what, environ=os.environ, out=sys.stdout):
+    """Say how the checks went and return the exit code. On GitHub the
+    failed ones are also an error on the run's own page."""
+    print("RESULT: %d of %d checks passed" % (sum(results), len(results)), file=out)
+    if failed and environ.get("GITHUB_ACTIONS") == "true":
+        told = [line[:500] for line in failed[:TOLD]]
+        if len(failed) > TOLD:
+            told.append("... and %d more" % (len(failed) - TOLD))
+        title = "%s: %d of %d checks failed" % (what, len(failed), len(results))
+        print(preview_test_report.annotation(title, "\n".join(told)), file=out)
+    out.flush()
+    return 0 if all(results) else 1
+
+
+def loudly(what, run, environ=os.environ, out=sys.stdout):
+    """`run()`. On GitHub, whatever stops it is also told on the run's own
+    page, where it can be read without the job's log."""
+    try:
+        return run()
+    except (Exception, SystemExit) as error:
+        said = not isinstance(error, SystemExit) or isinstance(error.code, str)
+        if said and environ.get("GITHUB_ACTIONS") == "true":
+            words = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            print(preview_test_report.annotation("%s stopped" % what, words[-1800:]), file=out)
+            out.flush()
+        raise
 
 
 def port_free(port):
@@ -238,7 +274,7 @@ def bare_starts(exe, base, env):
     check("the usual address is free again afterwards", port_free(USUAL_PORT))
 
 
-def main(argv=None, root=protected_files.ROOT):
+def trial(argv, root):
     parser = argparse.ArgumentParser(description="Try the Windows preview zip from an empty folder.")
     parser.add_argument("zip")
     parser.add_argument("work_dir")
@@ -255,8 +291,11 @@ def main(argv=None, root=protected_files.ROOT):
     as_a_command(exe, base, data_dir)
     edit_and_save(exe, base, data_dir, args.deck)
     bare_starts(exe, base, dict(os.environ, XENON_DATA_DIR=data_dir))
-    print("RESULT: %d of %d checks passed" % (sum(results), len(results)))
-    return 0 if all(results) else 1
+    return finish("the zip's trial")
+
+
+def main(argv=None, root=protected_files.ROOT):
+    return loudly("the zip's trial", lambda: trial(argv, root))
 
 
 if __name__ == "__main__":

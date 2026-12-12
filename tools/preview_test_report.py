@@ -91,14 +91,15 @@ def trimmed(lines):
     return lines
 
 
-def annotation(title, message):
-    """A GitHub workflow command that raises an error annotation."""
+def annotation(title, message, level="error"):
+    """A GitHub workflow command that puts an annotation on the run's page:
+    an error, or with `level="notice"` a plain note."""
     def escaped(text, more=()):
         text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         for char, code in more:
             text = text.replace(char, code)
         return text
-    return "::error title=%s::%s" % (escaped(title, ((":", "%3A"), (",", "%2C"))), escaped(message))
+    return "::%s title=%s::%s" % (level, escaped(title, ((":", "%3A"), (",", "%2C"))), escaped(message))
 
 
 def excerpt(said):

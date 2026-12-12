@@ -159,9 +159,10 @@ file holding each is over the limit by itself (`edit/error.rs`,
 
 A download on the project's page is built by GitHub, by
 `.github/workflows/preview.yml`, and by nothing else: SPEC-18 REL-REQ-1
-allows no hand-built release. The record is
-`docs/decisions/release-001-windows-preview-built-by-ci.md`; the
-workflow's header says what each job does and what has been seen of it.
+allows no hand-built release. The records are
+`docs/decisions/release-001-windows-preview-built-by-ci.md` and, for the
+installer, `release-002-windows-preview-installer.md`; the workflow's
+header says what each job does and what has been seen of it.
 
 To make a preview of a commit that is on `main`:
 
@@ -170,7 +171,11 @@ To make a preview of a commit that is on `main`:
    with `preview-` fails the run.
 2. The `preview` workflow runs for the tag. When its `package` and
    `tests` jobs are green, its `publish` job creates a pre-release under
-   that tag, holding the zip, the zip's SHA-256 and the SBOM.
+   that tag, holding the installer, the zip, the SHA-256 of each and the
+   SBOM.
+3. Point the download link at the top of `README.md` at the new tag's
+   installer (`tools/test_preview_zip.py` holds the link against the
+   names the tools give).
 
 A published preview is not replaced; a newer one gets a newer tag.
 
@@ -186,6 +191,8 @@ development machine:
 | `tools/preview_zip.py` | names the build after its git ref and puts the zip together |
 | `tools/preview_check.py` | fails if the program needs a DLL that is not a part of Windows, or if a path of the builder is left in any file of the zip |
 | `tools/preview_smoke.py` | unpacks the zip into an empty folder and starts what is inside, as a command and as a double-click does |
+| `tools/preview_installer.py` | `compile` makes the installer from the zip's files with Inno Setup's compiler; `try` installs it for the account that runs it, starts what it installed, installs over it and removes it again (it refuses where Xenon is installed already) |
+| `tools/preview_icon.py` | draws `tools/preview-package/xenon.ico` from the tab icon's numbers; run by hand when the mark changes |
 
-A zip made on a development machine is for trying the recipe. It is not
-put on the page.
+A zip or an installer made on a development machine is for trying the
+recipe. It is not put on the page.
