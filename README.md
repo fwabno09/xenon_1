@@ -8,6 +8,11 @@ open are not sent anywhere.
 **[Download Xenon for Windows](../../releases/download/preview-2026-12-12/Xenon-preview-2026-12-12-setup.exe)**
 (a preview). Open the downloaded file and click "Install".
 
+**Please wait with it (2026-12-12).** On at least one computer, the
+antivirus that comes with Windows stops this preview by mistake when the
+installer starts Xenon. A corrected build is being made. Do not switch an
+antivirus off for it.
+
 ![Xenon with a presentation open](docs/images/xenon-editor.png)
 
 Xenon is at an early stage. A slide can look different from how
