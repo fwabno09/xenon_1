@@ -122,6 +122,18 @@
 # beside it, and the tool said so on the run's page. The tool now looks
 # where Inno Setup installs itself first. Nothing was published, and the
 # tag was taken back to be given to the corrected commit.
+#
+# Runs 48926697251 (the tag) and 48926697577 (2026-12-12, commit 9fc6c99):
+# the installer compiled for the first time (7,139,579 bytes for the tag,
+# with Inno Setup 6.7.1), was installed, and Xenon was started from its
+# Start-menu entry. Then the trial stopped: the uninstaller, run without
+# its windows while Xenon was open, did not end in five minutes. The
+# script's message for that case was a box that such a run does not leave
+# out. It is one that it does now, and the trial gives a run two minutes
+# and goes on. What the earlier checks of those two trials had found was
+# not told, because a trial that stopped told nothing; it tells now.
+# `tests` passed in both, and `ci` passed (run 48926697550). Nothing was
+# published, and the tag was taken back again.
 name: preview
 
 on:

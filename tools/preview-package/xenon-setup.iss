@@ -115,12 +115,15 @@ begin
 end;
 
 // Removing a running Xenon: say so and stop, before anything is removed.
+// The box is one that a run without windows leaves out (MsgBox is not:
+// it stopped such a run for good, in preview runs 48926697251 and
+// 48926697577).
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
   if XenonIsRunning() then
   begin
-    MsgBox('Xenon is running. Close its black window, then remove Xenon again.', mbInformation, MB_OK);
+    SuppressibleMsgBox('Xenon is running. Close its black window, then remove Xenon again.', mbInformation, MB_OK, IDOK);
     Result := False;
   end;
 end;

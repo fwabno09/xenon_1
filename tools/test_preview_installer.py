@@ -195,6 +195,22 @@ class Comparing(unittest.TestCase):
             told = preview_installer.differences(preview_installer.tree(installed), preview_installer.tree(source))
             self.assertEqual(told, ["missing: licenses/a.txt", "changed: Xenon.exe", "not from the folder: extra.dll"])
 
+    def test_a_run_that_does_not_end_is_given_up_and_not_waited_for(self):
+        quick = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        self.assertEqual(preview_installer.run_quietly(quick, seconds=60), 3)
+        if os.name == "nt":  # giving up also stops the uninstaller's working copy, through PowerShell
+            return
+        stuck = [sys.executable, "-c", "import time; time.sleep(60)"]
+        self.assertIsNone(preview_installer.run_quietly(stuck, seconds=1))
+
+    def test_the_uninstaller_s_own_box_is_one_a_silent_run_leaves_out(self):
+        script = Path(protected_files.ROOT, preview_installer.SCRIPT).read_text(encoding="utf-8")
+        code = script.split("\n[Code]\n")[1]
+        calls = [line.strip() for line in code.splitlines() if "MsgBox(" in line and not line.strip().startswith("//")]
+        self.assertTrue(calls)
+        for line in calls:
+            self.assertTrue(line.startswith("SuppressibleMsgBox("), line)
+
     def test_places_are_compared_as_windows_names_them(self):
         self.assertTrue(preview_installer.same_place(os.path.join("a", "b"), os.path.join("a", ".", "b")))
         self.assertFalse(preview_installer.same_place("", ""))

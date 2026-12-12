@@ -69,6 +69,7 @@ UNINSTALLER = "unins000.exe"
 ITS_OWN = ("unins000.exe", "unins000.dat", "unins000.msg")
 QUIET = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
 CANNOT_PROCEED = 8  # Inno Setup's exit code when "Preparing to Install" stops it
+PATIENCE = 120  # seconds for one run of the installer or the uninstaller
 
 Places = collections.namedtuple("Places", "app start_menu desktop documents data")
 asides = []
@@ -277,14 +278,26 @@ def last_of(log, lines=3):
     return " / ".join(line.strip()[-150:] for line in text.splitlines()[-lines:])
 
 
+def run_quietly(command, seconds=PATIENCE):
+    """The exit code of `command`, or None when it did not end in time: a
+    box that nobody is there to click must not hold a trial for good. The
+    uninstaller's working copy (`_iu*.tmp`) is stopped with it."""
+    try:
+        return subprocess.run(command, timeout=seconds).returncode
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            powershell("Get-Process | Where-Object { $_.Path -like '*\\_iu*.tmp' } | Stop-Process -Force")
+        return None
+
+
 def run_setup(setup, log):
-    return subprocess.run([setup, *QUIET, "/SP-", "/LOG=" + log], timeout=300).returncode
+    return run_quietly([setup, *QUIET, "/SP-", "/LOG=" + log])
 
 
 def run_uninstaller(app, log):
-    """Start the uninstaller without its windows. It hands the work to a
-    copy of itself and ends, so the caller waits for what it wants to see."""
-    return subprocess.run([os.path.join(app, UNINSTALLER), *QUIET, "/LOG=" + log], timeout=300).returncode
+    """Run the uninstaller without its windows. It hands the work to a copy
+    of itself, so the caller still waits for what it wants to see."""
+    return run_quietly([os.path.join(app, UNINSTALLER), *QUIET, "/LOG=" + log])
 
 
 def wait_until(holds, seconds):
@@ -339,13 +352,13 @@ def while_it_runs(setup, where, source, base, data_dir):
         log = os.path.join(base, "install while open.log")
         code = run_setup(setup, log)
         aside("the installer, run while Xenon is open, stops before it changes anything",
-              code == CANNOT_PROCEED, "code %d; %s" % (code, last_of(log)))
+              code == CANNOT_PROCEED, "code %s; %s" % (code, last_of(log)))
         log = os.path.join(base, "remove while open.log")
-        run_uninstaller(where.app, log)
+        code = run_uninstaller(where.app, log)
         time.sleep(10)
-        aside("the uninstaller, run while Xenon is open, removes nothing",
-              not differences(tree(where.app), source) and listed() is not None
-              and os.path.isfile(where.start_menu), last_of(log))
+        aside("the uninstaller, run while Xenon is open, ends by itself and removes nothing",
+              code is not None and not differences(tree(where.app), source) and listed() is not None
+              and os.path.isfile(where.start_menu), "code %s; %s" % (code, last_of(log)))
         smoke.check("... and Xenon went on answering through both", smoke.is_xenon(smoke.USUAL_PORT))
     finally:
         if pid is not None:
@@ -392,22 +405,28 @@ def trial(setup, files, base, version, deck):
     source = tree(files)
     log = os.path.join(base, "install.log")
     code = run_setup(setup, log)
-    smoke.check("the installer runs to its end without a question", code == 0, "code %d; %s" % (code, last_of(log)))
-    installed_right(where, source, version)
-    while_it_runs(setup, where, source, base, data_dir)
-    log = os.path.join(base, "install again.log")
-    code = run_setup(setup, log)
-    smoke.check("installed again over itself, as the next preview will be", code == 0 and
-                not differences(tree(where.app), source), "code %d; %s" % (code, last_of(log)))
-    exe = os.path.join(where.app, smoke.PROGRAM)
-    smoke.as_a_command(exe, base, data_dir)
-    smoke.edit_and_save(exe, base, data_dir, deck)
-    removed(where, base)
-    code = smoke.finish("the installer's trial")
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        told = "%d of %d checks passed\n%s" % (sum(smoke.results), len(smoke.results), "\n".join(asides))
-        print(preview_test_report.annotation("the installer's trial", told, level="notice"), flush=True)
-    return code
+    try:
+        smoke.check("the installer runs to its end without a question", code == 0,
+                    "code %s; %s" % (code, last_of(log)))
+        installed_right(where, source, version)
+        while_it_runs(setup, where, source, base, data_dir)
+        log = os.path.join(base, "install again.log")
+        code = run_setup(setup, log)
+        smoke.check("installed again over itself, as the next preview will be", code == 0 and
+                    not differences(tree(where.app), source), "code %s; %s" % (code, last_of(log)))
+        exe = os.path.join(where.app, smoke.PROGRAM)
+        smoke.as_a_command(exe, base, data_dir)
+        smoke.edit_and_save(exe, base, data_dir, deck)
+        removed(where, base)
+        return smoke.finish("the installer's trial")
+    finally:
+        # Told whatever happened, so that a trial that stopped half way
+        # still says how far it came.
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            told = ["%d of %d checks passed" % (sum(smoke.results), len(smoke.results))]
+            told += ["FAILED: " + line[:300] for line in smoke.failed] + asides
+            print(preview_test_report.annotation("the installer's trial", "\n".join(told), level="notice"),
+                  flush=True)
 
 
 def main(argv=None, root=protected_files.ROOT):
