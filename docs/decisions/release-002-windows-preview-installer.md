@@ -134,3 +134,10 @@ to be an installer. Implemented in the commit that adds this record. At
 that commit the installer had been compiled and run nowhere: the
 development machine has no Inno Setup. What the first runs on GitHub
 showed is in the header of `.github/workflows/preview.yml`.
+
+2026-12-12: the fourth run for the tag `preview-2026-12-12` (48927640784)
+passed and published the first installer. Its trial passed 26 of 26
+checks; with Xenon open, the installer stopped before changing anything
+and the uninstaller removed nothing, each with the script's message.
+Still not done: a run under a standard account, on Windows 10, or by a
+person clicking through the pages.

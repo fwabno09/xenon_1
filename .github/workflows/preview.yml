@@ -134,6 +134,18 @@
 # not told, because a trial that stopped told nothing; it tells now.
 # `tests` passed in both, and `ci` passed (run 48926697550). Nothing was
 # published, and the tag was taken back again.
+#
+# Run 48927640784 (2026-12-12, the tag `preview-2026-12-12` on commit
+# 93f6e88) was the first in which every job passed, and it published the
+# first preview at 03:57 UTC: the installer (7,139,447 bytes, compiled
+# with Inno Setup 6.7.1), the zip (11,368,937 bytes), the SHA-256 of each
+# and the SBOM, as a pre-release. The installer's trial passed 26 of 26
+# checks. Its two tries with Xenon open, as the run's page tells them:
+# the uninstaller ended by itself and removed nothing; the installer
+# stopped before it changed anything, with exit code 7 (the trial had
+# expected 8, which is Inno Setup's code for the same stop when a restart
+# is wanted, and expects 7 now). Run 48927640319, of the same commit on
+# `main`, showed the same and published nothing, as it should.
 name: preview
 
 on:

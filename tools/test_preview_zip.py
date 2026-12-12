@@ -11,6 +11,7 @@ Run: python tools/test_preview_zip.py
 import datetime
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -296,6 +297,23 @@ class Zip(unittest.TestCase):
                               "--ref", "refs/heads/main", "--commit", COMMIT, "--source-date-epoch", str(EPOCH),
                               "--project-url", PROJECT, "--sbom", str(empty),
                               "--out-dir", os.path.join(self.tmp.name, "dist")], root=self.root)
+
+
+class FrontPage(unittest.TestCase):
+    """The front page offers one preview, under the names this tool gives
+    it (REL-REQ-8: it is called a preview there, and its page is linked)."""
+
+    def test_the_download_link_is_the_installer_of_the_tag_it_names(self):
+        text = Path(protected_files.ROOT, "README.md").read_text(encoding="utf-8")
+        links = re.findall(r"\]\(\.\./\.\./releases/download/([^/)]+)/([^/)]+)\)", text)
+        self.assertEqual(len(links), 1, links)
+        tag, name = links[0]
+        label = preview_zip.label_for("refs/tags/" + tag, COMMIT)
+        self.assertTrue(label.published, tag)
+        self.assertEqual(name, preview_zip.setup_name(label))
+        self.assertIn("](../../releases/tag/%s)" % tag, text)
+        paragraph = text.split("](../../releases/download/")[1].split("\n\n")[0]
+        self.assertIn("a preview", paragraph)
 
 
 if __name__ == "__main__":

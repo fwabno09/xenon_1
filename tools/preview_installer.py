@@ -24,7 +24,8 @@ REL-REQ-1).
            byte, the two shortcuts, the entry among the installed apps;
         2. start Xenon from its Start-menu entry; while it runs, ask the
            installer and the uninstaller to run (both should stop and
-           change nothing: told, and not yet a reason to fail);
+           change nothing: told on the run's page, and not a reason to
+           fail);
         3. install over it, as the next preview will;
         4. the installed program passes the zip's trial (preview_smoke);
         5. remove it: what was installed is gone, and the folder with a
@@ -68,7 +69,7 @@ SHORTCUT = "Xenon.lnk"
 UNINSTALLER = "unins000.exe"
 ITS_OWN = ("unins000.exe", "unins000.dat", "unins000.msg")
 QUIET = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
-CANNOT_PROCEED = 8  # Inno Setup's exit code when "Preparing to Install" stops it
+CANNOT_PROCEED = 7  # Inno Setup's exit code when "Preparing to Install" stops it (8: and asks for a restart)
 PATIENCE = 120  # seconds for one run of the installer or the uninstaller
 
 Places = collections.namedtuple("Places", "app start_menu desktop documents data")
