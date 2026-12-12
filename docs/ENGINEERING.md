@@ -181,6 +181,7 @@ development machine:
 | Tool | What it does |
 | --- | --- |
 | `tools/preview_build.py` | builds the program with the builder's paths rewritten out of it; `--tests` runs the workspace's tests and `--sbom` writes the SBOM, both linked the same way |
+| `tools/preview_test_report.py` | when those tests fail, names the failed ones and what each printed on the run's own page, which GitHub shows to anybody (a job's log only to somebody signed in) |
 | `tools/preview_notices.py` | collects the licence texts of the crates inside the program |
 | `tools/preview_zip.py` | names the build after its git ref and puts the zip together |
 | `tools/preview_check.py` | fails if the program needs a DLL that is not a part of Windows, or if a path of the builder is left in any file of the zip |

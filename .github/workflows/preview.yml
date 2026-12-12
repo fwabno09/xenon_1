@@ -78,6 +78,17 @@
 # this file adds to them: the runner's toolchain installation, the PATH of
 # a hosted runner, the artifact hand-over and the pre-release. Whoever
 # sees a run of this workflow: put here what it showed, with its number.
+#
+# Run 48922200720 (2026-12-12, of the push that brought this file, commit
+# 30a175a; 3 min 37 s), read from GitHub's API, job by job and step by
+# step, without the logs (they are shown only to somebody signed in):
+#   - `package` passed in 2 min 54 s, every step: the toolchain, the build,
+#     the notices, the SBOM, the zip, the check and the trial of the
+#     unpacked program.
+#   - `tests` failed in its `cargo test` step (exit code 101, 3 min 34 s
+#     for the job). Which tests could not be read without the log. The
+#     step was then made to name them on the run's own page.
+#   - `publish` was skipped, as it is for a push to `main`.
 name: preview
 
 on:
@@ -192,7 +203,11 @@ jobs:
           rustup toolchain install
           rustup show active-toolchain
       # --no-fail-fast, as in `ci`: one failing crate does not hide the
-      # others. The tool arranges the linker as for the build.
+      # others. The tool arranges the linker as for the build. When tests
+      # fail it also names them, with what each one printed, as error
+      # annotations and in the job's summary
+      # (tools/preview_test_report.py): GitHub shows a job's log only to
+      # somebody who is signed in, and the run's page to anybody.
       - name: cargo test --workspace
         run: python tools/preview_build.py --tests
 

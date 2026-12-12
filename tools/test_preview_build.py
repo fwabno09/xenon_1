@@ -7,6 +7,7 @@ hand to cargo, on made-up folders.
 
 Run: python tools/test_preview_build.py
 """
+import io
 import os
 import sys
 import unittest
@@ -50,13 +51,17 @@ class Linker(unittest.TestCase):
     def test_nothing_is_left_out_when_there_is_none(self):
         self.assertEqual(preview_build.foreign_linker_dirs(["C:\\cargo\\bin", "C:\\Windows"], self.files()), [])
 
+    # The folders of PATH in the two tests below have no drive letter: the
+    # tests also run on Linux, where a colon separates the folders of PATH.
+    CARGO, MINGW, WINDOWS = "cargo-bin", "mingw64-bin", "windows"
+
     def test_the_environment_for_cargo(self):
-        mingw = os.path.join("C:\\mingw64\\bin", "gcc.exe")
-        environ = {"PATH": os.pathsep.join(["C:\\cargo\\bin", "C:\\mingw64\\bin", "C:\\Windows"]),
+        mingw = os.path.join(self.MINGW, "gcc.exe")
+        environ = {"PATH": os.pathsep.join([self.CARGO, self.MINGW, self.WINDOWS]),
                    "RUSTFLAGS": "-C something", "CARGO_HOME": "E:\\cargo-home", "KEPT": "yes"}
         env, left_out = preview_build.build_environment(environ, "D:\\a\\xenon", self.files(mingw))
-        self.assertEqual(left_out, ["C:\\mingw64\\bin"])
-        self.assertEqual(env["PATH"], os.pathsep.join(["C:\\cargo\\bin", "C:\\Windows"]))
+        self.assertEqual(left_out, [self.MINGW])
+        self.assertEqual(env["PATH"], os.pathsep.join([self.CARGO, self.WINDOWS]))
         self.assertNotIn("RUSTFLAGS", env)
         self.assertEqual(env["CARGO_INCREMENTAL"], "0")
         self.assertEqual(env["KEPT"], "yes")
@@ -70,14 +75,27 @@ class Linker(unittest.TestCase):
     def test_for_the_tests_only_the_linker_is_arranged(self):
         """A test may find its files by its own source path, so the paths
         are left as they are when the workspace's tests are run."""
-        mingw = os.path.join("C:\\mingw64\\bin", "gcc.exe")
-        environ = {"PATH": os.pathsep.join(["C:\\cargo\\bin", "C:\\mingw64\\bin"]), "RUSTFLAGS": "-C something"}
+        mingw = os.path.join(self.MINGW, "gcc.exe")
+        environ = {"PATH": os.pathsep.join([self.CARGO, self.MINGW]), "RUSTFLAGS": "-C something"}
         env, left_out = preview_build.build_environment(environ, "D:\\a\\xenon", self.files(mingw),
                                                         rewrite_paths=False)
-        self.assertEqual(left_out, ["C:\\mingw64\\bin"])
-        self.assertEqual(env["PATH"], "C:\\cargo\\bin")
+        self.assertEqual(left_out, [self.MINGW])
+        self.assertEqual(env["PATH"], self.CARGO)
         self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
         self.assertEqual(env["RUSTFLAGS"], "-C something")
+
+
+class Running(unittest.TestCase):
+    def test_what_a_command_prints_is_passed_on_and_kept_with_its_exit_code(self):
+        """Both of its streams, in the order printed."""
+        script = ("import sys; print('one'); sys.stdout.flush(); "
+                  "print('two', file=sys.stderr); sys.stderr.flush(); print('three'); sys.exit(3)")
+        passed_on = io.BytesIO()
+        code, lines = preview_build.run_and_keep([sys.executable, "-c", script], os.getcwd(), dict(os.environ),
+                                                 passed_on)
+        self.assertEqual(code, 3)
+        self.assertEqual([line.strip() for line in lines], ["one", "two", "three"])
+        self.assertEqual(passed_on.getvalue().split(), [b"one", b"two", b"three"])
 
 
 class Host(unittest.TestCase):

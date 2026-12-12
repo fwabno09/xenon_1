@@ -37,7 +37,8 @@ With --tests it runs the workspace's tests instead, and with --sbom it has
 tools/sbom-gen write the project's SBOM to OUT (SPEC-18 REL-REQ-3). Both
 use the same linker arrangement and no path rewriting: a test may find its
 files by its own source path, and neither one ends up in the zip as a
-program.
+program. When tests fail, tools/preview_test_report.py says which, where
+it can be read without opening the log.
 """
 import argparse
 import hashlib
@@ -46,6 +47,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import preview_test_report  # noqa: E402
 import protected_files  # noqa: E402
 
 PACKAGE = "xenon-viewer"
@@ -105,6 +107,19 @@ def sha256(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def run_and_keep(command, cwd, env, out=None):
+    """Run `command`, passing on everything it prints as it prints it, and
+    keeping it. Returns `(exit code, lines)`."""
+    out = sys.stdout.buffer if out is None else out
+    lines = []
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        for raw in proc.stdout:
+            out.write(raw)
+            out.flush()
+            lines.append(raw.decode("utf-8", "replace"))
+    return proc.returncode, lines
+
+
 def main(argv=None, root=protected_files.ROOT):
     parser = argparse.ArgumentParser(description="Build xenon-viewer for the Windows preview.")
     parser.add_argument("--target-dir")
@@ -133,6 +148,11 @@ def main(argv=None, root=protected_files.ROOT):
                    "generate", "--out", os.path.abspath(args.sbom)]
     else:
         command = ["cargo", "build", "--release", "--locked", "-p", PACKAGE, *target]
+    if args.tests:
+        code, printed = run_and_keep(command, checkout, env)
+        if code:
+            preview_test_report.publish(printed)
+        return code
     done = subprocess.run(command, cwd=checkout, env=env)
     if done.returncode or not builds_the_program:
         return done.returncode
