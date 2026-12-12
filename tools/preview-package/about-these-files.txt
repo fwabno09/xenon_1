@@ -12,9 +12,11 @@ Rust-standard-library.html
                      the copyright notices of the Rust standard library,
                      which is part of every Rust program
 
-The program was built with the Rust toolchain for x86_64-pc-windows-gnu,
-which adds start-up code from the MinGW-w64 project and from GCC's
-runtime library (libgcc, used under the GCC Runtime Library Exception).
+The program was built with the Rust toolchain for x86_64-pc-windows-msvc
+and linked with Microsoft's linker, which puts start-up code and code of
+Microsoft's C runtime library inside the program (the "static" way of
+linking that library, which Microsoft describes for programs that are to
+start without a runtime package being installed first).
 
 An installed Xenon has one more file here, Inno-Setup-LICENSE.txt: the
 licence of Inno Setup, the tool its installer and its uninstaller were

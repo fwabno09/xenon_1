@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the app for the Windows preview, leaving no trace of the computer
-that builds it and linking it the way the development machine does.
+that builds it, with the toolchain that Windows' own antivirus was seen to
+accept.
 
 Two things are arranged before cargo runs.
 
@@ -18,27 +19,31 @@ Two things are arranged before cargo runs.
    held the account name of its builder several hundred times.
    tools/preview_check.py looks for what is left.
 
-2. The linker. The Rust toolchain for x86_64-pc-windows-gnu carries its own
-   linker and start-up code, and uses them when it finds no MinGW compiler
-   on PATH. The development machine has none; a hosted Windows runner has
-   one. So that both link with the same pieces, every folder on PATH that
-   holds a MinGW compiler or linker is left out for the build, and the
-   build prints which ones it left out.
+2. The C runtime. The preview is built for x86_64-pc-windows-msvc, which
+   links with Microsoft's linker and C runtime. The runtime is put inside
+   the program (`-Ctarget-feature=+crt-static`), so that the program
+   starts on a Windows that has no runtime package installed;
+   tools/preview_check.py fails the build if it still asks for one.
 
-The preview is built for x86_64-pc-windows-gnu, the triple of the
-development machine (rust-toolchain.toml), which is where the workspace's
-tests and the app itself are run on Windows. A toolchain for another host
-is refused.
+Why this triple: on 2026-12-12 a preview built for x86_64-pc-windows-gnu
+was taken for a threat by the antivirus that comes with Windows the first
+time it was started, on a person's computer and then on a hosted runner,
+and a build of the same source for this triple was not
+(docs/decisions/release-003-windows-preview-toolchain.md). A toolchain for
+another host is refused. The development machine has none of Microsoft's
+build tools (rust-toolchain.toml), so this tool does its work on a hosted
+Windows runner; the other preview tools take whatever program they are
+handed.
 
 Usage: python tools/preview_build.py [--target-dir DIR] [--tests | --sbom OUT]
 With neither option it runs `cargo build --release --locked -p xenon-viewer`
 in the checkout and prints where the program is, its size and its SHA-256.
 With --tests it runs the workspace's tests instead, and with --sbom it has
 tools/sbom-gen write the project's SBOM to OUT (SPEC-18 REL-REQ-3). Both
-use the same linker arrangement and no path rewriting: a test may find its
-files by its own source path, and neither one ends up in the zip as a
-program. When tests fail, tools/preview_test_report.py says which, where
-it can be read without opening the log.
+use the same toolchain and neither arrangement: a test may find its files
+by its own source path, and neither one ends up in the zip as a program.
+When tests fail, tools/preview_test_report.py says which, where it can be
+read without opening the log.
 """
 import argparse
 import hashlib
@@ -53,9 +58,9 @@ import protected_files  # noqa: E402
 PACKAGE = "xenon-viewer"
 SBOM_PACKAGE = "xenon-sbom-gen"
 PROGRAM = "xenon-viewer.exe"
-HOST = "x86_64-pc-windows-gnu"
-# A folder holding any of these is a MinGW installation's `bin`.
-LINKER_FILES = ("x86_64-w64-mingw32-gcc.exe", "gcc.exe", "ld.exe")
+HOST = "x86_64-pc-windows-msvc"
+# Microsoft's C runtime inside the program, not beside it.
+PROGRAM_FLAGS = ("-Ctarget-feature=+crt-static",)
 SEPARATOR = "\x1f"
 
 
@@ -66,32 +71,26 @@ def remap_rules(home, cargo_home, rustup_home, checkout):
     return [(old, new) for old, new in rules if old]
 
 
-def encoded_flags(rules):
-    """The rules as cargo's CARGO_ENCODED_RUSTFLAGS wants them: one flag
-    per rule, joined by the unit separator, so that a path with a space in
-    it stays one argument."""
-    return SEPARATOR.join("--remap-path-prefix=%s=%s" % (old, new) for old, new in rules)
+def encoded_flags(rules, more=()):
+    """The rules, and then `more`, as cargo's CARGO_ENCODED_RUSTFLAGS wants
+    them: one flag each, joined by the unit separator, so that a path with
+    a space in it stays one argument."""
+    return SEPARATOR.join(["--remap-path-prefix=%s=%s" % (old, new) for old, new in rules] + list(more))
 
 
-def foreign_linker_dirs(dirs, is_file=os.path.isfile):
-    """Those of `dirs` that hold a MinGW compiler or linker."""
-    return [d for d in dirs if d and any(is_file(os.path.join(d, name)) for name in LINKER_FILES)]
-
-
-def build_environment(environ, checkout, is_file=os.path.isfile, rewrite_paths=True):
-    """The environment cargo runs in, and the PATH folders left out of it."""
+def build_environment(environ, checkout, for_the_program=True):
+    """The environment cargo runs in. For the program: the paths rewritten
+    and the C runtime inside it. For the tests and the SBOM: as it is."""
     env = dict(environ)
-    if rewrite_paths:
+    if for_the_program:
         home = os.path.expanduser("~")
         cargo_home = environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
         rustup_home = environ.get("RUSTUP_HOME") or os.path.join(home, ".rustup")
-        env["CARGO_ENCODED_RUSTFLAGS"] = encoded_flags(remap_rules(home, cargo_home, rustup_home, checkout))
+        rules = remap_rules(home, cargo_home, rustup_home, checkout)
+        env["CARGO_ENCODED_RUSTFLAGS"] = encoded_flags(rules, PROGRAM_FLAGS)
         env.pop("RUSTFLAGS", None)
         env["CARGO_INCREMENTAL"] = "0"
-    dirs = environ.get("PATH", "").split(os.pathsep)
-    left_out = foreign_linker_dirs(dirs, is_file)
-    env["PATH"] = os.pathsep.join(d for d in dirs if d not in left_out)
-    return env, left_out
+    return env
 
 
 def host_of(version_text):
@@ -129,11 +128,7 @@ def main(argv=None, root=protected_files.ROOT):
     args = parser.parse_args(argv)
     checkout = str(root)
     builds_the_program = not (args.tests or args.sbom)
-    env, left_out = build_environment(os.environ, checkout, rewrite_paths=builds_the_program)
-    for folder in left_out:
-        print("left out of PATH for the build (it holds a MinGW compiler or linker): %s" % folder)
-    if not left_out:
-        print("no MinGW compiler or linker on PATH: the toolchain's own is used")
+    env = build_environment(os.environ, checkout, for_the_program=builds_the_program)
     version = subprocess.run(["rustc", "-vV"], cwd=checkout, env=env, check=True,
                              capture_output=True, text=True).stdout
     print(version, flush=True)

@@ -198,3 +198,9 @@ Accepted on 2026-12-11 by the project's owner, who asked for a download
 on the page. Implemented with this record. When it was written the
 workflow had not run on GitHub; its header's STATUS block is where the
 first runs are to be recorded.
+
+2026-12-12: the choice of B1 is replaced by B2 in release-003. The
+antivirus that comes with Windows took the first preview's program, built
+for windows-gnu, for a threat on a person's computer and then on hosted
+runners, and did not report builds of the same source for windows-msvc.
+A4, C2 and D2 stand.

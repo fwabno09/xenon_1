@@ -160,9 +160,11 @@ file holding each is over the limit by itself (`edit/error.rs`,
 A download on the project's page is built by GitHub, by
 `.github/workflows/preview.yml`, and by nothing else: SPEC-18 REL-REQ-1
 allows no hand-built release. The records are
-`docs/decisions/release-001-windows-preview-built-by-ci.md` and, for the
-installer, `release-002-windows-preview-installer.md`; the workflow's
-header says what each job does and what has been seen of it.
+`docs/decisions/release-001-windows-preview-built-by-ci.md`, for the
+installer `release-002-windows-preview-installer.md`, and for the
+toolchain and the antivirus trial
+`release-003-windows-preview-toolchain.md`; the workflow's header says
+what each job does and what has been seen of it.
 
 To make a preview of a commit that is on `main`:
 
@@ -172,7 +174,9 @@ To make a preview of a commit that is on `main`:
 2. The `preview` workflow runs for the tag. When its `package` and
    `tests` jobs are green, its `publish` job creates a pre-release under
    that tag, holding the installer, the zip, the SHA-256 of each and the
-   SBOM.
+   SBOM. `package` is not green if Windows' antivirus, switched on for
+   the purpose, reports the installed program: read that step's notice
+   on the run's page before giving anybody the link.
 3. Point the download link at the top of `README.md` at the new tag's
    installer (`tools/test_preview_zip.py` holds the link against the
    names the tools give).
@@ -180,18 +184,21 @@ To make a preview of a commit that is on `main`:
 A published preview is not replaced; a newer one gets a newer tag.
 
 The steps are tools, each with its tests beside it
-(`tools/test_preview_*.py`), so the same commands run on a Windows
-development machine:
+(`tools/test_preview_*.py`). All but two run on a Windows development
+machine as well: the build needs Microsoft's build tools, which that
+machine does not have, and the antivirus trial changes the antivirus'
+settings and refuses to run anywhere but on a hosted runner.
 
 | Tool | What it does |
 | --- | --- |
-| `tools/preview_build.py` | builds the program with the builder's paths rewritten out of it; `--tests` runs the workspace's tests and `--sbom` writes the SBOM, both linked the same way |
+| `tools/preview_build.py` | builds the program for `x86_64-pc-windows-msvc` with the builder's paths rewritten out of it and Microsoft's C runtime inside it; `--tests` runs the workspace's tests and `--sbom` writes the SBOM, with the same toolchain |
 | `tools/preview_test_report.py` | when those tests fail, names the failed ones and what each printed on the run's own page, which GitHub shows to anybody (a job's log only to somebody signed in) |
 | `tools/preview_notices.py` | collects the licence texts of the crates inside the program |
 | `tools/preview_zip.py` | names the build after its git ref and puts the zip together |
 | `tools/preview_check.py` | fails if the program needs a DLL that is not a part of Windows, or if a path of the builder is left in any file of the zip |
 | `tools/preview_smoke.py` | unpacks the zip into an empty folder and starts what is inside, as a command and as a double-click does |
 | `tools/preview_installer.py` | `compile` makes the installer from the zip's files with Inno Setup's compiler; `try` installs it for the account that runs it, starts what it installed, installs over it and removes it again (it refuses where Xenon is installed already) |
+| `tools/preview_antivirus.ps1` | on a hosted runner only: switches Windows' antivirus on, shows with the standard test file that it reports at all, installs the installer as a downloaded file, starts Xenon from the Start menu and fails if the antivirus reports it or takes it away within three minutes |
 | `tools/preview_icon.py` | draws `tools/preview-package/xenon.ico` from the tab icon's numbers; run by hand when the mark changes |
 
 A zip or an installer made on a development machine is for trying the

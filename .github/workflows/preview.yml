@@ -30,8 +30,9 @@
 #
 # THE JOBS.
 #   package   On a Windows runner: build the program with the pinned
-#             toolchain for x86_64-pc-windows-gnu, with the runner's own
-#             paths rewritten out of it (tools/preview_build.py); collect
+#             toolchain for x86_64-pc-windows-msvc, with the runner's own
+#             paths rewritten out of it and Microsoft's C runtime inside
+#             it (tools/preview_build.py); collect
 #             the licence texts of the crates inside it
 #             (tools/preview_notices.py); write the project's SBOM
 #             (tools/sbom-gen, REL-REQ-3); put the zip together
@@ -47,7 +48,13 @@
 #             its windows for the runner's own account, what it installed
 #             held against those files byte for byte, Xenon started from
 #             its Start-menu entry, installed once more over itself, put
-#             through the zip's trial, and removed again.
+#             through the zip's trial, and removed again. Last, the same
+#             installer where Windows' antivirus is watching
+#             (tools/preview_antivirus.ps1): the runner's image has that
+#             antivirus switched off, so the step switches it on, shows
+#             with the standard test file that it reports at all, installs
+#             and starts Xenon as a person does, and fails if the antivirus
+#             reports it or takes it away within three minutes.
 #   tests     On a Windows runner, with the same toolchain: the workspace's
 #             tests. The `ci` workflow runs them on Linux; this is the only
 #             place they run on the platform the preview is for.
@@ -56,15 +63,17 @@
 #             runs no code of the project's: it checks the installer and
 #             the zip against their SHA-256 and hands the files to `gh`.
 #
-# WHY x86_64-pc-windows-gnu. It is the triple of the development machine
-# (rust-toolchain.toml), where the suite and the app are run on Windows.
-# SPEC-02's Windows triple for the engine's native artifacts is
-# windows-msvc; no build for it has been made or tested, here or anywhere,
-# so the preview is not the place to start. The record weighs both.
-# A hosted Windows runner has a MinGW compiler on its PATH and the
-# development machine has none; with one on PATH the toolchain links with
-# that MinGW's start-up code instead of its own. tools/preview_build.py
-# leaves such folders out of PATH for cargo and prints them.
+# WHY x86_64-pc-windows-msvc. The first preview was built for
+# x86_64-pc-windows-gnu, the triple of the development machine
+# (rust-toolchain.toml). The antivirus that comes with Windows took that
+# program for a threat the first time it was started, on a person's
+# computer and then on a hosted runner, and left a build of the same
+# source for windows-msvc alone (the STATUS below has the runs;
+# docs/decisions/release-003-windows-preview-toolchain.md weighs it).
+# windows-msvc is also SPEC-02's Windows triple for the engine's native
+# artifacts. The development machine cannot build it (it has none of
+# Microsoft's build tools), so the workspace's tests for this triple run
+# here and nowhere else.
 #
 # LINE ENDS. Git for Windows on a hosted runner turns LF into CRLF on
 # checkout unless told otherwise, and .gitattributes pins only some paths.
@@ -72,9 +81,11 @@
 # compiled into the program are byte for byte the committed ones, as they
 # are on the development machine (`core.autocrlf` is false in its clone).
 #
-# WHAT THIS DOES NOT DO (the record says more): the program carries no
-# publisher's signature (Windows may warn, and an antivirus may object:
-# arch-007 section 7); there is no build-provenance attestation and no
+# WHAT THIS DOES NOT DO (the records say more): the program carries no
+# publisher's signature, so Windows may warn, and an antivirus may still
+# object on another computer or another day: its verdict on an unsigned
+# program is a statistical one, and the trial here sees one runner for
+# three minutes; there is no build-provenance attestation and no
 # signature on the files (REL-REQ-3, REL-REQ-4), and the tag is not signed
 # (REL-REQ-9); the build is not made twice and compared (REL-REQ-2); only
 # Windows on x86_64 is built.
@@ -146,6 +157,23 @@
 # expected 8, which is Inno Setup's code for the same stop when a restart
 # is wanted, and expects 7 now). Run 48927640319, of the same commit on
 # `main`, showed the same and published nothing, as it should.
+#
+# 2026-12-12, after that: the first preview met Windows' antivirus. On a
+# person's computer it reported the installed program as
+# `Trojan:Win32/Bearfoos.A!ml`, removed it, and the installer then said
+# that it could not start it. The trial above had passed because a hosted
+# runner's antivirus is switched off. Three runs of a scratch workflow
+# (48933183230, 48933663442, 48934565458; the branch is not kept) switched
+# it on and tried, on one fresh runner each: seven fresh builds for
+# x86_64-pc-windows-gnu, of which five were stopped; seven fresh builds for
+# x86_64-pc-windows-msvc, of which none was; and the published installer
+# on seven runners, of which three stopped it.
+# docs/decisions/release-003-windows-preview-toolchain.md has the table.
+# This file then changed to windows-msvc and gained the step "once more,
+# where Windows' antivirus is watching". In that form it had not run when
+# these lines were written: not the zip's and the installer's own trials
+# with a windows-msvc program, and not the workspace's tests for that
+# triple, which no machine had run before.
 name: preview
 
 on:
@@ -154,6 +182,7 @@ on:
     paths:
       - ".github/workflows/preview.yml"
       - "tools/preview_*.py"
+      - "tools/preview_antivirus.ps1"
       - "tools/preview-package/**"
     tags: ["preview-*"]
   workflow_dispatch:
@@ -193,10 +222,10 @@ jobs:
       # rust-toolchain.toml pins the version; the default host decides the
       # triple it is installed for. `minimal` leaves out the offline
       # documentation, which is tens of thousands of small files.
-      - name: install the pinned toolchain for x86_64-pc-windows-gnu
+      - name: install the pinned toolchain for x86_64-pc-windows-msvc
         run: |
           rustup set profile minimal
-          rustup set default-host x86_64-pc-windows-gnu
+          rustup set default-host x86_64-pc-windows-msvc
           rustup toolchain install
           rustup show active-toolchain
       # The date inside the zip and in the SBOM is the commit's, not the
@@ -241,6 +270,17 @@ jobs:
         run: >-
           python tools/preview_installer.py try --files build-preview/installer-files --out-dir dist
           "$RUNNER_TEMP/installer trial"
+      # The runner's image has Windows' antivirus installed with its
+      # watching switched off and both drives excluded, so the trial above
+      # says nothing about it. This switches it on for the rest of the
+      # job, shows with the standard test file that it reports at all,
+      # and then installs and starts Xenon as a person does. A report, or
+      # an antivirus that stays silent about the test file, fails the
+      # job, and nothing is published.
+      - name: once more, where Windows' antivirus is watching
+        run: >-
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/preview_antivirus.ps1
+          -Setup "dist/$(sed -n 's/^setup=//p' dist/names.txt)"
       - name: keep the installer and the zip with the run
         uses: actions/upload-artifact@v7
         with:
@@ -263,10 +303,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: install the pinned toolchain for x86_64-pc-windows-gnu
+      - name: install the pinned toolchain for x86_64-pc-windows-msvc
         run: |
           rustup set profile minimal
-          rustup set default-host x86_64-pc-windows-gnu
+          rustup set default-host x86_64-pc-windows-msvc
           rustup toolchain install
           rustup show active-toolchain
       # --no-fail-fast, as in `ci`: one failing crate does not hide the

@@ -141,3 +141,11 @@ checks; with Xenon open, the installer stopped before changing anything
 and the uninstaller removed nothing, each with the script's message.
 Still not done: a run under a standard account, on Windows 10, or by a
 person clicking through the pages.
+
+2026-12-12, later: on a person's computer the antivirus that comes with
+Windows reported the program that this installer had installed, removed
+it, and the installer then said that it could not start it. The trial
+above could not have seen that: the runner's antivirus is switched off.
+release-003 records what was measured and what was changed (the
+toolchain, and a trial with the antivirus switched on before anything is
+published). The installer itself is unchanged.

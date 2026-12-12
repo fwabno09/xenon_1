@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import preview_build  # noqa: E402
+import preview_notices  # noqa: E402
 
 
 class Remapping(unittest.TestCase):
@@ -33,56 +34,53 @@ class Remapping(unittest.TestCase):
                          ["--remap-path-prefix=C:\\Users\\Jane Doe=/home", "--remap-path-prefix=D:\\x=/xenon"])
 
 
-class Linker(unittest.TestCase):
-    """A folder with a MinGW compiler or linker in it is left out of PATH,
-    so that the toolchain links with its own pieces everywhere."""
+class Environment(unittest.TestCase):
+    """What cargo is told for the program, and that the tests and the SBOM
+    are built with nothing changed."""
 
-    def files(self, *present):
-        return lambda path: path in present
-
-    def test_folders_holding_a_mingw_compiler_or_linker_are_found(self):
-        join = os.path.join
-        is_file = self.files(join("C:\\mingw64\\bin", "gcc.exe"), join("C:\\perl\\c\\bin", "ld.exe"),
-                             join("C:\\other", "x86_64-w64-mingw32-gcc.exe"), join("C:\\cargo\\bin", "cargo.exe"))
-        dirs = ["C:\\cargo\\bin", "C:\\mingw64\\bin", "C:\\Windows", "C:\\perl\\c\\bin", "C:\\other", ""]
-        self.assertEqual(preview_build.foreign_linker_dirs(dirs, is_file),
-                         ["C:\\mingw64\\bin", "C:\\perl\\c\\bin", "C:\\other"])
-
-    def test_nothing_is_left_out_when_there_is_none(self):
-        self.assertEqual(preview_build.foreign_linker_dirs(["C:\\cargo\\bin", "C:\\Windows"], self.files()), [])
-
-    # The folders of PATH in the two tests below have no drive letter: the
-    # tests also run on Linux, where a colon separates the folders of PATH.
-    CARGO, MINGW, WINDOWS = "cargo-bin", "mingw64-bin", "windows"
-
-    def test_the_environment_for_cargo(self):
-        mingw = os.path.join(self.MINGW, "gcc.exe")
-        environ = {"PATH": os.pathsep.join([self.CARGO, self.MINGW, self.WINDOWS]),
-                   "RUSTFLAGS": "-C something", "CARGO_HOME": "E:\\cargo-home", "KEPT": "yes"}
-        env, left_out = preview_build.build_environment(environ, "D:\\a\\xenon", self.files(mingw))
-        self.assertEqual(left_out, [self.MINGW])
-        self.assertEqual(env["PATH"], os.pathsep.join([self.CARGO, self.WINDOWS]))
+    def test_the_environment_for_the_program(self):
+        environ = {"PATH": "cargo-bin", "RUSTFLAGS": "-C something", "CARGO_HOME": "E:\\cargo-home", "KEPT": "yes"}
+        env = preview_build.build_environment(environ, "D:\\a\\xenon")
+        self.assertEqual(env["PATH"], "cargo-bin")
         self.assertNotIn("RUSTFLAGS", env)
         self.assertEqual(env["CARGO_INCREMENTAL"], "0")
         self.assertEqual(env["KEPT"], "yes")
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-        self.assertEqual(len(flags), 4)
+        self.assertEqual(len(flags), 5)
         self.assertTrue(flags[0].endswith("=/home"))
         self.assertEqual(flags[1], "--remap-path-prefix=E:\\cargo-home=/cargo")
         self.assertEqual(flags[3], "--remap-path-prefix=D:\\a\\xenon=/xenon")
         self.assertEqual(environ["RUSTFLAGS"], "-C something", "the caller's own environment is not changed")
 
-    def test_for_the_tests_only_the_linker_is_arranged(self):
+    def test_the_c_runtime_goes_inside_the_program(self):
+        """Or the program asks for a runtime package that a fresh Windows
+        does not have (tools/preview_check.py fails the build on that)."""
+        env = preview_build.build_environment({"PATH": "cargo-bin"}, "D:\\a\\xenon")
+        self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[-1], "-Ctarget-feature=+crt-static")
+        self.assertEqual(preview_build.HOST, "x86_64-pc-windows-msvc")
+
+    def test_for_the_tests_nothing_is_arranged(self):
         """A test may find its files by its own source path, so the paths
         are left as they are when the workspace's tests are run."""
-        mingw = os.path.join(self.MINGW, "gcc.exe")
-        environ = {"PATH": os.pathsep.join([self.CARGO, self.MINGW]), "RUSTFLAGS": "-C something"}
-        env, left_out = preview_build.build_environment(environ, "D:\\a\\xenon", self.files(mingw),
-                                                        rewrite_paths=False)
-        self.assertEqual(left_out, [self.MINGW])
-        self.assertEqual(env["PATH"], self.CARGO)
-        self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
-        self.assertEqual(env["RUSTFLAGS"], "-C something")
+        environ = {"PATH": "cargo-bin", "RUSTFLAGS": "-C something"}
+        env = preview_build.build_environment(environ, "D:\\a\\xenon", for_the_program=False)
+        self.assertEqual(env, environ)
+        self.assertIsNot(env, environ)
+
+
+class OneTriple(unittest.TestCase):
+    """The workflow installs the toolchain this tool insists on, and the
+    licence texts are collected for the same triple."""
+
+    def test_the_workflow_installs_the_toolchain_the_tool_insists_on(self):
+        workflow = Path(preview_build.protected_files.ROOT, ".github/workflows/preview.yml")
+        text = workflow.read_text(encoding="utf-8")
+        jobs = text[text.index("\njobs:\n"):]
+        self.assertEqual(jobs.count("rustup set default-host %s\n" % preview_build.HOST), 2)
+        self.assertEqual(jobs.count("rustup set default-host"), 2)
+
+    def test_the_licence_texts_are_collected_for_the_same_triple(self):
+        self.assertEqual(preview_notices.PLATFORM, preview_build.HOST)
 
 
 class Running(unittest.TestCase):

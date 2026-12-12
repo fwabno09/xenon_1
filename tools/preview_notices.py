@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import protected_files  # noqa: E402
 
 ROOT_PACKAGE = "xenon-viewer"
-PLATFORM = "x86_64-pc-windows-gnu"
+PLATFORM = "x86_64-pc-windows-msvc"  # the triple tools/preview_build.py builds for
 LICENCE_FILE = re.compile(r"^(LICEN[SC]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|PATENTS)([-._].*)?$", re.IGNORECASE)
 RULE = "=" * 76
 
