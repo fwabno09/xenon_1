@@ -222,3 +222,19 @@ runs above, which stop before the zip's and the installer's own trials
 and do not run the workspace's tests. What the first runs of the
 workflow itself showed is in the header of
 `.github/workflows/preview.yml`.
+
+2026-12-12, after the commit: the first runs of the workflow in this
+form passed in every job (48935781553 for the tag `preview-2026-12-12.2`,
+which published the second preview at 05:28 UTC, and 48935777471 for
+`main`). The workspace's tests passed for `windows-msvc`, and the
+antivirus, switched on, left both runs' programs alone for the three
+minutes. That makes nine fresh `windows-msvc` builds, none stopped.
+The published installer was then fetched and tried on ten more fresh
+runners (scratch run 48936456890), eight watching for three minutes and
+two for ten. When this was written nine had finished, one of the long
+watches among them, and none had stopped it; the tenth was still running
+after seventeen minutes, longer than its script should take, for a
+reason not yet known.
+Not done: a trial on a person's own computer, and a trial of what
+Windows shows when a person opens the downloaded file from a browser
+(the trial starts the installer directly).

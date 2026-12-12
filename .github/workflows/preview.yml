@@ -174,6 +174,23 @@
 # these lines were written: not the zip's and the installer's own trials
 # with a windows-msvc program, and not the workspace's tests for that
 # triple, which no machine had run before.
+#
+# Runs 48935781553 (the tag `preview-2026-12-12.2`) and 48935777471
+# (`main`), both of commit 38fb46b (2026-12-12), were the first with
+# windows-msvc, and every job passed in both. `tests` passed on that
+# triple. `package` passed the check, the zip's trial, the installer's
+# trial (26 of 26 checks) and, last, the trial with the antivirus
+# switched on (signatures 1.465.53.0): it reported its test file within
+# seconds and left the installed Xenon alone for the three minutes. The
+# tag's run published the second preview at 05:28 UTC: the installer
+# (6,272,153 bytes), the zip (10,013,976 bytes), the SHA-256 of each and
+# the SBOM. `ci` passed for the same commit (run 48935777392).
+# A scratch run after it (48936456890) fetched that published installer
+# on ten more fresh runners with the antivirus switched on, eight
+# watching for three minutes and two for ten. When these lines were
+# written nine had finished, one of the long watches among them, and none
+# had stopped it; the tenth was still running after seventeen minutes,
+# longer than its script should take, for a reason not yet known.
 name: preview
 
 on:
