@@ -11,7 +11,7 @@ open are not sent anywhere.
 This is the second preview of 2026-12-12. The antivirus that comes with
 Windows stopped the first one by mistake on some computers. This one is
 built in another way, and before the link was put here its installer was
-tried on ten of GitHub's Windows machines with that antivirus switched
+tried on 28 of GitHub's Windows machines with that antivirus switched
 on: none of them stopped it. Installing it replaces the first one.
 
 ![Xenon with a presentation open](docs/images/xenon-editor.png)

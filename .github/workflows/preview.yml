@@ -191,6 +191,18 @@
 # written nine had finished, one of the long watches among them, and none
 # had stopped it; the tenth was still running after seventeen minutes,
 # longer than its script should take, for a reason not yet known.
+#
+# Later that day: the tenth never ended. GitHub stopped the job at its
+# limit of thirty minutes, and what it had seen was not kept. One thing
+# that holds such a step for ever is a box: Windows shows one, and waits,
+# when it will not start a program, and the trial clicked the Start-menu
+# entry as a person does. The trial's click then got a limit of its own
+# (ended after 30 seconds, and counted as a failure), and a further
+# scratch run (48939571725) tried the published installer on eighteen
+# more runners with that script: all eighteen left it alone. So the
+# second preview's installer was left alone on 28 runners, and one
+# runner's trial did not end, for a reason that was not found. Run
+# 48938100030 (`main`, commit 9570a9a) passed in every job meanwhile.
 name: preview
 
 on:

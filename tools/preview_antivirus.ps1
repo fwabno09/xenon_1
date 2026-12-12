@@ -93,6 +93,18 @@ function Add-Failure([string]$text) {
     Add-Line ('FAILED: ' + $text)
 }
 
+# A click on the Start-menu entry goes through the shell, and so does this.
+# When Windows will not start a program (one that the antivirus has locked,
+# for instance) the shell shows a box and does not come back until somebody
+# answers it. On a runner nobody does, and the job would wait for its time
+# limit and tell nothing. So the click is made by a helper that can be
+# ended. Returns whether the shell came back by itself.
+function Start-WithAClick([string]$lnk, [int]$seconds) {
+    $shell = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $code = Start-Bounded $shell ('/c start "" "' + $lnk + '"') $seconds
+    return ($null -ne $code)
+}
+
 function Get-StatusText {
     try {
         $s = Get-MpComputerStatus -ErrorAction Stop
@@ -281,13 +293,21 @@ function Get-Listeners {
 function Watch-Installed([datetime]$since, [string]$exe, [string]$lnk) {
     Add-Line ('installed: program there=' + (Test-Path $exe) + ', Start-menu entry there=' + (Test-Path $lnk))
     $started = Get-Date
+    $click = 'failed'
     try {
-        Start-Process -FilePath $lnk -ErrorAction Stop
-        Add-Line 'started with a click on the Start-menu entry'
+        if (Start-WithAClick $lnk 30) { $click = 'came back' } else { $click = 'ended' }
     } catch {
         Add-Failure ('the start from the Start-menu entry failed: ' + $_.Exception.Message)
     }
     $deadline = (Get-Date).AddSeconds($WatchSeconds)
+    if ($click -eq 'came back') {
+        Add-Line 'started with a click on the Start-menu entry'
+    } else {
+        $deadline = (Get-Date).AddSeconds(20)
+    }
+    if ($click -eq 'ended') {
+        Add-Failure ('the click on the Start-menu entry had not come back after 30 s and was ended, as when Windows shows a box about a program that it will not start; can the program be read: ' + (Test-Readable $exe))
+    }
     $first = $null
     $cameUp = $false
     while ((Get-Date) -lt $deadline) {

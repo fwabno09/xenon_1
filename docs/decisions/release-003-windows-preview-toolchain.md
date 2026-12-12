@@ -228,13 +228,21 @@ form passed in every job (48935781553 for the tag `preview-2026-12-12.2`,
 which published the second preview at 05:28 UTC, and 48935777471 for
 `main`). The workspace's tests passed for `windows-msvc`, and the
 antivirus, switched on, left both runs' programs alone for the three
-minutes. That makes nine fresh `windows-msvc` builds, none stopped.
+minutes, as it did in the next run for `main` (48938100030). That makes
+ten fresh `windows-msvc` builds, none stopped.
 The published installer was then fetched and tried on ten more fresh
 runners (scratch run 48936456890), eight watching for three minutes and
-two for ten. When this was written nine had finished, one of the long
-watches among them, and none had stopped it; the tenth was still running
-after seventeen minutes, longer than its script should take, for a
-reason not yet known.
+two for ten. Nine left it alone, one of the long watches among them.
+The tenth, the other long watch, never ended: GitHub stopped the job at
+its limit of thirty minutes, and what it had seen was not kept. One
+thing that holds such a step for ever is a box: Windows shows one, and
+waits for an answer, when it will not start a program, and the trial
+clicked the Start-menu entry as a person does. The trial's click then
+got a limit of its own (it is ended after 30 seconds and counted as a
+failure), and a further scratch run (48939571725) tried the same
+installer on eighteen more runners with that script: all eighteen left
+it alone. In all, the published installer was left alone on 28 runners,
+and one runner's trial did not end, for a reason that was not found.
 Not done: a trial on a person's own computer, and a trial of what
 Windows shows when a person opens the downloaded file from a browser
 (the trial starts the installer directly).

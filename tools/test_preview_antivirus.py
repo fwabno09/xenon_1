@@ -76,11 +76,25 @@ class Script(unittest.TestCase):
         six of the eight programs that runners stopped were found."""
         watch = self.code[self.code.index("function Watch-Installed"):]
         watch = watch[:watch.index("\n}\n")]
-        self.assertEqual(watch.count("Add-Failure"), 5)
+        self.assertEqual(watch.count("Add-Failure"), 6)
+        self.assertIn("if ($click -eq 'ended') {", watch)
         self.assertIn("if ($found.Count -gt 0) {", watch)
         self.assertIn("if ($readable -eq 'gone') {", watch)
         self.assertIn("} elseif ($readable -ne 'yes') {", watch)
         self.assertIn("if ($listening -eq 0) {", watch)
+
+    def test_the_click_cannot_wait_for_a_box_that_nobody_answers(self):
+        """Windows shows a box, and waits, when it will not start a
+        program. Nothing in the script may start anything through the
+        shell without a limit: a step that waited told nothing until the
+        job's own time limit."""
+        self.assertNotIn("Start-Process", self.code)
+        watch = self.code[self.code.index("function Watch-Installed"):]
+        watch = watch[:watch.index("\n}\n")]
+        self.assertIn("Start-WithAClick $lnk 30", watch)
+        click = self.code[self.code.index("function Start-WithAClick"):]
+        click = click[:click.index("\n}\n")]
+        self.assertIn("Start-Bounded $shell", click)
 
     def test_the_test_file_is_not_in_the_script_in_one_piece(self):
         """Or the script would itself be the file an antivirus reports,
